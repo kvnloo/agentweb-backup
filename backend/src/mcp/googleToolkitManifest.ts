@@ -9,7 +9,7 @@
  *   - call_google_ads_api reads: LIST of BUDGET, CAMPAIGN, AD_GROUP, KEYWORD, AD,
  *     BIDDING_STRATEGY, CONVERSION_ACTION; LOCATION SEARCH.
  *   - call_google_ads_api guarded writes (googleToolkitWrites.ts): BUDGET CREATE/UPDATE,
- *     CAMPAIGN CREATE (PMax with brand)/UPDATE status|name, AD_GROUP CREATE/UPDATE status|name+cpc_bid (ENG-2959),
+ *     CAMPAIGN CREATE (PMax with brand)/UPDATE status|name/REMOVE (ENG-3184), AD_GROUP CREATE/UPDATE status|name+cpc_bid (ENG-2959),
  *     CAMPAIGN_CONVERSION_GOAL UPDATE; ENG-2928: KEYWORD ADD/UPDATE status/REMOVE/ADD_NEGATIVE,
  *     AD CREATE (responsive search)/UPDATE status|RSA content (ENG-2979), ASSET_GROUP CREATE/UPDATE status.
  *   - call_google_ads_api direct (non-spending) write: ASSET UPLOAD — no preview token, but the
@@ -46,7 +46,7 @@ export const GOOGLE_READ_ACTIONS: Record<string, readonly string[]> = {
 
 export const GOOGLE_GUARDED_WRITES: Record<string, readonly string[]> = {
   BUDGET: ['CREATE', 'UPDATE'],
-  CAMPAIGN: ['CREATE', 'UPDATE'],
+  CAMPAIGN: ['CREATE', 'UPDATE', 'REMOVE'],
   AD_GROUP: ['CREATE', 'UPDATE'],
   CAMPAIGN_CONVERSION_GOAL: ['UPDATE'],
   KEYWORD: ['ADD', 'UPDATE', 'REMOVE', 'ADD_NEGATIVE'],
@@ -93,7 +93,7 @@ const GOOGLE_PREVIEW_CONFIRM =
 const GOOGLE_ADS_READ_DESCRIPTION =
   'Google Ads reads; nothing changes. LIST of BUDGET, CAMPAIGN, AD_GROUP (campaign_resource_name), KEYWORD/AD (ad_group_resource_name), ' +
   'BIDDING_STRATEGY, CONVERSION_ACTION, CAMPAIGN_CONVERSION_GOAL (campaign_id?); LOCATION SEARCH (query). ' +
-  `To create or edit use ${GOOGLE_ADS_WRITE_TOOL}; to remove a keyword use ${GOOGLE_ADS_REMOVE_TOOL}. Performance reports: call_google_ads_reporting_api.`;
+  `To create or edit use ${GOOGLE_ADS_WRITE_TOOL}; to remove a keyword or campaign use ${GOOGLE_ADS_REMOVE_TOOL}. Performance reports: call_google_ads_reporting_api.`;
 
 const GOOGLE_ADS_WRITE_DESCRIPTION =
   'Google Ads changes. Guarded writes: BUDGET CREATE (name, amount, explicitly_shared?) / UPDATE (budget_resource_name, amount); ' +
@@ -114,18 +114,19 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
   'ASSET_GROUP UPDATE status=ENABLED and CAMPAIGN UPDATE status=ENABLED. ' +
   'ASSET UPLOAD (asset_type IMAGE|LOGO with data = https image URL or zoma_prepare_upload file_url; TEXT with data = the text; VIDEO with data = YouTube video id; name) cannot spend, so it runs without a preview but is still read back. ' +
   'Keywords, ads and asset groups are always created PAUSED; enabling each is its own preview and approval. ' +
-  `Read resource names with ${GOOGLE_ADS_READ_TOOL}; remove a keyword with ${GOOGLE_ADS_REMOVE_TOOL}. ` +
+  `Read resource names with ${GOOGLE_ADS_READ_TOOL}; remove a keyword or campaign with ${GOOGLE_ADS_REMOVE_TOOL}. ` +
   'Display campaigns and ads, campaign assets and other conversion writes are not available.';
 
 const GOOGLE_ADS_REMOVE_DESCRIPTION =
   'Google Ads removal: KEYWORD REMOVE (criterion_resource_name from KEYWORD LIST) permanently removes the keyword from its ad group. ' +
-  `To stop a keyword without removing it, use ${GOOGLE_ADS_WRITE_TOOL} KEYWORD UPDATE status=PAUSED. ${GOOGLE_PREVIEW_CONFIRM} ` +
+  'CAMPAIGN REMOVE (campaign_resource_name from CAMPAIGN LIST) permanently removes the campaign: a removed campaign cannot be enabled again, and its history stays in reporting. ' +
+  `To stop a keyword or campaign without removing it, use ${GOOGLE_ADS_WRITE_TOOL} KEYWORD UPDATE or CAMPAIGN UPDATE status=PAUSED. ${GOOGLE_PREVIEW_CONFIRM} ` +
   'Removing other entities is not available.';
 
 /** Parameter descriptions written for the Zoma surface (the shared Emma ones name actions and tools Zoma does not offer). */
 const ZOMA_PARAM_DESCRIPTIONS: Record<string, string> = {
   customer_id: 'Google Ads customer id (numeric, no dashes), from zoma_status.',
-  campaign_resource_name: 'customers/<id>/campaigns/<id>, from CAMPAIGN LIST. Required for CAMPAIGN UPDATE, AD_GROUP LIST / CREATE and ASSET_GROUP CREATE; for KEYWORD ADD_NEGATIVE as the alternative to ad_group_resource_name.',
+  campaign_resource_name: 'customers/<id>/campaigns/<id>, from CAMPAIGN LIST. Required for CAMPAIGN UPDATE / REMOVE, AD_GROUP LIST / CREATE and ASSET_GROUP CREATE; for KEYWORD ADD_NEGATIVE as the alternative to ad_group_resource_name.',
   ad_group_resource_name: 'customers/<id>/adGroups/<id>, from AD_GROUP LIST. Required for AD_GROUP UPDATE, KEYWORD LIST / ADD and AD LIST / CREATE; for KEYWORD ADD_NEGATIVE as the alternative to campaign_resource_name.',
   ad_resource_name: 'customers/<id>/adGroupAds/<adGroupId>~<adId>, from AD LIST. Required for AD UPDATE.',
   budget_resource_name: 'customers/<id>/campaignBudgets/<id>, from BUDGET LIST or BUDGET CREATE. Required for CAMPAIGN CREATE and BUDGET UPDATE.',

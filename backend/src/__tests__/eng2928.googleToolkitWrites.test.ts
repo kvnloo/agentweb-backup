@@ -498,7 +498,7 @@ describe('ENG-2928 surface, scopes and metering', () => {
     }
     expect(isGoogleGuardedWrite('call_google_ads_api', { entity_type: 'ASSET', action: 'UPLOAD' })).toBe(false);
     expect(isGoogleToolkitWrite('call_google_ads_api', { entity_type: 'ASSET', action: 'UPLOAD' })).toBe(true);
-    for (const [entity, action] of [['AD', 'REMOVE'], ['CAMPAIGN_ASSET', 'ATTACH'], ['ASSET_GROUP', 'RETAG_UTM'], ['AD', 'RETAG_UTM'], ['CAMPAIGN', 'REMOVE']]) {
+    for (const [entity, action] of [['AD', 'REMOVE'], ['CAMPAIGN_ASSET', 'ATTACH'], ['ASSET_GROUP', 'RETAG_UTM'], ['AD', 'RETAG_UTM'], ['AD_GROUP', 'REMOVE']]) {
       expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: entity, action })).toThrow(MetaToolkitRefusal);
     }
   });

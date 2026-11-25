@@ -3,7 +3,7 @@
  * ENG-2303 guarded-write flow; Meta's is metaToolkitWrites.ts).
  *
  * Allowed: BUDGET CREATE/UPDATE (amount), CAMPAIGN CREATE (PMax with its brand business name +
- * logo) / UPDATE status or name, AD_GROUP CREATE / UPDATE status or name+cpc_bid (ENG-2959),
+ * logo) / UPDATE status or name / REMOVE (ENG-3184), AD_GROUP CREATE / UPDATE status or name+cpc_bid (ENG-2959),
  * CAMPAIGN_CONVERSION_GOAL UPDATE.
  * ENG-2928: KEYWORD ADD / UPDATE status / REMOVE / ADD_NEGATIVE (ad group or campaign level),
  * AD CREATE (RESPONSIVE_SEARCH_AD) / UPDATE status or RSA content (ENG-2979), ASSET_GROUP CREATE / UPDATE status, and
@@ -378,6 +378,7 @@ const ALLOWED: Record<string, string[]> = {
   'BUDGET UPDATE': ['budget_resource_name', 'amount'],
   'CAMPAIGN CREATE': ['name', 'type', 'budget_resource_name', 'bidding_strategy', 'bidding_strategy_resource_name', 'bidding_strategy_target', 'cpc_bid_ceiling', 'location_target_ids', 'status', 'brand_business_name', 'brand_logo_asset_resource_name', 'target_search_network', 'target_content_network'],
   'CAMPAIGN UPDATE': ['campaign_resource_name', 'status', 'name', 'target_search_network', 'target_content_network'],
+  'CAMPAIGN REMOVE': ['campaign_resource_name'],
   'AD_GROUP CREATE': ['name', 'campaign_resource_name', 'type', 'cpc_bid', 'status'],
   'AD_GROUP UPDATE': ['ad_group_resource_name', 'status', 'name', 'cpc_bid'],
   'KEYWORD ADD': ['ad_group_resource_name', 'keywords', 'status'],
@@ -591,6 +592,10 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     }
     case 'CAMPAIGN UPDATE':
       return statusOrEdit('campaign', 'campaign_resource_name');
+    case 'CAMPAIGN REMOVE': {
+      const rn = resource('campaign', 'campaign_resource_name');
+      return { dispatchArgs: { ...base, campaign_resource_name: rn }, target: { kind: 'campaign', resourceName: rn } };
+    }
     case 'AD_GROUP CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'AD_GROUP CREATE requires name.');
@@ -1100,6 +1105,12 @@ export async function executeGoogleToolkitWrite(
     if (prior!.negative) {
       lines.push('Removing this negative keyword lets ads show for these searches again, which can increase spend.');
     }
+  } else if (op === 'CAMPAIGN REMOVE') {
+    const prior: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', validated.target!.resourceName);
+    if (!prior || prior.status === 'REMOVED') refuseNotFound('Campaign', validated.target!.resourceName);
+    state = { prior };
+    lines.push(`Remove ${prior!.channelType ? `${prior!.channelType} ` : ''}campaign "${prior!.name ?? prior!.resourceName}" (currently ${prior!.status}).`);
+    lines.push('Removal is permanent: Google Ads cannot enable a removed campaign again. Its history stays in reporting.');
   } else if (op === 'AD CREATE') {
     const adGroup = await readParent<GoogleAdGroupState>('Ad group');
     state = { adGroup };
@@ -1233,7 +1244,7 @@ export async function executeGoogleToolkitWrite(
       : validated.expectedStatus === 'PAUSED'
         ? 'Status: PAUSED — stops delivery.'
         : op === 'BUDGET CREATE' ? 'A new budget spends nothing until an enabled campaign uses it.'
-          : op === 'KEYWORD REMOVE' ? '' : 'Status: unchanged.');
+          : action === 'REMOVE' ? '' : 'Status: unchanged.');
 
   const policy = deps.spendCeilingPolicy();
   if (policy && validated.budgetMicros !== undefined) {
@@ -1327,7 +1338,7 @@ export async function executeGoogleToolkitWrite(
     };
   }
 
-  // KEYWORD REMOVE: proven when the criterion reads back REMOVED or is gone.
+  // KEYWORD / CAMPAIGN REMOVE: proven when the target reads back REMOVED or is definitively gone.
   if (action === 'REMOVE') {
     const rb = await readSettled(deps, userId, cid, validated.target!.kind, validated.target!.resourceName);
     const verification: WriteVerification = !rb.ok ? 'UNCONFIRMED' : !rb.value || rb.value.status === 'REMOVED' ? 'CONFIRMED' : 'MISMATCH';

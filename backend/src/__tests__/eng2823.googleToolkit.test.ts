@@ -159,7 +159,7 @@ describe('ENG-2823 Google guarded writes', () => {
       { ...budgetUpdate, amount: 50.001 },
       { ...budgetUpdate, budget_resource_name: 'customers/999/campaignBudgets/55' }, // other customer
       { ...budgetUpdate, name: 'rename too' },
-      { customer_id: CID, entity_type: 'CAMPAIGN', action: 'REMOVE', campaign_resource_name: CAMPAIGN },
+      { customer_id: CID, entity_type: 'BUDGET', action: 'REMOVE', budget_resource_name: BUDGET },
     ]) {
       await expect(executeGoogleToolkitWrite('u1', bad, 'USD', d)).rejects.toBeInstanceOf(MetaToolkitRefusal);
     }
@@ -247,7 +247,7 @@ describe('ENG-2823 Google toolkit manifest and reads', () => {
   });
 
   it('refuses everything outside the curated surface', () => {
-    expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: 'CAMPAIGN', action: 'REMOVE' })).toThrow(MetaToolkitRefusal);
+    expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: 'BUDGET', action: 'REMOVE' })).toThrow(MetaToolkitRefusal);
     // ENG-2928 moved KEYWORD ADD into the guarded surface; campaign-level asset attach stays out.
     expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: 'CAMPAIGN_ASSET', action: 'ATTACH' })).toThrow(MetaToolkitRefusal);
     expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: 'CAMPAIGN', action: 'LIST', client_id: 'x' })).toThrow(MetaToolkitRefusal);
@@ -316,7 +316,7 @@ describe('ENG-2823 gateway', () => {
     const deps = gatewayDeps([googleAccount()]);
     await expect(gcall(deps, 'call_google_ads_api', { customer_id: '5555555555', entity_type: 'CAMPAIGN', action: 'LIST' }))
       .rejects.toMatchObject({ status: 403 });
-    await expect(gcall(deps, 'call_google_ads_api', { customer_id: CID, entity_type: 'CAMPAIGN', action: 'REMOVE' }))
+    await expect(gcall(deps, 'call_google_ads_api', { customer_id: CID, entity_type: 'BUDGET', action: 'REMOVE' }))
       .rejects.toBeInstanceOf(MetaToolkitRefusal);
     expect(adsCrmApis.handleCallGoogleAdsApi).not.toHaveBeenCalled();
     expect(deps.recordUsage).not.toHaveBeenCalled();

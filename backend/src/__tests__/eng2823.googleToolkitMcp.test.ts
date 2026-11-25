@@ -239,7 +239,7 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
 
   it('refusals are tool errors, reach no Google endpoint and are not metered', async () => {
     for (const args of [
-      { customer_id: CID, entity_type: 'CAMPAIGN', action: 'REMOVE', campaign_resource_name: `customers/${CID}/campaigns/1` },
+      { customer_id: CID, entity_type: 'BUDGET', action: 'REMOVE', budget_resource_name: BUDGET },
       { customer_id: CID, entity_type: 'KEYWORD', action: 'CREATE' },
       { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: '50' },
       { customer_id: CID, entity_type: 'BUDGET', action: 'LIST', client_id: 'someone-else' },
