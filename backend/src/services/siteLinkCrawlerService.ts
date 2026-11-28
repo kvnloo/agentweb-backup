@@ -27,6 +27,8 @@ export interface SiteLinkScanResult {
   robotsSkipped: string[];
   truncated: boolean;
   deadlineExceeded: boolean;
+  /** Concrete reason robots.txt could not be read (DNS failure, HTTP 429/5xx, fetch error). */
+  robotsError?: string;
 }
 
 const UA = 'AgentWebLinkChecker';
@@ -153,6 +155,7 @@ export async function crawlWebsiteLinks(
   const deadlineAt = now() + bounded(options.deadlineMs, 60_000, 300_000);
   const robotsByOrigin = new Map<string, ReturnType<typeof robotsParser> | null>();
   let robotsUnavailable = false;
+  let robotsError: string | undefined;
 
   async function robotsAllows(url: URL): Promise<boolean> {
     if (robotsByOrigin.has(url.origin)) return robotsByOrigin.get(url.origin)?.isAllowed(url.toString(), UA) === true;
@@ -163,6 +166,7 @@ export async function crawlWebsiteLinks(
       });
       if (reply.status === 429 || reply.status >= 500) {
         robotsUnavailable = true;
+        robotsError ??= `robots.txt for ${url.origin} returned HTTP ${reply.status}`;
         robotsByOrigin.set(url.origin, null);
         return false;
       }
@@ -173,6 +177,9 @@ export async function crawlWebsiteLinks(
       if (error instanceof SsrfBlockedError && !isTerminalDns(error)) throw error;
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
+      robotsError ??= isTerminalDns(error)
+        ? `the host ${url.hostname} could not be resolved (DNS lookup failed)`
+        : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
     }
@@ -308,5 +315,6 @@ export async function crawlWebsiteLinks(
     robotsSkipped,
     truncated,
     deadlineExceeded,
+    ...(robotsError ? { robotsError } : {}),
   };
 }

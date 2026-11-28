@@ -77,7 +77,9 @@ export function explainScanOutcome<T>(result: T): T {
   if (typeof r.error === 'string' && r.error.trim()) return result;
   const error = r.deadlineExceeded === true
     ? 'Site scan hit its time limit before any page could be crawled (the site responded too slowly). Nothing was checked; try again later.'
-    : 'Site scan could not complete: robots.txt for the site was unavailable (rate-limited or server error), so pages were not crawled. Try again later.';
+    : typeof r.robotsError === 'string' && r.robotsError
+      ? `Site scan could not complete: ${r.robotsError}, so pages were not crawled. Check the address, or try again later.`
+      : 'Site scan could not complete: robots.txt for the site was unavailable (rate-limited or server error), so pages were not crawled. Try again later.';
   return { ...r, error };
 }
 
