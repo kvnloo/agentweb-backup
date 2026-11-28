@@ -129,7 +129,12 @@ emmaToolRegistry.register({
     const runCodeTool = findPlaywrightRunCodeTool(context.service);
     if (!runCodeTool) {
       const allTools: Array<{ name: string }> = context.service?.toolRegistry?.getAllTools?.() || [];
-      if (!allTools.some((t) => isBrowserAutomationTool(t?.name))) {
+      // Emma's own internal tools (e.g. mark_browser_session_failed) match the browser_ name
+      // pattern but are not a browser; count only real (MCP) browser tools.
+      const hasBrowserTool = allTools.some(
+        (t) => isBrowserAutomationTool(t?.name) && !emmaToolRegistry.getTool(t.name),
+      );
+      if (!hasBrowserTool) {
         // ENG-3216 (Opslane P1 on #4285): no browser tool is registered in this session at all, so
         // nothing will ever auto-load these cookies. Report that honestly (without throwing) so the
         // model does not tell the user their saved session is active.

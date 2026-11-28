@@ -197,7 +197,7 @@ describe('load_browser_cookies', () => {
   it('reports unavailable (no throw, no false success) when no browser tool is registered at all (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
-    ctx.service.toolRegistry.getAllTools = () => [{ name: 'web_search' }];
+    ctx.service.toolRegistry.getAllTools = () => [{ name: 'web_search' }, { name: 'mark_browser_session_failed' }, { name: 'save_browser_cookies' }];
     const result = await executeTool('load_browser_cookies', {}, ctx);
     expect(result).toMatchObject({ success: false, unavailable: true });
     expect(result.deferred).toBeUndefined();
