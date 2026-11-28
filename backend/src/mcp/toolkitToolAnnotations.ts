@@ -17,7 +17,7 @@
  * TO MARK A NEW READ TOOL read-only: add its name to READ_ONLY_TOOLKIT_TOOLS, after checking its
  * handler issues no write to Meta/Google or to our own state beyond usage metering.
  *
- * Tools that carry both reads and writes behind one name (zoma_custom_audiences) stay on the
+ * Tools that carry both reads and writes behind one name (the unlisted zoma_custom_audiences alias) stay on the
  * conservative default, so a client that honours the hint gates every call to them, reads included.
  * ENG-3193 split call_meta_marketing_api and call_google_ads_api into read / write / delete tools
  * (zomaSplitAdsTools.ts); only the read tools are listed below, the write and delete ones stay on
@@ -60,6 +60,8 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'list_meta_ads_campaigns',
   // ENG-3193: meta_ads_read accepts only LIST/GET/PREVIEW/SEARCH/GET_MATCH_QUALITY (refused otherwise, zomaSplitAdsTools.ts).
   'meta_ads_read',
+  // ENG-3218: zoma_audiences_read accepts only LIST/GET/LIST_AD_SETS (refused otherwise, zomaSplitAdsTools.ts).
+  'zoma_audiences_read',
   'get_meta_ads_metrics',
   'call_meta_ads_insights_api',
   // Meta: datasets, pixels, conversions

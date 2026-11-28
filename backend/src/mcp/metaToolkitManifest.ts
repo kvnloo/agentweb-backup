@@ -36,6 +36,7 @@ import { measurementReportsEnabled, ZOMA_MEASUREMENT_REPORT_DEFINITION } from '.
 import { ZOMA_REPORT_SCHEDULE_DEFINITION } from './zomaReportSchedule';
 import { withUseWhen } from './zomaUseWhen';
 import {
+  AUDIENCES_DELETE_TOOL, AUDIENCES_READ_TOOL, AUDIENCES_WRITE_TOOL, CUSTOM_AUDIENCES_TOOL,
   META_ADS_DELETE_TOOL, META_ADS_READ_TOOL, META_ADS_WRITE_TOOL, META_MARKETING_API_TOOL, splitAdsToolDefinition,
 } from './zomaSplitAdsTools';
 
@@ -51,7 +52,7 @@ const META_ADS_READ_DESCRIPTION =
   'Meta (Facebook / Instagram) Marketing API reads; nothing changes. LIST, GET, PREVIEW (AD: the rendered ad preview), SEARCH and GET_MATCH_QUALITY, ' +
   'with entity_type selecting what is read. Use PAGE LIST for page_id. ' +
   `To create, edit, copy or upload use ${META_ADS_WRITE_TOOL}; to archive or delete use ${META_ADS_DELETE_TOOL}. ` +
-  'For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_custom_audiences.';
+  'For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_audiences_read / zoma_audiences_write / zoma_audiences_delete.';
 
 const META_ADS_WRITE_DESCRIPTION =
   'Meta (Facebook / Instagram) Marketing API changes. Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
@@ -140,6 +141,28 @@ function narrowDefinition(definition: any): any {
   return def;
 }
 
+/** ENG-3218: the zoma_custom_audiences definition as three single-purpose tools (zomaSplitAdsTools.ts). */
+function splitAudienceDefinitions(base: any): any[] {
+  const keep = (def: any, props: string[]) => {
+    for (const k of Object.keys(def.inputSchema.properties)) if (!props.includes(k)) delete def.inputSchema.properties[k];
+    return def;
+  };
+  return [
+    keep(splitAdsToolDefinition(base, AUDIENCES_READ_TOOL,
+      'Read Meta custom audiences on the connected ad account. LIST; GET (audience_id); LIST_AD_SETS (audience_id → ad sets that include or exclude it). Read-only.'), ['action', 'account_id', 'audience_id']),
+    splitAdsToolDefinition(base, AUDIENCES_WRITE_TOOL,
+      'Create and change Meta custom audiences. Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
+      'CREATE (params.name + source: customer_list | website {pixel_id, retention_days ≤180, url_contains?, event_name?} | engagement {source_type page|ig_business, source_id, event?, retention_days ≤365} | lookalike {origin_audience_id, country, ratio_percent 1-10}); ' +
+      'UPDATE (audience_id; params.name / description / rule); ADD_USERS / REMOVE_USERS (audience_id; params.emails / params.phones as plain text — Zoma normalizes and SHA-256 hashes them, raw values are never stored); ' +
+      'EXCLUDE_CUSTOMERS (ad_set_ids + params.emails/phones or audience_id: creates or reuses a customer list and adds it to excluded_custom_audiences on those ad sets; the preview shows the targeting diff). ' +
+      "A write is done only when verification is CONFIRMED. If the result is TERMS_NOT_ACCEPTED, relay terms_url so the user accepts Meta's Custom Audience Terms, then retry. To delete an audience use zoma_audiences_delete."),
+    keep(splitAdsToolDefinition(base, AUDIENCES_DELETE_TOOL,
+      'Delete a Meta custom audience (audience_id). Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
+      'Refused while an active ad set uses the audience unless confirm_in_use=true, set only after the user explicitly agreed. Done only when verification is CONFIRMED.'),
+      ['action', 'account_id', 'audience_id', 'confirm_in_use', 'confirm', 'preview_token']),
+  ];
+}
+
 /**
  * Return ONLY the v1 Meta Toolkit tool definitions (name, description, inputSchema).
  * Fails loudly when a v1 tool is missing from the registry. A silently shorter
@@ -184,7 +207,8 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
     ...META_PAGES_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
     // ENG-3033: boost an Instagram post (preview → confirm; campaign, ad set and ad created PAUSED).
     ...META_BOOST_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
-    ...zomaToolDefinitions().map((d) => JSON.parse(JSON.stringify(d))),
+    // ENG-3218: zoma_custom_audiences is advertised as read / write / delete tools; the legacy name still dispatches.
+    ...zomaToolDefinitions().flatMap((d) => (d.name === CUSTOM_AUDIENCES_TOOL ? splitAudienceDefinitions(d) : [JSON.parse(JSON.stringify(d))])),
     // ENG-3134: the one reporting tool (spend, impressions, clicks, CTR, CPC, conversions, ROAS).
     JSON.parse(JSON.stringify(ZOMA_ADS_REPORT_DEFINITION)),
     // ENG-3155: the proactive measurement report and its schedule (dark until the flag or the caller's allowlist entry).

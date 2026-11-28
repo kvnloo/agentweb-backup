@@ -9,6 +9,9 @@
  *   call_google_ads_api     → google_ads_read (LIST, SEARCH)
  *                             google_ads_write (CREATE, UPDATE, ADD, ADD_NEGATIVE, UPLOAD)
  *                             google_ads_remove (REMOVE)
+ *   zoma_custom_audiences   → zoma_audiences_read (LIST, GET, LIST_AD_SETS)            (ENG-3218)
+ *                             zoma_audiences_write (CREATE, UPDATE, ADD_USERS, REMOVE_USERS, EXCLUDE_CUSTOMERS)
+ *                             zoma_audiences_delete (DELETE)
  *
  * The split is a name and action-set check in front of the existing dispatcher, nothing more:
  * the gateway resolves a split name to its legacy tool before routing, so every call still goes
@@ -22,6 +25,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const META_MARKETING_API_TOOL = 'call_meta_marketing_api';
 export const GOOGLE_ADS_API_TOOL = 'call_google_ads_api';
+export const CUSTOM_AUDIENCES_TOOL = 'zoma_custom_audiences';
 
 export const META_ADS_READ_TOOL = 'meta_ads_read';
 export const META_ADS_WRITE_TOOL = 'meta_ads_write';
@@ -29,12 +33,15 @@ export const META_ADS_DELETE_TOOL = 'meta_ads_delete';
 export const GOOGLE_ADS_READ_TOOL = 'google_ads_read';
 export const GOOGLE_ADS_WRITE_TOOL = 'google_ads_write';
 export const GOOGLE_ADS_REMOVE_TOOL = 'google_ads_remove';
+export const AUDIENCES_READ_TOOL = 'zoma_audiences_read';
+export const AUDIENCES_WRITE_TOOL = 'zoma_audiences_write';
+export const AUDIENCES_DELETE_TOOL = 'zoma_audiences_delete';
 
 export type SplitAdsToolKind = 'read' | 'write' | 'delete';
 
 export interface SplitAdsTool {
   name: string;
-  legacy: typeof META_MARKETING_API_TOOL | typeof GOOGLE_ADS_API_TOOL;
+  legacy: typeof META_MARKETING_API_TOOL | typeof GOOGLE_ADS_API_TOOL | typeof CUSTOM_AUDIENCES_TOOL;
   kind: SplitAdsToolKind;
   actions: readonly string[];
 }
@@ -46,6 +53,10 @@ export const ZOMA_SPLIT_ADS_TOOLS: readonly SplitAdsTool[] = [
   { name: GOOGLE_ADS_READ_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'read', actions: ['LIST', 'SEARCH'] },
   { name: GOOGLE_ADS_WRITE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD'] },
   { name: GOOGLE_ADS_REMOVE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'delete', actions: ['REMOVE'] },
+  // ENG-3218: together exactly AUDIENCE_READ_ACTIONS + AUDIENCE_WRITE_ACTIONS (zomaToolDefinitions.ts).
+  { name: AUDIENCES_READ_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'read', actions: ['LIST', 'GET', 'LIST_AD_SETS'] },
+  { name: AUDIENCES_WRITE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'EXCLUDE_CUSTOMERS'] },
+  { name: AUDIENCES_DELETE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'delete', actions: ['DELETE'] },
 ];
 
 const BY_NAME = new Map(ZOMA_SPLIT_ADS_TOOLS.map((t) => [t.name, t]));
@@ -55,7 +66,9 @@ export function splitAdsTool(name: string): SplitAdsTool | undefined {
 }
 
 /** Properties that only a write takes; a read tool neither advertises nor accepts them. */
-const WRITE_ONLY_PROPS = ['confirm', 'preview_token', 'confirm_recent_spend'];
+const WRITE_ONLY_PROPS = ['confirm', 'preview_token', 'confirm_recent_spend', 'confirm_in_use'];
+/** Properties that only a delete takes (ARCHIVE/DELETE spend check, audience in-use override). */
+const DELETE_ONLY_PROPS = ['confirm_recent_spend', 'confirm_in_use'];
 
 /**
  * Resolve a split tool call to the legacy tool that executes it. Returns null for any other
@@ -81,7 +94,7 @@ export function resolveSplitAdsToolCall(name: string, args: any): string | null 
 /**
  * One advertised definition for a split tool, derived from the legacy tool's narrowed definition:
  * the action enum is the tool's own set, `entities` (when given) narrows entity_type, and a read
- * tool drops the write-only properties. `confirm_recent_spend` is ARCHIVE/DELETE only.
+ * tool drops the write-only properties. `confirm_recent_spend` and `confirm_in_use` are delete only.
  */
 export function splitAdsToolDefinition(base: any, name: string, description: string, entities?: readonly string[]): any {
   const tool = BY_NAME.get(name);
@@ -91,7 +104,7 @@ export function splitAdsToolDefinition(base: any, name: string, description: str
   props.action = { ...props.action, enum: [...tool.actions] };
   if (entities && props.entity_type) props.entity_type = { ...props.entity_type, enum: [...entities] };
   if (tool.kind === 'read') for (const p of WRITE_ONLY_PROPS) delete props[p];
-  if (tool.kind === 'write') delete props.confirm_recent_spend;
+  if (tool.kind === 'write') for (const p of DELETE_ONLY_PROPS) delete props[p];
   def.name = name;
   def.description = description;
   return def;

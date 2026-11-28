@@ -79,8 +79,10 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   zoma_status: 'is getting started, wants to connect their ad account, or asks why Zoma can\'t make changes yet',
   zoma_usage: 'asks how much Zoma they have used this month or about their plan, overage or bill',
   zoma_prepare_upload: 'wants to use an image or video file on their computer in an ad',
-  zoma_custom_audiences:
+  zoma_audiences_read: 'asks which Facebook or Instagram custom audiences they have, or which ad sets use an audience',
+  zoma_audiences_write:
     'wants to create or edit a Facebook or Instagram audience (retargeting website visitors, a customer email list, a lookalike) or exclude existing customers from ads',
+  zoma_audiences_delete: 'wants to delete a Facebook or Instagram custom audience',
   zoma_industry_benchmark: 'asks whether their cost per lead or purchase is good, or how their Facebook ads compare with their industry',
   zoma_ads_report: 'asks how their Facebook or Instagram ads are doing, what they spent, or which campaign performs best',
   zoma_measurement_report: 'wants a full, shareable performance report of their Facebook and Instagram ads',
