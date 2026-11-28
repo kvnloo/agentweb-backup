@@ -14,8 +14,10 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   list_meta_ads_campaigns: 'asks what Facebook or Instagram ad campaigns they have, or which ones are running or paused',
   get_meta_ads_metrics: 'asks how their Facebook or Instagram campaigns are doing, with age, placement or device breakdowns',
   call_meta_ads_insights_api: 'wants custom Facebook or Instagram ad numbers (specific metrics, dates or breakdowns such as by day, age or placement)',
-  call_meta_marketing_api:
-    'wants to pause, turn on, edit, duplicate, delete or create Facebook or Instagram campaigns, ad sets or ads, change a budget, targeting or schedule, or upload ad images and videos',
+  meta_ads_read: 'asks about the setup of their Facebook or Instagram campaigns, ad sets, ads or creatives, wants to see an ad preview, or needs a Page id',
+  meta_ads_write:
+    'wants to pause, turn on, edit, duplicate or create Facebook or Instagram campaigns, ad sets or ads, change a budget, targeting or schedule, or upload ad images and videos',
+  meta_ads_delete: 'wants to archive or delete Facebook or Instagram campaigns, ad sets or ads',
   ads_get_datasets: 'asks which Meta pixels or datasets are on their ad account',
   ads_get_dataset_details: 'asks about the details of one Meta pixel or dataset',
   ads_get_dataset_stats: 'asks whether their Meta pixel is firing or which events it is receiving',
@@ -84,8 +86,10 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   zoma_measurement_report: 'wants a full, shareable performance report of their Facebook and Instagram ads',
   zoma_report_schedule: 'wants to change, pause or stop the regular ad report emails, or set their industry for comparisons',
   // Google Ads
-  call_google_ads_api:
+  google_ads_read: 'asks how their Google Ads account is set up: campaigns, ad groups, keywords, ads, budgets or conversion goals',
+  google_ads_write:
     'wants to create, pause, turn on or edit Google search ads, campaigns, ad groups, keywords, negative keywords, budgets or Performance Max campaigns',
+  google_ads_remove: 'wants to remove a keyword from their Google Ads',
   call_google_ads_reporting_api: 'asks how their Google Ads are doing, what they spent, which keywords work, or whether their Google search ads are actually running',
   // X (Twitter) Ads
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',

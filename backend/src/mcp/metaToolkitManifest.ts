@@ -18,7 +18,7 @@ import { metaToolRegistry } from '../emma/metaTools';
 import type { McpToolRegistry } from './server/registry';
 import { isZomaTool, zomaToolDefinitions } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { GUARDED_WRITE_ACTIONS, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
+import { GUARDED_WRITE_ACTIONS, GUARDED_WRITE_ENTITIES, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { isMetaHealthTool, META_HEALTH_TOOL_DEFINITIONS } from './metaToolkitHealth';
 import { isMetaCatalogTool, META_CATALOG_TOOL_DEFINITIONS } from './metaToolkitCatalogs';
 import { isMetaCatalogFeedTool, META_CATALOG_FEED_TOOL_DEFINITIONS } from './metaToolkitCatalogFeeds';
@@ -35,20 +35,30 @@ import { isZomaIndustryBenchmarkTool } from './zomaIndustryBenchmark';
 import { measurementReportsEnabled, ZOMA_MEASUREMENT_REPORT_DEFINITION } from './zomaMeasurementReport';
 import { ZOMA_REPORT_SCHEDULE_DEFINITION } from './zomaReportSchedule';
 import { withUseWhen } from './zomaUseWhen';
+import {
+  META_ADS_DELETE_TOOL, META_ADS_READ_TOOL, META_ADS_WRITE_TOOL, META_MARKETING_API_TOOL, splitAdsToolDefinition,
+} from './zomaSplitAdsTools';
 
 export const CREATIVE_UPLOAD_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] as const;
 
-const META_MARKETING_API_DESCRIPTION =
-  'Meta Marketing API for external agents. Reads: LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY. ' +
-  'Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
-  'ARCHIVE (stops delivery, keeps history), DELETE (irreversible) and COPY (params.deep_copy for CAMPAIGN/AD_SET, ' +
-  'params.campaign_id = destination campaign for an AD_SET copy, params.adset_id = destination ad set for an AD copy; copies are created PAUSED). ' +
-  'ARCHIVE/DELETE are refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first. ' +
+const PREVIEW_CONFIRM =
   'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
+  'A write is done only when the result says verification CONFIRMED.';
+
+// ENG-3193: call_meta_marketing_api is advertised as three tools so none mixes reads and writes.
+const META_ADS_READ_DESCRIPTION =
+  'Meta (Facebook / Instagram) Marketing API reads; nothing changes. LIST, GET, PREVIEW (AD: the rendered ad preview), SEARCH and GET_MATCH_QUALITY, ' +
+  'with entity_type selecting what is read. Use PAGE LIST for page_id. ' +
+  `To create, edit, copy or upload use ${META_ADS_WRITE_TOOL}; to archive or delete use ${META_ADS_DELETE_TOOL}. ` +
+  'For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_custom_audiences.';
+
+const META_ADS_WRITE_DESCRIPTION =
+  'Meta (Facebook / Instagram) Marketing API changes. Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
+  'and COPY (params.deep_copy for CAMPAIGN/AD_SET, params.campaign_id = destination campaign for an AD_SET copy, params.adset_id = destination ad set for an AD copy; copies are created PAUSED). ' +
+  `${PREVIEW_CONFIRM} ` +
   'New campaigns, ad sets and ads are always created PAUSED; activating (status=ACTIVE) is its own separate preview and approval. ' +
   'Budgets are in MAJOR units of the ad account currency (e.g. 50 = $50.00); the preview echoes the converted amount. ' +
-  'A write is done only when the result says verification CONFIRMED. ' +
   'CREATIVES (no preview needed, they cannot spend until an ad uses them): AD_CREATIVE UPLOAD_IMAGE (params.image_url) → image_hash; ' +
   'AD_CREATIVE UPLOAD_VIDEO (params.video_url: any public https URL of the video FILE, e.g. a UGC .mp4 link, max 1 GB) → video_id + thumbnail_url, waits for Meta processing (re-check with params.video_id); ' +
   'AD_CREATIVE CREATE (name, page_id, body, title, link_url, call_to_action_type + image_hash | image_url | video_id [Meta thumbnail used if none given]) → creative_id; ' +
@@ -56,7 +66,12 @@ const META_MARKETING_API_DESCRIPTION =
   'or MULTI-VARIANT (Advantage+): headlines[] / bodies[] / descriptions[] (up to 5 each) + image_hashes[] / video_ids[] (up to 10 each) + link_url → one creative Meta optimizes; ' +
   'AD_CREATIVE BULK_CREATE (params.items: up to 10 creatives, each with its media and optional overrides; other params are shared; items may use video_url) → per-item results, partial success reported; ' +
   'then AD CREATE with params.creative_id (guarded preview, created PAUSED). For a file on the user\'s computer call zoma_prepare_upload first. ' +
-  'Use PAGE LIST for page_id. For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_custom_audiences.';
+  `Read ids with ${META_ADS_READ_TOOL} (PAGE LIST for page_id). To archive or delete use ${META_ADS_DELETE_TOOL}.`;
+
+const META_ADS_DELETE_DESCRIPTION =
+  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (stops delivery, keeps history) or DELETE (irreversible) of a CAMPAIGN, AD_SET or AD. ' +
+  'Refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first ' +
+  `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). ${PREVIEW_CONFIRM}`;
 
 export const META_TOOLKIT_V1_TOOL_NAMES = [
   'list_meta_ads_campaigns',
@@ -84,8 +99,7 @@ function narrowDefinition(definition: any): any {
   if (props) {
     // client_id is admin-only cross-client access: internal only (§4).
     delete props.client_id;
-    if (def.name === 'call_meta_marketing_api') {
-      def.description = META_MARKETING_API_DESCRIPTION;
+    if (def.name === META_MARKETING_API_TOOL) {
       if (props.action?.enum) {
         props.action.enum = [...META_TOOLKIT_V1_ACTIONS, ...GUARDED_WRITE_ACTIONS, ...LIFECYCLE_WRITE_ACTIONS, ...CREATIVE_UPLOAD_ACTIONS];
       }
@@ -139,8 +153,15 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
   const metaTools = META_TOOLKIT_V1_TOOL_NAMES.map((name) => {
     const tool = registry.getTool(name);
     if (!tool) throw new Error(`Meta Toolkit manifest: tool ${name} is not registered`);
-    return narrowDefinition(tool.definition);
-  });
+    const def = narrowDefinition(tool.definition);
+    if (name !== META_MARKETING_API_TOOL) return [def];
+    // ENG-3193: advertised as read / write / delete tools; the legacy name still dispatches but is not listed.
+    return [
+      splitAdsToolDefinition(def, META_ADS_READ_TOOL, META_ADS_READ_DESCRIPTION),
+      splitAdsToolDefinition(def, META_ADS_WRITE_TOOL, META_ADS_WRITE_DESCRIPTION, [...GUARDED_WRITE_ENTITIES, 'AD_CREATIVE']),
+      splitAdsToolDefinition(def, META_ADS_DELETE_TOOL, META_ADS_DELETE_DESCRIPTION, GUARDED_WRITE_ENTITIES),
+    ];
+  }).flat();
   // ENG-2303: toolkit-local Zoma onboarding tools (handled by the gateway, not the registry).
   // ENG-2916: read-only account health + learning-phase tools (handled by the gateway).
   // Every description leads with a plain-language "Use when the user …" sentence (zomaUseWhen.ts).

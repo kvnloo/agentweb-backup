@@ -115,7 +115,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown): stri
   if (toolName === 'zoma_prepare_upload') return 'Run the upload_command with the real file path, then pass file_url to the creative upload call.';
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
-  if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api') {
+  if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return 'Summarize this for the user, then offer the next useful question (e.g. "How did my Google campaigns do this month?" via call_google_ads_reporting_api mode=dashboard) or a change — every change is previewed before it runs.';
   }
   if (toolName === 'x_ads_read' || toolName === 'x_ads_write') {
