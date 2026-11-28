@@ -93,7 +93,7 @@ describe('scan_website_links partial / failed outcomes (ENG-3197)', () => {
   });
 
   it('passes the crawler\'s concrete reason (e.g. unresolvable host) through to the model', async () => {
-    const dead = { ...partial, pagesScanned: 0, deadlineExceeded: false, truncated: false, robotsError: 'the host nope.invalid could not be resolved (DNS lookup failed)' };
+    const dead = { ...partial, pagesScanned: 0, deadlineExceeded: false, truncated: false, robotsError: 'robots.txt for https://nope.invalid was unavailable because the host nope.invalid could not be resolved (DNS lookup failed)' };
     const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(dead)).execute({ url: 'https://nope.invalid/' }, ctx);
     expect(result.success).toBe(false);
     expect(toolResultError(result)?.message).toMatch(/nope\.invalid could not be resolved/);

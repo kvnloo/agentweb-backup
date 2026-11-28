@@ -178,7 +178,7 @@ export async function crawlWebsiteLinks(
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
       robotsError ??= isTerminalDns(error)
-        ? `the host ${url.hostname} could not be resolved (DNS lookup failed)`
+        ? `robots.txt for ${url.origin} was unavailable because the host ${url.hostname} could not be resolved (DNS lookup failed)`
         : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
