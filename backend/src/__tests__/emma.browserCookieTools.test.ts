@@ -184,12 +184,14 @@ describe('load_browser_cookies', () => {
     expect(result.cookieCount).toBe(1);
   });
 
-  it('should reject when Playwright tools are not available', async () => {
+  it('defers (not fails) when no browser is open yet — the first browser action auto-loads them (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
     ctx.service.toolRegistry.getAllTools = () => [];
-    await expect(executeTool('load_browser_cookies', {}, ctx))
-      .rejects.toThrow('Playwright browser tools are not available');
+    const result = await executeTool('load_browser_cookies', {}, ctx);
+    expect(result).toMatchObject({ success: true, deferred: true, cookieCount: sampleCookies.length });
+    expect(result.message).toMatch(/applied automatically before the first browser action/);
+    expect(ctx.service.executeTool).not.toHaveBeenCalled();
   });
 });
 

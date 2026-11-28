@@ -127,7 +127,19 @@ emmaToolRegistry.register({
 
     const runCodeTool = findPlaywrightRunCodeTool(context.service);
     if (!runCodeTool) {
-      throw new Error('Playwright browser tools are not available. Make sure a browser session is active.');
+      // ENG-3216: the prompt tells the model to load cookies at the START of a browser task,
+      // which is often before this session has a browser. Throwing here was 33% of this
+      // tool's calls and filed as a handler bug. Nothing is lost by waiting: the agent loop
+      // runs load_browser_cookies automatically before the session's first browser action
+      // (autoLoadCookiesOnce), so report the deferral truthfully instead of failing.
+      return {
+        success: true,
+        deferred: true,
+        cookieCount: cookies.length,
+        message:
+          `No browser is open in this session yet, so nothing was injected now. The ${cookies.length} saved cookies ` +
+          'are applied automatically before the first browser action — navigate to the site, then check whether you are signed in.',
+      };
     }
 
     // Inject all cookies into browser context
