@@ -1,5 +1,6 @@
 import { emmaToolRegistry } from './registry';
 import { browserCookieDb } from '../services/db';
+import { isBrowserAutomationTool } from './browserCookieAutoPersist';
 
 /**
  * Extracts the text content from an MCP tool result.
@@ -127,6 +128,20 @@ emmaToolRegistry.register({
 
     const runCodeTool = findPlaywrightRunCodeTool(context.service);
     if (!runCodeTool) {
+      const allTools: Array<{ name: string }> = context.service?.toolRegistry?.getAllTools?.() || [];
+      if (!allTools.some((t) => isBrowserAutomationTool(t?.name))) {
+        // ENG-3216 (Opslane P1 on #4285): no browser tool is registered in this session at all, so
+        // nothing will ever auto-load these cookies. Report that honestly (without throwing) so the
+        // model does not tell the user their saved session is active.
+        return {
+          success: false,
+          unavailable: true,
+          cookieCount: cookies.length,
+          message:
+            'Browser tools are not available in this session, so the saved cookies cannot be loaded. ' +
+            'Do not tell the user their saved session is active; explain that browsing is unavailable here.',
+        };
+      }
       // ENG-3216: the prompt tells the model to load cookies at the START of a browser task,
       // which is often before this session has a browser. Throwing here was 33% of this
       // tool's calls and filed as a handler bug. Nothing is lost by waiting: the agent loop
