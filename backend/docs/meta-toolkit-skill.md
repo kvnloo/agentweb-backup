@@ -83,7 +83,7 @@ Allowed: CREATE, UPDATE of these fields, ARCHIVE, DELETE and COPY. Creatives are
 - AD: `status`, `name`, `creative_id` (swap in an existing creative; to change ad copy, create a new creative first, then swap it in).
 Change a budget or `spend_cap` in its own UPDATE (not even with `status`), and swap a creative (`creative_id`) in its own UPDATE; Zoma refuses mixing them with other edits. On an ACTIVE ad set, a `start_time`/`end_time` change is also its own UPDATE, because it can start delivery. Times need a timezone offset (e.g. `2026-12-01T09:00:00-0800`). The UPDATE preview lists every field as current → proposed. `bid_strategy` is one of LOWEST_COST_WITHOUT_CAP, LOWEST_COST_WITH_BID_CAP, COST_CAP; `bid_amount` and `spend_cap` are major units like budgets; `bid_amount` is 0.01–1,000 (as on create) and needs a capped `bid_strategy`.
 
-Changes go through `meta_ads_write` (CREATE, UPDATE, COPY, creative uploads); ARCHIVE and DELETE go through `meta_ads_delete`. Every write is two calls:
+Changes go through `meta_ads_write` (CREATE, UPDATE, COPY, creative uploads); ARCHIVE and DELETE go through `meta_ads_delete`. Every write except creative uploads (single call, see above) is two calls:
 1. Call WITHOUT `confirm`. Nothing changes. You get a PREVIEW and a `preview_token`.
 2. Show the preview to the user. Only after they explicitly approve, repeat the exact same call with `confirm: true` and that `preview_token` (single use, 15 minutes). If the result is `PREVIEW_MISMATCH`, something changed — show the new preview and ask again.
 
