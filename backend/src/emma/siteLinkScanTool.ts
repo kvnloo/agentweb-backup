@@ -63,7 +63,8 @@ export function createScanWebsiteLinksTool(
 export function explainScanOutcome<T>(result: T): T {
   const r = result as any;
   if (!r || typeof r !== 'object' || r.success !== false) return result;
-  if (r.deadlineExceeded === true && Number(r.pagesScanned) > 0) {
+  const robotsError = typeof r.robotsError === 'string' && r.robotsError.trim() ? r.robotsError.trim() : '';
+  if (!robotsError && r.deadlineExceeded === true && Number(r.pagesScanned) > 0) {
     return {
       ...r,
       success: true,
@@ -75,10 +76,13 @@ export function explainScanOutcome<T>(result: T): T {
     };
   }
   if (typeof r.error === 'string' && r.error.trim()) return result;
-  const error = r.deadlineExceeded === true
-    ? 'Site scan hit its time limit before any page could be crawled (the site responded too slowly). Nothing was checked; try again later.'
-    : typeof r.robotsError === 'string' && r.robotsError
-      ? `Site scan could not complete: ${r.robotsError}, so pages were not crawled. Check the address, or try again later.`
+ const crawled = Number(r.pagesScanned) > 0;
+  const error = robotsError
+    ? crawled
+      ? `Site scan could not complete: ${robotsError}, so some pages could not be crawled. The broken links listed are real, but the scan was incomplete; try again later.`
+      : `Site scan could not complete: ${robotsError}, so pages were not crawled. Check the address, or try again later.`
+    : r.deadlineExceeded === true
+      ? 'Site scan hit its time limit before any page could be crawled (the site responded too slowly). Nothing was checked; try again later.'
       : 'Site scan could not complete: robots.txt for the site was unavailable (rate-limited or server error), so pages were not crawled. Try again later.';
   return { ...r, error };
 }

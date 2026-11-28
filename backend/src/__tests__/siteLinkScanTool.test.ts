@@ -99,6 +99,16 @@ describe('scan_website_links partial / failed outcomes (ENG-3197)', () => {
     expect(toolResultError(result)?.message).toMatch(/nope\.invalid could not be resolved/);
   });
 
+  it('keeps a robots failure as success:false even when the deadline also hit, and says only some pages were skipped', async () => {
+    const mixed = { ...partial, pagesScanned: 3, deadlineExceeded: true, robotsError: 'robots.txt for https://www.site.test returned HTTP 429' };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(mixed)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result.success).toBe(false);
+    expect(result.partial).toBeUndefined();
+    const msg = toolResultError(result)?.message ?? '';
+    expect(msg).toMatch(/HTTP 429/);
+    expect(msg).toMatch(/some pages could not be crawled/);
+  });
+
   it('leaves successful scans untouched', () => {
     const ok = { success: true, deadlineExceeded: false };
     expect(explainScanOutcome(ok)).toBe(ok);
