@@ -43,9 +43,42 @@ export function createScanWebsiteLinksTool(
       if (!userId) throw new Error('Authentication required');
       const url = typeof args?.url === 'string' ? args.url.trim() : '';
       if (!url) throw new Error('url is required');
-      return crawl(url, { maxPages: args.max_pages, maxLinks: args.max_links }, deps);
+      const result = await crawl(url, { maxPages: args.max_pages, maxLinks: args.max_links }, deps);
+      return explainScanOutcome(result);
     },
   };
+}
+
+/**
+ * ENG-3197: the crawler reports success:false for any scan that hit its deadline, with
+ * no message. toolResultError then turned real partial findings into the opaque
+ * "Tool returned success=false" and the failure-cluster loop filed them as a tool bug
+ * (every production failure was a ~60s deadline hit on a real site).
+ *
+ * A deadline-bounded scan that crawled at least one page is a usable partial answer: return it as success with
+ * partial:true and say so. truncated/deadlineExceeded stay true, so the scheduled
+ * notification policy (linkScanNotificationPolicy.isCleanScan) still never treats it
+ * as clean. Anything else that failed keeps success:false but carries a concrete error.
+ */
+export function explainScanOutcome<T>(result: T): T {
+  const r = result as any;
+  if (!r || typeof r !== 'object' || r.success !== false) return result;
+  if (r.deadlineExceeded === true && Number(r.pagesScanned) > 0) {
+    return {
+      ...r,
+      success: true,
+      partial: true,
+      note:
+        `Partial scan: the time limit was reached after ${r.pagesScanned} page(s) and ${r.linksChecked ?? 0} link(s). ` +
+        'The broken links listed are real, but the rest of the site was not checked — say the scan was incomplete; never report it as "no broken links". ' +
+        'For full coverage, rerun with a smaller max_pages on a specific section.',
+    };
+  }
+  if (typeof r.error === 'string' && r.error.trim()) return result;
+  const error = r.deadlineExceeded === true
+    ? 'Site scan hit its time limit before any page could be crawled (the site responded too slowly). Nothing was checked; try again later.'
+    : 'Site scan could not complete: robots.txt for the site was unavailable (rate-limited or server error), so pages were not crawled. Try again later.';
+  return { ...r, error };
 }
 
 emmaToolRegistry.register(createScanWebsiteLinksTool());
