@@ -147,18 +147,17 @@ emmaToolRegistry.register({
             'Do not tell the user their saved session is active; explain that browsing is unavailable here.',
         };
       }
-      // ENG-3216: the prompt tells the model to load cookies at the START of a browser task,
-      // which is often before this session has a browser. Throwing here was 33% of this
-      // tool's calls and filed as a handler bug. Nothing is lost by waiting: the agent loop
-      // runs load_browser_cookies automatically before the session's first browser action
-      // (autoLoadCookiesOnce), so report the deferral truthfully instead of failing.
+      // ENG-3216 (CodeRabbit on #4285): a browser_* tool is registered but no browser_run_code tool,
+      // which is the only way cookies are injected (e.g. a restriction profile hides run_code, or an
+      // external MCP server supplies browser_* tools). The automatic pre-browser load would hit this
+      // same branch, so promising a deferred load would be false. Report it honestly without throwing.
       return {
-        success: true,
-        deferred: true,
+        success: false,
+        unavailable: true,
         cookieCount: cookies.length,
         message:
-          `No browser is open in this session yet, so nothing was injected now. The ${cookies.length} saved cookies ` +
-          'are applied automatically before the first browser action — navigate to the site, then check whether you are signed in.',
+          `This session's browser cannot receive saved cookies, so the ${cookies.length} saved cookies were not loaded. ` +
+          'Do not tell the user their saved session is active; if a site asks for login, tell the user they need to sign in.',
       };
     }
 

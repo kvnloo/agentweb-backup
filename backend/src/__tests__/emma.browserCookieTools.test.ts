@@ -184,13 +184,14 @@ describe('load_browser_cookies', () => {
     expect(result.cookieCount).toBe(1);
   });
 
-  it('defers (not fails) when no browser is open yet — the first browser action auto-loads them (ENG-3216)', async () => {
+  it('reports unavailable (not a false deferral) when browser tools exist but none can inject cookies (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
     ctx.service.toolRegistry.getAllTools = () => [{ name: 'playwright_browser_navigate' }];
     const result = await executeTool('load_browser_cookies', {}, ctx);
-    expect(result).toMatchObject({ success: true, deferred: true, cookieCount: sampleCookies.length });
-    expect(result.message).toMatch(/applied automatically before the first browser action/);
+    expect(result).toMatchObject({ success: false, unavailable: true, cookieCount: sampleCookies.length });
+    expect(result.deferred).toBeUndefined();
+    expect(result.message).toMatch(/cannot receive saved cookies/);
     expect(ctx.service.executeTool).not.toHaveBeenCalled();
   });
 
