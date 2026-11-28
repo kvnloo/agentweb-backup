@@ -102,10 +102,10 @@ Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and a
 - Both are refused when the entity spent in the last 24 hours (or Zoma could not check). Pause it first; only if the user explicitly accepts stopping it while it spends, repeat with `confirm_recent_spend: true` (it is part of the previewed call).
 - `COPY` duplicates the entity, always PAUSED. `params.deep_copy: true` also copies a campaign's ad sets and ads (or an ad set's ads). Put an ad set copy into another campaign with `params.campaign_id`, an ad copy into another ad set with `params.adset_id`. The result's `id` is the new copy.
 
-## Custom audiences (`zoma_custom_audiences`)
-Reads (no preview): `LIST`; `GET` with `audience_id`; `LIST_AD_SETS` with `audience_id` (ad sets that include or exclude it, and whether they are active).
+## Custom audiences (`zoma_audiences_read`, `zoma_audiences_write`, `zoma_audiences_delete`)
+Reads (no preview) use `zoma_audiences_read`: `LIST`; `GET` with `audience_id`; `LIST_AD_SETS` with `audience_id` (ad sets that include or exclude it, and whether they are active).
 
-Writes use the same two-call preview and approval flow as other writes (call without `confirm`, show the preview, repeat with `confirm: true` and the `preview_token`):
+Writes use `zoma_audiences_write` (`DELETE` uses `zoma_audiences_delete`) with the same two-call preview and approval flow as other writes (call without `confirm`, show the preview, repeat with `confirm: true` and the `preview_token`):
 - `CREATE` with `params.name` and a `source`:
   - `{"type": "customer_list"}` — optionally with `params.emails` / `params.phones` as the first members.
   - `{"type": "website", "pixel_id": "…", "retention_days": 30, "url_contains": "/thank-you"}` (or `event_name: "Purchase"`; up to 180 days).

@@ -85,7 +85,8 @@ export function resolveSplitAdsToolCall(name: string, args: any): string | null 
     );
   }
   if (tool.kind === 'read') {
-    const sent = WRITE_ONLY_PROPS.filter((p) => args?.[p] !== undefined);
+    // An explicit false/empty write-only arg is a no-op on a read, so it is accepted (Opslane run 2593).
+    const sent = WRITE_ONLY_PROPS.filter((p) => args?.[p] !== undefined && args[p] !== false && args[p] !== null && args[p] !== '');
     if (sent.length) throw new MetaToolkitRefusal(`${name} is read-only and does not take ${sent.join(', ')}.`);
   }
   return tool.legacy;

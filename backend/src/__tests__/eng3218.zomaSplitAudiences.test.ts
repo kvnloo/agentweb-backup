@@ -137,3 +137,19 @@ describe('ENG-3218 gateway', () => {
     expect(raw.executeAudience).toHaveBeenCalledWith('u1', expect.objectContaining({ action: 'DELETE' }));
   });
 });
+
+describe('ENG-3218 Opslane run 2593 follow-ups', () => {
+  it('the public agent guide names the split audience tools, not the unlisted legacy name', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const doc: string = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
+    expect(doc).not.toContain('zoma_custom_audiences');
+    for (const n of ['zoma_audiences_read', 'zoma_audiences_write', 'zoma_audiences_delete']) expect(doc).toContain(n);
+  });
+
+  it('a read with confirm:false is accepted; confirm:true is still refused', async () => {
+    const { resolveSplitAdsToolCall } = require('../mcp/zomaSplitAdsTools');
+    expect(resolveSplitAdsToolCall('zoma_audiences_read', { action: 'LIST', confirm: false })).toBe('zoma_custom_audiences');
+    expect(() => resolveSplitAdsToolCall('zoma_audiences_read', { action: 'LIST', confirm: true })).toThrow(MetaToolkitRefusal);
+  });
+});
