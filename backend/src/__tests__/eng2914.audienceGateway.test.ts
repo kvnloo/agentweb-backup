@@ -36,12 +36,14 @@ function makeDeps(scopes: string[] | undefined, audienceResult: any = { success:
 const call = (action: string, extra: any = {}) => ({ authorization: 'Bearer aw_fixture', toolName: 'zoma_custom_audiences', args: { action, ...extra } });
 
 describe('ENG-2914 zoma_custom_audiences gateway', () => {
-  it('is advertised in the toolkit manifest with its actions', () => {
-    const def = getMetaToolkitManifest().find((d: any) => d.name === 'zoma_custom_audiences');
-    expect(def.inputSchema.properties.action.enum).toEqual(
-      ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS'],
+  // ENG-3218: advertised as zoma_audiences_read / _write / _delete; the legacy name still dispatches.
+  it('is advertised in the toolkit manifest with its actions (split by ENG-3218)', () => {
+    const def = (n: string) => getMetaToolkitManifest().find((d: any) => d.name === n);
+    expect(def('zoma_custom_audiences')).toBeUndefined();
+    expect([...def('zoma_audiences_read').inputSchema.properties.action.enum, ...def('zoma_audiences_write').inputSchema.properties.action.enum, ...def('zoma_audiences_delete').inputSchema.properties.action.enum]).toEqual(
+      ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'EXCLUDE_CUSTOMERS', 'DELETE'],
     );
-    expect(def.inputSchema.properties.source.properties.type.enum).toContain('external_provider');
+    expect(def('zoma_audiences_write').inputSchema.properties.source.properties.type.enum).toContain('external_provider');
   });
 
   it.each(['CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS', 'SOMETHING_NEW'])(

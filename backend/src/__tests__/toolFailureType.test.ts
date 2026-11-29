@@ -380,3 +380,17 @@ describe('ENG-2583 — unconnected integrations / unconfigured resources / CRM r
     expect(classifyToolFailureType('Error', 'Stored lead notification settings are invalid')).toBe('bug');
   });
 });
+
+describe('expired OAuth grant → config (ENG-3191)', () => {
+  it('classifies the Meta expired-token reconnect message as config', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        'Meta access token has expired and could not be refreshed automatically. Please reconnect your Meta account in settings.',
+      ),
+    ).toBe('config');
+  });
+  it('keeps an unrelated Meta Error as bug', () => {
+    expect(classifyToolFailureType('Error', 'Meta insights returned an unexpected payload')).toBe('bug');
+  });
+});

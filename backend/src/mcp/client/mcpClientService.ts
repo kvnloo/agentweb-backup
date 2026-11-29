@@ -1,4 +1,5 @@
 import { sanitizeMcpToolSchema } from '../../utils/mcpToolSchemaSanitizer';
+import { markAgentServerDisabled, markAgentServerEnabled } from './disabledAgentServers';
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -494,8 +495,10 @@ export class McpClientService {
           // config, so no late/per-session discovery path can expose them to the agent.
           if ('excludeFromAgent' in serverConfig && (serverConfig as any).excludeFromAgent) {
             console.log(`MCP: Server "${serverName}" is backend-only (excludeFromAgent) — not exposing its tools to the agent`);
+            markAgentServerDisabled(toolPrefix ?? serverName);
             return;
           }
+          markAgentServerEnabled(toolPrefix ?? serverName);
 
           // Store config for creating session-specific clients later
           this.serverConfigs.set(serverName, { config: serverConfig, toolPrefix });

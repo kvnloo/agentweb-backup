@@ -599,7 +599,7 @@ describe('ENG-3155 flag off = no-op', () => {
   it('no tools in the manifest, no enrollment, no runner work, schedule tool refuses', async () => {
     const names = () => getMetaToolkitManifest().map((t: any) => t.name);
     expect(names()).not.toContain('zoma_measurement_report');
-    expect(names()).not.toContain('zoma_report_schedule');
+    expect(names()).not.toContain('zoma_report_schedule_read');
 
     const store = new MemoryStore();
     const spy = jest.spyOn(store, 'create');
@@ -631,7 +631,7 @@ describe('ENG-3155 flag off = no-op', () => {
   it('with the flag on, both tools are advertised', () => {
     process.env[ZOMA_MEASUREMENT_REPORTS_FLAG] = 'true';
     const names = getMetaToolkitManifest().map((t: any) => t.name);
-    expect(names).toEqual(expect.arrayContaining(['zoma_measurement_report', 'zoma_report_schedule']));
+    expect(names).toEqual(expect.arrayContaining(['zoma_measurement_report', 'zoma_report_schedule_read', 'zoma_report_schedule_write']));
   });
 });
 

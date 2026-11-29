@@ -143,7 +143,7 @@ describe('ENG-2823 Google guarded writes', () => {
 
   it('spend ceiling refuses before a preview or dispatch (GOOGLE_TOOLKIT_SPEND_CEILING, micros)', async () => {
     const d = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('{"maxDailyBudget":40000000}') });
-    await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', d)).rejects.toThrow(/exceeds this account's max daily budget of 40000000 \(micros\)/);
+    await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', d)).rejects.toThrow(/exceeds this account's max daily budget of 40\.00 USD\./);
     const ratio = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('{"maxChangeRatio":2}') });
     await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', ratio)).rejects.toThrow(/2\.50x/);
     const malformed = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('not json') });
@@ -237,12 +237,13 @@ describe('ENG-2823 Google toolkit manifest and reads', () => {
   it('is built from the same handler objects, with client_id / override / micros inputs removed', () => {
     expect(googleAdsToolRegistry.getToolNames()).toEqual([...GOOGLE_ADS_TOOL_NAMES]);
     const manifest = getGoogleToolkitManifest();
-    expect(manifest.map((d: any) => d.name)).toEqual(['call_google_ads_api', 'call_google_ads_reporting_api']);
-    const api = manifest[0].inputSchema.properties;
+    // ENG-3193: call_google_ads_api is advertised as read / write / remove tools.
+    expect(manifest.map((d: any) => d.name)).toEqual(['google_ads_read', 'google_ads_write', 'google_ads_remove', 'call_google_ads_reporting_api']);
+    const api = manifest[1].inputSchema.properties;
     for (const gone of ['client_id', 'override_tracking_check', 'tracking_override_token', 'amount_micros', 'cpc_bid_micros']) expect(api[gone]).toBeUndefined();
     expect(api.amount).toBeDefined();
     expect(api.preview_token).toBeDefined();
-    expect(manifest[1].inputSchema.properties.client_id).toBeUndefined();
+    expect(manifest[3].inputSchema.properties.client_id).toBeUndefined();
   });
 
   it('refuses everything outside the curated surface', () => {
