@@ -54,6 +54,7 @@ import { isZomaMeasurementReportTool, measurementReportsEnabledForUserId, runZom
 import {
   defaultClassifyIndustry,
   enrollReportSchedule,
+  assertReportScheduleToolCall,
   isReportScheduleWrite,
   isZomaReportScheduleTool,
   runZomaReportScheduleTool,
@@ -538,6 +539,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // on or the caller is allowlisted, so otherwise the call falls through to the v1 refusal like any unknown tool.
   const reportsEnabled = () => (deps.measurementReportsEnabledFor ?? measurementReportsEnabledForUserId)(caller.userId);
   if (isZomaReportScheduleTool(request.toolName) && (await reportsEnabled())) {
+    assertReportScheduleToolCall(request.toolName, request.args);
     assertMetaToolkitScope(caller, request.toolName, isReportScheduleWrite(request.args));
     const result = await (deps.runReportScheduleTool ?? runZomaReportScheduleTool)(caller.userId, request.args ?? {});
     await meter(undefined, result);

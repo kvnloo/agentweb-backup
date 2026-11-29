@@ -130,6 +130,9 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
   zoma_measurement_report: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   // ENG-3155: changes only Zoma's own report-email schedule, never the ads.
   zoma_report_schedule: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  // ENG-3219: GET only (refused otherwise, assertReportScheduleToolCall); reads Zoma's own schedule table.
+  zoma_report_schedule_read: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  zoma_report_schedule_write: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 });
 
 /** Annotations for one tool name. Always returns a fresh object; never throws. */
