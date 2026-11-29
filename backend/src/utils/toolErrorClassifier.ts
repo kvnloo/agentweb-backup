@@ -228,6 +228,8 @@ function classFromMessage(message: string): string | null {
   // text never gets misread by a later branch. The model invoked a tool the
   // user has not enabled; a config gap, not a failure of the tool itself.
   if (/is not available\. you must install the required skill|install_skills/.test(m)) return 'tool_unavailable';
+  // ENG-3215: a tool of an MCP server switched off for the agent (excludeFromAgent) — config, not a tool failure.
+  if (/is switched off for the agent in this deployment/.test(m)) return 'tool_unavailable';
 
 
   /*

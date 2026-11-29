@@ -3,7 +3,7 @@
  *
  * Turns an existing Instagram post into an ad on the selected ad account: one campaign,
  * one ad set and one ad, every one of them created PAUSED. Nothing can spend until the user
- * activates them through call_meta_marketing_api, which is its own preview and approval.
+ * activates them through meta_ads_write (call_meta_marketing_api), which is its own preview and approval.
  *
  * Guard: the shared Zoma write guard (zomaWriteGuard). The first call returns a PREVIEW of
  * everything that would be created plus a single-use preview_token; nothing is created
@@ -45,7 +45,7 @@ export const META_BOOST_TOOL_DEFINITIONS = [
     name: 'ads_boost_ig_post',
     description:
       'Boost an existing Instagram post as an ad on this ad account. Creates one campaign, one ad set and one ad, all PAUSED: ' +
-      'nothing spends until they are activated with call_meta_marketing_api, which is a separate preview and approval. ' +
+      'nothing spends until they are activated with meta_ads_write, which is a separate preview and approval. ' +
       'Two calls: PREVIEW (everything that would be created) + preview_token, then confirm=true with the token. ' +
       'daily_budget is in MAJOR units of the ad account currency (e.g. 20 = $20.00). Verified by read-back.',
     inputSchema: {
@@ -265,7 +265,7 @@ export async function runMetaBoostTool(
     const leftovers = () => {
       const parts = [created.campaign_id && `campaign ${created.campaign_id}`, created.ad_set_id && `ad set ${created.ad_set_id}`, created.creative_id && `creative ${created.creative_id}`].filter(Boolean);
       return parts.length
-        ? ` Already created and left PAUSED (nothing is spending): ${parts.join(', ')}. Archive campaign ${created.campaign_id} with call_meta_marketing_api to clean up.`
+        ? ` Already created and left PAUSED (nothing is spending): ${parts.join(', ')}. Archive campaign ${created.campaign_id} with meta_ads_delete to clean up.`
         : ' Nothing was created.';
     };
     /** A step that stopped the boost. Unknown outcomes and partial boosts are never reported as done. */
@@ -345,7 +345,7 @@ export async function runMetaBoostTool(
     return {
       success: verification === 'CONFIRMED', verification, id: created.ad_id, created,
       message: verification === 'CONFIRMED'
-        ? `Boost created and confirmed by read-back: campaign ${created.campaign_id}, ad set ${created.ad_set_id}, ad ${created.ad_id}, all PAUSED. Nothing is spending. To go live, activate them with call_meta_marketing_api UPDATE status=ACTIVE (its own preview and approval).`
+        ? `Boost created and confirmed by read-back: campaign ${created.campaign_id}, ad set ${created.ad_set_id}, ad ${created.ad_id}, all PAUSED. Nothing is spending. To go live, activate them with meta_ads_write UPDATE status=ACTIVE (its own preview and approval).`
         : verification === 'MISMATCH'
           ? `Meta accepted the boost, but the read-back differs in: ${mismatches.join(', ')}. Check campaign ${created.campaign_id} before doing anything else; pause it if anything is not PAUSED.`
           : `UNCONFIRMED: Meta accepted the boost, but the read-back failed. Do not report this as done; check campaign ${created.campaign_id} first.`,
