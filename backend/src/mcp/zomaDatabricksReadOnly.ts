@@ -12,8 +12,9 @@
  * What a Databricks caller may call (deny-by-default):
  *   - tools in READ_ONLY_TOOLKIT_TOOLS (verified reads),
  *   - zoma_status, zoma_usage, ads_get_errors, ads_get_help_article (onboarding / local reads),
- *   - call_meta_marketing_api with a read action (LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY)
- *     and no confirm / preview_token.
+ *     (including meta_ads_read and google_ads_read, ENG-3193),
+ *   - the legacy call_meta_marketing_api (still callable, no longer listed) with a read action
+ *     (LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY) and no confirm / preview_token.
  * Everything else, including tools added later, is refused and hidden from tools/list.
  */
 import { READ_ONLY_TOOLKIT_TOOLS } from './toolkitToolAnnotations';
@@ -60,34 +61,10 @@ export const DATABRICKS_READ_ONLY_MESSAGE =
   'Zoma on Databricks is read-only: this call can change your ad account, so it is not available from Databricks. ' +
   'Reads work here. To make changes, connect Zoma directly from Claude, ChatGPT, Codex or Cursor (https://api.agentweb.pro/api/meta-toolkit/skill.md).';
 
-type ToolSchema = { properties?: Record<string, { enum?: unknown[] } | undefined> };
-
 /**
- * The tools a Databricks-origin caller sees: allowed tools only. call_meta_marketing_api stays,
- * narrowed to its read actions with the write-only properties removed.
+ * The tools a Databricks-origin caller sees: allowed tools only. Meta and Google reads are their own
+ * read-only tools (meta_ads_read, google_ads_read — ENG-3193), so nothing needs narrowing here.
  */
-export function databricksToolView<T extends { name: string; description?: string; inputSchema?: unknown }>(tools: T[]): T[] {
-  const out: T[] = [];
-  for (const tool of tools) {
-    if (READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name)) {
-      out.push(tool);
-    } else if (tool.name === 'call_meta_marketing_api') {
-      const copy = JSON.parse(JSON.stringify(tool)) as T;
-      const props = (copy.inputSchema as ToolSchema | undefined)?.properties;
-      if (props?.action?.enum) props.action.enum = [...MARKETING_API_READ_ACTIONS];
-      if (props) {
-        delete props.confirm;
-        delete props.preview_token;
-        delete props.confirm_recent_spend;
-      }
-      // Narrowed to reads, so label it read-only for this caller (annotations come from the route).
-      const annotated = copy as T & { annotations?: Record<string, boolean> };
-      if (annotated.annotations) {
-        annotated.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
-      }
-      copy.description = 'Meta Marketing API, read-only on Databricks. Reads: LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY.';
-      out.push(copy);
-    }
-  }
-  return out;
+export function databricksToolView<T extends { name: string }>(tools: T[]): T[] {
+  return tools.filter((tool) => READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name));
 }

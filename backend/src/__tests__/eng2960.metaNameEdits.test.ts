@@ -161,7 +161,7 @@ describe('ENG-2960 CAMPAIGN / AD_SET / AD rename', () => {
   });
 
   it('the advertised description documents name edits on all three entities', () => {
-    const tool = getMetaToolkitManifest().find((t: any) => t.name === 'call_meta_marketing_api') as any;
+    const tool = getMetaToolkitManifest().find((t: any) => t.name === 'meta_ads_write') as any; // ENG-3193: Meta changes are advertised on meta_ads_write
     expect(tool.description).toContain('name (CAMPAIGN, AD_SET, AD)');
   });
 });
