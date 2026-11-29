@@ -86,7 +86,8 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   zoma_industry_benchmark: 'asks whether their cost per lead or purchase is good, or how their Facebook ads compare with their industry',
   zoma_ads_report: 'asks how their Facebook or Instagram ads are doing, what they spent, or which campaign performs best',
   zoma_measurement_report: 'wants a full, shareable performance report of their Facebook and Instagram ads',
-  zoma_report_schedule: 'wants to change, pause or stop the regular ad report emails, or set their industry for comparisons',
+  zoma_report_schedule_read: 'asks when the next ad report email comes, how often it comes, or which industry it compares against',
+  zoma_report_schedule_write: 'wants to change, pause or stop the regular ad report emails, or set their industry for comparisons',
   // Google Ads
   google_ads_read: 'asks how their Google Ads account is set up: campaigns, ad groups, keywords, ads, budgets or conversion goals',
   google_ads_write:

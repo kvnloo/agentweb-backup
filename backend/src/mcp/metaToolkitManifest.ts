@@ -33,7 +33,7 @@ import { HELP_ARTICLE_DEFINITION } from './metaToolkitHelp';
 import { isZomaAdsReportTool, ZOMA_ADS_REPORT_DEFINITION } from './zomaAdsReport';
 import { isZomaIndustryBenchmarkTool } from './zomaIndustryBenchmark';
 import { measurementReportsEnabled, ZOMA_MEASUREMENT_REPORT_DEFINITION } from './zomaMeasurementReport';
-import { ZOMA_REPORT_SCHEDULE_DEFINITION } from './zomaReportSchedule';
+import { ZOMA_REPORT_SCHEDULE_READ_DEFINITION, ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION } from './zomaReportSchedule';
 import { withUseWhen } from './zomaUseWhen';
 import {
   AUDIENCES_DELETE_TOOL, AUDIENCES_READ_TOOL, AUDIENCES_WRITE_TOOL, CUSTOM_AUDIENCES_TOOL,
@@ -213,7 +213,8 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
     JSON.parse(JSON.stringify(ZOMA_ADS_REPORT_DEFINITION)),
     // ENG-3155: the proactive measurement report and its schedule (dark until the flag or the caller's allowlist entry).
     ...((opts.measurementReports ?? measurementReportsEnabled())
-      ? [ZOMA_MEASUREMENT_REPORT_DEFINITION, ZOMA_REPORT_SCHEDULE_DEFINITION].map((d) => JSON.parse(JSON.stringify(d)))
+      // ENG-3219: the schedule is advertised as read / write halves; the legacy zoma_report_schedule still dispatches.
+      ? [ZOMA_MEASUREMENT_REPORT_DEFINITION, ZOMA_REPORT_SCHEDULE_READ_DEFINITION, ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION].map((d) => JSON.parse(JSON.stringify(d)))
       : []),
   ]);
 }
