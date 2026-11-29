@@ -423,7 +423,15 @@ export async function runMetaEventSourceTool(
           ? 'missing business_management permission'
           : `could not read the business or its catalogs (${message})`;
       }
-      const connectedCatalogs = catalogsUnavailable ? null : await catalogsOf(id);
+      let connectedCatalogs: Awaited<ReturnType<typeof catalogsOf>> | null = null;
+      if (!catalogsUnavailable) {
+        // ENG-3213: a failed catalog event-source read is best-effort too; keep the firing state.
+        try {
+          connectedCatalogs = await catalogsOf(id);
+        } catch (error: any) {
+          catalogsUnavailable = `could not read the catalogs' connected pixels (${metaMessage(error)})`;
+        }
+      }
       return {
         account_id: accountId, pixel_id: id, name: pixel?.name ?? null, state,
         last_fired_time: pixel?.last_fired_time ?? null,

@@ -146,6 +146,20 @@ describe('ENG-2927 event sources', () => {
     await expect(runMetaEventSourceTool('meta_event_source_get', 'u', '111', { catalog_id: '501' }, g.deps)).rejects.toThrow(/not in a Meta Business portfolio/);
   });
 
+  it('get_health: business read ok but a catalog pixel read fails → firing state kept, catalogs null with reason (ENG-3213)', async () => {
+    const g = graph();
+    delete g.nodes['502/external_event_sources'];
+    g.nodes['42/stats'] = { data: [{ aggregation: 'event', data: [{ value: 'PageView', count: 5 }] }] };
+    const health: any = await runMetaEventSourceTool('meta_event_source_get_health', 'u', '111', { pixel_id: '42' }, g.deps);
+    expect(health).toMatchObject({
+      pixel_id: '42', state: 'ACTIVE', events_last_24h: 5, connected_catalogs: null, healthy: null,
+      connected_catalogs_reason: expect.stringMatching(/^could not read the catalogs' connected pixels \(.*not found/),
+    });
+    expect(g.writes).toEqual([]);
+    // get_catalogs has no firing state to preserve, so it still fails.
+    await expect(runMetaEventSourceTool('meta_event_source_get_catalogs', 'u', '111', { pixel_id: '42' }, g.deps)).rejects.toThrow();
+  });
+
   it('get_health: normal path unchanged (catalogs listed, no reason field)', async () => {
     const health: any = await runMetaEventSourceTool('meta_event_source_get_health', 'u', '111', { pixel_id: '41' }, graph().deps);
     expect(health).toMatchObject({ state: 'ACTIVE', connected_catalogs: [{ catalog_id: '501', name: 'Main' }], healthy: true });
