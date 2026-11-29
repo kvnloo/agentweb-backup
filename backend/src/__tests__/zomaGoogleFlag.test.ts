@@ -119,7 +119,7 @@ describe('ZOMA_GOOGLE_ENABLED=true: the Google implementation is restored', () =
   it('tool definitions, manifest and ads-experience copy name Google again', () => {
     const defs = JSON.stringify(zomaToolDefinitions());
     expect(defs).toContain('Meta/Google MCP');
-    expect(defs).toContain('call_google_ads_api ASSET UPLOAD');
+    expect(defs).toContain('google_ads_write ASSET UPLOAD');
     expect(getMetaToolkitManifest().map((t: any) => t.name)).toEqual(expect.arrayContaining(['zoma_status']));
     expect(zomaAdsExperienceOptions()[0].label).toBe('I already run ads / use the Meta or Google MCP');
     expect(zomaNewToAdsSteps().some((s) => s.startsWith('Google (optional): '))).toBe(true);

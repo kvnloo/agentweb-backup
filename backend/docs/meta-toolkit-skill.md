@@ -48,7 +48,7 @@ The first tool for "how are my ads doing?". Spend, impressions, clicks, CTR, CPC
 
 ## Reads
 - `list_meta_ads_campaigns`, `get_meta_ads_metrics`, `call_meta_ads_insights_api` for campaigns and performance.
-- `call_meta_marketing_api` with LIST / GET / PREVIEW / SEARCH / GET_MATCH_QUALITY.
+- `meta_ads_read` with LIST / GET / PREVIEW / SEARCH / GET_MATCH_QUALITY.
 - Datasets (pixels) and conversions: `ads_get_datasets`, `ads_get_dataset_details`, `ads_get_dataset_stats`, `ads_pixel_event_read` (event rules), `ads_pixel_parameter_read` (parameter extractors), `ads_get_customconversions`. Pixel reads take `pixel_id` and only work for pixels in the selected ad account. If Meta refuses a read, the result has `success: false` with Meta's reason and an `errorClass`.
 - With more than one connected ad account, pass `account_id`.
 
@@ -59,7 +59,7 @@ Use this when the user has creatives made elsewhere (Higgsfield, Midjourney, Can
    - The file already has a public `https` URL (a CDN link, or the direct `.mp4` link of a UGC video): skip to step 2 and pass that URL. A link to a post page (TikTok, Instagram, YouTube) is a web page, not a file; Zoma refuses it, so download the file and use `zoma_prepare_upload`.
    - The file is on the user's computer: call `zoma_prepare_upload` with `{"filename": "hero-01.png"}`, then run the returned `upload_command`, replacing the path with the real local path. It prints nothing on success. Use the returned `file_url` in step 2. Make one call per file. The upload link lasts 15 minutes.
    - Limits: images (.jpg .png .gif .webp) up to 30 MB, videos (.mp4 .mov .m4v .webm) up to 1 GB.
-2. **Upload to the ad account's media library** with `call_meta_marketing_api`, `entity_type: AD_CREATIVE`:
+2. **Upload to the ad account's media library** with `meta_ads_write`, `entity_type: AD_CREATIVE`:
    - Image: `action: UPLOAD_IMAGE`, `params.image_url`. This returns an `image_hash`.
    - Video: `action: UPLOAD_VIDEO`, `params.video_url`. Zoma waits for Meta to process the video and returns a `video_id` and a `thumbnail_url`. If it says `processing`, call `UPLOAD_VIDEO` again in a minute with only `params.video_id`.
 3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, an optional `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW), and the media:
@@ -83,7 +83,7 @@ Allowed: CREATE, UPDATE of these fields, ARCHIVE, DELETE and COPY. Creatives are
 - AD: `status`, `name`, `creative_id` (swap in an existing creative; to change ad copy, create a new creative first, then swap it in).
 Change a budget or `spend_cap` in its own UPDATE (not even with `status`), and swap a creative (`creative_id`) in its own UPDATE; Zoma refuses mixing them with other edits. On an ACTIVE ad set, a `start_time`/`end_time` change is also its own UPDATE, because it can start delivery. Times need a timezone offset (e.g. `2026-12-01T09:00:00-0800`). The UPDATE preview lists every field as current → proposed. `bid_strategy` is one of LOWEST_COST_WITHOUT_CAP, LOWEST_COST_WITH_BID_CAP, COST_CAP; `bid_amount` and `spend_cap` are major units like budgets; `bid_amount` is 0.01–1,000 (as on create) and needs a capped `bid_strategy`.
 
-Every write is two calls to `call_meta_marketing_api`:
+Changes go through `meta_ads_write` (CREATE, UPDATE, COPY, creative uploads); ARCHIVE and DELETE go through `meta_ads_delete`. Every write except creative uploads (single call, see above) is two calls:
 1. Call WITHOUT `confirm`. Nothing changes. You get a PREVIEW and a `preview_token`.
 2. Show the preview to the user. Only after they explicitly approve, repeat the exact same call with `confirm: true` and that `preview_token` (single use, 15 minutes). If the result is `PREVIEW_MISMATCH`, something changed — show the new preview and ask again.
 
@@ -102,10 +102,10 @@ Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and a
 - Both are refused when the entity spent in the last 24 hours (or Zoma could not check). Pause it first; only if the user explicitly accepts stopping it while it spends, repeat with `confirm_recent_spend: true` (it is part of the previewed call).
 - `COPY` duplicates the entity, always PAUSED. `params.deep_copy: true` also copies a campaign's ad sets and ads (or an ad set's ads). Put an ad set copy into another campaign with `params.campaign_id`, an ad copy into another ad set with `params.adset_id`. The result's `id` is the new copy.
 
-## Custom audiences (`zoma_custom_audiences`)
-Reads (no preview): `LIST`; `GET` with `audience_id`; `LIST_AD_SETS` with `audience_id` (ad sets that include or exclude it, and whether they are active).
+## Custom audiences (`zoma_audiences_read`, `zoma_audiences_write`, `zoma_audiences_delete`)
+Reads (no preview) use `zoma_audiences_read`: `LIST`; `GET` with `audience_id`; `LIST_AD_SETS` with `audience_id` (ad sets that include or exclude it, and whether they are active).
 
-Writes use the same two-call preview and approval flow as other writes (call without `confirm`, show the preview, repeat with `confirm: true` and the `preview_token`):
+Writes use `zoma_audiences_write` (`DELETE` uses `zoma_audiences_delete`) with the same two-call preview and approval flow as other writes (call without `confirm`, show the preview, repeat with `confirm: true` and the `preview_token`):
 - `CREATE` with `params.name` and a `source`:
   - `{"type": "customer_list"}` — optionally with `params.emails` / `params.phones` as the first members.
   - `{"type": "website", "pixel_id": "…", "retention_days": 30, "url_contains": "/thank-you"}` (or `event_name: "Purchase"`; up to 180 days).
@@ -120,7 +120,7 @@ If a result says `TERMS_NOT_ACCEPTED`, give the user `terms_url` (Meta's Custom 
 
 <!-- zoma-google:start -->
 ## Google Ads (when enabled for the account)
-`call_google_ads_api` uses the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule. Keywords, ads and asset groups are always created PAUSED; enabling each is its own UPDATE `status: ENABLED` preview.
+Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes) and `google_ads_remove` (`KEYWORD REMOVE`) use the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule. Keywords, ads and asset groups are always created PAUSED; enabling each is its own UPDATE `status: ENABLED` preview.
 - **Keywords:** `KEYWORD ADD` (`ad_group_resource_name`, `keywords: [{text, matchType}]`, matchType BROAD / PHRASE / EXACT), `UPDATE` (`criterion_resource_name`, `status`), `REMOVE` (`criterion_resource_name`, permanent).
 - **Negative keywords:** `KEYWORD ADD_NEGATIVE` with `keywords` and exactly one of `campaign_resource_name` or `ad_group_resource_name`.
 - **Responsive search ad:** `AD CREATE` with `ad_group_resource_name`, 3–15 `headlines` (≤30 characters each), 2–4 `descriptions` (≤90 each) and an https `final_url`. Copy and URL cannot be edited later. Enable with `AD UPDATE` (`ad_resource_name`, `status`).
