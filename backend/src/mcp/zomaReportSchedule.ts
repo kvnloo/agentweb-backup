@@ -41,7 +41,11 @@ import type { ZomaUserRecord } from '../services/zomaScoreboard';
 
 export const ZOMA_REPORT_SCHEDULES_TABLE = `${TABLE_PREFIX}AW-ZomaReportSchedules`;
 export const ZOMA_REPORT_SCHEDULE_TOOL = 'zoma_report_schedule';
-export const isZomaReportScheduleTool = (name: string) => name === ZOMA_REPORT_SCHEDULE_TOOL;
+/** ENG-3219: advertised read / write halves; the legacy name stays callable (report emails name it) but unlisted. */
+export const ZOMA_REPORT_SCHEDULE_READ_TOOL = 'zoma_report_schedule_read';
+export const ZOMA_REPORT_SCHEDULE_WRITE_TOOL = 'zoma_report_schedule_write';
+export const isZomaReportScheduleTool = (name: string) =>
+  name === ZOMA_REPORT_SCHEDULE_TOOL || name === ZOMA_REPORT_SCHEDULE_READ_TOOL || name === ZOMA_REPORT_SCHEDULE_WRITE_TOOL;
 export const MEASUREMENT_UNSUBSCRIBE_CONTEXT = 'zoma-measurement-report-unsubscribe';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -367,7 +371,22 @@ export function scheduleNoticeText(n: ScheduleNotice): string {
 // ---------------------------------------------------------------------------------------------
 
 const SCHEDULE_ACTIONS = ['GET', 'UPDATE', 'PAUSE', 'RESUME', 'STOP', 'SET_INDUSTRY'] as const;
+const SCHEDULE_WRITE_ACTIONS = SCHEDULE_ACTIONS.filter((a) => a !== 'GET');
 export const isReportScheduleWrite = (args: any) => String(args?.action ?? 'GET').toUpperCase() !== 'GET';
+
+/**
+ * ENG-3219: the read tool runs GET only; the write tool needs an explicit write action (no GET default).
+ * Throws MetaToolkitRefusal otherwise. The legacy name accepts every action, as before.
+ */
+export function assertReportScheduleToolCall(name: string, args: any): void {
+  const action = String(args?.action ?? 'GET').toUpperCase();
+  if (name === ZOMA_REPORT_SCHEDULE_READ_TOOL && action !== 'GET') {
+    throw new MetaToolkitRefusal(`${name} is read-only (GET). To ${action.toLowerCase()} use ${ZOMA_REPORT_SCHEDULE_WRITE_TOOL}.`);
+  }
+  if (name === ZOMA_REPORT_SCHEDULE_WRITE_TOOL && !(SCHEDULE_WRITE_ACTIONS as readonly string[]).includes(String(args?.action ?? '').toUpperCase())) {
+    throw new MetaToolkitRefusal(`${name} needs action ${SCHEDULE_WRITE_ACTIONS.join(', ')}. To read the schedule use ${ZOMA_REPORT_SCHEDULE_READ_TOOL}.`);
+  }
+}
 
 export const ZOMA_REPORT_SCHEDULE_DEFINITION = {
   name: ZOMA_REPORT_SCHEDULE_TOOL,
@@ -384,6 +403,43 @@ export const ZOMA_REPORT_SCHEDULE_DEFINITION = {
       industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: 'SET_INDUSTRY only. The user\'s industry.' },
       account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },
     },
+    additionalProperties: false,
+  },
+};
+
+/** ENG-3219: GET-only half, advertised in place of the legacy tool. */
+export const ZOMA_REPORT_SCHEDULE_READ_DEFINITION = {
+  name: ZOMA_REPORT_SCHEDULE_READ_TOOL,
+  description:
+    'Shows the proactive measurement-report email Zoma sets up when a campaign goes live: each ad account\'s schedule (cadence, next report, status, industry). Read-only. ' +
+    `To change cadence, pause, resume, stop or set the industry use ${ZOMA_REPORT_SCHEDULE_WRITE_TOOL}.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['GET'], description: 'Default GET.' },
+      account_id: { type: 'string', description: 'Meta ad account id; omit to show all of the user\'s schedules.' },
+    },
+    additionalProperties: false,
+  },
+};
+
+/** ENG-3219: write half (UPDATE / PAUSE / RESUME / STOP / SET_INDUSTRY). */
+export const ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION = {
+  name: ZOMA_REPORT_SCHEDULE_WRITE_TOOL,
+  description:
+    'Changes the proactive measurement-report email Zoma sets up when a campaign goes live. ' +
+    'UPDATE sets cadence (weekly, biweekly, monthly). PAUSE and STOP turn it off (STOP also covers future launches until RESUME); RESUME turns it back on. ' +
+    'SET_INDUSTRY sets the user\'s industry, which the report compares CPA against. ' +
+    `Without account_id, a change applies to every schedule the user has. Changes only Zoma's own email, never the ads. To read the schedule use ${ZOMA_REPORT_SCHEDULE_READ_TOOL}.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS] },
+      cadence: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.cadence,
+      industry: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.industry,
+      account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },
+    },
+    required: ['action'],
     additionalProperties: false,
   },
 };

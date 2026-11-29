@@ -81,7 +81,7 @@ describe('surface', () => {
         },
       }),
     } as any);
-    const marketing = manifest.find((d: any) => d.name === 'call_meta_marketing_api');
+    const marketing = manifest.find((d: any) => d.name === 'meta_ads_write'); // ENG-3193: Meta changes are advertised on meta_ads_write
     expect(marketing.inputSchema.properties.action.enum).toEqual(expect.arrayContaining(['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE']));
     expect(marketing.description).toContain('zoma_prepare_upload');
     expect(manifest.map((d: any) => d.name)).toContain('zoma_prepare_upload');

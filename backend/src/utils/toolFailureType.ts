@@ -38,7 +38,8 @@ export const FAILURE_TYPES = [
 
 export type ToolFailureType = (typeof FAILURE_TYPES)[number];
 
-const UNINSTALLED_RE = /not available\b[\s\S]*install the required skill/i;
+// ENG-3215: a switched-off MCP server's tool (excludeFromAgent) is the same catalog gap, not a handler bug.
+const UNINSTALLED_RE = /not available\b[\s\S]*install the required skill|is switched off for the agent in this deployment/i;
 
 // "cannot resend" / "recipient cannot be reached" = LinkedIn platform state (the
 // action was valid, the platform declined it — like "should delay"). "no results

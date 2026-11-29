@@ -35,7 +35,7 @@ describe('Zoma "Use when…" tool descriptions', () => {
 
   it('keeps the write-safety wording on write tools', () => {
     const desc = (n: string) => tools.find((t) => t.name === n).description;
-    for (const n of ['call_meta_marketing_api', 'call_google_ads_api', 'x_ads_write', 'linkedin_ads_write']) {
+    for (const n of ['meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove', 'x_ads_write', 'linkedin_ads_write']) {
       expect(desc(n)).toContain('preview_token');
       expect(desc(n)).toContain('confirm=true');
     }
