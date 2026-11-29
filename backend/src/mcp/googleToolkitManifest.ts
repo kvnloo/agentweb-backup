@@ -16,11 +16,18 @@
  *     same write gate, key scope, read-back and metering.
  * Everything else (other REMOVEs, display ads, campaign assets/criteria, conversions, client_id,
  * override_tracking_check) is refused.
+ *
+ * ENG-3193: call_google_ads_api is advertised as google_ads_read / google_ads_write /
+ * google_ads_remove (zomaSplitAdsTools.ts); the gateway maps each to call_google_ads_api, so the
+ * checks below are unchanged.
  */
 import { googleAdsToolRegistry, GOOGLE_ADS_TOOL_NAMES } from '../emma/googleAdsTools';
 import type { McpToolRegistry } from './server/registry';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { withUseWhen } from './zomaUseWhen';
+import {
+  GOOGLE_ADS_API_TOOL, GOOGLE_ADS_READ_TOOL, GOOGLE_ADS_REMOVE_TOOL, GOOGLE_ADS_WRITE_TOOL, splitAdsToolDefinition,
+} from './zomaSplitAdsTools';
 
 export const GOOGLE_TOOLKIT_TOOL_NAMES = GOOGLE_ADS_TOOL_NAMES;
 export type GoogleToolkitToolName = (typeof GOOGLE_TOOLKIT_TOOL_NAMES)[number];
@@ -77,21 +84,29 @@ const API_ARGS = [
   'logo_assets', 'video_assets', 'asset_group_resource_name',
 ];
 
-const GOOGLE_ADS_API_DESCRIPTION =
-  'Google Ads API for external agents. Reads: LIST of BUDGET, CAMPAIGN, AD_GROUP (campaign_resource_name), KEYWORD/AD (ad_group_resource_name), ' +
+const GOOGLE_PREVIEW_CONFIRM =
+  'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
+  'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
+  'A write is done only when the result says verification CONFIRMED.';
+
+// ENG-3193: call_google_ads_api is advertised as three tools so none mixes reads and writes.
+const GOOGLE_ADS_READ_DESCRIPTION =
+  'Google Ads reads; nothing changes. LIST of BUDGET, CAMPAIGN, AD_GROUP (campaign_resource_name), KEYWORD/AD (ad_group_resource_name), ' +
   'BIDDING_STRATEGY, CONVERSION_ACTION, CAMPAIGN_CONVERSION_GOAL (campaign_id?); LOCATION SEARCH (query). ' +
-  'Guarded writes: BUDGET CREATE (name, amount, explicitly_shared?) / UPDATE (budget_resource_name, amount); ' +
+  `To create or edit use ${GOOGLE_ADS_WRITE_TOOL}; to remove a keyword use ${GOOGLE_ADS_REMOVE_TOOL}. Performance reports: call_google_ads_reporting_api.`;
+
+const GOOGLE_ADS_WRITE_DESCRIPTION =
+  'Google Ads changes. Guarded writes: BUDGET CREATE (name, amount, explicitly_shared?) / UPDATE (budget_resource_name, amount); ' +
   'CAMPAIGN CREATE (name, type SEARCH|PERFORMANCE_MAX, budget_resource_name, bidding_strategy | bidding_strategy_resource_name, location_target_ids?, target_search_network?, target_content_network?) / UPDATE (campaign_resource_name, status | name | target_search_network | target_content_network); ' +
   'Search campaigns are created on Google Search only: search partners (target_search_network) and the Display Network (target_content_network) are off unless set true; without location_target_ids a campaign can serve in every country. ' +
   'AD_GROUP CREATE (name, campaign_resource_name, type SEARCH_STANDARD, cpc_bid?) / UPDATE (ad_group_resource_name, status | name? cpc_bid?). ' +
   'CAMPAIGN/AD_GROUP UPDATE: status is sent alone; a rename, network change or ad-group max CPC change is its own preview showing current vs new (cpc_bid also in micros). ' +
   'CAMPAIGN_CONVERSION_GOAL UPDATE (resource_name from LIST, biddable boolean only): preview shows campaign, category, origin and current/new biddable. ' +
-  'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
-  'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
+  `${GOOGLE_PREVIEW_CONFIRM} ` +
   'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. ' +
   'Budgets are in MAJOR units of the account currency (amount: 50 = $50.00/day); the preview echoes the micros. ' +
   'A shared budget (explicitly_shared) caps every campaign attached to it; the preview names how many. ' +
-  'KEYWORD ADD (ad_group_resource_name, keywords[{text, matchType BROAD|PHRASE|EXACT}]) / UPDATE (criterion_resource_name, status) / REMOVE (criterion_resource_name) / ' +
+  'KEYWORD ADD (ad_group_resource_name, keywords[{text, matchType BROAD|PHRASE|EXACT}]) / UPDATE (criterion_resource_name, status) / ' +
   'ADD_NEGATIVE (keywords, and exactly one of ad_group_resource_name or campaign_resource_name). ' +
   'AD CREATE responsive search ad (ad_group_resource_name, headlines 3-15 of <=30 chars, descriptions 2-4 of <=90 chars, final_url https) / UPDATE (ad_resource_name, and either status alone or any of headlines / descriptions / final_url for a responsive search ad; the preview shows current vs new). ' +
   'Performance Max end to end: ASSET UPLOAD the logo (asset_type LOGO) and images → BUDGET CREATE → CAMPAIGN CREATE type PERFORMANCE_MAX with brand_business_name (<=25 chars) + brand_logo_asset_resource_name → ' +
@@ -99,7 +114,13 @@ const GOOGLE_ADS_API_DESCRIPTION =
   'ASSET_GROUP UPDATE status=ENABLED and CAMPAIGN UPDATE status=ENABLED. ' +
   'ASSET UPLOAD (asset_type IMAGE|LOGO with data = https image URL or zoma_prepare_upload file_url; TEXT with data = the text; VIDEO with data = YouTube video id; name) cannot spend, so it runs without a preview but is still read back. ' +
   'Keywords, ads and asset groups are always created PAUSED; enabling each is its own preview and approval. ' +
-  'A write is done only when the result says verification CONFIRMED. Other REMOVEs, Display campaigns and ads, campaign assets and other conversion writes are not available.';
+  `Read resource names with ${GOOGLE_ADS_READ_TOOL}; remove a keyword with ${GOOGLE_ADS_REMOVE_TOOL}. ` +
+  'Display campaigns and ads, campaign assets and other conversion writes are not available.';
+
+const GOOGLE_ADS_REMOVE_DESCRIPTION =
+  'Google Ads removal: KEYWORD REMOVE (criterion_resource_name from KEYWORD LIST) permanently removes the keyword from its ad group. ' +
+  `To stop a keyword without removing it, use ${GOOGLE_ADS_WRITE_TOOL} KEYWORD UPDATE status=PAUSED. ${GOOGLE_PREVIEW_CONFIRM} ` +
+  'Removing other entities is not available.';
 
 /** Parameter descriptions written for the Zoma surface (the shared Emma ones name actions and tools Zoma does not offer). */
 const ZOMA_PARAM_DESCRIPTIONS: Record<string, string> = {
@@ -140,19 +161,30 @@ function narrowApiDefinition(definition: any): any {
   kept.location_target_ids = { type: 'array', items: { type: 'number' }, description: ZOMA_PARAM_DESCRIPTIONS.location_target_ids };
   kept.confirm = { type: 'boolean', description: 'Writes only. Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' };
   kept.preview_token = { type: 'string', description: 'Writes only. The preview_token returned by the preview the user approved. Single use, 15 minutes; the call must repeat the previewed arguments exactly.' };
-  def.description = GOOGLE_ADS_API_DESCRIPTION;
   def.inputSchema = { ...def.inputSchema, properties: kept, required: ['customer_id', 'entity_type', 'action'] };
   return def;
 }
 
-function narrowDefinition(definition: any): any {
-  if (definition.name === 'call_google_ads_api') return narrowApiDefinition(definition);
+/** Entities the write tool advertises: every guarded or direct write except a REMOVE-only one. */
+const WRITE_ENTITIES = [...new Set([...Object.keys(GOOGLE_GUARDED_WRITES), ...Object.keys(GOOGLE_DIRECT_WRITES)])];
+const REMOVE_ENTITIES = Object.keys(GOOGLE_GUARDED_WRITES).filter((e) => GOOGLE_GUARDED_WRITES[e].includes('REMOVE'));
+
+function narrowDefinition(definition: any): any[] {
+  if (definition.name === GOOGLE_ADS_API_TOOL) {
+    // ENG-3193: advertised as read / write / remove tools; the legacy name still dispatches but is not listed.
+    const base = narrowApiDefinition(definition);
+    return [
+      splitAdsToolDefinition(base, GOOGLE_ADS_READ_TOOL, GOOGLE_ADS_READ_DESCRIPTION, Object.keys(GOOGLE_READ_ACTIONS)),
+      splitAdsToolDefinition(base, GOOGLE_ADS_WRITE_TOOL, GOOGLE_ADS_WRITE_DESCRIPTION, WRITE_ENTITIES),
+      splitAdsToolDefinition(base, GOOGLE_ADS_REMOVE_TOOL, GOOGLE_ADS_REMOVE_DESCRIPTION, REMOVE_ENTITIES),
+    ];
+  }
   const def = JSON.parse(JSON.stringify(definition));
   delete def.inputSchema?.properties?.client_id;
   if (def.inputSchema?.properties?.customer_id) {
     def.inputSchema.properties.customer_id = { ...def.inputSchema.properties.customer_id, description: ZOMA_PARAM_DESCRIPTIONS.customer_id };
   }
-  return def;
+  return [def];
 }
 
 /** Google toolkit tool definitions. Fails loudly when a tool is missing from the registry. */
@@ -161,7 +193,7 @@ export function getGoogleToolkitManifest(registry: McpToolRegistry = googleAdsTo
     const tool = registry.getTool(name);
     if (!tool) throw new Error(`Google Ads toolkit manifest: tool ${name} is not registered`);
     return narrowDefinition(tool.definition);
-  }));
+  }).flat());
 }
 
 /** Throws MetaToolkitRefusal (the toolkit's tool-level refusal) when outside the surface. */
