@@ -17,7 +17,7 @@ export type ParityStatus = 'covered' | 'gap' | 'not_applicable';
 
 export interface ZomaOperation {
   tool: string;
-  /** For multiplexed tools (call_meta_marketing_api, zoma_custom_audiences). */
+  /** For multiplexed tools (meta_ads_read / meta_ads_write, zoma_custom_audiences). */
   action?: string;
   entityType?: string;
 }
@@ -35,14 +35,29 @@ export interface ParityRow {
   reason?: string;
 }
 
-const MMA = 'call_meta_marketing_api';
-const AUD = 'zoma_custom_audiences';
+// ENG-3193: call_meta_marketing_api is advertised as meta_ads_read / meta_ads_write / meta_ads_delete.
+const MREAD = 'meta_ads_read';
+const MWRITE = 'meta_ads_write';
+// ENG-3218: zoma_custom_audiences is advertised as zoma_audiences_read / _write / _delete.
+const AUDR = 'zoma_audiences_read';
+const AUDW = 'zoma_audiences_write';
+const AUDD = 'zoma_audiences_delete';
 
 const covered = (category: string, source: string, metaTool: string, zoma: ZomaOperation): ParityRow =>
   ({ metaTool, category, source, status: 'covered', zoma });
 const gap = (category: string, source: string, metaTool: string, owner = source): ParityRow =>
   ({ metaTool, category, source, status: 'gap', owner });
 const same = (category: string, source: string, name: string): ParityRow => covered(category, source, name, { tool: name });
+const notApplicable = (category: string, source: string, metaTool: string, reason: string): ParityRow =>
+  ({ metaTool, category, source, status: 'not_applicable', reason });
+
+/** ENG-3031: what was checked before a Reporting row was marked not_applicable. */
+const NO_PUBLIC_INSIGHTS_ENDPOINT =
+  'No public Graph endpoint or field: not in the Ad Account reference (fields and edges) or the Ad Account / Campaign / Ad Set Insights references, checked 2026-11-15.';
+
+/** ENG-3056: what was checked before the six pixel rule write rows were marked not_applicable. */
+const NO_PUBLIC_PIXEL_RULE_WRITE =
+  'No public Graph write: the Ads Pixel event_rules and extractors edge references each state that creating, updating and deleting cannot be performed on the endpoint, the Ad Pixel reference lists no other rule edge, and the rule nodes (CalibratorExistingRule, SignalsIWLExtractor) have no reference page, checked 2026-11-16.';
 
 const EDITS = 'Campaign management';
 const AUDS = 'Audiences';
@@ -56,38 +71,46 @@ const DIA = 'Diagnostics & help';
 
 export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   // ENG-2913 — base discovery/lifecycle names are part of the official inventory.
-  // Keep conservative gaps until each complete operation contract is proven.
-  gap(EDITS, 'ENG-2913', 'ads_get_ad_accounts'),
-  gap(EDITS, 'ENG-2913', 'ads_create_campaign'),
-  gap(EDITS, 'ENG-2913', 'ads_create_ad_set'),
-  gap(EDITS, 'ENG-2913', 'ads_create_ad'),
-  gap(EDITS, 'ENG-2913', 'ads_activate_entity'),
-  covered(EDITS, 'ENG-2913', 'ads_update_entity', { tool: MMA, action: 'UPDATE' }),
-  gap(EDITS, 'ENG-2913', 'ads_get_field_context'),
-  covered(EDITS, 'ENG-2913', 'ads_get_ad_preview', { tool: MMA, action: 'PREVIEW', entityType: 'AD' }),
+  // ENG-3034: create and activate are the guarded meta_ads_write writes
+  // (always created PAUSED; status=ACTIVE is its own preview and approval), proven
+  // per entity in eng3034.campaignManagementParity.test.ts. The two read rows are
+  // still gaps, owned by ENG-3040.
+  gap(EDITS, 'ENG-2913', 'ads_get_ad_accounts', 'ENG-3040'),
+  covered(EDITS, 'ENG-2913', 'ads_create_campaign', { tool: MWRITE, action: 'CREATE', entityType: 'CAMPAIGN' }),
+  covered(EDITS, 'ENG-2913', 'ads_create_ad_set', { tool: MWRITE, action: 'CREATE', entityType: 'AD_SET' }),
+  covered(EDITS, 'ENG-2913', 'ads_create_ad', { tool: MWRITE, action: 'CREATE', entityType: 'AD' }),
+  covered(EDITS, 'ENG-2913', 'ads_activate_entity', { tool: MWRITE, action: 'UPDATE' }),
+  covered(EDITS, 'ENG-2913', 'ads_update_entity', { tool: MWRITE, action: 'UPDATE' }),
+  gap(EDITS, 'ENG-2913', 'ads_get_field_context', 'ENG-3040'),
+  covered(EDITS, 'ENG-2913', 'ads_get_ad_preview', { tool: MREAD, action: 'PREVIEW', entityType: 'AD' }),
 
   // ENG-2914
-  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUD, action: 'LIST' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUD, action: 'GET' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUD, action: 'LIST_AD_SETS' }),
-  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUD, action: 'CREATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUD, action: 'UPDATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUD, action: 'ADD_USERS' }),
-  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUD, action: 'DELETE' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUDR, action: 'LIST' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUDR, action: 'GET' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUDR, action: 'LIST_AD_SETS' }),
+  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUDW, action: 'CREATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUDW, action: 'UPDATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUDW, action: 'ADD_USERS' }),
+  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUDD, action: 'DELETE' }),
 
   // ENG-2915
-  covered(CRE, 'ENG-2915', 'ads_create_creative', { tool: MMA, action: 'CREATE', entityType: 'AD_CREATIVE' }),
-  covered(CRE, 'ENG-2915', 'ads_get_creatives', { tool: MMA, action: 'LIST', entityType: 'AD_CREATIVE' }),
-  covered(CRE, 'ENG-2915', 'ads_get_creative_ads', { tool: MMA, action: 'LIST', entityType: 'AD' }),
+  covered(CRE, 'ENG-2915', 'ads_create_creative', { tool: MWRITE, action: 'CREATE', entityType: 'AD_CREATIVE' }),
+  covered(CRE, 'ENG-2915', 'ads_get_creatives', { tool: MREAD, action: 'LIST', entityType: 'AD_CREATIVE' }),
+  covered(CRE, 'ENG-2915', 'ads_get_creative_ads', { tool: MREAD, action: 'LIST', entityType: 'AD' }),
   gap(CRE, 'ENG-2915', 'ads_get_ad_images'),
   gap(CRE, 'ENG-2915', 'ads_get_ad_videos'),
 
   // ENG-2916
   gap(REP, 'ENG-2916', 'ads_get_opportunity_score'),
-  gap(REP, 'ENG-2916', 'ads_insights_advertiser_context'),
-  gap(REP, 'ENG-2916', 'ads_insights_anomaly_signal'),
-  gap(REP, 'ENG-2916', 'ads_insights_auction_ranking_benchmarks'),
-  gap(REP, 'ENG-2916', 'ads_insights_industry_benchmark'),
+  // ENG-3031: these three are computed inside Meta's own MCP server. No public Marketing API
+  // endpoint or field was found for them, and a substitute score of our own is out of scope.
+  notApplicable(REP, 'ENG-3031', 'ads_insights_advertiser_context', NO_PUBLIC_INSIGHTS_ENDPOINT),
+  notApplicable(REP, 'ENG-3031', 'ads_insights_anomaly_signal', NO_PUBLIC_INSIGHTS_ENDPOINT),
+  // ENG-3031: Meta's public auction comparison is the three ad relevance diagnostics, which
+  // call_meta_ads_insights_api already accepts as fields (quality_ranking,
+  // engagement_rate_ranking, conversion_rate_ranking). eng3031 test pins that.
+  covered(REP, 'ENG-3031', 'ads_insights_auction_ranking_benchmarks', { tool: 'call_meta_ads_insights_api' }),
+  notApplicable(REP, 'ENG-3031', 'ads_insights_industry_benchmark', NO_PUBLIC_INSIGHTS_ENDPOINT),
   covered(REP, 'ENG-2916', 'ads_insights_performance_trend', { tool: 'call_meta_ads_insights_api' }),
   gap(REP, 'ENG-2916', 'ads_get_ad_entities'),
 
@@ -95,15 +118,15 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(SIG, 'ENG-2917', 'ads_get_datasets'),
   same(SIG, 'ENG-2917', 'ads_get_dataset_details'),
   same(SIG, 'ENG-2917', 'ads_get_dataset_stats'),
-  covered(SIG, 'ENG-2917', 'ads_get_dataset_quality', { tool: MMA, action: 'GET_MATCH_QUALITY', entityType: 'DATASET' }),
+  covered(SIG, 'ENG-2917', 'ads_get_dataset_quality', { tool: MREAD, action: 'GET_MATCH_QUALITY', entityType: 'DATASET' }),
   same(SIG, 'ENG-2917', 'ads_pixel_event_read'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_event_create'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_event_update'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_event_delete'),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_create', NO_PUBLIC_PIXEL_RULE_WRITE),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_update', NO_PUBLIC_PIXEL_RULE_WRITE),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_delete', NO_PUBLIC_PIXEL_RULE_WRITE),
   gap(SIG, 'ENG-2917', 'ads_pixel_parameter_read'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_parameter_create'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_parameter_update'),
-  gap(SIG, 'ENG-2917', 'ads_pixel_parameter_delete'),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_create', NO_PUBLIC_PIXEL_RULE_WRITE),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_update', NO_PUBLIC_PIXEL_RULE_WRITE),
+  notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_delete', NO_PUBLIC_PIXEL_RULE_WRITE),
   same(SIG, 'ENG-2917', 'ads_get_customconversions'),
 
   // ENG-2918 (canonical official Meta tool names)
@@ -154,7 +177,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(PG, 'ENG-2920', 'ads_get_user_pages'),
   same(PG, 'ENG-2920', 'ads_get_ig_accounts'),
   same(PG, 'ENG-2920', 'ads_get_ig_media'),
-  gap(PG, 'ENG-2920', 'ads_boost_ig_post'),
+  same(PG, 'ENG-3033', 'ads_boost_ig_post'),
   same(PG, 'ENG-2920', 'ads_library_search'),
 
   // ENG-2921

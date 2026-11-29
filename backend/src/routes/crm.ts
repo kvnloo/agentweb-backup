@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import { crmDb, taskDb, subscriberDb, userDb, orgDb } from '../services/db';
@@ -2845,6 +2846,9 @@ router.get('/lists/:listId/leads/:leadId', async (req: Request, res: Response) =
   }
 });
 
+/** Most lead ids one bulk contact-status request may name (ENG-2840; the portal sends at most one page of 200). */
+const BULK_CONTACT_STATUS_MAX_LEADS = 500;
+
 /**
  * @route PUT /api/crm/lists/:listId/leads/bulk-contact-status
  * @desc Bulk update contact status for multiple leads
@@ -2865,6 +2869,13 @@ router.put('/lists/:listId/leads/bulk-contact-status', async (req: Request, res:
 
     if (!Array.isArray(leadIds) || leadIds.length === 0) {
       return res.status(400).json({ message: 'leadIds array is required and must not be empty' });
+    }
+    // ENG-2840: bounded (the portal sends at most one page, 200 leads), and every id must be a plain string.
+    if (leadIds.length > BULK_CONTACT_STATUS_MAX_LEADS) {
+      return res.status(400).json({ message: `At most ${BULK_CONTACT_STATUS_MAX_LEADS} leads per request` });
+    }
+    if (!leadIds.every((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 128)) {
+      return res.status(400).json({ message: 'leadIds must be lead ids' });
     }
 
     const validStatuses = ['active', 'do-not-contact', 'unsubscribed'];
@@ -2892,6 +2903,13 @@ router.put('/lists/:listId/leads/bulk-contact-status', async (req: Request, res:
 
     for (const leadId of leadIds) {
       try {
+        // ENG-2840: `updateLead` is an upsert, so an id that is not in this list would CREATE a stub lead holding only these fields. A
+        // missing lead is counted as failed, never created (Emma's own bulk status tool already does this).
+        const existing = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
+        if (!existing) {
+          failed++;
+          continue;
+        }
         const updates: any = {
           contactStatus,
           contactStatusUpdatedAt: now,
@@ -2986,6 +3004,27 @@ router.delete('/lists/:listId/leads/bulk-delete', async (req: Request, res: Resp
  * @access Private
  */
 // ENG-2157: registered for PATCH as well - the customer portal's deal editor (DealSection) has always sent PATCH here, which 404'd, so deal edits were lost on reload.
+/**
+ * ENG-2840 (W2-7): an optional note for the `status.changed` event this route writes when the status really changes (the MCP tool
+ * `manage_leads update` sends it as `status_note`). It is taken out of the body before anything else reads it, so it is never stored on
+ * the lead itself (the lead's own `notes` field is a different thing). Text, 1 to 500 characters after trimming, no control characters
+ * other than line breaks and tabs.
+ */
+function takeStatusNote(body: any): { note?: string; error?: string } {
+  if (!body || typeof body !== 'object' || !('statusNote' in body)) return {};
+  const raw = body.statusNote;
+  delete body.statusNote;
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== 'string') return { error: 'statusNote must be text' };
+  const note = raw.trim();
+  // Checked on the text as sent: trim() would remove some control characters from the ends and hide them.
+  if (note === '' || note.length > STATUS_NOTE_MAX_CHARS || /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(raw)) {
+    return { error: `statusNote must be 1 to ${STATUS_NOTE_MAX_CHARS} characters with no control characters` };
+  }
+  if (body.status === undefined) return { error: 'statusNote goes with a status change: send status too' };
+  return { note };
+}
+
 const updateLeadHandler = async (req: Request, res: Response) => {
   try {
     const authReq = req as AuthenticatedRequest;
@@ -3006,6 +3045,10 @@ const updateLeadHandler = async (req: Request, res: Response) => {
     if (!(await canDestructiveCrmList(userId, list))) {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
+
+    const statusNote = takeStatusNote(req.body);
+    if (statusNote.error) return res.status(400).json({ message: statusNote.error });
+    let statusNoteRecorded = false;
 
     // ENG-2157: server-owned keys (sync ids, attribution, auto-send marker, write flags). Default mode only reports them.
     updates = guardLeadPutBody(req.body, { channel: leadWriteChannel(req), userId }).body;
@@ -3088,9 +3131,11 @@ const updateLeadHandler = async (req: Request, res: Response) => {
             to: updates.status,
             dealValue: updates.dealValue ?? existingLead.dealValue ?? null,
             dealCurrency: updates.dealCurrency ?? existingLead.dealCurrency ?? 'USD',
+            ...(statusNote.note !== undefined ? { notes: statusNote.note } : {}),
           },
           createdAt: new Date().toISOString(),
         });
+        statusNoteRecorded = statusNote.note !== undefined;
       }
     }
 
@@ -3115,7 +3160,8 @@ const updateLeadHandler = async (req: Request, res: Response) => {
       void validateLeadEmailInBackground(listId, leadId, updates.email, userId);
     }
 
-    res.json(sanitizeLeadForResponse(updatedLead, userId));
+    const answer = sanitizeLeadForResponse(updatedLead, userId);
+    res.json(statusNote.note !== undefined ? { ...answer, statusNoteRecorded } : answer);
   } catch (error: any) {
     console.error('Error updating lead:', error);
     res.status(500).json({ message: error.message || 'Failed to update lead' });
@@ -7231,6 +7277,35 @@ router.post('/lists/:listId/group-email/prepare', async (req: Request, res: Resp
   }
 });
 
+// ENG-3076: builds one recipient's group email (variables, signed unsubscribe link + footer,
+// RFC 8058 one-click headers). Both send paths in group-email/send call this.
+// Signed URL — see backend/src/utils/unsubscribeUrl.ts. Verifier in routes/crmPublic.ts
+// accepts the legacy unsigned form as a fallback for emails sent before signing.
+export function buildGroupEmailRecipientMessage(
+  lead: any,
+  opts: {
+    listId: string;
+    subject: string;
+    html: string;
+    textContent?: string;
+    unsubscribeFooterHtml?: string;
+    customerFrontendUrl: string;
+    backendPublicUrl: string;
+  },
+): { to: string; subject: string; html: string; text?: string; headers: Record<string, string> } {
+  const ids = { listId: opts.listId, leadId: lead.leadId, email: lead.email };
+  const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: opts.customerFrontendUrl, ...ids });
+  const html = injectUnsubscribeUrl(substituteVariables(opts.html, lead), unsubscribeUrl, opts.unsubscribeFooterHtml);
+  const oneClickUrl = signOneClickUnsubscribeUrl({ baseUrl: opts.backendPublicUrl, ...ids });
+  return {
+    to: lead.email,
+    subject: substituteVariables(opts.subject, lead),
+    html,
+    text: opts.textContent ? substituteVariables(opts.textContent, lead) : undefined,
+    headers: listUnsubscribeHeaders(oneClickUrl),
+  };
+}
+
 // ENG-2929: mailbox sends above this many leads run in the background (see group-email/send).
 const MAILBOX_SYNC_LEAD_LIMIT = 50;
 // A background run that hasn't written progress for this long is presumed dead (instance
@@ -7515,6 +7590,18 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
 
     const CUSTOMER_FRONTEND_URL = process.env.CUSTOMER_FRONTEND_URL || 'https://app.agentweb.pro';
     const BACKEND_PUBLIC_URL = process.env.BACKEND_URL || 'https://api.agentweb.pro';
+    // ENG-3076: one builder for both the background mailbox run and the in-request loop,
+    // so a recipient's unsubscribe link and headers never depend on list size or sender type.
+    const buildRecipientMessage = (lead: any) =>
+      buildGroupEmailRecipientMessage(lead, {
+        listId,
+        subject,
+        html: sendHtml,
+        textContent,
+        unsubscribeFooterHtml,
+        customerFrontendUrl: CUSTOMER_FRONTEND_URL,
+        backendPublicUrl: BACKEND_PUBLIC_URL,
+      });
 
     // ENG-266 Part 3 / ENG-2929: a mailbox send (Gmail/Graph) budgets ~600ms/send, so more
     // than MAILBOX_SYNC_LEAD_LIMIT leads would outlive the 60s ALB timeout inside one request.
@@ -7551,19 +7638,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         unsubscribeFooterHtml,
         socketId,
         leads: eligibleLeads,
-        buildMessage: (lead: any) => {
-          let personalizedHtml = substituteVariables(sendHtml, lead);
-          const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: CUSTOMER_FRONTEND_URL, listId, leadId: lead.leadId, email: lead.email });
-          personalizedHtml = injectUnsubscribeUrl(personalizedHtml, unsubscribeUrl, unsubscribeFooterHtml);
-          const oneClickUrl = signOneClickUnsubscribeUrl({ baseUrl: BACKEND_PUBLIC_URL, listId, leadId: lead.leadId, email: lead.email });
-          return {
-            to: lead.email,
-            subject: substituteVariables(subject, lead),
-            html: personalizedHtml,
-            text: textContent ? substituteVariables(textContent, lead) : undefined,
-            headers: listUnsubscribeHeaders(oneClickUrl),
-          };
-        },
+        buildMessage: buildRecipientMessage,
       });
       if (!started.ok) {
         return res.status(409).json({ message: started.message, code: 'GROUP_EMAIL_ALREADY_SENDING' });
@@ -7603,37 +7678,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     for (let i = 0; i < eligibleLeads.length; i++) {
       const lead = eligibleLeads[i];
       try {
-        // Substitute variables in subject and content
-        const personalizedSubject = substituteVariables(subject, lead);
-        let personalizedHtml = substituteVariables(sendHtml, lead);
-        const personalizedText = textContent ? substituteVariables(textContent, lead) : undefined;
-
-        // Inject unsubscribe URL — updates existing link or appends footer if none found
-        // Signed URL — see backend/src/utils/unsubscribeUrl.ts. Verifier in
-        // routes/crmPublic.ts accepts the legacy unsigned form as a fallback
-        // for emails sent before this change.
-        const unsubscribeUrl = signUnsubscribeUrl({
-          baseUrl: CUSTOMER_FRONTEND_URL,
-          listId,
-          leadId: lead.leadId,
-          email: lead.email,
-        });
-        personalizedHtml = injectUnsubscribeUrl(personalizedHtml, unsubscribeUrl, unsubscribeFooterHtml);
-        // ENG-2367: RFC 8058 one-click header, same signature, backend POST target.
-        const oneClickUrl = signOneClickUnsubscribeUrl({
-          baseUrl: BACKEND_PUBLIC_URL,
-          listId,
-          leadId: lead.leadId,
-          email: lead.email,
-        });
-
-        await sendAsSender(userId, sender, {
-          to: lead.email,
-          subject: personalizedSubject,
-          html: personalizedHtml,
-          text: personalizedText,
-          headers: listUnsubscribeHeaders(oneClickUrl),
-        });
+        await sendAsSender(userId, sender, buildRecipientMessage(lead));
         sent++;
       } catch (err: any) {
         if (err instanceof SenderDailyLimitExceededError) {

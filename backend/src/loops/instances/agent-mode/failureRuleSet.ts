@@ -27,7 +27,7 @@ import type {
 } from '../../core/types';
 import { asMutationId } from '../../core/types';
 import { redactSensitive } from '../../../mcp/client/mcpToolTelemetry';
-import { EVT_RUN_VERDICT, EVT_TOOL_FAILED, EVT_TOOL_INVOKED } from './eventTypes';
+import { EVT_RUN_STARTED, EVT_RUN_VERDICT, EVT_TOOL_FAILED, EVT_TOOL_INVOKED } from './eventTypes';
 
 export interface AgentFailureProposalPayload {
   toolName: string;
@@ -46,6 +46,13 @@ export interface AgentFailureProposalPayload {
    * for this failure class, so a filed issue links straight to evidence.
    */
   sampleTraces?: string[];
+  /**
+   * ENG-3088: when each failure in this class happened (ISO, oldest first), so
+   * intake can tell a window that merely still contains old failures from one
+   * with a failure newer than the last thing posted on the issue. Set as a
+   * non-enumerable property, so it is never serialised or stored.
+   */
+  failureTimes?: string[];
   directive: string;
 }
 
@@ -74,6 +81,26 @@ export interface AgentFailureRuleSetOptions {
    * mismatch is reviewed inline by the guard's own visible correction; a
    * second one in the same window is a pattern worth a fix spec. */
   minClaimMismatches?: number;
+  /**
+   * ENG-3152/3154: user ids whose runs are verification traffic (post-merge probes of a new guard, run as a dedicated account).
+   * Those probes deliberately trip refusals, so their runs are left out of every cluster (failures AND the denominator).
+   * Default: the built-in QA account plus any ids in the comma-separated `AGENT_LOOP_SYNTHETIC_USER_IDS` env var (optional).
+   * Matched on the `userId` dimension of each run's `agent_run_started` event, so it also applies to events already stored
+   * and needs no new field on tool events or users.
+   */
+  syntheticUserIds?: readonly string[];
+}
+
+/**
+ * The dedicated QA account (`qa-user@agentweb.pro`), the default login of the verify scripts. Built in because the prod backend
+ * environment is at the Elastic Beanstalk 4096-character variable limit, so a new variable cannot be added there (ENG-3152).
+ * It is an identifier, not a secret. Do NOT add a person's own account here: their real runs would then drop out of every cluster.
+ */
+export const QA_VERIFIER_USER_ID = '1ad42ce1-00a3-4805-bf62-12eac2f7b856';
+
+function syntheticUserIdsFromEnv(): string[] {
+  const extra = (process.env.AGENT_LOOP_SYNTHETIC_USER_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
+  return [QA_VERIFIER_USER_ID, ...extra];
 }
 
 interface ToolStats {
@@ -85,6 +112,8 @@ interface ToolStats {
   errorClassesByType: Map<string, Map<string, number>>;
   /** ENG-589: up to MAX_SAMPLE_TRACES distinct trace refs per failure class. */
   tracesByType: Map<string, string[]>;
+  /** ENG-3088: event time (ms) of every failure per failure class. */
+  timesByType: Map<string, number[]>;
 }
 
 const MAX_SAMPLE_TRACES = 3;
@@ -107,8 +136,22 @@ export const NON_DISPATCHABLE_FAILURE_TYPES = new Set(['by_design', 'model_unins
  */
 const NEVER_CONNECTED_RE = /\bno\s+[\w .\-/]{1,40}?\s+accounts?\s+(?:is\s+|are\s+)?connected\b/i;
 
+/**
+ * ENG-3037: the same precondition in its other wording, "<X> not connected.
+ * Connect ..." / "<X> account not connected. Please connect ...". This is an
+ * allow-list of the integrations whose throw site was read and fires only when
+ * no connected-account row exists (googleDriveAccess, hubspotService,
+ * gmailService, outlookService, attioService) — not a general "not connected"
+ * pattern. Deliberately left as `config`, because a connected account can
+ * produce them: LinkedIn Ads (adsApis also throws it for a row with no
+ * access_token), bare "ClickUp/Foreplay not connected" (returned when a stored
+ * token fails to decrypt), and any message naming one specific account.
+ */
+const NOT_CONNECTED_PRECONDITION_RE =
+  /\bGoogle Drive not connected\. Connect Google Drive in Settings\b|\b(?:Gmail|Outlook|HubSpot|Attio) account not connected\. Please connect\b/i;
+
 export function isNeverConnectedMessage(message: string): boolean {
-  return NEVER_CONNECTED_RE.test(message);
+  return NEVER_CONNECTED_RE.test(message) || NOT_CONNECTED_PRECONDITION_RE.test(message);
 }
 
 /**
@@ -161,11 +204,13 @@ export class AgentFailureRuleSet
   private readonly minFailures: number;
   private readonly minFailureRate: number;
   private readonly minClaimMismatches: number;
+  private readonly syntheticUserIds: ReadonlySet<string>;
 
   constructor(options: AgentFailureRuleSetOptions = {}) {
     this.minFailures = options.minFailures ?? 3;
     this.minFailureRate = options.minFailureRate ?? 0.2;
     this.minClaimMismatches = options.minClaimMismatches ?? 2;
+    this.syntheticUserIds = new Set(options.syntheticUserIds ?? syntheticUserIdsFromEnv());
   }
 
   async evaluate(
@@ -174,6 +219,17 @@ export class AgentFailureRuleSet
   ): Promise<MutationProposal<AgentFailureProposalPayload | AgentClaimMismatchProposalPayload>[]> {
     const byTool = new Map<string, ToolStats>();
     const claimMismatchSessions: string[] = [];
+
+    // Runs started by a verification account. Collected first, because a run's started event is not guaranteed to sort
+    // ahead of its tool events.
+    const syntheticRuns = new Set<string>();
+    if (this.syntheticUserIds.size > 0) {
+      for (const e of events) {
+        if (e.eventType !== EVT_RUN_STARTED) continue;
+        const uid = strDim(e.dimensions?.userId);
+        if (uid && this.syntheticUserIds.has(uid)) syntheticRuns.add(String(e.subjectId));
+      }
+    }
 
     for (const e of events) {
       if (e.eventType === EVT_RUN_VERDICT) {
@@ -184,6 +240,7 @@ export class AgentFailureRuleSet
         continue;
       }
       if (e.eventType !== EVT_TOOL_INVOKED && e.eventType !== EVT_TOOL_FAILED) continue;
+      if (syntheticRuns.has(String(e.subjectId))) continue;
       const toolName = strDim(e.dimensions?.toolName);
       if (!toolName) continue; // can't attribute a fix without a tool name
 
@@ -194,6 +251,7 @@ export class AgentFailureRuleSet
         messagesByType: new Map<string, string>(),
         errorClassesByType: new Map<string, Map<string, number>>(),
         tracesByType: new Map<string, string[]>(),
+        timesByType: new Map<string, number[]>(),
       };
       if (e.eventType === EVT_TOOL_INVOKED) {
         stats.invocations++;
@@ -215,6 +273,12 @@ export class AgentFailureRuleSet
         const ref = `run ${String(e.subjectId)}${sid ? ` (session ${sid})` : ''}`;
         if (traces.length < MAX_SAMPLE_TRACES && !traces.includes(ref)) traces.push(ref);
         stats.tracesByType.set(ft, traces);
+        const at = e.ts instanceof Date ? e.ts.getTime() : NaN;
+        if (Number.isFinite(at)) {
+          const times = stats.timesByType.get(ft) ?? [];
+          times.push(at);
+          stats.timesByType.set(ft, times);
+        }
       }
       byTool.set(toolName, stats);
     }
@@ -310,6 +374,15 @@ export class AgentFailureRuleSet
             failureRatePct: Math.round(failureRate * 100),
             topErrorClass,
           },
+        });
+        // ENG-3088: run-scoped input for intake only. Non-enumerable on purpose: the proposal is
+        // JSON-serialised into the learning store and the fix spec, and this must not become a
+        // stored field there.
+        Object.defineProperty(proposals[proposals.length - 1].payload, 'failureTimes', {
+          value: [...(stats.timesByType.get(failureType) ?? [])]
+            .sort((x, y) => x - y)
+            .map((ms) => new Date(ms).toISOString()),
+          enumerable: false,
         });
       }
     }

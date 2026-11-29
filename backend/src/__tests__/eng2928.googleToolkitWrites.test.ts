@@ -504,10 +504,13 @@ describe('ENG-2928 surface, scopes and metering', () => {
   });
 
   it('the advertised schema lists the new entities, actions and inputs (still no micros or override inputs)', () => {
-    const api = getGoogleToolkitManifest()[0];
+    // ENG-3193: changes are on google_ads_write, KEYWORD REMOVE on google_ads_remove.
+    const manifest = getGoogleToolkitManifest();
+    const api = manifest.find((t: any) => t.name === 'google_ads_write');
     const props = api.inputSchema.properties;
     expect(props.entity_type.enum).toEqual(expect.arrayContaining(['KEYWORD', 'AD', 'ASSET', 'ASSET_GROUP']));
-    expect(props.action.enum).toEqual(expect.arrayContaining(['ADD', 'ADD_NEGATIVE', 'REMOVE', 'UPLOAD']));
+    expect(props.action.enum).toEqual(expect.arrayContaining(['ADD', 'ADD_NEGATIVE', 'UPLOAD']));
+    expect(manifest.find((t: any) => t.name === 'google_ads_remove').inputSchema.properties.action.enum).toEqual(['REMOVE']);
     for (const k of ['keywords', 'criterion_resource_name', 'headlines', 'descriptions', 'final_url', 'long_headlines', 'square_image_assets', 'landscape_image_assets', 'asset_type', 'data', 'brand_business_name', 'brand_logo_asset_resource_name', 'asset_group_resource_name']) {
       expect(props[k]).toBeDefined();
     }
@@ -531,11 +534,11 @@ describe('ENG-2928 surface, scopes and metering', () => {
     } as unknown as MetaToolkitGatewayDeps & Record<string, jest.Mock>;
   }
 
-  const prev = process.env.ZOMA_GOOGLE_ADS_ENABLED;
-  beforeEach(() => { process.env.ZOMA_GOOGLE_ADS_ENABLED = 'true'; });
+  const prev = process.env.ZOMA_GOOGLE_ENABLED;
+  beforeEach(() => { process.env.ZOMA_GOOGLE_ENABLED = 'true'; });
   afterAll(() => {
-    if (prev === undefined) delete process.env.ZOMA_GOOGLE_ADS_ENABLED;
-    else process.env.ZOMA_GOOGLE_ADS_ENABLED = prev;
+    if (prev === undefined) delete process.env.ZOMA_GOOGLE_ENABLED;
+    else process.env.ZOMA_GOOGLE_ENABLED = prev;
   });
 
   it.each([

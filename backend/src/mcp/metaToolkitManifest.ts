@@ -16,33 +16,50 @@
 import { SIGNAL_READ_DEFINITIONS } from './metaToolkitSignals';
 import { metaToolRegistry } from '../emma/metaTools';
 import type { McpToolRegistry } from './server/registry';
-import { isZomaTool, ZOMA_TOOL_DEFINITIONS } from './zomaToolDefinitions';
+import { isZomaTool, zomaToolDefinitions } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { GUARDED_WRITE_ACTIONS, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
+import { GUARDED_WRITE_ACTIONS, GUARDED_WRITE_ENTITIES, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { isMetaHealthTool, META_HEALTH_TOOL_DEFINITIONS } from './metaToolkitHealth';
 import { isMetaCatalogTool, META_CATALOG_TOOL_DEFINITIONS } from './metaToolkitCatalogs';
 import { isMetaCatalogFeedTool, META_CATALOG_FEED_TOOL_DEFINITIONS } from './metaToolkitCatalogFeeds';
 import { isMetaEventSourceTool, META_EVENT_SOURCE_TOOL_DEFINITIONS } from './metaToolkitEventSources';
 import { isMetaCatalogWriteTool, META_CATALOG_WRITE_TOOL_DEFINITIONS } from './metaToolkitCatalogWrites';
 import { isMetaPagesTool, META_PAGES_TOOL_DEFINITIONS } from './metaToolkitPages';
+import { isMetaBoostTool, META_BOOST_TOOL_DEFINITIONS } from './metaToolkitBoost';
 import { EXPERIMENT_READ_DEFINITIONS } from './metaToolkitExperiments';
 import { isMetaExperimentWriteTool, META_EXPERIMENT_WRITE_TOOL_DEFINITIONS } from './metaToolkitExperimentWrites';
 import { DIAGNOSTICS_READ_DEFINITIONS } from './metaToolkitDiagnostics';
 import { HELP_ARTICLE_DEFINITION } from './metaToolkitHelp';
+import { isZomaAdsReportTool, ZOMA_ADS_REPORT_DEFINITION } from './zomaAdsReport';
+import { isZomaIndustryBenchmarkTool } from './zomaIndustryBenchmark';
+import { measurementReportsEnabled, ZOMA_MEASUREMENT_REPORT_DEFINITION } from './zomaMeasurementReport';
+import { ZOMA_REPORT_SCHEDULE_READ_DEFINITION, ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION } from './zomaReportSchedule';
+import { withUseWhen } from './zomaUseWhen';
+import {
+  AUDIENCES_DELETE_TOOL, AUDIENCES_READ_TOOL, AUDIENCES_WRITE_TOOL, CUSTOM_AUDIENCES_TOOL,
+  META_ADS_DELETE_TOOL, META_ADS_READ_TOOL, META_ADS_WRITE_TOOL, META_MARKETING_API_TOOL, splitAdsToolDefinition,
+} from './zomaSplitAdsTools';
 
 export const CREATIVE_UPLOAD_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] as const;
 
-const META_MARKETING_API_DESCRIPTION =
-  'Meta Marketing API for external agents. Reads: LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY. ' +
-  'Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
-  'ARCHIVE (stops delivery, keeps history), DELETE (irreversible) and COPY (params.deep_copy for CAMPAIGN/AD_SET, ' +
-  'params.campaign_id = destination campaign for an AD_SET copy, params.adset_id = destination ad set for an AD copy; copies are created PAUSED). ' +
-  'ARCHIVE/DELETE are refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first. ' +
+const PREVIEW_CONFIRM =
   'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
+  'A write is done only when the result says verification CONFIRMED.';
+
+// ENG-3193: call_meta_marketing_api is advertised as three tools so none mixes reads and writes.
+const META_ADS_READ_DESCRIPTION =
+  'Meta (Facebook / Instagram) Marketing API reads; nothing changes. LIST, GET, PREVIEW (AD: the rendered ad preview), SEARCH and GET_MATCH_QUALITY, ' +
+  'with entity_type selecting what is read. Use PAGE LIST for page_id. ' +
+  `To create, edit, copy or upload use ${META_ADS_WRITE_TOOL}; to archive or delete use ${META_ADS_DELETE_TOOL}. ` +
+  'For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_audiences_read / zoma_audiences_write / zoma_audiences_delete.';
+
+const META_ADS_WRITE_DESCRIPTION =
+  'Meta (Facebook / Instagram) Marketing API changes. Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
+  'and COPY (params.deep_copy for CAMPAIGN/AD_SET, params.campaign_id = destination campaign for an AD_SET copy, params.adset_id = destination ad set for an AD copy; copies are created PAUSED). ' +
+  `${PREVIEW_CONFIRM} ` +
   'New campaigns, ad sets and ads are always created PAUSED; activating (status=ACTIVE) is its own separate preview and approval. ' +
   'Budgets are in MAJOR units of the ad account currency (e.g. 50 = $50.00); the preview echoes the converted amount. ' +
-  'A write is done only when the result says verification CONFIRMED. ' +
   'CREATIVES (no preview needed, they cannot spend until an ad uses them): AD_CREATIVE UPLOAD_IMAGE (params.image_url) → image_hash; ' +
   'AD_CREATIVE UPLOAD_VIDEO (params.video_url: any public https URL of the video FILE, e.g. a UGC .mp4 link, max 1 GB) → video_id + thumbnail_url, waits for Meta processing (re-check with params.video_id); ' +
   'AD_CREATIVE CREATE (name, page_id, body, title, link_url, call_to_action_type + image_hash | image_url | video_id [Meta thumbnail used if none given]) → creative_id; ' +
@@ -50,7 +67,12 @@ const META_MARKETING_API_DESCRIPTION =
   'or MULTI-VARIANT (Advantage+): headlines[] / bodies[] / descriptions[] (up to 5 each) + image_hashes[] / video_ids[] (up to 10 each) + link_url → one creative Meta optimizes; ' +
   'AD_CREATIVE BULK_CREATE (params.items: up to 10 creatives, each with its media and optional overrides; other params are shared; items may use video_url) → per-item results, partial success reported; ' +
   'then AD CREATE with params.creative_id (guarded preview, created PAUSED). For a file on the user\'s computer call zoma_prepare_upload first. ' +
-  'Use PAGE LIST for page_id. For custom audiences, lookalikes, customer lists and excluding existing customers use zoma_custom_audiences.';
+  `Read ids with ${META_ADS_READ_TOOL} (PAGE LIST for page_id). To archive or delete use ${META_ADS_DELETE_TOOL}.`;
+
+const META_ADS_DELETE_DESCRIPTION =
+  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (stops delivery, keeps history) or DELETE (irreversible) of a CAMPAIGN, AD_SET or AD. ' +
+  'Refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first ' +
+  `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). ${PREVIEW_CONFIRM}`;
 
 export const META_TOOLKIT_V1_TOOL_NAMES = [
   'list_meta_ads_campaigns',
@@ -78,8 +100,7 @@ function narrowDefinition(definition: any): any {
   if (props) {
     // client_id is admin-only cross-client access: internal only (§4).
     delete props.client_id;
-    if (def.name === 'call_meta_marketing_api') {
-      def.description = META_MARKETING_API_DESCRIPTION;
+    if (def.name === META_MARKETING_API_TOOL) {
       if (props.action?.enum) {
         props.action.enum = [...META_TOOLKIT_V1_ACTIONS, ...GUARDED_WRITE_ACTIONS, ...LIFECYCLE_WRITE_ACTIONS, ...CREATIVE_UPLOAD_ACTIONS];
       }
@@ -97,6 +118,21 @@ function narrowDefinition(definition: any): any {
       };
       // The waiver replay is not wired through the deck flow (§4).
       if (props.params?.properties) delete props.params.properties.override_tracking_check;
+      // CREATE_PAUSED_BUNDLE is not on this surface, so its child props only advertised a one-call
+      // campaign + ad set + ads create that CAMPAIGN CREATE then refused. The nested campaign
+      // shape is accepted (flattenNestedCampaignCreate); the rest is one entity per call.
+      const pp = props.params?.properties;
+      if (pp) {
+        delete pp.ad_set;
+        delete pp.ads;
+        delete pp.requested_ad_count;
+        if (pp.campaign) {
+          pp.campaign = {
+            type: 'object',
+            description: 'CAMPAIGN CREATE only: the campaign fields (name, objective, special_ad_categories, ...) may be nested here instead of directly in params. Creates the campaign only; create the ad set and ads with their own calls.',
+          };
+        }
+      }
     }
   }
   if (Array.isArray(def?.inputSchema?.required)) {
@@ -105,20 +141,54 @@ function narrowDefinition(definition: any): any {
   return def;
 }
 
+/** ENG-3218: the zoma_custom_audiences definition as three single-purpose tools (zomaSplitAdsTools.ts). */
+function splitAudienceDefinitions(base: any): any[] {
+  const keep = (def: any, props: string[]) => {
+    for (const k of Object.keys(def.inputSchema.properties)) if (!props.includes(k)) delete def.inputSchema.properties[k];
+    return def;
+  };
+  return [
+    keep(splitAdsToolDefinition(base, AUDIENCES_READ_TOOL,
+      'Read Meta custom audiences on the connected ad account. LIST; GET (audience_id); LIST_AD_SETS (audience_id → ad sets that include or exclude it). Read-only.'), ['action', 'account_id', 'audience_id']),
+    splitAdsToolDefinition(base, AUDIENCES_WRITE_TOOL,
+      'Create and change Meta custom audiences. Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
+      'CREATE (params.name + source: customer_list | website {pixel_id, retention_days ≤180, url_contains?, event_name?} | engagement {source_type page|ig_business, source_id, event?, retention_days ≤365} | lookalike {origin_audience_id, country, ratio_percent 1-10}); ' +
+      'UPDATE (audience_id; params.name / description / rule); ADD_USERS / REMOVE_USERS (audience_id; params.emails / params.phones as plain text — Zoma normalizes and SHA-256 hashes them, raw values are never stored); ' +
+      'EXCLUDE_CUSTOMERS (ad_set_ids + params.emails/phones or audience_id: creates or reuses a customer list and adds it to excluded_custom_audiences on those ad sets; the preview shows the targeting diff). ' +
+      "A write is done only when verification is CONFIRMED. If the result is TERMS_NOT_ACCEPTED, relay terms_url so the user accepts Meta's Custom Audience Terms, then retry. To delete an audience use zoma_audiences_delete."),
+    keep(splitAdsToolDefinition(base, AUDIENCES_DELETE_TOOL,
+      'Delete a Meta custom audience (audience_id). Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
+      'Refused while an active ad set uses the audience unless confirm_in_use=true, set only after the user explicitly agreed. Done only when verification is CONFIRMED.'),
+      ['action', 'account_id', 'audience_id', 'confirm_in_use', 'confirm', 'preview_token']),
+  ];
+}
+
 /**
  * Return ONLY the v1 Meta Toolkit tool definitions (name, description, inputSchema).
  * Fails loudly when a v1 tool is missing from the registry. A silently shorter
  * manifest would read as a product change.
  */
-export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegistry) {
+/**
+ * `opts.measurementReports`: whether this caller sees the ENG-3155 report tools (resolve per user with
+ * measurementReportsEnabledForUserId); default: the global flag only.
+ */
+export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegistry, opts: { measurementReports?: boolean } = {}) {
   const metaTools = META_TOOLKIT_V1_TOOL_NAMES.map((name) => {
     const tool = registry.getTool(name);
     if (!tool) throw new Error(`Meta Toolkit manifest: tool ${name} is not registered`);
-    return narrowDefinition(tool.definition);
-  });
+    const def = narrowDefinition(tool.definition);
+    if (name !== META_MARKETING_API_TOOL) return [def];
+    // ENG-3193: advertised as read / write / delete tools; the legacy name still dispatches but is not listed.
+    return [
+      splitAdsToolDefinition(def, META_ADS_READ_TOOL, META_ADS_READ_DESCRIPTION),
+      splitAdsToolDefinition(def, META_ADS_WRITE_TOOL, META_ADS_WRITE_DESCRIPTION, [...GUARDED_WRITE_ENTITIES, 'AD_CREATIVE']),
+      splitAdsToolDefinition(def, META_ADS_DELETE_TOOL, META_ADS_DELETE_DESCRIPTION, GUARDED_WRITE_ENTITIES),
+    ];
+  }).flat();
   // ENG-2303: toolkit-local Zoma onboarding tools (handled by the gateway, not the registry).
   // ENG-2916: read-only account health + learning-phase tools (handled by the gateway).
-  return [
+  // Every description leads with a plain-language "Use when the user …" sentence (zomaUseWhen.ts).
+  return withUseWhen([
     ...metaTools,
     ...SIGNAL_READ_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
     ...EXPERIMENT_READ_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
@@ -135,13 +205,23 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
     // ENG-2926: catalog create/update, feeds, upload sessions, feed rules (deletes are preview → confirm).
     ...META_CATALOG_FEED_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
     ...META_PAGES_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
-    ...ZOMA_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
-  ];
+    // ENG-3033: boost an Instagram post (preview → confirm; campaign, ad set and ad created PAUSED).
+    ...META_BOOST_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
+    // ENG-3218: zoma_custom_audiences is advertised as read / write / delete tools; the legacy name still dispatches.
+    ...zomaToolDefinitions().flatMap((d) => (d.name === CUSTOM_AUDIENCES_TOOL ? splitAudienceDefinitions(d) : [JSON.parse(JSON.stringify(d))])),
+    // ENG-3134: the one reporting tool (spend, impressions, clicks, CTR, CPC, conversions, ROAS).
+    JSON.parse(JSON.stringify(ZOMA_ADS_REPORT_DEFINITION)),
+    // ENG-3155: the proactive measurement report and its schedule (dark until the flag or the caller's allowlist entry).
+    ...((opts.measurementReports ?? measurementReportsEnabled())
+      // ENG-3219: the schedule is advertised as read / write halves; the legacy zoma_report_schedule still dispatches.
+      ? [ZOMA_MEASUREMENT_REPORT_DEFINITION, ZOMA_REPORT_SCHEDULE_READ_DEFINITION, ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION].map((d) => JSON.parse(JSON.stringify(d)))
+      : []),
+  ]);
 }
 
 /** Throws MetaToolkitRefusal when the call is outside the v1 surface. */
 export function assertMetaToolkitV1Call(name: string, args: any): void {
-  if (isZomaTool(name) || isMetaHealthTool(name) || isMetaCatalogTool(name) || isMetaCatalogWriteTool(name) || isMetaEventSourceTool(name) || isMetaCatalogFeedTool(name) || isMetaPagesTool(name) || isMetaExperimentWriteTool(name)) return;
+  if (isZomaTool(name) || isZomaAdsReportTool(name) || isZomaIndustryBenchmarkTool(name) || isMetaHealthTool(name) || isMetaCatalogTool(name) || isMetaCatalogWriteTool(name) || isMetaEventSourceTool(name) || isMetaCatalogFeedTool(name) || isMetaPagesTool(name) || isMetaBoostTool(name) || isMetaExperimentWriteTool(name)) return;
   if (!isV1Tool(name)) {
     throw new MetaToolkitRefusal(`Tool ${name} is not part of the Meta Toolkit.`);
   }
