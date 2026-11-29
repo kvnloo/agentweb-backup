@@ -129,8 +129,10 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
   it('tools/list includes the Google tools only while the flag is on', async () => {
     const on = await rpc('tools/list').expect(200);
     const onNames = on.body.result.tools.map((t: any) => t.name);
-    expect(onNames).toEqual(expect.arrayContaining(['call_google_ads_api', 'call_google_ads_reporting_api']));
-    const api = on.body.result.tools.find((t: any) => t.name === 'call_google_ads_api');
+    // ENG-3193: call_google_ads_api is advertised as google_ads_read / google_ads_write / google_ads_remove.
+    expect(onNames).toEqual(expect.arrayContaining(['google_ads_read', 'google_ads_write', 'google_ads_remove', 'call_google_ads_reporting_api']));
+    expect(onNames).not.toContain('call_google_ads_api');
+    const api = on.body.result.tools.find((t: any) => t.name === 'google_ads_write');
     expect(api.inputSchema.properties.client_id).toBeUndefined();
     expect(api.inputSchema.properties.amount_micros).toBeUndefined();
 
@@ -138,7 +140,7 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     const off = await rpc('tools/list').expect(200);
     const offNames = off.body.result.tools.map((t: any) => t.name);
     expect(offNames.filter((n: string) => n.includes('google'))).toEqual([]);
-    expect(offNames).toEqual(onNames.filter((n: string) => !n.startsWith('call_google_ads')));
+    expect(offNames).toEqual(onNames.filter((n: string) => !n.includes('google_ads')));
   });
 
   it('a read goes to Google with the manager login-customer-id and is metered as google_ads', async () => {
@@ -154,10 +156,11 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
   });
 
   it('preview → confirm: preview sends no mutate; confirm sends exactly one; replay sends none', async () => {
-    const args = { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 50 };
+    // 2x: within the built-in default ceiling (ENG-3212: unset env = $500/day, ≤2x per change).
+    const args = { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 40 };
     const preview = await call('call_google_ads_api', args);
     expect(preview.result.status).toBe('PREVIEW');
-    expect(preview.result.preview).toContain('20.00 USD/day (= 20000000 micros) → 50.00 USD/day (= 50000000 micros)');
+    expect(preview.result.preview).toContain('20.00 USD/day (= 20000000 micros) → 40.00 USD/day (= 40000000 micros)');
     expect(mutates()).toHaveLength(0);
     expect(mockRecordWrite).not.toHaveBeenCalled();
 
@@ -168,10 +171,10 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     expect(mutates()).toHaveLength(0);
 
     const confirmed = await call('call_google_ads_api', { ...args, confirm: true, preview_token: preview.result.preview_token });
-    expect(confirmed.result).toMatchObject({ success: true, verification: 'CONFIRMED', id: BUDGET, amount_micros: 50_000_000 });
+    expect(confirmed.result).toMatchObject({ success: true, verification: 'CONFIRMED', id: BUDGET, amount_micros: 40_000_000 });
     expect(mutates()).toHaveLength(1);
     const [, body, cfg] = mutates()[0];
-    expect(body.operations).toEqual([{ update: { resourceName: BUDGET, amountMicros: '50000000' }, updateMask: 'amount_micros' }]);
+    expect(body.operations).toEqual([{ update: { resourceName: BUDGET, amountMicros: '40000000' }, updateMask: 'amount_micros' }]);
     expect(cfg.headers['login-customer-id']).toBe(MANAGER);
     expect(mockRecordWrite).toHaveBeenCalledTimes(1);
     expect(mockRecordWrite).toHaveBeenCalledWith(expect.objectContaining({ platform: 'google_ads', verification: 'CONFIRMED', entityType: 'BUDGET', action: 'UPDATE' }));
@@ -206,6 +209,19 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     expect(confirmed.result).toMatchObject({ success: true, verification: 'CONFIRMED', biddable: false });
     expect(mutates()).toHaveLength(1);
     expect(mockPost.mock.calls.filter(([, body]) => body.query?.includes('campaign_conversion_goal.resource_name ='))).toHaveLength(4);
+  });
+
+  it('with GOOGLE_TOOLKIT_SPEND_CEILING unset, the built-in default refuses a >2x raise before any mutate (ENG-3212)', async () => {
+    const saved = process.env.GOOGLE_TOOLKIT_SPEND_CEILING;
+    delete process.env.GOOGLE_TOOLKIT_SPEND_CEILING;
+    try {
+      const r = await call('call_google_ads_api', { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 50 });
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r)).toMatch(/ceiling/i);
+      expect(mutates()).toHaveLength(0);
+    } finally {
+      if (saved === undefined) delete process.env.GOOGLE_TOOLKIT_SPEND_CEILING; else process.env.GOOGLE_TOOLKIT_SPEND_CEILING = saved;
+    }
   });
 
   it('a timeout on the confirmed mutate is UNCONFIRMED (metered as a write), not "did not apply"', async () => {
