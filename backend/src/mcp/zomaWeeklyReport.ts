@@ -944,7 +944,52 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
   const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
   if (!week) return { platform: 'linkedin_ads', status: 'no_delivery' };
+  // Campaign ranking is a bonus, as for Meta and Google: if it cannot be read the rest of the report still goes out.
+  try {
+    const { listCampaigns } = await import('../services/linkedInAdsService');
+    const camp = await getAdAnalytics(accessToken, accountId, 'CAMPAIGN', 'ALL', { start: liDate(win.since), end: liDate(win.until) }, LINKEDIN_CAMPAIGN_FIELDS);
+    if (!camp.success) throw new Error(`HTTP ${camp.status ?? 0}`);
+    const campElements: any[] = camp.data?.elements ?? (Array.isArray(camp.data) ? camp.data : []);
+    let names: any[] = [];
+    if (campElements.length) {
+      const list = await listCampaigns(accessToken, accountId);
+      if (list.success) names = list.data?.elements ?? [];
+    }
+    week.topCampaigns = linkedInTopCampaigns(campElements, names);
+  } catch (error) {
+    console.error('[zoma-weekly-report] linkedin campaign breakdown skipped:', error instanceof Error ? error.message : error);
+  }
   return { platform: 'linkedin_ads', status: 'delivered', ads: week };
+}
+
+const LINKEDIN_CAMPAIGN_FIELDS = ['costInLocalCurrency', 'externalWebsiteConversions', 'oneClickLeads', 'pivotValues'];
+
+const liCampaignId = (v: unknown): string | undefined => {
+  const m = /(\d+)\s*$/.exec(String(v ?? ''));
+  return m ? m[1] : undefined;
+};
+
+/**
+ * LinkedIn adAnalytics CAMPAIGN-pivot elements as the report's top three campaigns by spend.
+ * Conversions follow the daily series (website conversions + lead form leads). A campaign whose
+ * name cannot be resolved is shown by its id, never dropped.
+ */
+export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCampaign[] {
+  const nameById = new Map<string, string>();
+  for (const c of campaigns ?? []) {
+    const id = liCampaignId(c?.id);
+    if (id && typeof c?.name === 'string' && c.name.trim()) nameById.set(id, c.name.trim());
+  }
+  const byId = new Map<string, TopCampaign>();
+  for (const e of elements ?? []) {
+    const id = liCampaignId(Array.isArray(e?.pivotValues) ? e.pivotValues[0] : undefined);
+    if (!id) continue;
+    const row = byId.get(id) ?? { name: nameById.get(id) ?? `Campaign ${id}`, spend: 0, conversions: 0 };
+    row.spend += num(e.costInLocalCurrency);
+    row.conversions += num(e.externalWebsiteConversions) + num(e.oneClickLeads);
+    byId.set(id, row);
+  }
+  return topThree([...byId.values()]);
 }
 
 // ---------------------------------------------------------------------------------------------
