@@ -349,8 +349,11 @@ describe('ENG-2922 gateway + manifest', () => {
   });
 
   it('the manifest advertises ARCHIVE / DELETE / COPY and confirm_recent_spend', () => {
-    const mkt: any = getMetaToolkitManifest().find((d: any) => d.name === 'call_meta_marketing_api');
-    expect(mkt.inputSchema.properties.action.enum).toEqual(expect.arrayContaining(['ARCHIVE', 'DELETE', 'COPY']));
+    // ENG-3193: ARCHIVE / DELETE are on meta_ads_delete, COPY on meta_ads_write.
+    const manifest = getMetaToolkitManifest();
+    const mkt: any = manifest.find((d: any) => d.name === 'meta_ads_delete');
+    expect(mkt.inputSchema.properties.action.enum).toEqual(['ARCHIVE', 'DELETE']);
+    expect(manifest.find((d: any) => d.name === 'meta_ads_write').inputSchema.properties.action.enum).toContain('COPY');
     expect(mkt.inputSchema.properties.confirm_recent_spend.type).toBe('boolean');
     expect(mkt.description).toMatch(/confirm_recent_spend/);
   });
