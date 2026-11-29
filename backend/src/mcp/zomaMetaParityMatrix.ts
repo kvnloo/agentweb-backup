@@ -38,7 +38,10 @@ export interface ParityRow {
 // ENG-3193: call_meta_marketing_api is advertised as meta_ads_read / meta_ads_write / meta_ads_delete.
 const MREAD = 'meta_ads_read';
 const MWRITE = 'meta_ads_write';
-const AUD = 'zoma_custom_audiences';
+// ENG-3218: zoma_custom_audiences is advertised as zoma_audiences_read / _write / _delete.
+const AUDR = 'zoma_audiences_read';
+const AUDW = 'zoma_audiences_write';
+const AUDD = 'zoma_audiences_delete';
 
 const covered = (category: string, source: string, metaTool: string, zoma: ZomaOperation): ParityRow =>
   ({ metaTool, category, source, status: 'covered', zoma });
@@ -82,13 +85,13 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   covered(EDITS, 'ENG-2913', 'ads_get_ad_preview', { tool: MREAD, action: 'PREVIEW', entityType: 'AD' }),
 
   // ENG-2914
-  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUD, action: 'LIST' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUD, action: 'GET' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUD, action: 'LIST_AD_SETS' }),
-  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUD, action: 'CREATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUD, action: 'UPDATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUD, action: 'ADD_USERS' }),
-  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUD, action: 'DELETE' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUDR, action: 'LIST' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUDR, action: 'GET' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUDR, action: 'LIST_AD_SETS' }),
+  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUDW, action: 'CREATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUDW, action: 'UPDATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUDW, action: 'ADD_USERS' }),
+  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUDD, action: 'DELETE' }),
 
   // ENG-2915
   covered(CRE, 'ENG-2915', 'ads_create_creative', { tool: MWRITE, action: 'CREATE', entityType: 'AD_CREATIVE' }),

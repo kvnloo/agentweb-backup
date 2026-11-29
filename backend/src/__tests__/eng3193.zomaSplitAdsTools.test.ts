@@ -64,7 +64,7 @@ const kindOf = (action: string) => (READ_VERB.test(action) ? 'read' : WRITE_VERB
  * before the Claude directory accepts Zoma. Listed so the test fails if one more appears, and
  * shrinks as they are split; never add Meta or Google ads tools here.
  */
-const KNOWN_MIXED_OUT_OF_SCOPE = ['zoma_custom_audiences', 'zoma_report_schedule'];
+const KNOWN_MIXED_OUT_OF_SCOPE = ['zoma_report_schedule'];
 
 describe('ENG-3193 AC1: the external manifest advertises split read / write / delete ads tools', () => {
   it.each([

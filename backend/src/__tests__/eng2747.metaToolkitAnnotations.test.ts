@@ -46,7 +46,7 @@ const CONSERVATIVE: ToolkitToolAnnotations = {
 
 // Tools that read and write behind one name: a client must gate every call to them.
 // ENG-3193 split call_meta_marketing_api and call_google_ads_api; their write and delete halves stay destructive.
-const MIXED = ['zoma_custom_audiences', 'meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove'];
+const MIXED = ['zoma_audiences_write', 'zoma_audiences_delete', 'meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove'];
 // Not read-only, but narrower than the conservative default.
 const NON_DESTRUCTIVE_WRITES = ['zoma_status', 'zoma_prepare_upload'];
 // Read-only but not in the shared read set (no outside call).
