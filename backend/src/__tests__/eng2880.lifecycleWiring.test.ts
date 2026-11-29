@@ -1,4 +1,4 @@
-jest.mock('../services/db', () => ({ userDb: { getUserByEmail: jest.fn(), updateUser: jest.fn() }, orgDb: {}, oauthSessionDb: { get: jest.fn() } }));
+jest.mock('../services/db', () => ({ userDb: { getUserByEmail: jest.fn(), getUserByEmailConsistent: jest.fn(), updateUser: jest.fn() }, orgDb: {}, oauthSessionDb: { get: jest.fn() } }));
 jest.mock('../services/waitlistDb', () => ({ waitlistDb: { updateStatus: jest.fn(), getByEmail: jest.fn().mockResolvedValue(undefined) } }));
 jest.mock('../services/emailService', () => ({ emailService: {} }));
 jest.mock('../services/serverSignalEmitter', () => ({ emitAppSignal: jest.fn() }));
@@ -20,7 +20,7 @@ import waitlistRoutes from '../routes/waitlist';
 import bcrypt from 'bcryptjs';
 function res() { const r: any = {}; r.status = jest.fn().mockReturnValue(r); r.json = jest.fn().mockReturnValue(r); return r; }
 const user: any = { userId: 'u1', email: 'u@b.co', roles: ['customer'], isActive: true, isOAuthUser: true };
-beforeEach(() => { (userDb.getUserByEmail as jest.Mock).mockResolvedValue({ ...user }); });
+beforeEach(() => { (userDb.getUserByEmail as jest.Mock).mockResolvedValue({ ...user }); (userDb.getUserByEmailConsistent as jest.Mock).mockResolvedValue({ ...user }); });
 it('password success wires login; invalid password does not', async () => {
   await login({ body: { email: user.email, password: 'test' } } as any, res());
   expect(emitActivationLogin).toHaveBeenCalledWith('u1');
