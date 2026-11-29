@@ -17,10 +17,11 @@
  * TO MARK A NEW READ TOOL read-only: add its name to READ_ONLY_TOOLKIT_TOOLS, after checking its
  * handler issues no write to Meta/Google or to our own state beyond usage metering.
  *
- * Tools that carry both reads and writes behind one name (call_meta_marketing_api,
- * zoma_custom_audiences, call_google_ads_api) stay on the conservative default, so a client that
- * honours the hint gates every call to them, reads included. Splitting them into read and write
- * tools is separate work.
+ * Tools that carry both reads and writes behind one name (the unlisted zoma_custom_audiences alias) stay on the
+ * conservative default, so a client that honours the hint gates every call to them, reads included.
+ * ENG-3193 split call_meta_marketing_api and call_google_ads_api into read / write / delete tools
+ * (zomaSplitAdsTools.ts); only the read tools are listed below, the write and delete ones stay on
+ * the destructive default.
  *
  * Inline `annotations` on a tool definition are ignored on purpose: this table is the one place
  * that decides, so a new tool cannot declare itself read-only by accident.
@@ -57,6 +58,10 @@ const CONSERVATIVE_DEFAULT: ToolkitToolAnnotations = {
 export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   // Meta: campaigns and reporting
   'list_meta_ads_campaigns',
+  // ENG-3193: meta_ads_read accepts only LIST/GET/PREVIEW/SEARCH/GET_MATCH_QUALITY (refused otherwise, zomaSplitAdsTools.ts).
+  'meta_ads_read',
+  // ENG-3218: zoma_audiences_read accepts only LIST/GET/LIST_AD_SETS (refused otherwise, zomaSplitAdsTools.ts).
+  'zoma_audiences_read',
   'get_meta_ads_metrics',
   'call_meta_ads_insights_api',
   // Meta: datasets, pixels, conversions
@@ -104,8 +109,12 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'zoma_industry_benchmark',
   // Google Ads
   'call_google_ads_reporting_api',
+  // ENG-3193: google_ads_read accepts only LIST and LOCATION SEARCH (refused otherwise, zomaSplitAdsTools.ts).
+  'google_ads_read',
   // X Ads (ENG-3142): x_ads_read only issues GETs (lists + synchronous stats). x_ads_write stays on the default.
   'x_ads_read',
+  // LinkedIn Ads: linkedin_ads_read only issues GETs (lists, targeting lookups, audience counts, adAnalytics). linkedin_ads_write stays on the default.
+  'linkedin_ads_read',
 ]);
 
 /** Tools that are not read-only but whose effect is narrower than the conservative default. */
@@ -123,6 +132,9 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
   zoma_measurement_report: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   // ENG-3155: changes only Zoma's own report-email schedule, never the ads.
   zoma_report_schedule: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  // ENG-3219: GET only (refused otherwise, assertReportScheduleToolCall); reads Zoma's own schedule table.
+  zoma_report_schedule_read: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  zoma_report_schedule_write: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 });
 
 /** Annotations for one tool name. Always returns a fresh object; never throws. */

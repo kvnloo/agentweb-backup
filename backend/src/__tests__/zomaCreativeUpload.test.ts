@@ -81,7 +81,7 @@ describe('surface', () => {
         },
       }),
     } as any);
-    const marketing = manifest.find((d: any) => d.name === 'call_meta_marketing_api');
+    const marketing = manifest.find((d: any) => d.name === 'meta_ads_write'); // ENG-3193: Meta changes are advertised on meta_ads_write
     expect(marketing.inputSchema.properties.action.enum).toEqual(expect.arrayContaining(['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE']));
     expect(marketing.description).toContain('zoma_prepare_upload');
     expect(manifest.map((d: any) => d.name)).toContain('zoma_prepare_upload');
@@ -97,6 +97,19 @@ describe('zoma_prepare_upload', () => {
     expect(r.file_url).toMatch(new RegExp(`^https://${BUCKET}\\.s3\\.amazonaws\\.com/users/${USER}/zoma-uploads/.+/01_hero\\.PNG$`));
     expect(d.presignPut).toHaveBeenCalledWith(expect.stringMatching(`^users/${USER}/zoma-uploads/`), 'image/png', 900);
     expect(r.upload_command).toContain("-H 'Content-Type: image/png'");
+  });
+
+  it('offers Google ASSET UPLOAD (with name) for PNG/JPG/GIF only, and only while Google is enabled', async () => {
+    const prev = process.env.ZOMA_GOOGLE_ENABLED;
+    try {
+      process.env.ZOMA_GOOGLE_ENABLED = 'true';
+      expect((await prepareZomaUpload(USER, { filename: 'a.png' }, deps())).next_step).toContain('asset_type IMAGE or LOGO, name (required), data = file_url');
+      expect((await prepareZomaUpload(USER, { filename: 'a.webp' }, deps())).next_step).not.toContain('call_google_ads_api');
+      process.env.ZOMA_GOOGLE_ENABLED = 'false';
+      expect((await prepareZomaUpload(USER, { filename: 'a.png' }, deps())).next_step).not.toContain('call_google_ads_api');
+    } finally {
+      if (prev === undefined) delete process.env.ZOMA_GOOGLE_ENABLED; else process.env.ZOMA_GOOGLE_ENABLED = prev;
+    }
   });
 
   it('refuses unknown types, oversize, and unready accounts', async () => {
