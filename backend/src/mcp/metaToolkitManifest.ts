@@ -96,6 +96,11 @@ function isV1Tool(name: string): name is MetaToolkitToolName {
 
 function narrowDefinition(definition: any): any {
   const def = JSON.parse(JSON.stringify(definition));
+  // ENG-2747: client_id is removed below, so the shared Emma description must not advertise it
+  // either (the toolkit list is public: docs, skill.md, anonymous tools/list).
+  if (typeof def.description === 'string') {
+    def.description = def.description.replace(/\s*Admin-only: pass client_id[^.]*\./g, '');
+  }
   const props = def?.inputSchema?.properties;
   if (props) {
     // client_id is admin-only cross-client access: internal only (§4).

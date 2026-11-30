@@ -24,7 +24,7 @@ import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } 
 import { validateRef } from '../services/journeyAttribution';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { ZOMA_ADS_EXPERIENCE_QUESTION, ZOMA_WELCOME } from '../mcp/zomaAdsExperience';
-import { measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
+import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
@@ -271,7 +271,8 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // validated (invalid or expired stays 401 + challenge, so refresh is unchanged), and
         // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
         if (!req.headers.authorization) {
-          return rpcResult(res, id, { tools: toolkitManifest(false) });
+          // Global flag only: per-user rollouts (measurement reports) need a signed-in caller.
+          return rpcResult(res, id, { tools: toolkitManifest(measurementReportsEnabled()) });
         }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
         return rpcResult(res, id, { tools: await toolsFor(caller) });
