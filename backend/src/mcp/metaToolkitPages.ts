@@ -74,7 +74,7 @@ export const META_PAGES_TOOL_DEFINITIONS = [
         search_terms: { type: 'string', description: 'Keywords to search ad copy for.' },
         search_page_ids: { type: 'array', items: { type: 'string' }, maxItems: 10, description: 'Advertiser Page ids (up to 10).' },
         ad_reached_countries: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10, description: 'ISO country codes, e.g. ["US"].' },
-        ad_active_status: { type: 'string', enum: ['ACTIVE', 'INACTIVE', 'ALL'] },
+        ad_active_status: { type: 'string', enum: ['ACTIVE', 'INACTIVE', 'ALL'], description: 'Which ads to return: ACTIVE (running now), INACTIVE, or ALL. Defaults to ALL.' },
         ...LIMIT_PROP,
       },
       required: ['ad_reached_countries'],
