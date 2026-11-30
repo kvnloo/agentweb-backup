@@ -30,7 +30,7 @@ export const SIGNAL_READ_DEFINITIONS = names.map((name) => ({
       } : {}),
       ...(name === 'ads_get_dataset_stats' ? {
         aggregation: { type: 'string', enum: ['event', 'match_keys', 'url', 'host', 'device_type', 'pixel_fire'], description: 'How Meta groups the stats: by event name, match keys, URL, host, device type or pixel fire. Omit for Meta\'s default.' },
-        start_time: { type: 'string', description: 'Start of the window: unix seconds or an ISO 8601 date. Must be before end_time.' },
+        start_time: { type: 'string', description: 'Start of the window: unix seconds or an ISO 8601 date. Must not be after end_time.' },
         end_time: { type: 'string', description: 'End of the window: unix seconds or an ISO 8601 date.' },
       } : {}),
     },

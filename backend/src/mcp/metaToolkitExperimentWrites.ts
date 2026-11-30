@@ -96,7 +96,7 @@ export const META_EXPERIMENT_WRITE_TOOL_DEFINITIONS = [
     description: 'Update the name, description, start or end time of an A/B split test on this ad account. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.',
     inputSchema: {
       type: 'object',
-      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$', description: 'A/B test or lift study ID (digits only), from ads_experiment_list_tests. It must belong to the selected ad account.' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
+      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$', description: 'A/B split test ID (digits only), from ads_experiment_list_tests. It must belong to the selected ad account; lift studies cannot be updated here.' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
       required: ['study_id'], additionalProperties: false,
     },
   },
