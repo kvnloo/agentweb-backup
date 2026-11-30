@@ -280,6 +280,7 @@ import {
 } from '../services/crmSenderService';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError } from '../services/sendAsSender';
+import { recordGroupEmailSent } from '../services/groupEmailEngagement';
 import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError } from '../services/emailDomainClaimService';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
@@ -7435,9 +7436,12 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
       return { sent, failed, stoppedEarlyReason, aborted: true };
     }
     try {
-      await sendAsSender(userId, input.sender, input.buildMessage(lead));
+      const message = input.buildMessage(lead);
+      const result = await sendAsSender(userId, input.sender, message);
       sent++;
       unrecordedSent++;
+      // ENG-3214: show the send in the CRM's Latest Signal. Never throws.
+      await recordGroupEmailSent(listId, lead.leadId, { subject: message.subject, sender: input.sender, result });
     } catch (err: any) {
       if (err instanceof SenderDailyLimitExceededError) {
         stoppedEarlyReason = err.message;
@@ -7666,9 +7670,9 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     // fail the same way — stop the batch instead of burning through the rest
     // of the list generating identical failures, and report why.
     let stoppedEarlyReason: string | null = null;
-    // A send is never recorded back onto the lead record (no timestamp, no engagement
-    // entry), so nothing here can distinguish "already emailed in this exact batch" from
-    // "never contacted" on a later request. Re-running the same send against the FULL
+    // A send is recorded on the lead only as a best-effort email.sent engagement (ENG-3214,
+    // for display); it is not a dedupe key, so nothing here can distinguish "already emailed
+    // in this exact batch" from "never contacted" on a later request. Re-running the same send against the FULL
     // eligible list — even after the cap resets, even from a different sender — would
     // re-email everyone who already went through in this batch. skippedLeadIds is the only
     // safe way to resume: it lets the caller re-POST scoped to just these ids (leadIds is
@@ -7678,8 +7682,11 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     for (let i = 0; i < eligibleLeads.length; i++) {
       const lead = eligibleLeads[i];
       try {
-        await sendAsSender(userId, sender, buildRecipientMessage(lead));
+        const message = buildRecipientMessage(lead);
+        const result = await sendAsSender(userId, sender, message);
         sent++;
+        // ENG-3214: show the send in the CRM's Latest Signal. Never throws.
+        await recordGroupEmailSent(listId, lead.leadId, { subject: message.subject, sender, result });
       } catch (err: any) {
         if (err instanceof SenderDailyLimitExceededError) {
           stoppedEarlyReason = err.message;
