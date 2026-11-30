@@ -50,7 +50,7 @@ describe('isSensitiveToolCall (what counts as sensitive)', () => {
 
   it('pins the whole-tool list, so a change to it is a decision made on purpose', () => {
     expect([...SHARE_VISITOR_SENSITIVE_TOOLS].sort()).toEqual([
-      'delete_character', 'delete_gtm_items', 'delete_landing_page', 'delete_lead_list', 'delete_leads', 'delete_leads_by_filter',
+      'delete_character', 'delete_gtm_items', 'delete_landing_page', 'delete_lead_engagement', 'delete_lead_list', 'delete_leads', 'delete_leads_by_filter',
       'deploy_landing_page', 'enable_lead_list_public_access', 'enable_session_tracking', 'get_login_credentials', 'get_test_account',
       'google_calendar_delete_event',
       'launch_retargeting_campaign', 'launch_targeted_audience_campaign',

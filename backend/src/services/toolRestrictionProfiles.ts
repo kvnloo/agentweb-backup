@@ -84,6 +84,7 @@ export const SHARE_VISITOR_SENSITIVE_TOOLS: ReadonlySet<string> = new Set<string
   'delete_leads',
   'delete_lead_list',
   'delete_leads_by_filter',
+  'delete_lead_engagement', // permanently deletes a custom engagement from the owner's lead
   'enable_lead_list_public_access', // opens the owner's lead list to unauthenticated submissions
   'set_landing_page_lead_list', // enables public submissions on a list and syncs the repo's capture route
   'delete_gtm_items',
