@@ -61,6 +61,9 @@ const mockService = {
   createTaskFromTemplate: jest.fn().mockResolvedValue(ok),
   createTaskFromPrompt: jest.fn().mockResolvedValue(ok),
   createImageTaskFromPrompt: jest.fn().mockResolvedValue(ok),
+  createHtmlFromTemplate: jest.fn().mockResolvedValue(ok),
+  updateHtmlFile: jest.fn().mockResolvedValue(ok),
+  describeVideo: jest.fn().mockResolvedValue(ok),
 };
 jest.mock('../services/agentModeService', () => ({ agentModeService: mockService }));
 
@@ -93,6 +96,10 @@ const ROUTES: RouteCase[] = [
   { name: 'task from template', method: 'post', path: '/api/emma/task-from-template', body: { template_id: 't', parameters_json: {} }, service: mockService.createTaskFromTemplate, required: false },
   { name: 'task from prompt', method: 'post', path: '/api/emma/task-from-prompt', body: { task_name: 't', prompt: 'p', category: 'c' }, service: mockService.createTaskFromPrompt, required: false },
   { name: 'image task from prompt', method: 'post', path: '/api/emma/image-task-from-prompt', body: { task_name: 't', prompt: 'p', category: 'c' }, service: mockService.createImageTaskFromPrompt, required: false },
+  // ENG-2840: these three record the caller's spend against session_id, so the session must be the caller's own.
+  { name: 'create html from template', method: 'post', path: '/api/emma/create-html-from-template', body: { template_id: 't', variable_values: {} }, service: mockService.createHtmlFromTemplate, required: false },
+  { name: 'update html file', method: 'post', path: '/api/emma/update-html-file', body: { file_url: 'https://example.com/a.html', update_type: 'css', operations: [] }, service: mockService.updateHtmlFile, required: false },
+  { name: 'describe video', method: 'post', path: '/api/emma/describe-media', body: { type: 'video', url: 'https://example.com/v.mp4' }, service: mockService.describeVideo, required: false },
 ];
 
 function userToken(id: string): string {
