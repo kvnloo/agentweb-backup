@@ -31,6 +31,7 @@ import router, { runMailboxGroupEmailBackground } from '../routes/crm';
 import * as sendAsSenderModule from '../services/sendAsSender';
 
 jest.mock('../services/db', () => ({
+  ENGAGED_EVENT_KEYWORDS: jest.requireActual('../services/db').ENGAGED_EVENT_KEYWORDS,
   crmDb: {
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
@@ -1027,6 +1028,84 @@ describe('CRM Group Email Endpoints', () => {
         expect(st.record).not.toBeNull();
         expect(st.record.skippedLeadIds).toEqual(['0', '1', '2']);
         expect(st.record.backgroundRunId).toBeUndefined();
+        providerSend.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3214: the background run records an email.sent engagement per sent lead with the provider ids', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender')
+          .mockImplementation(async (_u: string, _s: any, msg: any) => ({ provider: 'gmail', messageId: `m-${msg.to}`, threadId: `t-${msg.to}` }) as any);
+        casStore({ listId: 'list-1', skippedLeadIds: ['0', '1'], sentSoFar: 0, totalOriginal: 2, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c' });
+        const sender = { id: 'g-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
+        const result = await runMailboxGroupEmailBackground({
+          userId: 'test-user-id', listId: 'list-1', sender, subject: 'Hi {{firstName}}', htmlContent: '<p/>',
+          leads: manyLeads(2), buildMessage: (l: any) => ({ to: l.email, subject: `Hi ${l.leadId}`, html: '<p/>', headers: {} }),
+        }, 'run-a');
+        expect(result.sent).toBe(2);
+        const calls = (crmDb.addLeadEngagement as jest.Mock).mock.calls;
+        expect(calls).toHaveLength(2);
+        expect(calls[0][0]).toBe('list-1');
+        expect(calls[0][1]).toBe('0');
+        expect(calls[0][2]).toEqual({
+          eventType: 'email.sent',
+          eventData: {
+            subject: 'Hi 0', senderEmail: 'hunter@baldwin.com', senderProvider: 'gmail',
+            providerMessageId: 'm-lead0@test.com', threadId: 't-lead0@test.com', source: 'group_email',
+          },
+          createdAt: expect.any(String),
+        });
+        expect(calls[1][1]).toBe('1');
+        providerSend.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3214: a failed engagement write never fails, retries or re-sends the background email', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue({ provider: 'gmail', messageId: 'm1' } as any);
+        (crmDb.addLeadEngagement as jest.Mock).mockRejectedValue(new Error('dynamo down'));
+        const st = casStore({ listId: 'list-1', skippedLeadIds: ['0', '1'], sentSoFar: 0, totalOriginal: 2, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c' });
+        const sender = { id: 'g-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
+        const result = await runMailboxGroupEmailBackground({
+          userId: 'test-user-id', listId: 'list-1', sender, subject: 'Hi', htmlContent: '<p/>',
+          leads: manyLeads(2), buildMessage: (l: any) => ({ to: l.email, subject: 'Hi', html: '<p/>', headers: {} }),
+        }, 'run-a');
+        expect(result).toEqual(expect.objectContaining({ sent: 2, failed: 0, aborted: false }));
+        expect(providerSend).toHaveBeenCalledTimes(2);
+        expect(st.record).toBeNull();
+        (crmDb.addLeadEngagement as jest.Mock).mockReset();
+        providerSend.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3214: the in-request path records email.sent per sent lead and a failed write does not fail the send', async () => {
+        mailboxSenderConfig();
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender')
+          .mockImplementation(async (_u: string, _s: any, msg: any) => ({ provider: 'outlook', messageId: `m-${msg.to}` }) as any);
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: manyLeads(2), lastEvaluatedKey: undefined });
+        (crmDb.addLeadEngagement as jest.Mock).mockRejectedValueOnce(new Error('dynamo down')).mockResolvedValue(undefined);
+        mockReq.body = { senderId: 'ol-1', senderEmail: 'hunter@baldwin.com', senderName: 'Hunter', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+
+        const body = (mockRes.json as jest.Mock).mock.calls[0][0];
+        expect(body).toEqual(expect.objectContaining({ total: 2, sent: 2, failed: 0 }));
+        expect(providerSend).toHaveBeenCalledTimes(2);
+        const calls = (crmDb.addLeadEngagement as jest.Mock).mock.calls;
+        expect(calls.map((c: any[]) => c[1])).toEqual(['0', '1']);
+        expect(calls[1][2].eventType).toBe('email.sent');
+        expect(calls[1][2].eventData).toEqual(expect.objectContaining({ providerMessageId: 'm-lead1@test.com', source: 'group_email', subject: 'Hi' }));
+        (crmDb.addLeadEngagement as jest.Mock).mockReset();
+        providerSend.mockRestore();
+      });
+
+      it('ENG-3214: a lead whose send failed gets no engagement', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new Error('gmail 500'));
+        casStore({ listId: 'list-1', skippedLeadIds: ['0'], sentSoFar: 0, totalOriginal: 1, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c' });
+        const sender = { id: 'g-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
+        await runMailboxGroupEmailBackground({
+          userId: 'test-user-id', listId: 'list-1', sender, subject: 'Hi', htmlContent: '<p/>',
+          leads: manyLeads(1), buildMessage: (l: any) => ({ to: l.email, subject: 'Hi', html: '<p/>', headers: {} }),
+        }, 'run-a');
+        expect(crmDb.addLeadEngagement).not.toHaveBeenCalled();
         providerSend.mockRestore();
         resetStore();
       });
