@@ -747,9 +747,10 @@ router.get('/html-templates', async (req: Request, res: Response) => {
 
 router.post('/create-html-from-template', async (req: Request, res: Response) => {
   try {
-    if (!(await modelInCallerPlan(req, res, req.body.llm_model))) return;
     // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    // Checked first, so another account's session answers 404 whatever the model, as on describe-media.
     if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
+    if (!(await modelInCallerPlan(req, res, req.body.llm_model))) return;
     const svc = await getAgentModeService();
     const result = await svc.createHtmlFromTemplate(
       req.body.llm_model, req.body.template_id,
