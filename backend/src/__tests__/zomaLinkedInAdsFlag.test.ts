@@ -192,7 +192,7 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     const end = lines.findIndex((l) => l.trim() === '<!-- zoma-linkedin:end -->');
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
-    // X Ads section is flag-gated (on by default): its markers are not served.
+    // X Ads section is flag-gated (off unless ZOMA_X_ADS_ENABLED is exactly 'true'): its markers are not served.
     const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n').replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');
     const keepGoogle = (text: string) => text.replace(/<!-- zoma-google:(start|end) -->\n?/g, '');
