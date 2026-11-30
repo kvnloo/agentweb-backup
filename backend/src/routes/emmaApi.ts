@@ -286,6 +286,8 @@ router.post('/describe-media', async (req: Request, res: Response) => {
   try {
     const svc = await getAgentModeService();
     const { type, url, prompt, llm_model, return_transcript, return_scenes, start_time, end_time, session_id } = req.body;
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, session_id, false))) return;
     if (type !== 'video' && !(await modelInCallerPlan(req, res, llm_model))) return;
     let result;
     if (type === 'video') {
@@ -746,6 +748,8 @@ router.get('/html-templates', async (req: Request, res: Response) => {
 router.post('/create-html-from-template', async (req: Request, res: Response) => {
   try {
     if (!(await modelInCallerPlan(req, res, req.body.llm_model))) return;
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     const svc = await getAgentModeService();
     const result = await svc.createHtmlFromTemplate(
       req.body.llm_model, req.body.template_id,
@@ -777,6 +781,8 @@ router.post('/create-html-template', async (req: Request, res: Response) => {
 // Supports CSS-selector, full, and legacy part modes
 router.post('/update-html-file', async (req: Request, res: Response) => {
   try {
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     const svc = await getAgentModeService();
     const result = await svc.updateHtmlFile(
       req.body.file_url, req.body.update_type,
