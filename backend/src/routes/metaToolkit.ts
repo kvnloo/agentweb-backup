@@ -264,6 +264,15 @@ router.post('/mcp', async (req: Request, res: Response) => {
       case 'ping':
         return rpcResult(res, id, {});
       case 'tools/list': {
+        // ENG-2747: MCP directories (mcptry, registry crawlers) send tools/list with no credentials
+        // after initialize answers 401, and score a server on the tools they can see. The default
+        // list is already public (docs.agentweb.pro/zoma and /api/meta-toolkit/skill.md), so a
+        // request that carries no Authorization header gets it. A presented token is still
+        // validated (invalid or expired stays 401 + challenge, so refresh is unchanged), and
+        // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
+        if (!req.headers.authorization) {
+          return rpcResult(res, id, { tools: toolkitManifest(false) });
+        }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
         return rpcResult(res, id, { tools: await toolsFor(caller) });
       }
