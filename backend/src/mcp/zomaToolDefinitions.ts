@@ -132,7 +132,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS'] },
+          action: { type: 'string', enum: ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS'], description: 'What to do. The tool description lists the inputs each action needs.' },
           account_id: { type: 'string', description: 'Meta ad account id; needed only when more than one is connected.' },
           audience_id: { type: 'string', description: 'Custom audience id (GET, LIST_AD_SETS, UPDATE, ADD_USERS, REMOVE_USERS, DELETE; optional for EXCLUDE_CUSTOMERS).' },
           ad_set_ids: { type: 'array', items: { type: 'string' }, description: 'EXCLUDE_CUSTOMERS: 1-50 ad set ids to exclude the audience from.' },
