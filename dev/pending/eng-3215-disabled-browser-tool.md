@@ -1,3 +1,0 @@
-## ENG-3215: switched-off browser tools fail with a clear refusal, not "Unknown tool" (2026-11-29)
-
-Production has the `playwright` MCP server off for the agent (`excludeFromAgent`, ENG-3187, since 2026-11-26). Every `playwright_browser_*` call the model still made failed as `Unknown tool: ...`, classified `bug` and filed as ENG-3215. The registry now records switched-off server prefixes (`backend/src/mcp/client/disabledAgentServers.ts`) and refuses those calls with "is switched off for the agent in this deployment. Do not retry it"; the classifiers map that to `tool_unavailable` / `model_uninstalled_tool`, so it leaves the investigate set. Genuinely unknown tools keep the old message. The browser is NOT re-enabled.
