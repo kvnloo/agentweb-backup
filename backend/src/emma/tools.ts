@@ -4942,6 +4942,12 @@ emmaToolRegistry.register({
           type: 'array',
           items: { type: 'string' },
           description: 'Optional URLs of images/videos to attach. REQUIRED for YouTube — must be a direct video file URL (e.g. .mp4). The video will be downloaded and uploaded to YouTube.'
+        },
+        ai_disclosure: {
+          type: 'object',
+          description: 'YouTube only. Per-video AI disclosure, e.g. the approved content-factory job.json ai_disclosure block. contains_synthetic_media is sent to YouTube as status.containsSyntheticMedia. Omit when the user has not stated it.',
+          properties: { contains_synthetic_media: { type: 'boolean' } },
+          required: ['contains_synthetic_media']
         }
       },
       required: ['content']
@@ -4950,7 +4956,7 @@ emmaToolRegistry.register({
   execute: async (args: any, context?: any) => {
     // ENG-827: the context carries `assertPublishStillAuthorized`, which the handler
     // runs immediately before the post becomes real — see postOnConnectedAccount.
-    return await agentModeService.postOnConnectedAccount(context?.userId, args.account_id, args.content, args.media_urls, args.platform, context);
+    return await agentModeService.postOnConnectedAccount(context?.userId, args.account_id, args.content, args.media_urls, args.platform, context, args.ai_disclosure);
   }
 });
 

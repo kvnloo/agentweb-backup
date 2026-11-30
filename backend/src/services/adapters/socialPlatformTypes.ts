@@ -1,4 +1,5 @@
 import { ConnectedAccount } from '../connectedAccountsDb';
+import { PublishDisclosure } from '../../utils/aiDisclosure';
 
 export interface PostResult {
   success: boolean;
@@ -77,8 +78,9 @@ export interface SocialPlatformAdapter {
    * @param mediaUrls - Optional media URLs to attach
    * @param userId - Optional user ID for token refresh capability
    * @param assertStillAuthorized - ENG-827 re-check, called just before the post is committed
+   * @param disclosure - Per-post AI disclosure (YouTube: status.containsSyntheticMedia). Other adapters ignore it.
    */
-  createPost(account: ConnectedAccount, content: string, mediaUrls?: string[], userId?: string, assertStillAuthorized?: AssertStillAuthorized): Promise<PostResult>;
+  createPost(account: ConnectedAccount, content: string, mediaUrls?: string[], userId?: string, assertStillAuthorized?: AssertStillAuthorized, disclosure?: PublishDisclosure): Promise<PostResult>;
 
   /**
    * Create a comment on a post

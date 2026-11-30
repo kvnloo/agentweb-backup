@@ -3,6 +3,7 @@ import { ConnectedAccount, YouTubeConfig, updateAccountTokens } from '../connect
 import { SocialPlatformAdapter, PostResult, PostMetric, AccountMetrics, PostAnalytics, AssertStillAuthorized } from './socialPlatformTypes';
 import { getYouTubeConfig } from '../../config/integrations';
 import { PublishConsentWithdrawn, isPublishConsentWithdrawn } from '../../utils/publishConsentWithdrawn';
+import { PublishDisclosure } from '../../utils/aiDisclosure';
 
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const YOUTUBE_UPLOAD_URL = 'https://www.googleapis.com/upload/youtube/v3/videos';
@@ -63,7 +64,7 @@ async function withTokenRefresh<T>(
 
 export class YouTubeAdapter implements SocialPlatformAdapter {
 
-  async createPost(account: ConnectedAccount, content: string, mediaUrls?: string[], userId?: string, assertStillAuthorized?: AssertStillAuthorized): Promise<PostResult> {
+  async createPost(account: ConnectedAccount, content: string, mediaUrls?: string[], userId?: string, assertStillAuthorized?: AssertStillAuthorized, disclosure?: PublishDisclosure): Promise<PostResult> {
     const config = account.config;
     if (!isYouTubeChannel(config)) {
       throw new Error('Account must be a YouTube channel to post.');
@@ -135,7 +136,15 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
             description: content,
             categoryId: '22',
           },
-          status: { privacyStatus: withdrawnAfterUpload ? 'private' : 'public' },
+          status: {
+            privacyStatus: withdrawnAfterUpload ? 'private' : 'public',
+            // Per-video AI disclosure. Sent whenever the caller supplied one — `false`
+            // included, since it is a declaration, not an absence — and kept on the
+            // private fallback so a withdrawn publish is still labelled correctly.
+            ...(typeof disclosure?.containsSyntheticMedia === 'boolean'
+              ? { containsSyntheticMedia: disclosure.containsSyntheticMedia }
+              : {}),
+          },
         },
         {
           params: { part: 'snippet,status' },

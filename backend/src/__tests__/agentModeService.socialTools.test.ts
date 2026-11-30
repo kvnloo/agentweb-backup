@@ -295,6 +295,8 @@ describe('AgentModeService - Social Media Tools', () => {
         'user-123',
         // ENG-827: the last-moment consent re-check, undefined outside a gated
         // scheduled dispatch so interactive posting is unchanged.
+        undefined,
+        // Per-video AI disclosure: undefined when the caller supplied none.
         undefined
       );
       expect(result.success).toBe(true);

@@ -1714,7 +1714,13 @@ mcpToolRegistry.register({
       properties: {
         account_id: { type: 'string', description: 'Connected account ID' },
         content: { type: 'string', description: 'Post content' },
-        media_urls: { type: 'array', items: { type: 'string' }, description: 'Optional media URLs' }
+        media_urls: { type: 'array', items: { type: 'string' }, description: 'Optional media URLs' },
+        ai_disclosure: {
+          type: 'object',
+          description: 'YouTube only. { contains_synthetic_media: boolean } → status.containsSyntheticMedia',
+          properties: { contains_synthetic_media: { type: 'boolean' } },
+          required: ['contains_synthetic_media']
+        }
       },
       required: ['account_id', 'content']
     }
@@ -1725,7 +1731,10 @@ mcpToolRegistry.register({
     if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/post-on-account', context: ctx(context),
-      body: { account_id: args.account_id, content: args.content, media_urls: args.media_urls || [] }
+      body: {
+        account_id: args.account_id, content: args.content, media_urls: args.media_urls || [],
+        ...(args.ai_disclosure !== undefined ? { ai_disclosure: args.ai_disclosure } : {}),
+      }
     });
     return jsonResult(data);
   }

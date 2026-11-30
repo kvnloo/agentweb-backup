@@ -38455,7 +38455,18 @@ IMPORTANT: Always respond with valid JSON. Escape quotes in the content properly
   }
 
   // Post on connected account helper
-  async postOnConnectedAccount(userId: string, accountId: string | undefined, content: string, mediaUrls: string[] = [], platform?: string, toolContext?: any): Promise<any> {
+  async postOnConnectedAccount(userId: string, accountId: string | undefined, content: string, mediaUrls: string[] = [], platform?: string, toolContext?: any, aiDisclosure?: unknown): Promise<any> {
+    // content-factory hands over the approved job's `ai_disclosure` block verbatim.
+    // A malformed one refuses the publish before any account lookup or upload.
+    const { parseAiDisclosure, InvalidAiDisclosure } = await import('../utils/aiDisclosure');
+    let disclosure;
+    try {
+      disclosure = parseAiDisclosure(aiDisclosure);
+    } catch (err) {
+      if (err instanceof InvalidAiDisclosure) return { success: false, message: err.message };
+      throw err;
+    }
+
     console.log('[AgentMode] postOnConnectedAccount called:', {
       userId,
       accountId,
@@ -38558,7 +38569,8 @@ IMPORTANT: Always respond with valid JSON. Escape quotes in the content properly
       // that commit straight away (X) need nothing and ignore it.
       const result = await adapter.createPost(
         account, content, mediaUrls, ownerUserId,
-        toolContext?.assertPublishStillAuthorized
+        toolContext?.assertPublishStillAuthorized,
+        disclosure
       );
 
       // An adapter that abandoned the post on a withdrawn consent reports it as a

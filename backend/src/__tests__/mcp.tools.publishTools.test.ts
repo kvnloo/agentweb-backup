@@ -105,6 +105,23 @@ describe('MCP Publishing & Content Tools', () => {
       expect(schema?.properties?.media_urls).toBeDefined();
       expect(schema?.properties?.media_urls?.type).toBe('array');
     });
+
+    it.each([true, false])('forwards ai_disclosure.contains_synthetic_media=%s across the self-call', async (value) => {
+      const { mcpFetch } = jest.requireMock('../mcp/server/httpClient');
+      mcpFetch.mockResolvedValue({ success: true });
+      const tool = mcpToolRegistry.getTool('post_on_account');
+
+      await tool?.execute(
+        { account_id: 'UC-factory', content: 'Loop Choir #1', media_urls: ['https://media.example/loop.mp4'],
+          ai_disclosure: { contains_synthetic_media: value } },
+        { userId: 'u1' },
+      );
+
+      expect(mcpFetch).toHaveBeenCalledWith(expect.objectContaining({
+        path: '/api/emma/post-on-account',
+        body: expect.objectContaining({ ai_disclosure: { contains_synthetic_media: value } }),
+      }));
+    });
   });
 
   describe('list_connected_accounts tool', () => {

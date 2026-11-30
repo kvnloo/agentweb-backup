@@ -413,3 +413,28 @@ describe('Emma API Routes', () => {
     });
   });
 });
+
+describe('POST /api/emma/post-on-account — per-video AI disclosure hand-off', () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/emma', emmaApiRoutes);
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it.each([true, false])('forwards ai_disclosure.contains_synthetic_media=%s to the publish hand-off', async (value) => {
+    mockService.postOnConnectedAccount.mockResolvedValue({ success: true });
+
+    const res = await request(app).post('/api/emma/post-on-account').send({
+      account_id: 'UC-factory',
+      content: 'Loop Choir #1',
+      media_urls: ['https://media.example/loop.mp4'],
+      ai_disclosure: { contains_synthetic_media: value },
+    });
+
+    expect(res.status).toBe(200);
+    expect(mockService.postOnConnectedAccount).toHaveBeenCalledWith(
+      'user-123', 'UC-factory', 'Loop Choir #1', ['https://media.example/loop.mp4'],
+      undefined, undefined, { contains_synthetic_media: value },
+    );
+  });
+});
