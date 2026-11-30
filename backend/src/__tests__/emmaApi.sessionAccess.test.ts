@@ -198,6 +198,17 @@ describe.each(ROUTES)('$method $path ($name)', (route) => {
   }
 });
 
+// ENG-2840 (Opslane run 2613): another account's session answers 404 before any model check, whatever llm_model names.
+describe('create-html-from-template checks the session before the model', () => {
+  it('answers 404 for another account\'s session even with a model the caller may not use', async () => {
+    const route = ROUTES.find((r) => r.path === '/api/emma/create-html-from-template')!;
+    const res = await send(route, userToken('other-1'), { ...route.body, session_id: 'sess-owner', llm_model: 'agentweb-model' });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ message: 'Session not found' });
+    expect(route.service).not.toHaveBeenCalled();
+  });
+});
+
 describe('MCP self-calls (real mcpFetch -> real authenticateToken -> route)', () => {
   let server: http.Server;
   const previousPort = process.env.PORT;
