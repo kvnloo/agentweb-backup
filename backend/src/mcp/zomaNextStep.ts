@@ -110,12 +110,12 @@ export function zomaNextStep(toolName: string, args: any, result: unknown): stri
   if (toolName === 'zoma_measurement_report') {
     return 'Share report_url with the user and walk through the findings. Campaigns marked new_delivery are qualitative signals only: no winner/loser or pause/scale call on them.';
   }
-  if (toolName === 'zoma_report_schedule') return 'Tell the user the schedule now in effect; they can change cadence, pause, resume or stop it any time.';
+  if (toolName === 'zoma_report_schedule' || toolName === 'zoma_report_schedule_write' || toolName === 'zoma_report_schedule_read') return 'Tell the user the schedule now in effect; they can change cadence, pause, resume or stop it any time.';
   if (toolName === 'zoma_usage') return 'Ask about results with zoma_ads_report, e.g. spend and ROAS by campaign for the last 7 days.';
   if (toolName === 'zoma_prepare_upload') return 'Run the upload_command with the real file path, then pass file_url to the creative upload call.';
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
-  if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api') {
+  if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return 'Summarize this for the user, then offer the next useful question (e.g. "How did my Google campaigns do this month?" via call_google_ads_reporting_api mode=dashboard) or a change — every change is previewed before it runs.';
   }
   if (toolName === 'x_ads_read' || toolName === 'x_ads_write') {
