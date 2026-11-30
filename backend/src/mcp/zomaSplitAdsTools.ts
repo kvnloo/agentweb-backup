@@ -1,0 +1,112 @@
+/**
+ * ENG-3193 — Zoma's catch-all Meta and Google ads tools, split so no advertised tool mixes reads
+ * and writes. Claude's connector directory rejects an MCP tool that accepts both safe and unsafe
+ * operations; X Ads was split the same way from the start (x_ads_read / x_ads_write, ENG-3142).
+ *
+ *   call_meta_marketing_api → meta_ads_read (LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY)
+ *                             meta_ads_write (CREATE, UPDATE, COPY, creative uploads)
+ *                             meta_ads_delete (ARCHIVE, DELETE)
+ *   call_google_ads_api     → google_ads_read (LIST, SEARCH)
+ *                             google_ads_write (CREATE, UPDATE, ADD, ADD_NEGATIVE, UPLOAD)
+ *                             google_ads_remove (REMOVE)
+ *   zoma_custom_audiences   → zoma_audiences_read (LIST, GET, LIST_AD_SETS)            (ENG-3218)
+ *                             zoma_audiences_write (CREATE, UPDATE, ADD_USERS, REMOVE_USERS, EXCLUDE_CUSTOMERS)
+ *                             zoma_audiences_delete (DELETE)
+ *
+ * The split is a name and action-set check in front of the existing dispatcher, nothing more:
+ * the gateway resolves a split name to its legacy tool before routing, so every call still goes
+ * through the same surface checks, preview → confirm guard, read-back and metering. An action
+ * outside a split tool's set is refused before any account lookup or upstream call.
+ *
+ * The legacy names keep dispatching for existing clients but are no longer advertised. Emma's
+ * own agent-mode registry is untouched: it still registers and calls the legacy names.
+ */
+import { MetaToolkitRefusal } from './metaToolkitErrors';
+
+export const META_MARKETING_API_TOOL = 'call_meta_marketing_api';
+export const GOOGLE_ADS_API_TOOL = 'call_google_ads_api';
+export const CUSTOM_AUDIENCES_TOOL = 'zoma_custom_audiences';
+
+export const META_ADS_READ_TOOL = 'meta_ads_read';
+export const META_ADS_WRITE_TOOL = 'meta_ads_write';
+export const META_ADS_DELETE_TOOL = 'meta_ads_delete';
+export const GOOGLE_ADS_READ_TOOL = 'google_ads_read';
+export const GOOGLE_ADS_WRITE_TOOL = 'google_ads_write';
+export const GOOGLE_ADS_REMOVE_TOOL = 'google_ads_remove';
+export const AUDIENCES_READ_TOOL = 'zoma_audiences_read';
+export const AUDIENCES_WRITE_TOOL = 'zoma_audiences_write';
+export const AUDIENCES_DELETE_TOOL = 'zoma_audiences_delete';
+
+export type SplitAdsToolKind = 'read' | 'write' | 'delete';
+
+export interface SplitAdsTool {
+  name: string;
+  legacy: typeof META_MARKETING_API_TOOL | typeof GOOGLE_ADS_API_TOOL | typeof CUSTOM_AUDIENCES_TOOL;
+  kind: SplitAdsToolKind;
+  actions: readonly string[];
+}
+
+export const ZOMA_SPLIT_ADS_TOOLS: readonly SplitAdsTool[] = [
+  { name: META_ADS_READ_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'read', actions: ['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'] },
+  { name: META_ADS_WRITE_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'COPY', 'UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] },
+  { name: META_ADS_DELETE_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'delete', actions: ['ARCHIVE', 'DELETE'] },
+  { name: GOOGLE_ADS_READ_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'read', actions: ['LIST', 'SEARCH'] },
+  { name: GOOGLE_ADS_WRITE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD'] },
+  { name: GOOGLE_ADS_REMOVE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'delete', actions: ['REMOVE'] },
+  // ENG-3218: together exactly AUDIENCE_READ_ACTIONS + AUDIENCE_WRITE_ACTIONS (zomaToolDefinitions.ts).
+  { name: AUDIENCES_READ_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'read', actions: ['LIST', 'GET', 'LIST_AD_SETS'] },
+  { name: AUDIENCES_WRITE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'EXCLUDE_CUSTOMERS'] },
+  { name: AUDIENCES_DELETE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'delete', actions: ['DELETE'] },
+];
+
+const BY_NAME = new Map(ZOMA_SPLIT_ADS_TOOLS.map((t) => [t.name, t]));
+
+export function splitAdsTool(name: string): SplitAdsTool | undefined {
+  return BY_NAME.get(name);
+}
+
+/** Properties that only a write takes; a read tool neither advertises nor accepts them. */
+const WRITE_ONLY_PROPS = ['confirm', 'preview_token', 'confirm_recent_spend', 'confirm_in_use'];
+/** Properties that only a delete takes (ARCHIVE/DELETE spend check, audience in-use override). */
+const DELETE_ONLY_PROPS = ['confirm_recent_spend', 'confirm_in_use'];
+
+/**
+ * Resolve a split tool call to the legacy tool that executes it. Returns null for any other
+ * name (dispatch unchanged). Throws MetaToolkitRefusal when the action is not this tool's.
+ */
+export function resolveSplitAdsToolCall(name: string, args: any): string | null {
+  const tool = BY_NAME.get(name);
+  if (!tool) return null;
+  const action = String(args?.action ?? '');
+  if (!tool.actions.includes(action)) {
+    const owner = ZOMA_SPLIT_ADS_TOOLS.find((t) => t.legacy === tool.legacy && t.actions.includes(action));
+    throw new MetaToolkitRefusal(
+      `${name} action must be one of ${tool.actions.join(', ')}.${owner ? ` ${action} is done with ${owner.name}.` : ''}`,
+    );
+  }
+  if (tool.kind === 'read') {
+    // An explicit false/empty write-only arg is a no-op on a read, so it is accepted (Opslane run 2593).
+    const sent = WRITE_ONLY_PROPS.filter((p) => args?.[p] !== undefined && args[p] !== false && args[p] !== null && args[p] !== '');
+    if (sent.length) throw new MetaToolkitRefusal(`${name} is read-only and does not take ${sent.join(', ')}.`);
+  }
+  return tool.legacy;
+}
+
+/**
+ * One advertised definition for a split tool, derived from the legacy tool's narrowed definition:
+ * the action enum is the tool's own set, `entities` (when given) narrows entity_type, and a read
+ * tool drops the write-only properties. `confirm_recent_spend` and `confirm_in_use` are delete only.
+ */
+export function splitAdsToolDefinition(base: any, name: string, description: string, entities?: readonly string[]): any {
+  const tool = BY_NAME.get(name);
+  if (!tool || tool.legacy !== base?.name) throw new Error(`Split ads tool ${name} does not derive from ${base?.name}`);
+  const def = JSON.parse(JSON.stringify(base));
+  const props = def.inputSchema.properties;
+  props.action = { ...props.action, enum: [...tool.actions] };
+  if (entities && props.entity_type) props.entity_type = { ...props.entity_type, enum: [...entities] };
+  if (tool.kind === 'read') for (const p of WRITE_ONLY_PROPS) delete props[p];
+  if (tool.kind === 'write') for (const p of DELETE_ONLY_PROPS) delete props[p];
+  def.name = name;
+  def.description = description;
+  return def;
+}
