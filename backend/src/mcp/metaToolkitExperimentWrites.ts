@@ -70,8 +70,8 @@ const CELLS_PROP = {
   },
 };
 const SPEC_PROPS = {
-  name: { type: 'string', minLength: 1, maxLength: 200 },
-  description: { type: 'string', maxLength: 1000 },
+  name: { type: 'string', minLength: 1, maxLength: 200, description: 'Study name, 1 to 200 characters. Required to create; on an update, the new name.' },
+  description: { type: 'string', maxLength: 1000, description: 'Optional notes about the study, up to 1,000 characters. On an update, the new text.' },
   start_time: { type: 'integer', description: 'Unix seconds; must be in the future. Default: 24 hours from now.' },
   end_time: { type: 'integer', description: 'Unix seconds; 4 to 90 days after start_time.' },
 };
@@ -82,7 +82,7 @@ export const META_EXPERIMENT_WRITE_TOOL_DEFINITIONS = [
     description: 'Read-only. Check whether campaigns of the selected Meta ad account can run in a new A/B test or lift study; returns eligible plus reasons.',
     inputSchema: {
       type: 'object',
-      properties: { ...ACCOUNT_PROP, campaign_ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^[0-9]+$' } } },
+      properties: { ...ACCOUNT_PROP, campaign_ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^[0-9]+$' }, description: '1 to 50 campaign IDs (digits only) from the selected ad account, e.g. from list_meta_ads_campaigns.' } },
       required: ['campaign_ids'], additionalProperties: false,
     },
   },
@@ -96,7 +96,7 @@ export const META_EXPERIMENT_WRITE_TOOL_DEFINITIONS = [
     description: 'Update the name, description, start or end time of an A/B split test on this ad account. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.',
     inputSchema: {
       type: 'object',
-      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
+      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$', description: 'A/B test or lift study ID (digits only), from ads_experiment_list_tests. It must belong to the selected ad account.' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
       required: ['study_id'], additionalProperties: false,
     },
   },

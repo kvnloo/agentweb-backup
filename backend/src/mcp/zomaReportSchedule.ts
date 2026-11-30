@@ -434,7 +434,7 @@ export const ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION = {
   inputSchema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS] },
+      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS], description: 'What to change. The tool description says what each action does.' },
       cadence: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.cadence,
       industry: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.industry,
       account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },

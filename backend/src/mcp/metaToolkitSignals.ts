@@ -23,13 +23,15 @@ export const SIGNAL_READ_DEFINITIONS = names.map((name) => ({
     type: 'object',
     properties: {
       account_id: { type: 'string', description: 'Connected Meta ad account; optional when exactly one is connected.' },
-      ...(!['ads_get_datasets', 'ads_get_customconversions'].includes(name) ? { pixel_id: { type: 'string', pattern: '^[0-9]+$' } } : {}),
+      ...(!['ads_get_datasets', 'ads_get_customconversions'].includes(name) ? { pixel_id: { type: 'string', pattern: '^[0-9]+$', description: 'Dataset (pixel) ID, digits only, from ads_get_datasets. It must belong to the selected ad account.' } } : {}),
       ...(['ads_get_datasets', 'ads_get_customconversions', 'ads_pixel_event_read'].includes(name) ? {
-        limit: { type: 'integer', minimum: 1, maximum: 100 }, after: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Results per page, 1 to 100. Defaults to 100.' },
+        after: { type: 'string', description: 'Paging cursor: paging.cursors.after from the previous page. Omit for the first page.' },
       } : {}),
       ...(name === 'ads_get_dataset_stats' ? {
-        aggregation: { type: 'string', enum: ['event', 'match_keys', 'url', 'host', 'device_type', 'pixel_fire'] },
-        start_time: { type: 'string' }, end_time: { type: 'string' },
+        aggregation: { type: 'string', enum: ['event', 'match_keys', 'url', 'host', 'device_type', 'pixel_fire'], description: 'How Meta groups the stats: by event name, match keys, URL, host, device type or pixel fire. Omit for Meta\'s default.' },
+        start_time: { type: 'string', description: 'Start of the window: unix seconds or an ISO 8601 date. Must be before end_time.' },
+        end_time: { type: 'string', description: 'End of the window: unix seconds or an ISO 8601 date.' },
       } : {}),
     },
     ...(!['ads_get_datasets', 'ads_get_customconversions'].includes(name) ? { required: ['pixel_id'] } : {}),
