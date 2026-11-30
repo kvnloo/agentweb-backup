@@ -141,5 +141,16 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 <!-- zoma-linkedin-writes:end -->
 <!-- zoma-linkedin:end -->
 
+<!-- zoma-x:start -->
+## X Ads (when enabled for the account)
+`x_ads_read` reads the connected X Ads account and changes nothing: `LIST_ACCOUNTS`, `LIST_FUNDING_INSTRUMENTS`, `LIST_CAMPAIGNS` (`campaign_ids`?), `LIST_LINE_ITEMS` (`campaign_ids`? or `line_item_ids`?), `LIST_PROMOTED_TWEETS` (`line_item_ids`?) and `GET_STATS` (`entity`, 1–20 `entity_ids`, `start_date`, `end_date` as `YYYY-MM-DD` in the account time zone, `granularity` DAY or TOTAL, `metric_groups` default ENGAGEMENT + BILLING; up to 90 days). Money fields ending in `_local_micro` are micros of the account currency (1,000,000 = 1.00). With more than one X ad account, pass `account_id`.
+- **Changes:** `x_ads_write` uses the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule.
+- **Budgets live on line items.** X no longer accepts campaign budgets: `CAMPAIGN CREATE` takes `name`, a `funding_instrument_id` (an ACTIVE one from `LIST_FUNDING_INSTRUMENTS`; none means the user must add a payment method at ads.x.com Billing) and optional `start_time`/`end_time`, with no budget.
+- `LINE_ITEM CREATE` takes `campaign_id`, `name`, `objective` (ENGAGEMENTS, WEBSITE_CLICKS, REACH, FOLLOWERS, VIDEO_VIEWS, APP_INSTALLS, APP_ENGAGEMENTS, PREROLL_VIEWS), `daily_budget`, and optionally `total_budget`, `bid_amount` (omit for automatic bidding), `placements` (default ALL_ON_TWITTER) and `targeting` (`locations`, `keywords`, `follower_lookalike_user_ids`). A line item runs 30 days from its start unless `end_time` is set. `UPDATE` changes `name`, `bid_amount`, `daily_budget` or `total_budget`.
+- `PROMOTED_TWEET CREATE` promotes 1–50 existing posts (`tweet_ids`) on a line item.
+- Budgets and bids are major units of the account currency (`daily_budget: 50` = 50.00/day); the preview echoes the micros.
+- New campaigns and line items are always created PAUSED. Turning one on is `PAUSE`/`ACTIVATE` with its own preview and approval; activating a campaign can spend up to the sum of its line items' daily budgets, so say that when asking.
+
+<!-- zoma-x:end -->
 ## Usage
 Call `zoma_usage` when the user asks what they have used this month. Billing is not enabled yet; usage is only recorded.

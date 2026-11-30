@@ -192,14 +192,15 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     const end = lines.findIndex((l) => l.trim() === '<!-- zoma-linkedin:end -->');
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
-    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n');
+    // X Ads section is flag-gated (on by default): its markers are not served.
+    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n').replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');
     const keepGoogle = (text: string) => text.replace(/<!-- zoma-google:(start|end) -->\n?/g, '');
     expect(zomaSkillDoc(doc, false, false, false)).toBe(stripGoogle(withoutBlock));
     expect(zomaSkillDoc(doc, true, false, false)).toBe(keepGoogle(withoutBlock));
     expect(Buffer.byteLength(zomaSkillDoc(doc, false, false, false))).toBe(Buffer.byteLength(stripGoogle(withoutBlock)));
-    // main's spacing before "## Usage": two blank lines once Google is stripped, one when it is kept
-    expect(zomaSkillDoc(doc, false, false, false)).toMatch(/[^\n]\n\n\n## Usage\n/);
+    // with the X Ads section served (flag on here), exactly one blank line precedes "## Usage"
+    expect(zomaSkillDoc(doc, false, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
     expect(zomaSkillDoc(doc, true, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
   });
 
