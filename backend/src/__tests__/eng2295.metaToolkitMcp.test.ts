@@ -13,7 +13,7 @@ class MockRefusal extends Error {}
 
 const mockAuthenticate = jest.fn();
 const mockHandle = jest.fn();
-const mockManifest = jest.fn(() => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
+const mockManifest = jest.fn((..._args: any[]) => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
 
 jest.mock('../mcp/metaToolkitGateway', () => ({
   authenticateMetaToolkitCaller: (...a: any[]) => mockAuthenticate(...a),
@@ -21,7 +21,7 @@ jest.mock('../mcp/metaToolkitGateway', () => ({
   MetaToolkitAuthError: MockAuthError,
 }));
 jest.mock('../mcp/metaToolkitManifest', () => ({
-  getMetaToolkitManifest: () => mockManifest(),
+  getMetaToolkitManifest: (...a: any[]) => mockManifest(...a),
   MetaToolkitRefusal: MockRefusal,
 }));
 
@@ -84,6 +84,23 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.result.tools).toEqual([
       { name: 'meta_get_insights', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
     ]);
+    // The anonymous list follows the global measurement-reports flag only (no per-user lookup).
+    expect(mockManifest).toHaveBeenCalledWith(undefined, { measurementReports: false });
+    process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED = 'true';
+    try {
+      await rpc({ jsonrpc: '2.0', id: 25, method: 'tools/list' }).expect(200);
+      expect(mockManifest).toHaveBeenLastCalledWith(undefined, { measurementReports: true });
+    } finally {
+      delete process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED;
+    }
+  });
+
+  it('an empty Authorization header gets the same public list; a bare "Bearer" is still 401', async () => {
+    const empty = await rpc({ jsonrpc: '2.0', id: 26, method: 'tools/list' }, ' ').expect(200);
+    expect(empty.body.result.tools).toHaveLength(1);
+    mockAuthenticate.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+    await rpc({ jsonrpc: '2.0', id: 27, method: 'tools/list' }, 'Bearer').expect(401);
+    expect(mockAuthenticate).toHaveBeenCalledWith('Bearer');
   });
 
   it('a presented token on tools/list is still validated: invalid or expired stays 401 and nothing is listed', async () => {

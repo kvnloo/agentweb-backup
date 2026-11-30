@@ -66,6 +66,9 @@ describe('ENG-2282 Meta Toolkit manifest', () => {
   it('narrows the advertised schema: no client_id, no excluded actions, no tracking override', () => {
     const manifest = getMetaToolkitManifest();
     for (const def of manifest) expect(def.inputSchema.properties.client_id).toBeUndefined();
+    // ENG-2747: the list is public, so no description may advertise the removed client_id either.
+    for (const def of manifest) expect(def.description).not.toMatch(/Admin-only: pass client_id/);
+    expect(manifest.find((d: any) => d.name === 'list_meta_ads_campaigns')?.description).toMatch(/get_meta_ads_metrics\.$/);
     // ENG-3193: the legacy multiplexed tool is split; together the three tools advertise its surface.
     const split = manifest.filter((d: any) => ['meta_ads_read', 'meta_ads_write', 'meta_ads_delete'].includes(d.name));
     expect(split).toHaveLength(3);
