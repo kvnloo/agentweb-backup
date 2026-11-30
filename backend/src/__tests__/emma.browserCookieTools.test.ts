@@ -184,12 +184,26 @@ describe('load_browser_cookies', () => {
     expect(result.cookieCount).toBe(1);
   });
 
-  it('should reject when Playwright tools are not available', async () => {
+  it('reports unavailable (not a false deferral) when browser tools exist but none can inject cookies (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
-    ctx.service.toolRegistry.getAllTools = () => [];
-    await expect(executeTool('load_browser_cookies', {}, ctx))
-      .rejects.toThrow('Playwright browser tools are not available');
+    ctx.service.toolRegistry.getAllTools = () => [{ name: 'playwright_browser_navigate', definition: {} }];
+    const result = await executeTool('load_browser_cookies', {}, ctx);
+    expect(result).toMatchObject({ success: false, unavailable: true, cookieCount: sampleCookies.length });
+    expect(result.deferred).toBeUndefined();
+    expect(result.message).toMatch(/cannot receive saved cookies/);
+    expect(ctx.service.executeTool).not.toHaveBeenCalled();
+  });
+
+  it('reports unavailable (no throw, no false success) when no browser tool is registered at all (ENG-3216)', async () => {
+    mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
+    const ctx = createMockContext();
+    ctx.service.toolRegistry.getAllTools = () => [{ name: 'web_search', definition: {} }, { name: 'mark_browser_session_failed', definition: {} }, { name: 'save_browser_cookies', definition: {} }];
+    const result = await executeTool('load_browser_cookies', {}, ctx);
+    expect(result).toMatchObject({ success: false, unavailable: true });
+    expect(result.deferred).toBeUndefined();
+    expect(result.message).toMatch(/not available/);
+    expect(ctx.service.executeTool).not.toHaveBeenCalled();
   });
 });
 

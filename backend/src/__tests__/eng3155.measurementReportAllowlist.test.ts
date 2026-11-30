@@ -154,8 +154,8 @@ describe('gates', () => {
   it('manifest: report tools listed only when the caller is enabled; default = flag only', () => {
     const names = (opts?: { measurementReports?: boolean }) => getMetaToolkitManifest(undefined, opts).map((d: any) => d.name);
     expect(names()).not.toContain('zoma_measurement_report');
-    expect(names({ measurementReports: true })).toEqual(expect.arrayContaining(['zoma_measurement_report', 'zoma_report_schedule']));
-    expect(names({ measurementReports: false })).not.toContain('zoma_report_schedule');
+    expect(names({ measurementReports: true })).toEqual(expect.arrayContaining(['zoma_measurement_report', 'zoma_report_schedule_read', 'zoma_report_schedule_write']));
+    expect(names({ measurementReports: false })).not.toContain('zoma_report_schedule_read');
     process.env[ZOMA_MEASUREMENT_REPORTS_FLAG] = 'true';
     expect(names()).toContain('zoma_measurement_report');
   });
