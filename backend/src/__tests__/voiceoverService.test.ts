@@ -10,6 +10,12 @@ jest.mock("../utils/s3Utils", () => ({
 
 jest.mock("axios");
 
+// ENG-2840: the mux downloads go through the SSRF-guarded caller-URL fetch.
+jest.mock("../utils/callerUrlFetch", () => ({
+  ...jest.requireActual("../utils/callerUrlFetch"),
+  fetchCallerUrlBuffer: jest.fn(),
+}));
+
 jest.mock("child_process", () => ({
   spawn: jest.fn(),
 }));
@@ -22,7 +28,8 @@ jest.mock("fs", () => ({
   unlinkSync: jest.fn(),
 }));
 
-import { generateVoiceover, listVoices, muxVideoWithAudio, VOICE_PRESETS } from "../services/voiceoverService";
+import { generateVoiceover, listVoices, muxVideoWithAudio, VOICE_PRESETS, MUX_VIDEO_MAX_BYTES, MUX_AUDIO_MAX_BYTES } from "../services/voiceoverService";
+import { fetchCallerUrlBuffer, CallerUrlBlockedError, CallerUrlTooLargeError } from "../utils/callerUrlFetch";
 import { uploadFileToS3 } from "../utils/s3Utils";
 import * as fs from "fs";
 import { spawn } from "child_process";
@@ -31,6 +38,7 @@ import { spawn } from "child_process";
 const mockAxios: any = jest.requireMock("axios");
 const mockUploadFileToS3 = uploadFileToS3 as jest.Mock;
 const mockSpawn = spawn as jest.Mock;
+const mockFetchBuffer = fetchCallerUrlBuffer as jest.Mock;
 const mockFs = fs as jest.Mocked<typeof fs>;
 
 const FAKE_AUDIO = Buffer.from("fake-mp3-bytes");
@@ -226,7 +234,7 @@ describe("muxVideoWithAudio", () => {
   }
 
   it("auto-appends .mp4 extension when missing", async () => {
-    mockAxios.get.mockResolvedValue({ data: Buffer.from("fake") });
+    mockFetchBuffer.mockResolvedValue({ buffer: Buffer.from("fake"), contentType: "video/mp4", finalUrl: FAKE_VIDEO_URL });
     (mockFs.readFileSync as jest.Mock).mockReturnValue(Buffer.from("muxed"));
     mockSpawn.mockReturnValue(makeSpawnMock(0));
     mockUploadFileToS3.mockResolvedValueOnce({ success: true, url: "https://s3.example.com/out.mp4" });
@@ -238,7 +246,7 @@ describe("muxVideoWithAudio", () => {
   });
 
   it("returns failure when ffmpeg exits non-zero", async () => {
-    mockAxios.get.mockResolvedValue({ data: Buffer.from("fake") });
+    mockFetchBuffer.mockResolvedValue({ buffer: Buffer.from("fake"), contentType: "video/mp4", finalUrl: FAKE_VIDEO_URL });
     mockSpawn.mockReturnValue(makeSpawnMock(1, "ffmpeg error: no such file"));
 
     const result = await muxVideoWithAudio(FAKE_VIDEO_URL, FAKE_AUDIO_URL, "output.mp4", USER_ID);
@@ -248,7 +256,7 @@ describe("muxVideoWithAudio", () => {
   });
 
   it("returns failure when S3 upload of muxed video fails", async () => {
-    mockAxios.get.mockResolvedValue({ data: Buffer.from("fake") });
+    mockFetchBuffer.mockResolvedValue({ buffer: Buffer.from("fake"), contentType: "video/mp4", finalUrl: FAKE_VIDEO_URL });
     (mockFs.readFileSync as jest.Mock).mockReturnValue(Buffer.from("muxed"));
     mockSpawn.mockReturnValue(makeSpawnMock(0));
     mockUploadFileToS3.mockResolvedValueOnce({ success: false, error: "S3 quota exceeded" });
@@ -257,5 +265,42 @@ describe("muxVideoWithAudio", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/S3 quota exceeded/);
+  });
+
+  it("downloads both files through the guarded fetch, with a cap for each and the caller named", async () => {
+    mockFetchBuffer.mockResolvedValue({ buffer: Buffer.from("fake"), contentType: "video/mp4", finalUrl: FAKE_VIDEO_URL });
+    (mockFs.readFileSync as jest.Mock).mockReturnValue(Buffer.from("muxed"));
+    mockSpawn.mockReturnValue(makeSpawnMock(0));
+    mockUploadFileToS3.mockResolvedValueOnce({ success: true, url: "https://s3.example.com/out.mp4" });
+
+    await muxVideoWithAudio(FAKE_VIDEO_URL, FAKE_AUDIO_URL, "output.mp4", USER_ID);
+
+    expect(mockAxios.get).not.toHaveBeenCalled();
+    expect(mockFetchBuffer).toHaveBeenCalledWith(FAKE_VIDEO_URL, expect.objectContaining({ tool: "mux_video_with_audio", userId: USER_ID, maxBytes: MUX_VIDEO_MAX_BYTES, timeoutMs: 120000 }));
+    expect(mockFetchBuffer).toHaveBeenCalledWith(FAKE_AUDIO_URL, expect.objectContaining({ tool: "mux_video_with_audio", userId: USER_ID, maxBytes: MUX_AUDIO_MAX_BYTES, timeoutMs: 120000 }));
+  });
+
+  it("refuses an internal address with the generic message and runs no ffmpeg", async () => {
+    mockFetchBuffer.mockImplementation(async (url: string) => {
+      if (url.includes("169.254")) throw new CallerUrlBlockedError();
+      return { buffer: Buffer.from("fake"), contentType: "audio/mpeg", finalUrl: url };
+    });
+
+    const result = await muxVideoWithAudio("http://169.254.169.254/latest/meta-data/", FAKE_AUDIO_URL, "output.mp4", USER_ID);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Video+audio mux failed: That URL cannot be fetched. Use a public https link.");
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(mockUploadFileToS3).not.toHaveBeenCalled();
+  });
+
+  it("refuses a file over its cap and runs no ffmpeg", async () => {
+    mockFetchBuffer.mockRejectedValue(new CallerUrlTooLargeError(MUX_VIDEO_MAX_BYTES));
+
+    const result = await muxVideoWithAudio(FAKE_VIDEO_URL, FAKE_AUDIO_URL, "output.mp4", USER_ID);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/larger than the 209715200-byte limit/);
+    expect(mockSpawn).not.toHaveBeenCalled();
   });
 });
