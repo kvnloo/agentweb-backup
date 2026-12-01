@@ -797,7 +797,7 @@ export const getTaskExecution = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // A temporary `task-` id has no task row to check ownership against, so the execution's own owner is checked instead (ids are
@@ -890,7 +890,7 @@ export const getTaskExecutionPublic = async (req: Request, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Only return basic execution data for public access
@@ -927,7 +927,7 @@ export const getExecutionLog = async (req: Request, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     if (!execution.browser_use_log) {
@@ -1003,7 +1003,7 @@ export const generateShareToken = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // If a share token already exists, use it; otherwise, generate a new one
@@ -1100,7 +1100,7 @@ export const sendExecutionEmail = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
 
@@ -1608,6 +1608,9 @@ export const createRevisionExecution = async (req: AuthRequest, res: Response) =
     if (!revision_prompt || !assetUrl || !original_execution_id) {
       return res.status(400).json({ message: 'Missing required fields: revision_prompt, asset_url (image_url or report_url), original_execution_id' });
     }
+    if (typeof original_execution_id !== 'string') {
+      return res.status(400).json({ message: 'original_execution_id must be text' });
+    }
 
     // Get the task to verify ownership and get the original prompt
     const task = await taskDb.getTaskById(taskId);
@@ -1628,7 +1631,7 @@ export const createRevisionExecution = async (req: AuthRequest, res: Response) =
 
     // The original execution must belong to this task: its result files go into the revision prompt. A foreign one answers like a
     // missing one.
-    const originalExecution = await taskDb.getTaskExecutionById(String(original_execution_id));
+    const originalExecution = await taskDb.getTaskExecutionById(original_execution_id);
     if (!originalExecution || originalExecution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
