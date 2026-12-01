@@ -158,6 +158,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       args: { account_id: '1' },
       sessionId: 's-9',
       userAgent: 'claude-code/2',
+      // ENG-3225: the route learns whether the caller is read-only (Databricks) to shape the next step.
+      onCaller: expect.any(Function),
     });
     // ENG-3134: the result, then one actionable next step.
     expect(res.body.result.isError).toBe(false);
