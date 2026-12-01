@@ -620,9 +620,17 @@ export async function createRevision(taskId: string, executionId: string, revisi
     const { taskDb } = await import('../../services/db');
     console.log('AgentMode: Creating revision for task:', taskId, 'execution:', executionId, 'targetResultName:', targetResultName);
 
-    // Get the task to verify ownership
+    // Get the task to verify ownership. Only the task's owner or an admin may revise it, as on the portal's revision route
+    // (controllers/tasks.ts createRevisionExecution). Another account's task answers exactly like a missing one (ENG-2840: there
+    // was no ownership check here at all).
     const task = await taskDb.getTaskById(taskId);
-    if (!task) {
+    let mayRevise = !!task && task.userId === userId;
+    if (task && !mayRevise) {
+      const { userDb } = await import('../../services/db');
+      const caller = await userDb.getUserById(userId);
+      mayRevise = !!caller?.isAdmin;
+    }
+    if (!task || !mayRevise) {
       return {
         success: false,
         message: 'Task not found',
@@ -630,9 +638,9 @@ export async function createRevision(taskId: string, executionId: string, revisi
       };
     }
 
-    // Get the execution to verify it exists and is completed
+    // Get the execution to verify it exists, belongs to this task and is completed. Another task's execution answers like a missing one.
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    if (!execution || execution.taskId !== taskId) {
       return {
         success: false,
         message: 'Execution not found',
