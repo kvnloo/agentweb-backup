@@ -117,7 +117,7 @@ describe('registration (POST /register) with the free seats full', () => {
 
   it.each([
     ['a company address', company, 'invalid_signup_intent'],
-    ['a personal address', buyer, 'personal_email_not_allowed'],
+    ['a personal address', buyer, 'invalid_signup_intent'],
   ])('a forged Databricks marker with %s is refused before any seat decision', async (_label, email, code) => {
     const r = await signup(email, forgedMarker());
     expect(r.status).toBe(400);
