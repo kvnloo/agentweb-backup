@@ -41,6 +41,12 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   inspect_linkedin_account: 'read',
   search_user_assets: 'read',
   update_email_draft_for_lead: 'write',
+  // ENG-2840 (W2-11a): ask_crm only reads the caller's lists; the analysis writes two CSVs, deep research writes its report, and the
+  // template tool stores a template. The three writers spend model calls.
+  analyze_crm_data: 'write',
+  ask_crm: 'read',
+  create_html_template: 'write',
+  perform_deep_research: 'write',
   assess_client_health: 'write',
   cancel_smartlead_push: 'write',
   check_account_tracking_health: 'write',
