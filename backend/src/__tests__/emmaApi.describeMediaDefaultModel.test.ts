@@ -23,7 +23,8 @@ const mockService = {
   resolveGenerationModel: jest.fn((model: string) => ({ model, fellBack: false, requestedModel: model })),
 };
 jest.mock('../services/agentModeService', () => ({ agentModeService: mockService }));
-jest.mock('../services/chatbotService', () => ({ chatbotDb: { getChatSession: jest.fn() } }));
+// ENG-2840: describe-media checks that session_id is one of the caller's own sessions; sess-1 is user-123's.
+jest.mock('../services/chatbotService', () => ({ chatbotDb: { getChatSession: jest.fn(), getChatSessionRecord: jest.fn(async (id: string) => (id === 'sess-1' ? { sessionId: id, userId: 'user-123' } : null)) } }));
 jest.mock('../services/settingsService', () => ({
   settingsService: { getSetting: jest.fn(async () => null) },
 }));
