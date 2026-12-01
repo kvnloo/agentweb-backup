@@ -182,22 +182,6 @@ export async function autoEnrollListIntoSequences(userId: string, listId: string
   }
 }
 
-// In-memory cache for CRM data files uploaded to S3
-// Key: `${userId}:${listId}`, Value: { leadsUrl, eventsUrl, expiresAt }
-const crmDataFileCache = new Map<string, { leadsUrl: string; eventsUrl: string; expiresAt: number }>();
-
-/**
- * Columns the /analyze leads CSV ALWAYS carries, in this order, whether or not any lead in
- * the list happens to have them. The header used to be a union of the keys present across
- * the list, so a list where every lead is phone-only (ENG-2082) shipped a CSV with no
- * `email` column while the prompt promised one — and the generated pandas hit a KeyError.
- * Shared with the prompt below so the two can never drift again.
- */
-const CRM_ANALYZE_CORE_LEAD_FIELDS = [
-  'leadId', 'email', 'phone', 'firstName', 'lastName', 'company', 'title', 'status', 'stage',
-];
-const CRM_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-
 /**
  * Normalize LinkedIn URL to standard format: https://www.linkedin.com/in/<username>
  * Strips trailing slashes, query parameters, fragments, and ensures consistent protocol
@@ -8072,23 +8056,55 @@ router.post('/lists/:listId/group-email/load-from-url', async (req: Request, res
 });
 
 /**
+ * ENG-2840 (W2-11a): the monthly usage admission of the metered /api/emma routes (`requireEmmaTokenBudget`), run before the analyze route
+ * reads anything: the analysis spends on the platform's model key, and this route used to run under authenticateToken alone. Loaded on
+ * first use so this router's import graph is unchanged. Its own answers (401, 429 with the usage-block copy) pass through as they are; a
+ * meter that cannot be read is a failure here (500, fixed text), not an open door.
+ */
+async function requireAnalyzeAdmission(req: Request, res: Response, next: express.NextFunction) {
+  try {
+    const { requireEmmaTokenBudget } = await import('../middleware/emmaTokenBudget');
+    await requireEmmaTokenBudget(req, res, (err?: unknown) => {
+      if (err) {
+        console.error('Error in CRM analyze admission:', (err as any)?.message || err);
+        res.status(500).json({ message: 'Failed to analyze CRM data' });
+        return;
+      }
+      next();
+    });
+  } catch (error: any) {
+    console.error('Error in CRM analyze admission:', error?.message || error);
+    if (!res.headersSent) res.status(500).json({ message: 'Failed to analyze CRM data' });
+  }
+}
+
+/**
  * @route POST /api/crm/lists/:listId/analyze
  * @desc Analyze CRM lead data and email events using Gemini code execution.
- *       Fetches all leads + email events, serializes to CSV, uploads to S3 (cached
- *       for 30 min per user+list), then delegates to performDataAnalysis.
+ *       Fetches the list's leads + the caller's email events, serializes to CSV, uploads to S3 (cached
+ *       for 30 min per user+list), then delegates to performDataAnalysis (services/crmAnalysis.ts, shared
+ *       with POST /api/emma/crm-analysis). ENG-2840 (W2-11a): the usage admission runs first, and a
+ *       time_range_days that is not a positive number is a 400 (it was an invalid date and a 500).
+ *       Everything else is as before (Emma's own analyze_crm_data calls this route): every lead,
+ *       every event, no single flight; the MCP route's limits do not apply here.
  */
-router.post('/lists/:listId/analyze', async (req: Request, res: Response) => {
+router.post('/lists/:listId/analyze', requireAnalyzeAdmission, async (req: Request, res: Response) => {
   try {
     const authReq = req as AuthenticatedRequest;
     const userId = authReq.user?.userId;
     const { listId } = req.params;
-    const { instruction, time_range_days } = req.body;
+    const { instruction, time_range_days } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({ message: 'Unauthorized' });
     }
     if (!instruction || typeof instruction !== 'string') {
       return res.status(400).json({ message: 'instruction is required' });
+    }
+    const crmAnalysis = await import('../services/crmAnalysis');
+    const timeRange = crmAnalysis.checkPortalTimeRangeDays(time_range_days);
+    if (!timeRange.ok) {
+      return res.status(400).json({ message: timeRange.error });
     }
 
     // Verify list ownership
@@ -8100,116 +8116,21 @@ router.post('/lists/:listId/analyze', async (req: Request, res: Response) => {
       return res.status(403).json({ message: CRM_SHARING_DISABLED_MESSAGE });
     }
 
-    // Check cache
-    const cacheKey = `${userId}:${listId}`;
-    const cached = crmDataFileCache.get(cacheKey);
-    let leadsUrl: string;
-    let eventsUrl: string;
-
-    if (cached && cached.expiresAt > Date.now()) {
-      leadsUrl = cached.leadsUrl;
-      eventsUrl = cached.eventsUrl;
-    } else {
-      // Fetch all leads (paginated)
-      const allLeads: any[] = [];
-      let lastKey: any = undefined;
-      do {
-        const result = await crmDb.getLeadsByListId(listId, 100, lastKey);
-        allLeads.push(...result.items);
-        lastKey = result.lastEvaluatedKey;
-      } while (lastKey);
-
-      // Build leads CSV — include all fields from all lead records dynamically
-      const leadKeySet = new Set<string>();
-      for (const lead of allLeads) {
-        for (const key of Object.keys(lead)) {
-          // Skip large nested objects (e.g. emailDraft HTML) that inflate the payload
-          const val = lead[key];
-          if (val !== null && typeof val === 'object' && !Array.isArray(val)) continue;
-          leadKeySet.add(key);
-        }
-      }
-      // Put core identity fields first for readability, then remaining fields alphabetically
-      const coreFields = CRM_ANALYZE_CORE_LEAD_FIELDS;
-      const remainingFields = [...leadKeySet].filter(k => !coreFields.includes(k)).sort();
-      // Core columns are emitted unconditionally, not only when some lead happens to have
-      // them. leadKeySet is a union across the list, so a list where EVERY lead is
-      // phone-only (ENG-2082 makes that a normal shape for a phone-first lander) produced a
-      // CSV with no `email` column at all — while the prompt below promises one, so the
-      // generated pandas code does df['email'] and dies with a KeyError. escapeCell already
-      // renders a missing value as an empty cell, so the column costs nothing when unused.
-      const leadHeaders = [...coreFields, ...remainingFields];
-
-      const escapeCell = (v: any): string => {
-        if (v === undefined || v === null) return '';
-        const str = Array.isArray(v) ? JSON.stringify(v) : String(v);
-        return str.includes(',') || str.includes('"') || str.includes('\n') ? `"${str.replace(/"/g, '""')}"` : str;
-      };
-      const leadRows = allLeads.map(lead => leadHeaders.map(h => escapeCell(lead[h])).join(','));
-      const leadsCsv = [leadHeaders.join(','), ...leadRows].join('\n');
-
-      // Fetch email events for this user's domain
-      const user = await userDb.getUserById(userId);
-      const emailDomain = user?.emailDomain?.trim();
-
-      let eventsCsv: string;
-      if (emailDomain) {
-        const timeCutoff = time_range_days
-          ? new Date(Date.now() - Number(time_range_days) * 24 * 60 * 60 * 1000).toISOString()
-          : null;
-
-        const allEvents = await emailEventsDb.getEventsByEmailDomain(emailDomain);
-        const filtered = timeCutoff
-          ? allEvents.filter(e => e.createdAt >= timeCutoff!)
-          : allEvents;
-
-        const eventHeaders = ['eventId', 'leadEmail', 'eventType', 'emailId', 'createdAt'];
-        const eventRows = filtered.map(ev =>
-          eventHeaders.map(h => {
-            const v = (ev as any)[h];
-            if (v === undefined || v === null) return '';
-            const str = String(v);
-            return str.includes(',') || str.includes('"') || str.includes('\n') ? `"${str.replace(/"/g, '""')}"` : str;
-          }).join(',')
-        );
-        eventsCsv = [eventHeaders.join(','), ...eventRows].join('\n');
-      } else {
-        eventsCsv = 'eventId,leadEmail,eventType,emailId,createdAt\n(no email domain configured)';
-      }
-
-      // Upload both CSVs to S3
-      const { uploadFileToS3 } = await import('../utils/s3Utils');
-      const [leadsUpload, eventsUpload] = await Promise.all([
-        uploadFileToS3(Buffer.from(leadsCsv, 'utf-8'), `crm_leads_${listId}.csv`, userId, 'text/csv'),
-        uploadFileToS3(Buffer.from(eventsCsv, 'utf-8'), `crm_email_events_${listId}.csv`, userId, 'text/csv'),
-      ]);
-
-      if (!leadsUpload.success || !eventsUpload.success) {
+    const outcome = await crmAnalysis.runCrmAnalysis({
+      userId,
+      list: { listId, name: list.name },
+      instruction,
+      timeRangeDays: timeRange.days,
+    });
+    switch (outcome.kind) {
+      case 'analysed':
+        return res.json(outcome.result);
+      case 'upload_failed':
         return res.status(500).json({ message: 'Failed to upload CRM data files for analysis' });
-      }
-
-      leadsUrl = leadsUpload.url!;
-      eventsUrl = eventsUpload.url!;
-
-      // Store in cache
-      crmDataFileCache.set(cacheKey, {
-        leadsUrl,
-        eventsUrl,
-        expiresAt: Date.now() + CRM_CACHE_TTL_MS,
-      });
+      default:
+        // No limits are set here, so no other outcome is expected; answer it as a failure rather than an empty 200.
+        return res.status(500).json({ message: 'Failed to analyze CRM data' });
     }
-
-    // Delegate to Gemini code execution
-    const { agentModeService } = await import('../services/agentModeService');
-    const result = await agentModeService.performDataAnalysis(
-      [leadsUrl, eventsUrl],
-      // Names the columns the CSV is GUARANTEED to carry, from the same constant the
-      // header is built from, rather than a hardcoded list that drifted away from it.
-      `You are analyzing CRM data for the lead list "${list.name}".\n\nFile 1 (crm_leads_*.csv): leads with at least these fields ${CRM_ANALYZE_CORE_LEAD_FIELDS.join(', ')} (further columns may be present; a blank cell means the lead has no value for it — note that a lead may legitimately have a phone and no email).\nFile 2 (crm_email_events_*.csv): email events with fields eventId, leadEmail, eventType (email.sent, email.delivered, email.opened, email.clicked, email.bounced), emailId, createdAt.\n\nUser instruction: ${instruction}`,
-      userId
-    );
-
-    return res.json(result);
   } catch (error: any) {
     console.error('Error in CRM analyze endpoint:', error.message || error);
     return res.status(500).json({ message: 'Failed to analyze CRM data' });
