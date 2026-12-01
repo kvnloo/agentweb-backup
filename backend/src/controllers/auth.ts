@@ -24,6 +24,9 @@ import { emitAppSignal } from "../services/serverSignalEmitter";
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef } from "../services/journeyAttribution";
 import { noteProductUse, noteSignup } from "../services/journeyMilestones";
 
+export const EXPIRED_SIGNUP_LINK_MESSAGE =
+  "This sign-up link has expired. Go back to the app you were connecting and start the connection again.";
+
 // ENG-1402: server-side half of the CompleteRegistration conversion for our OWN
 // customer-portal signup (not a customer's ad account — reuses sendCapiLeadEvent's
 // hashing/CAPI-send plumbing purely because it already exists, tested, and takes
@@ -162,6 +165,13 @@ export const register = async (req: Request, res: Response) => {
     }
     email = email.toLowerCase();
 
+    // ENG-3226: a sign-up link (intent) lasts an hour. An expired or invalid one is refused here,
+    // before the company-email check, so the person is told to restart from their app rather than
+    // "try again later" (which cannot work: the page keeps the same link) or "use a company email".
+    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !isZomaSignup(req.body)) {
+      return res.status(400).json({ code: 'invalid_signup_intent', message: EXPIRED_SIGNUP_LINK_MESSAGE });
+    }
+
     // ENG-3124: Emma requires a company email; a signup carrying a valid server-signed Zoma
     // intent may use a personal one. The unsigned signupProduct marker does not qualify.
     if (!isCompanyEmail(email) && !hasValidZomaSignupIntent(req.body.signupIntent)) {
@@ -177,9 +187,6 @@ export const register = async (req: Request, res: Response) => {
       return res.status(400).json({ message: "User already exists" });
     }
 
-    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !isZomaSignup(req.body)) {
-      return res.status(400).json({ code: 'invalid_signup_intent', message: 'Please try again later.' });
-    }
     if (zomaAdmissionEnabled() && isZomaSignup(req.body)) {
       try {
         if (await admitZomaSignupFrom(email, isDatabricksSignupIntent(req.body.signupIntent)) !== 'approved') return res.status(202).json(waitlistedResponse);
