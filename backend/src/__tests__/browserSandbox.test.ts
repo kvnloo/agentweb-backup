@@ -21,6 +21,7 @@ import {
   resetBrowserSandboxSelfCheckForTests,
   sandboxedBrowserCommand,
   SandboxProbe,
+  workRootIsCapped,
 } from '../mcp/client/browserSandbox';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -43,6 +44,7 @@ const PASSING: SandboxProbe = {
   ownFolder: '4242-playwright-abc',
   workRootListing: ['4242-playwright-abc'],
   transientUnits: 'ENOENT',
+  devShm: [],
   noNewPrivs: 1,
   seccomp: 2,
   dbusSocket: 'ENOENT',
@@ -85,6 +87,8 @@ describe('browser sandbox self-check verdict (ENG-3187)', () => {
     ['sees another work folder', { workRootListing: ['4242-playwright-abc', '4242-playwright-other'] }],
     ['cannot list its own place in the work root', { workRootListing: 'EACCES' }],
     ["sees systemd's transient unit files", { transientUnits: ['agentweb-browser-session-1.service'] }],
+    ["shares the host's /dev/shm", { devShm: ['.org.chromium.Chromium.abc'] }],
+    ['cannot list /dev/shm', { devShm: 'EACCES' }],
     ['can gain privileges', { noNewPrivs: 0 }],
     ['has no system call filter', { seccomp: 0 }],
     ['reaches D-Bus', { dbusSocket: true }],
@@ -173,7 +177,19 @@ describe('when the browser server may start (ENG-3187)', () => {
     expect(isSandboxWorkDir('/tmp/playwright-mcp-work/x')).toBe(false);
     expect(() => removeSandboxWorkDir('/var/app/current')).toThrow(/not a browser sandbox work folder/);
     const source = fs.readFileSync(path.join(__dirname, '../mcp/client/browserSandbox.ts'), 'utf8');
-    expect(source).toMatch(/spawnSync\(RM, \['-rf', '--one-file-system', '--', dir\]/);
+    expect(source).toMatch(/execFile\(RM, \['-rf', '--one-file-system', '--', dir\]/);
+    // ...and the root wrapper removes the folder again once the sandbox has stopped (whatever the backend's user could not).
+    const wrapper = fs.readFileSync(path.join(__dirname, '../../.platform/agentweb-browser/agentweb-browser-run'), 'utf8');
+    expect(wrapper).toContain('/usr/bin/rm -rf --one-file-system -- "$cwd"');
+    expect(wrapper).toMatch(/wait "\$child" \|\| rc=\$\?\ncleanup\nexit "\$rc"/);
+  });
+
+  it('requires the work root to be a size-capped tmpfs', () => {
+    const TMPFS = 0x01021994;
+    expect(workRootIsCapped(() => ({ type: TMPFS, blocks: 524288, bsize: 4096 }))).toBe(true);
+    expect(workRootIsCapped(() => ({ type: 0xef53, blocks: 524288, bsize: 4096 }))).toBe(false);
+    expect(workRootIsCapped(() => ({ type: TMPFS, blocks: 4 * 1024 * 1024, bsize: 4096 }))).toBe(false);
+    expect(workRootIsCapped(() => { throw new Error('ENOENT'); })).toBe(false);
   });
 
   it('starts the sandboxed server through sudo and the root-owned wrapper, passing only Playwright MCP arguments', () => {
@@ -274,7 +290,8 @@ describe('sandbox files the deploy installs (ENG-3187)', () => {
   it('gives every browser server its own user and network, and the platform\'s secrets no mount', () => {
     const wrapper = fs.readFileSync(path.join(dir, 'agentweb-browser-run'), 'utf8');
     for (const property of ['DynamicUser=yes', 'PrivateNetwork=yes', 'ProtectProc=invisible', 'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateTmp=yes',
-      'PrivateDevices=yes', 'PrivateIPC=yes', 'NoNewPrivileges=yes', 'RestrictNamespaces=yes', 'TemporaryFileSystem=/run:ro', 'TimeoutStopSec=5s', 'KillMode=control-group']) {
+      'PrivateDevices=yes', 'PrivateIPC=yes', 'NoNewPrivileges=yes', 'RestrictNamespaces=yes', 'TemporaryFileSystem=/run:ro',
+      'TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev', 'OOMPolicy=continue', 'TimeoutStopSec=5s', 'KillMode=control-group']) {
       expect(wrapper).toContain(`-p ${property}`);
     }
     expect(wrapper).toContain('-p TemporaryFileSystem="$WORK_ROOT:ro" -p BindPaths="$cwd"');
@@ -285,7 +302,13 @@ describe('sandbox files the deploy installs (ENG-3187)', () => {
   it('keeps the proxy behind the same address rule in the kernel', () => {
     const unit = fs.readFileSync(path.join(dir, 'agentweb-browser-egress.service'), 'utf8');
     for (const range of ['127.0.0.0/8', '169.254.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::/0']) expect(unit).toMatch(new RegExp(`IPAddressDeny=.*${range.replace(/[./]/g, '\\$&')}`));
-    expect(unit).toContain('DynamicUser=yes');
+    // A static user owning a folder that is not recreated on restart (a RuntimeDirectory would strand running sandboxes on a deleted copy).
+    expect(unit).toContain('User=agentweb-egress');
+    expect(unit).not.toMatch(/^RuntimeDirectory=/m);
+    expect(unit).not.toMatch(/^DynamicUser=/m);
+    expect(unit).toContain('ReadWritePaths=/var/lib/agentweb-browser/egress');
+    const launcher = fs.readFileSync(path.join(dir, 'launch.js'), 'utf8');
+    expect(launcher).toContain("const EGRESS_SOCKET = '/var/lib/agentweb-browser/egress/proxy.sock';");
   });
 
   it('never fails a deployment, but stops at the first failed step', () => {
