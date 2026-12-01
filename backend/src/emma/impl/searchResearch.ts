@@ -384,8 +384,11 @@ function downloadHttpStatus(error: unknown): number | undefined {
  * handler-only constraints) and stamps a structured `errorClass` on every
  * failure, including unexpected throws, so no failure surfaces as a bare
  * generic `Error`.
+ *
+ * `options.timeoutMs` (ENG-2840 W2-11a): a shorter limit for the model request, for a caller that stops waiting sooner (the MCP CRM
+ * analysis route). Absent, the request keeps its 20-minute limit, so Emma's own calls are unchanged.
  */
-export async function performDataAnalysis(fileUrls: string[], analysisInstruction: string, userId: string): Promise<any> {
+export async function performDataAnalysis(fileUrls: string[], analysisInstruction: string, userId: string, options: DataAnalysisOptions = {}): Promise<any> {
   if (fileUrls !== undefined && fileUrls !== null
     && (!Array.isArray(fileUrls) || fileUrls.some(u => typeof u !== 'string'))) {
     return {
@@ -405,7 +408,7 @@ export async function performDataAnalysis(fileUrls: string[], analysisInstructio
   }
   let result: any;
   try {
-    result = await performDataAnalysisUnclassified(fileUrls, analysisInstruction, userId);
+    result = await performDataAnalysisUnclassified(fileUrls, analysisInstruction, userId, options);
   } catch (error) {
     // Defensive: the implementation catches internally, but anything that
     // escapes must still be structured and actionable.
@@ -423,7 +426,15 @@ export async function performDataAnalysis(fileUrls: string[], analysisInstructio
   return result;
 }
 
-async function performDataAnalysisUnclassified(fileUrls: string[], analysisInstruction: string, userId: string): Promise<any> {
+/** The model request's own limit when the caller gives none. */
+const DATA_ANALYSIS_REQUEST_TIMEOUT_MS = 20 * 60 * 1000;
+
+export type DataAnalysisOptions = { timeoutMs?: number };
+
+async function performDataAnalysisUnclassified(fileUrls: string[], analysisInstruction: string, userId: string, options: DataAnalysisOptions = {}): Promise<any> {
+  const requestTimeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.min(options.timeoutMs, DATA_ANALYSIS_REQUEST_TIMEOUT_MS)
+    : DATA_ANALYSIS_REQUEST_TIMEOUT_MS;
   try {
     const urlsToProcess = Array.isArray(fileUrls) ? fileUrls.filter(url => !!url) : [];
 
@@ -831,7 +842,7 @@ async function performDataAnalysisUnclassified(fileUrls: string[], analysisInstr
           'x-goog-api-key': geminiApiKey,
           'Content-Type': 'application/json'
         },
-        timeout: 20 * 60 * 1000, // 20 minutes — code execution can be slow but must not hang indefinitely
+        timeout: requestTimeoutMs, // 20 minutes unless the caller asked for less — code execution can be slow but must not hang indefinitely
       }
     );
 
@@ -1496,14 +1507,92 @@ export async function googleSearchWeb(query: string, maxResults: number = 10, us
   return { ...result, toolName: 'google_search_web' };
 }
 
+/**
+ * ENG-2840 (W2-11a): how an in-process caller that must answer by a fixed time runs `perform_deep_research` (the MCP research-report
+ * route, through Emma's registry with `{ userId, deepResearchRun }`). Emma's own calls never carry it, and without it nothing changes.
+ *  - `deadlineAt` (epoch ms, required): research, the cheaper retry and the upload all end by then.
+ *  - `includeReport`: also hand back the report's markdown as `data.report_markdown` (Emma's model only gets the URL).
+ */
+export type DeepResearchRun = { deadlineAt: number; includeReport?: boolean };
+
+export const DEEP_RESEARCH_RUN_OUT_OF_TIME = 'Deep research did not finish within its time limit.';
+const DEEP_RESEARCH_RUN_FAILED = 'Deep research failed.';
+// Kept back from the research for the upload of the report (a markdown file of tens of KB).
+const DEEP_RESEARCH_UPLOAD_RESERVE_MS = 30_000;
+
+async function performDeepResearchWithinDeadline(
+  topic: string,
+  prompt: string | undefined,
+  tone: string,
+  depth: string,
+  focus_areas: string[] | undefined,
+  userId: string | undefined,
+  run: DeepResearchRun,
+): Promise<any> {
+  const failed = (message: string, outOfTime = false) => ({ success: false, message, error: message, ...(outOfTime ? { out_of_time: true } : {}) });
+  const deadlineAt = run?.deadlineAt;
+  // Only an in-process caller sets a run, so a bad one is a bug: refuse rather than run unbounded or store under 'anonymous'.
+  if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt) || typeof userId !== 'string' || userId === '') {
+    return failed(DEEP_RESEARCH_RUN_FAILED);
+  }
+  const work = (async () => {
+    try {
+      console.log('AgentMode: Performing deep research (bounded) on topic:', topic, 'tone:', tone, 'depth:', depth, 'focus_areas:', focus_areas);
+      const { deepResearchService } = await import('../../services/deepResearchService');
+      if (!(await deepResearchService.isAvailable())) return failed('Deep Research service is not available.');
+      const research = await deepResearchService.performDeepResearch(
+        { topic, prompt, tone, depth, focus_areas, userId },
+        { deadlineAt: deadlineAt - DEEP_RESEARCH_UPLOAD_RESERVE_MS },
+      );
+      if (!research.success || !research.markdownContent) {
+        return research.outOfTime ? failed(DEEP_RESEARCH_RUN_OUT_OF_TIME, true) : failed(DEEP_RESEARCH_RUN_FAILED);
+      }
+      const wordCount = research.markdownContent.split(/\s+/).length;
+      const { uploadFileToS3 } = await import('../../utils/s3Utils');
+      const sanitizedTopic = topic.replace(/[^a-zA-Z0-9]/g, '-').toLowerCase().substring(0, 50);
+      const uploadResult = await uploadFileToS3(research.markdownContent, `research-${sanitizedTopic}-${Date.now()}.md`, userId, 'text/markdown');
+      if (!uploadResult.success || !uploadResult.url) return failed('Failed to upload research content to S3');
+      const actualDepth = research.actualDepth || depth;
+      return {
+        success: true,
+        message: `Deep research completed successfully. Generated ${wordCount} words of content and saved to S3.`,
+        data: {
+          research_url: uploadResult.url,
+          title: research.title,
+          summary: research.researchSummary,
+          word_count: wordCount,
+          research_depth: actualDepth,
+          topic,
+          ...(run.includeReport === true ? { report_markdown: research.markdownContent } : {}),
+        },
+      };
+    } catch (error: any) {
+      console.error('AgentMode: Error performing bounded deep research:', String(error?.message ?? '').slice(0, 300));
+      return failed(DEEP_RESEARCH_RUN_FAILED);
+    }
+  })();
+  // Backstop: whatever is still running (an upload that hangs), the answer comes by the deadline. Late work ends unseen.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<any>((resolve) => {
+    timer = setTimeout(() => resolve(failed(DEEP_RESEARCH_RUN_OUT_OF_TIME, true)), Math.max(0, deadlineAt - Date.now()));
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function performDeepResearchTool(
   topic: string,
   prompt?: string,
   tone: string = 'professional',
   depth: string = 'detailed',
   focus_areas?: string[],
-  userId?: string
+  userId?: string,
+  run?: DeepResearchRun
 ): Promise<any> {
+  if (run !== undefined) return performDeepResearchWithinDeadline(topic, prompt, tone, depth, focus_areas, userId, run);
 
   try {
     console.log('AgentMode: Performing deep research on topic:', topic, 'tone:', tone, 'depth:', depth, 'focus_areas:', focus_areas);
