@@ -12,6 +12,7 @@ import {
   readTargetLifecycleState,
   TERMINATION_LIFECYCLE_HOOK_NAME,
   CONFIRMING_READS_REQUIRED,
+  OFF_ASG_READS_REQUIRED,
 } from '../services/asgLifecycleGuard';
 
 const STATE_PATH = '/latest/meta-data/autoscaling/target-lifecycle-state';
@@ -136,11 +137,71 @@ describe('startAsgTerminationGuard', () => {
       logger: silentLogger,
       ...clock,
     });
-    await clock.advance(3);
 
+    // ENG-3228: one 404 is not proof of "off-ASG". Hardcoded 1 tick, not the constant.
+    await clock.advance(1);
+    expect(clock.isCleared()).toBe(false);
+    expect(OFF_ASG_READS_REQUIRED).toBeGreaterThanOrEqual(3);
+
+    await clock.advance(OFF_ASG_READS_REQUIRED - 1);
     expect(onTerminating).not.toHaveBeenCalled();
     expect(completeAction).not.toHaveBeenCalled();
     expect(clock.isCleared()).toBe(true);
+  });
+
+  // ENG-3228, prod-verified 2026-12-01: i-0ee492fd3ec111c40 read its state for hours, hit a
+  // 404 ~2 min after EB began tearing down the immutable temporary ASG, and disabled itself.
+  // Its later termination then waited out the full 900s hook with no drain.
+  it('keeps watching through 404s once it has seen the instance in an ASG, then still drains', async () => {
+    const clock = makeClock();
+    const onTerminating = jest.fn(async () => {});
+    const completeAction = jest.fn(async () => {});
+    const notFound = { status: 404, body: '' };
+
+    startAsgTerminationGuard(onTerminating, {
+      fetchImpl: makeFetch({
+        stateReplies: [
+          { status: 200, body: 'InService' },
+          ...Array.from({ length: OFF_ASG_READS_REQUIRED * 3 }, () => notFound),
+          { status: 200, body: 'Terminated' },
+          { status: 200, body: 'Terminated' },
+        ],
+      }),
+      completeAction,
+      logger: silentLogger,
+      ...clock,
+    });
+
+    await clock.advance(1 + OFF_ASG_READS_REQUIRED * 3);
+    expect(clock.isCleared()).toBe(false);
+    expect(onTerminating).not.toHaveBeenCalled();
+
+    await clock.advance(2);
+    expect(onTerminating).toHaveBeenCalledTimes(1);
+    expect(completeAction).toHaveBeenCalledWith('i-abc');
+  });
+
+  it('does not count Terminated reads separated by a 404 as a confirmation', async () => {
+    const clock = makeClock();
+    const onTerminating = jest.fn(async () => {});
+
+    startAsgTerminationGuard(onTerminating, {
+      fetchImpl: makeFetch({
+        stateReplies: [
+          { status: 200, body: 'Terminated' },
+          { status: 404, body: '' },
+          { status: 200, body: 'Terminated' },
+          { status: 200, body: 'InService' },
+        ],
+      }),
+      completeAction: jest.fn(async () => {}),
+      logger: silentLogger,
+      ...clock,
+    });
+    await clock.advance(4);
+
+    expect(onTerminating).not.toHaveBeenCalled();
+    expect(clock.isCleared()).toBe(false);
   });
 
   it('does not drain a healthy in-service instance', async () => {
