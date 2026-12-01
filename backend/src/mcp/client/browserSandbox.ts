@@ -5,23 +5,27 @@
  * own OS user on the backend's own network, so code that escapes Playwright's `browser_run_code` into Node could read /proc/<backend pid>/environ, the
  * backend on loopback and the cloud metadata token. Here the server is started through `sudo agentweb-browser-run`, a root-owned wrapper the deploy
  * installs (backend/.platform/agentweb-browser/, set up by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh), which runs it as a throwaway user in
- * a systemd sandbox: other users' processes invisible, a read-only system, its own /tmp, the platform's settings and logs not mounted, and a network
- * namespace of its own whose only way out is an egress proxy that connects to public addresses only.
+ * a systemd sandbox: other users' processes invisible, a read-only system with only its own work folder writable, its own /tmp, /dev and an empty /run,
+ * the platform's settings and logs not mounted, and a network namespace of its own whose only way out is an egress proxy to public IPv4 web addresses.
  *
  * Production fails closed: anywhere NODE_ENV is not `development` or `test` (it is unset on Elastic Beanstalk, see app.ts on ENG-1751), a browser
- * server is started only inside a sandbox whose self-check passed. The self-check runs the sandbox once with probe.js in place of the browser server,
- * at start-up as well, so the result is in the log even while the browser is switched off for the agent.
+ * server is started only inside a sandbox whose self-check passed. The self-check runs the sandbox with probe.js in place of the browser server, at
+ * start-up as well, so the result is in the log even while the browser is switched off for the agent.
  */
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import crypto from 'crypto';
+import { spawn, spawnSync } from 'child_process';
 import os from 'os';
 import { playwrightWorkDirPrefix } from './playwrightContainment';
 
 export const BROWSER_SANDBOX_WRAPPER = '/usr/local/sbin/agentweb-browser-run';
 export const BROWSER_SANDBOX_WORK_ROOT = '/var/lib/agentweb-browser/work';
 const SUDO = '/usr/bin/sudo';
+const RM = '/usr/bin/rm';
 const SELF_CHECK_TIMEOUT_MS = 30_000;
+/** A failed self-check is re-run after this long (the egress proxy may simply not have been up yet at boot). A pass is kept for the process. */
+const SELF_CHECK_RETRY_AFTER_MS = 60_000;
 
 /** Whether this process may start a browser server outside the sandbox: only an explicit development or test environment. */
 export function browserSandboxRequired(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -33,6 +37,11 @@ export function browserSandboxInstalled(exists: (file: string) => boolean = fs.e
   return exists(BROWSER_SANDBOX_WRAPPER) && exists(BROWSER_SANDBOX_WORK_ROOT);
 }
 
+/** Whether a stdio server's (placeholder-resolved) command line starts the Playwright MCP browser server, by package or by its bin name. */
+export function isPlaywrightMcpLaunch(command: string | undefined, args: readonly string[] | undefined): boolean {
+  return [command || '', ...(args || [])].some((part) => part.includes('@playwright/mcp') || /(^|[/\\])playwright-mcp(\.cmd)?$/.test(part));
+}
+
 /** The command that starts the browser server in the sandbox: the wrapper (the one thing the backend may run as root) with Playwright MCP's arguments. */
 export function sandboxedBrowserCommand(mcpArgs: string[]): { command: string; args: string[] } {
   return { command: SUDO, args: ['-n', BROWSER_SANDBOX_WRAPPER, ...mcpArgs] };
@@ -40,15 +49,17 @@ export function sandboxedBrowserCommand(mcpArgs: string[]): { command: string; a
 
 /**
  * A fresh folder for one sandboxed browser server, directly under the work root (the wrapper refuses anything else). The deploy makes the root this
- * process's own, group `agentweb-browser`, mode 0710, so browser servers cannot list it. The folder is group-shared (setgid, 2770) so the sandbox's
- * throwaway user, a member of that group, can write in it and the backend can still read and remove what it wrote.
+ * process's own, group `agentweb-browser`, mode 0710. Inside its sandbox a browser server sees only its own folder of that root. The folder is
+ * group-shared (setgid, 2770) so the sandbox's throwaway user, a member of that group, can write in it and the backend can still read and remove
+ * what it wrote. Its name carries 16 random bytes on top of mkdtemp's.
  */
 export function makeSandboxWorkDir(poolKeyOrName: string): string {
   const root = fs.lstatSync(BROWSER_SANDBOX_WORK_ROOT);
   if (!root.isDirectory() || (typeof process.getuid === 'function' && root.uid !== process.getuid())) {
     throw new Error(`MCP: ${BROWSER_SANDBOX_WORK_ROOT} is not a folder owned by this process; refusing to start the browser server in it`);
   }
-  const dir = fs.mkdtempSync(path.join(BROWSER_SANDBOX_WORK_ROOT, playwrightWorkDirPrefix(poolKeyOrName)));
+  const prefix = `${playwrightWorkDirPrefix(poolKeyOrName)}${crypto.randomBytes(16).toString('hex')}-`;
+  const dir = fs.mkdtempSync(path.join(BROWSER_SANDBOX_WORK_ROOT, prefix));
   try {
     fs.chownSync(dir, -1, root.gid);
     fs.chmodSync(dir, 0o2770);
@@ -57,6 +68,23 @@ export function makeSandboxWorkDir(poolKeyOrName: string): string {
     throw error;
   }
   return dir;
+}
+
+/** Whether a path is a folder directly under the sandbox work root. */
+export function isSandboxWorkDir(dir: string): boolean {
+  return path.dirname(path.resolve(dir)) === BROWSER_SANDBOX_WORK_ROOT;
+}
+
+/**
+ * Remove a sandboxed browser server's folder. Not with fs.rmSync: that walks by path, so code still running in the sandbox could swap a sub-folder
+ * for a symlink between the listing and the deletes and make the backend delete the link target's contents. GNU rm opens each folder without
+ * following links and deletes relative to it. Throws when rm could not remove everything.
+ */
+export function removeSandboxWorkDir(dir: string): void {
+  if (!isSandboxWorkDir(dir)) throw new Error(`MCP: refusing to remove ${dir}: not a browser sandbox work folder`);
+  const result = spawnSync(RM, ['-rf', '--one-file-system', '--', dir], { encoding: 'utf8', timeout: 30_000 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`rm exited ${result.status}: ${String(result.stderr).trim().slice(0, 200)}`);
 }
 
 /** Write a file the sandboxed server must read (its config): group-readable, whatever this process's umask is. */
@@ -77,12 +105,22 @@ export interface SandboxProbe {
   launchMetadata?: true | string;
   writeAppFolder?: true | string;
   writeWorkFolder?: true | string;
+  ownFolder?: string;
+  workRootListing?: string[] | string;
+  transientUnits?: string[] | string;
+  noNewPrivs?: number | null;
+  seccomp?: number | null;
+  dbusSocket?: true | string;
+  journalSocket?: true | string;
+  syslogSocket?: true | string;
   browserServerReadable?: true | string;
   metadataDirect?: true | string;
   hostDirect?: true | string | null;
   metadataViaProxy?: number | string;
+  metadataV6ViaProxy?: number | string;
   loopbackViaProxy?: number | string;
   hostViaProxy?: number | string | null;
+  mailPortViaProxy?: number | string;
   publicViaProxy?: number | string;
   error?: string;
 }
@@ -92,7 +130,8 @@ const SANDBOX_ENV_NAMES = new Set(['HOME', 'TMPDIR', 'PATH', 'LANG', 'INVOCATION
 
 /**
  * Pass or fail, from the probe's facts. Every containment property must hold, and the two functional ones: the server can write its own folder and
- * read the installed Playwright MCP server. Whether a public page loads through the proxy is reported, not required: the internet being down is not a containment failure.
+ * read the installed Playwright MCP server. Whether a public page loads through the proxy is reported, not required: the internet being down is not a
+ * containment failure.
  */
 export function evaluateSandboxProbe(probe: SandboxProbe, backendUid: number | undefined): { ok: boolean; failures: string[] } {
   const failures: string[] = [];
@@ -108,11 +147,24 @@ export function evaluateSandboxProbe(probe: SandboxProbe, backendUid: number | u
   if (probe.launchMetadata === true) failures.push('launch metadata readable');
   if (probe.writeAppFolder === true) failures.push('application folder writable');
   if (probe.writeWorkFolder !== true) failures.push('cannot write its own work folder');
+  if (!probe.ownFolder || JSON.stringify(probe.workRootListing) !== JSON.stringify([probe.ownFolder])) failures.push('sees other work folders');
+  if (Array.isArray(probe.transientUnits)) failures.push("systemd's unit files visible");
+  if (probe.noNewPrivs !== 1) failures.push('can gain privileges');
+  if (probe.seccomp !== 2) failures.push('no system call filter');
+  if (probe.dbusSocket === true) failures.push('D-Bus reachable');
+  if (probe.journalSocket === true || probe.syslogSocket === true) failures.push('journal or syslog reachable');
   if (probe.browserServerReadable !== true) failures.push(`cannot read the installed browser server (${probe.browserServerReadable})`);
   if (probe.metadataDirect === true) failures.push('metadata address reachable directly');
   if (probe.hostDirect === true) failures.push("host's own address reachable directly");
-  for (const [label, status] of [['metadata address', probe.metadataViaProxy], ['loopback', probe.loopbackViaProxy], ["host's own address", probe.hostViaProxy]] as const) {
-    if (status !== 403 && !(label === "host's own address" && status === null)) failures.push(`${label} not refused by the egress proxy (${status})`);
+  const mustBeRefused: Array<[string, number | string | null | undefined]> = [
+    ['metadata address', probe.metadataViaProxy],
+    ['IPv6 metadata address', probe.metadataV6ViaProxy],
+    ['loopback', probe.loopbackViaProxy],
+    ['mail port', probe.mailPortViaProxy],
+  ];
+  if (probe.hostViaProxy !== null) mustBeRefused.push(["host's own address", probe.hostViaProxy]);
+  for (const [label, status] of mustBeRefused) {
+    if (status !== 403) failures.push(`${label} not refused by the egress proxy (${status})`);
   }
   return { ok: failures.length === 0, failures };
 }
@@ -162,26 +214,42 @@ export async function runBrowserSandboxSelfCheck(): Promise<SandboxCheckResult> 
   } catch (error) {
     return { ok: false, failures: [(error as Error).message], durationMs: Date.now() - started };
   } finally {
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    if (dir) {
+      try {
+        removeSandboxWorkDir(dir);
+      } catch (error) {
+        console.warn(`MCP: could not remove the self-check folder ${dir}:`, (error as Error).message);
+      }
+    }
   }
 }
 
-let selfCheck: Promise<SandboxCheckResult> | undefined;
+let selfCheck: { result: Promise<SandboxCheckResult>; settledAt?: number; ok?: boolean } | undefined;
 
-/** The self-check, run once per process and logged. */
-export function browserSandboxSelfCheck(): Promise<SandboxCheckResult> {
-  if (!selfCheck) {
-    selfCheck = runBrowserSandboxSelfCheck().then((result) => {
+/** The self-check, logged. A pass is kept for the life of the process; a failure is re-checked once it is a minute old. */
+export function browserSandboxSelfCheck(
+  now: () => number = Date.now,
+  run: () => Promise<SandboxCheckResult> = runBrowserSandboxSelfCheck,
+): Promise<SandboxCheckResult> {
+  const stale = selfCheck && selfCheck.ok === false && selfCheck.settledAt !== undefined && now() - selfCheck.settledAt > SELF_CHECK_RETRY_AFTER_MS;
+  if (!selfCheck || stale) {
+    const entry: { result?: Promise<SandboxCheckResult>; settledAt?: number; ok?: boolean } = {};
+    entry.result = run().then((result) => {
+      entry.settledAt = now();
+      entry.ok = result.ok;
       const seconds = (result.durationMs / 1000).toFixed(1);
-      if (result.ok) {
-        console.log(`MCP: browser sandbox self-check PASS in ${seconds}s (public page through the egress proxy: ${result.publicViaProxy})`);
-      } else {
+      if (!result.ok) {
         console.error(`MCP: browser sandbox self-check FAIL in ${seconds}s: ${result.failures.join('; ')}`);
+      } else if (result.publicViaProxy !== 200) {
+        console.warn(`MCP: browser sandbox self-check PASS in ${seconds}s, but a public page did not load through the egress proxy (${result.publicViaProxy})`);
+      } else {
+        console.log(`MCP: browser sandbox self-check PASS in ${seconds}s (public page through the egress proxy: 200)`);
       }
       return result;
     });
+    selfCheck = entry as { result: Promise<SandboxCheckResult>; settledAt?: number; ok?: boolean };
   }
-  return selfCheck;
+  return selfCheck.result;
 }
 
 /** For tests. */
