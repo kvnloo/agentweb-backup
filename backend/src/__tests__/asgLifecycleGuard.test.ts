@@ -13,6 +13,7 @@ import {
   TERMINATION_LIFECYCLE_HOOK_NAME,
   CONFIRMING_READS_REQUIRED,
   OFF_ASG_READS_REQUIRED,
+  SLOW_POLL_EVERY_TICKS,
 } from '../services/asgLifecycleGuard';
 
 const STATE_PATH = '/latest/meta-data/autoscaling/target-lifecycle-state';
@@ -126,27 +127,104 @@ describe('startAsgTerminationGuard', () => {
     );
   }
 
-  it('disables itself permanently off-ASG and never drains', async () => {
+  /** Number of lifecycle-state reads the guard has made so far. */
+  function stateReads(fetchImpl: typeof fetch): number {
+    return (fetchImpl as unknown as jest.Mock).mock.calls.filter(([url]) => String(url).endsWith(STATE_PATH)).length;
+  }
+
+  // ENG-3228: off-ASG used to stop on the first 404. It now slows to one read a minute after
+  // OFF_ASG_READS_REQUIRED reads, so a restart during a transient 404 window still recovers.
+  // The invariant that matters is unchanged: off-ASG it never drains.
+  it('slows to one read a minute off-ASG and never drains', async () => {
     const clock = makeClock();
     const onTerminating = jest.fn(async () => {});
     const completeAction = jest.fn(async () => {});
+    const fetchImpl = makeFetch({ stateReplies: [{ status: 404, body: '' }] });
 
-    startAsgTerminationGuard(onTerminating, {
-      fetchImpl: makeFetch({ stateReplies: [{ status: 404, body: '' }] }),
-      completeAction,
+    startAsgTerminationGuard(onTerminating, { fetchImpl, completeAction, logger: silentLogger, ...clock });
+
+    // Hardcoded 2 ticks, not the constant: two 404s must not be read as "off-ASG".
+    await clock.advance(2);
+    expect(stateReads(fetchImpl)).toBe(2);
+    expect(silentLogger.log).not.toHaveBeenCalled();
+    expect(OFF_ASG_READS_REQUIRED).toBeGreaterThanOrEqual(3);
+
+    await clock.advance(OFF_ASG_READS_REQUIRED - 2);
+    expect(stateReads(fetchImpl)).toBe(OFF_ASG_READS_REQUIRED);
+    expect(silentLogger.log).toHaveBeenCalledTimes(1);
+    expect(silentLogger.log).toHaveBeenCalledWith(expect.stringContaining('unavailable since boot'));
+
+    await clock.advance(SLOW_POLL_EVERY_TICKS * 3);
+    expect(stateReads(fetchImpl)).toBe(OFF_ASG_READS_REQUIRED + 3);
+    expect(silentLogger.log).toHaveBeenCalledTimes(1); // no log per slow read
+    expect(onTerminating).not.toHaveBeenCalled();
+    expect(completeAction).not.toHaveBeenCalled();
+  });
+
+  it('recovers from slow polling when a process started during a 404 window sees its state', async () => {
+    const clock = makeClock();
+    const onTerminating = jest.fn(async () => {});
+    const completeAction = jest.fn(async () => {});
+    const notFound = { status: 404, body: '' };
+    const fetchImpl = makeFetch({
+      stateReplies: [
+        ...Array.from({ length: OFF_ASG_READS_REQUIRED }, () => notFound),
+        { status: 200, body: 'InService' },
+        { status: 200, body: 'Terminated' },
+        { status: 200, body: 'Terminated' },
+      ],
+    });
+
+    startAsgTerminationGuard(onTerminating, { fetchImpl, completeAction, logger: silentLogger, ...clock });
+    await clock.advance(OFF_ASG_READS_REQUIRED + SLOW_POLL_EVERY_TICKS); // one slow read: InService
+    expect(stateReads(fetchImpl)).toBe(OFF_ASG_READS_REQUIRED + 1);
+    expect(silentLogger.log).toHaveBeenLastCalledWith(expect.stringContaining('watching every 5s'));
+
+    await clock.advance(2); // back to every tick: Terminated, Terminated
+    expect(onTerminating).toHaveBeenCalledTimes(1);
+    expect(completeAction).toHaveBeenCalledWith('i-abc');
+  });
+
+  it('does not treat an empty 200 body as proof the instance is in an ASG', async () => {
+    const clock = makeClock();
+    const fetchImpl = makeFetch({ stateReplies: [{ status: 200, body: '' }, { status: 404, body: '' }] });
+
+    startAsgTerminationGuard(jest.fn(async () => {}), {
+      fetchImpl,
+      completeAction: jest.fn(async () => {}),
       logger: silentLogger,
       ...clock,
     });
+    await clock.advance(1 + OFF_ASG_READS_REQUIRED);
 
-    // ENG-3228: one 404 is not proof of "off-ASG". Hardcoded 1 tick, not the constant.
-    await clock.advance(1);
-    expect(clock.isCleared()).toBe(false);
-    expect(OFF_ASG_READS_REQUIRED).toBeGreaterThanOrEqual(3);
+    expect(silentLogger.warn).not.toHaveBeenCalled();
+    expect(silentLogger.log).toHaveBeenCalledWith(expect.stringContaining('unavailable since boot'));
+  });
 
-    await clock.advance(OFF_ASG_READS_REQUIRED - 1);
-    expect(onTerminating).not.toHaveBeenCalled();
-    expect(completeAction).not.toHaveBeenCalled();
-    expect(clock.isCleared()).toBe(true);
+  it('warns once per 404 episode on an ASG instance and logs the recovery', async () => {
+    const clock = makeClock();
+    const notFound = { status: 404, body: '' };
+
+    startAsgTerminationGuard(jest.fn(async () => {}), {
+      fetchImpl: makeFetch({
+        stateReplies: [
+          { status: 200, body: 'InService' },
+          notFound, notFound, notFound,
+          { status: 200, body: 'InService' },
+          notFound,
+          { status: 200, body: 'InService' },
+        ],
+      }),
+      completeAction: jest.fn(async () => {}),
+      logger: silentLogger,
+      ...clock,
+    });
+    await clock.advance(7);
+
+    expect(silentLogger.warn).toHaveBeenCalledTimes(2);
+    expect(silentLogger.warn).toHaveBeenCalledWith(expect.stringContaining('temporarily unavailable'));
+    expect(silentLogger.log).toHaveBeenCalledTimes(2);
+    expect(silentLogger.log).toHaveBeenCalledWith(expect.stringContaining('available again'));
   });
 
   // ENG-3228, prod-verified 2026-12-01: i-0ee492fd3ec111c40 read its state for hours, hit a
