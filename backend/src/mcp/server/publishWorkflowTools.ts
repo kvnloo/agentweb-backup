@@ -8,6 +8,8 @@ const text = (value: unknown): value is string => typeof value === 'string' && v
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failed = (error: string, extra: object = {}) => jsonResult({ status: 'failed', published: false, url: null, error, ...extra });
 const select = (args: any, keys: string[]) => Object.fromEntries(keys.filter(key => args?.[key] !== undefined).map(key => [key, args[key]]));
+const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
+  + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
 const publishProperty = { type: 'boolean', default: false, description: 'Set true only after approval to publish. Otherwise returns a draft preview without posting.' };
 
 function liveUrl(value: any): string | null {
@@ -79,7 +81,7 @@ mcpToolRegistry.register({
         researchContext: { type: 'string', description: 'Optional research context.' },
         requirements: { type: 'string', description: 'Article requirements, links, and branding.' },
         style: { type: 'string', enum: ['default', 'substack'], default: 'default' },
-        deep_research: { type: 'boolean', default: false },
+        deep_research: { type: 'boolean', default: false, description: 'Not available when publishing (refused when true with publish true). Run perform_deep_research first and pass its report as researchContext.' },
         author: { type: 'string', description: 'Optional CMS author.' },
         categories: { type: 'array', items: { type: 'string' }, description: 'CMS categories for publication.' },
         publish: publishProperty,
@@ -88,15 +90,20 @@ mcpToolRegistry.register({
     },
   },
   execute: async (args: any, context: any) => {
+    // ENG-2840 (W2-11a): deep research alone can take 9 minutes on the create route, then the restyle and the images run, so the article
+    // could not come back before this call stops waiting (5 minutes) or the 600 s cut: the caller would get an error while the article was
+    // still made and paid for, and a retry would pay again. Refused here; perform_deep_research is bounded and returns its report.
+    // A preview (publish not true) never reaches the create route, so deep_research changes nothing there and is not refused.
     if (!text(args?.title_draft) || !text(args?.content_draft)) return failed('title_draft and content_draft must be non-empty text.');
     const draft = { title: args.title_draft.trim(), content: args.content_draft.trim() };
     if (args.publish !== true) return jsonResult({ published: false, ...draft });
+    if (args?.deep_research === true) return failed(DEEP_RESEARCH_REFUSAL);
     if (!Array.isArray(args.categories) || args.categories.length === 0 || !args.categories.every(text)) {
       return failed('Provide categories before publishing the article.', draft);
     }
     const created: any = await mcpFetch({
       method: 'POST', path: '/api/emma/create-blog-article', context: ctx(context),
-      body: { ...select(args, ['length', 'researchContext', 'requirements', 'style', 'deep_research']), title_draft: draft.title, content_draft: draft.content },
+      body: { ...select(args, ['length', 'researchContext', 'requirements', 'style']), title_draft: draft.title, content_draft: draft.content },
     });
     const article = created?.data;
     if (created?.success !== true || !object(article) || ![article.title, article.description, article.heroImageUrl, article.htmlUrl].every(text)) {
