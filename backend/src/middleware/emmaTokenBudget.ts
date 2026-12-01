@@ -94,6 +94,12 @@ export const EMMA_ROUTE_BUDGET: Record<string, EmmaRouteBudget> = {
   'POST /linkedin-outreach-account': 'metered',
   'POST /lead-email-draft': 'metered',
   'POST /kb-file-read': 'metered',
+
+  // ─── CRM questions and analysis, bounded deep research, new HTML templates for MCP tools (ENG-2840 W2-11a) ───
+  'POST /ask-crm': 'metered',
+  'POST /crm-analysis': 'metered',
+  'POST /research-report': 'metered',
+  'POST /new-html-template': 'metered',
   'POST /data-analysis': 'metered',
 
   // ─── Files & HTML ─────────────────────────────────────────────────────────
