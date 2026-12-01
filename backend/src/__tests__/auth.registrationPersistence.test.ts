@@ -446,6 +446,24 @@ describe('ENG-3226 an expired sign-up link says to restart from the app', () => 
     expect(mockCreateUser).toHaveBeenCalled();
   });
 
+  it('a link that expires during the user lookup is still a Zoma signup: seats full means waitlisted, no account', async () => {
+    mockAdmitZoma.mockResolvedValue('waitlisted');
+    const intent = mintZomaSignupIntent();
+    let clock: jest.SpyInstance | undefined;
+    mockGetUserByEmail.mockImplementation(async () => {
+      const later = realNow.call(Date) + 3601_000; // the link is now an hour and a second old
+      clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+      return null;
+    });
+    try {
+      const r = await signup(gmail, intent);
+      expect(r.status).toBe(202);
+      expect(r.body).toMatchObject({ code: 'waitlisted' });
+      expect(mockAdmitZoma.mock.calls).toEqual([[gmail]]);
+      expect(mockCreateUser).not.toHaveBeenCalled();
+    } finally { clock?.mockRestore(); }
+  });
+
   it('is dark: with the gate off, an expired link with a personal email still gets the company-email refusal', async () => {
     delete process.env.ZOMA_WAITLIST_ENABLED;
     const r = await signup(gmail, expired());
