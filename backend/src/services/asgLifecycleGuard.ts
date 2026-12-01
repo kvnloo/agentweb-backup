@@ -29,7 +29,9 @@
  * Fail-safe by construction — every failure mode degrades to today's behavior or
  * better, never worse:
  *   - Not in an ASG / IMDS disabled (local dev, ECS, the test box): the metadata
- *     path 404s, the guard disables itself permanently and never fires.
+ *     path 404s on every read from boot, so after OFF_ASG_READS_REQUIRED of them the
+ *     guard disables itself permanently and never fires. Once it has read a state, a
+ *     later 404 is treated as transient (ENG-3228) and never disables it.
  *   - CompleteLifecycleAction denied or erroring: the hook still expires on its own
  *     HeartbeatTimeout with DefaultResult=CONTINUE, so an instance is never stranded.
  *   - The hook itself missing: `Terminated` is still reported for any termination, so
@@ -74,6 +76,13 @@ export const LIFECYCLE_POLL_INTERVAL_MS = 5000;
  * healthy instance — two polls costs 5 extra seconds against a 10-minute drain.
  */
 export const CONFIRMING_READS_REQUIRED = 2;
+/**
+ * ENG-3228: consecutive unavailable reads (IMDS 404 / no token), with no successful read
+ * since boot, before the guard concludes this is not an ASG instance and stops (~60s).
+ * One 404 used to be enough, and prod instances hit a transient 404 mid-life during
+ * immutable deploys, leaving them unguarded. After a successful read, a 404 never disables.
+ */
+export const OFF_ASG_READS_REQUIRED = 12;
 
 /**
  * AWS may expose `Terminating` through IMDS just before its lifecycle action becomes
@@ -228,6 +237,10 @@ export function startAsgTerminationGuard(
   let confirmingReads = 0;
   let fired = false;
   let stopped = false;
+  // ENG-3228: true once IMDS has returned a lifecycle state, i.e. this instance IS in an ASG.
+  let seenInAsg = false;
+  let unavailableReadsFromBoot = 0;
+  let transientUnavailableLogged = false;
 
   const timer = setIntervalFn(async () => {
     if (stopped || fired) return;
@@ -239,10 +252,31 @@ export function startAsgTerminationGuard(
     }
 
     if (reading.unavailable) {
-      // Not in an ASG (or IMDS is off) — this guard can never apply here.
+      // An unavailable read never counts toward a Terminated confirmation.
+      confirmingReads = 0;
+      if (seenInAsg) {
+        // ENG-3228: an ASG instance can see the path 404 for a while during an immutable
+        // deploy (temporary ASG teardown). Disabling here left prod instances unguarded.
+        if (!transientUnavailableLogged) {
+          transientUnavailableLogged = true;
+          log.warn('[asgLifecycleGuard] lifecycle state temporarily unavailable on an ASG instance — still watching');
+        }
+        return;
+      }
+      unavailableReadsFromBoot += 1;
+      if (unavailableReadsFromBoot < OFF_ASG_READS_REQUIRED) return;
+      // Unavailable on every read since boot: not in an ASG (or IMDS is off).
       stop();
       log.log('[asgLifecycleGuard] not an ASG instance — termination guard disabled');
       return;
+    }
+
+    if (reading.state !== null) {
+      seenInAsg = true;
+      if (transientUnavailableLogged) {
+        transientUnavailableLogged = false;
+        log.log('[asgLifecycleGuard] lifecycle state available again');
+      }
     }
 
     if (reading.state !== 'Terminated') {
