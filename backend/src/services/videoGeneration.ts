@@ -217,6 +217,10 @@ interface VideoGenerationParams {
   deadlineMs?: number;
 }
 
+/** Largest start or end frame downloaded for a clip, and the time allowed for it (ENG-2840). */
+const VIDEO_FRAME_MAX_BYTES = 20 * 1024 * 1024;
+const VIDEO_FRAME_TIMEOUT_MS = 30_000;
+
 export class VideoService {
   constructor() {
     // No initialization needed - clients will be created as needed
@@ -245,28 +249,32 @@ export class VideoService {
   /**
    * Process input image (start or end frame) from URL
    */
-  private async processInputImage(imageUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  private async processInputImage(imageUrl: string, userId?: string): Promise<{ buffer: Buffer; mimeType: string }> {
+    // The frame URL comes from the caller, so it goes through the SSRF-guarded fetch (public addresses only, every redirect checked),
+    // with a byte cap and a total time limit (ENG-2840; it was a plain axios.get with no limits). The caller gets a fixed text, never
+    // the transport's own error.
+    const { fetchCallerUrlBuffer, CallerUrlBlockedError, CallerUrlTooLargeError, CALLER_URL_BLOCKED_MESSAGE } = await import(
+      '../utils/callerUrlFetch'
+    );
+    let fetched: { buffer: Buffer; contentType: string };
     try {
-      // Download the image from URL
-      const response = await axios.get(imageUrl, {
-        responseType: 'arraybuffer',
-        timeout: 30000,
+      fetched = await fetchCallerUrlBuffer(imageUrl, {
+        tool: 'generate_video_frame',
+        userId: userId ?? null,
+        maxBytes: VIDEO_FRAME_MAX_BYTES,
+        timeoutMs: VIDEO_FRAME_TIMEOUT_MS,
       });
-      
-      const imageBuffer = Buffer.from(response.data as ArrayBuffer);
-      
-      // Try to determine MIME type from response headers
-      let mimeType: string = 'image/png'; // Default to PNG
-      const contentType = response.headers['content-type'];
-      if (contentType && contentType.startsWith('image/')) {
-        mimeType = contentType;
-      }
-
-      return { buffer: imageBuffer, mimeType };
     } catch (error: any) {
-      console.error('❌ Failed to process input image:', error.message);
-      throw new Error(`Failed to process input image: ${error.message}`);
+      if (error instanceof CallerUrlBlockedError) throw new Error(CALLER_URL_BLOCKED_MESSAGE);
+      if (error instanceof CallerUrlTooLargeError) throw new Error(`the image is larger than ${VIDEO_FRAME_MAX_BYTES / (1024 * 1024)} MB`);
+      console.error('❌ Failed to download input image:', String(error?.message ?? '').slice(0, 200));
+      throw new Error('the image could not be downloaded');
     }
+    const contentType = String(fetched.contentType || '').split(';')[0].trim().toLowerCase();
+    if (contentType && !contentType.startsWith('image/')) {
+      throw new Error('the link is not an image');
+    }
+    return { buffer: fetched.buffer, mimeType: contentType.startsWith('image/') ? contentType : 'image/png' };
   }
 
   /**
@@ -321,7 +329,7 @@ export class VideoService {
       for (const [label, url] of [["start", params.startFrame], ["end", params.endFrame]] as const) {
         if (!url) continue;
         try {
-          const img = await this.processInputImage(url);
+          const img = await this.processInputImage(url, params.userId);
           imageParts.push({ type: "image", data: img.buffer.toString("base64"), mime_type: img.mimeType });
         } catch (error: any) {
           return { success: false, model, error: `Failed to process ${label} frame: ${error.message}` };
