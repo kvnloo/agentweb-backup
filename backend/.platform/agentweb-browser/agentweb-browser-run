@@ -1,0 +1,63 @@
+#!/bin/bash
+# ENG-3187 phase B: start the agent's browser server (the Playwright MCP server) as a throwaway system user inside a systemd sandbox.
+#
+# Installed as root:root 0755 at /usr/local/sbin/agentweb-browser-run by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh. The backend
+# (user webapp) may run it through sudo and nothing else as root (/etc/sudoers.d/agentweb-browser). It must be started from the browser server's own
+# work folder, directly under /var/lib/agentweb-browser/work; everything after the options goes to the Playwright MCP command line unchanged.
+#
+#   agentweb-browser-run [args for @playwright/mcp]                  the browser server, talking MCP over stdin/stdout
+#   agentweb-browser-run --self-check <backend pid> <host address>     the same sandbox running probe.js instead: one JSON line of what it could reach
+#
+# What the sandbox gives the browser server (and anything that escapes Playwright's run_code into Node):
+#   - its own user id for every start (DynamicUser), never the backend's: the backend's process, environment and files are other-user property;
+#   - the backend's processes are invisible (ProtectProc), the system is read-only except its own work folder, /tmp is its own (PrivateTmp),
+#     /home and /root are hidden, and the platform's settings, logs and launch metadata are not mounted at all (InaccessiblePaths);
+#   - a network namespace of its own (PrivateNetwork) with nothing but its own loopback, so neither this host's services, the cloud metadata
+#     address, the private network nor another browser server's DevTools port exists for it. Web traffic leaves only through the egress proxy
+#     (agentweb-browser-egress.service, public addresses only), which launch.js forwards from the sandbox's own 127.0.0.1:3128;
+#   - no capabilities, no privilege gain, and when it stops every process it started (Chrome included) stops with it.
+set -euo pipefail
+umask 077
+
+readonly WORK_ROOT=/var/lib/agentweb-browser/work
+readonly SHARED_GROUP=agentweb-browser
+
+cwd=$(pwd -P)
+if [[ ! "$cwd" =~ ^/var/lib/agentweb-browser/work/[A-Za-z0-9._-]+$ ]]; then
+  echo "agentweb-browser-run: start me from a folder directly under $WORK_ROOT (not $cwd)" >&2
+  exit 64
+fi
+node_bin=$(command -v node) || { echo "agentweb-browser-run: node not found" >&2; exit 69; }
+
+readonly LAUNCH=/usr/local/libexec/agentweb-browser/launch.js
+if [[ "${1:-}" == "--self-check" ]]; then
+  shift
+  target=("$node_bin" "$LAUNCH" self-check "$@")
+else
+  target=("$node_bin" "$LAUNCH" mcp "$@")
+fi
+
+unit="agentweb-browser-session-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+
+systemd-run --quiet --pipe --wait --collect --service-type=exec --unit="$unit" \
+  -p DynamicUser=yes -p SupplementaryGroups="$SHARED_GROUP" -p UMask=0007 \
+  -p WorkingDirectory="$cwd" -p ReadWritePaths="$cwd" \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p ProtectProc=invisible \
+  -p "InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app/staging -/etc/sudoers.d" \
+  -p PrivateNetwork=yes -p "IPAddressDeny=0.0.0.0/0 ::/0" -p "IPAddressAllow=127.0.0.0/8 ::1/128" \
+  -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p LockPersonality=yes -p RestrictRealtime=yes \
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes -p ProtectClock=yes \
+  -p KillMode=control-group \
+  --setenv=HOME=/tmp --setenv=TMPDIR=/tmp --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv=LANG=C.UTF-8 \
+  -- "${target[@]}" <&0 &
+child=$!
+
+# The backend stops the browser server by closing its stdin (it exits) or by signalling sudo, which passes the signal here. Either way the unit,
+# and with it every process the browser server started, is stopped.
+on_signal() {
+  systemctl stop "$unit" >/dev/null 2>&1 || true
+  wait "$child" 2>/dev/null || true
+  exit 143
+}
+trap on_signal TERM INT HUP
+wait "$child"
