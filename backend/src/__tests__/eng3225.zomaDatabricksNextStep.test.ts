@@ -137,6 +137,44 @@ describe('ENG-3225 a Databricks connection is never offered a change', () => {
   });
 });
 
+describe('ENG-3225 zoma_status for a Databricks connection', () => {
+  const status = async (auth: string) => {
+    const res = await rpc(auth, 'tools/call', { name: 'zoma_status', arguments: {} }).expect(200);
+    expect(res.body.result.isError).toBe(false);
+    return JSON.parse(texts(res)[0]);
+  };
+  /** Wording that offers or describes making changes in zoma_status. */
+  const STATUS_CHANGE = /Creating new ads|before it changes anything|payment method|preview|Going live|trial/i;
+
+  it('all set: writes are reported off and the summary says the connection is read-only', async () => {
+    const dbx = await status(DBX);
+    expect(dbx.read_only).toBe(true);
+    expect(dbx.writes_enabled).toBe(false);
+    expect(dbx.google_ads.writes_enabled).toBe(false);
+    expect(dbx.summary).toContain('This connection is read-only');
+    expect(dbx.summary).toContain('All set.');
+    expect(dbx.summary).not.toMatch(STATUS_CHANGE);
+
+    const claude = await status(CLAUDE);
+    expect(claude.read_only).toBeUndefined();
+    expect(claude.writes_enabled).toBe(true);
+    expect(claude.summary).not.toContain('read-only');
+  });
+
+  it('a missing Facebook Page is not a step for Databricks (it only blocks creating ads); unchanged for others', async () => {
+    accounts = [{ ...metaAccount, config: { ...metaAccount.config, has_meta_pages: false, meta_page_count: 0 } }];
+    const dbx = await status(DBX);
+    expect(dbx.blocker).toBeNull();
+    expect(dbx.next_step).toBeNull();
+    expect(dbx.summary).not.toMatch(STATUS_CHANGE);
+    expect(dbx.summary).not.toContain('Facebook Page');
+
+    const claude = await status(CLAUDE);
+    expect(claude.blocker).not.toBeNull();
+    expect(claude.next_step).toContain('Creating new ads is blocked');
+  });
+});
+
 describe('ENG-3225 zomaNextStep read-only option', () => {
   const reads: Array<[string, unknown]> = [
     ['zoma_ads_report', { rows: [] }],
