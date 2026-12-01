@@ -296,6 +296,24 @@ describe('report revision', () => {
     expect(mocked.createReportRevision).toHaveBeenCalledWith('own-task', expect.any(String), body.report_url, 'shorter', 'caller-1', FOREIGN_EXECUTION.executionId);
   });
 
+  it('refuses another task\'s original execution on the image path too', async () => {
+    mocked.getExecution.mockResolvedValueOnce(FOREIGN_EXECUTION);
+    const res = await request(app).post('/api/tasks/own-task/executions/revision').send({
+      revision_prompt: 'brighter', image_url: 'https://bucket.example/mine/a.png', original_execution_id: FOREIGN_EXECUTION.executionId,
+    });
+
+    expect(res.status).toBe(404);
+    expect(mocked.createExecution).not.toHaveBeenCalled();
+  });
+
+  it('refuses an original_execution_id that is not text, before any lookup', async () => {
+    const res = await request(app).post('/api/tasks/own-task/executions/revision').send({ ...body, original_execution_id: [FOREIGN_EXECUTION.executionId] });
+
+    expect(res.status).toBe(400);
+    expect(mocked.getExecution).not.toHaveBeenCalled();
+    expect(mocked.createExecution).not.toHaveBeenCalled();
+  });
+
   it('update-report writes under the execution\'s own task, never a task id from the body', async () => {
     mocked.getExecution.mockResolvedValueOnce(ownExecution());
     mocked.updateReport.mockResolvedValueOnce({ success: true, resultFile: { filename: 'r.html' } });

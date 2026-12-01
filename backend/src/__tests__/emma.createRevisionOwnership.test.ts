@@ -6,16 +6,18 @@
  * Separately, the report revision service read the report URL with a plain axios.get; it now uses the SSRF-guarded fetch.
  */
 jest.mock('../services/db', () => ({
-  taskDb: { getTaskById: jest.fn(), getTaskExecutionById: jest.fn(), createTaskExecution: jest.fn() },
+  taskDb: { getTaskById: jest.fn(), getTaskExecutionById: jest.fn(), createTaskExecution: jest.fn(), getTaskExecutions: jest.fn() },
   userDb: { getUserById: jest.fn() },
 }));
+jest.mock('../services/chatbotService', () => ({ chatbotDb: { getChatSession: jest.fn() } }));
 jest.mock('../utils/callerUrlFetch', () => ({
   ...jest.requireActual('../utils/callerUrlFetch'),
   fetchCallerUrlText: jest.fn(),
 }));
 
 import { taskDb, userDb } from '../services/db';
-import { createRevision } from '../emma/impl/tasks';
+import { createRevision, getPreviousTaskResults } from '../emma/impl/tasks';
+import { chatbotDb } from '../services/chatbotService';
 import { fetchCallerUrlText, CallerUrlBlockedError } from '../utils/callerUrlFetch';
 
 const getTask = taskDb.getTaskById as jest.Mock;
@@ -23,6 +25,8 @@ const getExecution = taskDb.getTaskExecutionById as jest.Mock;
 const createExecution = taskDb.createTaskExecution as jest.Mock;
 const getUser = userDb.getUserById as jest.Mock;
 const fetchText = fetchCallerUrlText as jest.Mock;
+const getExecutions = taskDb.getTaskExecutions as jest.Mock;
+const getSession = chatbotDb.getChatSession as jest.Mock;
 
 const VICTIM_TASK = { taskId: 'victim-task', userId: 'victim-9', name: 'Theirs' };
 const OWN_TASK = { taskId: 'own-task', userId: 'caller-1', name: 'Mine' };
@@ -88,6 +92,36 @@ describe('createRevision ownership', () => {
 
     expect(result).toMatchObject({ success: true });
     expect(createExecution).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'victim-task', userId: 'victim-9', run_user_id: 'caller-1' }));
+  });
+});
+
+describe('createRevision with no caller', () => {
+  it('refuses when no user is named, even for a task with no owner field', async () => {
+    getTask.mockResolvedValue({ taskId: 'orphan-task', name: 'No owner' });
+    getExecution.mockResolvedValue(completedExecution('orphan-task'));
+    const result = await createRevision('orphan-task', '1764590000000', 'make it shorter', undefined as unknown as string);
+    expect(result).toMatchObject({ success: false, message: 'Task not found' });
+    expect(getUser).not.toHaveBeenCalled();
+    expect(createExecution).not.toHaveBeenCalled();
+  });
+});
+
+describe('getPreviousTaskResults', () => {
+  const session = (taskIds: string[]) => ({
+    messages: [{ metadata: { toolCalls: taskIds.map((taskId) => ({ name: 'create_revision', result: { taskId } })) } }],
+  });
+
+  it('attaches results of the caller\'s own tasks only, never another account\'s task named in the session', async () => {
+    getSession.mockResolvedValue(session(['victim-task', 'own-task']));
+    getTask.mockImplementation(async (id: string) => (id === 'victim-task' ? VICTIM_TASK : OWN_TASK));
+    getExecutions.mockImplementation(async (id: string) => [completedExecution(id)]);
+
+    const context = await getPreviousTaskResults('caller-1', 'session-1');
+
+    expect(context).toContain('**Task own-task** (Mine)');
+    expect(context).not.toContain('victim-task');
+    expect(getExecutions).toHaveBeenCalledTimes(1);
+    expect(getExecutions).toHaveBeenCalledWith('own-task');
   });
 });
 
