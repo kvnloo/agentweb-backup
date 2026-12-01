@@ -1241,6 +1241,13 @@ router.put('/:taskId/executions/:executionId/archive', authenticateToken, async 
       return res.status(403).json({ message: 'Not authorized to modify this task' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Archive the execution
     const updatedExecution = await taskDb.archiveExecution(taskId, executionId);
     res.json(updatedExecution);
@@ -1269,6 +1276,13 @@ router.put('/:taskId/executions/:executionId/unarchive', authenticateToken, asyn
     // Check if user is owner or admin
     if (task.userId !== userId && !(req as AuthenticatedRequest).user?.isAdmin) {
       return res.status(403).json({ message: 'Not authorized to modify this task' });
+    }
+
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Unarchive the execution

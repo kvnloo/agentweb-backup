@@ -674,6 +674,13 @@ export const updateTaskExecution = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Update execution feedback
     const updatedExecution = await taskDb.updateTaskExecution(executionId, { feedback });
     res.json(updatedExecution);
@@ -798,7 +805,7 @@ export const getTaskExecution = async (req: AuthRequest, res: Response) => {
     if (taskId.startsWith('task-') && execution.userId !== userId) {
       const user = await userDb.getUserById(userId);
       if (!user?.isAdmin) {
-        return res.status(404).json({ message: 'Execution not found for this task' });
+        return res.status(404).json({ message: 'Execution not found' });
       }
     }
 
@@ -1619,6 +1626,13 @@ export const createRevisionExecution = async (req: AuthRequest, res: Response) =
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // The original execution must belong to this task: its result files go into the revision prompt. A foreign one answers like a
+    // missing one.
+    const originalExecution = await taskDb.getTaskExecutionById(String(original_execution_id));
+    if (!originalExecution || originalExecution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Check if this is a report revision (has report_url but no image_url)
     const isReportRevision = report_url && !image_url;
 
@@ -1739,7 +1753,7 @@ export const updateReport = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const { report_url, execution_id, revision_prompt, task_id } = req.body;
+    const { report_url, execution_id, revision_prompt } = req.body;
     
     if (!report_url || !execution_id || !revision_prompt) {
       return res.status(400).json({ 
@@ -1774,11 +1788,13 @@ export const updateReport = async (req: AuthRequest, res: Response) => {
     const { reportRevisionService } = await import('../services/reportRevisionService');
 
     // Update the report
+    // The task is always the execution's own (owner checked above), never a body field: it names the storage path the revised
+    // report is written to.
     const result = await reportRevisionService.updateReport(
       report_url,
       execution_id,
       revision_prompt,
-      task_id || task.taskId
+      task.taskId
     );
 
     if (result.success) {
