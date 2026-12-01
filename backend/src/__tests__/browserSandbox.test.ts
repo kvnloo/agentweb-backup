@@ -16,6 +16,7 @@ import {
   decideBrowserLaunch,
   evaluateSandboxProbe,
   isPlaywrightMcpLaunch,
+  isPlaywrightMcpPackage,
   isSandboxWorkDir,
   removeSandboxWorkDir,
   resetBrowserSandboxSelfCheckForTests,
@@ -163,6 +164,12 @@ describe('when the browser server may start (ENG-3187)', () => {
     expect((await browserSandboxSelfCheck(() => clock, run)).ok).toBe(true);
     expect(run).toHaveBeenCalledTimes(2);
     resetBrowserSandboxSelfCheckForTests();
+  });
+
+  it('swaps and sandboxes only the installed package, but recognises anything named playwright-mcp for refusing', () => {
+    expect(isPlaywrightMcpPackage('npx', ['@playwright/mcp@latest'])).toBe(true);
+    expect(isPlaywrightMcpPackage('/opt/agentweb/playwright-mcp', [])).toBe(false);
+    expect(isPlaywrightMcpLaunch('/opt/agentweb/playwright-mcp', [])).toBe(true);
   });
 
   it('recognises the browser server by package or by its bin name, after placeholders are resolved', () => {

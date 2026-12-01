@@ -106,11 +106,21 @@ describe('browser server in the sandbox (ENG-3187 phase B)', () => {
     process.env.NODE_ENV = 'production';
     try {
       expect(() => (service as any).createStdioTransport('playwright', PROD_CONFIG, 'user-1::chat-4', false)).toThrow(/must start inside the browser sandbox/);
-      expect(() => (service as any).createStdioTransport('pw-bin', { transport: 'stdio', command: '/opt/x/node_modules/.bin/playwright-mcp', args: [] }, 'user-1::chat-5', false)).toThrow(/must start inside the browser sandbox/);
+      // A different browser server (not the installed package) cannot be sandboxed: refused, sandboxed or not.
+      expect(() => (service as any).createStdioTransport('pw-bin', { transport: 'stdio', command: '/opt/x/playwright-mcp', args: [] }, 'user-1::chat-5', false)).toThrow(/not the installed Playwright MCP package/);
+      expect(() => (service as any).createStdioTransport('pw-bin', { transport: 'stdio', command: '/opt/x/playwright-mcp', args: [] }, 'user-1::chat-6', true)).toThrow(/not the installed Playwright MCP package/);
       expect(mockStdio).not.toHaveBeenCalled();
     } finally {
       process.env.NODE_ENV = saved;
     }
+  });
+
+  it('spawns a custom command named playwright-mcp as configured where the sandbox is not required (no swap for the bundled server)', async () => {
+    await service.createTransport('pw-vendor', { transport: 'stdio', command: '/opt/agentweb/playwright-mcp', args: ['--flag'] } as any);
+    expect(mockDecide).not.toHaveBeenCalled();
+    const options = lastTransportOptions();
+    expect(options.command).toBe('/opt/agentweb/playwright-mcp');
+    expect(options.args).toEqual(['--flag']);
   });
 
   it('leaves other stdio servers alone', async () => {
