@@ -716,9 +716,9 @@ export const respondToInteraction = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    // Get the execution
+    // Get the execution. It must belong to this task (owner checked above); a foreign one answers like a missing one.
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -791,6 +791,15 @@ export const getTaskExecution = async (req: AuthRequest, res: Response) => {
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found for this task' });
+    }
+
+    // A temporary `task-` id has no task row to check ownership against, so the execution's own owner is checked instead (ids are
+    // timestamps). Another account's execution answers exactly like a missing one; an admin may read it, as on the other branch.
+    if (taskId.startsWith('task-') && execution.userId !== userId) {
+      const user = await userDb.getUserById(userId);
+      if (!user?.isAdmin) {
+        return res.status(404).json({ message: 'Execution not found for this task' });
+      }
     }
 
     res.json(execution);
