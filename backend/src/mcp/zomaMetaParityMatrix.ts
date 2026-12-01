@@ -17,7 +17,7 @@ export type ParityStatus = 'covered' | 'gap' | 'not_applicable';
 
 export interface ZomaOperation {
   tool: string;
-  /** For multiplexed tools (call_meta_marketing_api, zoma_custom_audiences). */
+  /** For multiplexed tools (meta_ads_read / meta_ads_write, zoma_custom_audiences). */
   action?: string;
   entityType?: string;
 }
@@ -35,8 +35,13 @@ export interface ParityRow {
   reason?: string;
 }
 
-const MMA = 'call_meta_marketing_api';
-const AUD = 'zoma_custom_audiences';
+// ENG-3193: call_meta_marketing_api is advertised as meta_ads_read / meta_ads_write / meta_ads_delete.
+const MREAD = 'meta_ads_read';
+const MWRITE = 'meta_ads_write';
+// ENG-3218: zoma_custom_audiences is advertised as zoma_audiences_read / _write / _delete.
+const AUDR = 'zoma_audiences_read';
+const AUDW = 'zoma_audiences_write';
+const AUDD = 'zoma_audiences_delete';
 
 const covered = (category: string, source: string, metaTool: string, zoma: ZomaOperation): ParityRow =>
   ({ metaTool, category, source, status: 'covered', zoma });
@@ -66,32 +71,32 @@ const DIA = 'Diagnostics & help';
 
 export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   // ENG-2913 — base discovery/lifecycle names are part of the official inventory.
-  // ENG-3034: create and activate are the guarded call_meta_marketing_api writes
+  // ENG-3034: create and activate are the guarded meta_ads_write writes
   // (always created PAUSED; status=ACTIVE is its own preview and approval), proven
   // per entity in eng3034.campaignManagementParity.test.ts. The two read rows are
   // still gaps, owned by ENG-3040.
   gap(EDITS, 'ENG-2913', 'ads_get_ad_accounts', 'ENG-3040'),
-  covered(EDITS, 'ENG-2913', 'ads_create_campaign', { tool: MMA, action: 'CREATE', entityType: 'CAMPAIGN' }),
-  covered(EDITS, 'ENG-2913', 'ads_create_ad_set', { tool: MMA, action: 'CREATE', entityType: 'AD_SET' }),
-  covered(EDITS, 'ENG-2913', 'ads_create_ad', { tool: MMA, action: 'CREATE', entityType: 'AD' }),
-  covered(EDITS, 'ENG-2913', 'ads_activate_entity', { tool: MMA, action: 'UPDATE' }),
-  covered(EDITS, 'ENG-2913', 'ads_update_entity', { tool: MMA, action: 'UPDATE' }),
+  covered(EDITS, 'ENG-2913', 'ads_create_campaign', { tool: MWRITE, action: 'CREATE', entityType: 'CAMPAIGN' }),
+  covered(EDITS, 'ENG-2913', 'ads_create_ad_set', { tool: MWRITE, action: 'CREATE', entityType: 'AD_SET' }),
+  covered(EDITS, 'ENG-2913', 'ads_create_ad', { tool: MWRITE, action: 'CREATE', entityType: 'AD' }),
+  covered(EDITS, 'ENG-2913', 'ads_activate_entity', { tool: MWRITE, action: 'UPDATE' }),
+  covered(EDITS, 'ENG-2913', 'ads_update_entity', { tool: MWRITE, action: 'UPDATE' }),
   gap(EDITS, 'ENG-2913', 'ads_get_field_context', 'ENG-3040'),
-  covered(EDITS, 'ENG-2913', 'ads_get_ad_preview', { tool: MMA, action: 'PREVIEW', entityType: 'AD' }),
+  covered(EDITS, 'ENG-2913', 'ads_get_ad_preview', { tool: MREAD, action: 'PREVIEW', entityType: 'AD' }),
 
   // ENG-2914
-  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUD, action: 'LIST' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUD, action: 'GET' }),
-  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUD, action: 'LIST_AD_SETS' }),
-  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUD, action: 'CREATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUD, action: 'UPDATE' }),
-  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUD, action: 'ADD_USERS' }),
-  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUD, action: 'DELETE' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_ad_account_custom_audiences', { tool: AUDR, action: 'LIST' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience', { tool: AUDR, action: 'GET' }),
+  covered(AUDS, 'ENG-2914', 'ads_get_custom_audience_adsets', { tool: AUDR, action: 'LIST_AD_SETS' }),
+  covered(AUDS, 'ENG-2914', 'ads_create_custom_audience', { tool: AUDW, action: 'CREATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience', { tool: AUDW, action: 'UPDATE' }),
+  covered(AUDS, 'ENG-2914', 'ads_update_custom_audience_users', { tool: AUDW, action: 'ADD_USERS' }),
+  covered(AUDS, 'ENG-2914', 'ads_delete_custom_audience', { tool: AUDD, action: 'DELETE' }),
 
   // ENG-2915
-  covered(CRE, 'ENG-2915', 'ads_create_creative', { tool: MMA, action: 'CREATE', entityType: 'AD_CREATIVE' }),
-  covered(CRE, 'ENG-2915', 'ads_get_creatives', { tool: MMA, action: 'LIST', entityType: 'AD_CREATIVE' }),
-  covered(CRE, 'ENG-2915', 'ads_get_creative_ads', { tool: MMA, action: 'LIST', entityType: 'AD' }),
+  covered(CRE, 'ENG-2915', 'ads_create_creative', { tool: MWRITE, action: 'CREATE', entityType: 'AD_CREATIVE' }),
+  covered(CRE, 'ENG-2915', 'ads_get_creatives', { tool: MREAD, action: 'LIST', entityType: 'AD_CREATIVE' }),
+  covered(CRE, 'ENG-2915', 'ads_get_creative_ads', { tool: MREAD, action: 'LIST', entityType: 'AD' }),
   gap(CRE, 'ENG-2915', 'ads_get_ad_images'),
   gap(CRE, 'ENG-2915', 'ads_get_ad_videos'),
 
@@ -113,7 +118,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(SIG, 'ENG-2917', 'ads_get_datasets'),
   same(SIG, 'ENG-2917', 'ads_get_dataset_details'),
   same(SIG, 'ENG-2917', 'ads_get_dataset_stats'),
-  covered(SIG, 'ENG-2917', 'ads_get_dataset_quality', { tool: MMA, action: 'GET_MATCH_QUALITY', entityType: 'DATASET' }),
+  covered(SIG, 'ENG-2917', 'ads_get_dataset_quality', { tool: MREAD, action: 'GET_MATCH_QUALITY', entityType: 'DATASET' }),
   same(SIG, 'ENG-2917', 'ads_pixel_event_read'),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_create', NO_PUBLIC_PIXEL_RULE_WRITE),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_update', NO_PUBLIC_PIXEL_RULE_WRITE),
@@ -172,7 +177,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(PG, 'ENG-2920', 'ads_get_user_pages'),
   same(PG, 'ENG-2920', 'ads_get_ig_accounts'),
   same(PG, 'ENG-2920', 'ads_get_ig_media'),
-  gap(PG, 'ENG-2920', 'ads_boost_ig_post'),
+  same(PG, 'ENG-3033', 'ads_boost_ig_post'),
   same(PG, 'ENG-2920', 'ads_library_search'),
 
   // ENG-2921

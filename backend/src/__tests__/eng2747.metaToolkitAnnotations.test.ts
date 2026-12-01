@@ -1,5 +1,5 @@
 /**
- * ENG-2747 — every tool the Zoma toolkit advertises (Meta, Zoma onboarding, Google Ads) carries MCP
+ * ENG-2747 — every tool the Zoma toolkit advertises (Meta, Zoma onboarding, Google Ads, X Ads, LinkedIn Ads) carries MCP
  * annotations, and the labels never understate what a call can do. Deny-by-default: only tools
  * named in READ_ONLY_TOOLKIT_TOOLS are read-only; anything unclassified is a destructive write.
  */
@@ -26,6 +26,8 @@ jest.mock('../mcp/metaToolkitGateway', () => ({
 import router from '../routes/metaToolkit';
 import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
+import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
+import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest';
 import {
   annotateToolkitTools,
   getToolkitToolAnnotations,
@@ -43,21 +45,24 @@ const CONSERVATIVE: ToolkitToolAnnotations = {
 };
 
 // Tools that read and write behind one name: a client must gate every call to them.
-const MIXED = ['call_meta_marketing_api', 'zoma_custom_audiences', 'call_google_ads_api'];
+// ENG-3193 split call_meta_marketing_api and call_google_ads_api; their write and delete halves stay destructive.
+const MIXED = ['zoma_audiences_write', 'zoma_audiences_delete', 'meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove'];
 // Not read-only, but narrower than the conservative default.
 const NON_DESTRUCTIVE_WRITES = ['zoma_status', 'zoma_prepare_upload'];
 // Read-only but not in the shared read set (no outside call).
 const LOCAL_READS = ['ads_get_errors', 'ads_get_help_article', 'zoma_usage'];
 
 function allAdvertised(): Advertised[] {
-  return annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()]) as Advertised[];
+  return annotateToolkitTools([
+    ...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest(), ...getLinkedInAdsToolkitManifest(true),
+  ]) as Advertised[];
 }
 
 describe('ENG-2747 Zoma toolkit tool annotations', () => {
-  const prevGoogle = process.env.ZOMA_GOOGLE_ADS_ENABLED;
+  const prevGoogle = process.env.ZOMA_GOOGLE_ENABLED;
   afterAll(() => {
-    if (prevGoogle === undefined) delete process.env.ZOMA_GOOGLE_ADS_ENABLED;
-    else process.env.ZOMA_GOOGLE_ADS_ENABLED = prevGoogle;
+    if (prevGoogle === undefined) delete process.env.ZOMA_GOOGLE_ENABLED;
+    else process.env.ZOMA_GOOGLE_ENABLED = prevGoogle;
   });
 
   it('gives every advertised tool all four boolean hints', () => {
@@ -127,7 +132,7 @@ describe('ENG-2747 Zoma toolkit tool annotations', () => {
     ['without Google', 'false'],
     ['with Google', 'true'],
   ])('GET /tools and MCP tools/list both advertise annotations (%s)', async (_label, google) => {
-    process.env.ZOMA_GOOGLE_ADS_ENABLED = google;
+    process.env.ZOMA_GOOGLE_ENABLED = google;
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'api_key' });
     const app = express();
     app.use(express.json());
@@ -143,7 +148,9 @@ describe('ENG-2747 Zoma toolkit tool annotations', () => {
     for (const tools of [rest.body.tools, rpc.body.result.tools] as Advertised[][]) {
       expect(tools.length).toBeGreaterThan(0);
       expect(tools.every((t) => t.annotations && typeof t.annotations.readOnlyHint === 'boolean')).toBe(true);
-      expect(tools.find((t) => t.name === 'call_meta_marketing_api')?.annotations).toEqual(CONSERVATIVE);
+      expect(tools.find((t) => t.name === 'meta_ads_write')?.annotations).toEqual(CONSERVATIVE);
+      expect(tools.find((t) => t.name === 'meta_ads_read')?.annotations.readOnlyHint).toBe(true);
+      expect(tools.some((t) => t.name === 'call_meta_marketing_api')).toBe(false);
       expect(tools.find((t) => t.name === 'list_meta_ads_campaigns')?.annotations.readOnlyHint).toBe(true);
       expect(tools.find((t) => t.name === 'zoma_status')?.annotations).toEqual({
         readOnlyHint: false,
@@ -157,7 +164,8 @@ describe('ENG-2747 Zoma toolkit tool annotations', () => {
         idempotentHint: true,
         openWorldHint: false,
       });
-      expect(tools.some((t) => t.name === 'call_google_ads_api')).toBe(google === 'true');
+      expect(tools.some((t) => t.name === 'google_ads_read')).toBe(google === 'true');
+      expect(tools.some((t) => t.name === 'call_google_ads_api')).toBe(false);
     }
   });
 });

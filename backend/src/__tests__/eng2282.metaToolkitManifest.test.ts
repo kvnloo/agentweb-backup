@@ -40,7 +40,9 @@ import { META_PAGES_TOOL_NAMES } from '../mcp/metaToolkitPages';
 
 // ENG-2303: the toolkit also advertises toolkit-local Zoma onboarding tools (not registry tools).
 // ENG-2916: read-only account health + learning-phase tools sit between the Meta reads and Zoma onboarding.
-const EXPECTED_TOOLKIT_NAMES = [...META_TOOLKIT_V1_TOOL_NAMES, 'ads_get_datasets', 'ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read', 'ads_get_customconversions', 'ads_experiment_list_tests', 'ads_experiment_abtest_get_test', 'ads_experiment_lift_get_test', ...META_EXPERIMENT_WRITE_TOOL_NAMES, 'ads_get_help_article', 'ads_account_get_activity_logs', 'ads_get_errors', ...META_HEALTH_TOOL_NAMES, ...META_CATALOG_TOOL_NAMES, ...META_CATALOG_WRITE_TOOL_NAMES, ...META_EVENT_SOURCE_TOOL_NAMES, ...META_CATALOG_FEED_TOOL_NAMES, ...META_PAGES_TOOL_NAMES, ...ZOMA_TOOL_NAMES];
+// ENG-3193: call_meta_marketing_api is advertised as meta_ads_read / meta_ads_write / meta_ads_delete.
+const ADVERTISED_V1_NAMES = META_TOOLKIT_V1_TOOL_NAMES.flatMap((n) => (n === 'call_meta_marketing_api' ? ['meta_ads_read', 'meta_ads_write', 'meta_ads_delete'] : [n]));
+const EXPECTED_TOOLKIT_NAMES = [...ADVERTISED_V1_NAMES, 'ads_get_datasets', 'ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read', 'ads_get_customconversions', 'ads_experiment_list_tests', 'ads_experiment_abtest_get_test', 'ads_experiment_lift_get_test', ...META_EXPERIMENT_WRITE_TOOL_NAMES, 'ads_get_help_article', 'ads_account_get_activity_logs', 'ads_get_errors', ...META_HEALTH_TOOL_NAMES, ...META_CATALOG_TOOL_NAMES, ...META_CATALOG_WRITE_TOOL_NAMES, ...META_EVENT_SOURCE_TOOL_NAMES, ...META_CATALOG_FEED_TOOL_NAMES, ...META_PAGES_TOOL_NAMES, 'ads_boost_ig_post', ...ZOMA_TOOL_NAMES.flatMap((n) => (n === 'zoma_custom_audiences' ? ['zoma_audiences_read', 'zoma_audiences_write', 'zoma_audiences_delete'] : [n])), 'zoma_industry_benchmark', 'zoma_ads_report'];
 
 const ctx = { userId: 'user-1', sessionId: 's-1' };
 
@@ -64,8 +66,17 @@ describe('ENG-2282 Meta Toolkit manifest', () => {
   it('narrows the advertised schema: no client_id, no excluded actions, no tracking override', () => {
     const manifest = getMetaToolkitManifest();
     for (const def of manifest) expect(def.inputSchema.properties.client_id).toBeUndefined();
-    const mkt = manifest.find((d: any) => d.name === 'call_meta_marketing_api');
-    const actions: string[] = mkt.inputSchema.properties.action.enum;
+    // ENG-2747: the list is public, so no description, at the tool or parameter level, may
+    // advertise the removed client_id either (Opslane run 2608 found it in account_id).
+    expect(JSON.stringify(manifest)).not.toMatch(/client_id|client-scoped/);
+    const campaigns = manifest.find((d: any) => d.name === 'list_meta_ads_campaigns');
+    expect(campaigns?.description).toMatch(/get_meta_ads_metrics\.$/);
+    expect(campaigns?.inputSchema.properties.account_id.description).toMatch(/multiple Meta ad accounts are available\.$/);
+    // ENG-3193: the legacy multiplexed tool is split; together the three tools advertise its surface.
+    const split = manifest.filter((d: any) => ['meta_ads_read', 'meta_ads_write', 'meta_ads_delete'].includes(d.name));
+    expect(split).toHaveLength(3);
+    const actions: string[] = split.flatMap((d: any) => d.inputSchema.properties.action.enum);
+    const mkt = split.find((d: any) => d.name === 'meta_ads_write');
     // UPLOAD_IMAGE / UPLOAD_VIDEO are advertised for AD_CREATIVE only (zoma creative upload); routing enforces the entity.
     for (const excluded of ['UPLOAD_USERS', 'COPY_AD', 'RETAG_UTM']) {
       expect(actions).not.toContain(excluded);

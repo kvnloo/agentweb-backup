@@ -142,6 +142,8 @@ import { extractVariables } from '../../utils/templateParser';
 import { isTransientLLMError } from '../../utils/agentModeErrors';
 import { makeToolUsageCallback } from './shared/toolUsageMetering';
 import { getTemplatesForUser } from './shared/htmlTemplates';
+import { newTemplateRefusal, parseStoredTemplates, validLimits, type HtmlTemplateCreateLimits } from './shared/htmlTemplateLimits';
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlText } from '../../utils/callerUrlFetch';
 import {
   unescapeHtml,
   deepEscapeHtmlValues,
@@ -154,6 +156,14 @@ import type { LLMUsageContext } from '../../utils/llmService';
 async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms));
 }
+
+// A single token (no whitespace) of the form `scheme:rest` is a link, not HTML and not text. A real http(s):// link is fetched below through the
+// guarded fetch; every other scheme (data:, file:, ftp:, sms:, vscode://, s3://, mailto:, a Windows path such as C:\x ...) cannot be fetched, so
+// it is refused instead of being saved as the template's body. A fixed list of schemes would always miss one. Text with spaces, HTML (which starts
+// with "<") and a bare word are never a token of this form.
+const LINK_LIKE_TOKEN = /^([a-z][a-z0-9+.-]*):\S+$/i;
+const HTTP_LINK = /^https?:\/\//i;
+const CLOUD_STORAGE_SCHEMES: ReadonlySet<string> = new Set(['s3', 's3a', 'gs', 'gcs', 'az', 'hdfs']);
 
 // Max size of a NON-HTML content_draft that create_html_file will attempt to
 // render into HTML in a single internal LLM call. The render (llmService
@@ -795,7 +805,8 @@ export async function createHtmlTemplate(
     additionalInstructions: string,
     userId: string,
     sessionId: string,
-    types?: string[]
+    types?: string[],
+    createLimits?: HtmlTemplateCreateLimits
   ): Promise<any> {
     try {
       // Validate html_source up front so a missing/non-string value returns a
@@ -806,6 +817,30 @@ export async function createHtmlTemplate(
           success: false,
           message: 'Failed to create HTML template',
           error: 'html_source is required and must be a non-empty string (raw HTML content or an S3/HTTPS URL).'
+        };
+      }
+
+      // ENG-2840 (W2-11a): an outside agent's save (only the MCP route passes `createLimits`; Emma never does) creates a new template from
+      // HTML it was given: no update, no link fetch. Refused here, before the org check and any model call.
+      if (createLimits !== undefined) {
+        const refusal = (message: string, code: string) => ({ success: false, message, error: message, code });
+        if (!validLimits(createLimits)) return refusal('Failed to create HTML template', 'template_limit_invalid');
+        if (templateId !== undefined && templateId !== null && templateId !== '') {
+          return refusal('A template is never replaced here: save it under a new name.', 'template_update_refused');
+        }
+        if (!htmlSource.trim().startsWith('<')) return refusal('html_source must be the HTML itself; links are not fetched here.', 'template_source_refused');
+      }
+
+      // A bare link that cannot be fetched is refused here, before it is saved as the template's body. Plain text with spaces and real HTML still work.
+      const linkSource = htmlSource.trim();
+      const linkLike = LINK_LIKE_TOKEN.exec(linkSource);
+      if (linkLike && !HTTP_LINK.test(linkSource)) {
+        const scheme = linkLike[1].toLowerCase();
+        return {
+          success: false,
+          message: 'Failed to create HTML template',
+          error: `html_source looks like a ${scheme}: link, which cannot be fetched. Pass a public http(s) link or the HTML itself.` +
+            (CLOUD_STORAGE_SCHEMES.has(scheme) ? ' For a file in cloud storage, pass a public or pre-signed https link.' : '')
         };
       }
 
@@ -832,14 +867,17 @@ export async function createHtmlTemplate(
       // Read HTML content from source (either S3 URL or direct HTML content)
       let htmlContent = htmlSource;
 
-      // If htmlSource looks like a URL, fetch it
-      if (htmlSource.startsWith('http://') || htmlSource.startsWith('https://')) {
-        console.log('AgentMode: Fetching HTML from URL:', htmlSource);
-        const response = await fetch(htmlSource);
-        if (!response.ok) {
-          throw new Error(`Failed to fetch HTML from URL: ${response.statusText}`);
+      // If htmlSource looks like a URL, fetch it. Padding and upper case (" HTTPS://...") are still a link: the same reading as the refusal
+      // above, so a link is either fetched through the guarded fetch or refused, never saved as the template's body.
+      if (HTTP_LINK.test(linkSource)) {
+        console.log('AgentMode: Fetching HTML from URL:', linkSource);
+        // A URL the caller chose is fetched only through the guarded fetch (public addresses only, redirects re-checked, size and
+        // time bounded): the body becomes a saved template, so the server's own network position must not be reachable through it.
+        try {
+          htmlContent = await fetchCallerUrlText(linkSource, { tool: 'create_html_template', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
+        } catch (fetchError) {
+          throw new Error(`Failed to fetch HTML from URL: ${fetchError instanceof Error ? fetchError.message : 'Unknown error'}`);
         }
-        htmlContent = await response.text();
       }
 
       // Documents large enough to risk truncation by the 16K output cap must NOT
@@ -954,6 +992,16 @@ Please:
       // Save template to DynamoDB settings (new key)
       const { settingsService } = await import('../../services/settingsService');
       const settingName = `templates_${userId}`;
+      if (createLimits !== undefined) {
+        return await saveNewTemplateWithinLimits(settingsService, settingName, userId, validLimits(createLimits) as HtmlTemplateCreateLimits, {
+          template_name: templateName,
+          type: types && types.length > 0 ? types : ['email'],
+          subject,
+          html_content: enhancedHtml,
+          variables,
+          arrayVariables,
+        }, largeDocNote);
+      }
       const existingSetting = await settingsService.getSetting(settingName);
 
       let templates = [];
@@ -1043,6 +1091,73 @@ Please:
         error: error instanceof Error ? error.message : 'Unknown error'
       };
     }
+  }
+
+  /**
+   * ENG-2840 (W2-11a): the save of an outside agent's new template (see emma/impl/shared/htmlTemplateLimits.ts). Same item, same list
+   * shape and same template fields as Emma's save in createHtmlTemplate above; what differs:
+   *  - a name already in the list is refused (Emma's save replaces the template of that name);
+   *  - the list may not pass `limits.maxTemplates`, nor its stored value `limits.maxSettingBytes` (DynamoDB refuses an item over 400 KB);
+   *  - the stored value is read strongly consistent and written only if it is still that value (or only if there is none), so a save made
+   *    meanwhile by the portal or Emma is never lost; a stored value that is not a list is never written over.
+   * Refusals carry a fixed `message` and a `code`.
+   */
+  async function saveNewTemplateWithinLimits(
+    settingsService: {
+      getSettingConsistent(name: string): Promise<{ settingValue?: unknown } | null>;
+      setSettingIfValueMatches(name: string, value: string, expected: string, description?: string, updatedBy?: string): Promise<void>;
+      setSettingIfAbsent(name: string, value: string, description?: string, updatedBy?: string): Promise<boolean>;
+    },
+    settingName: string,
+    userId: string,
+    limits: HtmlTemplateCreateLimits,
+    fields: { template_name: string; type: string[]; subject: string; html_content: string; variables: string[]; arrayVariables: string[] },
+    largeDocNote: string | undefined,
+  ): Promise<any> {
+    const refusal = (message: string, code: string) => ({ success: false, message, error: message, code });
+    const changedMeanwhile = () => refusal('Your saved templates changed while this one was being made, so nothing was saved. Try again.', 'templates_changed');
+    const existing = await settingsService.getSettingConsistent(settingName);
+    const templates = existing ? parseStoredTemplates(existing.settingValue) : [];
+    if (!templates) return refusal('Your saved templates could not be read, so nothing was saved.', 'templates_unreadable');
+    const now = new Date().toISOString();
+    const newTemplate = {
+      template_id: randomUUID(),
+      template_name: fields.template_name,
+      type: fields.type,
+      subject: fields.subject,
+      html_content: fields.html_content,
+      variables: fields.variables,
+      arrayVariables: fields.arrayVariables,
+      created_at: now,
+      updated_at: now
+    };
+    const nextValue = JSON.stringify([...templates, newTemplate]);
+    const refused = newTemplateRefusal(templates, fields.template_name, Buffer.byteLength(nextValue, 'utf8'), limits);
+    if (refused) return refusal(refused.message, refused.code);
+    try {
+      if (existing) {
+        await settingsService.setSettingIfValueMatches(settingName, nextValue, existing.settingValue as string, 'User templates', userId);
+      } else if (!(await settingsService.setSettingIfAbsent(settingName, nextValue, 'User templates', userId))) {
+        return changedMeanwhile();
+      }
+    } catch (error: any) {
+      if (error?.code === 'ConditionalCheckFailedException') return changedMeanwhile();
+      throw error;
+    }
+    console.log('AgentMode: HTML template created (agent save):', fields.template_name);
+    return {
+      success: true,
+      template_id: newTemplate.template_id,
+      template_name: fields.template_name,
+      type: fields.type,
+      subject: fields.subject,
+      variables: fields.variables,
+      arrayVariables: fields.arrayVariables,
+      message: `Template "${fields.template_name}" created successfully with ${fields.variables.length} variables and ${fields.arrayVariables.length} array variables`,
+      preview_note: largeDocNote
+        ? `${largeDocNote} Template is now available in Templates section for editing and preview.`
+        : 'Template is now available in Templates section for editing and preview'
+    };
   }
 
   /**

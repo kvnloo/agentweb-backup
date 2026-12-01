@@ -143,7 +143,7 @@ describe('ENG-2823 Google guarded writes', () => {
 
   it('spend ceiling refuses before a preview or dispatch (GOOGLE_TOOLKIT_SPEND_CEILING, micros)', async () => {
     const d = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('{"maxDailyBudget":40000000}') });
-    await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', d)).rejects.toThrow(/exceeds this account's max daily budget of 40000000 \(micros\)/);
+    await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', d)).rejects.toThrow(/exceeds this account's max daily budget of 40\.00 USD\./);
     const ratio = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('{"maxChangeRatio":2}') });
     await expect(executeGoogleToolkitWrite('u1', budgetUpdate, 'USD', ratio)).rejects.toThrow(/2\.50x/);
     const malformed = writeDeps({ spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv('not json') });
@@ -237,12 +237,13 @@ describe('ENG-2823 Google toolkit manifest and reads', () => {
   it('is built from the same handler objects, with client_id / override / micros inputs removed', () => {
     expect(googleAdsToolRegistry.getToolNames()).toEqual([...GOOGLE_ADS_TOOL_NAMES]);
     const manifest = getGoogleToolkitManifest();
-    expect(manifest.map((d: any) => d.name)).toEqual(['call_google_ads_api', 'call_google_ads_reporting_api']);
-    const api = manifest[0].inputSchema.properties;
+    // ENG-3193: call_google_ads_api is advertised as read / write / remove tools.
+    expect(manifest.map((d: any) => d.name)).toEqual(['google_ads_read', 'google_ads_write', 'google_ads_remove', 'call_google_ads_reporting_api']);
+    const api = manifest[1].inputSchema.properties;
     for (const gone of ['client_id', 'override_tracking_check', 'tracking_override_token', 'amount_micros', 'cpc_bid_micros']) expect(api[gone]).toBeUndefined();
     expect(api.amount).toBeDefined();
     expect(api.preview_token).toBeDefined();
-    expect(manifest[1].inputSchema.properties.client_id).toBeUndefined();
+    expect(manifest[3].inputSchema.properties.client_id).toBeUndefined();
   });
 
   it('refuses everything outside the curated surface', () => {
@@ -286,22 +287,22 @@ const gcall = (deps: MetaToolkitGatewayDeps, toolName: string, args: any) =>
   handleMetaToolkitCall({ authorization: 'Bearer aw_good', toolName, args }, deps);
 
 describe('ENG-2823 gateway', () => {
-  const prev = process.env.ZOMA_GOOGLE_ADS_ENABLED;
+  const prev = process.env.ZOMA_GOOGLE_ENABLED;
   afterEach(() => {
-    if (prev === undefined) delete process.env.ZOMA_GOOGLE_ADS_ENABLED;
-    else process.env.ZOMA_GOOGLE_ADS_ENABLED = prev;
+    if (prev === undefined) delete process.env.ZOMA_GOOGLE_ENABLED;
+    else process.env.ZOMA_GOOGLE_ENABLED = prev;
     jest.clearAllMocks();
   });
 
   it('flag off: Google tools are not part of the toolkit (Meta-only, as before)', async () => {
-    delete process.env.ZOMA_GOOGLE_ADS_ENABLED;
+    delete process.env.ZOMA_GOOGLE_ENABLED;
     const deps = gatewayDeps([metaAccount(), googleAccount()], { execute: jest.fn().mockRejectedValue(new MetaToolkitRefusal('not part')) as any });
     await expect(gcall(deps, 'call_google_ads_reporting_api', { customer_id: CID, mode: 'dashboard' })).rejects.toBeInstanceOf(MetaToolkitRefusal);
     expect(adsCrmApis.handleCallGoogleAdsReportingApi).not.toHaveBeenCalled();
   });
 
   it('flag on: a read runs against the caller\'s own customer and is metered once with platform google_ads', async () => {
-    process.env.ZOMA_GOOGLE_ADS_ENABLED = 'true';
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
     const deps = gatewayDeps([googleAccount()]);
     await gcall(deps, 'call_google_ads_reporting_api', { mode: 'dashboard' }); // single account: auto-selected
     expect(adsCrmApis.handleCallGoogleAdsReportingApi).toHaveBeenCalledWith('u1', { customer_id: CID, mode: 'dashboard' }, {});
@@ -311,7 +312,7 @@ describe('ENG-2823 gateway', () => {
   });
 
   it('flag on: a foreign customer is 403 and nothing runs or is metered', async () => {
-    process.env.ZOMA_GOOGLE_ADS_ENABLED = 'true';
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
     const deps = gatewayDeps([googleAccount()]);
     await expect(gcall(deps, 'call_google_ads_api', { customer_id: '5555555555', entity_type: 'CAMPAIGN', action: 'LIST' }))
       .rejects.toMatchObject({ status: 403 });
@@ -328,7 +329,7 @@ describe('ENG-2823 gateway', () => {
   });
 
   it('auth errors keep their class for the HTTP layer', async () => {
-    process.env.ZOMA_GOOGLE_ADS_ENABLED = 'true';
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
     const deps = gatewayDeps([]);
     await expect(gcall(deps, 'call_google_ads_reporting_api', { mode: 'dashboard' })).rejects.toBeInstanceOf(MetaToolkitAuthError);
   });
@@ -348,7 +349,7 @@ describe('ENG-2823 providers and setup status', () => {
   });
 
   const onboardingDeps = (accounts: any[], googleEnabled: boolean) => ({
-    getUser: jest.fn().mockResolvedValue({ userId: 'u1', email: 'a@b.co' }),
+    getUser: jest.fn().mockResolvedValue({ userId: 'u1', email: 'a@b.co', zomaAdsExperience: 'runs_ads' }),
     listAccounts: jest.fn().mockResolvedValue(accounts),
     findLiveCustomerId: jest.fn(),
     createCustomerForUser: jest.fn(),
@@ -357,7 +358,7 @@ describe('ENG-2823 providers and setup status', () => {
     buildMetaConnectUrl: jest.fn().mockResolvedValue('https://facebook.example/connect'),
     buildGoogleAdsConnectUrl: jest.fn().mockResolvedValue('https://accounts.google.example/connect'),
     googleEnabled: () => googleEnabled,
-    frontendUrl: () => 'https://app.agentweb.pro',
+    pagesUrl: () => 'https://api.agentweb.pro',
     now: () => NOW,
     getUsage: jest.fn(),
   }) as any;

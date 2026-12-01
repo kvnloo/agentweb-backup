@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { isZomaSignup } from '../services/zomaSignupIntent';
+import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
 import { isConditionalCheckFailed, mapCreateUserError } from "../utils/createUserError";
 import bcrypt from "bcryptjs";
@@ -23,6 +23,9 @@ import { metaService } from "../services/metaService";
 import { emitAppSignal } from "../services/serverSignalEmitter";
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef } from "../services/journeyAttribution";
 import { noteProductUse, noteSignup } from "../services/journeyMilestones";
+
+export const EXPIRED_SIGNUP_LINK_MESSAGE =
+  "This sign-up link has expired. Go back to the app you were connecting and start the connection again.";
 
 // ENG-1402: server-side half of the CompleteRegistration conversion for our OWN
 // customer-portal signup (not a customer's ad account — reuses sendCapiLeadEvent's
@@ -131,6 +134,14 @@ function attributeWebSignup(userId: string, opts: { ref?: unknown; confidence: "
   }).then(() => noteProductUse(userId, "emma_web"));
 }
 
+/**
+ * ENG-2781: a signup that began at a Databricks-origin OAuth client carries a server-signed marker
+ * in its signup intent, which is the only way registration (no OAuth client in sight) can know.
+ * Every other signup is admitted exactly as before.
+ */
+const admitZomaSignupFrom = (email: string, databricks: boolean) =>
+  databricks ? admitZomaSignup(email, undefined, { databricks }) : admitZomaSignup(email);
+
 export const register = async (req: Request, res: Response) => {
   try {
     let {
@@ -154,7 +165,22 @@ export const register = async (req: Request, res: Response) => {
     }
     email = email.toLowerCase();
 
-    if (!isCompanyEmail(email)) {
+    // ENG-3226: the intent expires, so it is read once here and every check below reuses the
+    // result. Re-reading it after an await could see it valid at one check and expired at the next.
+    const databricksIntent = isDatabricksSignupIntent(req.body.signupIntent);
+    const validIntent = databricksIntent || hasValidZomaSignupIntent(req.body.signupIntent);
+    const zomaSignup = req.body.signupProduct === 'zoma' || validIntent;
+
+    // ENG-3226: a sign-up link (intent) lasts an hour. An expired or invalid one is refused here,
+    // before the company-email check, so the person is told to restart from their app rather than
+    // "try again later" (which cannot work: the page keeps the same link) or "use a company email".
+    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !zomaSignup) {
+      return res.status(400).json({ code: 'invalid_signup_intent', message: EXPIRED_SIGNUP_LINK_MESSAGE });
+    }
+
+    // ENG-3124: Emma requires a company email; a signup carrying a valid server-signed Zoma
+    // intent may use a personal one. The unsigned signupProduct marker does not qualify.
+    if (!isCompanyEmail(email) && !validIntent) {
       return res.status(400).json({
         message: "Please use a company email address to sign up.",
         code: "personal_email_not_allowed",
@@ -167,12 +193,9 @@ export const register = async (req: Request, res: Response) => {
       return res.status(400).json({ message: "User already exists" });
     }
 
-    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !isZomaSignup(req.body)) {
-      return res.status(400).json({ code: 'invalid_signup_intent', message: 'Please try again later.' });
-    }
-    if (zomaAdmissionEnabled() && isZomaSignup(req.body)) {
+    if (zomaAdmissionEnabled() && zomaSignup) {
       try {
-        if (await admitZomaSignup(email) !== 'approved') return res.status(202).json(waitlistedResponse);
+        if (await admitZomaSignupFrom(email, databricksIntent) !== 'approved') return res.status(202).json(waitlistedResponse);
       } catch (error) {
         console.error('Zoma admission unavailable', error);
         return res.status(503).json({ code: 'admission_unavailable', message: 'Please try again later.' });
@@ -373,7 +396,9 @@ export const login = async (req: Request, res: Response) => {
     }
     email = email.toLowerCase();
 
-    const user = await userDb.getUserByEmail(email);
+    // ENG-3111: email is the table's primary key, so read the row directly
+    // instead of through the email index.
+    const user = await userDb.getUserByEmailConsistent(email);
     if (!user) {
       return res.status(404).json({
         message: "User not found. Please create an account to continue.",
@@ -409,7 +434,8 @@ export const login = async (req: Request, res: Response) => {
     // Update last login time + last-touch attribution (if client sent any)
     try {
       const touch = normalizeAttribution(attribution);
-      await userDb.updateUser(user.userId, {
+      // ENG-3111: one write keyed by the email already in hand (no lookup by id).
+      await userDb.recordLogin(user.email, user.userId, {
         lastLoginTime: new Date().toISOString(),
         ...(touch && { lastTouch: touch }),
       });
@@ -481,11 +507,13 @@ export const googleCallback = async (
     // requests/emails to the org owner each time they log in.
     const isNewUser = !user;
 
-    const portalOrigin = (req.query.state as string) || "partner";
+    // ENG-3124: state is `<portal>` or `customer~<signed Zoma intent>` (Google sign-in started
+    // on the MCP consent page). A Zoma signup returns to the consent/device flow, never Emma.
+    const { portal: portalOrigin, zomaSignup, databricksSignup } = parseGoogleOAuthState(req.query.state);
 
-    // Block new registrations from personal email domains on the customer portal.
-    // Existing users are allowed through regardless of domain.
-    if (!user && portalOrigin === "customer" && !isCompanyEmail(email)) {
+    // Block new registrations from personal email domains on the customer portal, unless the
+    // signup carries a valid Zoma intent. Existing users are allowed through regardless of domain.
+    if (!user && portalOrigin === "customer" && !zomaSignup && !isCompanyEmail(email)) {
       return done({
         statusCode: 400,
         message: "Please use a company email address to sign up.",
@@ -493,8 +521,17 @@ export const googleCallback = async (
       }, null);
     }
 
-    // Google registration has no Zoma product intent; these are Emma portal signups.
-    // Zoma setup/MCP registers on the consent page with a product-scoped signup intent.
+    // Same Zoma capacity gate the email signup path applies.
+    if (!user && zomaSignup && zomaAdmissionEnabled()) {
+      try {
+        if (await admitZomaSignupFrom(email, databricksSignup === true) !== 'approved') {
+          return done({ statusCode: 202, ...waitlistedResponse }, null);
+        }
+      } catch (error) {
+        console.error('Zoma admission unavailable', error);
+        return done({ statusCode: 503, code: 'admission_unavailable', message: 'Please try again later.' }, null);
+      }
+    }
 
     if (!user) {
       if (portalOrigin === "genius") {
@@ -598,15 +635,16 @@ export const googleCallback = async (
           );
         }
 
-        // Set Free tier defaults for OAuth registrations
+        // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
+        // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).
         const freeTierConfigOAuth = await getTierConfig("Free");
         await userDb.updateUser(user.userId, {
           subscriptionType: "Free",
           allowedPages: freeTierConfigOAuth?.allowedPages ?? [...DEFAULT_PAGES],
           allowedSkills: freeTierConfigOAuth?.allowedSkills ?? [],
-          signupSource: "oauth",
+          signupSource: zomaSignup ? MCP_CONSENT_SIGNUP_SOURCE : "oauth",
         });
-        attributeWebSignup(user.userId, { confidence: "inferred" });
+        if (!zomaSignup) attributeWebSignup(user.userId, { confidence: "inferred" });
 
         // Auto-sync new user to CRM lead list (fire-and-forget)
         syncNewUserToLeadList({

@@ -9,8 +9,9 @@ import { emmaToolRegistry } from './registry';
 import { auditCampaigns } from '../services/adUtmAuditService';
 import type { AdPlatform } from '../utils/adUtm';
 import { metaAdReadPort, googleAdReadPort, linkedInAdReadPort } from '../services/adUtmAuditAdapters';
-import { accountMemoryDb, orgMemoryDb, userDb } from '../services/db';
-import { MEMORY_AUTOSPLIT_MAX_CHARS, splitMemoryContent } from '../utils/memoryContentLimit';
+import { userDb } from '../services/db';
+import { MEMORY_AUTOSPLIT_MAX_CHARS } from '../utils/memoryContentLimit';
+import { MEMORY_CATEGORIES } from '../utils/memoryCategories';
 import { crmDb } from '../services/db';
 import { askCrm } from '../services/askCrmService';
 import { createAskCrmLeadLoader, USER_LOOKUP_BUDGET } from '../services/askCrmLeadLoader';
@@ -18,7 +19,6 @@ import { getAccountSummary } from '../services/accountSummaryService';
 import { dealDb, DealAuthError, DealNotFoundError, DEAL_STAGES, type DealStage } from '../services/dealDb';
 import { contactEventsDb, normalizeContactId } from '../services/contactEventsDb';
 import { chatbotDb } from '../services/chatbotService';
-import { incrementUserTokenUsage } from '../services/tokenUsageService';
 import { getExecutionsWithAssets } from '../routes/tasks';
 import { RESEND_SYSTEM_EMAIL, RESEND_SYSTEM_NAME } from '../config';
 import { getUserFunnelStatusIssueTags, getUserFunnelStatusLabel, USER_FUNNEL_STATUS_VALUES } from '../utils/userFunnelStatus';
@@ -49,6 +49,8 @@ import * as leadsImpl from './impl/leads';
 import * as brandMarketStrategyImpl from './impl/brandMarketStrategy';
 // ENG-2103 (F2): video-generation / media-post-processing tool cluster, same treatment as booksImpl above.
 import * as mediaVideoImpl from './impl/mediaVideo';
+// ENG-2840 (W2-1): the four memory tool bodies, shared with the MCP memory tools.
+import * as memoryImpl from './impl/memory';
 // ENG-2103 (F2): createHtmlFile/createHtmlTemplate tool cluster, same treatment as booksImpl above.
 import * as htmlCreationImpl from './impl/htmlCreation';
 // ENG-2103 (F2): updateHtmlFile tool cluster, same treatment as booksImpl above.
@@ -2248,6 +2250,13 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args, context) => {
+    // ENG-2840 (W2-11a): only the MCP research-report route sets `deepResearchRun` (a deadline, and the report handed back); Emma's
+    // own calls never do and keep exactly the call below.
+    if (context?.deepResearchRun !== undefined) {
+      return await searchResearchImpl.performDeepResearchTool(
+        args.topic, args.prompt, args.tone || 'professional', args.depth || 'detailed', args.focus_areas, context?.userId, context.deepResearchRun
+      );
+    }
     return await searchResearchImpl.performDeepResearchTool(
       args.topic,
       args.prompt,
@@ -4537,10 +4546,11 @@ emmaToolRegistry.register({
         media_urls: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional URLs of images/videos to attach. REQUIRED for YouTube — must be a direct video file URL (e.g. .mp4). The video will be downloaded and uploaded to YouTube.'
+          description: 'Optional URLs of images/videos to attach. REQUIRED for YouTube — must be a direct video file URL (e.g. .mp4). The video will be downloaded and uploaded to YouTube. LinkedIn: pass either ONE MP4 video (3 seconds to 30 minutes, up to 150 MB; other video formats are refused) or images, never both. The video upload can take a minute or two.'
         },
         in_reply_to_post_id: { type: 'string', description: 'X (Twitter) only. ID of an existing post to reply to; the content is published as a reply in that conversation. Omit for a new standalone post. Rejected for other platforms. Same approval rules as any post.' },
-        save_as_draft: { type: 'boolean', description: 'LinkedIn only. When true, the post is saved as a LinkedIn draft instead of being published, so the user can review it on LinkedIn before it goes live. Rejected for other platforms.' }
+        save_as_draft: { type: 'boolean', description: 'LinkedIn only. When true, the post is saved as a LinkedIn draft instead of being published, so the user can review it on LinkedIn before it goes live. Rejected for other platforms.' },
+        confirm_duplicate_caption: { type: 'boolean', description: 'LinkedIn only. Set true only when the user, in a NEW message after the duplicate_caption refusal, confirmed publishing the same caption again. A confirm in the same turn as the refusal, or in a scheduled run, is refused.' }
       },
       required: ['content']
     }
@@ -4548,9 +4558,14 @@ emmaToolRegistry.register({
   execute: async (args: any, context?: any) => {
     // ENG-827: the context carries `assertPublishStillAuthorized`, which the handler
     // runs immediately before the post becomes real — see postOnConnectedAccount.
-    return await linkedinImpl.postOnConnectedAccount(context?.userId, args.account_id, args.content, args.media_urls, args.platform, context, ...(args.save_as_draft === true || args.in_reply_to_post_id
-      ? [{ ...(args.save_as_draft === true ? { saveAsDraft: true } : {}), ...(args.in_reply_to_post_id ? { inReplyToPostId: String(args.in_reply_to_post_id) } : {}) }]
-      : []));
+    // ENG-3015: the interactive tool runs the duplicate-caption guard unless the user confirmed.
+    return await linkedinImpl.postOnConnectedAccount(context?.userId, args.account_id, args.content, args.media_urls, args.platform, context, {
+      ...(args.save_as_draft === true ? { saveAsDraft: true } : {}),
+      ...(args.in_reply_to_post_id ? { inReplyToPostId: String(args.in_reply_to_post_id) } : {}),
+      // The guard always runs; a confirm is honoured only across a user turn (see linkedin.ts).
+      duplicateCaptionGuard: true,
+      ...(args.confirm_duplicate_caption === true ? { confirmDuplicateCaption: true } : {}),
+    });
   }
 });
 
@@ -4558,13 +4573,13 @@ emmaToolRegistry.register({
   name: 'linkedin_manage_post',
   definition: {
     name: 'linkedin_manage_post',
-    description: 'Manage LinkedIn post interactions using a connected LinkedIn account. Supports reposting, commenting, listing comments, reacting, and fetching analytics — all in one tool.\n\nActions:\n- repost: Reshare an existing LinkedIn post, optionally adding your own commentary. Requires post_urn. CRITICAL: Always get explicit user approval before reposting.\n- comment: Create a comment on a post, or a nested reply when parent_comment_urn is provided. Requires post_urn and comment_text. CRITICAL: Always get explicit user approval before commenting.\n- list_comments: Fetch all comments on a post with their URNs (useful for finding parent_comment_urn for replies). Requires post_urn.\n- react: React to a post (LIKE/PRAISE/EMPATHY/INTEREST/APPRECIATION/ENTERTAINMENT). Requires post_urn. CRITICAL: Always get explicit user approval before reacting.\n- get_analytics: Fetch engagement metrics (likes, comments, shares, impressions, clicks) for one or more posts. Requires post_ids array.',
+    description: 'Manage LinkedIn post interactions using a connected LinkedIn account. Supports reposting, commenting, listing comments, reacting, deleting your own posts, and fetching analytics — all in one tool.\n\nActions:\n- repost: Reshare an existing LinkedIn post, optionally adding your own commentary. Requires post_urn. CRITICAL: Always get explicit user approval before reposting.\n- comment: Create a comment on a post, or a nested reply when parent_comment_urn is provided. Requires post_urn and comment_text. CRITICAL: Always get explicit user approval before commenting.\n- list_comments: Fetch all comments on a post with their URNs (useful for finding parent_comment_urn for replies). Requires post_urn.\n- react: React to a post (LIKE/PRAISE/EMPATHY/INTEREST/APPRECIATION/ENTERTAINMENT). Requires post_urn. CRITICAL: Always get explicit user approval before reacting.\n- delete_post: Delete a LinkedIn post that this connected account authored (company page or personal profile). Requires post_urn (urn:li:share:… or urn:li:ugcPost:…). Cannot be undone. CRITICAL: Always get explicit user approval before deleting.\n- get_analytics: Fetch engagement metrics (likes, comments, shares, impressions, clicks) for one or more posts. Requires post_ids array.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['repost', 'comment', 'list_comments', 'react', 'get_analytics'],
+          enum: ['repost', 'comment', 'list_comments', 'react', 'get_analytics', 'delete_post'],
           description: 'The operation to perform'
         },
         account_id: {
@@ -4573,7 +4588,7 @@ emmaToolRegistry.register({
         },
         post_urn: {
           type: 'string',
-          description: 'LinkedIn post URN — required for repost, comment, list_comments, react (e.g., "urn:li:ugcPost:123456789" or "urn:li:share:987654321" or "urn:li:activity:123456789")'
+          description: 'LinkedIn post URN — required for repost, comment, list_comments, react, delete_post (e.g., "urn:li:ugcPost:123456789" or "urn:li:share:987654321" or "urn:li:activity:123456789")'
         },
         commentary: {
           type: 'string',
@@ -6304,6 +6319,14 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args: any, context?: any) => {
+    // ENG-2840 (W2-11a): only the MCP new-html-template route sets `htmlTemplateCreateLimits` (create only, capped); Emma's own calls never
+    // do and keep exactly the call below.
+    if (context?.htmlTemplateCreateLimits !== undefined) {
+      return await htmlCreationImpl.createHtmlTemplate(
+        args.html_source, args.template_id, args.template_name, args.subject, args.additional_instructions || '',
+        context?.userId, context?.sessionId, args.types, context.htmlTemplateCreateLimits
+      );
+    }
     return await htmlCreationImpl.createHtmlTemplate(
       args.html_source,
       args.template_id,
@@ -6572,7 +6595,7 @@ emmaToolRegistry.register({
               },
               notes: {
                 type: 'string',
-                description: 'Optional notes about what was accomplished or why the step was skipped'
+                description: 'Optional notes about what was accomplished or why the step was skipped. If a required API key is missing, keep status pending and record the exact token reason=no_key in notes; never mark unfinished work completed or skipped.'
               }
             },
             required: ['stepCount', 'status']
@@ -6802,50 +6825,15 @@ emmaToolRegistry.register({
         },
         category: {
           type: 'string',
-          enum: ['preference', 'history', 'insight', 'workflow'],
+          enum: [...MEMORY_CATEGORIES],
           description: 'Category for the memory fact.'
         }
       },
       required: ['content', 'category']
     }
   },
-  execute: async (args: any, context?: any) => {
-    const userId = context?.userId || context?.agentUserId;
-    if (!userId) throw new Error('Authentication required');
-
-    const { userDb } = await import('../services/db');
-    const user = await userDb.getUserById(userId);
-    if (user?.memoryEnabled === false) {
-      return { success: false, message: 'Memory is disabled for this account.' };
-    }
-
-    // Embed at write time so the memory can later be retrieved by relevance, not just
-    // recency. Best-effort: a failure must not block saving (read path falls back to recency).
-    const { embedText } = await import('../utils/embeddings');
-    // ENG-2574: split oversized content into <=2000-char rows rather than rejecting it.
-    const chunks = splitMemoryContent(String(args.content ?? ''));
-    const memoryIds: string[] = [];
-    for (const chunk of chunks) {
-      const embedding = (await embedText(chunk, { userId, feature: 'embeddings' })) ?? undefined;
-      const memory = await accountMemoryDb.addMemory(
-        userId,
-        args.category,
-        chunk,
-        context?.sessionId,
-        embedding
-      );
-      memoryIds.push(memory.memoryId);
-    }
-    const preview = `"${args.content.substring(0, 80)}${args.content.length > 80 ? '...' : ''}"`;
-    return {
-      success: true,
-      memoryId: memoryIds[0],
-      ...(memoryIds.length > 1 ? { memoryIds } : {}),
-      message: memoryIds.length > 1
-        ? `Saved memory as ${memoryIds.length} parts (content exceeded 2000 characters): ${preview}`
-        : `Saved memory: ${preview}`
-    };
-  }
+  // ENG-2840 (W2-1): the body lives in emma/impl/memory.ts, shared with the MCP memory tools.
+  execute: (args: any, context?: any) => memoryImpl.saveAccountMemory(args, context),
 });
 
 emmaToolRegistry.register({
@@ -6864,13 +6852,7 @@ emmaToolRegistry.register({
       required: ['memoryId']
     }
   },
-  execute: async (args: any, context?: any) => {
-    const userId = context?.userId || context?.agentUserId;
-    if (!userId) throw new Error('Authentication required');
-
-    await accountMemoryDb.deleteMemory(userId, args.memoryId);
-    return { success: true, message: `Memory ${args.memoryId} deleted.` };
-  }
+  execute: (args: any, context?: any) => memoryImpl.deleteAccountMemory(args, context),
 });
 
 // ─── Org Memory Tools ────────────────────────────────────────
@@ -6890,64 +6872,21 @@ emmaToolRegistry.register({
         },
         category: {
           type: 'string',
-          enum: ['preference', 'history', 'insight', 'workflow'],
+          enum: [...MEMORY_CATEGORIES],
           description: 'Category for the memory fact.'
         }
       },
       required: ['content', 'category']
     }
   },
-  execute: async (args: any, context?: any) => {
-    const userId = context?.userId || context?.agentUserId;
-    if (!userId) throw new Error('Authentication required');
-
-    const { userDb, orgDb } = await import('../services/db');
-    const user = await userDb.getUserById(userId);
-    if (!user?.orgId) {
-      return { success: false, message: 'User is not a member of any organization.' };
-    }
-
-    const org = await orgDb.getOrgById(user.orgId);
-    if (!org) {
-      return { success: false, message: 'Organization not found.' };
-    }
-    if (org.orgMemoryEnabled === false) {
-      return { success: false, message: 'Organization memory is disabled.' };
-    }
-
-    // Embed at write time so the memory can later be retrieved by relevance (best-effort).
-    const { embedText } = await import('../utils/embeddings');
-    // ENG-2574: split oversized content into <=2000-char rows rather than rejecting it.
-    const chunks = splitMemoryContent(String(args.content ?? ''));
-    const memoryIds: string[] = [];
-    for (const chunk of chunks) {
-      const embedding = (await embedText(chunk, { userId, feature: 'embeddings' })) ?? undefined;
-      const memory = await orgMemoryDb.addMemory(
-        user.orgId,
-        args.category,
-        chunk,
-        userId,
-        embedding
-      );
-      memoryIds.push(memory.memoryId);
-    }
-    const preview = `"${args.content.substring(0, 80)}${args.content.length > 80 ? '...' : ''}"`;
-    return {
-      success: true,
-      memoryId: memoryIds[0],
-      ...(memoryIds.length > 1 ? { memoryIds } : {}),
-      message: memoryIds.length > 1
-        ? `Saved org memory as ${memoryIds.length} parts (content exceeded 2000 characters): ${preview}`
-        : `Saved org memory: ${preview}`
-    };
-  }
+  execute: (args: any, context?: any) => memoryImpl.saveOrgMemory(args, context),
 });
 
 emmaToolRegistry.register({
   name: 'delete_org_memory',
   definition: {
     name: 'delete_org_memory',
-    description: 'Delete a specific org memory by its ID. Use this when an org-wide fact is no longer accurate or relevant. Only org owners can delete org memories.',
+    description: 'Delete a specific org memory by its ID. Use this when an org-wide fact is no longer accurate or relevant. Only org owners and admins can delete org memories.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -6959,27 +6898,7 @@ emmaToolRegistry.register({
       required: ['memoryId']
     }
   },
-  execute: async (args: any, context?: any) => {
-    const userId = context?.userId || context?.agentUserId;
-    if (!userId) throw new Error('Authentication required');
-
-    const { userDb, orgDb } = await import('../services/db');
-    const user = await userDb.getUserById(userId);
-    if (!user?.orgId) {
-      return { success: false, message: 'User is not a member of any organization.' };
-    }
-
-    const org = await orgDb.getOrgById(user.orgId);
-    if (!org) {
-      return { success: false, message: 'Organization not found.' };
-    }
-    if (!can({ userId, orgId: user.orgId, orgRole: user.orgRole }, org, "org:configure")) {
-      return { success: false, message: 'Only org owners and admins can delete org memories.' };
-    }
-
-    await orgMemoryDb.deleteMemory(user.orgId, args.memoryId);
-    return { success: true, message: `Org memory ${args.memoryId} deleted.` };
-  }
+  execute: (args: any, context?: any) => memoryImpl.deleteOrgMemory(args, context),
 });
 
 emmaToolRegistry.register({
@@ -7170,7 +7089,7 @@ output_fields guidance: one entry per distinct data point. Each entry has a snak
       throw new Error('Authentication required: no user context');
     }
     const { runEmmaEnrichment, pickPreviewLeadIds } = await import('./enrichmentToolRunner');
-    const leadIds = await pickPreviewLeadIds(args.list_id, args.lead_ids);
+    const leadIds = await pickPreviewLeadIds(args.list_id, args.lead_ids, context.userId);
     const summary = await runEmmaEnrichment({
       listId: args.list_id,
       userId: context.userId,
@@ -7386,7 +7305,6 @@ output_fields: one entry per field to populate, each with a snake_case "name", a
 // Ensure apiTools has registered its tools before we try to bridge them.
 import '../mcp/server/apiTools';
 import { mcpToolRegistry } from '../mcp/server/registry';
-import { can } from "../services/orgAuthz";
 
 // Also register get_visual_context in mcpToolRegistry (after the import above, which is needed
 // for mcpToolRegistry to be available).
@@ -7654,7 +7572,22 @@ const bridgedToolNames = [
   // had no self-status tool and fell back to assess_client_health (admin lookup
   // by email) — the user-reported "asked me for my email" bug.
   'get_account_status',
+  // ENG-2840: the market strategy tool of the MCP server (competitors merged by name, ICPs by title, nothing removed). Bridged
+  // so a skill that lists it in `toolNames` has a tool to offer in agent mode: it was registered for MCP callers only, so such a
+  // skill silently offered nothing and a call answered "Unknown tool". It is not a foundation tool and is kept out of the
+  // __other_skills__ pool (SKILL_ONLY_TOOL_NAMES in emma/impl/misc.ts), so a session is offered it through a skill that lists it;
+  // Emma's own update_market_strategy is unchanged.
+  'manage_market_strategy',
 ];
+
+/**
+ * Bridged tools that act on one signed-in account's data and must refuse an anonymous (not signed-in) session with the same
+ * deferred refusal Emma's own account tools give. The bridge copies a definition and an execute function, not the MCP handler's
+ * flags, so a tool that needs this names itself here. (None of the other bridged tools' MCP handlers sets the flag today, so
+ * the loop below carrying every handler's flag would change nothing now; naming the tool keeps the change to this tool, and a
+ * handler that sets the flag later does not silently start refusing anonymous in-app sessions.) ENG-2840.
+ */
+const BRIDGED_REQUIRES_USER_ACCOUNT: ReadonlySet<string> = new Set(['manage_market_strategy']);
 
 // ─── Admin-only tools (bridged from mcpToolRegistry / apiTools.ts) ───────────
 const adminToolNames = [
@@ -7674,6 +7607,7 @@ const adminToolNames = [
   'monitor_lead_volume',
   'check_account_tracking_health',
   'read_client_meta_activity',
+  'read_client_meta_budgets',
   'diagnose_leads_at_zero',
   'get_pr_digest',
   'freeze_user_account',
@@ -7741,6 +7675,7 @@ for (const toolName of bridgedToolNames) {
         ? { ...handler.definition, description: selfOnly.description, inputSchema: selfOnly.inputSchema }
         : handler.definition,
       execute,
+      ...(BRIDGED_REQUIRES_USER_ACCOUNT.has(toolName) ? { requiresUserAccount: true } : {}),
     });
   } else {
     console.warn(`[emma/tools] Failed to bridge tool "${toolName}" — not found in mcpToolRegistry`);
@@ -7831,17 +7766,6 @@ emmaToolRegistry.register({
         acceptanceChecks: Array.isArray(args.acceptance_checks) ? args.acceptance_checks : undefined,
       }
     );
-
-    // Charge the coding agent's own LLM turns to the caller's monthly usage. This
-    // loop makes its own (often high-cost) LLM calls that the parent agent-mode
-    // meter never sees, so without this its spend escapes the per-user token/cost
-    // cap (ENG-200). Fire-and-forget + fail-open: never block/fail the tool result.
-    if (result.usageTotals && context?.userId) {
-      const { totalTokens, costUsd } = result.usageTotals;
-      incrementUserTokenUsage(context.userId, totalTokens, costUsd).catch((err: unknown) =>
-        console.error('coding_agent: failed to record per-user usage:', err)
-      );
-    }
 
     if (result.success) {
       return {
@@ -9450,7 +9374,7 @@ emmaToolRegistry.register({
     name: 'call_hubspot_api',
     description: `Manage HubSpot marketing assets and data via a single unified tool.
 Use entity_type to select the resource, action to select the operation.
-For CONTACT_LIST GET pass list_id as a top-level string (listId/id/guid and id-bearing query objects are accepted aliases). LIST with a list id reads that list; omit ids to enumerate lists. For CAMPAIGN GET/GET_METRICS pass top-level guid (id is accepted). Use CONTACTS + LIST to list contacts.
+For CONTACT_LIST GET pass list_id as a top-level string (listId/id/guid and id-bearing query objects are accepted aliases). LIST with a list id reads that list; omit ids to enumerate lists. For CAMPAIGN GET/GET_METRICS pass top-level guid (id is accepted). Use CONTACTS + LIST to list contacts, CONTACTS + SEARCH (created_after/created_before) for contacts with source/UTM attribution fields, and DEALS (read-only) for pipeline data.
 
 ENTITY_TYPE + ACTION MATRIX:
 
@@ -9512,6 +9436,14 @@ ASSET METRICS (CAMPAIGN LIST_ASSETS):
   WORKFLOW → enrolled, active, completed counts
   SOCIAL_BROADCAST → facebook_clicks, linkedin_clicks, twitter_clicks
 
+  CONTACTS     → LIST (cursor?) | SEARCH (created_after?, created_before?, properties[]?, limit?, cursor?)
+               SEARCH returns source/UTM attribution fields (hs_analytics_source*, hs_latest_source*, utm_*, first/recent conversion).
+  DEALS        → (read-only; scope crm.objects.deals.read)
+               LIST_PIPELINES → pipelines with stage ids + labels
+               SEARCH (deal_stage? [stage label like "New Business Meetings" or stage id], pipeline?, created_after?, created_before?, properties[]?, limit?, cursor?)
+               GET_CONTACTS (deal_id) → associated contacts with source/UTM attribution fields
+               Attribution rule: only report a deal as campaign-attributed when an associated contact's UTM/source value
+               actually names the campaign. Never estimate unmatched deals.
   CONTACT_LIST → LIST (query?, cursor?, count?) | GET (list_id) | CREATE (name, processing_type; object_type_id?)
                → ADD_CONTACTS (list_id, record_ids[]) | REMOVE_CONTACTS (list_id, record_ids[])
                → DELETE (list_id)
@@ -9528,7 +9460,16 @@ TYPICAL WORKFLOW:
     inputSchema: {
       type: 'object',
       properties: {
-        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS'], description: 'HubSpot resource to operate on (CONTACTS supports LIST).' },
+        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only).' },
+        deal_stage:       { type: 'string', description: 'DEALS SEARCH: stage label (e.g. "New Business Meetings") or internal stage id.' },
+        pipeline:         { type: 'string', description: 'DEALS SEARCH: pipeline id (from LIST_PIPELINES).' },
+        deal_id:          { type: 'string', description: 'DEALS GET_CONTACTS: deal id.' },
+        created_after:    { type: 'string', description: 'CONTACTS/DEALS SEARCH: inclusive lower bound on createdate (ISO date, epoch seconds, or epoch ms).' },
+        created_before:   { type: 'string', description: 'CONTACTS/DEALS SEARCH: exclusive upper bound on createdate (ISO date, epoch seconds, or epoch ms).' },
+        // Untyped on purpose: a write attempt (e.g. DEALS UPDATE with an object) must reach the
+        // handler's read-only refusal instead of failing schema validation; mergeProps ignores non-lists.
+        properties:       { description: 'CONTACTS/DEALS SEARCH, DEALS GET_CONTACTS: extra HubSpot property names to return (string array or comma-separated string).' },
+        limit:            { type: 'integer', description: 'CONTACTS/DEALS SEARCH page size (integer, max 100). HubSpot caps one search query at 10,000 total results; for larger sets split into non-overlapping created_after/created_before ranges and restart paging per range.' },
         action:           { type: 'string', description: 'Action to perform. See ACTION MATRIX.' },
         // CAMPAIGN
         guid:             { type: 'string', description: 'Campaign guid. Required for CAMPAIGN GET/UPDATE/DELETE/GET_METRICS/LIST_ASSETS/ADD_ASSET/REMOVE_ASSET.' },
