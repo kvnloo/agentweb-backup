@@ -24,7 +24,7 @@ import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } 
 import { validateRef } from '../services/journeyAttribution';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { ZOMA_ADS_EXPERIENCE_QUESTION, ZOMA_WELCOME } from '../mcp/zomaAdsExperience';
-import { measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
+import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
@@ -108,13 +108,17 @@ const LINKEDIN_WRITES_DOC_SECTION = /<!-- zoma-linkedin-writes:start -->[\s\S]*?
 const LINKEDIN_WRITES_DOC_MARKERS = /<!-- zoma-linkedin-writes:(start|end) -->\n?/g;
 const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-linkedin:end -->\n?/g;
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
+const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
+const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
 export function zomaSkillDoc(
   doc: string,
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
   linkedinWrites: boolean = linkedInAdsWritesEnabled(),
+  x: boolean = xAdsToolkitEnabled(),
 ): string {
-  const withGoogle = google ? doc.replace(GOOGLE_DOC_MARKERS, '') : doc.replace(GOOGLE_DOC_SECTION, '');
+  const withX = x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, '');
+  const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
   if (!linkedin) return withGoogle.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? withGoogle.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : withGoogle.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
@@ -254,12 +258,22 @@ router.post('/mcp', async (req: Request, res: Response) => {
               ? params.protocolVersion
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
+          serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP by AgentWeb', version: '1.0.0' },
           instructions: zomaMcpInstructions(),
         });
       case 'ping':
         return rpcResult(res, id, {});
       case 'tools/list': {
+        // ENG-2747: MCP directories (mcptry, registry crawlers) send tools/list with no credentials
+        // after initialize answers 401, and score a server on the tools they can see. The default
+        // list is already public (docs.agentweb.pro/zoma and /api/meta-toolkit/skill.md), so a
+        // request that carries no Authorization header gets it. A presented token is still
+        // validated (invalid or expired stays 401 + challenge, so refresh is unchanged), and
+        // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
+        if (!req.headers.authorization) {
+          // Global flag only: per-user rollouts (measurement reports) need a signed-in caller.
+          return rpcResult(res, id, { tools: toolkitManifest(measurementReportsEnabled()) });
+        }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
         return rpcResult(res, id, { tools: await toolsFor(caller) });
       }
