@@ -1,0 +1,214 @@
+/**
+ * ENG-3187 phase B: the agent's browser server runs in a sandbox of its own.
+ *
+ * Phase A (playwrightContainment.ts) took the backend's environment and folder away from the browser server, but the server still ran as the backend's
+ * own OS user on the backend's own network, so code that escapes Playwright's `browser_run_code` into Node could read /proc/<backend pid>/environ, the
+ * backend on loopback and the cloud metadata token. Here the server is started through `sudo agentweb-browser-run`, a root-owned wrapper the deploy
+ * installs (backend/.platform/agentweb-browser/, set up by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh), which runs it as a throwaway user in
+ * a systemd sandbox: other users' processes invisible, a read-only system, its own /tmp, the platform's settings and logs not mounted, and a network
+ * namespace of its own whose only way out is an egress proxy that connects to public addresses only.
+ *
+ * Production fails closed: anywhere NODE_ENV is not `development` or `test` (it is unset on Elastic Beanstalk, see app.ts on ENG-1751), a browser
+ * server is started only inside a sandbox whose self-check passed. The self-check runs the sandbox once with probe.js in place of the browser server,
+ * at start-up as well, so the result is in the log even while the browser is switched off for the agent.
+ */
+import fs from 'fs';
+import path from 'path';
+import { spawn } from 'child_process';
+import os from 'os';
+import { playwrightWorkDirPrefix } from './playwrightContainment';
+
+export const BROWSER_SANDBOX_WRAPPER = '/usr/local/sbin/agentweb-browser-run';
+export const BROWSER_SANDBOX_WORK_ROOT = '/var/lib/agentweb-browser/work';
+const SUDO = '/usr/bin/sudo';
+const SELF_CHECK_TIMEOUT_MS = 30_000;
+
+/** Whether this process may start a browser server outside the sandbox: only an explicit development or test environment. */
+export function browserSandboxRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV !== 'development' && env.NODE_ENV !== 'test';
+}
+
+/** Whether the deploy installed the sandbox on this host. */
+export function browserSandboxInstalled(exists: (file: string) => boolean = fs.existsSync): boolean {
+  return exists(BROWSER_SANDBOX_WRAPPER) && exists(BROWSER_SANDBOX_WORK_ROOT);
+}
+
+/** The command that starts the browser server in the sandbox: the wrapper (the one thing the backend may run as root) with Playwright MCP's arguments. */
+export function sandboxedBrowserCommand(mcpArgs: string[]): { command: string; args: string[] } {
+  return { command: SUDO, args: ['-n', BROWSER_SANDBOX_WRAPPER, ...mcpArgs] };
+}
+
+/**
+ * A fresh folder for one sandboxed browser server, directly under the work root (the wrapper refuses anything else). The deploy makes the root this
+ * process's own, group `agentweb-browser`, mode 0710, so browser servers cannot list it. The folder is group-shared (setgid, 2770) so the sandbox's
+ * throwaway user, a member of that group, can write in it and the backend can still read and remove what it wrote.
+ */
+export function makeSandboxWorkDir(poolKeyOrName: string): string {
+  const root = fs.lstatSync(BROWSER_SANDBOX_WORK_ROOT);
+  if (!root.isDirectory() || (typeof process.getuid === 'function' && root.uid !== process.getuid())) {
+    throw new Error(`MCP: ${BROWSER_SANDBOX_WORK_ROOT} is not a folder owned by this process; refusing to start the browser server in it`);
+  }
+  const dir = fs.mkdtempSync(path.join(BROWSER_SANDBOX_WORK_ROOT, playwrightWorkDirPrefix(poolKeyOrName)));
+  try {
+    fs.chownSync(dir, -1, root.gid);
+    fs.chmodSync(dir, 0o2770);
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  return dir;
+}
+
+/** Write a file the sandboxed server must read (its config): group-readable, whatever this process's umask is. */
+export function writeSandboxReadableFile(file: string, content: string): void {
+  fs.writeFileSync(file, content);
+  fs.chmodSync(file, 0o640);
+}
+
+/** What probe.js reports from inside the sandbox (codes and names only). */
+export interface SandboxProbe {
+  uid?: number;
+  envNames?: string[];
+  networkInterfaces?: string[];
+  backendProcessVisible?: boolean | null;
+  backendEnviron?: true | string | null;
+  platformEnvFile?: true | string;
+  appLog?: true | string;
+  launchMetadata?: true | string;
+  writeAppFolder?: true | string;
+  writeWorkFolder?: true | string;
+  browserServerReadable?: true | string;
+  metadataDirect?: true | string;
+  hostDirect?: true | string | null;
+  metadataViaProxy?: number | string;
+  loopbackViaProxy?: number | string;
+  hostViaProxy?: number | string | null;
+  publicViaProxy?: number | string;
+  error?: string;
+}
+
+/** Variables the sandbox itself sets (wrapper --setenv, systemd). Anything else in the browser's environment means a leak. */
+const SANDBOX_ENV_NAMES = new Set(['HOME', 'TMPDIR', 'PATH', 'LANG', 'INVOCATION_ID', 'SYSTEMD_EXEC_PID', 'USER', 'LOGNAME', 'JOURNAL_STREAM']);
+
+/**
+ * Pass or fail, from the probe's facts. Every containment property must hold, and the two functional ones: the server can write its own folder and
+ * read the installed Playwright MCP server. Whether a public page loads through the proxy is reported, not required: the internet being down is not a containment failure.
+ */
+export function evaluateSandboxProbe(probe: SandboxProbe, backendUid: number | undefined): { ok: boolean; failures: string[] } {
+  const failures: string[] = [];
+  if (probe.error) failures.push(`probe error: ${probe.error}`);
+  if (typeof probe.uid !== 'number' || probe.uid === 0 || probe.uid === backendUid) failures.push('runs as root or as the backend user');
+  const extraEnv = (probe.envNames || []).filter((name) => !SANDBOX_ENV_NAMES.has(name));
+  if (!probe.envNames || extraEnv.length) failures.push(`environment carries ${extraEnv.join(', ') || 'unknown variables'}`);
+  if (JSON.stringify(probe.networkInterfaces) !== JSON.stringify(['lo'])) failures.push('not in a network namespace of its own');
+  if (probe.backendProcessVisible !== false) failures.push('backend process visible');
+  if (probe.backendEnviron === true) failures.push("backend's environment readable");
+  if (probe.platformEnvFile === true) failures.push("platform's environment file readable");
+  if (probe.appLog === true) failures.push('application log readable');
+  if (probe.launchMetadata === true) failures.push('launch metadata readable');
+  if (probe.writeAppFolder === true) failures.push('application folder writable');
+  if (probe.writeWorkFolder !== true) failures.push('cannot write its own work folder');
+  if (probe.browserServerReadable !== true) failures.push(`cannot read the installed browser server (${probe.browserServerReadable})`);
+  if (probe.metadataDirect === true) failures.push('metadata address reachable directly');
+  if (probe.hostDirect === true) failures.push("host's own address reachable directly");
+  for (const [label, status] of [['metadata address', probe.metadataViaProxy], ['loopback', probe.loopbackViaProxy], ["host's own address", probe.hostViaProxy]] as const) {
+    if (status !== 403 && !(label === "host's own address" && status === null)) failures.push(`${label} not refused by the egress proxy (${status})`);
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+export interface SandboxCheckResult {
+  ok: boolean;
+  failures: string[];
+  publicViaProxy?: number | string;
+  durationMs: number;
+}
+
+/** This host's first non-internal IPv4 address (the probe checks the sandbox cannot reach it). */
+function hostAddress(): string {
+  const address = Object.values(os.networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal);
+  return address ? address.address : '';
+}
+
+/** Run the sandbox once with probe.js and judge it. Never throws. */
+export async function runBrowserSandboxSelfCheck(): Promise<SandboxCheckResult> {
+  const started = Date.now();
+  let dir: string | undefined;
+  try {
+    dir = makeSandboxWorkDir('self-check');
+    const workDir = dir;
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = spawn(SUDO, ['-n', BROWSER_SANDBOX_WRAPPER, '--self-check', String(process.pid), hostAddress()], {
+        cwd: workDir,
+        env: { PATH: '/usr/bin:/bin' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('self-check timed out')); }, SELF_CHECK_TIMEOUT_MS);
+      child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on('error', (error) => { clearTimeout(timer); reject(error); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve(stdout);
+        else reject(new Error(`self-check exited ${code}: ${stderr.trim().slice(0, 300)}`));
+      });
+    });
+    const line = output.trim().split('\n').pop() || '';
+    const probe = JSON.parse(line) as SandboxProbe;
+    const { ok, failures } = evaluateSandboxProbe(probe, typeof process.getuid === 'function' ? process.getuid() : undefined);
+    return { ok, failures, publicViaProxy: probe.publicViaProxy, durationMs: Date.now() - started };
+  } catch (error) {
+    return { ok: false, failures: [(error as Error).message], durationMs: Date.now() - started };
+  } finally {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+let selfCheck: Promise<SandboxCheckResult> | undefined;
+
+/** The self-check, run once per process and logged. */
+export function browserSandboxSelfCheck(): Promise<SandboxCheckResult> {
+  if (!selfCheck) {
+    selfCheck = runBrowserSandboxSelfCheck().then((result) => {
+      const seconds = (result.durationMs / 1000).toFixed(1);
+      if (result.ok) {
+        console.log(`MCP: browser sandbox self-check PASS in ${seconds}s (public page through the egress proxy: ${result.publicViaProxy})`);
+      } else {
+        console.error(`MCP: browser sandbox self-check FAIL in ${seconds}s: ${result.failures.join('; ')}`);
+      }
+      return result;
+    });
+  }
+  return selfCheck;
+}
+
+/** For tests. */
+export function resetBrowserSandboxSelfCheckForTests(): void {
+  selfCheck = undefined;
+}
+
+export type BrowserLaunch = { sandboxed: true } | { sandboxed: false };
+
+/**
+ * How the next browser server may start: in the sandbox when it is installed and its self-check passed; outside it only where the sandbox is not
+ * required (development, test). Throws, with the reason, when the browser server must not start at all.
+ */
+export async function decideBrowserLaunch(
+  installed: boolean = browserSandboxInstalled(),
+  required: boolean = browserSandboxRequired(),
+  check: () => Promise<SandboxCheckResult> = browserSandboxSelfCheck,
+): Promise<BrowserLaunch> {
+  if (!installed) {
+    if (required) throw new Error('MCP: the browser sandbox is not installed on this host; the browser server will not start (ENG-3187)');
+    return { sandboxed: false };
+  }
+  const result = await check();
+  if (!result.ok) {
+    if (required) throw new Error(`MCP: the browser sandbox self-check failed (${result.failures.join('; ')}); the browser server will not start (ENG-3187)`);
+    console.warn('MCP: browser sandbox self-check failed; starting the browser server outside it (not required in this environment)');
+    return { sandboxed: false };
+  }
+  return { sandboxed: true };
+}
