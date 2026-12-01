@@ -44,7 +44,7 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
 
 export const CREATIVE_ASSET_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE', 'BULK_CREATE'] as const;
@@ -98,20 +98,33 @@ export interface MetaToolkitCreativeDeps {
   videoWaitMs: number;
 }
 
+/**
+ * zoma_prepare_upload readiness: a staged file can feed Meta, a Google Ads ASSET UPLOAD (ENG-2928) or
+ * an X Ads MEDIA UPLOAD (ENG-3231), so a user ready on any enabled one of them may stage.
+ */
+export async function assertZomaUploadReady(userId: string, check: typeof assertZomaWriteReady = assertZomaWriteReady): Promise<void> {
+  try {
+    await check(userId);
+  } catch (error) {
+    if (!(error instanceof ZomaNotReadyError) || (!googleToolkitEnabled() && !xAdsToolkitEnabled())) throw error;
+    if (googleToolkitEnabled()) {
+      try {
+        await check(userId, undefined, 'google_ads');
+        return;
+      } catch (googleError) {
+        if (!(googleError instanceof ZomaNotReadyError) || !xAdsToolkitEnabled()) throw googleError;
+      }
+    }
+    await check(userId, undefined, 'x_ads');
+  }
+}
+
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
 const s3 = async () => import('../utils/s3Utils');
 
 const defaultDeps: MetaToolkitCreativeDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
-  // ENG-2928: a staged file can also feed a Google Ads ASSET UPLOAD, so a Google-only user may stage.
-  assertUploadReady: async (userId) => {
-    try {
-      await assertZomaWriteReady(userId);
-    } catch (error) {
-      if (!(error instanceof ZomaNotReadyError) || !googleToolkitEnabled()) throw error;
-      await assertZomaWriteReady(userId, undefined, 'google_ads');
-    }
-  },
+  assertUploadReady: (userId) => assertZomaUploadReady(userId),
   listAccounts: getAccountsByUserIdIncludingOrgShared,
   bucket: () => process.env.AWS_S3_BUCKET || 'agentweb-user-files',
   presignPut: () => {
@@ -301,6 +314,12 @@ export async function resolveZomaImageUrl(userId: string, raw: unknown, field: s
   return (await resolveAssetUrl(userId, raw, 'image', deps, field)).fetchUrl;
 }
 
+/** ENG-3231: the same rule for an X Ads video (own staged file or public https video URL). */
+export async function resolveZomaVideoUrl(userId: string, raw: unknown, field: string, depsIn: MetaToolkitCreativeDeps = defaultDeps): Promise<string> {
+  const deps = await withS3Defaults(depsIn);
+  return (await resolveAssetUrl(userId, raw, 'video', deps, field)).fetchUrl;
+}
+
 /** zoma_prepare_upload: presigned PUT for a local file under the caller's own prefix. */
 export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaToolkitCreativeDeps = defaultDeps) {
   const deps = await withS3Defaults(depsIn);
@@ -343,6 +362,7 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       // Google image assets accept PNG, JPG and GIF only, so a WebP file is not offered to Google.
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
+      (xAdsToolkitEnabled() ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }
