@@ -57,6 +57,9 @@ UNIT
   # The proxy's socket folder: the group may traverse it and use the socket, only the proxy may create or replace anything in it.
   install -d -o "$EGRESS_USER" -g "$SHARED_GROUP" -m 0750 "$BASE/egress"
 
+  # One slice for every browser sandbox: each has its own MemoryMax, this caps them together so a few heavy sessions cannot starve the backend.
+  install -o root -g root -m 0644 "$SRC/agentweb-browser.slice" /etc/systemd/system/agentweb-browser.slice
+
   install -d -o root -g root -m 0755 /usr/local/libexec/agentweb-browser
   local file
   for file in launch.js probe.js egress-proxy.js; do

@@ -6,7 +6,7 @@
 # work folder, directly under /var/lib/agentweb-browser/work; everything after the options goes to the Playwright MCP command line unchanged.
 #
 #   agentweb-browser-run [args for @playwright/mcp]                  the browser server, talking MCP over stdin/stdout
-#   agentweb-browser-run --self-check <backend pid> <host address>     the same sandbox running probe.js instead: one JSON line of what it could reach
+#   agentweb-browser-run --self-check <pid> <address> <shm device>      the same sandbox running probe.js instead: one JSON line of what it could reach
 #
 # What the sandbox gives the browser server (and anything that escapes Playwright's run_code into Node):
 #   - its own user id for every start (DynamicUser), never the backend's: the backend's process, environment and files are other-user property;
@@ -33,6 +33,8 @@ if [[ ! "$cwd" =~ ^/var/lib/agentweb-browser/work/[A-Za-z0-9._-]+$ ]]; then
   exit 64
 fi
 node_bin=$(command -v node) || { echo "agentweb-browser-run: node not found" >&2; exit 69; }
+# The work root must be the size-capped tmpfs the deploy mounts, never the folder underneath it.
+/usr/bin/mountpoint -q "$WORK_ROOT" || { echo "agentweb-browser-run: $WORK_ROOT is not mounted" >&2; exit 70; }
 
 if [[ "${1:-}" == "--self-check" ]]; then
   shift
@@ -44,7 +46,7 @@ fi
 unit="agentweb-browser-session-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 
 /usr/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec --unit="$unit" \
-  -p DynamicUser=yes -p SupplementaryGroups="$SHARED_GROUP" -p UMask=0007 \
+  -p Slice=agentweb-browser.slice -p DynamicUser=yes -p SupplementaryGroups="$SHARED_GROUP" -p UMask=0007 \
   -p TemporaryFileSystem="$WORK_ROOT:ro" -p BindPaths="$cwd" -p WorkingDirectory="$cwd" \
   -p TemporaryFileSystem=/run:ro -p TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev \
   -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes -p ProtectProc=invisible \

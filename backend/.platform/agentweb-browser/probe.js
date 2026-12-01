@@ -1,4 +1,4 @@
-// ENG-3187 phase B: the browser sandbox's self-check. `agentweb-browser-run --self-check <backend pid> <host address>` runs this inside exactly the
+// ENG-3187 phase B: the browser sandbox's self-check. `agentweb-browser-run --self-check <backend pid> <host address> <host /dev/shm device>` runs this inside exactly the
 // sandbox a browser server gets, so what it can reach is what code escaping Playwright's run_code could reach. It prints one JSON line of facts (error
 // codes and names only, never file contents or values) and exits 0; the backend (browserSandbox.ts) decides pass or fail.
 // Plain Node, no dependencies: it runs from /usr/local/libexec, outside the app.
@@ -11,7 +11,8 @@ const path = require('path');
 
 const backendPid = Number(process.argv[2]) || 0;
 const hostAddress = net.isIP(process.argv[3] || '') ? process.argv[3] : '';
-const proxy = new URL(process.argv[4] || 'http://127.0.0.1:3128');
+const hostShmDevice = Number(process.argv[4]) || 0;
+const proxy = new URL(process.argv[5] || 'http://127.0.0.1:3128');
 
 /** true when the file could be opened and read, else the error code (ENOENT, EACCES, ...). */
 function canRead(file) {
@@ -117,6 +118,9 @@ async function main() {
     workRootListing: listing(path.dirname(process.cwd())),
     transientUnits: listing('/run/systemd/transient'),
     devShm: listing('/dev/shm'),
+    // Its own /dev/shm is a different filesystem from the host's (an empty host /dev/shm alone would prove nothing).
+    devShmIsOwn: hostShmDevice > 0 ? (() => { try { return fs.statSync('/dev/shm').dev !== hostShmDevice; } catch { return false; } })() : null,
+    cgroup: (() => { try { return fs.readFileSync('/proc/self/cgroup', 'utf8').trim(); } catch (error) { return error.code || String(error); } })(),
     noNewPrivs: status.noNewPrivs,
     seccomp: status.seccomp,
     dbusSocket,

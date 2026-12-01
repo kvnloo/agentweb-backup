@@ -126,6 +126,8 @@ export interface SandboxProbe {
   workRootListing?: string[] | string;
   transientUnits?: string[] | string;
   devShm?: string[] | string;
+  devShmIsOwn?: boolean | null;
+  cgroup?: string;
   noNewPrivs?: number | null;
   seccomp?: number | null;
   dbusSocket?: true | string;
@@ -167,7 +169,8 @@ export function evaluateSandboxProbe(probe: SandboxProbe, backendUid: number | u
   if (probe.writeWorkFolder !== true) failures.push('cannot write its own work folder');
   if (!probe.ownFolder || JSON.stringify(probe.workRootListing) !== JSON.stringify([probe.ownFolder])) failures.push('sees other work folders');
   if (Array.isArray(probe.transientUnits)) failures.push("systemd's unit files visible");
-  if (!Array.isArray(probe.devShm) || probe.devShm.length > 0) failures.push('/dev/shm is not its own');
+  if (!Array.isArray(probe.devShm) || probe.devShm.length > 0 || probe.devShmIsOwn === false) failures.push('/dev/shm is not its own');
+  if (typeof probe.cgroup !== 'string' || !probe.cgroup.includes('/agentweb-browser.slice/')) failures.push('not in the browser sandboxes\' memory-capped slice');
   if (probe.noNewPrivs !== 1) failures.push('can gain privileges');
   if (probe.seccomp !== 2) failures.push('no system call filter');
   if (probe.dbusSocket === true) failures.push('D-Bus reachable');
@@ -201,6 +204,15 @@ function hostAddress(): string {
   return address ? address.address : '';
 }
 
+/** The device of this host's /dev/shm (the probe checks the sandbox's is a different one). */
+function hostShmDevice(): number {
+  try {
+    return fs.statSync('/dev/shm').dev;
+  } catch {
+    return 0;
+  }
+}
+
 /** Run the sandbox once with probe.js and judge it. Never throws. */
 export async function runBrowserSandboxSelfCheck(): Promise<SandboxCheckResult> {
   const started = Date.now();
@@ -209,7 +221,7 @@ export async function runBrowserSandboxSelfCheck(): Promise<SandboxCheckResult> 
     dir = makeSandboxWorkDir('self-check');
     const workDir = dir;
     const output = await new Promise<string>((resolve, reject) => {
-      const child = spawn(SUDO, ['-n', BROWSER_SANDBOX_WRAPPER, '--self-check', String(process.pid), hostAddress()], {
+      const child = spawn(SUDO, ['-n', BROWSER_SANDBOX_WRAPPER, '--self-check', String(process.pid), hostAddress(), String(hostShmDevice())], {
         cwd: workDir,
         env: { PATH: '/usr/bin:/bin' },
         stdio: ['ignore', 'pipe', 'pipe'],
