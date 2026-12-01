@@ -86,8 +86,23 @@ export function zomaErrorNextStep(message: string): string {
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
+/** What a follow-up may offer besides another question: a change everywhere except read-only Zoma. */
+const CHANGE_OFFER = ' or a change — every change is previewed before it runs.';
+/**
+ * ENG-3225: Zoma on Databricks is read-only (zomaDatabricksReadOnly.ts), so a next step that offers a
+ * change led the model to offer activating, re-budgeting and deleting campaigns it can never make there.
+ */
+const READ_ONLY_OFFER =
+  '. Zoma is read-only here: suggest only questions it can answer, never a change (pausing, activating, budgets, deleting).';
+
+export interface ZomaNextStepOptions {
+  /** The caller cannot make changes (a Databricks-origin connection). */
+  readOnly?: boolean;
+}
+
 /** Next step after a successful call, or null when the response already carries its own. */
-export function zomaNextStep(toolName: string, args: any, result: unknown): string | null {
+export function zomaNextStep(toolName: string, args: any, result: unknown, options: ZomaNextStepOptions = {}): string | null {
+  const offer = options.readOnly ? READ_ONLY_OFFER : CHANGE_OFFER;
   if (isObject(result)) {
     if (result.ads_experience === 'not_interested' || result.summary === ZOMA_NOT_INTERESTED_MESSAGE) return null;
     if (toolName === 'zoma_status') return null; // its summary/next_step is the setup order
@@ -105,7 +120,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown): stri
     }
   }
   if (toolName === 'zoma_ads_report') {
-    return 'Ask which campaign to dig into: rerun zoma_ads_report with campaign_ids and a different date range, or ask for a change (every change is previewed before it runs).';
+    return options.readOnly
+      ? `Ask which campaign to dig into: rerun zoma_ads_report with campaign_ids and a different date range${READ_ONLY_OFFER}`
+      : 'Ask which campaign to dig into: rerun zoma_ads_report with campaign_ids and a different date range, or ask for a change (every change is previewed before it runs).';
   }
   if (toolName === 'zoma_measurement_report') {
     return 'Share report_url with the user and walk through the findings. Campaigns marked new_delivery are qualitative signals only: no winner/loser or pause/scale call on them.';
@@ -116,10 +133,10 @@ export function zomaNextStep(toolName: string, args: any, result: unknown): stri
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
-    return 'Summarize this for the user, then offer the next useful question (e.g. "How did my Google campaigns do this month?" via call_google_ads_reporting_api mode=dashboard) or a change — every change is previewed before it runs.';
+    return `Summarize this for the user, then offer the next useful question (e.g. "How did my Google campaigns do this month?" via call_google_ads_reporting_api mode=dashboard)${offer}`;
   }
   if (toolName === 'x_ads_read' || toolName === 'x_ads_write') {
-    return 'Summarize this for the user, then offer the next useful question or a change — every change is previewed before it runs.';
+    return `Summarize this for the user, then offer the next useful question${offer}`;
   }
-  return 'Summarize this for the user, then offer the next useful question (e.g. "Which campaign had the best ROAS this week?" via zoma_ads_report) or a change — every change is previewed before it runs.';
+  return `Summarize this for the user, then offer the next useful question (e.g. "Which campaign had the best ROAS this week?" via zoma_ads_report)${offer}`;
 }

@@ -395,7 +395,16 @@ export function stripCredentials<T>(value: T, depth = 0): T {
   return out as T;
 }
 
-type MetaToolkitCallRequest = { authorization?: string | null; toolName: string; args?: any; sessionId?: string; userAgent?: string; ref?: string };
+type MetaToolkitCallRequest = {
+  authorization?: string | null;
+  toolName: string;
+  args?: any;
+  sessionId?: string;
+  userAgent?: string;
+  ref?: string;
+  /** Told who the authenticated caller is (once, before the call runs), so the transport can shape its reply. */
+  onCaller?: (caller: MetaToolkitCaller) => void;
+};
 
 /**
  * A failure whose reason the caller must be able to read: a refusal, or a 403 about the caller's own
@@ -412,6 +421,7 @@ function isReadableFailure(error: unknown): error is Error {
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  request.onCaller?.(caller);
   try {
     return await runAuthenticatedMetaToolkitCall(caller, request, deps);
   } catch (error) {
