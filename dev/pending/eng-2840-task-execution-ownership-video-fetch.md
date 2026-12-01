@@ -27,6 +27,11 @@
     - a foreign task or execution answers like a missing one.
   - The report revision service read the caller-given report URL with a plain `axios.get`, and the model's revision of it came back to
     the caller. It now goes through the guarded fetch (5 MB, 15 s).
+  - Emma's previous-task context (`getPreviousTaskResults`) attached the newest results of any task id named in the session. It now
+    uses only the caller's own tasks.
+  - "Execution not found for this task" told a caller that a guessed id exists, and two of those routes need no login. A missing
+    execution and another task's execution now get the same answer.
+  - A revision's `original_execution_id` must be text.
 - `mux_video_with_audio` downloaded both caller URLs with a plain `axios.get`, which followed redirects and had no size cap, so a
   private or metadata address was reachable and a huge body was held in memory. It now goes through `fetchCallerUrlBuffer`:
   - video at most 200 MB, audio at most 50 MB, 120 s each;
