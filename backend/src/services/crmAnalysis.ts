@@ -53,6 +53,8 @@ export const PORTAL_MAX_TIME_RANGE_DAYS = 36_500;
 
 /** Less than this left before the deadline: the model is not called at all. */
 export const MIN_ANALYSIS_MS = 60_000;
+/** Kept back from the deadline for the analysis's own file reads and chart uploads around the model request. */
+export const ANALYSIS_TAIL_RESERVE_MS = 30_000;
 
 /** The MCP route's limits; see the module header. */
 export interface AnalysisLimits {
@@ -224,7 +226,9 @@ type FilesOutcome = { kind: 'ready'; files: CachedFiles } | { kind: 'too_many_le
 async function dataFiles(input: CrmAnalysisInput): Promise<FilesOutcome> {
   const { userId, list } = input;
   // The time range is part of the key: the events file is filtered by it, so a different range must not reuse another range's file.
-  const cacheKey = `${userId}:${list.listId}:${input.timeRangeDays ?? 'all'}`;
+  // The limits are part of the key too: a capped MCP export must never answer the portal route (Emma), and the portal's uncapped export
+  // must never let an MCP call skip the lead cap.
+  const cacheKey = `${userId}:${list.listId}:${input.timeRangeDays ?? 'all'}:${input.limits ? 'limited' : 'full'}`;
   const cached = fileCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return { kind: 'ready', files: cached };
 
@@ -291,7 +295,8 @@ export async function runCrmAnalysis(input: CrmAnalysisInput): Promise<CrmAnalys
     if (!limits) {
       return { kind: 'analysed', result: await performDataAnalysis([files.leadsUrl, files.eventsUrl], prompt, input.userId) };
     }
-    const left = limits.deadlineAt - Date.now();
+    // The analysis also reads its files and uploads any charts around the model request, so that much is kept back from the deadline.
+    const left = limits.deadlineAt - Date.now() - ANALYSIS_TAIL_RESERVE_MS;
     if (left < MIN_ANALYSIS_MS) return { kind: 'out_of_time' };
     return { kind: 'analysed', result: await performDataAnalysis([files.leadsUrl, files.eventsUrl], prompt, input.userId, { timeoutMs: left }) };
   } finally {
