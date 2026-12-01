@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { hasValidZomaSignupIntent, isDatabricksSignupIntent, isZomaSignup, parseGoogleOAuthState } from '../services/zomaSignupIntent';
+import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
 import { isConditionalCheckFailed, mapCreateUserError } from "../utils/createUserError";
 import bcrypt from "bcryptjs";
@@ -165,16 +165,22 @@ export const register = async (req: Request, res: Response) => {
     }
     email = email.toLowerCase();
 
+    // ENG-3226: the intent expires, so it is read once here and every check below reuses the
+    // result. Re-reading it after an await could see it valid at one check and expired at the next.
+    const databricksIntent = isDatabricksSignupIntent(req.body.signupIntent);
+    const validIntent = databricksIntent || hasValidZomaSignupIntent(req.body.signupIntent);
+    const zomaSignup = req.body.signupProduct === 'zoma' || validIntent;
+
     // ENG-3226: a sign-up link (intent) lasts an hour. An expired or invalid one is refused here,
     // before the company-email check, so the person is told to restart from their app rather than
     // "try again later" (which cannot work: the page keeps the same link) or "use a company email".
-    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !isZomaSignup(req.body)) {
+    if (zomaAdmissionEnabled() && req.body.signupIntent !== undefined && !zomaSignup) {
       return res.status(400).json({ code: 'invalid_signup_intent', message: EXPIRED_SIGNUP_LINK_MESSAGE });
     }
 
     // ENG-3124: Emma requires a company email; a signup carrying a valid server-signed Zoma
     // intent may use a personal one. The unsigned signupProduct marker does not qualify.
-    if (!isCompanyEmail(email) && !hasValidZomaSignupIntent(req.body.signupIntent)) {
+    if (!isCompanyEmail(email) && !validIntent) {
       return res.status(400).json({
         message: "Please use a company email address to sign up.",
         code: "personal_email_not_allowed",
@@ -187,9 +193,9 @@ export const register = async (req: Request, res: Response) => {
       return res.status(400).json({ message: "User already exists" });
     }
 
-    if (zomaAdmissionEnabled() && isZomaSignup(req.body)) {
+    if (zomaAdmissionEnabled() && zomaSignup) {
       try {
-        if (await admitZomaSignupFrom(email, isDatabricksSignupIntent(req.body.signupIntent)) !== 'approved') return res.status(202).json(waitlistedResponse);
+        if (await admitZomaSignupFrom(email, databricksIntent) !== 'approved') return res.status(202).json(waitlistedResponse);
       } catch (error) {
         console.error('Zoma admission unavailable', error);
         return res.status(503).json({ code: 'admission_unavailable', message: 'Please try again later.' });
