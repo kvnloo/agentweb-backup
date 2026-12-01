@@ -45,7 +45,7 @@
     "@langchain/aws": "^1.1.0",
     "@langchain/core": "^1.1.5",
     "@langchain/openai": "^1.2.0",
-    "@modelcontextprotocol/sdk": "^1.25.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@modelcontextprotocol/server-github": "^2025.4.8",
     "@opentelemetry/api": "1.9.1",
     "@opentelemetry/exporter-trace-otlp-proto": "0.219.0",
