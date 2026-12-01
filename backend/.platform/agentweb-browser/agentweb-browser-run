@@ -10,17 +10,23 @@
 #
 # What the sandbox gives the browser server (and anything that escapes Playwright's run_code into Node):
 #   - its own user id for every start (DynamicUser), never the backend's: the backend's process, environment and files are other-user property;
-#   - the backend's processes are invisible (ProtectProc), the system is read-only except its own work folder, /tmp is its own (PrivateTmp),
-#     /home and /root are hidden, and the platform's settings, logs and launch metadata are not mounted at all (InaccessiblePaths);
+#   - the backend's processes are invisible (ProtectProc), the system is read-only, /tmp and /dev are its own, /home and /root are hidden;
+#   - of the work root only its own folder exists (TemporaryFileSystem + BindPaths), so other browser servers' folders cannot even be named;
+#   - /run is an empty tmpfs apart from the egress proxy's socket folder: no systemd transient unit files (which name other sessions' folders), no
+#     D-Bus, no journal or syslog socket. The platform's settings, logs and launch metadata are not mounted at all (InaccessiblePaths);
 #   - a network namespace of its own (PrivateNetwork) with nothing but its own loopback, so neither this host's services, the cloud metadata
 #     address, the private network nor another browser server's DevTools port exists for it. Web traffic leaves only through the egress proxy
-#     (agentweb-browser-egress.service, public addresses only), which launch.js forwards from the sandbox's own 127.0.0.1:3128;
-#   - no capabilities, no privilege gain, and when it stops every process it started (Chrome included) stops with it.
+#     (agentweb-browser-egress.service, public IPv4 addresses on web ports only), which launch.js forwards from the sandbox's own 127.0.0.1:3128;
+#   - no capabilities, no privilege gain, no new namespaces, native system calls only, a memory, task and lifetime limit, and when it stops every
+#     process it started (Chrome included) stops with it within 5 seconds.
 set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
 readonly WORK_ROOT=/var/lib/agentweb-browser/work
 readonly SHARED_GROUP=agentweb-browser
+readonly LAUNCH=/usr/local/libexec/agentweb-browser/launch.js
+readonly EGRESS_DIR=/run/agentweb-browser-egress
 
 cwd=$(pwd -P)
 if [[ ! "$cwd" =~ ^/var/lib/agentweb-browser/work/[A-Za-z0-9._-]+$ ]]; then
@@ -29,7 +35,6 @@ if [[ ! "$cwd" =~ ^/var/lib/agentweb-browser/work/[A-Za-z0-9._-]+$ ]]; then
 fi
 node_bin=$(command -v node) || { echo "agentweb-browser-run: node not found" >&2; exit 69; }
 
-readonly LAUNCH=/usr/local/libexec/agentweb-browser/launch.js
 if [[ "${1:-}" == "--self-check" ]]; then
   shift
   target=("$node_bin" "$LAUNCH" self-check "$@")
@@ -37,17 +42,19 @@ else
   target=("$node_bin" "$LAUNCH" mcp "$@")
 fi
 
-unit="agentweb-browser-session-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+unit="agentweb-browser-session-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 
-systemd-run --quiet --pipe --wait --collect --service-type=exec --unit="$unit" \
+/usr/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec --unit="$unit" \
   -p DynamicUser=yes -p SupplementaryGroups="$SHARED_GROUP" -p UMask=0007 \
-  -p WorkingDirectory="$cwd" -p ReadWritePaths="$cwd" \
-  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p ProtectProc=invisible \
+  -p TemporaryFileSystem="$WORK_ROOT:ro" -p BindPaths="$cwd" -p WorkingDirectory="$cwd" \
+  -p TemporaryFileSystem=/run:ro -p BindReadOnlyPaths="$EGRESS_DIR" \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes -p ProtectProc=invisible \
   -p "InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app/staging -/etc/sudoers.d" \
   -p PrivateNetwork=yes -p "IPAddressDeny=0.0.0.0/0 ::/0" -p "IPAddressAllow=127.0.0.0/8 ::1/128" \
+  -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p RestrictNamespaces=yes -p SystemCallArchitectures=native \
   -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p LockPersonality=yes -p RestrictRealtime=yes \
   -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes -p ProtectClock=yes \
-  -p KillMode=control-group \
+  -p MemoryMax=1536M -p TasksMax=512 -p RuntimeMaxSec=12h -p TimeoutStopSec=5s -p KillMode=control-group \
   --setenv=HOME=/tmp --setenv=TMPDIR=/tmp --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv=LANG=C.UTF-8 \
   -- "${target[@]}" <&0 &
 child=$!
@@ -55,7 +62,7 @@ child=$!
 # The backend stops the browser server by closing its stdin (it exits) or by signalling sudo, which passes the signal here. Either way the unit,
 # and with it every process the browser server started, is stopped.
 on_signal() {
-  systemctl stop "$unit" >/dev/null 2>&1 || true
+  /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || true
   wait "$child" 2>/dev/null || true
   exit 143
 }

@@ -5,6 +5,7 @@
 # the deployment: if a step fails it says so here and the backend's start-up self-check reports the sandbox as missing or failing, and in production
 # the backend then refuses to start a browser server at all (backend/src/mcp/client/browserSandbox.ts).
 set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../agentweb-browser" && pwd)"
 APP_USER=webapp
@@ -33,6 +34,7 @@ install_sandbox() {
   # The egress proxy: its unit gets this host's node and its resolvers (the only private addresses it may reach, for DNS).
   local node_bin dns_allow="" ns
   node_bin=$(command -v node)
+  [ -n "$node_bin" ] || { log "node not found"; return 1; }
   while read -r ns; do
     if [[ "$ns" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then dns_allow="${dns_allow}IPAddressAllow=${ns}/32"$'\n'; fi
   done < <(awk '/^nameserver[[:space:]]/{print $2}' /etc/resolv.conf)
@@ -57,9 +59,12 @@ install_sandbox() {
   fi
 }
 
-if ( install_sandbox ); then
+# Run in a subshell outside any if/&&/||, so `set -e` inside it really stops at the first failed step (bash ignores -e in a condition).
+( install_sandbox )
+rc=$?
+if [ "$rc" -eq 0 ]; then
   log "installed"
 else
-  log "NOT installed; the browser server will not start in production until this is fixed"
+  log "NOT installed (step failed, exit $rc); the browser server will not start in production until this is fixed"
 fi
 exit 0

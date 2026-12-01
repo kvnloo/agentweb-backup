@@ -27,8 +27,12 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app -/etc/sudoers.d -/var/lib/agentweb-browser
-# The kernel enforces the same rule as the proxy's own address check: nothing but public addresses (and DNS to the resolver).
-IPAddressDeny=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::1/128 fe80::/10 fc00::/7 ff00::/8
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateDevices=yes
+# The kernel enforces the same rule as the proxy's own address check: public IPv4 only, no IPv6 at all (and DNS to the resolver).
+IPAddressDeny=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 ::/0
 @DNS_ALLOW@
 MemoryMax=512M
 
