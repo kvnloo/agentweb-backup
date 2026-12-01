@@ -158,15 +158,17 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
   try {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
     const args = body.args && typeof body.args === 'object' ? body.args : {};
+    let readOnly = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
       toolName: req.params.name,
       args,
       sessionId: typeof body.session_id === 'string' ? body.session_id : undefined,
       userAgent: req.get('user-agent') ?? undefined,
+      onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
     });
     // ENG-3134: every response names the next step (zoma_status carries its own in `result`).
-    const next = zomaNextStep(req.params.name, args, result);
+    const next = zomaNextStep(req.params.name, args, result, { readOnly });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
     return sendMetaToolkitError(res, error);
@@ -209,17 +211,28 @@ function toolResultContent(result: unknown, nextStep: string | null) {
  * ENG-3134: MCP `instructions` (shown to the agent on connect). The first thing the user hears is
  * the welcome, then one question; zoma_status records the answer and returns the Meta connect link.
  */
-export function zomaMcpInstructions(google: boolean = googleToolkitEnabled(), linkedin: boolean = linkedInAdsToolkitEnabled()): string {
+export function zomaMcpInstructions(
+  google: boolean = googleToolkitEnabled(),
+  linkedin: boolean = linkedInAdsToolkitEnabled(),
+  // ENG-3225: a Databricks-origin connection is read-only, so it is never told about changes.
+  readOnly = false,
+): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
+  const platforms = others.length ? `Meta (and ${others.join(' and ')})` : 'Meta';
   return [
-    `${ZOMA_WELCOME} Zoma lets you run the user's ${others.length ? `Meta (and ${others.join(' and ')})` : 'Meta'} ads safely from this chat.`,
+    readOnly
+      ? `${ZOMA_WELCOME} Zoma lets you report on the user's ${platforms} ads from this chat. This connection is read-only.`
+      : `${ZOMA_WELCOME} Zoma lets you run the user's ${platforms} ads safely from this chat.`,
     `Use Zoma whenever the user talks about their Facebook or Instagram${others.length ? `, ${others.join(' or ')}` : ''} ads in their own words: ` +
-      'how the ads are doing or what they spent, why ads aren\'t spending, delivering or got rejected, pausing or changing ads, budgets or targeting, ' +
-      'audiences and retargeting, or seeing competitor ads.',
+      'how the ads are doing or what they spent, why ads aren\'t spending, delivering or got rejected, ' +
+      (readOnly ? 'audiences, or seeing competitor ads.' : 'pausing or changing ads, budgets or targeting, audiences and retargeting, or seeing competitor ads.'),
     `On first connect, greet the user with exactly "${ZOMA_WELCOME}" and ask one question: "${ZOMA_ADS_EXPERIENCE_QUESTION}". ` +
       'Call zoma_status to get the answer options, then call zoma_status again with ads_experience set to their answer; it returns the next step (usually the Meta connect link). Relay it as given.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
-      'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. Each tool response ends with the next step to take.',
+      (readOnly
+        ? 'Never offer to pause, activate, re-budget, edit or delete anything: changes are not available on this connection. If the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
+        : 'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ') +
+      'Each tool response ends with the next step to take.',
   ].join('\n');
 }
 
@@ -247,11 +260,11 @@ router.post('/mcp', async (req: Request, res: Response) => {
 
   try {
     switch (method) {
-      case 'initialize':
+      case 'initialize': {
         // MCP authorization: the protected resource answers an unauthenticated initialize with
         // 401 + an RFC 9728 challenge, which is what makes Claude Code / Codex open the browser
         // OAuth login. Serving initialize anonymously left clients "connected" with no tools.
-        await authenticateMetaToolkitCaller(req.headers.authorization);
+        const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
         return rpcResult(res, id, {
           protocolVersion:
             typeof params.protocolVersion === 'string' && META_TOOLKIT_MCP_SUPPORTED_VERSIONS.has(params.protocolVersion)
@@ -259,8 +272,9 @@ router.post('/mcp', async (req: Request, res: Response) => {
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP by AgentWeb', version: '1.0.0' },
-          instructions: zomaMcpInstructions(),
+          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
         });
+      }
       case 'ping':
         return rpcResult(res, id, {});
       case 'tools/list': {
@@ -288,6 +302,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
           return rpcError(res, id, -32602, 'Invalid params: tools/call arguments must be an object.');
         }
         const callArgs = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+        let readOnly = false;
         try {
           const result = await handleMetaToolkitCall({
             authorization: req.headers.authorization,
@@ -297,8 +312,9 @@ router.post('/mcp', async (req: Request, res: Response) => {
             userAgent: req.get('user-agent') ?? undefined,
             // ENG-2906: `?ref=` on the MCP URL; validated (or dropped) when the event is recorded.
             ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
+            onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
           });
-          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result)), isError: false });
+          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { readOnly })), isError: false });
         } catch (error) {
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {

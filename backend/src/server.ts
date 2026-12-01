@@ -643,8 +643,8 @@ createTestAccount().then(async () => {
 
     // ENG-764: an EB deploy terminates this instance without waiting for the
     // drain, killing any in-flight scheduled run. Watch for the ASG's termination
-    // signal, drain first, then release the instance. Self-disables off-ASG (local
-    // dev, the test box) where the IMDS lifecycle path 404s.
+    // signal, drain first, then release the instance. Off-ASG (local dev, the test
+    // box), where the IMDS lifecycle path 404s, it drops to one read a minute.
     import('./services/asgLifecycleGuard')
       .then(({ startAsgTerminationGuard }) =>
         startAsgTerminationGuard(() => drainForShutdown('ASG termination'))
