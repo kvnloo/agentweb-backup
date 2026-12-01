@@ -9,6 +9,10 @@
  *  - PUT /:id/executions/:executionId/interactions/:interactionId answered another account's pending question and returned that
  *    execution in full;
  *  - GET /:id/executions/:executionId with a temporary `task-` id skipped the owner check entirely.
+ *  - PUT /:id/executions/:executionId (feedback), and PUT .../archive and .../unarchive, wrote to another account's execution and
+ *    returned the whole row (and created a row for an unknown id);
+ *  - POST /:id/executions/revision put another task's execution's files into the revision prompt (original_execution_id);
+ *  - POST /executions/update-report wrote the revised report under a task id taken from the body.
  * A foreign execution now answers exactly like a missing one, before any read, model call or write.
  */
 import express from 'express';
@@ -34,6 +38,9 @@ jest.mock('@google-cloud/storage', () => ({
 jest.mock('../services/agentModeService', () => ({
   agentModeService: { callLLM: jest.fn() },
 }));
+jest.mock('../services/reportRevisionService', () => ({
+  reportRevisionService: { createReportRevision: jest.fn(), updateReport: jest.fn() },
+}));
 jest.mock('../services/chatbotService');
 jest.mock('../services/db', () => ({
   taskDb: {
@@ -42,6 +49,9 @@ jest.mock('../services/db', () => ({
     updateTask: jest.fn(),
     updateTaskExecution: jest.fn(),
     killTaskExecution: jest.fn(),
+    archiveExecution: jest.fn(),
+    unarchiveExecution: jest.fn(),
+    createTaskExecution: jest.fn(),
   },
   userDb: { getUserById: jest.fn() },
   subscriberDb: {},
@@ -57,6 +67,7 @@ jest.mock('../middleware/auth', () => ({
 import { fetchCallerUrlText } from '../utils/callerUrlFetch';
 import { taskDb, userDb } from '../services/db';
 import { agentModeService } from '../services/agentModeService';
+import { reportRevisionService } from '../services/reportRevisionService';
 
 const router = require('../routes/tasks').default;
 
@@ -68,6 +79,11 @@ const mocked = {
   updateExecution: taskDb.updateTaskExecution as jest.Mock,
   kill: taskDb.killTaskExecution as jest.Mock,
   getUser: userDb.getUserById as jest.Mock,
+  archive: taskDb.archiveExecution as jest.Mock,
+  unarchive: taskDb.unarchiveExecution as jest.Mock,
+  createExecution: taskDb.createTaskExecution as jest.Mock,
+  createReportRevision: reportRevisionService.createReportRevision as jest.Mock,
+  updateReport: reportRevisionService.updateReport as jest.Mock,
   callLLM: agentModeService.callLLM as jest.Mock,
 };
 
@@ -196,13 +212,15 @@ describe('read an execution of a temporary task- id', () => {
   const url = '/api/tasks/task-1764500000000/executions/1764590000000';
   const workflowExecution = (userId: string) => ({ ...FOREIGN_EXECUTION, taskId: 'task-1764500000000', userId });
 
-  it('answers another account\'s execution like a missing one', async () => {
+  it('answers another account\'s execution exactly like a missing one', async () => {
     mocked.getExecution.mockResolvedValueOnce(workflowExecution('victim-9'));
-    const res = await request(app).get(url);
+    const foreign = await request(app).get(url);
+    mocked.getExecution.mockResolvedValueOnce(null);
+    const missing = await request(app).get(url);
 
-    expect(res.status).toBe(404);
-    expect(res.body).toEqual({ message: 'Execution not found for this task' });
-    expect(JSON.stringify(res.body)).not.toContain('victim');
+    expect(foreign.status).toBe(404);
+    expect(foreign.body).toEqual(missing.body);
+    expect(JSON.stringify(foreign.body)).not.toContain('victim');
   });
 
   it('returns the caller\'s own execution', async () => {
@@ -223,5 +241,69 @@ describe('read an execution of a temporary task- id', () => {
     mocked.getExecution.mockResolvedValueOnce(ownExecution());
     const res = await request(app).get('/api/tasks/own-task/executions/1764590000000');
     expect(res.status).toBe(200);
+  });
+});
+
+describe('feedback, archive and unarchive', () => {
+  it.each([
+    ['feedback', () => request(app).put('/api/tasks/own-task/executions/1764590000000').send({ feedback: 'accepted' }), () => mocked.updateExecution],
+    ['archive', () => request(app).put('/api/tasks/own-task/executions/1764590000000/archive'), () => mocked.archive],
+    ['unarchive', () => request(app).put('/api/tasks/own-task/executions/1764590000000/unarchive'), () => mocked.unarchive],
+  ])('%s: another task\'s execution or an unknown id answers 404 and nothing is written or returned', async (_name, send, writer) => {
+    mocked.getExecution.mockResolvedValueOnce(FOREIGN_EXECUTION);
+    const foreign = await send();
+    mocked.getExecution.mockResolvedValueOnce(null);
+    const missing = await send();
+
+    expect(foreign.status).toBe(404);
+    expect(foreign.body).toEqual(missing.body);
+    expect(JSON.stringify(foreign.body)).not.toContain('victim');
+    expect(writer()).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['feedback', () => request(app).put('/api/tasks/own-task/executions/1764590000000').send({ feedback: 'accepted' }), () => mocked.updateExecution],
+    ['archive', () => request(app).put('/api/tasks/own-task/executions/1764590000000/archive'), () => mocked.archive],
+    ['unarchive', () => request(app).put('/api/tasks/own-task/executions/1764590000000/unarchive'), () => mocked.unarchive],
+  ])('%s: the task\'s own execution is updated', async (_name, send, writer) => {
+    mocked.getExecution.mockResolvedValueOnce(ownExecution());
+    writer().mockResolvedValueOnce({ executionId: '1764590000000' });
+    const res = await send();
+    expect(res.status).toBe(200);
+    expect(writer()).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('report revision', () => {
+  const body = { revision_prompt: 'shorter', report_url: 'https://bucket.example/mine/report.html' };
+
+  it('refuses an original execution of another task before creating anything', async () => {
+    mocked.getExecution.mockResolvedValueOnce(FOREIGN_EXECUTION);
+    const res = await request(app).post('/api/tasks/own-task/executions/revision').send({ ...body, original_execution_id: FOREIGN_EXECUTION.executionId });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ message: 'Execution not found' });
+    expect(mocked.createExecution).not.toHaveBeenCalled();
+    expect(mocked.createReportRevision).not.toHaveBeenCalled();
+  });
+
+  it('revises from the task\'s own original execution', async () => {
+    mocked.getExecution.mockResolvedValueOnce(ownExecution());
+    mocked.createReportRevision.mockResolvedValueOnce({ success: true, resultFile: { filename: 'r.html' } });
+    const res = await request(app).post('/api/tasks/own-task/executions/revision').send({ ...body, original_execution_id: FOREIGN_EXECUTION.executionId });
+
+    expect(res.status).toBe(201);
+    expect(mocked.createReportRevision).toHaveBeenCalledWith('own-task', expect.any(String), body.report_url, 'shorter', 'caller-1', FOREIGN_EXECUTION.executionId);
+  });
+
+  it('update-report writes under the execution\'s own task, never a task id from the body', async () => {
+    mocked.getExecution.mockResolvedValueOnce(ownExecution());
+    mocked.updateReport.mockResolvedValueOnce({ success: true, resultFile: { filename: 'r.html' } });
+    const res = await request(app).post('/api/tasks/executions/update-report').send({
+      report_url: body.report_url, execution_id: FOREIGN_EXECUTION.executionId, revision_prompt: 'shorter', task_id: 'victim-task',
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocked.updateReport).toHaveBeenCalledWith(body.report_url, FOREIGN_EXECUTION.executionId, 'shorter', 'own-task');
   });
 });

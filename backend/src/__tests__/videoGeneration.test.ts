@@ -161,6 +161,15 @@ describe('VideoService', () => {
       expect(mockedAxios.post).not.toHaveBeenCalled();
     });
 
+    it.each(['binary/octet-stream', 'application/octet-stream', ''])('sends a frame served as %j as PNG, as before', async (type) => {
+      mockFetchBuffer.mockResolvedValueOnce({ buffer: Buffer.from('img'), contentType: type, finalUrl: 'https://bucket.example/frame' });
+
+      await videoService.generateVideo({ ...baseParams, startFrame: 'https://bucket.example/frame' });
+
+      const body = (mockedAxios.post.mock.calls[0] as any[])[1];
+      expect(body.input[0]).toEqual({ type: 'image', data: Buffer.from('img').toString('base64'), mime_type: 'image/png' });
+    });
+
     it('refuses a link that is not an image', async () => {
       mockFetchBuffer.mockResolvedValueOnce({ buffer: Buffer.from('<html>'), contentType: 'text/html', finalUrl: 'https://example.com/page' });
 

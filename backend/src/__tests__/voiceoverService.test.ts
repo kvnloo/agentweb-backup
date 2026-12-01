@@ -300,7 +300,21 @@ describe("muxVideoWithAudio", () => {
     const result = await muxVideoWithAudio(FAKE_VIDEO_URL, FAKE_AUDIO_URL, "output.mp4", USER_ID);
 
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(/larger than the 209715200-byte limit/);
+    expect(result.error).toBe("Video+audio mux failed: a file is larger than 200 MB, the most a mux accepts");
     expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it("removes a file already downloaded when the other download is refused", async () => {
+    mockFetchBuffer.mockImplementation(async (url: string) => {
+      if (url === FAKE_VIDEO_URL) throw new CallerUrlBlockedError();
+      return { buffer: Buffer.from("fake"), contentType: "audio/mpeg", finalUrl: url };
+    });
+
+    const result = await muxVideoWithAudio(FAKE_VIDEO_URL, FAKE_AUDIO_URL, "output.mp4", USER_ID);
+
+    expect(result.success).toBe(false);
+    const written = (mockFs.writeFileSync as jest.Mock).mock.calls.map((c: any[]) => c[0]);
+    expect(written).toHaveLength(1);
+    expect(mockFs.unlinkSync).toHaveBeenCalledWith(written[0]);
   });
 });
