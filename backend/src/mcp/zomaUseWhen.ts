@@ -98,7 +98,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   call_google_ads_reporting_api: 'asks how their Google Ads are doing, what they spent, which keywords work, or whether their Google search ads are actually running',
   // X (Twitter) Ads
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',
-  x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, or promote existing posts',
+  x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, promote existing posts, or upload an image or video and make an X ad post from it',
   // LinkedIn Ads
   linkedin_ads_read: 'asks about their LinkedIn ad campaigns, how they are performing, or how big a LinkedIn audience would be',
   linkedin_ads_write: 'wants to create, pause or turn on LinkedIn ad campaigns or ads, or change a LinkedIn campaign budget or bid',
