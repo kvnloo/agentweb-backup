@@ -93,6 +93,7 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
       args: { account_id: '123', toolName: 'evil' },
       sessionId: 's-1',
       userAgent: 'claude-agent/1.0',
+      onCaller: expect.any(Function), // ENG-3225: read-only (Databricks) callers get a read-only next step
     });
   });
 
