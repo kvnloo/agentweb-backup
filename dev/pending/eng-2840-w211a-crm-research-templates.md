@@ -39,7 +39,11 @@
     - A range longer than 100 years means every event.
     - Everything else is as before, so Emma's own tool behaves the same: every lead, every event, no single flight, no instruction cap.
       Numeric strings and fractions still work.
+    - Malformed values that used to give 200 with an odd range (a negative number, the string "0", `true`, `[30]`) now get 400. Emma's
+      schema asks for a number.
   - The CSV cache now includes the time range in its key, so a different range no longer silently reuses another range's events file.
+    The key also says whether limits applied, so a capped MCP export never answers Emma, and Emma's uncapped export never lets an MCP
+    call skip the lead cap.
   - `performDataAnalysis`, the deep research service and Emma's template save take optional bounds that only the new routes set. Emma's
     own calls are unchanged.
 - The MCP inventory goes from 156 to 160 tools.
@@ -52,7 +56,8 @@
   - The MCP limits were first shared with the portal route. That would have changed Emma's own tool (for example, an 8,000-lead list
     refused, or "last 2 years" refused), so they now apply only to the MCP route.
   - `ask_crm` needs `tools:execute`.
-  - The analysis has one deadline.
+  - The analysis has one deadline, with 30 s kept back for the analysis's own file reads and chart uploads.
+  - Delta review MUST-FIX: the file cache was shared by both paths. It is now keyed by whether limits applied.
   - Descriptions now say what the code does: the in-process cache, at most 200 leads per list for `ask_crm`, and that a report file may
     be saved after the deadline.
 - Proof:
