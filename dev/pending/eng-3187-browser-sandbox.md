@@ -10,7 +10,8 @@
 - **Network:** `PrivateNetwork`, so it has only its own loopback.
 - **Kernel limits:** no capabilities, `NoNewPrivileges`, `RestrictNamespaces`, native syscalls only, restricted address families.
 - **Resource limits:** `MemoryMax=1536M` (`OOMPolicy=continue`, so one tab running out of memory does not stop the whole browser), `TasksMax=512`, `RuntimeMaxSec=12h`, and `TimeoutStopSec=5s` with `KillMode=control-group`.
-- **Disk:** the work root is a 2 GiB tmpfs (its own mount unit), so a sandbox cannot fill the root volume.
+- **All sandboxes together:** they share `agentweb-browser.slice` (`MemoryMax=4G`, `TasksMax=2048`), so a few heavy sessions cannot push the backend into an out-of-memory kill.
+- **Disk:** the work root is a 2 GiB tmpfs (its own mount unit), so a sandbox cannot fill the root volume. The wrapper refuses to start if the work root is not mounted.
 - **Cleanup:** once the unit has stopped, the wrapper removes the session's folder as root, including anything the backend's user could not enter.
 
 **The way out.** Its only way out is `agentweb-browser-egress.service`, a small CONNECT/HTTP proxy on the Unix socket `/var/lib/agentweb-browser/egress/proxy.sock`. `launch.js` forwards the sandbox's own `127.0.0.1:3128` to it, and Playwright MCP gets `--proxy-server`.
@@ -53,7 +54,7 @@ The bundled real module passed its self-check in 0.6 s. With `PrivateNetwork` an
 **Not covered.**
 
 - Chrome still runs with `--no-sandbox` and site isolation off (the stealth settings); the systemd sandbox is the boundary.
-- All sandboxes share one proxy, whose connection cap is not per session, so one session could hold every slot.
+- All sandboxes share one proxy, whose connection cap is not per session, so one session could hold every slot. They also share the 2 GiB work tmpfs, so one or two sessions could fill it and make other sessions' screenshots and downloads fail until they end.
 - The proxy allows ports 80, 443, 8080 and 8443. prod-3's security group allows only port 80, and only from its load balancer, so the instance's own public address is not reachable on the backend's port 8080.
 - `http://neverssl.com` shows `ERR_BLOCKED_BY_CLIENT` with or without the sandbox (Playwright's behaviour).
 
