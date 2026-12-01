@@ -20,6 +20,18 @@ const DEPTH_DEGRADE: Record<string, string> = {
   detailed: 'overview',
 };
 
+// ENG-2840 (W2-11a): a caller that must answer by a fixed time (the MCP research-report route) passes a deadline. Emma never does,
+// and without one nothing in this service changes. With one, failures carry these fixed texts, never a provider's raw error.
+export const DEEP_RESEARCH_OUT_OF_TIME = 'Deep research did not finish within its time limit.';
+export const DEEP_RESEARCH_FAILED = 'Deep research failed.';
+// An attempt with less time than this is not started: Sonar deep research needs minutes, so a shorter one would only spend.
+const MIN_BUDGETED_ATTEMPT_MS = 60 * 1000;
+
+export interface DeepResearchBudget {
+  /** Epoch milliseconds by which every attempt (the first one and the cheaper retry) must have ended. */
+  deadlineAt: number;
+}
+
 interface DeepResearchResult {
   success: boolean;
   markdownContent?: string;
@@ -31,6 +43,8 @@ interface DeepResearchResult {
   // model/user should use `actualDepth`, not the originally requested depth.
   degradedFrom?: string;
   actualDepth?: string;
+  // Only with a budget: the deadline came before a report did.
+  outOfTime?: boolean;
 }
 
 interface DeepResearchParams {
@@ -148,7 +162,8 @@ export class DeepResearchService {
     }
   }
 
-  async performDeepResearch(params: DeepResearchParams): Promise<DeepResearchResult> {
+  async performDeepResearch(params: DeepResearchParams, budget?: DeepResearchBudget): Promise<DeepResearchResult> {
+    if (budget !== undefined) return this.performWithinBudget(params, budget.deadlineAt);
     const degradedDepth = params.depth ? DEPTH_DEGRADE[params.depth] : undefined;
     const primaryTimeoutMs = degradedDepth
       ? Math.max(MIN_PRIMARY_TIMEOUT_MS, DEEP_RESEARCH_TIMEOUT_MS - DEGRADE_RETRY_TIMEOUT_MS)
@@ -169,6 +184,61 @@ export class DeepResearchService {
     // Report the original attempt's failure -- it reflects what the caller
     // actually asked for; the retry was our own internal fallback.
     return primary.result;
+  }
+
+  /**
+   * ENG-2840 (W2-11a): the same two attempts, ended by `deadlineAt`. The split is the usual one inside what is left: the first attempt
+   * keeps back the retry's two minutes when there is a cheaper depth to retry at (and it would still get a useful attempt), and the
+   * retry starts only when at least a minute is left. Running out of time answers `DEEP_RESEARCH_OUT_OF_TIME`; any other failure
+   * answers `DEEP_RESEARCH_FAILED` (the raw error is only logged). An invalid deadline refuses rather than running unbounded.
+   */
+  private async performWithinBudget(params: DeepResearchParams, deadlineAt: number): Promise<DeepResearchResult> {
+    const outOfTime: DeepResearchResult = { success: false, error: DEEP_RESEARCH_OUT_OF_TIME, outOfTime: true };
+    if (typeof deadlineAt !== 'number' || !Number.isFinite(deadlineAt)) return outOfTime;
+    const degradedDepth = params.depth ? DEPTH_DEGRADE[params.depth] : undefined;
+    const left = deadlineAt - Date.now();
+    if (left < MIN_BUDGETED_ATTEMPT_MS) return outOfTime;
+    const usualPrimaryMs = degradedDepth
+      ? Math.max(MIN_PRIMARY_TIMEOUT_MS, DEEP_RESEARCH_TIMEOUT_MS - DEGRADE_RETRY_TIMEOUT_MS)
+      : DEEP_RESEARCH_TIMEOUT_MS;
+    const keptForRetryMs = degradedDepth && left - DEGRADE_RETRY_TIMEOUT_MS >= MIN_BUDGETED_ATTEMPT_MS ? DEGRADE_RETRY_TIMEOUT_MS : 0;
+    const primaryTimeoutMs = Math.min(usualPrimaryMs, left - keptForRetryMs);
+
+    const primary = await this.attemptBefore(params, primaryTimeoutMs, deadlineAt);
+    if (!primary) return outOfTime;
+    if (primary.result.success) return primary.result;
+    if (!primary.timedOut) return { success: false, error: DEEP_RESEARCH_FAILED };
+    if (!degradedDepth) return outOfTime;
+
+    const retryLeft = deadlineAt - Date.now();
+    if (retryLeft < MIN_BUDGETED_ATTEMPT_MS) return outOfTime;
+    console.warn(
+      `Deep research: budgeted primary attempt at depth "${params.depth}" timed out after ${primaryTimeoutMs}ms, retrying once at "${degradedDepth}" with ${Math.min(DEGRADE_RETRY_TIMEOUT_MS, retryLeft)}ms`,
+    );
+    const retry = await this.attemptBefore({ ...params, depth: degradedDepth }, Math.min(DEGRADE_RETRY_TIMEOUT_MS, retryLeft), deadlineAt);
+    if (retry?.result.success) return { ...retry.result, degradedFrom: params.depth, actualDepth: degradedDepth };
+    return outOfTime;
+  }
+
+  /**
+   * One attempt that also ends at the deadline. Its own `timeoutMs` (never past the deadline) bounds one request, but the gateway retries
+   * a transient failure once with a fresh timeout, so that alone could run past it. A request still running at the deadline cannot be
+   * cancelled from here: it ends by its own timeout and its answer is dropped (null).
+   */
+  private async attemptBefore(
+    params: DeepResearchParams,
+    timeoutMs: number,
+    deadlineAt: number,
+  ): Promise<{ result: DeepResearchResult; timedOut: boolean } | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), Math.max(0, deadlineAt - Date.now()));
+    });
+    try {
+      return await Promise.race([this.attempt(params, timeoutMs), late]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async isAvailable(): Promise<boolean> {

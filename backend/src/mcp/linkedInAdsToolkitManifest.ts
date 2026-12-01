@@ -26,6 +26,7 @@
 import * as linkedInAdsService from '../services/linkedInAdsService';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
+import { withUseWhen } from './zomaUseWhen';
 import {
   callLinkedIn, classifyLinkedInFailure, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
   type LinkedInCallResult,
@@ -83,7 +84,7 @@ const TARGETING_CLAUSE = {
 };
 
 const READ_PROPERTIES: Record<string, any> = {
-  action: { type: 'string', enum: [...LINKEDIN_ADS_READ_ACTIONS] },
+  action: { type: 'string', enum: [...LINKEDIN_ADS_READ_ACTIONS], description: 'What to read. The tool description lists the inputs each action takes.' },
   account_id: ACCOUNT_ID,
   status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
   campaign_group_id: { type: 'string', description: 'LIST_CAMPAIGNS: only the campaigns of this campaign group (numeric id or urn:li:sponsoredCampaignGroup:...).' },
@@ -105,8 +106,8 @@ const READ_PROPERTIES: Record<string, any> = {
 };
 
 const WRITE_PROPERTIES: Record<string, any> = {
-  entity_type: { type: 'string', enum: Object.keys(LINKEDIN_ADS_WRITES) },
-  action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'] },
+  entity_type: { type: 'string', enum: Object.keys(LINKEDIN_ADS_WRITES), description: 'What the write changes: CAMPAIGN_GROUP, CAMPAIGN or CREATIVE.' },
+  action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). CREATIVE has no UPDATE.' },
   account_id: ACCOUNT_ID,
   campaign_group_id: { type: 'string', description: 'CAMPAIGN_GROUP UPDATE / PAUSE / ACTIVATE: the group. CAMPAIGN CREATE (required): the group the campaign belongs to. Numeric id or urn:li:sponsoredCampaignGroup:...' },
   campaign_id: { type: 'string', description: 'CAMPAIGN UPDATE / PAUSE / ACTIVATE: the campaign. CREATIVE CREATE (required): the campaign the creative belongs to. Numeric id or urn:li:sponsoredCampaign:...' },
@@ -189,8 +190,8 @@ export function getLinkedInAdsToolkitManifest(writes: boolean = linkedInAdsWrite
       additionalProperties: false,
     },
   };
-  if (!writes) return [read];
-  return [
+  if (!writes) return withUseWhen([read]);
+  return withUseWhen([
     read,
     {
       name: LINKEDIN_ADS_WRITE_TOOL,
@@ -214,7 +215,7 @@ export function getLinkedInAdsToolkitManifest(writes: boolean = linkedInAdsWrite
         additionalProperties: false,
       },
     },
-  ];
+  ]);
 }
 
 // ── Reads ──────────────────────────────────────────────────────────────────────

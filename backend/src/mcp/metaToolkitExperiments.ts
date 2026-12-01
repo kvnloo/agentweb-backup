@@ -28,8 +28,18 @@ export const EXPERIMENT_READ_DEFINITIONS = names.map((name) => ({
     properties: {
       account_id: { type: 'string', description: 'Connected Meta ad account; optional when exactly one is connected.' },
       ...(name === 'ads_experiment_list_tests'
-        ? { limit: { type: 'integer', minimum: 1, maximum: 100 }, after: { type: 'string' } }
-        : { study_id: { type: 'string', pattern: '^[0-9]+$' } }),
+        ? {
+          limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Results per page, 1 to 100. Defaults to 100.' },
+          after: { type: 'string', description: 'Paging cursor: paging.cursors.after from the previous page. Omit for the first page.' },
+        }
+        : {
+          study_id: {
+            type: 'string', pattern: '^[0-9]+$',
+            description: name === 'ads_experiment_lift_get_test'
+              ? 'Conversion lift study ID (digits only), from ads_experiment_list_tests. A/B split tests use ads_experiment_abtest_get_test.'
+              : 'A/B split test ID (digits only), from ads_experiment_list_tests. Lift studies use ads_experiment_lift_get_test.',
+          },
+        }),
     },
     ...(name === 'ads_experiment_list_tests' ? {} : { required: ['study_id'] }),
     additionalProperties: false,

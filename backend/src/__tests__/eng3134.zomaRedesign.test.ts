@@ -114,7 +114,7 @@ describe('ENG-3134 first connect: welcome -> one question -> Meta connect -> doc
     const res = await rpc('initialize', { protocolVersion: '2025-06-18' }).expect(200);
     expect(res.body.result.instructions.startsWith(WELCOME)).toBe(true);
     expect(res.body.result.instructions).toContain('How familiar are you with ads?');
-    expect(res.body.result.serverInfo.title).toBe('Zoma');
+    expect(res.body.result.serverInfo.title).toBe('ZomaMCP by AgentWeb');
   });
 
   it('runs the whole journey on Zoma surfaces, never the Emma app', async () => {
