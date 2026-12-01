@@ -260,7 +260,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
 
   try {
     switch (method) {
-      case 'initialize':
+      case 'initialize': {
         // MCP authorization: the protected resource answers an unauthenticated initialize with
         // 401 + an RFC 9728 challenge, which is what makes Claude Code / Codex open the browser
         // OAuth login. Serving initialize anonymously left clients "connected" with no tools.
@@ -274,6 +274,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
           serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP by AgentWeb', version: '1.0.0' },
           instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
         });
+      }
       case 'ping':
         return rpcResult(res, id, {});
       case 'tools/list': {

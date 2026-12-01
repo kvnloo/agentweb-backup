@@ -47,8 +47,18 @@ const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|s
 const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
 
+const READ_ONLY_REFUSAL_NEXT = 'Use a read tool here (e.g. zoma_ads_report), or make this change from Claude, ChatGPT, Codex or Cursor.';
+/** META_FIX_NEXT for a read-only caller: correct and retry the read, never "preview" it (ENG-3225). */
+const META_FIX_READ_NEXT =
+  "Meta rejected a value in this request; the setup is not the problem. Read Meta's error_user_title / error_user_msg and the code / subcode in the error above, " +
+  'correct the field they name (ads_get_errors explains a code), then retry the corrected read. Do not retry it unchanged.';
+
 /** Next step after a refused / failed call, from its message. */
-export function zomaErrorNextStep(message: string): string {
+export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
+  // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
+  // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
+  // the read-only step.
+  if (options.readOnly && /read-only|preview_token|PREVIEW|confirm/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (/Multiple LinkedIn Ads accounts/i.test(message)) {
     return 'Ask the user which LinkedIn ad account to use, then retry with account_id set to it.';
   }
@@ -74,10 +84,10 @@ export function zomaErrorNextStep(message: string): string {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }
   if (/payment method/i.test(message)) return 'Call zoma_status for the link to add a payment method (nothing is charged), then retry.';
-  if (/read-only/i.test(message)) return 'Use a read tool here (e.g. zoma_ads_report), or make this change from Claude, ChatGPT, Codex or Cursor.';
+  if (/read-only/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
-    if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
+    if (!META_PERMISSION_ERROR.test(message)) return options.readOnly ? META_FIX_READ_NEXT : META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
   }
   if (SETUP_FAILURE.test(message)) return SETUP_NEXT;
@@ -107,7 +117,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (result.ads_experience === 'not_interested' || result.summary === ZOMA_NOT_INTERESTED_MESSAGE) return null;
     if (toolName === 'zoma_status') return null; // its summary/next_step is the setup order
     if (typeof result.next_step === 'string' && result.next_step) return null;
-    if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''));
+    if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
     }
