@@ -13,7 +13,8 @@ const LEAD_STANDARD_FIELDS = STANDARD_FIELDS.filter(
  * a lead-sourced standard field, or any customFields.* path. Sender vars and
  * arbitrary unknown tokens return false.
  */
-export function isSupportedVariable(varName: string): boolean {
+export function isSupportedVariable(rawVarName: string): boolean {
+  const varName = canonicalVariableName(rawVarName);
   if (varName.startsWith('customFields.')) return true;
   return LEAD_STANDARD_FIELDS.includes(varName);
 }
@@ -101,18 +102,54 @@ export function extractVariables(template: string): string[] {
   const regex = /\{\{([^}]+)\}\}/g;
   let match;
   while ((match = regex.exec(template)) !== null) {
-    const varName = match[1].trim();
+    const varName = canonicalVariableName(match[1]);
     // Skip special non-lead variables (both naming conventions)
-    if (varName === 'unsubscribeUrl' || varName === 'unsubscribe_url') continue;
+    if (varName === 'unsubscribeUrl') continue;
     vars.add(varName);
   }
   return Array.from(vars);
 }
 
+// Standard fields keyed by their "loose" form (lowercase, no spaces/underscores/hyphens), plus
+// the common alternate spellings people type. Lets {{firstname}}, {{first_name}},
+// {{First Name}}, {{FIRST-NAME}} and {{ firstName }} all resolve to the same lead field.
+const LOOSE_VARIABLE_KEYS: Record<string, string> = {
+  firstname: 'firstName',
+  fname: 'firstName',
+  lastname: 'lastName',
+  lname: 'lastName',
+  surname: 'lastName',
+  email: 'email',
+  emailaddress: 'email',
+  company: 'company',
+  companyname: 'company',
+  title: 'title',
+  jobtitle: 'title',
+  sendername: 'senderName',
+  senderemail: 'senderEmail',
+  unsubscribeurl: 'unsubscribeUrl',
+};
+
+const looseKey = (name: string) => name.toLowerCase().replace(/[\s_-]+/g, '');
+
+/**
+ * Map whatever the user typed between {{ }} to the canonical variable name.
+ * Standard fields and their common spellings are matched case-, space-, underscore- and
+ * hyphen-insensitively; customFields.* paths keep their field name (trimmed); anything else is
+ * returned trimmed and unchanged.
+ */
+export function canonicalVariableName(raw: string): string {
+  const name = String(raw ?? '').trim();
+  const cf = name.match(/^customfields\s*\.\s*(.+)$/i);
+  if (cf) return `customFields.${cf[1].trim()}`;
+  return LOOSE_VARIABLE_KEYS[looseKey(name)] ?? name;
+}
+
 /**
  * Check whether a lead has a non-empty value for a given variable name.
  */
-export function leadHasVariable(lead: Record<string, any>, varName: string): boolean {
+export function leadHasVariable(lead: Record<string, any>, rawVarName: string): boolean {
+  const varName = canonicalVariableName(rawVarName);
   if (varName.startsWith('customFields.')) {
     const fieldName = varName.slice('customFields.'.length);
     const customFields = lead.customFields;
@@ -266,17 +303,6 @@ export function checkEmailFormat(html: string): EmailFormatWarning[] {
   return warnings;
 }
 
-// Map spaced/alternate variable names that users commonly type to their camelCase keys.
-// e.g. "first name" → "firstName"
-const VARIABLE_ALIASES: Record<string, string> = {
-  'first name': 'firstName',
-  'last name': 'lastName',
-  'First Name': 'firstName',
-  'Last Name': 'lastName',
-  'First name': 'firstName',
-  'Last name': 'lastName',
-};
-
 /**
  * Injects <meta name="color-scheme" content="light"> into the <head> if not already present.
  * Opts the email out of dark-mode inversion in Apple Mail / iOS Mail.
@@ -300,29 +326,22 @@ export function injectColorSchemeMeta(html: string): string {
 export function substituteVariables(template: string, lead: Record<string, any>): string {
   if (!template) return template;
 
-  let result = template;
-
-  // Replace standard fields: {{firstName}}, {{lastName}}, etc.
-  for (const field of STANDARD_FIELDS) {
-    const regex = new RegExp(`\\{\\{${field}\\}\\}`, 'g');
-    result = result.replace(regex, lead[field] != null ? String(lead[field]) : '');
-  }
-
-  // Replace aliased field names: {{first name}}, {{last name}}, etc.
-  for (const [alias, canonical] of Object.entries(VARIABLE_ALIASES)) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`\\{\\{${escaped}\\}\\}`, 'g');
-    result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
-  }
-
-  // Replace custom fields: {{customFields.xxx}}
-  result = result.replace(/\{\{customFields\.([^}]+)\}\}/g, (_match, fieldName) => {
-    const customFields = lead.customFields;
-    if (customFields && typeof customFields === 'object' && fieldName in customFields) {
-      return String(customFields[fieldName]);
+  return template.replace(/\{\{([^}]+)\}\}/g, (match, raw) => {
+    const name = canonicalVariableName(raw);
+    // Unsubscribe links are injected later by injectUnsubscribeUrl.
+    if (name === 'unsubscribeUrl') return match;
+    if (name.startsWith('customFields.')) {
+      const fieldName = name.slice('customFields.'.length);
+      const customFields = lead.customFields;
+      if (customFields && typeof customFields === 'object' && fieldName in customFields) {
+        return String(customFields[fieldName]);
+      }
+      return '';
     }
-    return '';
+    if ((STANDARD_FIELDS as readonly string[]).includes(name)) {
+      return lead[name] != null ? String(lead[name]) : '';
+    }
+    // Unknown tokens are left exactly as written (unchanged behaviour).
+    return match;
   });
-
-  return result;
 }
