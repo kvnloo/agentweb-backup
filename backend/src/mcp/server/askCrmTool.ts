@@ -9,7 +9,9 @@
  * Same pattern as the other wave-2 tools: arguments checked by name and by value (the route's checks, `checkAskCrmArgs`), then the
  * portal's own `/api/emma/ask-crm` as the key's own user (the route runs Emma's tool with `{ userId }` only); a 4xx passes through; a 5xx
  * or no answer is a fixed text; the answer is built from fixed fields. Bounds: one call at a time per caller, a few per process, a number
- * an hour per caller (CallGuard), because each call can read hundreds of rows across three tables.
+ * an hour per caller (CallGuard), because each call can read hundreds of rows across three tables, and Emma's list loader
+ * (`getLeadListsForUser`) queries AW-LeadLists once per org member (a table with 5 read units): the guard keeps that to 8 calls at once
+ * per process and 60 an hour per caller.
  *
  * Read-only: nothing on the path writes (Emma's tool, the lead loader and the scoring only read; the metered route records only the
  * monthly usage admission, as every metered read does). Lead fields are third-party content, so the answer is not an own-content tool.
