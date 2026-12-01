@@ -202,7 +202,8 @@ describe('Interactive Share Public Endpoint Tests', () => {
         .get(`/api/tasks/${taskId}/executions/${executionId}/public?sessionId=${sessionId}`);
 
       expect(response.status).toBe(404);
-      expect(response.body.message).toBe('Execution not found for this task');
+      // ENG-2840: the same answer as a missing execution, so the response does not tell whether the id exists.
+      expect(response.body.message).toBe('Execution not found');
     });
 
     it('should return task execution data for view-only share', async () => {
