@@ -565,7 +565,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, false);
     let result;
     try {
-      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, { userId: caller.userId });
+      // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).
+      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
+        userId: caller.userId,
+        ...(caller.databricksOrigin ? { readOnly: true } : {}),
+      });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
