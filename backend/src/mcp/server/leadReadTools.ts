@@ -23,8 +23,10 @@
  *
  * Not offered, on purpose (W2-5a design, brain `eng-2840-w25a-lead-reads-design-2026-11-25.md`): `get_hot_leads`,
  * `get_leads_needing_followup`, `get_lead_conversation_statuses` (each reloads the whole email history of the account's domain per call),
- * `analyze_crm_data` and `ask_crm` (they spend the platform's model key), `log_contact_event` (it writes to a global table keyed by an email
- * taken from the argument, with no ownership check).
+ * `log_contact_event` (it writes to a global table keyed by an email taken from the argument, with no ownership check). `ask_crm` and
+ * `analyze_crm_data` are offered by W2-11a, each with its own route and bounds (askCrmTool.ts, crmAnalysisTool.ts). The W2-5a reason for
+ * leaving `ask_crm` out was wrong: it makes no model call (fixed rules over database reads, services/askCrmService.ts); `analyze_crm_data`
+ * does spend the platform's Gemini key.
  *
  * No stale-list search. Emma's `get_lead_details` looks for a lead that is not in `list_id` in the caller's other accessible lists (ENG-969).
  * That costs one AW-LeadLists query per organization member plus batched lead reads for every unknown lead id, and AW-LeadLists is provisioned

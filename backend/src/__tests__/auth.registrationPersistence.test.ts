@@ -72,7 +72,7 @@ jest.mock('jsonwebtoken', () => ({
   sign: (...args: unknown[]) => mockJwtSign(...args),
 }));
 
-import { register, googleCallback } from '../controllers/auth';
+import { register, googleCallback, EXPIRED_SIGNUP_LINK_MESSAGE } from '../controllers/auth';
 
 const app = express();
 app.use(express.json());
@@ -301,6 +301,172 @@ describe('ENG-3124 Zoma signup is separate from Emma signup', () => {
     ['a tampered intent', { signupIntent: '9999999999.forged' }],
   ])('email signup with a personal email and %s is rejected', async (_label, extra) => {
     const r = await request(app).post('/register').send({ email: gmail, password: 'ValidPass123!', ...extra });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('personal_email_not_allowed');
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-2781 Databricks-origin signup skips the Zoma seat cap', () => {
+  const { mintZomaSignupIntent, encodeGoogleOAuthState } = require('../services/zomaSignupIntent');
+  const gmail = 'buyer@gmail.com';
+  // Seats are full: only a signup flagged Databricks-origin gets through.
+  const capFull = (_email: string, _deps?: unknown, origin?: { databricks?: boolean }) => Promise.resolve(origin?.databricks ? 'approved' : 'waitlisted');
+  const emailSignup = (extra: Record<string, unknown>) => request(app).post('/register').send({ email: gmail, password: 'ValidPass123!', signupSource: 'mcp', ...extra });
+  const google = (state: string) => {
+    const done = jest.fn();
+    return googleCallback({ query: { state } } as any, '', '', { id: 'g-1', emails: [{ value: gmail }] } as any, done).then(() => done);
+  };
+  beforeEach(() => {
+    process.env.ZOMA_WAITLIST_ENABLED = 'true';
+    process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED = 'true';
+    mockAdmitZoma.mockImplementation(capFull);
+  });
+  afterEach(() => { delete process.env.ZOMA_WAITLIST_ENABLED; delete process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED; });
+
+  it('launch flag off: a .db intent is refused as an expired link for a personal email, and the same email with a plain intent still registers', async () => {
+    const dbIntent = mintZomaSignupIntent({ databricks: true }); // minted while the flag was on
+    delete process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED;
+    const refused = await emailSignup({ signupIntent: dbIntent });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({ code: 'invalid_signup_intent', message: EXPIRED_SIGNUP_LINK_MESSAGE });
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+    expect(mockCreateUser).not.toHaveBeenCalled();
+    mockAdmitZoma.mockResolvedValue('approved');
+    const ok = await emailSignup({ signupIntent: mintZomaSignupIntent() });
+    expect(ok.status).toBe(201);
+    expect(mockAdmitZoma.mock.calls).toEqual([[gmail]]);
+    expect(mockCreateUser).toHaveBeenCalled();
+  });
+
+  it('email signup with a Databricks-marked intent is admitted with the Databricks origin when seats are full', async () => {
+    const r = await emailSignup({ signupIntent: mintZomaSignupIntent({ databricks: true }) });
+    expect(r.status).toBe(201);
+    expect(mockAdmitZoma).toHaveBeenCalledWith(gmail, undefined, { databricks: true });
+    expect(mockCreateUser).toHaveBeenCalled();
+  });
+
+  it('email signup with an ordinary intent is still waitlisted, and is admitted by email alone', async () => {
+    const r = await emailSignup({ signupIntent: mintZomaSignupIntent() });
+    expect(r.status).toBe(202);
+    expect(r.body).toEqual({ code: 'waitlisted', status: 'waitlisted', message: expect.any(String) });
+    expect(mockAdmitZoma.mock.calls).toEqual([[gmail]]);
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+
+  it('a body that merely says it is Databricks does not exempt the signup', async () => {
+    const claims = { clientName: 'Databricks', client_name: 'Databricks', databricks: true, origin: { databricks: true }, signupProduct: 'zoma' };
+    const r = await request(app).post('/register').send({ email: 'ghost@unresolvable.test', password: 'ValidPass123!', ...claims });
+    expect(r.status).toBe(202);
+    expect(mockAdmitZoma.mock.calls).toEqual([['ghost@unresolvable.test']]);
+  });
+
+  it('a Databricks marker bolted onto an ordinary intent is rejected by the invalid-intent guard, before admission', async () => {
+    const [expiry, mac] = mintZomaSignupIntent().split('.');
+    const r = await request(app).post('/register').send({ email: 'ghost@unresolvable.test', password: 'ValidPass123!', signupSource: 'mcp', signupIntent: `${expiry}.db.${mac}` });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('invalid_signup_intent');
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+
+  it('is dark: with the gate off, a Databricks intent never consults admission', async () => {
+    delete process.env.ZOMA_WAITLIST_ENABLED;
+    const r = await emailSignup({ signupIntent: mintZomaSignupIntent({ databricks: true }) });
+    expect(r.status).toBe(201);
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+  });
+
+  it('Google sign-in with a Databricks-marked state is admitted with the Databricks origin when seats are full', async () => {
+    const done = await google(encodeGoogleOAuthState('customer', mintZomaSignupIntent({ databricks: true })));
+    expect(mockAdmitZoma).toHaveBeenCalledWith(gmail, undefined, { databricks: true });
+    expect(done).toHaveBeenCalledWith(null, expect.objectContaining({ userId: 'persisted-user' }));
+  });
+
+  it('Google sign-in with an ordinary Zoma state is still waitlisted, admitted by email alone', async () => {
+    const done = await google(encodeGoogleOAuthState('customer', mintZomaSignupIntent()));
+    expect(mockAdmitZoma.mock.calls).toEqual([[gmail]]);
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({ code: 'waitlisted' }), null);
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+
+  it('Google sign-in with a forged Databricks marker gets neither the exemption nor a personal-email account', async () => {
+    const [expiry, mac] = mintZomaSignupIntent().split('.');
+    const done = await google(`customer~${expiry}.db.${mac}`);
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({ code: 'personal_email_not_allowed' }), null);
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+
+  it('is dark for Google too: with the gate off, a Databricks state never consults admission', async () => {
+    delete process.env.ZOMA_WAITLIST_ENABLED;
+    const done = await google(encodeGoogleOAuthState('customer', mintZomaSignupIntent({ databricks: true })));
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledWith(null, expect.objectContaining({ userId: 'persisted-user' }));
+  });
+});
+
+describe('ENG-3226 an expired sign-up link says to restart from the app', () => {
+  const { mintZomaSignupIntent } = require('../services/zomaSignupIntent');
+  const gmail = 'buyer@gmail.com';
+  const company = 'ghost@unresolvable.test';
+  const realNow = Date.now;
+  /** An intent minted an hour and a second ago: past its one-hour life. */
+  const expired = (opts?: { databricks?: boolean }) => {
+    const minted = realNow.call(Date) - 3601_000;
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(minted);
+    try { return mintZomaSignupIntent(opts); } finally { spy.mockRestore(); }
+  };
+  const signup = (email: string, signupIntent: string) =>
+    request(app).post('/register').send({ email, password: 'ValidPass123!', signupSource: 'mcp', signupIntent });
+  beforeEach(() => {
+    process.env.ZOMA_WAITLIST_ENABLED = 'true';
+    process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED = 'true';
+    mockAdmitZoma.mockResolvedValue('approved');
+  });
+  afterEach(() => { delete process.env.ZOMA_WAITLIST_ENABLED; delete process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED; });
+
+  it.each([
+    ['a company email, ordinary link', company, {}],
+    ['a company email, Databricks link', company, { databricks: true }],
+    ['a personal email, ordinary link', gmail, {}],
+    ['a personal email, Databricks link', gmail, { databricks: true }],
+  ])('%s: refused with the restart message, before any lookup, seat or account', async (_label, email, opts) => {
+    const r = await signup(email, expired(opts));
+    expect(r.status).toBe(400);
+    expect(r.body).toEqual({ code: 'invalid_signup_intent', message: EXPIRED_SIGNUP_LINK_MESSAGE });
+    expect(mockGetUserByEmail).not.toHaveBeenCalled();
+    expect(mockAdmitZoma).not.toHaveBeenCalled();
+    expect(mockCreateUser).not.toHaveBeenCalled();
+  });
+
+  it('the same email with a fresh link registers', async () => {
+    const r = await signup(gmail, mintZomaSignupIntent({ databricks: true }));
+    expect(r.status).toBe(201);
+    expect(mockCreateUser).toHaveBeenCalled();
+  });
+
+  it('a link that expires during the user lookup is still a Zoma signup: seats full means waitlisted, no account', async () => {
+    mockAdmitZoma.mockResolvedValue('waitlisted');
+    const intent = mintZomaSignupIntent();
+    let clock: jest.SpyInstance | undefined;
+    mockGetUserByEmail.mockImplementation(async () => {
+      const later = realNow.call(Date) + 3601_000; // the link is now an hour and a second old
+      clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+      return null;
+    });
+    try {
+      const r = await signup(gmail, intent);
+      expect(r.status).toBe(202);
+      expect(r.body).toMatchObject({ code: 'waitlisted' });
+      expect(mockAdmitZoma.mock.calls).toEqual([[gmail]]);
+      expect(mockCreateUser).not.toHaveBeenCalled();
+    } finally { clock?.mockRestore(); }
+  });
+
+  it('is dark: with the gate off, an expired link with a personal email still gets the company-email refusal', async () => {
+    delete process.env.ZOMA_WAITLIST_ENABLED;
+    const r = await signup(gmail, expired());
     expect(r.status).toBe(400);
     expect(r.body.code).toBe('personal_email_not_allowed');
     expect(mockCreateUser).not.toHaveBeenCalled();
