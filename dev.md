@@ -1,3 +1,278 @@
+## ENG-3228: ASG termination guard no longer disables itself on a transient IMDS 404 (2026-12-01)
+
+- **Problem:** `asgLifecycleGuard` stopped for good on the first 404 from `autoscaling/target-lifecycle-state`. On prod-3, instances that had read their state normally for hours hit a 404 about 2 minutes after EB began tearing down an immutable deploy's temporary ASG. `i-0ee492fd3ec111c40` logged it at 04:23:35Z (EB teardown started 04:21:30Z) and `i-039a1dfff6a5ed9e0` at 23:17:24Z on Nov 30 (teardown 23:15:31Z), with no process restart. `i-078ccde3d415a5b77` did not hit it and drained correctly.
+- **Effect:** when those instances were later replaced, nothing drained them or completed `agentweb-drain-before-terminate`. Removal waited out the 600s ALB deregistration plus the full 900s hook timeout: 26 minutes on the 2026-12-01 env update (05:42 → 06:08Z). The old instance ran scheduled jobs until 06:04Z and was shut down mid-flight, which is the ENG-764 failure mode.
+- **Fix:** after a successful read, a 404 is transient: the guard keeps polling, warns once per episode, and resets the Terminated confirmation count. With no successful read since boot, after `OFF_ASG_READS_REQUIRED` (12, ~60s) unavailable reads it slows to one read a minute (`SLOW_POLL_EVERY_TICKS`) instead of stopping, so a process that restarts during a 404 window still recovers. An empty 200 body no longer counts as being in an ASG.
+- **Not proven:** that the temporary-ASG teardown causes the 404. The timing matches on both affected instances.
+- **Check after deploy:** the old instance must log `drained — lifecycle action completed` and EB's "Removed instance" must follow "Terminating old instances" by about 10 min, not 25. If the 404 lasts until termination, the guard cannot see `Terminated` and removal still takes the full hook time.
+
+## ENG-3226: An expired Zoma sign-up link says to restart from the app (2026-12-01)
+
+- A Zoma sign-up link (the signed `mcp_signup_intent` that `/oauth/authorize` mints) lives one hour.
+  Found live on prod in the Databricks fresh-consumer test: a sign-up submitted 72 minutes after the
+  link was minted got `invalid_signup_intent` with "Please try again later." Retrying cannot work,
+  because the page keeps the same expired link; the person has to restart the connection from the
+  app (Databricks, Claude, ChatGPT...), which mints a new one.
+- `register` now refuses an expired or invalid intent first, with "This sign-up link has expired.
+  Go back to the app you were connecting and start the connection again." The check moved above the
+  company-email check, so a personal email with an expired link no longer gets "Please use a company
+  email address", and above the existing-user lookup. Same code (`invalid_signup_intent`), same 400,
+  same `zomaAdmissionEnabled()` gate: with admission off nothing changes.
+- The intent is now read once at the top of `register`, and every later check reuses that result.
+  Moving the refusal above the user lookup had opened a race (found by independent review, reproduced
+  in jest): an intent valid at the first checks that expired during the lookup made the admission
+  check see "not a Zoma sign-up", so a personal-email sign-up with seats full got an account (201)
+  instead of the waitlist (202). Reading once closes that; a jest case expires the link inside the lookup.
+- An existing user with an expired link is now told to restart from the app, then gets "User already
+  exists" on the fresh link (before, they got "User already exists" straight away).
+- Not changed: the Google path. An expired intent in Google's `state` still parses as a non-Zoma
+  signup (`parseGoogleOAuthState`), so a personal Google account gets the company-email refusal.
+
+## ENG-3225: Zoma on Databricks is never offered a change (2026-12-01)
+
+- Zoma is read-only for Databricks-origin OAuth clients (ENG-2747), but its `initialize` instructions and the "Next step:" line on every tool result still offered "a change — every change is previewed before it runs". On Manan's 2026-11-27 install test the model then offered to activate, re-budget and delete campaigns over the Databricks connection, which the gateway refuses.
+- `handleMetaToolkitCall` now takes an optional `onCaller` callback, called once after authentication, so the route learns `databricksOrigin` without authenticating twice (authentication also spends the per-credential rate limit).
+- For a Databricks caller, `zomaNextStep(..., { readOnly: true })` drops the change offer and says Zoma is read-only here; `zomaMcpInstructions(google, linkedin, true)` describes reporting only and says changes need Zoma connected from Claude, ChatGPT, Codex or Cursor. Every other caller gets byte-identical text.
+- Failed calls too: `zomaErrorNextStep(message, { readOnly: true })` never tells a Databricks caller to preview or confirm. A write action sent to `meta_ads_read` (its refusal lists PREVIEW among the read actions), a stray `preview_token` or a read-only refusal get "Use a read tool here ..."; a Meta validation error on a read says "retry the corrected read". Setup and account-choice steps are unchanged.
+- `zoma_status` for a Databricks caller (Opslane P1): `getZomaReadiness(..., { readOnly: true })` reports every `writes_enabled` as false, skips the payment-method step, the Facebook Page blocker and the plan line (they only matter for changes, and no payment, Page or checkout link is minted), and the summary says "This connection is read-only ...". `read_only: true` marks the result. Other callers are unchanged.
+- Not changed: tool lists (already filtered by `databricksToolView`).
+
+## ENG-3187: the agent's browser server runs in a sandbox of its own (phase B) (2026-12-01)
+
+**Why.** Phase A (#4246, #4251) took the backend's environment and working folder away from the Playwright MCP browser server, but the server still ran as the backend's OS user on the backend's network. Code that escapes `browser_run_code`'s Node `vm` could read `/proc/<backend pid>/environ`, call the backend on loopback and get a cloud metadata token. The browser has been switched off for the agent in production since 2026-11-26 (Harsha's decision: `excludeFromAgent` on `playwright` in AW-Settings `mcp_servers`) until this was closed.
+
+**What runs now.** The backend starts the browser server through `sudo /usr/local/sbin/agentweb-browser-run`, the only thing `webapp` may run as root (no PAM session). The wrapper fixes its own `PATH` and starts the server under `systemd-run` with:
+
+- **Identity:** `DynamicUser` (a new throwaway uid each time, in the shared group `agentweb-browser`).
+- **Processes and system:** `ProtectProc=invisible`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateIPC`, and a `/dev/shm` tmpfs of its own.
+- **Files it can see:** of the work root, only its own folder (`TemporaryFileSystem` plus `BindPaths`). `/run` is an empty tmpfs, so there are no systemd transient unit files, no D-Bus, and no journal or syslog. `InaccessiblePaths` covers `/opt/elasticbeanstalk`, `/var/log`, `/var/lib/cfn-init`, `/etc/cfn`, `/var/app/staging` and `/etc/sudoers.d`.
+- **Network:** `PrivateNetwork`, so it has only its own loopback.
+- **Kernel limits:** no capabilities, `NoNewPrivileges`, `RestrictNamespaces`, native syscalls only, restricted address families.
+- **Resource limits:** `MemoryMax=1536M` (`OOMPolicy=continue`, so one tab running out of memory does not stop the whole browser), `TasksMax=512`, `RuntimeMaxSec=12h`, and `TimeoutStopSec=5s` with `KillMode=control-group`.
+- **All sandboxes together:** they share `agentweb-browser.slice` (`MemoryMax=4G`, `TasksMax=2048`), so a few heavy sessions cannot push the backend into an out-of-memory kill.
+- **Disk:** the work root is a 2 GiB tmpfs (its own mount unit), so a sandbox cannot fill the root volume. The wrapper refuses to start if the work root is not mounted.
+- **Cleanup:** once the unit has stopped, the wrapper removes the session's folder as root, including anything the backend's user could not enter.
+
+**The way out.** Its only way out is `agentweb-browser-egress.service`, a small CONNECT/HTTP proxy on the Unix socket `/var/lib/agentweb-browser/egress/proxy.sock`. `launch.js` forwards the sandbox's own `127.0.0.1:3128` to it, and Playwright MCP gets `--proxy-server`.
+
+The proxy runs as the static user `agentweb-egress`, which owns that folder (mode 0750, group `agentweb-browser`). Sandboxes can use the socket but cannot replace it. The folder is not a systemd `RuntimeDirectory`: one of those is recreated on every proxy restart and would strand running sandboxes on the deleted copy. The proxy:
+
+- reaches only public IPv4 addresses on web ports (80, 443, 8080, 8443), and refuses IPv6 entirely along with this host's own addresses;
+- resolves every name itself and refuses if any answer is not allowed, then connects to the address it checked;
+- survives hostile responses, with idle timeouts and a connection cap;
+- uses a fresh upstream connection per plain-http request;
+- passes the tail of a response before closing;
+- exits if it cannot listen.
+
+Its own unit repeats the rule in the kernel (`IPAddressDeny` of the private, loopback and link-local IPv4 ranges and all of IPv6; DNS to the resolver is allowed). The proxy uses the instance's network identity, as the browser always did: anything that trusts the instance's public or NAT address also trusts the browser.
+
+**Install.** All of this lives in `backend/.platform/agentweb-browser/` and is installed by `.platform/hooks/predeploy/50_agentweb_browser_sandbox.sh` on every application deploy (prod-3 deploys are immutable, so that means every fresh instance). The hook stops at the first failed step and never fails the deploy. Its line, `agentweb-browser-sandbox: installed` or `NOT installed …`, is in `/var/log/eb-hooks.log`. The backend side is `backend/src/mcp/client/browserSandbox.ts`. Sandbox folders are removed with GNU `rm -rf --one-file-system`, which does not follow links the sandbox may plant (`fs.rmSync` walks by path).
+
+**Fail-closed.** Anywhere `NODE_ENV` is not `development` or `test`, a browser server starts only inside the sandbox, and only after the sandbox's self-check passed. That includes Elastic Beanstalk, where `NODE_ENV` is unset, and a local `npm run dev` without `NODE_ENV=development`. This is checked both when the launch is decided and in `createStdioTransport` itself, on the resolved command line, recognising the server by package or bin name.
+
+The self-check runs `probe.js` in the same sandbox, and from the backend's side also checks that the work root is a size-capped tmpfs. It runs once at start-up and again on the next launch if a failure is more than a minute old. It logs one of:
+
+- `MCP: browser sandbox self-check PASS in 0.6s (public page through the egress proxy: 200)`;
+- a warning, when the sandbox holds but a public page did not load;
+- `… FAIL …: <what failed>`.
+
+**Proven on an AL2023 host** (the test instance, 2026-12-01; systemd 252 like prod-3), with real Chrome 158 and @playwright/mcp 0.0.70 driven through the wrapper as `webapp`. From inside `browser_run_code`, via the `vm` escape:
+
+- it ran as a dynamic uid with only the sandbox's 8 variables;
+- the backend process and the platform's env file were unreachable;
+- the work root listed only its own folder;
+- `/run/systemd/transient` and D-Bus did not exist;
+- `/dev/shm` was empty (its own);
+- `unshare -U` was refused;
+- the metadata address, the host's address and loopback got ENETUNREACH directly and 403 through the proxy;
+- public https pages and plain http (`http://example.com`) loaded, including after the egress proxy was restarted mid-session;
+- on close, no unit or Chrome process was left, and a 0700 sub-folder the sandbox made was removed with its session folder.
+
+The bundled real module passed its self-check in 0.6 s. With `PrivateNetwork` and `ProtectProc` removed from the installed wrapper, the self-check failed and the launch was refused.
+
+**Not covered.**
+
+- Chrome still runs with `--no-sandbox` and site isolation off (the stealth settings); the systemd sandbox is the boundary.
+- All sandboxes share one proxy, whose connection cap is not per session, so one session could hold every slot. They also share the 2 GiB work tmpfs, so one or two sessions could fill it and make other sessions' screenshots and downloads fail until they end.
+- The proxy allows ports 80, 443, 8080 and 8443. prod-3's security group allows only port 80, and only from its load balancer, so the instance's own public address is not reachable on the backend's port 8080.
+- `http://neverssl.com` shows `ERR_BLOCKED_BY_CLIENT` with or without the sandbox (Playwright's behaviour).
+
+**After deploy.**
+
+- `agentweb-browser-sandbox: installed` in `/var/log/eb-hooks.log`.
+- `MCP: browser sandbox self-check PASS` in CloudWatch `/aws/elasticbeanstalk/Agentweb-backend-env-prod-3/var/log/web.stdout.log`.
+
+Turning the browser back on for the agent is a separate decision (Harsha/Yugo, AW-Settings).
+
+**Rollback.** Revert the PR. The next immutable deploy lands on a fresh instance without the sandbox, and the reverted backend no longer calls it. The browser then runs as before this PR (phase A only).
+
+## ENG-2840: CRM questions and analysis, bounded deep research and new HTML templates over MCP (2026-12-01)
+
+- Four more of Emma's tools are on the MCP server for outside agents, on the caller's own account and under Emma's names. Each follows the
+  wave-2 pattern:
+  - arguments are checked by name and value;
+  - a new metered `/api/emma/*` route checks them again and runs as `req.user.userId` only;
+  - a 4xx passes through and a 5xx gets a fixed text;
+  - answers are built from fixed fields;
+  - a `CallGuard` per tool;
+  - every wait ends before the load balancer's 10-minute cut.
+- The tools:
+  - `ask_crm` (`POST /api/emma/ask-crm`): ranks up to 500 leads of the caller's lists against a question. No model is used, and it is
+    read-only. It returns contact details in bulk, so it needs `tools:execute` like `search_leads` (a `tools:read`-only key is refused).
+  - `analyze_crm_data` (`POST /api/emma/crm-analysis`): exports a list's leads and the caller's email events to CSV, then runs Gemini code
+    execution on them.
+    - A list the caller cannot read answers like a missing one.
+    - At most 5,000 leads (more is refused) and the newest 50,000 events.
+    - `time_range_days` is an integer from 1 to 365.
+    - One analysis per user at a time, in a server process.
+    - One 8-minute deadline for the whole call: the event scan stops at it, and the model request gets only the time left. The MCP wait
+      is 9 minutes.
+    - These limits apply to the MCP route only.
+  - `perform_deep_research` (`POST /api/emma/research-report`; the old `/deep-research` route is unchanged):
+    - the research runs under a 450 s deadline that includes the upload, and the MCP wait is 510 s;
+    - out of time gives a fixed answer;
+    - the report comes back cut at 50,000 characters.
+  - `create_html_template` (`POST /api/emma/new-html-template`): create only.
+    - Inline HTML of at most 90 KB; no URL is fetched.
+    - A name already in use (ignoring case) is refused.
+    - At most 25 templates and 300 KB of stored value, checked before the model call and again at write time with a conditional write.
+      This keeps the shared AW-Settings item under its 400 KB limit.
+- `emma_publish_blog_post` with `deep_research: true` and `publish: true` is refused over MCP, with a pointer to `perform_deep_research`.
+  Its 5-minute wait was shorter than the research, so a caller got an error while the server finished and spent. A preview is unaffected.
+- Changes to Emma's own code:
+  - The portal route `POST /api/crm/lists/:listId/analyze` (used by Emma's `analyze_crm_data`) had no admission check and gave a 500 for
+    a non-numeric `time_range_days`. Changes:
+    - It now runs the same usage admission as the `/api/emma` metered routes.
+    - A `time_range_days` that is not a positive number is a 400.
+    - A range longer than 100 years means every event.
+    - Everything else is as before, so Emma's own tool behaves the same: every lead, every event, no single flight, no instruction cap.
+      Numeric strings and fractions still work.
+    - Malformed values that used to give 200 with an odd range (a negative number, the string "0", `true`, `[30]`) now get 400. Emma's
+      schema asks for a number.
+  - The CSV cache now includes the time range in its key, so a different range no longer silently reuses another range's events file.
+    The key also says whether limits applied, so a capped MCP export never answers Emma, and Emma's uncapped export never lets an MCP
+    call skip the lead cap.
+  - `performDataAnalysis`, the deep research service and Emma's template save take optional bounds that only the new routes set. Emma's
+    own calls are unchanged.
+- The MCP inventory goes from 156 to 160 tools.
+- Known, not changed:
+  - The email-events read still queries the whole domain, because `EmailDomainIndex` has no sort key. Memory is bounded, read volume is
+    not, and a sorted index would be a data-plane change.
+  - The OpenRouter gateway retries a transient failure once with a full timeout, so Emma's own deep research can run about 18 minutes.
+    The new route stops waiting at its deadline but cannot cancel a request still in flight.
+- Review fixes before the PR:
+  - The MCP limits were first shared with the portal route. That would have changed Emma's own tool (for example, an 8,000-lead list
+    refused, or "last 2 years" refused), so they now apply only to the MCP route.
+  - `ask_crm` needs `tools:execute`.
+  - The analysis has one deadline, with 30 s kept back for the analysis's own file reads and chart uploads.
+  - Delta review MUST-FIX: the file cache was shared by both paths. It is now keyed by whether limits applied.
+  - Descriptions now say what the code does: the in-process cache, at most 200 leads per list for `ask_crm`, and that a report file may
+    be saved after the deadline.
+- Proof:
+  - New tests: routes, MCP tools, the CRM analysis module, the deep research budget, template limits and the blog-post refusal.
+  - A sweep of every affected suite after the review fixes: 290 suites, 6,416 tests, all passing.
+  - An earlier near-full run (1,033 suites) also passed, except `emmaToolArgContracts.test.ts`, whose `call_hubspot_api` case fails the
+    same way on main.
+  - `npm run typecheck`: exit 0.
+
+## ENG-2840: Task routes and Emma's revisions act only on their own task's executions; video and revision fetches are guarded (2026-12-01)
+
+- Four task routes checked that the caller owns the task named in the path, then loaded the execution by its id alone. Execution ids are
+  millisecond timestamps (`Date.now()`), so they can be guessed. Each route now acts only on an execution of that task. A foreign
+  execution answers exactly like a missing one, before any read, model call or write:
+  - `POST /api/tasks/:taskId/executions/:executionId/update-knowledge-base`:
+    - Before: another account's execution (result, error and result-file contents) went into a model prompt, and the output was saved
+      into the caller's own task knowledge base. The foreign execution was also stamped `knowledge_base_updated_at`.
+    - Result files are now read through the SSRF-guarded caller-URL fetch: 5 MB per file, 15 s. They were a plain `axios.get` with no
+      limits.
+  - `PUT /api/tasks/:taskId/executions/:executionId/kill`: could stop another account's running execution.
+  - `PUT /api/tasks/:id/executions/:executionId/interactions/:interactionId`: could answer another account's pending question, and
+    returned that execution in full.
+  - `GET /api/tasks/:id/executions/:executionId` with a temporary `task-` id (workflow tasks) skipped the owner check. The execution's
+    own `userId` is now checked; an admin may still read it, as on the other branch.
+- More routes of the same kind, found by the PR review:
+  - `PUT /api/tasks/:id/executions/:executionId` (feedback), `PUT .../archive` and `PUT .../unarchive`:
+    - they wrote to any execution id and returned the whole row (`ALL_NEW`), and an unknown id created a row;
+    - now the execution must belong to the task, and the check runs before the write.
+  - `POST /api/tasks/:id/executions/revision`: `original_execution_id` could name another task's execution, whose result files went into
+    the revision prompt. It must now belong to the route's task.
+  - `POST /api/tasks/executions/update-report`: the storage task id came from the body. It is now always the execution's own task.
+  - Emma's `create_revision` (also `POST /api/emma/revision`) had no ownership check at all. It listed another account's result files
+    (names and URLs) and queued a revision on their task. Now:
+    - only the task's owner or an admin may revise it, as on the portal route;
+    - the execution must belong to the task;
+    - a foreign task or execution answers like a missing one.
+  - The report revision service read the caller-given report URL with a plain `axios.get`, and the model's revision of it came back to
+    the caller. It now goes through the guarded fetch (5 MB, 15 s).
+  - Emma's previous-task context (`getPreviousTaskResults`) attached the newest results of any task id named in the session. It now
+    uses only the caller's own tasks.
+  - "Execution not found for this task" told a caller that a guessed id exists, and two of those routes need no login. A missing
+    execution and another task's execution now get the same answer.
+  - A revision's `original_execution_id` must be text.
+- `mux_video_with_audio` downloaded both caller URLs with a plain `axios.get`, which followed redirects and had no size cap, so a
+  private or metadata address was reachable and a huge body was held in memory. It now goes through `fetchCallerUrlBuffer`:
+  - video at most 200 MB, audio at most 50 MB, 120 s each;
+  - a refused URL gets the generic message.
+- `generate_video` start and end frames (Omni path, and the Omni fallback after a Seedance failure) were also a plain `axios.get`.
+  - Now: `fetchCallerUrlBuffer`, at most 20 MB, 30 s.
+  - A link with a clearly non-image type is refused. A frame served with no type or as octet-stream is sent as PNG, as before.
+  - A mux whose other download failed now removes the file it already wrote to /tmp.
+  - The caller gets a fixed text instead of the transport's error.
+- Found while researching the W2-11 MCP tools. Emma chat reaches both video tools, and so does MCP through `emma_send_message`; the frame
+  fetch is also reachable through `POST /api/emma/generate-video`.
+- Proof:
+  - New `tasks.executionOwnership.test.ts` and `emma.createRevisionOwnership.test.ts`, covering two tenants, the owners' own paths and
+    the admin path.
+  - Guarded-fetch, frame-type and cleanup tests added to `voiceoverService.test.ts` and `videoGeneration.test.ts`.
+  - Mutation checks: 17 tests fail with the first round of fixes removed, and 14 fail with the second round removed.
+  - All 68 suites that import the changed modules: 1,054 tests pass.
+  - `npm run typecheck`: exit 0.
+
+## ENG-2840: three /api/emma routes check that session_id is the caller's own (2026-11-30)
+
+- `POST /api/emma/create-html-from-template`, `/update-html-file` and `/describe-media` took `session_id` from the body and recorded the
+  call's model spend against it, without checking whose session it was. A caller could put their spend on another account's session in
+  the usage ledger (attribution only: no data was read or written through it).
+- They now run `sessionAccessAllowed(req, res, session_id, false)`, the check `/generate-video` and the other session-carrying routes
+  already use. No session id: unchanged. Another account's session: 404 "Session not found".
+- Callers checked: the MCP tools send no `session_id`; Emma calls the implementations directly, not these routes; neither portal calls
+  them.
+- Found in the W2-8 research (finding 9). `/data-analysis` no longer takes a session at all, so it needed nothing.
+- Proof: `emmaApi.sessionAccess.test.ts` (the three routes added to its table: own session, another account's session, none, admin) and
+  `emmaApi.describeMediaDefaultModel.test.ts`.
+
+## ENG-2747: Every Zoma toolkit argument now has a description (2026-11-30)
+
+- **Before:** 34 of the 75 public Zoma tools had at least one argument with no description (68 arguments in all; for example `limit`/`after` paging, `pixel_id`, `study_id`, product `name`/`availability`, Google `entity_type`/`name`, X `action`/`campaign_id`). mcptry scores "share of tools whose arguments are all described" (up to 4 of its 15 tool-quality points), and agents pick arguments better when each one says what it is.
+- **After:** every top-level argument of every toolkit tool (Meta, Google, X, LinkedIn, report schedule, audiences) carries a description, and `eng2747.toolkitArgDescriptions.test.ts` fails the build if a new one ships without one.
+- **Schema only:** no argument, enum, required list or behaviour changed. Text only, checked against each handler (defaults such as paging 100 / activity log 50 / ALL / ALL_ON_TWITTER come from the code).
+- **Rollback:** revert the merge commit.
+
+## ENG-2747: Zoma MCP lists its tools without sign-in so directories can score them (2026-11-30)
+
+`POST /api/meta-toolkit/mcp` `tools/list` with no `Authorization` header now returns the default public tool list (`toolkitManifest(false)`, the same list published on docs.agentweb.pro/zoma and in `/api/meta-toolkit/skill.md`). Before, it answered 401, so MCP directories that probe without credentials (mcptry re-sends `tools/list` alone after `initialize` returns 401) saw no tools and scored ZomaMCP 0/15 for tool quality (mcptry score 67/100 on 2026-11-30).
+
+Unchanged: `initialize` still answers 401 + the RFC 9728 challenge, which is what starts OAuth in Claude Code, Claude.ai, ChatGPT, Cursor and Databricks; `tools/call` still needs a token; a presented token on `tools/list` is still validated (an invalid or expired one stays 401 with `error="invalid_token"`, so refresh is unchanged); per-user lists (measurement reports, Databricks read-only view) still need a token. The router's per-IP limit (60/min) covers the anonymous path.
+
+Rollback: revert the merge commit.
+
+## ENG-2781: Databricks-origin Zoma sign-ups skip the free-seat cap (2026-11-25)
+
+Once the 60 free Zoma seats are taken, a brand-new customer arriving from the Databricks Marketplace listing would see "You are on the waitlist" at registration or at consent. A sign-up that starts at an OAuth client registered with a Databricks redirect URI (`isDatabricksClient`, the same registered-redirect-URI test the gateway uses to give that client's tokens the read-only tool view) is now admitted without taking a seat and without a waitlist row. Behaviour:
+
+- `zomaSeatExemption` has a fourth reason, `databricks`, taken from a new `origin` argument on `zomaSeatExemption` / `admitZomaSignup`. It consumes nothing and records nothing on the account, so it is decided per sign-up or authorization: the same account authorizing through Claude or Cursor later is capped like anyone else.
+- An admin Reject still stands: on the Databricks path the waitlist row is read once, and a `rejected` row is not exempted (the decision falls through and `admitZoma` returns the stored `rejected`, so the person sees the waitlist response). A `waitlisted` row is exempted, since the cap does not apply to Databricks, and its row is left as it was. An unreadable row throws, so the sign-up fails closed (503) rather than being exempted.
+- Authorization time: `/oauth/authorize/decision` and the skip-consent fast path pass the loaded client; `admitZomaAuthorizationSignup(userId, { databricks: true, clientId })` for a Databricks client while the gate is on, the unchanged one-argument call for every other client and whenever the gate is off.
+- Registration time (`/api/auth/register`, Google callback) never sees the OAuth client, so `/oauth/authorize` mints the Zoma signup intent as `<expiry>.db.<mac>` for a Databricks client (gate on only), with the mac covering the `db` marker. The portal forwards the intent opaquely, so no portal change is needed. Every other client still gets the original `<expiry>.<mac>` intent. A bolted-on marker fails validation and is refused before any seat decision (`invalid_signup_intent`, for a personal address too since ENG-3226).
+- The client's `client_name` is never consulted: a client that calls itself "Databricks" but registers no Databricks host is capped as before.
+- Traceability, with nothing stored on the account and no email in the log: an exemption at authorization logs `[zoma-waitlist] Databricks-origin signup admitted without a free seat (authorization):` with the `clientId` and `userId`; at registration it logs that a signed intent marker was used (no client exists there). Nothing is logged for a grandfathered, rejected or ordinary signup.
+
+Known limits, stated plainly: the exemption is a cost bypass that anyone can trigger by registering a client with a Databricks redirect URI (dynamic client registration is open and does not prove who owns the host, and `*.databricksapps.com` is open to any Databricks customer). Read-only binds the tokens issued to that client, not the account: the account created through the exemption is an ordinary account, it just holds no seat. `aw_` keys already skip seats (the cap is checked only at Zoma-intent registration and OAuth authorization). A rejected applicant is NOT exempted.
+
+Flag: nothing new. Everything sits behind `ZOMA_WAITLIST_ENABLED=true`; with it off the intent is minted exactly as before and no admission call changes. There is no kill switch other than `ZOMA_WAITLIST_ENABLED=false` (which drops the whole cap) or reverting the change; no environment variable was added. Rolling deploy: a Databricks intent minted by a new instance fails validation on an old one for the minutes both run.
+
+Not verified live: no OAuth round trip with a real Databricks client was run (offline jest only, including a cross-seam test that runs a real signed intent through the real register, Google and authorization admission with only DynamoDB faked), whether Databricks sends the RFC 8707 `resource` that marks the request as Zoma, and the deployed portal passing the longer intent through (code read only). Billing (`ZOMA_BILLING_ENABLED`) is untouched.
+
 ## ENG-3215: switched-off browser tools fail with a clear refusal, not "Unknown tool" (2026-11-29)
 
 Production has the `playwright` MCP server off for the agent (`excludeFromAgent`, ENG-3187, since 2026-11-26). Every `playwright_browser_*` call the model still made failed as `Unknown tool: ...`, classified `bug` and filed as ENG-3215. The registry now records switched-off server prefixes (`backend/src/mcp/client/disabledAgentServers.ts`) and refuses those calls with "is switched off for the agent in this deployment. Do not retry it"; the classifiers map that to `tool_unavailable` / `model_uninstalled_tool`, so it leaves the investigate set. Genuinely unknown tools keep the old message. The browser is NOT re-enabled.
