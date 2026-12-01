@@ -187,7 +187,7 @@ describe('load_browser_cookies', () => {
   it('reports unavailable (not a false deferral) when browser tools exist but none can inject cookies (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
-    ctx.service.toolRegistry.getAllTools = () => [{ name: 'playwright_browser_navigate' }];
+    ctx.service.toolRegistry.getAllTools = () => [{ name: 'playwright_browser_navigate', definition: {} }];
     const result = await executeTool('load_browser_cookies', {}, ctx);
     expect(result).toMatchObject({ success: false, unavailable: true, cookieCount: sampleCookies.length });
     expect(result.deferred).toBeUndefined();
@@ -198,7 +198,7 @@ describe('load_browser_cookies', () => {
   it('reports unavailable (no throw, no false success) when no browser tool is registered at all (ENG-3216)', async () => {
     mockedDb.getAllCookiesForUser.mockResolvedValue(sampleCookies);
     const ctx = createMockContext();
-    ctx.service.toolRegistry.getAllTools = () => [{ name: 'web_search' }, { name: 'mark_browser_session_failed' }, { name: 'save_browser_cookies' }];
+    ctx.service.toolRegistry.getAllTools = () => [{ name: 'web_search', definition: {} }, { name: 'mark_browser_session_failed', definition: {} }, { name: 'save_browser_cookies', definition: {} }];
     const result = await executeTool('load_browser_cookies', {}, ctx);
     expect(result).toMatchObject({ success: false, unavailable: true });
     expect(result.deferred).toBeUndefined();

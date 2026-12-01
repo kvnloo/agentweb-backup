@@ -131,6 +131,7 @@ const ZOMA_PARAM_DESCRIPTIONS: Record<string, string> = {
   budget_resource_name: 'customers/<id>/campaignBudgets/<id>, from BUDGET LIST or BUDGET CREATE. Required for CAMPAIGN CREATE and BUDGET UPDATE.',
   criterion_resource_name: 'customers/<id>/adGroupCriteria/<adGroupId>~<id>, from KEYWORD LIST. Required for KEYWORD UPDATE and KEYWORD REMOVE.',
   asset_group_resource_name: 'customers/<id>/assetGroups/<id>, from ASSET_GROUP CREATE. Required for ASSET_GROUP UPDATE.',
+  name: 'Writes only. BUDGET, CAMPAIGN, AD_GROUP or ASSET_GROUP CREATE and ASSET UPLOAD: the name. CAMPAIGN or AD_GROUP UPDATE: the new name (at most 255 characters).',
   location_target_ids: 'CAMPAIGN CREATE: Google location ids from LOCATION SEARCH. Omit only to serve in every country.',
   target_search_network: 'SEARCH CAMPAIGN CREATE / UPDATE: also show ads on Google search partner sites. Off unless true.',
   target_content_network: 'SEARCH CAMPAIGN CREATE / UPDATE: Display Network expansion (ads can also show on websites and apps, spending the same budget). Off unless true.',
@@ -142,7 +143,7 @@ function narrowApiDefinition(definition: any): any {
   const kept: Record<string, any> = {};
   for (const key of API_ARGS) if (props[key]) kept[key] = props[key];
   const entities = [...new Set([...Object.keys(GOOGLE_READ_ACTIONS), ...Object.keys(GOOGLE_GUARDED_WRITES), ...Object.keys(GOOGLE_DIRECT_WRITES)])];
-  kept.entity_type = { ...props.entity_type, enum: entities };
+  kept.entity_type = { ...props.entity_type, enum: entities, description: 'The Google Ads object the action works on. The enum lists the ones this tool accepts.' };
   kept.action = { type: 'string', enum: ['LIST', 'SEARCH', 'CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'REMOVE', 'UPLOAD'], description: 'See the description for which entity supports which action.' };
   kept.status = { type: 'string', enum: ['ENABLED', 'PAUSED'], description: 'CAMPAIGN/AD_GROUP/KEYWORD/AD/ASSET_GROUP UPDATE only (alone, nothing else changes in the same call). Creates are always PAUSED.' };
   kept.keywords = { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, matchType: { type: 'string', enum: ['BROAD', 'PHRASE', 'EXACT'] } }, required: ['text', 'matchType'] }, description: 'KEYWORD ADD / ADD_NEGATIVE: 1-100 keywords (text <=80 chars, <=10 words).' };
