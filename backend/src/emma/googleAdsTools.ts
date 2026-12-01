@@ -81,9 +81,9 @@ ACTION MATRIX:
       type: 'object',
       properties: {
         customer_id: { type: 'string', description: 'Google Ads customer ID (numeric, no dashes). Call list_connected_accounts(platform="google_ads") and use the "customer_id" field from the result (NOT the "id" field).' },
-        entity_type: { type: 'string', enum: ['BUDGET', 'CAMPAIGN', 'CAMPAIGN_CRITERION', 'AD_GROUP', 'KEYWORD', 'AD', 'ASSET', 'CAMPAIGN_ASSET', 'ASSET_GROUP', 'LOCATION', 'BIDDING_STRATEGY', 'CONVERSION_ACTION', 'OFFLINE_CONVERSION', 'CAMPAIGN_CONVERSION_GOAL', 'CUSTOMER_CONVERSION_GOAL'] },
+        entity_type: { type: 'string', enum: ['BUDGET', 'CAMPAIGN', 'CAMPAIGN_CRITERION', 'AD_GROUP', 'KEYWORD', 'AD', 'ASSET', 'CAMPAIGN_ASSET', 'ASSET_GROUP', 'LOCATION', 'BIDDING_STRATEGY', 'CONVERSION_ACTION', 'OFFLINE_CONVERSION', 'CAMPAIGN_CONVERSION_GOAL', 'CUSTOMER_CONVERSION_GOAL'], description: 'The Google Ads object the action works on. See ACTION MATRIX for which actions each one supports.' },
         action: { type: 'string', description: 'Action to perform. See ACTION MATRIX.' },
-        name: { type: 'string' },
+        name: { type: 'string', description: 'Name of the entity being created or renamed (e.g. a budget, campaign, ad group or conversion action). See ACTION MATRIX for which actions take it.' },
         type: { type: 'string', description: 'Campaign type (SEARCH|DISPLAY|PERFORMANCE_MAX), ad group type (SEARCH_STANDARD|DISPLAY_STANDARD), or ad type for AD CREATE (RESPONSIVE_SEARCH_AD|RESPONSIVE_DISPLAY_AD).' },
         budget_resource_name: { type: 'string', description: 'From BUDGET LIST or BUDGET CREATE. Required for CAMPAIGN CREATE, BUDGET UPDATE (with amount_micros), and BUDGET REMOVE.' },
         amount_micros: { type: 'number', description: 'Budget in micros. $10/day = 10000000.' },

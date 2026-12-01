@@ -48,8 +48,8 @@ export const DIAGNOSTICS_READ_DEFINITIONS = names.map((name) => ({
         account_id: { type: 'string', description: 'Connected Meta ad account; optional when exactly one is connected.' },
         since: { type: 'string', description: 'ISO date or unix seconds; earliest event.' },
         until: { type: 'string', description: 'ISO date or unix seconds; latest event.' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-        after: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Events per page, 1 to 100. Defaults to 50.' },
+        after: { type: 'string', description: 'Paging cursor: paging.cursors.after from the previous page. Omit for the first page.' },
       },
       additionalProperties: false,
     }

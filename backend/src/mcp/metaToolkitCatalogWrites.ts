@@ -87,15 +87,15 @@ const CONFIRM_PROPS = {
 };
 const PRODUCT_PROPS = {
   retailer_id: { type: 'string', description: 'Your SKU / content id; must be unique in the catalog.' },
-  name: { type: 'string' },
-  description: { type: 'string' },
+  name: { type: 'string', description: 'Product title, as shown in ads.' },
+  description: { type: 'string', description: 'Optional product description text.' },
   price: { type: 'integer', minimum: 0, description: 'Price in MINOR units of currency (e.g. 1299 = $12.99).' },
   currency: { type: 'string', description: 'ISO 4217 code, e.g. USD.' },
-  availability: { type: 'string', enum: AVAILABILITY },
-  condition: { type: 'string', enum: CONDITION },
+  availability: { type: 'string', enum: AVAILABILITY, description: 'Stock status: in stock, out of stock, preorder, available for order or discontinued.' },
+  condition: { type: 'string', enum: CONDITION, description: 'Item condition: new, refurbished or used.' },
   url: { type: 'string', description: 'Product page URL (http/https).' },
   image_url: { type: 'string', description: 'Main product image URL (http/https).' },
-  brand: { type: 'string' },
+  brand: { type: 'string', description: 'Optional brand name.' },
 };
 const { retailer_id: _immutableRetailerId, ...PRODUCT_UPDATE_PROPS } = PRODUCT_PROPS;
 
@@ -122,11 +122,11 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         ...ACCOUNT_PROP, ...CATALOG_PROP,
-        retailer_ids: { type: 'array', items: { type: 'string' }, maxItems: 500 },
+        retailer_ids: { type: 'array', items: { type: 'string' }, maxItems: 500, description: 'Match products whose retailer_id (your SKU) is any of these, 1 to 500.' },
         brand: { type: 'string', description: 'Brand contains (case-insensitive).' },
-        availability: { type: 'string', enum: AVAILABILITY },
+        availability: { type: 'string', enum: AVAILABILITY, description: 'Match products with this stock status.' },
         product_type: { type: 'string', description: 'Product type contains (case-insensitive).' },
-        name_contains: { type: 'string' },
+        name_contains: { type: 'string', description: 'Product name contains (case-insensitive).' },
         price_min: { type: 'integer', minimum: 0, description: 'Minimum price, minor units.' },
         price_max: { type: 'integer', minimum: 0, description: 'Maximum price, minor units.' },
       },
@@ -137,12 +137,12 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
   {
     name: 'meta_product_set_create',
     description: 'Create a product set (name + filter) in a catalog the ad account\'s business can use. Advantage+ catalog ads target a product set. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string' }, ...FILTER_PROP }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Product set name.' }, ...FILTER_PROP }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_update',
     description: 'Change a product set\'s name and/or filter. A new filter replaces the old one and changes which products running ads can show. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string' }, ...FILTER_PROP }, required: ['product_set_id'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string', description: 'New product set name. Omit to keep the current one.' }, ...FILTER_PROP }, required: ['product_set_id'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_delete',
