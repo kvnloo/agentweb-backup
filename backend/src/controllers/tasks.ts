@@ -674,6 +674,13 @@ export const updateTaskExecution = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Update execution feedback
     const updatedExecution = await taskDb.updateTaskExecution(executionId, { feedback });
     res.json(updatedExecution);
@@ -716,9 +723,9 @@ export const respondToInteraction = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    // Get the execution
+    // Get the execution. It must belong to this task (owner checked above); a foreign one answers like a missing one.
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -790,7 +797,16 @@ export const getTaskExecution = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
+    // A temporary `task-` id has no task row to check ownership against, so the execution's own owner is checked instead (ids are
+    // timestamps). Another account's execution answers exactly like a missing one; an admin may read it, as on the other branch.
+    if (taskId.startsWith('task-') && execution.userId !== userId) {
+      const user = await userDb.getUserById(userId);
+      if (!user?.isAdmin) {
+        return res.status(404).json({ message: 'Execution not found' });
+      }
     }
 
     res.json(execution);
@@ -874,7 +890,7 @@ export const getTaskExecutionPublic = async (req: Request, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Only return basic execution data for public access
@@ -911,7 +927,7 @@ export const getExecutionLog = async (req: Request, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     if (!execution.browser_use_log) {
@@ -987,7 +1003,7 @@ export const generateShareToken = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // If a share token already exists, use it; otherwise, generate a new one
@@ -1084,7 +1100,7 @@ export const sendExecutionEmail = async (req: AuthRequest, res: Response) => {
 
     // Verify the execution belongs to the task
     if (execution.taskId !== taskId) {
-      return res.status(404).json({ message: 'Execution not found for this task' });
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
 
@@ -1592,6 +1608,9 @@ export const createRevisionExecution = async (req: AuthRequest, res: Response) =
     if (!revision_prompt || !assetUrl || !original_execution_id) {
       return res.status(400).json({ message: 'Missing required fields: revision_prompt, asset_url (image_url or report_url), original_execution_id' });
     }
+    if (typeof original_execution_id !== 'string') {
+      return res.status(400).json({ message: 'original_execution_id must be text' });
+    }
 
     // Get the task to verify ownership and get the original prompt
     const task = await taskDb.getTaskById(taskId);
@@ -1608,6 +1627,13 @@ export const createRevisionExecution = async (req: AuthRequest, res: Response) =
     // Verify task belongs to user or user is admin
     if (!user.isAdmin && task.userId !== userId) {
       return res.status(403).json({ message: 'Access denied' });
+    }
+
+    // The original execution must belong to this task: its result files go into the revision prompt. A foreign one answers like a
+    // missing one.
+    const originalExecution = await taskDb.getTaskExecutionById(original_execution_id);
+    if (!originalExecution || originalExecution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Check if this is a report revision (has report_url but no image_url)
@@ -1730,7 +1756,7 @@ export const updateReport = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
-    const { report_url, execution_id, revision_prompt, task_id } = req.body;
+    const { report_url, execution_id, revision_prompt } = req.body;
     
     if (!report_url || !execution_id || !revision_prompt) {
       return res.status(400).json({ 
@@ -1765,11 +1791,13 @@ export const updateReport = async (req: AuthRequest, res: Response) => {
     const { reportRevisionService } = await import('../services/reportRevisionService');
 
     // Update the report
+    // The task is always the execution's own (owner checked above), never a body field: it names the storage path the revised
+    // report is written to.
     const result = await reportRevisionService.updateReport(
       report_url,
       execution_id,
       revision_prompt,
-      task_id || task.taskId
+      task.taskId
     );
 
     if (result.success) {

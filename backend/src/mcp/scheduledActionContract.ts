@@ -80,7 +80,7 @@ export function validateScheduledAction(
     if (info.internalOnly) return reject('internal_only_tool', `${tool} is internal-only`);
     if (info.adminOnly) return reject('admin_tool', `${tool} is admin-only`);
     if (info.requiredScope) {
-      return reject('scope_required_tool', `${tool} requires scope ${info.requiredScope}; not default aw_-callable`);
+      return reject('scope_required_tool', `${tool} requires scope ${info.requiredScope}; not schedulable`);
     }
 
     const override = IDENTITY_OVERRIDE_ARG_KEYS.find((k) => Object.prototype.hasOwnProperty.call(args, k));
