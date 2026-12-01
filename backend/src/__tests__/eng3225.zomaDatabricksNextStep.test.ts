@@ -54,7 +54,7 @@ jest.mock('../services/journeyTracking', () => ({ aliasJourney: jest.fn(), anony
 import express from 'express';
 import request from 'supertest';
 import metaToolkitRoutes from '../routes/metaToolkit';
-import { zomaNextStep } from '../mcp/zomaNextStep';
+import { zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 
 const app = express();
 app.use(express.json());
@@ -110,6 +110,24 @@ describe('ENG-3225 a Databricks connection is never offered a change', () => {
     expect(texts(claude)[1]).toMatch(/ask for a change/);
   });
 
+  it('a write action sent to the read tool is never answered with "preview / confirm"', async () => {
+    // The read tool's refusal lists its actions, PREVIEW among them; that must not become a preview-and-confirm step.
+    const res = await rpc(DBX, 'tools/call', { name: 'meta_ads_read', arguments: { action: 'UPDATE', entity_type: 'CAMPAIGN', id: '1', params: { status: 'PAUSED' } } }).expect(200);
+    const [body, next] = texts(res);
+    expect(body).toMatch(/success.*false/);
+    expect(next).toBe('Next step: Use a read tool here (e.g. zoma_ads_report), or make this change from Claude, ChatGPT, Codex or Cursor.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('the REST call route gives a Databricks caller the read-only next step too', async () => {
+    const call = (auth: string) =>
+      request(app).post('/api/meta-toolkit/tools/zoma_ads_report/call').set('Authorization', auth).send({ args: {} }).expect(200);
+    const dbx = (await call(DBX)).body.next_step;
+    expect(dbx).toContain('read-only');
+    expect(dbx).not.toMatch(CHANGE_OFFER);
+    expect((await call(CLAUDE)).body.next_step).toMatch(/ask for a change/);
+  });
+
   it('a refused write still answers with the read-only reason and a read-only next step', async () => {
     const res = await rpc(DBX, 'tools/call', { name: 'meta_ads_write', arguments: { action: 'UPDATE', entity_type: 'CAMPAIGN' } }).expect(200);
     const [body, next] = texts(res);
@@ -134,5 +152,23 @@ describe('ENG-3225 zomaNextStep read-only option', () => {
     expect(readOnly).toContain('read-only');
     expect(readOnly).not.toMatch(CHANGE_OFFER);
     expect(zomaNextStep(tool, {}, result)).toMatch(/or a change|ask for a change/);
+  });
+});
+
+describe('ENG-3225 zomaErrorNextStep read-only option', () => {
+  const PREVIEW_STEP = /PREVIEW|preview|confirm/;
+  it.each([
+    ['a write action sent to a read tool', 'meta_ads_read accepts LIST, GET, PREVIEW, SEARCH or GET_MATCH_QUALITY; UPDATE is done with meta_ads_write.'],
+    ['a stray preview_token', 'preview_token is not accepted by meta_ads_read.'],
+    ['a Meta validation error on a read', 'Meta refused the request: (#100) Invalid parameter (code 100, subcode 1487534)'],
+  ])('%s: read-only never says preview or confirm; otherwise unchanged', (_label, message) => {
+    expect(zomaErrorNextStep(message, { readOnly: true })).not.toMatch(PREVIEW_STEP);
+    expect(zomaErrorNextStep(message)).toMatch(PREVIEW_STEP);
+  });
+
+  it('setup and account-choice steps are the same for read-only callers', () => {
+    for (const message of ['No usable Meta ad account is connected. Connect or reconnect Meta.', 'Multiple Meta ad accounts are connected.']) {
+      expect(zomaErrorNextStep(message, { readOnly: true })).toBe(zomaErrorNextStep(message));
+    }
   });
 });
