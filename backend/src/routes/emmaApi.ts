@@ -13,6 +13,10 @@ import { registerGoogleCalendarRoutes } from './emmaGoogleCalendarRoutes';
 import { registerAssetAndOutreachAccountRoutes } from './emmaAssetRoutes';
 import { registerLeadDraftRoutes } from './emmaLeadDraftRoutes';
 import { registerKbFileReadRoutes } from './emmaKbFileReadRoutes';
+import { registerAskCrmRoutes } from './emmaAskCrmRoutes';
+import { registerCrmAnalysisRoutes } from './emmaCrmAnalysisRoutes';
+import { registerResearchReportRoutes } from './emmaResearchReportRoutes';
+import { registerHtmlTemplateRoutes } from './emmaHtmlTemplateRoutes';
 import { requireEmmaTokenBudget } from '../middleware/emmaTokenBudget';
 import { MCP_ENGAGEMENTS_PER_LEAD, MCP_ENGAGEMENT_MAX_LEAD_BYTES } from '../utils/agentEngagementLimits';
 import { chatbotDb } from '../services/chatbotService';
@@ -65,6 +69,11 @@ registerGoogleCalendarRoutes(router);
 registerAssetAndOutreachAccountRoutes(router);
 registerLeadDraftRoutes(router);
 registerKbFileReadRoutes(router);
+// ENG-2840 (W2-11a): CRM questions and analysis, bounded deep research, new HTML templates.
+registerAskCrmRoutes(router);
+registerCrmAnalysisRoutes(router);
+registerResearchReportRoutes(router);
+registerHtmlTemplateRoutes(router);
 
 // ─── Lazy service imports ───────────────────────────────────────────────────
 

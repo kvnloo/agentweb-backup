@@ -2250,6 +2250,13 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args, context) => {
+    // ENG-2840 (W2-11a): only the MCP research-report route sets `deepResearchRun` (a deadline, and the report handed back); Emma's
+    // own calls never do and keep exactly the call below.
+    if (context?.deepResearchRun !== undefined) {
+      return await searchResearchImpl.performDeepResearchTool(
+        args.topic, args.prompt, args.tone || 'professional', args.depth || 'detailed', args.focus_areas, context?.userId, context.deepResearchRun
+      );
+    }
     return await searchResearchImpl.performDeepResearchTool(
       args.topic,
       args.prompt,
@@ -6341,6 +6348,14 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args: any, context?: any) => {
+    // ENG-2840 (W2-11a): only the MCP new-html-template route sets `htmlTemplateCreateLimits` (create only, capped); Emma's own calls never
+    // do and keep exactly the call below.
+    if (context?.htmlTemplateCreateLimits !== undefined) {
+      return await htmlCreationImpl.createHtmlTemplate(
+        args.html_source, args.template_id, args.template_name, args.subject, args.additional_instructions || '',
+        context?.userId, context?.sessionId, args.types, context.htmlTemplateCreateLimits
+      );
+    }
     return await htmlCreationImpl.createHtmlTemplate(
       args.html_source,
       args.template_id,
