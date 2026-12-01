@@ -7,7 +7,9 @@
  *     LIST_LINE_ITEMS, LIST_PROMOTED_TWEETS, GET_STATS (synchronous stats, chunked into
  *     <=7-day windows — X's sync limit — and merged).
  *   - x_ads_write (guarded, xAdsToolkitWrites.ts): CAMPAIGN CREATE/UPDATE/PAUSE/ACTIVATE,
- *     LINE_ITEM CREATE/UPDATE/PAUSE/ACTIVATE, PROMOTED_TWEET CREATE.
+ *     LINE_ITEM CREATE/UPDATE/PAUSE/ACTIVATE, PROMOTED_TWEET CREATE, and (ENG-3231) MEDIA UPLOAD
+ *     (image/video → account media library, cannot spend) + AD_POST CREATE (promoted-only post
+ *     from uploaded media, guarded preview; spends nothing until promoted on an ACTIVE line item).
  * Everything else is refused before any account or X call.
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
@@ -28,7 +30,11 @@ export const X_ADS_WRITES: Record<string, readonly string[]> = {
   CAMPAIGN: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
   LINE_ITEM: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
   PROMOTED_TWEET: ['CREATE'],
+  MEDIA: ['UPLOAD'],
+  AD_POST: ['CREATE'],
 };
+
+export const X_ADS_MEDIA_TYPES = ['IMAGE', 'VIDEO'] as const;
 
 export const X_ADS_LINE_ITEM_OBJECTIVES = [
   'ENGAGEMENTS', 'WEBSITE_CLICKS', 'REACH', 'FOLLOWERS', 'VIDEO_VIEWS', 'APP_INSTALLS', 'APP_ENGAGEMENTS', 'PREROLL_VIEWS',
@@ -112,7 +118,11 @@ export function getXAdsToolkitManifest() {
         'UPDATE (campaign_id, name?; daily_budget?/total_budget? only for a legacy campaign that already has a campaign budget); ' +
         'LINE_ITEM CREATE (campaign_id, name, objective, daily_budget, total_budget?, bid_amount? — omit for automatic bidding, placements? default ALL_ON_TWITTER, ' +
         'targeting? {locations: X location targeting_values, keywords: broad keywords, follower_lookalike_user_ids: X user ids}) / UPDATE (line_item_id, name? bid_amount? daily_budget? total_budget?); ' +
-        'PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50 of existing posts); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ' +
+        'PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50: existing posts or the post_id from AD_POST CREATE); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ' +
+        'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name?) uploads it to X and adds it to the ' +
+        'account media library, returning media_key; it cannot spend, so it runs without a preview but is read back (a video still processing returns status PROCESSING: ' +
+        'call again with media_key only to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, website_url? + headline? for a website card with one media) ' +
+        'creates a promoted-only (nullcast) post via the usual preview and approval, and returns post_id for PROMOTED_TWEET CREATE. ' +
         'Budgets and bids are MAJOR units of the account currency (daily_budget: 50 = 50.00/day); the preview echoes the micros. ' +
         'New campaigns and line items are always created PAUSED; activating is its own ACTIVATE preview and approval ' +
         '(activating a campaign can spend up to the sum of its line items\' daily budgets). ' +
@@ -120,13 +130,20 @@ export function getXAdsToolkitManifest() {
       inputSchema: {
         type: 'object',
         properties: {
-          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES), description: 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group) or PROMOTED_TWEET.' },
-          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET supports CREATE only.' },
+          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES), description: 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group), PROMOTED_TWEET, MEDIA (upload an image or video) or AD_POST (a promoted-only post).' },
+          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE', 'UPLOAD'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET and AD_POST support CREATE only; MEDIA supports UPLOAD only.' },
           account_id: ACCOUNT_ID,
           campaign_id: { type: 'string', description: 'X campaign ID: the campaign to UPDATE, PAUSE or ACTIVATE, or the parent campaign for LINE_ITEM CREATE.' },
           line_item_id: { type: 'string', description: 'X line item ID: the line item to UPDATE, PAUSE or ACTIVATE, or the parent line item for PROMOTED_TWEET CREATE.' },
           funding_instrument_id: { type: 'string', description: 'CAMPAIGN CREATE: an ACTIVE one from LIST_FUNDING_INSTRUMENTS (none → add a payment method at ads.x.com Billing).' },
-          name: { type: 'string', description: 'Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.' },
+          name: { type: 'string', description: 'Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name. MEDIA UPLOAD: optional media library name.' },
+          media_type: { type: 'string', enum: [...X_ADS_MEDIA_TYPES], description: 'MEDIA UPLOAD: IMAGE (jpg, png, gif, webp, up to 5 MB) or VIDEO (mp4 or mov, up to 512 MB).' },
+          media_url: { type: 'string', description: 'MEDIA UPLOAD: public https URL of the image or video file, or the file_url from zoma_prepare_upload for a file on the user\'s computer.' },
+          media_key: { type: 'string', description: 'MEDIA UPLOAD: instead of media_url, the media_key of an upload that was still PROCESSING, to re-check it.' },
+          text: { type: 'string', description: 'AD_POST CREATE: the post text, 1 to 280 characters.' },
+          media_keys: { type: 'array', items: { type: 'string' }, description: 'AD_POST CREATE: media_key values from MEDIA UPLOAD: 1-4 images, or 1 video (exactly 1 with a website card).' },
+          website_url: { type: 'string', description: 'AD_POST CREATE: optional https landing page; makes the post a website card (needs headline and exactly one media_key).' },
+          headline: { type: 'string', description: 'AD_POST CREATE: website card headline, 1 to 70 characters (with website_url only).' },
           daily_budget: { type: 'number', description: 'LINE_ITEM CREATE (required) / UPDATE: daily budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE; on CAMPAIGN UPDATE only for a legacy campaign with its own budget.' },
           total_budget: { type: 'number', description: 'LINE_ITEM CREATE / UPDATE: optional lifetime budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE.' },
           start_time: { type: 'string', description: 'CAMPAIGN / LINE_ITEM CREATE: optional ISO 8601 start (line items default to now).' },
