@@ -5,17 +5,24 @@
 **What runs now.** The backend starts the browser server through `sudo /usr/local/sbin/agentweb-browser-run`, the only thing `webapp` may run as root (no PAM session). The wrapper fixes its own `PATH` and starts the server under `systemd-run` with:
 
 - **Identity:** `DynamicUser` (a new throwaway uid each time, in the shared group `agentweb-browser`).
-- **Processes and system:** `ProtectProc=invisible`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateIPC`.
-- **Files it can see:** of the work root, only its own folder (`TemporaryFileSystem` plus `BindPaths`). `/run` is an empty tmpfs apart from the egress socket folder, so there are no systemd transient unit files, no D-Bus, and no journal or syslog. `InaccessiblePaths` covers `/opt/elasticbeanstalk`, `/var/log`, `/var/lib/cfn-init`, `/etc/cfn`, `/var/app/staging` and `/etc/sudoers.d`.
+- **Processes and system:** `ProtectProc=invisible`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateIPC`, and a `/dev/shm` tmpfs of its own.
+- **Files it can see:** of the work root, only its own folder (`TemporaryFileSystem` plus `BindPaths`). `/run` is an empty tmpfs, so there are no systemd transient unit files, no D-Bus, and no journal or syslog. `InaccessiblePaths` covers `/opt/elasticbeanstalk`, `/var/log`, `/var/lib/cfn-init`, `/etc/cfn`, `/var/app/staging` and `/etc/sudoers.d`.
 - **Network:** `PrivateNetwork`, so it has only its own loopback.
 - **Kernel limits:** no capabilities, `NoNewPrivileges`, `RestrictNamespaces`, native syscalls only, restricted address families.
-- **Resource limits:** `MemoryMax=1536M`, `TasksMax=512`, `RuntimeMaxSec=12h`, and `TimeoutStopSec=5s` with `KillMode=control-group`.
+- **Resource limits:** `MemoryMax=1536M` (`OOMPolicy=continue`, so one tab running out of memory does not stop the whole browser), `TasksMax=512`, `RuntimeMaxSec=12h`, and `TimeoutStopSec=5s` with `KillMode=control-group`.
+- **Disk:** the work root is a 2 GiB tmpfs (its own mount unit), so a sandbox cannot fill the root volume.
+- **Cleanup:** once the unit has stopped, the wrapper removes the session's folder as root, including anything the backend's user could not enter.
 
-**The way out.** Its only way out is `agentweb-browser-egress.service`, a small CONNECT/HTTP proxy on a Unix socket. `launch.js` forwards the sandbox's own `127.0.0.1:3128` to it, and Playwright MCP gets `--proxy-server`. The proxy:
+**The way out.** Its only way out is `agentweb-browser-egress.service`, a small CONNECT/HTTP proxy on the Unix socket `/var/lib/agentweb-browser/egress/proxy.sock`. `launch.js` forwards the sandbox's own `127.0.0.1:3128` to it, and Playwright MCP gets `--proxy-server`.
+
+The proxy runs as the static user `agentweb-egress`, which owns that folder (mode 0750, group `agentweb-browser`). Sandboxes can use the socket but cannot replace it. The folder is not a systemd `RuntimeDirectory`: one of those is recreated on every proxy restart and would strand running sandboxes on the deleted copy. The proxy:
 
 - reaches only public IPv4 addresses on web ports (80, 443, 8080, 8443), and refuses IPv6 entirely along with this host's own addresses;
 - resolves every name itself and refuses if any answer is not allowed, then connects to the address it checked;
-- survives hostile responses, with idle timeouts and a connection cap.
+- survives hostile responses, with idle timeouts and a connection cap;
+- uses a fresh upstream connection per plain-http request;
+- passes the tail of a response before closing;
+- exits if it cannot listen.
 
 Its own unit repeats the rule in the kernel (`IPAddressDeny` of the private, loopback and link-local IPv4 ranges and all of IPv6; DNS to the resolver is allowed). The proxy uses the instance's network identity, as the browser always did: anything that trusts the instance's public or NAT address also trusts the browser.
 
@@ -23,7 +30,7 @@ Its own unit repeats the rule in the kernel (`IPAddressDeny` of the private, loo
 
 **Fail-closed.** Anywhere `NODE_ENV` is not `development` or `test`, a browser server starts only inside the sandbox, and only after the sandbox's self-check passed. That includes Elastic Beanstalk, where `NODE_ENV` is unset, and a local `npm run dev` without `NODE_ENV=development`. This is checked both when the launch is decided and in `createStdioTransport` itself, on the resolved command line, recognising the server by package or bin name.
 
-The self-check runs `probe.js` in the same sandbox. It runs once at start-up and again on the next launch if a failure is more than a minute old. It logs one of:
+The self-check runs `probe.js` in the same sandbox, and from the backend's side also checks that the work root is a size-capped tmpfs. It runs once at start-up and again on the next launch if a failure is more than a minute old. It logs one of:
 
 - `MCP: browser sandbox self-check PASS in 0.6s (public page through the egress proxy: 200)`;
 - a warning, when the sandbox holds but a public page did not load;
@@ -35,17 +42,19 @@ The self-check runs `probe.js` in the same sandbox. It runs once at start-up and
 - the backend process and the platform's env file were unreachable;
 - the work root listed only its own folder;
 - `/run/systemd/transient` and D-Bus did not exist;
+- `/dev/shm` was empty (its own);
 - `unshare -U` was refused;
 - the metadata address, the host's address and loopback got ENETUNREACH directly and 403 through the proxy;
-- public https pages and plain http (`http://example.com`) loaded;
-- on close, no unit or Chrome process was left.
+- public https pages and plain http (`http://example.com`) loaded, including after the egress proxy was restarted mid-session;
+- on close, no unit or Chrome process was left, and a 0700 sub-folder the sandbox made was removed with its session folder.
 
 The bundled real module passed its self-check in 0.6 s. With `PrivateNetwork` and `ProtectProc` removed from the installed wrapper, the self-check failed and the launch was refused.
 
 **Not covered.**
 
 - Chrome still runs with `--no-sandbox` and site isolation off (the stealth settings); the systemd sandbox is the boundary.
-- `/dev/shm` is per sandbox (`PrivateDevices`).
+- All sandboxes share one proxy, whose connection cap is not per session, so one session could hold every slot.
+- The proxy allows ports 80, 443, 8080 and 8443. prod-3's security group allows only port 80, and only from its load balancer, so the instance's own public address is not reachable on the backend's port 8080.
 - `http://neverssl.com` shows `ERR_BLOCKED_BY_CLIENT` with or without the sandbox (Playwright's behaviour).
 
 **After deploy.**
