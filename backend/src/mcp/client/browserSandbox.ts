@@ -37,9 +37,21 @@ export function browserSandboxInstalled(exists: (file: string) => boolean = fs.e
   return exists(BROWSER_SANDBOX_WRAPPER) && exists(BROWSER_SANDBOX_WORK_ROOT);
 }
 
-/** Whether a stdio server's (placeholder-resolved) command line starts the Playwright MCP browser server, by package or by its bin name. */
+/**
+ * Whether a stdio server's (placeholder-resolved) command line is the installed Playwright MCP package (`@playwright/mcp`): the one browser server
+ * the backend swaps for its own bundled copy and can run inside the sandbox.
+ */
+export function isPlaywrightMcpPackage(command: string | undefined, args: readonly string[] | undefined): boolean {
+  return [command || '', ...(args || [])].some((part) => part.includes('@playwright/mcp'));
+}
+
+/**
+ * Whether a stdio server's (placeholder-resolved) command line looks like a Playwright MCP browser server at all: the package, or any command or
+ * argument named `playwright-mcp`. Used only to fail closed: such a server that is not the installed package cannot be put in the sandbox (the
+ * wrapper runs only the installed one), so where the sandbox is required it is refused rather than started outside.
+ */
 export function isPlaywrightMcpLaunch(command: string | undefined, args: readonly string[] | undefined): boolean {
-  return [command || '', ...(args || [])].some((part) => part.includes('@playwright/mcp') || /(^|[/\\])playwright-mcp(\.cmd)?$/.test(part));
+  return isPlaywrightMcpPackage(command, args) || [command || '', ...(args || [])].some((part) => /(^|[/\\])playwright-mcp(\.cmd)?$/.test(part));
 }
 
 /** The command that starts the browser server in the sandbox: the wrapper (the one thing the backend may run as root) with Playwright MCP's arguments. */

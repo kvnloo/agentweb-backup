@@ -29,6 +29,7 @@ import {
   browserSandboxSelfCheck,
   decideBrowserLaunch,
   isPlaywrightMcpLaunch,
+  isPlaywrightMcpPackage,
   isSandboxWorkDir,
   makeSandboxWorkDir,
   removeSandboxWorkDir,
@@ -1311,8 +1312,10 @@ export class McpClientService {
     switch (transportType) {
       case "stdio": {
         const stdioConfig = config as StdioTransportConfig;
-        // Judged on the resolved command line, as createStdioTransport does, so a ${VAR} that resolves to the browser server is caught too.
-        const isPlaywright = isPlaywrightMcpLaunch(
+        // Judged on the resolved command line, as createStdioTransport does, so a ${VAR} that resolves to the browser server is caught too. Only the
+        // installed package is swapped for the bundled copy and sandboxed; anything else that looks like a browser server is spawned as configured
+        // where the sandbox is not required, and refused by createStdioTransport where it is.
+        const isPlaywright = isPlaywrightMcpPackage(
           stdioConfig.command ? resolveEnvPlaceholders(stdioConfig.command) : undefined,
           stdioConfig.args?.map(arg => resolveEnvPlaceholders(arg)),
         );
@@ -1480,11 +1483,14 @@ export class McpClientService {
     // How many leading arguments belong to the launcher (npx's package name), not to Playwright MCP itself.
     let launcherArgCount = 0;
 
-    // Auto-configure Playwright MCP for headless server environments
-    const isPlaywrightMcp = isPlaywrightMcpLaunch(resolvedCommand, resolvedArgs);
-    // ENG-3187 phase B: the last word on fail-closed. Whatever path got here, a browser server never starts outside the sandbox where one is required.
-    if (isPlaywrightMcp && !sandboxed && browserSandboxRequired()) {
-      throw new Error('MCP: a browser server must start inside the browser sandbox on this host; refusing to start it outside (ENG-3187)');
+    // Auto-configure Playwright MCP for headless server environments (the installed package only; another command is spawned as configured).
+    const isPlaywrightMcp = isPlaywrightMcpPackage(resolvedCommand, resolvedArgs);
+    // ENG-3187 phase B: the last word on fail-closed. Whatever path got here, a browser server never starts outside the sandbox where one is required,
+    // and one that is not the installed package (the only one the sandbox can run) is refused there.
+    if (isPlaywrightMcpLaunch(resolvedCommand, resolvedArgs) && browserSandboxRequired() && (!isPlaywrightMcp || !sandboxed)) {
+      throw new Error(isPlaywrightMcp
+        ? 'MCP: a browser server must start inside the browser sandbox on this host; refusing to start it outside (ENG-3187)'
+        : `MCP: ${name} looks like a browser server but is not the installed Playwright MCP package, which is the only one the browser sandbox can run; refusing to start it on this host (ENG-3187)`);
     }
 
     // Rewrite npx @playwright/mcp@... to local binary to avoid npm registry lookups on cold start
