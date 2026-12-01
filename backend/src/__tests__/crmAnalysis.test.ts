@@ -32,6 +32,7 @@ import {
   MAX_ANALYSIS_EVENTS,
   MAX_ANALYSIS_LEADS,
   MIN_ANALYSIS_MS,
+  ANALYSIS_TAIL_RESERVE_MS,
   resetCrmAnalysisState,
   runCrmAnalysis,
   TOO_MANY_LEADS_MESSAGE,
@@ -141,6 +142,26 @@ describe('the portal route\'s time range (checkPortalTimeRangeDays, pure)', () =
   });
   it.each(['x', -1, '-1', '30 days', NaN, Infinity, true, {}, [30]])('refuses %p', (v) => {
     expect(checkPortalTimeRangeDays(v)).toStrictEqual({ ok: false, error: 'time_range_days must be a positive number of days' });
+  });
+});
+
+describe('the file cache is never shared between the MCP route (limits) and the portal route (Emma)', () => {
+  it('a capped MCP export does not answer Emma: her call reads every event again, with no cap note', async () => {
+    serveLeads(3);
+    serveEvents(MAX_ANALYSIS_EVENTS + 5);
+    await runCrmAnalysis(limited());
+    expect(mockAnalyse.mock.calls[0][1]).toMatch(/only the newest 50,000 events/);
+    await runCrmAnalysis(input());
+    expect(mockGetLeads).toHaveBeenCalledTimes(2);
+    expect(mockAnalyse.mock.calls[1][1]).not.toMatch(/only the newest/);
+  });
+
+  it('Emma\'s uncapped export of a big list does not let an MCP call skip the lead cap', async () => {
+    serveLeads(8000);
+    serveEvents(5);
+    await expect(runCrmAnalysis(input())).resolves.toMatchObject({ kind: 'analysed' });
+    await expect(runCrmAnalysis(limited())).resolves.toStrictEqual({ kind: 'too_many_leads' });
+    expect(mockAnalyse).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -358,7 +379,7 @@ describe('the deadline (with limits)', () => {
     }
   });
 
-  it('gives the model request exactly the time left once the files are ready', async () => {
+  it('gives the model request the time left once the files are ready, less the tail reserve', async () => {
     const { clock, restore } = fakeClock();
     try {
       const deadlineAt = clock.now + DEADLINE_MS;
@@ -369,7 +390,7 @@ describe('the deadline (with limits)', () => {
       // One lead page (10 s), one event page (20 s), two uploads (15 s each): 60 s of the 8 minutes spent.
       expect(clock.now).toBe(deadlineAt - 420_000);
       expect(mockAnalyse.mock.calls[0]).toHaveLength(4);
-      expect(mockAnalyse.mock.calls[0][3]).toStrictEqual({ timeoutMs: 420_000 });
+      expect(mockAnalyse.mock.calls[0][3]).toStrictEqual({ timeoutMs: 420_000 - ANALYSIS_TAIL_RESERVE_MS });
       const [urls, prompt, userId] = mockAnalyse.mock.calls[0];
       expect(urls).toStrictEqual(['https://bucket.example/users/user-a/crm_leads_list-1.csv', 'https://bucket.example/users/user-a/crm_email_events_list-1.csv']);
       expect(prompt).toMatch(/User instruction: open rate by week$/);
@@ -388,7 +409,7 @@ describe('the deadline (with limits)', () => {
       clock.now += 1_000;
       await runCrmAnalysis(input({ limits: limitsFrom(clock.now, { deadlineAt }) }));
       expect(mockGetLeads).toHaveBeenCalledTimes(1);
-      expect(mockAnalyse.mock.calls[1][3]).toStrictEqual({ timeoutMs: 299_000 });
+      expect(mockAnalyse.mock.calls[1][3]).toStrictEqual({ timeoutMs: 299_000 - ANALYSIS_TAIL_RESERVE_MS });
     } finally {
       restore();
     }
@@ -398,9 +419,9 @@ describe('the deadline (with limits)', () => {
     const { clock, restore } = fakeClock();
     try {
       const deadlineAt = clock.now + DEADLINE_MS;
-      taking(mockUpload, clock, (DEADLINE_MS - MIN_ANALYSIS_MS + 1) / 2);
+      taking(mockUpload, clock, (DEADLINE_MS - MIN_ANALYSIS_MS - ANALYSIS_TAIL_RESERVE_MS + 1) / 2);
       await expect(runCrmAnalysis(input({ limits: limitsFrom(clock.now) }))).resolves.toStrictEqual({ kind: 'out_of_time' });
-      expect(deadlineAt - clock.now).toBe(MIN_ANALYSIS_MS - 1);
+      expect(deadlineAt - clock.now).toBe(MIN_ANALYSIS_MS + ANALYSIS_TAIL_RESERVE_MS - 1);
       expect(mockUpload).toHaveBeenCalledTimes(2);
       expect(mockAnalyse).not.toHaveBeenCalled();
 
@@ -416,7 +437,7 @@ describe('the deadline (with limits)', () => {
   it('calls the model with exactly 60 s left', async () => {
     const { clock, restore } = fakeClock();
     try {
-      taking(mockUpload, clock, (DEADLINE_MS - MIN_ANALYSIS_MS) / 2);
+      taking(mockUpload, clock, (DEADLINE_MS - MIN_ANALYSIS_MS - ANALYSIS_TAIL_RESERVE_MS) / 2);
       await expect(runCrmAnalysis(input({ limits: limitsFrom(clock.now) }))).resolves.toMatchObject({ kind: 'analysed' });
       expect(mockAnalyse.mock.calls[0][3]).toStrictEqual({ timeoutMs: MIN_ANALYSIS_MS });
     } finally {
