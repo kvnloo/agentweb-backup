@@ -45,6 +45,8 @@ const PASSING: SandboxProbe = {
   workRootListing: ['4242-playwright-abc'],
   transientUnits: 'ENOENT',
   devShm: [],
+  devShmIsOwn: true,
+  cgroup: '0::/agentweb-browser.slice/agentweb-browser-session-0123456789abcdef.service',
   noNewPrivs: 1,
   seccomp: 2,
   dbusSocket: 'ENOENT',
@@ -89,6 +91,8 @@ describe('browser sandbox self-check verdict (ENG-3187)', () => {
     ["sees systemd's transient unit files", { transientUnits: ['agentweb-browser-session-1.service'] }],
     ["shares the host's /dev/shm", { devShm: ['.org.chromium.Chromium.abc'] }],
     ['cannot list /dev/shm', { devShm: 'EACCES' }],
+    ["has the host's (empty) /dev/shm", { devShmIsOwn: false }],
+    ['runs outside the memory-capped slice', { cgroup: '0::/system.slice/agentweb-browser-session-1.service' }],
     ['can gain privileges', { noNewPrivs: 0 }],
     ['has no system call filter', { seccomp: 0 }],
     ['reaches D-Bus', { dbusSocket: true }],
@@ -297,6 +301,10 @@ describe('sandbox files the deploy installs (ENG-3187)', () => {
     expect(wrapper).toContain('-p TemporaryFileSystem="$WORK_ROOT:ro" -p BindPaths="$cwd"');
     expect(wrapper).toMatch(/InaccessiblePaths=[^"]*\/opt\/elasticbeanstalk[^"]*\/var\/log/);
     expect(wrapper).toMatch(/^export PATH=\/usr\/sbin:\/usr\/bin:\/sbin:\/bin$/m);
+    expect(wrapper).toContain('-p Slice=agentweb-browser.slice');
+    expect(wrapper).toContain('/usr/bin/mountpoint -q "$WORK_ROOT" ||');
+    const slice = fs.readFileSync(path.join(dir, 'agentweb-browser.slice'), 'utf8');
+    expect(slice).toMatch(/^MemoryMax=4G$/m);
   });
 
   it('keeps the proxy behind the same address rule in the kernel', () => {
@@ -327,6 +335,6 @@ describe('sandbox files the deploy installs (ENG-3187)', () => {
   });
 
   it('is not shipped with a temporary or local file', () => {
-    expect(fs.readdirSync(dir).sort()).toEqual(['agentweb-browser-egress.service', 'agentweb-browser-run', 'egress-proxy.js', 'launch.js', 'probe.js', 'sudoers']);
+    expect(fs.readdirSync(dir).sort()).toEqual(['agentweb-browser-egress.service', 'agentweb-browser-run', 'agentweb-browser.slice', 'egress-proxy.js', 'launch.js', 'probe.js', 'sudoers']);
   });
 });
