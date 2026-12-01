@@ -30,13 +30,23 @@
  *
  * New campaigns and line items are always created with entity_status PAUSED; ACTIVATE is the
  * only way to start delivery, and it is its own preview.
+ *
+ * ENG-3231 — ads from the user's own creative:
+ *   MEDIA UPLOAD   image (https URL or zoma_prepare_upload file_url) or video → X chunked upload
+ *                  (xMediaUpload.ts, STATUS polled until succeeded, bounded) → registered in the
+ *                  account media library → read back. Cannot spend, so no preview (same rule as
+ *                  Meta AD_CREATIVE UPLOAD_* and Google ASSET UPLOAD), but behind the same write gate.
+ *   AD_POST CREATE promoted-only (nullcast) post with uploaded media_keys (+ optional website
+ *                  card) on the usual preview → confirm → apply once → read-back. A nullcast post
+ *                  delivers nothing until PROMOTED_TWEET CREATE puts it on a line item that is ACTIVE.
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { xAdsListAll, xAdsRequest, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
-import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
+import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
+import { xUploadMedia, pollXMediaStatus, type XMediaCategory, type XMediaUploadOptions, type XMediaUploadResult } from '../services/xMediaUpload';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -53,7 +63,27 @@ export interface XAdsWriteDeps {
   consumedTokens: ConsumedTokens;
   /** ENG-3265: shadow-only risk telemetry on PREVIEW. Never affects the response. */
   shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+  /** ENG-3231 MEDIA UPLOAD: caller's own staged file or a public https URL → URL the server may fetch. */
+  resolveMediaUrl?: (userId: string, raw: unknown, kind: 'image' | 'video') => Promise<string>;
+  /** SSRF-safe download, capped at maxBytes. */
+  download?: (url: string, maxBytes: number) => Promise<Buffer>;
+  uploadMedia?: (bytes: Buffer, mimeType: string, category: XMediaCategory, opts: XMediaUploadOptions) => Promise<XMediaUploadResult>;
+  pollMedia?: typeof pollXMediaStatus;
 }
+
+/** X's limits for a promoted image (GIF: 15 MB); videos are capped below X's 1 GB because the server buffers them. */
+export const X_MEDIA_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const X_MEDIA_MAX_GIF_BYTES = 15 * 1024 * 1024;
+export const X_MEDIA_MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+
+const defaultResolveMediaUrl = async (userId: string, raw: unknown, kind: 'image' | 'video') => {
+  const creatives = await import('./metaToolkitCreatives');
+  return kind === 'image' ? creatives.resolveZomaImageUrl(userId, raw, 'media_url') : creatives.resolveZomaVideoUrl(userId, raw, 'media_url');
+};
+const defaultDownload = async (url: string, maxBytes: number) => {
+  const { fetchBufferFollowingRedirects, DEFAULT_MAX_REDIRECTS } = await import('../utils/ssrfGuard');
+  return (await fetchBufferFollowingRedirects(url, {}, DEFAULT_MAX_REDIRECTS, 5 * 60_000, maxBytes)).buffer;
+};
 
 export const defaultXAdsWriteDeps: XAdsWriteDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId, undefined, 'x_ads'),
@@ -63,6 +93,10 @@ export const defaultXAdsWriteDeps: XAdsWriteDeps = {
   secret: () => getJwtSecret(),
   now: () => Date.now(),
   consumedTokens: defaultConsumedTokenStore,
+  resolveMediaUrl: defaultResolveMediaUrl,
+  download: defaultDownload,
+  uploadMedia: xUploadMedia,
+  pollMedia: pollXMediaStatus,
 };
 
 /**
@@ -103,6 +137,8 @@ function defaultXShadowClassify(change: CampaignChange, c: CampaignChangeClassif
 
 const ID = /^[A-Za-z0-9]{1,32}$/;
 const NUMERIC_ID = /^\d{1,25}$/;
+/** X media keys look like 3_1234567890 (type prefix + media id). */
+const MEDIA_KEY = /^\d{1,2}_\d{1,25}$/;
 const PLACEMENTS = ['ALL_ON_TWITTER', 'PUBLISHER_NETWORK', 'TWITTER_PROFILE', 'TWITTER_SEARCH', 'TWITTER_TIMELINE'];
 
 const requireId = (v: unknown, field: string): string => {
@@ -140,7 +176,24 @@ interface ValidatedXWrite {
   fields: Record<string, string | number>;
   targeting: TargetingCriterion[];
   tweetIds?: string[];
+  /** AD_POST CREATE: media in post order, and the optional website card. */
+  mediaKeys?: string[];
+  card?: { websiteUrl: string; headline: string };
+  /** MEDIA UPLOAD. */
+  media?: { type: 'IMAGE' | 'VIDEO'; url?: string; key?: string; name?: string };
 }
+
+const httpsUrl = (v: unknown, field: string): string => {
+  let url: URL;
+  try {
+    url = new URL(String(v));
+  } catch {
+    throw new MetaToolkitRefusal(`${field} must be an https URL.`);
+  }
+  if (url.protocol !== 'https:' || typeof v !== 'string' || v.length > 1000) throw new MetaToolkitRefusal(`${field} must be an https URL.`);
+  return url.toString();
+};
+const chars = (s: string) => [...s].length;
 
 export function validateXAdsWriteShape(args: any, currency: string): ValidatedXWrite {
   assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args);
@@ -248,6 +301,39 @@ export function validateXAdsWriteShape(args: any, currency: string): ValidatedXW
       const tweetIds = stringList(args.tweet_ids, 'tweet_ids', 50, NUMERIC_ID);
       return { op, parent: { kind: 'line_item', id: lineItemId }, fields: { line_item_id: lineItemId, tweet_ids: tweetIds.join(',') }, targeting: [], tweetIds };
     }
+    case 'MEDIA UPLOAD': {
+      if (!(X_ADS_MEDIA_TYPES as readonly string[]).includes(args.media_type)) throw new MetaToolkitRefusal(`media_type must be ${X_ADS_MEDIA_TYPES.join(' or ')}.`);
+      const hasUrl = args.media_url !== undefined;
+      const hasKey = args.media_key !== undefined;
+      if (hasUrl === hasKey) throw new MetaToolkitRefusal('MEDIA UPLOAD needs exactly one of media_url (a new upload) or media_key (re-check an upload that was still PROCESSING).');
+      if (hasKey && (typeof args.media_key !== 'string' || !MEDIA_KEY.test(args.media_key))) throw new MetaToolkitRefusal('media_key must be a media_key returned by MEDIA UPLOAD (e.g. 7_1234567890).');
+      if (hasUrl && (typeof args.media_url !== 'string' || !args.media_url.trim())) throw new MetaToolkitRefusal('media_url must be a public https URL or the file_url from zoma_prepare_upload.');
+      const name = args.name === undefined ? undefined : requireName(args.name);
+      return { op, fields: {}, targeting: [], media: { type: args.media_type, url: hasUrl ? args.media_url.trim() : undefined, key: hasKey ? args.media_key : undefined, name } };
+    }
+    case 'AD_POST CREATE': {
+      if (typeof args.text !== 'string' || !args.text.trim() || chars(args.text) > 280) throw new MetaToolkitRefusal('text must be 1-280 characters.');
+      const mediaKeys = (() => {
+        if (!Array.isArray(args.media_keys) || args.media_keys.length === 0 || args.media_keys.length > 4
+          || !args.media_keys.every((k: unknown) => typeof k === 'string' && MEDIA_KEY.test(k))) {
+          throw new MetaToolkitRefusal('media_keys must be 1-4 media_key values from MEDIA UPLOAD.');
+        }
+        if (new Set(args.media_keys).size !== args.media_keys.length) throw new MetaToolkitRefusal('media_keys must not repeat.');
+        return args.media_keys as string[];
+      })();
+      let card: ValidatedXWrite['card'];
+      if (args.website_url !== undefined || args.headline !== undefined) {
+        const websiteUrl = httpsUrl(args.website_url, 'website_url');
+        if (typeof args.headline !== 'string' || !args.headline.trim() || chars(args.headline) > 70) {
+          throw new MetaToolkitRefusal('A website card needs headline, 1-70 characters.');
+        }
+        if (mediaKeys.length !== 1) throw new MetaToolkitRefusal('A website card carries exactly one image or video: pass one media_key.');
+        card = { websiteUrl, headline: args.headline.trim() };
+      }
+      fields.text = args.text;
+      fields.nullcast = 'true';
+      return { op, fields, targeting: [], mediaKeys, card };
+    }
     default:
       throw new MetaToolkitRefusal(`${op} is not part of the X Ads toolkit surface.`);
   }
@@ -274,6 +360,23 @@ const NO_FUNDING =
 
 /** Outcome-unknown transport failures (the write may have applied). */
 const outcomeUnknown = (error: unknown) => error instanceof XAdsApiError && (error.status === 0 || error.status >= 500 || error.status === 408);
+
+/** What the bytes actually are (magic numbers), so a renamed or mislabelled file is caught before X sees it. */
+export function sniffXMedia(b: Buffer): { mime: string; category: XMediaCategory } | null {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { mime: 'image/png', category: 'tweet_image' };
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return { mime: 'image/jpeg', category: 'tweet_image' };
+  if (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1'))) return { mime: 'image/gif', category: 'tweet_gif' };
+  if (b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP') return { mime: 'image/webp', category: 'tweet_image' };
+  if (b.length >= 12 && b.subarray(4, 8).toString('latin1') === 'ftyp') {
+    return { mime: b.subarray(8, 12).toString('latin1') === 'qt  ' ? 'video/quicktime' : 'video/mp4', category: 'amplify_video' };
+  }
+  return null;
+}
+
+const mb = (bytes: number) => `${Math.round(bytes / 1048576)} MB`;
+/** X echoes &, < and > HTML-escaped and appends t.co links for media/cards; compare the words. */
+const postText = (s: unknown) => String(s ?? '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
 
 export async function executeXAdsWrite(
   userId: string,
@@ -311,6 +414,18 @@ export async function executeXAdsWrite(
     return row;
   };
   const money = (micros: unknown) => (typeof micros === 'number' ? `${formatMicros(micros, currency)} (= ${micros} micros)` : 'not set');
+  /** A media library entry, or null when this account's library does not have it. */
+  const readMedia = async (key: string) => {
+    try {
+      const row = (await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }))?.data;
+      return row && !row.deleted ? row : null;
+    } catch (error) {
+      if (error instanceof XAdsApiError && error.status === 404) return null;
+      throw error;
+    }
+  };
+
+  if (v.op === 'MEDIA UPLOAD') return uploadXMedia(userId, v.media!, session, acct, deps, call, readMedia);
 
   // State the preview describes (and the token is bound to).
   const lines: string[] = ['PREVIEW — nothing has changed yet.'];
@@ -359,6 +474,25 @@ export async function executeXAdsWrite(
     state = { parent: pick(lineItem, STABLE.line_item) };
     lines.push(`Promote post(s) ${v.tweetIds!.join(', ')} on line item "${lineItem.name}" (line item is ${lineItem.entity_status}).`);
     if (lineItem.entity_status === 'ACTIVE') lines.push('This line item is ACTIVE, so these posts can start delivering (and spending) as soon as X approves them.');
+  } else if (v.op === 'AD_POST CREATE') {
+    const users = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/promotable_users` });
+    const owner = users.find((u) => !u.deleted && u.promotable_user_type === 'FULL');
+    if (!owner?.user_id) throw new MetaToolkitRefusal(`X Ads account ${session.accountId} has no full promotable user to post as. Nothing was sent.`);
+    const media = [];
+    for (const key of v.mediaKeys!) {
+      const row = await readMedia(key);
+      if (!row) throw new MetaToolkitRefusal(`media_key ${key} is not in this X Ads account's media library. Upload it with MEDIA UPLOAD first. Nothing was sent.`);
+      if (/FAIL/i.test(String(row.media_status ?? ''))) throw new MetaToolkitRefusal(`media_key ${key} failed processing on X (${row.media_status}); upload the file again. Nothing was sent.`);
+      media.push(row);
+    }
+    if (media.length > 1 && media.some((m) => m.media_type !== 'IMAGE')) {
+      throw new MetaToolkitRefusal('A post carries up to 4 images, or exactly one video or GIF. Nothing was sent.');
+    }
+    state = { as_user_id: String(owner.user_id), media: media.map((m) => pick(m, ['media_key', 'media_type'])) };
+    lines.push(`Create a promoted-only (nullcast) post as X user ${owner.user_id}: "${v.fields.text}".`);
+    lines.push(`Media: ${media.map((m) => `${m.media_key} (${m.media_type ?? 'media'}${m.name ? `, "${m.name}"` : ''})`).join(', ')}.`);
+    if (v.card) lines.push(`Website card: headline "${v.card.headline}" linking to ${v.card.websiteUrl}.`);
+    lines.push('A promoted-only post does not appear on the profile or in followers\' timelines and spends nothing. It delivers only after PROMOTED_TWEET CREATE puts it on a line item that is ACTIVE.');
   } else {
     const kind = v.target!.kind;
     const prior = await mustRead(kind, v.target!.id);
@@ -423,7 +557,10 @@ export async function executeXAdsWrite(
     if (!verdict.allowed) throw new MetaToolkitRefusal(`Activating would start spend at its daily budget. ${spendCeilingRefusalMessage(verdict, policy, activateBudgetMicros, undefined, currency)}`);
   }
 
-  const fingerprint = previewFingerprint({ platform: 'x_ads', userId, accountId: session.accountId, op: v.op, fields: v.fields, targeting: v.targeting, state, currency });
+  const fingerprint = previewFingerprint({
+    platform: 'x_ads', userId, accountId: session.accountId, op: v.op, fields: v.fields, targeting: v.targeting, state, currency,
+    ...(v.mediaKeys ? { mediaKeys: v.mediaKeys, card: v.card ?? null } : {}),
+  });
   const now = deps.now();
   const secret = deps.secret();
   if (confirm !== true) {
@@ -452,6 +589,7 @@ export async function executeXAdsWrite(
 
   // Apply once.
   let createdId: string | undefined;
+  let cardUri: string | undefined;
   try {
     if (v.op === 'CAMPAIGN CREATE') {
       createdId = (await call({ method: 'POST', path: `/accounts/${acct}/campaigns`, query: v.fields }))?.data?.id;
@@ -464,6 +602,28 @@ export async function executeXAdsWrite(
       createdId = (await call({ method: 'POST', path: `/accounts/${acct}/line_items`, query: liQuery }))?.data?.id;
     } else if (v.op === 'PROMOTED_TWEET CREATE') {
       await call({ method: 'POST', path: `/accounts/${acct}/promoted_tweets`, query: v.fields });
+    } else if (v.op === 'AD_POST CREATE') {
+      const query: Record<string, unknown> = { text: v.fields.text, nullcast: true, as_user_id: state.as_user_id };
+      if (v.card) {
+        // The website card carries the one media; the post carries the card.
+        cardUri = (await call({
+          method: 'POST',
+          path: `/accounts/${acct}/cards`,
+          json: {
+            name: v.card.headline,
+            components: [
+              { type: 'MEDIA', media_key: v.mediaKeys![0] },
+              { type: 'DETAILS', title: v.card.headline, destination: { type: 'WEBSITE', url: v.card.websiteUrl } },
+            ],
+          },
+        }))?.data?.card_uri;
+        if (!cardUri) throw new XAdsApiError('X created no card_uri for the website card.', 502);
+        query.card_uri = cardUri;
+      } else {
+        query.media_keys = v.mediaKeys!.join(',');
+      }
+      const post = (await call({ method: 'POST', path: `/accounts/${acct}/tweet`, query }))?.data;
+      createdId = post?.id_str ?? (post?.id !== undefined ? String(post.id) : undefined);
     } else {
       await call({ method: 'PUT', path: `/accounts/${acct}/${PATH[v.target!.kind]}/${encodeURIComponent(v.target!.id)}`, query: v.fields });
     }
@@ -474,6 +634,10 @@ export async function executeXAdsWrite(
         verification: 'UNCONFIRMED' as WriteVerification,
         message: `X did not give a definite answer (${(error as Error).message}). The change may have applied: re-read with x_ads_read before retrying so nothing is duplicated.`,
       };
+    }
+    if (cardUri) {
+      throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`);
     }
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`);
   }
@@ -503,6 +667,25 @@ export async function executeXAdsWrite(
       verification = missing.length ? 'MISMATCH' : 'CONFIRMED';
       result.promoted_tweet_ids = rows.filter((r) => v.tweetIds!.includes(String(r.tweet_id))).map((r) => r.id);
       if (missing.length) result.missing_tweet_ids = missing;
+    } else if (v.op === 'AD_POST CREATE') {
+      result.id = createdId;
+      result.post_id = createdId;
+      if (cardUri) result.card_uri = cardUri;
+      if (createdId) {
+        const rows = (await call({
+          path: `/accounts/${acct}/tweets`, query: { tweet_type: 'PUBLISHED', timeline_type: 'NULLCAST', tweet_ids: createdId },
+        }))?.data;
+        const row = (Array.isArray(rows) ? rows : []).find((r: any) => String(r?.id_str ?? r?.id) === createdId);
+        const textOk = row && postText(row.full_text ?? row.text) === postText(v.fields.text);
+        const cardOk = !cardUri || !row || row.card_uri === undefined || row.card_uri === cardUri;
+        verification = row && textOk && cardOk ? 'CONFIRMED' : 'MISMATCH';
+        if (row && !textOk) result.mismatched_fields = ['text'];
+        if (row && !cardOk) result.mismatched_fields = [...((result.mismatched_fields as string[]) ?? []), 'card_uri'];
+      }
+      if (verification === 'CONFIRMED') {
+        result.next_step = `To run it as an ad: x_ads_write entity_type PROMOTED_TWEET, action CREATE, line_item_id, tweet_ids ["${createdId}"] `
+          + '(on a PAUSED line item nothing spends until its own ACTIVATE).';
+      }
     } else {
       const kind = v.target?.kind ?? (v.op === 'CAMPAIGN CREATE' ? 'campaign' : 'line_item');
       const id = v.target?.id ?? createdId;
@@ -544,4 +727,108 @@ export async function executeXAdsWrite(
     ? `${v.op} applied and verified on X.`
     : `${v.op} was sent to X but the read-back did not confirm it (${verification}). Re-read with x_ads_read before retrying.`;
   return result;
+}
+
+/**
+ * ENG-3231 MEDIA UPLOAD: download (SSRF-safe, capped) → X chunked upload → media library →
+ * read-back. Cannot spend; nothing is posted. With media_key only, re-checks an upload that was
+ * still processing and registers it once X has finished.
+ */
+async function uploadXMedia(
+  userId: string,
+  media: NonNullable<ValidatedXWrite['media']>,
+  session: XAdsSession,
+  acct: string,
+  deps: XAdsWriteDeps,
+  call: <T = any>(opts: Omit<XAdsRequestOptions, 'credentials' | 'fetchImpl'>) => Promise<T>,
+  readMedia: (key: string) => Promise<any>,
+) {
+  const op = 'MEDIA UPLOAD';
+  const uploadOpts: XMediaUploadOptions = { credentials: session.credentials, now: deps.now };
+  let mediaKey: string;
+  let upload: { state: string; error?: string };
+
+  if (media.key) {
+    mediaKey = media.key;
+    if (!(await readMedia(mediaKey))) {
+      upload = await (deps.pollMedia ?? pollXMediaStatus)(mediaKey.split('_')[1], uploadOpts, 1);
+    } else {
+      upload = { state: 'succeeded' };
+    }
+  } else {
+    const kind = media.type === 'IMAGE' ? 'image' : 'video';
+    const fetchUrl = await (deps.resolveMediaUrl ?? defaultResolveMediaUrl)(userId, media.url, kind);
+    const cap = kind === 'image' ? X_MEDIA_MAX_GIF_BYTES : X_MEDIA_MAX_VIDEO_BYTES;
+    let bytes: Buffer;
+    try {
+      bytes = await (deps.download ?? defaultDownload)(fetchUrl, cap);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Could not download that ${kind} (${error instanceof Error ? error.message : 'unknown error'}). Check the URL, or upload the file with zoma_prepare_upload. Nothing was sent to X.`);
+    }
+    const sniffed = sniffXMedia(bytes);
+    if (!sniffed || (kind === 'image') !== (sniffed.category !== 'amplify_video')) {
+      throw new MetaToolkitRefusal(`That file is not ${kind === 'image' ? 'a JPG, PNG, GIF or WebP image' : 'an MP4 or MOV video'}. Nothing was sent to X.`);
+    }
+    const limit = sniffed.category === 'tweet_image' ? X_MEDIA_MAX_IMAGE_BYTES : sniffed.category === 'tweet_gif' ? X_MEDIA_MAX_GIF_BYTES : X_MEDIA_MAX_VIDEO_BYTES;
+    if (bytes.length > limit) throw new MetaToolkitRefusal(`That ${kind} is ${mb(bytes.length)}; X accepts at most ${mb(limit)}. Nothing was sent to X.`);
+    try {
+      const done = await (deps.uploadMedia ?? xUploadMedia)(bytes, sniffed.mime, sniffed.category, uploadOpts);
+      mediaKey = done.mediaKey;
+      upload = done;
+    } catch (error) {
+      throw new MetaToolkitRefusal(`X did not accept the upload: ${(error as Error).message}. Nothing was added to the media library.`);
+    }
+  }
+
+  if (upload.state === 'failed') {
+    throw new MetaToolkitRefusal(`X could not process this media (${upload.error ?? 'processing failed'}). Try another file. Nothing was added to the media library.`);
+  }
+  if (upload.state !== 'succeeded') {
+    return {
+      success: false,
+      status: 'PROCESSING',
+      op,
+      media_key: mediaKey,
+      message: `X is still processing this ${media.type === 'VIDEO' ? 'video' : 'file'}. Wait a minute, then call x_ads_write entity_type MEDIA, action UPLOAD, media_type ${media.type}, media_key "${mediaKey}" to finish (do not upload it again).`,
+    };
+  }
+
+  // Register once: a re-check of a key that is already in the library is not posted again.
+  if (!(await readMedia(mediaKey))) {
+    try {
+      await call({ method: 'POST', path: `/accounts/${acct}/media_library`, query: { media_key: mediaKey, ...(media.name ? { name: media.name } : {}) } });
+    } catch (error) {
+      if (outcomeUnknown(error)) {
+        return {
+          success: false, op, id: mediaKey, media_key: mediaKey, verification: 'UNCONFIRMED' as WriteVerification,
+          message: `X did not give a definite answer adding ${mediaKey} to the media library (${(error as Error).message}). Re-check with media_key "${mediaKey}".`,
+        };
+      }
+      throw new MetaToolkitRefusal(`X uploaded the media (${mediaKey}) but would not add it to the account media library: ${(error as Error).message}`);
+    }
+  }
+
+  let verification: WriteVerification;
+  let row: any = null;
+  try {
+    row = await readMedia(mediaKey);
+    verification = row && String(row.media_key) === mediaKey ? 'CONFIRMED' : 'MISMATCH';
+  } catch {
+    verification = 'UNCONFIRMED';
+  }
+  return {
+    success: verification === 'CONFIRMED',
+    op,
+    id: mediaKey,
+    media_key: mediaKey,
+    media_type: row?.media_type,
+    media_status: row?.media_status,
+    verification,
+    message: verification === 'CONFIRMED'
+      ? `Uploaded to X and added to the media library as ${mediaKey}. Nothing was posted and nothing spends.`
+      : `The media was uploaded but the media library read-back did not confirm it (${verification}). Re-check with media_key "${mediaKey}".`,
+    ...(verification === 'CONFIRMED'
+      ? { next_step: `Create the ad post: x_ads_write entity_type AD_POST, action CREATE, text, media_keys ["${mediaKey}"] (optional website_url + headline for a website card).` }
+      : {}),
+  };
 }
