@@ -6,7 +6,9 @@
 const net = require('net');
 const { spawn } = require('child_process');
 
-const EGRESS_SOCKET = '/run/agentweb-browser-egress/proxy.sock';
+// A folder the deploy makes and the proxy's own (static) user owns, not a systemd RuntimeDirectory: that one is deleted and recreated on every proxy
+// restart, which would strand running sandboxes on the old copy. This path is looked up afresh on every connection.
+const EGRESS_SOCKET = '/var/lib/agentweb-browser/egress/proxy.sock';
 const PROXY_PORT = 3128;
 const MCP_CLI = '/var/app/current/node_modules/@playwright/mcp/cli.js';
 const PROBE = '/usr/local/libexec/agentweb-browser/probe.js';

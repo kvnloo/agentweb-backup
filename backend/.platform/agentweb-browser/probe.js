@@ -116,6 +116,7 @@ async function main() {
     ownFolder: path.basename(process.cwd()),
     workRootListing: listing(path.dirname(process.cwd())),
     transientUnits: listing('/run/systemd/transient'),
+    devShm: listing('/dev/shm'),
     noNewPrivs: status.noNewPrivs,
     seccomp: status.seccomp,
     dbusSocket,

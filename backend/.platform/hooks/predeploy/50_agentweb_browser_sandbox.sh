@@ -10,6 +10,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../agentweb-browser" && pwd)"
 APP_USER=webapp
 SHARED_GROUP=agentweb-browser
+EGRESS_USER=agentweb-egress
 BASE=/var/lib/agentweb-browser
 
 log() { echo "agentweb-browser-sandbox: $*"; }
@@ -20,9 +21,41 @@ install_sandbox() {
   id "$APP_USER" >/dev/null 2>&1 || { log "user $APP_USER does not exist"; return 1; }
   id -nG "$APP_USER" | tr ' ' '\n' | grep -qx "$SHARED_GROUP" || usermod -aG "$SHARED_GROUP" "$APP_USER"
 
-  # The work root: the backend makes one folder per browser server in it (group-shared with that server); the servers cannot list it.
+  # The egress proxy's own static user, in the shared group, with no login and no home.
+  id "$EGRESS_USER" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin --gid "$SHARED_GROUP" "$EGRESS_USER"
+
+  # The work root: the backend makes one folder per browser server in it (group-shared with that server); the servers cannot list it. It is a
+  # 2 GiB tmpfs with a mount unit of its own (a reboot brings it back; a failed mount cannot stop the boot), so a sandbox cannot fill the root
+  # volume, and what a sandbox writes there also counts against its own MemoryMax.
   install -d -o root -g root -m 0755 "$BASE"
-  install -d -o "$APP_USER" -g "$SHARED_GROUP" -m 0710 "$BASE/work"
+  install -d -m 0710 "$BASE/work"
+  local app_uid group_gid mount_unit
+  app_uid=$(id -u "$APP_USER")
+  group_gid=$(getent group "$SHARED_GROUP" | cut -d: -f3)
+  mount_unit=$(systemd-escape -p --suffix=mount "$BASE/work")
+  cat > "/etc/systemd/system/$mount_unit" <<UNIT
+# ENG-3187 phase B: the browser sandboxes' work folders (installed by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh).
+[Unit]
+Description=AgentWeb browser sandbox work folders (size-capped)
+
+[Mount]
+What=tmpfs
+Where=$BASE/work
+Type=tmpfs
+Options=size=2g,mode=0710,uid=${app_uid},gid=${group_gid},nosuid,nodev,noexec
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 0644 "/etc/systemd/system/$mount_unit"
+  systemctl daemon-reload
+  systemctl enable "$mount_unit" >/dev/null 2>&1
+  mountpoint -q "$BASE/work" || systemctl start "$mount_unit"
+  mountpoint -q "$BASE/work"
+  chown "$APP_USER:$SHARED_GROUP" "$BASE/work"
+  chmod 0710 "$BASE/work"
+  # The proxy's socket folder: the group may traverse it and use the socket, only the proxy may create or replace anything in it.
+  install -d -o "$EGRESS_USER" -g "$SHARED_GROUP" -m 0750 "$BASE/egress"
 
   install -d -o root -g root -m 0755 /usr/local/libexec/agentweb-browser
   local file

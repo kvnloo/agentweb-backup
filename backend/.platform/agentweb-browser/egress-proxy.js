@@ -15,7 +15,7 @@ const dns = require('dns');
 const fs = require('fs');
 const os = require('os');
 
-const SOCKET_PATH = process.argv[2] || '/run/agentweb-browser-egress/proxy.sock';
+const SOCKET_PATH = process.argv[2] || '/var/lib/agentweb-browser/egress/proxy.sock';
 const CONNECT_TIMEOUT_MS = 15000;
 const LOOKUP_TIMEOUT_MS = 5000;
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -107,8 +107,9 @@ const server = http.createServer(async (req, res) => {
   const headers = { ...req.headers };
   delete headers['proxy-connection'];
   delete headers['proxy-authorization'];
+  // agent: false: a fresh connection per request, so the connect timer below always sees 'connect' (a reused keep-alive socket never fires it).
   const upstream = http.request({
-    host: resolved.address, port: target.port, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false,
+    host: resolved.address, port: target.port, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, agent: false,
   }, (upstreamRes) => {
     try {
       res.writeHead(safeStatus(upstreamRes.statusCode), upstreamRes.rawHeaders);
@@ -147,20 +148,24 @@ server.on('connect', async (req, clientSocket, head) => {
   }
   const upstream = net.connect({ host: resolved.address, port: target.port });
   const connectTimer = setTimeout(() => upstream.destroy(new Error('connect timeout')), CONNECT_TIMEOUT_MS);
+  let established = false;
+  const closeBoth = () => { upstream.destroy(); clientSocket.destroy(); };
   upstream.once('connect', () => {
     clearTimeout(connectTimer);
+    established = true;
     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) upstream.write(head);
-    upstream.setTimeout(IDLE_TIMEOUT_MS, () => upstream.destroy());
-    clientSocket.setTimeout(IDLE_TIMEOUT_MS, () => clientSocket.destroy());
+    upstream.setTimeout(IDLE_TIMEOUT_MS, closeBoth);
+    clientSocket.setTimeout(IDLE_TIMEOUT_MS, closeBoth);
+    // pipe() ends each side when the other ends, after flushing what is queued; destroying on 'close' would drop the tail of a response.
     upstream.pipe(clientSocket);
     clientSocket.pipe(upstream);
   });
   upstream.on('error', () => {
     clearTimeout(connectTimer);
-    if (!clientSocket.destroyed) clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    if (!established) { if (!clientSocket.destroyed) clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); }
+    else clientSocket.destroy();
   });
-  upstream.on('close', () => clientSocket.destroy());
   clientSocket.on('close', () => upstream.destroy());
 });
 
@@ -171,8 +176,11 @@ function start() {
   // One hostile response must not take the proxy (and every browser's browsing) down.
   process.on('uncaughtException', (error) => console.error(`egress proxy error: ${error && error.message}`));
   try { fs.unlinkSync(SOCKET_PATH); } catch { /* not there */ }
+  // A proxy that cannot listen must exit (systemd restarts it), not sit there looking alive behind the uncaughtException logger.
+  server.once('error', (error) => { console.error(`egress proxy cannot listen on ${SOCKET_PATH}: ${error.message}`); process.exit(1); });
   server.listen(SOCKET_PATH, () => {
-    // The browser servers reach the socket through the shared group (the directory is the group's; the socket is group-writable).
+    // The browser servers reach the socket through the shared group: they may traverse the folder (0750, this user's) and write to the socket, but
+    // cannot create, replace or remove anything in the folder.
     fs.chmodSync(SOCKET_PATH, 0o660);
     console.log(`browser egress proxy listening on ${SOCKET_PATH}`);
   });
