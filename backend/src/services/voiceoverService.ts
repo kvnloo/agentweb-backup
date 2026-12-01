@@ -217,13 +217,25 @@ export interface MuxResult {
   error?: string;
 }
 
+/** Largest video and audio file a mux downloads, and the total time allowed for each download (ENG-2840; there were no limits). */
+export const MUX_VIDEO_MAX_BYTES = 200 * 1024 * 1024;
+export const MUX_AUDIO_MAX_BYTES = 50 * 1024 * 1024;
+const MUX_DOWNLOAD_TIMEOUT_MS = 120_000;
+
 /**
- * Download a file from an S3 URL to a temp path.
+ * Download a caller-given file to a temp path. The URL comes from the agent's arguments, so it goes through the SSRF-guarded fetch
+ * (public addresses only, every redirect checked) with a byte cap and a total time limit; a refused URL gets one generic message.
  */
-async function downloadToTemp(url: string, ext: string): Promise<string> {
-  const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 120000 });
+async function downloadToTemp(url: string, ext: string, maxBytes: number, userId: string): Promise<string> {
+  const { fetchCallerUrlBuffer } = await import('../utils/callerUrlFetch');
+  const { buffer } = await fetchCallerUrlBuffer(url, {
+    tool: 'mux_video_with_audio',
+    userId,
+    maxBytes,
+    timeoutMs: MUX_DOWNLOAD_TIMEOUT_MS,
+  });
   const tmpPath = path.join(os.tmpdir(), `remotion-mux-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
-  fs.writeFileSync(tmpPath, Buffer.from(response.data as ArrayBuffer));
+  fs.writeFileSync(tmpPath, buffer);
   return tmpPath;
 }
 
@@ -249,8 +261,8 @@ export async function muxVideoWithAudio(
 
     console.log(`VoiceoverService: Downloading video and audio for mux...`);
     [videoPath, audioPath] = await Promise.all([
-      downloadToTemp(videoUrl, '.mp4'),
-      downloadToTemp(audioUrl, '.mp3'),
+      downloadToTemp(videoUrl, '.mp4', MUX_VIDEO_MAX_BYTES, userId),
+      downloadToTemp(audioUrl, '.mp3', MUX_AUDIO_MAX_BYTES, userId),
     ]);
 
     outputPath = path.join(os.tmpdir(), `muxed-${Date.now()}.mp4`);
