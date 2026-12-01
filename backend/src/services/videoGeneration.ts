@@ -270,8 +270,11 @@ export class VideoService {
       console.error('❌ Failed to download input image:', String(error?.message ?? '').slice(0, 200));
       throw new Error('the image could not be downloaded');
     }
+    // Some stores serve images with a generic type (S3 uploads default to binary/octet-stream), so a missing or generic type is sent as
+    // PNG as before; only a type that is clearly something else (a page, JSON, a video) is refused.
     const contentType = String(fetched.contentType || '').split(';')[0].trim().toLowerCase();
-    if (contentType && !contentType.startsWith('image/')) {
+    const genericType = contentType === '' || contentType === 'application/octet-stream' || contentType === 'binary/octet-stream';
+    if (!genericType && !contentType.startsWith('image/')) {
       throw new Error('the link is not an image');
     }
     return { buffer: fetched.buffer, mimeType: contentType.startsWith('image/') ? contentType : 'image/png' };
