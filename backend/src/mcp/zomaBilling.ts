@@ -30,6 +30,7 @@ import {
 } from '../services/mcpUsageEventsService';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZomaNotReadyError } from './zomaErrors';
+import { zomaOpenTesterWindowActive } from '../services/zomaOpenWindow';
 import { formatEarlySignupFreeUntil, userHasEarlySignupFree } from './zomaEarlySignup';
 
 export const ZOMA_PLAN_PRODUCT_TAG = 'zoma_plan';
@@ -470,6 +471,8 @@ export async function assertZomaPublishAllowed(
 ): Promise<void> {
   const cfg = deps.config();
   if (!cfg.enabled) return;
+  // ENG-2781 option (a): no billing during the flagged open tester window.
+  if (zomaOpenTesterWindowActive(deps.now())) return;
   // Early-signup free period (dark unless ZOMA_EARLY_SIGNUP_FREE_ENABLED=true).
   if (await userHasEarlySignupFree(userId, deps.getUser, deps.now())) return;
   let state: ZomaPlanState;
@@ -521,6 +524,8 @@ export interface ZomaPlanSummary {
 export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaPlanSummary | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
+  // ENG-2781 option (a): nothing is billed during the flagged open window, so no trial checkout either.
+  if (zomaOpenTesterWindowActive(deps.now())) return { status: 'none', publish_enabled: true };
   const early = await userHasEarlySignupFree(userId, deps.getUser, deps.now());
   const freeSummary = (): ZomaPlanSummary => ({ status: 'none', publish_enabled: true, free_until: formatEarlySignupFreeUntil(early!) });
   try {
@@ -648,6 +653,8 @@ export async function reportZomaBillableCall(
   const cfg = deps.config();
   if (!cfg.enabled) return false;
   const now = deps.now();
+  // ENG-2781 option (a): no usage is metered to Stripe during the flagged open window.
+  if (zomaOpenTesterWindowActive(now)) return false;
   let cached = customerCache.get(userId);
   if (!cached || (cached.id === null && now - cached.checkedAt > NO_CUSTOMER_TTL_MS)) {
     cached = { id: await deps.findCustomerId(userId), checkedAt: now };
