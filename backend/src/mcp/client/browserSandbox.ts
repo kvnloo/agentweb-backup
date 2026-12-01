@@ -5,7 +5,7 @@
  * own OS user on the backend's own network, so code that escapes Playwright's `browser_run_code` into Node could read /proc/<backend pid>/environ, the
  * backend on loopback and the cloud metadata token. Here the server is started through `sudo agentweb-browser-run`, a root-owned wrapper the deploy
  * installs (backend/.platform/agentweb-browser/, set up by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh), which runs it as a throwaway user in
- * a systemd sandbox: other users' processes invisible, a read-only system with only its own work folder writable, its own /tmp, /dev and an empty /run,
+ * a systemd sandbox: other users' processes invisible, a read-only system with only its own work folder writable, its own /tmp, /dev, /dev/shm and an empty /run,
  * the platform's settings and logs not mounted, and a network namespace of its own whose only way out is an egress proxy to public IPv4 web addresses.
  *
  * Production fails closed: anywhere NODE_ENV is not `development` or `test` (it is unset on Elastic Beanstalk, see app.ts on ENG-1751), a browser
@@ -15,7 +15,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { spawn, spawnSync } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import os from 'os';
 import { playwrightWorkDirPrefix } from './playwrightContainment';
 
@@ -76,15 +76,32 @@ export function isSandboxWorkDir(dir: string): boolean {
 }
 
 /**
- * Remove a sandboxed browser server's folder. Not with fs.rmSync: that walks by path, so code still running in the sandbox could swap a sub-folder
- * for a symlink between the listing and the deletes and make the backend delete the link target's contents. GNU rm opens each folder without
- * following links and deletes relative to it. Throws when rm could not remove everything.
+ * Remove a sandboxed browser server's folder, in the background (a big tree must not stall the event loop). Not with fs.rmSync: that walks by path,
+ * so code still running in the sandbox could swap a sub-folder for a symlink between the listing and the deletes and make the backend delete the
+ * link target's contents. GNU rm opens each folder without following links and deletes relative to it. The wrapper also removes the folder, as
+ * root, once the sandbox has stopped, so whatever this cannot remove (a folder the sandbox made 0700) still goes. Throws only for a path that is
+ * not a sandbox work folder.
  */
 export function removeSandboxWorkDir(dir: string): void {
   if (!isSandboxWorkDir(dir)) throw new Error(`MCP: refusing to remove ${dir}: not a browser sandbox work folder`);
-  const result = spawnSync(RM, ['-rf', '--one-file-system', '--', dir], { encoding: 'utf8', timeout: 30_000 });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`rm exited ${result.status}: ${String(result.stderr).trim().slice(0, 200)}`);
+  execFile(RM, ['-rf', '--one-file-system', '--', dir], { timeout: 120_000 }, (error, _stdout, stderr) => {
+    if (error) console.warn(`MCP: could not fully remove the browser sandbox folder ${dir} (the sandbox wrapper removes it when the sandbox stops): ${String(stderr || error.message).trim().slice(0, 200)}`);
+  });
+}
+
+/** tmpfs's filesystem magic number (statfs f_type). */
+const TMPFS_MAGIC = 0x01021994;
+/** The most the work root may hold: the deploy mounts it as a tmpfs of 2 GiB, so a sandbox cannot fill the root volume. */
+const WORK_ROOT_MAX_BYTES = 4 * 1024 ** 3;
+
+/** Whether the work root is a size-capped tmpfs (checked from the backend's side; the sandbox sees it only through its own folder). */
+export function workRootIsCapped(statfs: (dir: string) => { type: number; blocks: number; bsize: number } = (dir) => fs.statfsSync(dir)): boolean {
+  try {
+    const info = statfs(BROWSER_SANDBOX_WORK_ROOT);
+    return info.type === TMPFS_MAGIC && info.blocks * info.bsize <= WORK_ROOT_MAX_BYTES;
+  } catch {
+    return false;
+  }
 }
 
 /** Write a file the sandboxed server must read (its config): group-readable, whatever this process's umask is. */
@@ -108,6 +125,7 @@ export interface SandboxProbe {
   ownFolder?: string;
   workRootListing?: string[] | string;
   transientUnits?: string[] | string;
+  devShm?: string[] | string;
   noNewPrivs?: number | null;
   seccomp?: number | null;
   dbusSocket?: true | string;
@@ -149,6 +167,7 @@ export function evaluateSandboxProbe(probe: SandboxProbe, backendUid: number | u
   if (probe.writeWorkFolder !== true) failures.push('cannot write its own work folder');
   if (!probe.ownFolder || JSON.stringify(probe.workRootListing) !== JSON.stringify([probe.ownFolder])) failures.push('sees other work folders');
   if (Array.isArray(probe.transientUnits)) failures.push("systemd's unit files visible");
+  if (!Array.isArray(probe.devShm) || probe.devShm.length > 0) failures.push('/dev/shm is not its own');
   if (probe.noNewPrivs !== 1) failures.push('can gain privileges');
   if (probe.seccomp !== 2) failures.push('no system call filter');
   if (probe.dbusSocket === true) failures.push('D-Bus reachable');
@@ -210,10 +229,12 @@ export async function runBrowserSandboxSelfCheck(): Promise<SandboxCheckResult> 
     const line = output.trim().split('\n').pop() || '';
     const probe = JSON.parse(line) as SandboxProbe;
     const { ok, failures } = evaluateSandboxProbe(probe, typeof process.getuid === 'function' ? process.getuid() : undefined);
-    return { ok, failures, publicViaProxy: probe.publicViaProxy, durationMs: Date.now() - started };
+    if (!workRootIsCapped()) failures.push('the work root is not a size-capped tmpfs (a sandbox could fill the disk)');
+    return { ok: ok && failures.length === 0, failures, publicViaProxy: probe.publicViaProxy, durationMs: Date.now() - started };
   } catch (error) {
     return { ok: false, failures: [(error as Error).message], durationMs: Date.now() - started };
   } finally {
+    // The wrapper already removed it once the probe's sandbox stopped; this covers a wrapper that never ran.
     if (dir) {
       try {
         removeSandboxWorkDir(dir);
