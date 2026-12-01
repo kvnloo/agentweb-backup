@@ -1,0 +1,6 @@
+## ENG-3228: ASG termination guard no longer disables itself on a transient IMDS 404 (2026-12-01)
+
+- **Problem:** `asgLifecycleGuard` stopped for good on the first 404 from `autoscaling/target-lifecycle-state`. On prod-3, instances that had read their state normally for hours hit a 404 about 2 minutes after EB began tearing down an immutable deploy's temporary ASG. `i-0ee492fd3ec111c40` logged it at 04:23:35Z (EB teardown started 04:21:30Z) and `i-039a1dfff6a5ed9e0` at 23:17:24Z on Nov 30 (teardown 23:15:31Z), with no process restart. `i-078ccde3d415a5b77` did not hit it and drained correctly.
+- **Effect:** when those instances were later replaced, nothing drained them or completed `agentweb-drain-before-terminate`. Removal waited out the 600s ALB deregistration plus the full 900s hook timeout: 26 minutes on the 2026-12-01 env update (05:42 → 06:08Z). The old instance ran scheduled jobs until 06:04Z and was shut down mid-flight, which is the ENG-764 failure mode.
+- **Fix:** the guard disables only after `OFF_ASG_READS_REQUIRED` (12, ~60s) unavailable reads with no successful read since boot. Once it has read a state, a 404 is transient: the guard keeps polling and resets the Terminated confirmation count.
+- **Not proven:** that the temporary-ASG teardown causes the 404. The timing matches on both affected instances.
