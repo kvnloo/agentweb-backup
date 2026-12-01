@@ -83,6 +83,36 @@ describe('browser server in the sandbox (ENG-3187 phase B)', () => {
     expect(mockMakeSandboxWorkDir).not.toHaveBeenCalled();
   });
 
+  it('passes no npx package name across when the local binary is missing (npx fallback)', async () => {
+    mockDecide.mockResolvedValue({ sandboxed: true });
+    (service as any).findPlaywrightMcpBin = () => ({ command: 'npx', args: ['@playwright/mcp@0.0.70'] });
+    await service.createTransport('playwright', PROD_CONFIG, 'user-1::chat-3');
+    const { args } = lastTransportOptions();
+    expect(args.slice(0, 2)).toEqual(['-n', BROWSER_SANDBOX_WRAPPER]);
+    expect(args.slice(2).some((arg: string) => arg.includes('@playwright/mcp'))).toBe(false);
+    expect(args[2]).toBe('--headless');
+  });
+
+  it('decides the launch on the resolved command line, so a placeholder that becomes the browser server is caught', async () => {
+    process.env.ENG3187_PW_PACKAGE = '@playwright/mcp@latest';
+    mockDecide.mockRejectedValue(new Error('refused'));
+    await expect(service.createTransport('pw', { transport: 'stdio', command: 'npx', args: ['${ENG3187_PW_PACKAGE}'] } as any)).rejects.toThrow('refused');
+    expect(mockDecide).toHaveBeenCalled();
+    delete process.env.ENG3187_PW_PACKAGE;
+  });
+
+  it('never starts a browser server outside the sandbox where one is required, whatever path reached the transport', () => {
+    const saved = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      expect(() => (service as any).createStdioTransport('playwright', PROD_CONFIG, 'user-1::chat-4', false)).toThrow(/must start inside the browser sandbox/);
+      expect(() => (service as any).createStdioTransport('pw-bin', { transport: 'stdio', command: '/opt/x/node_modules/.bin/playwright-mcp', args: [] }, 'user-1::chat-5', false)).toThrow(/must start inside the browser sandbox/);
+      expect(mockStdio).not.toHaveBeenCalled();
+    } finally {
+      process.env.NODE_ENV = saved;
+    }
+  });
+
   it('leaves other stdio servers alone', async () => {
     await service.createTransport('other', { transport: 'stdio', command: '/usr/bin/some-server', args: ['--flag'] } as any);
     expect(mockDecide).not.toHaveBeenCalled();
