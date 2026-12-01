@@ -6,11 +6,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=@NODE@ /usr/local/libexec/agentweb-browser/egress-proxy.js /run/agentweb-browser-egress/proxy.sock
-DynamicUser=yes
+ExecStart=@NODE@ /usr/local/libexec/agentweb-browser/egress-proxy.js /var/lib/agentweb-browser/egress/proxy.sock
+# A static user (made by the hook) that owns /var/lib/agentweb-browser/egress, so browser sandboxes in the group can use the socket but cannot
+# replace it. Not DynamicUser + RuntimeDirectory: that folder is recreated on every restart and running sandboxes would keep the stale one.
+User=agentweb-egress
 Group=agentweb-browser
-RuntimeDirectory=agentweb-browser-egress
-RuntimeDirectoryMode=0750
+ReadWritePaths=/var/lib/agentweb-browser/egress
 UMask=0007
 Restart=always
 RestartSec=2
@@ -26,7 +27,7 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app -/etc/sudoers.d -/var/lib/agentweb-browser
+InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app -/etc/sudoers.d -/var/lib/agentweb-browser/work
 RestrictNamespaces=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

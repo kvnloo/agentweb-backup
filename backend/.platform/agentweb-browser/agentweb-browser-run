@@ -12,8 +12,8 @@
 #   - its own user id for every start (DynamicUser), never the backend's: the backend's process, environment and files are other-user property;
 #   - the backend's processes are invisible (ProtectProc), the system is read-only, /tmp and /dev are its own, /home and /root are hidden;
 #   - of the work root only its own folder exists (TemporaryFileSystem + BindPaths), so other browser servers' folders cannot even be named;
-#   - /run is an empty tmpfs apart from the egress proxy's socket folder: no systemd transient unit files (which name other sessions' folders), no
-#     D-Bus, no journal or syslog socket. The platform's settings, logs and launch metadata are not mounted at all (InaccessiblePaths);
+#   - /run is an empty tmpfs: no systemd transient unit files (which name other sessions' folders), no D-Bus, no journal or syslog socket, and
+#     /dev/shm is a tmpfs of its own. The platform's settings, logs and launch metadata are not mounted at all (InaccessiblePaths);
 #   - a network namespace of its own (PrivateNetwork) with nothing but its own loopback, so neither this host's services, the cloud metadata
 #     address, the private network nor another browser server's DevTools port exists for it. Web traffic leaves only through the egress proxy
 #     (agentweb-browser-egress.service, public IPv4 addresses on web ports only), which launch.js forwards from the sandbox's own 127.0.0.1:3128;
@@ -26,7 +26,6 @@ umask 077
 readonly WORK_ROOT=/var/lib/agentweb-browser/work
 readonly SHARED_GROUP=agentweb-browser
 readonly LAUNCH=/usr/local/libexec/agentweb-browser/launch.js
-readonly EGRESS_DIR=/run/agentweb-browser-egress
 
 cwd=$(pwd -P)
 if [[ ! "$cwd" =~ ^/var/lib/agentweb-browser/work/[A-Za-z0-9._-]+$ ]]; then
@@ -47,24 +46,36 @@ unit="agentweb-browser-session-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 /usr/bin/systemd-run --quiet --pipe --wait --collect --service-type=exec --unit="$unit" \
   -p DynamicUser=yes -p SupplementaryGroups="$SHARED_GROUP" -p UMask=0007 \
   -p TemporaryFileSystem="$WORK_ROOT:ro" -p BindPaths="$cwd" -p WorkingDirectory="$cwd" \
-  -p TemporaryFileSystem=/run:ro -p BindReadOnlyPaths="$EGRESS_DIR" \
+  -p TemporaryFileSystem=/run:ro -p TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev \
   -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes -p ProtectProc=invisible \
   -p "InaccessiblePaths=-/opt/elasticbeanstalk -/var/log -/var/lib/cfn-init -/etc/cfn -/var/app/staging -/etc/sudoers.d" \
   -p PrivateNetwork=yes -p "IPAddressDeny=0.0.0.0/0 ::/0" -p "IPAddressAllow=127.0.0.0/8 ::1/128" \
   -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p RestrictNamespaces=yes -p SystemCallArchitectures=native \
   -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p LockPersonality=yes -p RestrictRealtime=yes \
   -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes -p ProtectClock=yes \
-  -p MemoryMax=1536M -p TasksMax=512 -p RuntimeMaxSec=12h -p TimeoutStopSec=5s -p KillMode=control-group \
+  -p MemoryMax=1536M -p OOMPolicy=continue -p TasksMax=512 -p RuntimeMaxSec=12h -p TimeoutStopSec=5s -p KillMode=control-group \
   --setenv=HOME=/tmp --setenv=TMPDIR=/tmp --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv=LANG=C.UTF-8 \
   -- "${target[@]}" <&0 &
 child=$!
 
+# Once the unit is gone nothing can reach the work folder any more, so remove it here, as root: whatever the sandbox left in it (a 0700 folder
+# the backend could not enter, a huge tree) goes, and the backend's own removal never has to race a live sandbox. GNU rm does not follow links;
+# if the backend's user swapped the folder for a link meanwhile, only the link goes.
+cleanup() {
+  /usr/bin/rm -rf --one-file-system -- "$cwd" 2>/dev/null || true
+}
+
 # The backend stops the browser server by closing its stdin (it exits) or by signalling sudo, which passes the signal here. Either way the unit,
 # and with it every process the browser server started, is stopped.
+# shellcheck disable=SC2329  # invoked by the trap below
 on_signal() {
   /usr/bin/systemctl stop "$unit" >/dev/null 2>&1 || true
   wait "$child" 2>/dev/null || true
+  cleanup
   exit 143
 }
 trap on_signal TERM INT HUP
-wait "$child"
+rc=0
+wait "$child" || rc=$?
+cleanup
+exit "$rc"
