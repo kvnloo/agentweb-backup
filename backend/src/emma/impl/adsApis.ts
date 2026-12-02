@@ -3426,7 +3426,7 @@ async function getLinkedInAdsCredentials(
 /**
  * ENG-3064: a LinkedIn update that was accepted but did not read back is returned to the tool
  * as a typed failure (same shape as the Google path), never thrown into a generic error and
- * never relayed as success.
+ * never relayed as success. The same applies to an update refused before it was sent.
  */
 function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult) {
   if (result.success || !result.errorType) return null;
@@ -3584,6 +3584,13 @@ export async function callLinkedInMarketingApi(
       if (action === 'UPDATE') {
         // ENG-2575: status change only (pause / resume / archive).
         if (!params.creative_id) throw new Error('CREATIVE UPDATE requires params.creative_id');
+        // Anything besides the status would be dropped while the call reported success.
+        const unsendable = Object.keys(params).filter((key) => params[key] !== undefined && params[key] !== null
+          && !['creative_id', 'campaign_id', 'status'].includes(key));
+        if (unsendable.length > 0) {
+          return linkedInReadBackFailure(linkedInAdsService.linkedInUpdateNotSent(
+            `CREATIVE UPDATE only changes status; it cannot take: ${unsendable.join(', ')}.`, unsendable));
+        }
         const allowed = linkedInAdsService.CREATIVE_INTENDED_STATUSES as readonly string[];
         const status = typeof params.status === 'string' ? params.status.trim().toUpperCase() : '';
         if (!allowed.includes(status)) {

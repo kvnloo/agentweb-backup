@@ -12,9 +12,12 @@ export interface LinkedInAdsApiResult {
   data?: any;
   error?: string;
   status?: number;
-  /** ENG-3064: set when an update was accepted but could not be confirmed by reading the resource back. */
-  errorType?: 'unsupported_field' | 'read_back_failed';
-  /** ENG-3064: with `unsupported_field`, the LinkedIn field paths that did not land. */
+  /**
+   * ENG-3064: set when an update was accepted but could not be confirmed by reading the resource back.
+   * `invalid_update`: the update could not be sent exactly as asked, so nothing was sent.
+   */
+  errorType?: 'unsupported_field' | 'read_back_failed' | 'invalid_update';
+  /** With `unsupported_field`, the LinkedIn field paths that did not land; with `invalid_update`, the params at fault. */
   fields?: string[];
 }
 
@@ -241,6 +244,192 @@ function expectedFromSet(setFields: Record<string, any>, skip: string[] = []): R
   return expected;
 }
 
+// ─── Update parameters ────────────────────────────────────────────────────────
+//
+// An update used to read only some spellings of a field (`daily_budget_amount`) and drop the rest
+// without a word, so a budget sent the way the tool definition shows it (`dailyBudget: { amount }`)
+// never reached LinkedIn while the call reported success. Every supplied value is now either sent,
+// or the whole update is refused before anything reaches LinkedIn.
+
+const CAMPAIGN_GROUP_UPDATE_PARAMS = [
+  'campaign_group_id', 'status', 'name',
+  'totalBudget', 'total_budget_amount', 'total_budget_currency',
+  'runSchedule', 'run_schedule_start', 'run_schedule_end',
+];
+
+const CAMPAIGN_UPDATE_PARAMS = [
+  'campaign_id', 'status', 'name',
+  'dailyBudget', 'daily_budget_amount', 'daily_budget_currency',
+  'totalBudget', 'total_budget_amount', 'total_budget_currency',
+  'unitCost', 'unit_cost_amount', 'unit_cost_currency',
+  'runSchedule', 'run_schedule_start', 'run_schedule_end',
+  'targeting_include', 'targeting_exclude', 'targeting_criteria', 'targetingCriteria',
+];
+
+class LinkedInUpdateRefusal extends Error {
+  constructor(message: string, readonly fields: string[]) {
+    super(message);
+  }
+}
+
+const isGiven = (value: unknown): boolean => value !== undefined && value !== null;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** An update that was not sent, in the shape the tool already relays as a typed failure. */
+export function linkedInUpdateNotSent(reason: string, fields: string[]): LinkedInAdsApiResult {
+  return {
+    success: false,
+    errorType: 'invalid_update',
+    fields,
+    error: `invalid_update: ${reason} Nothing was sent to LinkedIn and nothing changed; do not report it as done.`,
+  };
+}
+
+function refuseUnknownKeys(object: Record<string, unknown>, allowed: string[], label: string): void {
+  const unknown = Object.keys(object).filter((key) => isGiven(object[key]) && !allowed.includes(key));
+  if (unknown.length === 0) return;
+  throw new LinkedInUpdateRefusal(`${label} cannot take: ${unknown.join(', ')}. It takes: ${allowed.join(', ')}.`, unknown);
+}
+
+/** One value that may be spelled two ways. Two different values are refused rather than one being picked. */
+function eitherSpelling(a: unknown, aName: string, b: unknown, bName: string, numeric = false): unknown {
+  if (isGiven(a) && isGiven(b) && (numeric ? Number(a) !== Number(b) : String(a) !== String(b))) {
+    throw new LinkedInUpdateRefusal(`${aName} and ${bName} give two different values.`, [aName, bName]);
+  }
+  return isGiven(a) ? a : b;
+}
+
+function readNested(params: Record<string, any>, key: string, allowed: string[]): Record<string, unknown> {
+  const value = params[key];
+  if (!isGiven(value)) return {};
+  if (!isPlainObject(value)) throw new LinkedInUpdateRefusal(`${key} must be an object with: ${allowed.join(', ')}.`, [key]);
+  refuseUnknownKeys(value, allowed, key);
+  return value;
+}
+
+/** `<key>: { amount, currencyCode }` (as the tool definition shows) or the flat `<flat>_amount` / `<flat>_currency`. */
+function readMoney(params: Record<string, any>, key: string, flat: string): { amount: string; currencyCode: string } | undefined {
+  const nested = readNested(params, key, ['amount', 'currencyCode']);
+  const amount = eitherSpelling(nested.amount, `${key}.amount`, params[`${flat}_amount`], `${flat}_amount`, true);
+  const currency = eitherSpelling(nested.currencyCode, `${key}.currencyCode`, params[`${flat}_currency`], `${flat}_currency`);
+  if (!isGiven(amount)) {
+    if (isGiven(params[key]) || isGiven(currency)) throw new LinkedInUpdateRefusal(`${key} needs an amount.`, [key]);
+    return undefined;
+  }
+  return { amount: String(amount), currencyCode: String(currency || 'USD') };
+}
+
+function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: unknown } {
+  const nested = readNested(params, 'runSchedule', ['start', 'end']);
+  const start = eitherSpelling(nested.start, 'runSchedule.start', params.run_schedule_start, 'run_schedule_start', true);
+  const end = eitherSpelling(nested.end, 'runSchedule.end', params.run_schedule_end, 'run_schedule_end', true);
+  return { ...(isGiven(start) ? { start } : {}), ...(isGiven(end) ? { end } : {}) };
+}
+
+const isTargetingClauseList = (value: unknown): value is Array<{ facet_urn: string; values: string[] }> =>
+  Array.isArray(value) && value.every((clause) =>
+    isPlainObject(clause)
+    && Object.keys(clause).every((key) => key === 'facet_urn' || key === 'values')
+    && typeof clause.facet_urn === 'string'
+    && Array.isArray(clause.values) && clause.values.length > 0);
+
+/** A targeting change replaces the ad set's whole targeting, so it is only built from a complete description. */
+function readTargeting(params: Record<string, any>): unknown {
+  const flat = ['targeting_include', 'targeting_exclude'].filter((key) => isGiven(params[key]));
+  const raw = ['targeting_criteria', 'targetingCriteria'].filter((key) => isGiven(params[key]));
+  if (flat.length === 0 && raw.length === 0) return undefined;
+  if ((flat.length > 0 && raw.length > 0) || raw.length > 1) {
+    throw new LinkedInUpdateRefusal('Describe targeting one way, not both.', [...flat, ...raw]);
+  }
+  if (flat.length > 0) {
+    const { targeting_include: include, targeting_exclude: exclude } = params;
+    if (!isTargetingClauseList(include) || include.length === 0) {
+      throw new LinkedInUpdateRefusal(
+        'A targeting change replaces all targeting: targeting_include must list every clause the ad set should keep, each as { facet_urn, values }.',
+        ['targeting_include'],
+      );
+    }
+    if (isGiven(exclude)) {
+      if (!isTargetingClauseList(exclude)) {
+        throw new LinkedInUpdateRefusal('targeting_exclude must be a list of { facet_urn, values }.', ['targeting_exclude']);
+      }
+      if (new Set(exclude.map((clause) => clause.facet_urn)).size !== exclude.length) {
+        throw new LinkedInUpdateRefusal('List each facet only once in targeting_exclude, with all its values.', ['targeting_exclude']);
+      }
+    }
+  } else {
+    const criteria = readNested(params, raw[0], ['include', 'exclude']);
+    if (!isGiven(criteria.include) && !isGiven(criteria.exclude)) {
+      throw new LinkedInUpdateRefusal(`${raw[0]} needs include or exclude.`, raw);
+    }
+  }
+  return resolveTargetingCriteria(params);
+}
+
+function requireSomeChange(setFields: Record<string, any>, allowed: string[], label: string): Record<string, any> {
+  if (Object.keys(setFields).length > 0) return setFields;
+  throw new LinkedInUpdateRefusal(`No change was given. ${label} takes: ${allowed.join(', ')}.`, []);
+}
+
+function campaignGroupUpdateFields(params: Record<string, any>): Record<string, any> {
+  refuseUnknownKeys(params, CAMPAIGN_GROUP_UPDATE_PARAMS, 'CAMPAIGN_GROUP UPDATE');
+  const setFields: Record<string, any> = {};
+  if (isGiven(params.status)) setFields.status = params.status;
+  if (isGiven(params.name)) setFields.name = params.name;
+  const totalBudget = readMoney(params, 'totalBudget', 'total_budget');
+  if (totalBudget) setFields.totalBudget = totalBudget;
+  const schedule = readRunSchedule(params);
+  if (Object.keys(schedule).length > 0) setFields.runSchedule = schedule;
+  return requireSomeChange(setFields, CAMPAIGN_GROUP_UPDATE_PARAMS, 'CAMPAIGN_GROUP UPDATE');
+}
+
+function campaignUpdateFields(params: Record<string, any>): Record<string, any> {
+  refuseUnknownKeys(params, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE');
+  const setFields: Record<string, any> = {};
+  if (isGiven(params.status)) setFields.status = params.status;
+  if (isGiven(params.name)) setFields.name = params.name;
+  const dailyBudget = readMoney(params, 'dailyBudget', 'daily_budget');
+  if (dailyBudget) setFields.dailyBudget = dailyBudget;
+  const totalBudget = readMoney(params, 'totalBudget', 'total_budget');
+  if (totalBudget) setFields.totalBudget = totalBudget;
+  const unitCost = readMoney(params, 'unitCost', 'unit_cost');
+  if (unitCost) setFields.unitCost = unitCost;
+  const targetingCriteria = readTargeting(params);
+  if (targetingCriteria) setFields.targetingCriteria = targetingCriteria;
+  // ENG-367: LinkedIn re-validates runSchedule.start on every UPDATE (even status-only ones), so a
+  // DRAFT campaign whose start had elapsed can only be updated by passing a corrected start.
+  const schedule = readRunSchedule(params);
+  if (isGiven(schedule.end) && !isGiven(schedule.start)) {
+    throw new LinkedInUpdateRefusal(
+      'A new end date needs the start date too: LinkedIn replaces the whole schedule.',
+      ['run_schedule_end'],
+    );
+  }
+  if (isGiven(schedule.start)) setFields.runSchedule = schedule;
+  return requireSomeChange(setFields, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE');
+}
+
+/** PARTIAL_UPDATE of exactly what `params` ask for, then read back. `skip`: fields sent but not compared. */
+async function applyUpdate(
+  accessToken: string,
+  path: string,
+  params: Record<string, any>,
+  toFields: (params: Record<string, any>) => Record<string, any>,
+  skip: string[] = [],
+): Promise<LinkedInAdsApiResult> {
+  let setFields: Record<string, any>;
+  try {
+    setFields = toFields(params);
+  } catch (err) {
+    if (err instanceof LinkedInUpdateRefusal) return linkedInUpdateNotSent(err.message, err.fields);
+    throw err;
+  }
+  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
+  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields, skip));
+}
+
 // ─── Token management ─────────────────────────────────────────────────────────
 
 /**
@@ -409,22 +598,8 @@ export async function updateCampaignGroup(
   campaignGroupId: string,
   params: Record<string, any>
 ): Promise<LinkedInAdsApiResult> {
-  const setFields: Record<string, any> = {};
-  if (params.status !== undefined) setFields.status = params.status;
-  if (params.name !== undefined) setFields.name = params.name;
-  if (params.total_budget_amount !== undefined) {
-    setFields.totalBudget = {
-      amount: String(params.total_budget_amount),
-      currencyCode: params.total_budget_currency || 'USD',
-    };
-  }
-  if (params.run_schedule_end !== undefined) {
-    setFields.runSchedule = { end: params.run_schedule_end };
-  }
-
   const path = `/rest/adAccounts/${adAccountId}/adCampaignGroups/${campaignGroupId}`;
-  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
-  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields));
+  return applyUpdate(accessToken, path, params, campaignGroupUpdateFields);
 }
 
 // ─── Campaign ─────────────────────────────────────────────────────────────────
@@ -663,44 +838,10 @@ export async function updateCampaign(
   campaignId: string,
   params: Record<string, any>
 ): Promise<LinkedInAdsApiResult> {
-  const setFields: Record<string, any> = {};
-  if (params.status !== undefined) setFields.status = params.status;
-  if (params.name !== undefined) setFields.name = params.name;
-  if (params.daily_budget_amount !== undefined) {
-    setFields.dailyBudget = {
-      amount: String(params.daily_budget_amount),
-      currencyCode: params.daily_budget_currency || 'USD',
-    };
-  }
-  if (params.total_budget_amount !== undefined) {
-    setFields.totalBudget = {
-      amount: String(params.total_budget_amount),
-      currencyCode: params.total_budget_currency || 'USD',
-    };
-  }
-  if (params.targeting_criteria !== undefined) setFields.targetingCriteria = params.targeting_criteria;
-  if (params.unit_cost_amount !== undefined) {
-    setFields.unitCost = {
-      amount: String(params.unit_cost_amount),
-      currencyCode: params.unit_cost_currency || 'USD',
-    };
-  }
-  // ENG-367: this override was previously dropped entirely -- LinkedIn re-validates
-  // runSchedule.start on every UPDATE (even status-only ones), so a DRAFT campaign
-  // whose start had elapsed could never be updated, including archived, because we
-  // never gave the caller a way to correct the stale stored value.
-  const scheduleStart = params.runSchedule?.start ?? params.run_schedule_start;
-  if (scheduleStart !== undefined) {
-    setFields.runSchedule = { start: scheduleStart };
-    const scheduleEnd = params.runSchedule?.end ?? params.run_schedule_end;
-    if (scheduleEnd !== undefined) setFields.runSchedule.end = scheduleEnd;
-  }
-
   const path = `/rest/adAccounts/${adAccountId}/adCampaigns/${campaignId}`;
-  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
   // targetingCriteria is sent but not compared: LinkedIn's echo shape for it is unconfirmed
   // (no test ad account), and a rewritten-but-equivalent echo would fail a change that landed.
-  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields, ['targetingCriteria']));
+  return applyUpdate(accessToken, path, params, campaignUpdateFields, ['targetingCriteria']);
 }
 
 // ─── Post (sponsored dark post) ───────────────────────────────────────────────
