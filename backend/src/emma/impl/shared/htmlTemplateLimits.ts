@@ -41,6 +41,15 @@ export function sameTemplateName(stored: unknown, name: string): boolean {
 }
 
 /**
+ * Why a new template may not take `name` because AgentWeb's public templates use it, or null. Not a replacement: the public template stays.
+ * But list_html_templates shows both, so a model that picks a template by name could take the new one for the public one.
+ */
+export function publicNameRefusal(publicTemplates: readonly unknown[], name: string): TemplateRefusal | null {
+  if (!publicTemplates.some((t) => sameTemplateName((t as any)?.template_name, name))) return null;
+  return { code: 'template_name_taken', message: `AgentWeb already provides a template named "${name.slice(0, 100)}". Choose another name.` };
+}
+
+/**
  * Why a new template named `name` may not be added to `templates` (the stored list), or null when it may. `nextBytes` is the size in bytes
  * the stored value would have afterwards (or a close estimate, before the template is made).
  */

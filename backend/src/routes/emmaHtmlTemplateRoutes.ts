@@ -7,7 +7,8 @@
  * applies the evaluation-sandbox check) with `{ userId: req.user.userId, htmlTemplateCreateLimits }` as the only context: no session, no
  * delegate. With those limits Emma's save creates a new template only: no update, no link fetch, no name already in use, and the user's
  * one shared AW-Settings item stays under `AGENT_TEMPLATE_LIMITS` (emma/impl/shared/htmlTemplateLimits.ts). The same limits are checked
- * here first from the stored list, so a save that would be refused costs no model call.
+ * here first from the stored list, so a save that would be refused costs no model call. This route also refuses the name of one of
+ * AgentWeb's public templates (`templates_public`).
  *
  * Answers: `{ success: true, template_id, template_name, type, subject, variables, arrayVariables }` built from fixed fields; 409 with a
  * fixed text for a name in use, a full library or a list changed meanwhile; 403 when the caller's org manages templates, and for a sandbox
@@ -16,7 +17,7 @@
 import type { Router, Request, Response } from 'express';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import { EvaluationDenied } from '../services/evaluationPolicy';
-import { AGENT_TEMPLATE_LIMITS, newTemplateRefusal, parseStoredTemplates } from '../emma/impl/shared/htmlTemplateLimits';
+import { AGENT_TEMPLATE_LIMITS, newTemplateRefusal, parseStoredTemplates, publicNameRefusal } from '../emma/impl/shared/htmlTemplateLimits';
 
 export const HTML_TEMPLATE_INPUTS = ['template_name', 'html', 'subject', 'additional_instructions', 'types'] as const;
 export const MAX_TEMPLATE_NAME_CHARS = 100;
@@ -157,6 +158,12 @@ export function registerHtmlTemplateRoutes(router: Router): void {
       const estimate = storedBytes + Buffer.byteLength(JSON.stringify(args.html), 'utf8') + ESTIMATE_OVERHEAD_BYTES;
       const early = newTemplateRefusal(templates, args.template_name, estimate, AGENT_TEMPLATE_LIMITS);
       if (early) return res.status(409).json({ message: early.message });
+      // Nor a public template's name. Only this route asks: the public list is changed by admins, not during a save.
+      const shared = await settingsService.getSetting('templates_public');
+      const publicTemplates = shared ? parseStoredTemplates(shared.settingValue) : [];
+      if (!publicTemplates) return res.status(500).json({ message: FAILED_TEXT });
+      const taken = publicNameRefusal(publicTemplates, args.template_name);
+      if (taken) return res.status(409).json({ message: taken.message });
 
       const result = await runEmmaTool(args, caller);
       if (!result || typeof result !== 'object' || Array.isArray(result)) return res.status(500).json({ message: FAILED_TEXT });

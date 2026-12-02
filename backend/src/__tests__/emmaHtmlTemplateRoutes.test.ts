@@ -179,3 +179,33 @@ describe('running Emma', () => {
     expect(res.body.message).toBe('The template could not be saved. Try again later.');
   });
 });
+
+describe('public template names', () => {
+  const lists = (own: unknown, shared: unknown) => mockGetSetting.mockImplementation(async (name: string) => {
+    const value = name === 'templates_public' ? shared : own;
+    return value === null ? null : { settingName: name, settingValue: typeof value === 'string' ? value : JSON.stringify(value) };
+  });
+
+  it.each(['multi_campaign_performance_report', 'MULTI_CAMPAIGN_PERFORMANCE_REPORT'])('refuses %s with 409 before any model call', async (template_name) => {
+    lists(null, [{ template_id: 'public-1', template_name: ' Multi_Campaign_Performance_Report ' }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toBe(`AgentWeb already provides a template named "${template_name}". Choose another name.`);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it('lets another name through', async () => {
+    lists([], [{ template_id: 'public-1', template_name: 'multi_campaign_performance_report' }]);
+    mockExecute.mockResolvedValue(OK_RESULT);
+    expect((await post(VALID)).status).toBe(200);
+    expect(mockExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['not json', '{"a":1}'])('fails when the public list is unreadable (%s) and runs nothing', async (shared) => {
+    lists([], shared);
+    const res = await post(VALID);
+    expect(res.status).toBe(500);
+    expect(res.body.message).toBe('The template could not be saved. Try again later.');
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+});
