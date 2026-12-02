@@ -3433,6 +3433,37 @@ function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult
   return { success: false, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
 }
 
+/**
+ * LinkedIn replaces a whole run schedule on update, so sending one half would remove the other: a new
+ * start alone would drop the end date and let the ads run on. The half not being changed is read from
+ * LinkedIn and sent along.
+ */
+async function withWholeSchedule(
+  params: Record<string, any>,
+  readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
+): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
+  const start = params.runSchedule?.start ?? params.run_schedule_start;
+  const end = params.runSchedule?.end ?? params.run_schedule_end;
+  if ((start === undefined) === (end === undefined)) return { params };
+  const read = await readCurrent();
+  if (!read.success || !read.data) {
+    return { notSent: linkedInAdsService.linkedInUpdateNotSent(
+      `The current run schedule could not be read (${read.error || 'no answer'}), so changing half of it is not safe.`, ['runSchedule']) };
+  }
+  const current = read.data.runSchedule ?? {};
+  const newStart = start ?? current.start;
+  const newEnd = end ?? current.end;
+  if (newEnd !== undefined && newStart !== undefined && Number(newEnd) <= Number(newStart)) {
+    return { notSent: linkedInAdsService.linkedInUpdateNotSent(
+      `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and run_schedule_end.`, ['runSchedule']) };
+  }
+  return { params: {
+    ...params,
+    ...(start === undefined && newStart !== undefined ? { run_schedule_start: newStart } : {}),
+    ...(end === undefined && newEnd !== undefined ? { run_schedule_end: newEnd } : {}),
+  } };
+}
+
 /** The largest file call_linkedin_marketing_api downloads to upload to LinkedIn (LinkedIn's own limits are at or above these). */
 export const LINKEDIN_UPLOAD_MAX_BYTES = { image: 20 * 1024 * 1024, document: 100 * 1024 * 1024, video: 200 * 1024 * 1024 } as const;
 
@@ -3483,7 +3514,10 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_group_id) throw new Error('UPDATE requires campaign_group_id');
-        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, params);
+        const schedule = await withWholeSchedule(params,
+          () => linkedInAdsService.getCampaignGroup(accessToken, accountId, params.campaign_group_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign group');
@@ -3505,7 +3539,10 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_id) throw new Error('UPDATE requires campaign_id');
-        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, params);
+        const schedule = await withWholeSchedule(params,
+          () => linkedInAdsService.getCampaign(accessToken, accountId, params.campaign_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign');
