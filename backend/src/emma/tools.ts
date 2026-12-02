@@ -98,7 +98,7 @@ import * as twitterImpl from './impl/twitter';
 // bags, so those keep calling `agentModeService.<method>` (the class's own
 // delegating wrapper, which injects the private dependencies internally).
 import * as adsApisImpl from './impl/adsApis';
-import { LINKEDIN_UPDATE_PARAM_NAMES, linkedInUpdateNotSent } from '../services/linkedInAdsService';
+import { linkedInUpdateNotSent } from '../services/linkedInAdsService';
 import { listMetaAdsCampaignsTool, callMetaMarketingApiTool, callMetaAdsInsightsApiTool, getMetaAdsMetricsTool } from './metaTools';
 import { callGoogleAdsApiTool, callGoogleAdsReportingApiTool } from './googleAdsTools';
 // ENG-2103 (F2), cluster 19: Google Ads + HubSpot/Attio CRM passthrough
@@ -1656,7 +1656,7 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     targeting_include format: array of { "facet_urn": "urn:li:adTargetingFacet:locations", "values": ["urn:li:geo:103644278"] }
     ALWAYS use targeting_include/targeting_exclude — never construct targetingCriteria manually
   CAMPAIGN_GROUP UPDATE: campaign_group_id + only what changes: status, name, totalBudget {amount, currencyCode}, runSchedule {start, end} (give one and the other is kept).
-  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end} (give one and the other is kept). Targeting of an existing ad set cannot be changed here. Put every change inside params. Any other param, or a null, in either UPDATE refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
+  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end} (give one and the other is kept). This tool cannot change the targeting of an existing ad set: tell the user to edit it in LinkedIn Campaign Manager, and do not create a replacement ad set unless they ask for one. Put every change inside params. Any other param, or a null, in either UPDATE refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
     LinkedIn re-validates it on EVERY update (even status-only ones like archiving) and rejects with the old stored value --
     pass a future runSchedule (or run_schedule_start) alongside whatever else you're changing to get past this (and a later end too if the stored end has also passed).
   CREATIVE LIST: params.campaign_id required
@@ -1849,11 +1849,13 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
   execute: async (args, context) => {
     // Only `params` is forwarded: a change written beside it would be dropped while the rest reported success.
     const beside = args.action === 'UPDATE'
-      ? Object.keys(args).filter((key) => LINKEDIN_UPDATE_PARAM_NAMES.includes(key))
+      ? Object.keys(args).filter((key) => !['entity_type', 'action', 'account_id', 'params'].includes(key)
+        // A repeat of the id already inside params changes nothing.
+        && !(key.endsWith('_id') && args.params?.[key] !== undefined && String(args.params[key]) === String(args[key])))
       : [];
     if (beside.length > 0) {
       const refusal = linkedInUpdateNotSent(`Put every change inside params; found beside it: ${beside.join(', ')}.`, beside);
-      return { success: false, errorType: refusal.errorType, errorCode: refusal.errorType, fields: refusal.fields, error: refusal.error };
+      return { success: false, blocked: true, reason: refusal.errorType, errorType: refusal.errorType, errorCode: refusal.errorType, fields: refusal.fields, error: refusal.error };
     }
     return await adsApisImpl.callLinkedInMarketingApi(
       context?.userId,

@@ -3430,7 +3430,10 @@ async function getLinkedInAdsCredentials(
  */
 function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult) {
   if (result.success || !result.errorType) return null;
-  return { success: false, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+  // A refusal made before writing is by design and names its remedy, so it must not count toward the
+  // tool's repeated-failure breaker, which would then block the corrected call.
+  const byDesign = result.errorType === 'invalid_update' ? { blocked: true, reason: result.errorType } : {};
+  return { success: false, ...byDesign, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
 }
 
 /**
@@ -3449,8 +3452,8 @@ async function withWholeSchedule(
   if ((start === undefined) === (end === undefined)) return { params };
   const read = await readCurrent();
   if (!read.success || read.data?.runSchedule?.start === undefined) {
-    return { notSent: linkedInAdsService.linkedInUpdateNotSent(
-      `The current run schedule could not be read (${read.error || 'no answer'}), so changing half of it is not safe.`, ['runSchedule']) };
+    // A real failure, unlike a refusal: thrown so that repeats count.
+    throw new Error(`The current run schedule could not be read (${read.error || 'no schedule in the answer'}), so changing half of it is not safe. Nothing was sent to LinkedIn.`);
   }
   const current = read.data.runSchedule;
   const newStart = start ?? current.start;

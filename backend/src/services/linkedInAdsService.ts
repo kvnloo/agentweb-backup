@@ -265,12 +265,6 @@ const CAMPAIGN_UPDATE_PARAMS = [
   'runSchedule', 'run_schedule_start', 'run_schedule_end',
 ];
 
-/** Every name an update reads, for spotting a change written outside `params`. */
-export const LINKEDIN_UPDATE_PARAM_NAMES = [
-  ...new Set([...CAMPAIGN_GROUP_UPDATE_PARAMS, ...CAMPAIGN_UPDATE_PARAMS,
-    'creative_id', 'targeting_include', 'targeting_exclude', 'targeting_criteria', 'targetingCriteria']),
-];
-
 class LinkedInUpdateRefusal extends Error {
   constructor(message: string, readonly fields: string[]) {
     super(message);
@@ -336,6 +330,11 @@ function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: 
   const nested = readNested(params, 'runSchedule', ['start', 'end']);
   const start = eitherSpelling(nested.start, 'runSchedule.start', params.run_schedule_start, 'run_schedule_start', true);
   const end = eitherSpelling(nested.end, 'runSchedule.end', params.run_schedule_end, 'run_schedule_end', true);
+  for (const [name, value] of [['run schedule start', start], ['run schedule end', end]] as const) {
+    if (isGiven(value) && !/^[1-9]\d*$/.test(String(value))) {
+      throw new LinkedInUpdateRefusal(`The ${name} must be a time in epoch milliseconds.`, ['runSchedule']);
+    }
+  }
   return { ...(isGiven(start) ? { start } : {}), ...(isGiven(end) ? { end } : {}) };
 }
 
@@ -348,8 +347,8 @@ function readTargeting(params: Record<string, any>): unknown {
   const rebuilt = ['targeting_include', 'targeting_exclude', 'targetingCriteria'].filter((key) => isGiven(params[key]));
   if (rebuilt.length > 0) {
     throw new LinkedInUpdateRefusal(
-      'The targeting of an existing ad set cannot be changed here (targeting_include and targeting_exclude work when creating one). '
-      + 'If you are changing something else, leave the targeting params out; otherwise tell the user to change targeting in LinkedIn Campaign Manager.',
+      'This tool cannot change the targeting of an existing ad set. If you are changing something else, leave the targeting params out; '
+      + 'otherwise tell the user to change targeting in LinkedIn Campaign Manager. Do not create a replacement ad set unless they ask for one.',
       rebuilt,
     );
   }
@@ -404,7 +403,9 @@ function campaignUpdateFields(params: Record<string, any>): Record<string, any> 
 function refuseNulls(params: Record<string, any>): void {
   const nulls = Object.entries(params).flatMap(([key, value]) => {
     if (value === null) return [key];
-    return isPlainObject(value) ? Object.keys(value).filter((inner) => value[inner] === null).map((inner) => `${key}.${inner}`) : [];
+    // A raw targeting object is passed through as given, so its insides are LinkedIn's to judge.
+    return isPlainObject(value) && key !== 'targeting_criteria'
+      ? Object.keys(value).filter((inner) => value[inner] === null).map((inner) => `${key}.${inner}`) : [];
   });
   if (nulls.length > 0) {
     throw new LinkedInUpdateRefusal(`null cannot remove a value (${nulls.join(', ')}). Leave a field out to keep it.`, nulls);
