@@ -3444,8 +3444,7 @@ async function withWholeSchedule(
   readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
 ): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
   const halves = [params.runSchedule?.start, params.run_schedule_start, params.runSchedule?.end, params.run_schedule_end];
-  // The update itself refuses a null or a time in the wrong units, with the reason; comparing it first would mask that.
-  if (halves.some((value) => value !== undefined && !linkedInAdsService.isEpochMillis(value))) return { params };
+  if (halves.includes(null)) return { params }; // the update itself refuses a null
   const start = params.runSchedule?.start ?? params.run_schedule_start;
   const end = params.runSchedule?.end ?? params.run_schedule_end;
   if ((start === undefined) === (end === undefined)) return { params };
@@ -3457,7 +3456,8 @@ async function withWholeSchedule(
   const current = read.data.runSchedule;
   const newStart = start ?? current.start;
   const newEnd = end ?? current.end;
-  if (newEnd !== undefined && newStart !== undefined && Number(newEnd) <= Number(newStart)) {
+  // Order is judged only between well-formed times; the update itself refuses any other, naming the real fault.
+  if (linkedInAdsService.isEpochMillis(newStart) && linkedInAdsService.isEpochMillis(newEnd) && Number(newEnd) <= Number(newStart)) {
     return { notSent: linkedInAdsService.linkedInUpdateNotSent(
       `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and a later run_schedule_end (an end date cannot be removed here).`, ['runSchedule']) };
   }
