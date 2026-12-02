@@ -74,7 +74,7 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     mockHandle.mockRejectedValue(new Error('graph.facebook.com secret internals'));
     const res = await request(app).post('/api/meta-toolkit/tools/meta_get_insights/call').send({}).expect(500);
-    expect(res.body).toEqual({ error: 'Meta Toolkit call failed.' });
+    expect(res.body.error).toMatch(/^Meta Toolkit call failed: internal error \(Error\)/);
     expect(JSON.stringify(res.body)).not.toMatch(/secret|stack/);
   });
 
@@ -93,6 +93,7 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
       args: { account_id: '123', toolName: 'evil' },
       sessionId: 's-1',
       userAgent: 'claude-agent/1.0',
+      onCaller: expect.any(Function), // ENG-3225: read-only (Databricks) callers get a read-only next step
     });
   });
 

@@ -65,11 +65,31 @@ function isPrivateKey(key: string, toolName: string): boolean {
  * old 32 nulled legitimate stored values from about level 25. Deeper than this is still null.
  */
 const MAX_DEPTH = 128;
+/** How many values one answer may hold; the rest come back as null. */
+export const PUBLIC_NODE_BUDGET = 10000;
+
+/** How much of that budget a value takes (JSON held in strings included), counted no further than just past the budget. */
+export function publicNodeCount(value: unknown): number {
+  const pending: unknown[] = [value];
+  let count = 0;
+  while (pending.length > 0 && count <= PUBLIC_NODE_BUDGET) {
+    const next = pending.pop();
+    count += 1;
+    if (typeof next === 'string') {
+      const trimmed = next.trimStart();
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) continue;
+      try { pending.push(JSON.parse(next)); } catch { /* plain text */ }
+    } else if (next && typeof next === 'object') {
+      for (const child of Object.values(next)) pending.push(child);
+    }
+  }
+  return count;
+}
 
 export function stripInternalIds(value: any, depth = 0, toolName = ''): any {
   // Bound total traversal, not just depth: shared graphs can expand exponentially.
   const ancestors = new WeakSet<object>();
-  let remaining = 10000;
+  let remaining = PUBLIC_NODE_BUDGET;
   function visit(value: any, depth: number): any {
   // Never return an unvisited subtree, including encoded JSON or cyclic input.
   if (depth > MAX_DEPTH || --remaining < 0) return null;
@@ -99,6 +119,19 @@ export function stripInternalIds(value: any, depth = 0, toolName = ''): any {
   return visit(value, depth);
 }
 
+/**
+ * Tools whose answer is the caller's OWN stored text (ENG-2840 W2-2: the memory tools). Their answers carry the memory id and the text the
+ * caller saved or may already read in Settings, and no identifier of ours. Rewriting JSON-looking text in them would hand an agent back
+ * something other than what it saved (a memory that is a JSON object with an `apiKeyId` field comes back without that field).
+ */
+export const OWN_CONTENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'save_memory', 'delete_memory', 'list_memories', 'save_org_memory', 'delete_org_memory',
+  // ENG-2840 (W2-7): the text of the caller's own stored file, in an answer built from fixed fields (fileReadTool.ts).
+  'read_file_content',
+  // ENG-2840 (W2-10): the text of the caller's knowledge-base files, in an answer built from fixed fields (kbFileReadTool.ts).
+  'read_knowledge_base_files',
+]);
+
 export function shouldSanitizePublicResponse(
   toolName: string,
   toolArgs: Record<string, unknown> | undefined,
@@ -106,6 +139,7 @@ export function shouldSanitizePublicResponse(
 ): boolean {
   if (!context.externalMcp) return false;
   if (ADMIN_TOOL_NAMES.has(toolName)) return false;
+  if (OWN_CONTENT_TOOL_NAMES.has(toolName)) return false;
   // `client_id` marks an admin acting for a client, whose answers keep their internal ids. The argument alone proves nothing: any caller can
   // add it to any tool (most tools ignore it), so it switches sanitising off only when the caller really is an admin.
   if (toolArgs && (toolArgs.client_id || toolArgs.clientId) && context.callerIsAdmin === true) return false;

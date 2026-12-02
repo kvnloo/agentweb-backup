@@ -338,8 +338,12 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
     expires_in: UPLOAD_URL_TTL_SECONDS,
     upload_command: `curl -sS --fail -X PUT -H 'Content-Type: ${contentType}' --upload-file '<path to ${filename}>' '${uploadUrl}'`,
     next_step:
-      `Run upload_command with the real local path (it prints nothing on success). Then call call_meta_marketing_api with ` +
-      `entity_type AD_CREATIVE, action ${action}, params.${urlParam} = file_url. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
+      `Run upload_command with the real local path (it prints nothing on success). Then call meta_ads_write with ` +
+      `entity_type AD_CREATIVE, action ${action}, params.${urlParam} = file_url` +
+      // Google image assets accept PNG, JPG and GIF only, so a WebP file is not offered to Google.
+      (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
+        ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
+      `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }
 

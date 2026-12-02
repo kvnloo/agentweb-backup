@@ -20,6 +20,7 @@ jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.f
 import { authenticateMetaToolkitCaller, handleMetaToolkitCall, MetaToolkitAuthError, MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
+import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest';
 import { annotateToolkitTools, READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import {
   DATABRICKS_READ_ONLY_MESSAGE,
@@ -57,7 +58,6 @@ function makeDeps(redirectUris: (() => Promise<string[] | null>) | string[] | nu
   return { deps: deps as unknown as MetaToolkitGatewayDeps, raw: deps };
 }
 
-type Schemaful = { inputSchema: { properties: Record<string, { enum?: string[] } | undefined> } };
 
 const OAUTH = 'Bearer oauth_fixture';
 const createCampaign = {
@@ -254,13 +254,12 @@ describe('ENG-2747 gateway enforcement', () => {
 });
 
 describe('ENG-2747 Databricks tools/list view', () => {
-  const all = annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()]);
+  const all = annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getLinkedInAdsToolkitManifest(true)]);
   const view = databricksToolView(all);
 
   it('shows only tools the caller may call', () => {
     for (const t of view) {
-      const probe = t.name === 'call_meta_marketing_api' ? { action: 'LIST' } : {};
-      expect(isDatabricksAllowedCall(t.name, probe)).toBe(true);
+      expect(isDatabricksAllowedCall(t.name, {})).toBe(true);
     }
     const names = view.map((t) => t.name);
     for (const hidden of ['zoma_custom_audiences', 'call_google_ads_api', 'zoma_prepare_upload', 'meta_delete_product']) {
@@ -269,14 +268,20 @@ describe('ENG-2747 Databricks tools/list view', () => {
     expect(names).toContain('list_meta_ads_campaigns');
   });
 
-  it('narrows call_meta_marketing_api to read actions and drops confirm/preview_token, without mutating the source', () => {
-    const narrowed = view.find((t) => t.name === 'call_meta_marketing_api') as unknown as Schemaful;
-    expect(narrowed.inputSchema.properties.action?.enum).toEqual(['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY']);
-    expect(narrowed.inputSchema.properties.confirm).toBeUndefined();
-    expect(narrowed.inputSchema.properties.preview_token).toBeUndefined();
-    expect((narrowed as unknown as { annotations: { readOnlyHint: boolean } }).annotations.readOnlyHint).toBe(true);
-    const original = all.find((t) => t.name === 'call_meta_marketing_api') as unknown as Schemaful;
-    expect(original.inputSchema.properties.action?.enum).toContain('CREATE');
-    expect(original.inputSchema.properties.confirm).toBeDefined();
+  it('shows the LinkedIn Ads read tool and hides its write tool (and refuses it as a call)', () => {
+    const names = view.map((t) => t.name);
+    expect(names).toContain('linkedin_ads_read');
+    expect(names).not.toContain('linkedin_ads_write');
+    expect(isDatabricksAllowedCall('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' })).toBe(true);
+    expect(isDatabricksAllowedCall('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE' })).toBe(false);
+  });
+
+  it('lists the Meta and Google read tools and hides their write and delete tools (ENG-3193)', () => {
+    const names = view.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(['meta_ads_read', 'google_ads_read']));
+    for (const hidden of ['meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove', 'call_meta_marketing_api']) {
+      expect(names).not.toContain(hidden);
+      expect(isDatabricksAllowedCall(hidden, { action: 'CREATE' })).toBe(false);
+    }
   });
 });

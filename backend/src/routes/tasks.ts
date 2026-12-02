@@ -16,7 +16,6 @@ import { canViewItem, canEditItem, isFeatureEffectivelyEnabled } from '../servic
 import { emailService } from '../services/emailService';
 import { Storage, Bucket } from '@google-cloud/storage';
 import { agentModeService } from '../services/agentModeService';
-import axios from 'axios';
 import AWS from 'aws-sdk';
 import { dynamodb } from '../config/aws';
 import { paginatedQuery } from '../utils/dynamoPagination';
@@ -28,7 +27,9 @@ import { approvalDb } from '../services/approvalDb';
 import { getWorkspaceAssets, resolveWorkspaceMembers, getWorkspaceApprovalStatusByUrl, WorkspaceCaller } from '../utils/workspaceAssets';
 import { MAX_FILE_SIZE } from '../config';
 import { isSupportedFileType, getContentType } from '../utils/fileProcessor';
-import { uploadFileToS3 } from '../utils/s3Utils';
+import { isS3Url, uploadFileToS3 } from '../utils/s3Utils';
+import { fetchCallerUrlText } from '../utils/callerUrlFetch';
+import { htmlToSearchableText } from '../utils/htmlSearchableText';
 import { classifyReport, ReportType } from '../services/reportClassificationService';
 // ENG-446: the single seam that puts canonical marketing-action payloads (ENG-445)
 // on existing report/run envelopes. No surface parses or re-ranks on its own.
@@ -663,7 +664,8 @@ router.put('/:taskId/executions/:executionId/kill', authenticateToken, async (re
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above); a foreign one answers like a missing one.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1239,6 +1241,13 @@ router.put('/:taskId/executions/:executionId/archive', authenticateToken, async 
       return res.status(403).json({ message: 'Not authorized to modify this task' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Archive the execution
     const updatedExecution = await taskDb.archiveExecution(taskId, executionId);
     res.json(updatedExecution);
@@ -1267,6 +1276,13 @@ router.put('/:taskId/executions/:executionId/unarchive', authenticateToken, asyn
     // Check if user is owner or admin
     if (task.userId !== userId && !(req as AuthenticatedRequest).user?.isAdmin) {
       return res.status(403).json({ message: 'Not authorized to modify this task' });
+    }
+
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Unarchive the execution
@@ -1558,6 +1574,10 @@ router.put('/:taskId/knowledge-base', authenticateToken, async (req: Request, re
   }
 });
 
+/** Largest result file read into a knowledge-base update, and the time allowed for it (ENG-2840; it had no limits). */
+const KB_UPDATE_RESULT_FILE_MAX_BYTES = 5 * 1024 * 1024;
+const KB_UPDATE_RESULT_FILE_TIMEOUT_MS = 15_000;
+
 // Update knowledge base from execution
 // NOTE: This is a machine-to-machine endpoint called by the agent engine after an
 // execution completes. It uses owner-only (or admin) access intentionally —
@@ -1585,7 +1605,9 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above). Ids are timestamps, so a foreign one answers exactly like a missing
+    // one, before any read, model call or write.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1614,10 +1636,16 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
 
       for (const file of textFiles) {
         try {
-          const response = await axios.get(file.url);
-          resultFilesContent += `\n\nContent from ${file.filename}:\n${response.data}`;
-        } catch (error) {
-          console.error(`Error downloading file ${file.filename}:`, error);
+          // Through the SSRF-guarded fetch, bounded in size and time (it was a plain axios.get with no limits).
+          const text = await fetchCallerUrlText(file.url, {
+            tool: 'task_kb_update',
+            userId,
+            maxBytes: KB_UPDATE_RESULT_FILE_MAX_BYTES,
+            timeoutMs: KB_UPDATE_RESULT_FILE_TIMEOUT_MS,
+          });
+          resultFilesContent += `\n\nContent from ${file.filename}:\n${text}`;
+        } catch (error: any) {
+          console.error(`Error downloading file ${file.filename}:`, String(error?.message ?? error).slice(0, 200));
         }
       }
     }
@@ -2330,9 +2358,16 @@ export async function getExecutionsWithAssets(
   // writes it back to the owner's records (and bills the classifier call). Only the
   // owner's own read may do that; teammate reads in the shared workspace must be
   // read-only so they never rewrite another member's result_files or incur their LLM cost.
-  options: { backfill?: boolean } = {},
+  // ENG-2840 (W2-10): `warm: false` writes no session asset cache either (no background warm
+  // of uncached sessions, no incremental cache update), so with `backfill: false` the call is
+  // a pure read (search_user_assets over MCP). Default true: unchanged.
+  // `sessions: false` reads only the task-run files: no agent-mode session is read at all (a caller that lists session assets another
+  // way, like the MCP asset search, would otherwise pay a full scan of every uncached session's messages for nothing).
+  options: { backfill?: boolean; warm?: boolean; sessions?: boolean } = {},
 ): Promise<Record<string, any>> {
   const backfill = options.backfill !== false;
+  const warm = options.warm !== false;
+  const includeSessions = options.sessions !== false;
   // Get all task executions for the user
   const allExecutions = await taskDb.getAllTaskExecutionsByUserId(userId) || [];
 
@@ -2448,7 +2483,7 @@ export async function getExecutionsWithAssets(
 
   // Search Agent Mode sessions for assets using incremental caching
   const chatbotDbForEnrich = new ChatbotDB();
-  try {
+  if (includeSessions) try {
     const chatbotDb = chatbotDbForEnrich;
     // Load sessions metadata only (no messages) — single DynamoDB query
     const agentSessions = await chatbotDb.getSessionsWithoutMessages(userId, 'agent');
@@ -2469,7 +2504,7 @@ export async function getExecutionsWithAssets(
       // Background-warm uncached sessions (fire-and-forget).
       // Cap at 50 per request to avoid thundering-herd on large accounts.
       const MAX_WARM_PER_REQUEST = 50;
-      if (uncachedSessions.length > 0) {
+      if (warm && uncachedSessions.length > 0) {
         const sessionsToWarm = uncachedSessions.slice(0, MAX_WARM_PER_REQUEST);
         (async () => {
           try {
@@ -2539,7 +2574,7 @@ export async function getExecutionsWithAssets(
         }, 0);
         const newScanIndex = maxIndex + 1;
 
-        chatbotDb.updateAssetCache(session.sessionId, existingCache, newScanIndex);
+        if (warm) chatbotDb.updateAssetCache(session.sessionId, existingCache, newScanIndex);
       }
 
       const sessionKey = `agent-mode-${session.sessionId}`;
@@ -2574,7 +2609,7 @@ export async function getExecutionsWithAssets(
   // cached values are already populated so this only runs for brand-new reports).
   if (assetType === 'html-reports' && backfill) {
     // Run searchableText enrichment first (populates content used by classifier), then classify.
-    enrichHtmlReportsWithSearchableText(result, chatbotDbForEnrich)
+    enrichHtmlReportsWithSearchableText(result, chatbotDbForEnrich, userId)
       .then(() => classifyUnlabeledReports(result, chatbotDbForEnrich, userId))
       .catch(() => {/* non-fatal */});
   }
@@ -2582,13 +2617,18 @@ export async function getExecutionsWithAssets(
   return result;
 }
 
+/** Total time for reading one HTML report for its searchable text (ENG-2840; the old per-read idle timeout was 5 s). */
+const HTML_REPORT_FETCH_TIMEOUT_MS = 15_000;
+/** Largest HTML report read for its searchable text (ENG-2840; only the first 3,000 characters of text are kept). */
+const HTML_REPORT_MAX_BYTES = 5 * 1024 * 1024;
+
 /**
  * Fetch HTML content for report files that lack searchableText and attach extracted plain text.
  * Persists newly-fetched searchableText back to DynamoDB (session assetCache or task execution
  * result_files) so subsequent loads skip the S3 fetch entirely.
  * Runs concurrently (up to 10 at a time) so it doesn't block the response for long.
  */
-async function enrichHtmlReportsWithSearchableText(result: Record<string, any>, chatbotDb: ChatbotDB): Promise<void> {
+async function enrichHtmlReportsWithSearchableText(result: Record<string, any>, chatbotDb: ChatbotDB, userId?: string): Promise<void> {
   const CONCURRENCY = 10;
   const MAX_TEXT_LENGTH = 3000;
 
@@ -2609,17 +2649,18 @@ async function enrichHtmlReportsWithSearchableText(result: Record<string, any>, 
     const batch = filesToEnrich.slice(i, i + CONCURRENCY);
     await Promise.all(batch.map(async ({ file }) => {
       try {
-        const response = await axios.get(file.url, { timeout: 5000, responseType: 'text' });
-        const html: string = typeof response.data === 'string' ? response.data : '';
-        // Strip tags, collapse whitespace, truncate
-        const text = html
-          .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
-          .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, MAX_TEXT_LENGTH);
-        file.searchableText = text;
+        // ENG-2840: a session's report URLs are scraped from chat message text, so the URL is effectively the user's choice. Only a
+        // report in our own bucket is read, and only through the SSRF-guarded fetch (public address pinned, redirects re-checked, size
+        // and total time bounded). Before, any URL that matched the scrape pattern was fetched with plain axios.
+        if (!isS3Url(file.url)) return;
+        const html = await fetchCallerUrlText(file.url, {
+          tool: 'html_report_backfill',
+          userId,
+          maxBytes: HTML_REPORT_MAX_BYTES,
+          timeoutMs: HTML_REPORT_FETCH_TIMEOUT_MS,
+        });
+        // Strip tags, collapse whitespace, truncate (in time linear in the input: see utils/htmlSearchableText.ts)
+        file.searchableText = htmlToSearchableText(html, MAX_TEXT_LENGTH);
       } catch {
         // Non-fatal — leave searchableText absent if fetch fails
       }

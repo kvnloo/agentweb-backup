@@ -11,6 +11,7 @@
  * Everything else is refused before any account or X call.
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { withUseWhen } from './zomaUseWhen';
 import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
@@ -74,7 +75,7 @@ export function assertXAdsToolkitCall(name: string, args: any): void {
 const ACCOUNT_ID = { type: 'string', description: 'X Ads account id; needed only when more than one is connected.' };
 
 export function getXAdsToolkitManifest() {
-  return [
+  return withUseWhen([
     {
       name: X_ADS_READ_TOOL,
       description:
@@ -86,7 +87,7 @@ export function getXAdsToolkitManifest() {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: [...X_ADS_READ_ACTIONS] },
+          action: { type: 'string', enum: [...X_ADS_READ_ACTIONS], description: 'What to read. The tool description lists the inputs each action takes.' },
           account_id: ACCOUNT_ID,
           campaign_ids: { type: 'array', items: { type: 'string' }, description: 'LIST_CAMPAIGNS / LIST_LINE_ITEMS filter.' },
           line_item_ids: { type: 'array', items: { type: 'string' }, description: 'LIST_LINE_ITEMS / LIST_PROMOTED_TWEETS filter.' },
@@ -119,20 +120,20 @@ export function getXAdsToolkitManifest() {
       inputSchema: {
         type: 'object',
         properties: {
-          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES) },
-          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'] },
+          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES), description: 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group) or PROMOTED_TWEET.' },
+          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET supports CREATE only.' },
           account_id: ACCOUNT_ID,
-          campaign_id: { type: 'string' },
-          line_item_id: { type: 'string' },
+          campaign_id: { type: 'string', description: 'X campaign ID: the campaign to UPDATE, PAUSE or ACTIVATE, or the parent campaign for LINE_ITEM CREATE.' },
+          line_item_id: { type: 'string', description: 'X line item ID: the line item to UPDATE, PAUSE or ACTIVATE, or the parent line item for PROMOTED_TWEET CREATE.' },
           funding_instrument_id: { type: 'string', description: 'CAMPAIGN CREATE: an ACTIVE one from LIST_FUNDING_INSTRUMENTS (none → add a payment method at ads.x.com Billing).' },
-          name: { type: 'string' },
+          name: { type: 'string', description: 'Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.' },
           daily_budget: { type: 'number', description: 'LINE_ITEM CREATE (required) / UPDATE: daily budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE; on CAMPAIGN UPDATE only for a legacy campaign with its own budget.' },
           total_budget: { type: 'number', description: 'LINE_ITEM CREATE / UPDATE: optional lifetime budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE.' },
           start_time: { type: 'string', description: 'CAMPAIGN / LINE_ITEM CREATE: optional ISO 8601 start (line items default to now).' },
           end_time: { type: 'string', description: 'CAMPAIGN / LINE_ITEM CREATE: optional ISO 8601 end (line items default to 30 days after start).' },
           objective: { type: 'string', enum: [...X_ADS_LINE_ITEM_OBJECTIVES], description: 'LINE_ITEM CREATE.' },
           bid_amount: { type: 'number', description: 'LINE_ITEM: max bid in MAJOR currency units; omit on CREATE for automatic bidding.' },
-          placements: { type: 'array', items: { type: 'string', enum: ['ALL_ON_TWITTER', 'PUBLISHER_NETWORK', 'TWITTER_PROFILE', 'TWITTER_SEARCH', 'TWITTER_TIMELINE'] } },
+          placements: { type: 'array', items: { type: 'string', enum: ['ALL_ON_TWITTER', 'PUBLISHER_NETWORK', 'TWITTER_PROFILE', 'TWITTER_SEARCH', 'TWITTER_TIMELINE'] }, description: 'LINE_ITEM CREATE: where the ads show. Defaults to ALL_ON_TWITTER.' },
           targeting: {
             type: 'object',
             description: 'LINE_ITEM CREATE: optional basic targeting.',
@@ -151,7 +152,7 @@ export function getXAdsToolkitManifest() {
         additionalProperties: false,
       },
     },
-  ];
+  ]);
 }
 
 // ── Reads ──────────────────────────────────────────────────────────────────────
