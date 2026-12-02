@@ -1654,7 +1654,8 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     Other required: name, status, campaignGroup (full URN), objectiveType (WEBSITE_VISIT|BRAND_AWARENESS|ENGAGEMENT|VIDEO_VIEWS|LEAD_GENERATION|WEBSITE_CONVERSIONS — omit entirely for DYNAMIC/JOBS campaigns), costType (CPM|CPC|CPV), unitCost, targeting_include (array)
     targeting_include format: array of { "facet_urn": "urn:li:adTargetingFacet:locations", "values": ["urn:li:geo:103644278"] }
     ALWAYS use targeting_include/targeting_exclude — never construct targetingCriteria manually
-  CAMPAIGN UPDATE: campaign_id + fields to update. If the ad set was created with a runSchedule.start that has since elapsed,
+  CAMPAIGN_GROUP UPDATE: campaign_group_id + only what changes: status, name, totalBudget {amount, currencyCode}, runSchedule {start, end}.
+  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end}, targeting_include/targeting_exclude (these REPLACE all targeting, so list every clause the ad set should keep). Any other param, in either UPDATE, refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
     LinkedIn re-validates it on EVERY update (even status-only ones like archiving) and rejects with the old stored value --
     pass a future runSchedule (or run_schedule_start) alongside whatever else you're changing to get past this.
   CREATIVE LIST: params.campaign_id required
