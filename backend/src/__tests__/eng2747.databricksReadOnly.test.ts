@@ -58,7 +58,6 @@ function makeDeps(redirectUris: (() => Promise<string[] | null>) | string[] | nu
   return { deps: deps as unknown as MetaToolkitGatewayDeps, raw: deps };
 }
 
-type Schemaful = { inputSchema: { properties: Record<string, { enum?: string[] } | undefined> } };
 
 const OAUTH = 'Bearer oauth_fixture';
 const createCampaign = {
@@ -260,8 +259,7 @@ describe('ENG-2747 Databricks tools/list view', () => {
 
   it('shows only tools the caller may call', () => {
     for (const t of view) {
-      const probe = t.name === 'call_meta_marketing_api' ? { action: 'LIST' } : {};
-      expect(isDatabricksAllowedCall(t.name, probe)).toBe(true);
+      expect(isDatabricksAllowedCall(t.name, {})).toBe(true);
     }
     const names = view.map((t) => t.name);
     for (const hidden of ['zoma_custom_audiences', 'call_google_ads_api', 'zoma_prepare_upload', 'meta_delete_product']) {
@@ -278,14 +276,12 @@ describe('ENG-2747 Databricks tools/list view', () => {
     expect(isDatabricksAllowedCall('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE' })).toBe(false);
   });
 
-  it('narrows call_meta_marketing_api to read actions and drops confirm/preview_token, without mutating the source', () => {
-    const narrowed = view.find((t) => t.name === 'call_meta_marketing_api') as unknown as Schemaful;
-    expect(narrowed.inputSchema.properties.action?.enum).toEqual(['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY']);
-    expect(narrowed.inputSchema.properties.confirm).toBeUndefined();
-    expect(narrowed.inputSchema.properties.preview_token).toBeUndefined();
-    expect((narrowed as unknown as { annotations: { readOnlyHint: boolean } }).annotations.readOnlyHint).toBe(true);
-    const original = all.find((t) => t.name === 'call_meta_marketing_api') as unknown as Schemaful;
-    expect(original.inputSchema.properties.action?.enum).toContain('CREATE');
-    expect(original.inputSchema.properties.confirm).toBeDefined();
+  it('lists the Meta and Google read tools and hides their write and delete tools (ENG-3193)', () => {
+    const names = view.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(['meta_ads_read', 'google_ads_read']));
+    for (const hidden of ['meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove', 'call_meta_marketing_api']) {
+      expect(names).not.toContain(hidden);
+      expect(isDatabricksAllowedCall(hidden, { action: 'CREATE' })).toBe(false);
+    }
   });
 });

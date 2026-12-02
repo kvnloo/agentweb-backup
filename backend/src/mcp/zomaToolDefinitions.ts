@@ -108,7 +108,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_prepare_upload',
       description:
-        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to call_google_ads_api ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
+        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -132,7 +132,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS'] },
+          action: { type: 'string', enum: ['LIST', 'GET', 'LIST_AD_SETS', 'CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'DELETE', 'EXCLUDE_CUSTOMERS'], description: 'What to do. The tool description lists the inputs each action needs.' },
           account_id: { type: 'string', description: 'Meta ad account id; needed only when more than one is connected.' },
           audience_id: { type: 'string', description: 'Custom audience id (GET, LIST_AD_SETS, UPDATE, ADD_USERS, REMOVE_USERS, DELETE; optional for EXCLUDE_CUSTOMERS).' },
           ad_set_ids: { type: 'array', items: { type: 'string' }, description: 'EXCLUDE_CUSTOMERS: 1-50 ad set ids to exclude the audience from.' },

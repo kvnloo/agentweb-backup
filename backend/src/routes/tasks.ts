@@ -16,7 +16,6 @@ import { canViewItem, canEditItem, isFeatureEffectivelyEnabled } from '../servic
 import { emailService } from '../services/emailService';
 import { Storage, Bucket } from '@google-cloud/storage';
 import { agentModeService } from '../services/agentModeService';
-import axios from 'axios';
 import AWS from 'aws-sdk';
 import { dynamodb } from '../config/aws';
 import { paginatedQuery } from '../utils/dynamoPagination';
@@ -665,7 +664,8 @@ router.put('/:taskId/executions/:executionId/kill', authenticateToken, async (re
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above); a foreign one answers like a missing one.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1241,6 +1241,13 @@ router.put('/:taskId/executions/:executionId/archive', authenticateToken, async 
       return res.status(403).json({ message: 'Not authorized to modify this task' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Archive the execution
     const updatedExecution = await taskDb.archiveExecution(taskId, executionId);
     res.json(updatedExecution);
@@ -1269,6 +1276,13 @@ router.put('/:taskId/executions/:executionId/unarchive', authenticateToken, asyn
     // Check if user is owner or admin
     if (task.userId !== userId && !(req as AuthenticatedRequest).user?.isAdmin) {
       return res.status(403).json({ message: 'Not authorized to modify this task' });
+    }
+
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Unarchive the execution
@@ -1560,6 +1574,10 @@ router.put('/:taskId/knowledge-base', authenticateToken, async (req: Request, re
   }
 });
 
+/** Largest result file read into a knowledge-base update, and the time allowed for it (ENG-2840; it had no limits). */
+const KB_UPDATE_RESULT_FILE_MAX_BYTES = 5 * 1024 * 1024;
+const KB_UPDATE_RESULT_FILE_TIMEOUT_MS = 15_000;
+
 // Update knowledge base from execution
 // NOTE: This is a machine-to-machine endpoint called by the agent engine after an
 // execution completes. It uses owner-only (or admin) access intentionally —
@@ -1587,7 +1605,9 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above). Ids are timestamps, so a foreign one answers exactly like a missing
+    // one, before any read, model call or write.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1616,10 +1636,16 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
 
       for (const file of textFiles) {
         try {
-          const response = await axios.get(file.url);
-          resultFilesContent += `\n\nContent from ${file.filename}:\n${response.data}`;
-        } catch (error) {
-          console.error(`Error downloading file ${file.filename}:`, error);
+          // Through the SSRF-guarded fetch, bounded in size and time (it was a plain axios.get with no limits).
+          const text = await fetchCallerUrlText(file.url, {
+            tool: 'task_kb_update',
+            userId,
+            maxBytes: KB_UPDATE_RESULT_FILE_MAX_BYTES,
+            timeoutMs: KB_UPDATE_RESULT_FILE_TIMEOUT_MS,
+          });
+          resultFilesContent += `\n\nContent from ${file.filename}:\n${text}`;
+        } catch (error: any) {
+          console.error(`Error downloading file ${file.filename}:`, String(error?.message ?? error).slice(0, 200));
         }
       }
     }

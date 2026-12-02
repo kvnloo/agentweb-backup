@@ -29,7 +29,9 @@
  * Fail-safe by construction — every failure mode degrades to today's behavior or
  * better, never worse:
  *   - Not in an ASG / IMDS disabled (local dev, ECS, the test box): the metadata
- *     path 404s, the guard disables itself permanently and never fires.
+ *     path 404s on every read from boot, so after OFF_ASG_READS_REQUIRED of them the
+ *     guard drops to one read a minute and never fires (nothing returns Terminated).
+ *     Once it has read a state, a later 404 is treated as transient (ENG-3228).
  *   - CompleteLifecycleAction denied or erroring: the hook still expires on its own
  *     HeartbeatTimeout with DefaultResult=CONTINUE, so an instance is never stranded.
  *   - The hook itself missing: `Terminated` is still reported for any termination, so
@@ -74,6 +76,20 @@ export const LIFECYCLE_POLL_INTERVAL_MS = 5000;
  * healthy instance — two polls costs 5 extra seconds against a 10-minute drain.
  */
 export const CONFIRMING_READS_REQUIRED = 2;
+/**
+ * ENG-3228: unavailable reads (IMDS 404 / no token) since boot, with no successful read,
+ * before the guard concludes it is probably not on an ASG instance (~60s) and slows down.
+ * One 404 used to stop the guard for good, and prod instances hit a transient 404 mid-life
+ * during immutable deploys, leaving them unguarded. After a successful read, a 404 is
+ * always treated as transient.
+ */
+export const OFF_ASG_READS_REQUIRED = 12;
+/**
+ * ENG-3228: once OFF_ASG_READS_REQUIRED is reached, read only every Nth tick (~60s) instead
+ * of stopping. A process that (re)starts while an ASG instance's path is 404ing then still
+ * picks the state up when it returns, at the cost of one cheap IMDS read a minute off-ASG.
+ */
+export const SLOW_POLL_EVERY_TICKS = 12;
 
 /**
  * AWS may expose `Terminating` through IMDS just before its lifecycle action becomes
@@ -228,21 +244,60 @@ export function startAsgTerminationGuard(
   let confirmingReads = 0;
   let fired = false;
   let stopped = false;
+  // ENG-3228: true once IMDS has returned a lifecycle state, i.e. this instance IS in an ASG.
+  let seenInAsg = false;
+  let unavailableReadsFromBoot = 0;
+  let transientUnavailableLogged = false;
+  let slowPoll = false;
+  let slowPollTicks = 0;
 
   const timer = setIntervalFn(async () => {
     if (stopped || fired) return;
+    if (slowPoll) {
+      slowPollTicks += 1;
+      if (slowPollTicks % SLOW_POLL_EVERY_TICKS !== 0) return;
+    }
     let reading: { state: string | null; unavailable: boolean };
     try {
       reading = await readTargetLifecycleState(fetchImpl);
     } catch {
       return; // never let a poll error escape into an unhandled rejection
     }
+    // A tick that overlapped a slow one must not act after the guard fired or was stopped.
+    if (stopped || fired) return;
 
     if (reading.unavailable) {
-      // Not in an ASG (or IMDS is off) — this guard can never apply here.
-      stop();
-      log.log('[asgLifecycleGuard] not an ASG instance — termination guard disabled');
+      // An unavailable read never counts toward a Terminated confirmation.
+      confirmingReads = 0;
+      if (seenInAsg) {
+        // ENG-3228: an ASG instance can see the path 404 for a while during an immutable
+        // deploy (temporary ASG teardown). Disabling here left prod instances unguarded.
+        if (!transientUnavailableLogged) {
+          transientUnavailableLogged = true;
+          log.warn('[asgLifecycleGuard] lifecycle state temporarily unavailable on an ASG instance — still watching');
+        }
+        return;
+      }
+      unavailableReadsFromBoot += 1;
+      if (slowPoll || unavailableReadsFromBoot < OFF_ASG_READS_REQUIRED) return;
+      // Unavailable on every read since boot: probably not in an ASG (or IMDS is off).
+      // Slow down rather than stop, so a restart during a 404 window still recovers.
+      slowPoll = true;
+      log.log('[asgLifecycleGuard] lifecycle state unavailable since boot (not an ASG instance, or IMDS is off) — checking about once a minute');
       return;
+    }
+
+    // An empty body is not a state: it must not mark this instance as being in an ASG.
+    if (reading.state) {
+      seenInAsg = true;
+      if (slowPoll) {
+        slowPoll = false;
+        log.log('[asgLifecycleGuard] lifecycle state now available — watching every 5s');
+      }
+      if (transientUnavailableLogged) {
+        transientUnavailableLogged = false;
+        log.log('[asgLifecycleGuard] lifecycle state available again');
+      }
     }
 
     if (reading.state !== 'Terminated') {
