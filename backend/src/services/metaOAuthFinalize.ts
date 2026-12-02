@@ -192,7 +192,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
                 has_meta_pages = health.pageCount > 0;
                 meta_page_count = health.pageCount;
                 meta_page_ids = health.pageIds;
-                console.log(`[Meta Finalize] has_meta_pages: ${has_meta_pages} (${health.pageCount} Page(s))`);
+                console.log(`[Meta Finalize] has_meta_pages: ${has_meta_pages} (${health.pageCount} Page(s)) page_ids=${health.pageIds.join(',') || 'none'}`);
             }
         } catch (err: any) {
             console.warn(`[Meta Finalize] Could not determine Page access: ${err?.message ?? err}`);

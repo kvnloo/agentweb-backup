@@ -1697,6 +1697,24 @@ describe('MetaService', () => {
             expect(result.pagesError).toBeUndefined();
         });
 
+        it('falls back to granular-scope Pages when /me/accounts is empty (Business Manager Pages)', async () => {
+            const fallback = jest.spyOn(service as any, 'getPagesFromGranularScopes')
+                .mockResolvedValue([{ id: '1499619153225877', name: 'TeroAI' }]);
+            mockFetch
+                .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                .mockResolvedValueOnce({
+                    json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] })
+                } as any);
+
+            const result = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+
+            expect(fallback).toHaveBeenCalledWith(mockAccessToken);
+            expect(result.pageCount).toBe(1);
+            expect(result.pageIds).toEqual(['1499619153225877']);
+            expect(result.pagesError).toBeUndefined();
+            fallback.mockRestore();
+        });
+
         it('keeps /me/accounts pagination errors distinct from confirmed zero Pages', async () => {
             mockFetch
                 .mockResolvedValueOnce({

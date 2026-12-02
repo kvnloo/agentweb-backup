@@ -1147,6 +1147,15 @@ export class MetaService {
           throw new Error(`Page list exceeded ${META_LIST_MAX_PAGES} pages; treating health as unknown`);
         }
       }
+      if (seen.size === 0) {
+        // Same Meta quirk as getPages(): Pages granted through Business Manager
+        // (Facebook Login for Business) return [] from /me/accounts while the
+        // opted-in Page IDs are in debug_token granular_scopes. Without this,
+        // such users were persisted as "confirmed zero Pages" and blocked.
+        for (const p of await this.getPagesFromGranularScopes(accessToken)) {
+          if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
+        }
+      }
       result.pageIds = [...seen];
       result.pageCount = result.pageIds.length;
     } catch (error: any) {
