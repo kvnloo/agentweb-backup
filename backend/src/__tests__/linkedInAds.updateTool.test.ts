@@ -82,6 +82,13 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
     expect(methods()).toEqual(['GET']);
   });
 
+  it('a time in epoch seconds is refused for its units, without reading', async () => {
+    const res = await call(entity, { [idKey]: '7', run_schedule_end: 1_900_000_000 });
+    expect(res).toMatchObject({ success: false, errorType: 'invalid_update', refusedBeforeWrite: true });
+    expect(res.error).toContain('epoch milliseconds');
+    expect(mockAxiosFn).not.toHaveBeenCalled();
+  });
+
   it('an answer with no schedule in it sends nothing', async () => {
     stored = {};
     await expect(call(entity, { [idKey]: '7', run_schedule_start: at(2000) })).rejects.toThrow('Nothing was sent');
