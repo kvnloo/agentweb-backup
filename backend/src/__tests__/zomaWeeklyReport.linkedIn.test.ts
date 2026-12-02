@@ -149,12 +149,36 @@ describe('the email', () => {
     expect(e.text).not.toContain(NO_ACCOUNT);
   });
 
-  // ENG-3234: a Zoma email never sends the user to AgentWeb; zoma_status offers a LinkedIn connect link.
-  it('an unreadable LinkedIn account points to zoma_status, never to AgentWeb', () => {
-    const e = email([{ platform: 'linkedin_ads', status: 'unreadable' }]);
-    expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected: ask your agent to run zoma_status.');
-    // Addresses (support@agentweb.pro, docs.agentweb.pro) are not brand copy.
-    expect(`${e.text}${e.html}`.replace(/[\w.@/:-]*agentweb\.pro[\w./?=&#-]*/gi, '')).not.toMatch(/agentweb|emma/i);
+  // ENG-3234: a Zoma email never sends the user to AgentWeb, and only names zoma_status when zoma_status
+  // actually offers LinkedIn (the Zoma LinkedIn flag is on).
+  describe('an unreadable LinkedIn account', () => {
+    const FLAG = 'ZOMA_LINKEDIN_ADS_ENABLED';
+    const saved = process.env[FLAG];
+    afterEach(() => { if (saved === undefined) delete process.env[FLAG]; else process.env[FLAG] = saved; });
+    const unreadable = () => email([{ platform: 'linkedin_ads', status: 'unreadable' }]);
+    const noBrand = (e: { text: string; html: string }) =>
+      // Addresses (support@agentweb.pro, docs.agentweb.pro) are not brand copy.
+      expect(`${e.text}${e.html}`.replace(/[\w.@/:-]*agentweb\.pro[\w./?=&#-]*/gi, '')).not.toMatch(/agentweb|emma/i);
+
+    it.each(['true', 'read'])('flag %s: points to zoma_status, which offers LinkedIn', (value) => {
+      process.env[FLAG] = value;
+      const e = unreadable();
+      expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected: ask your agent to run zoma_status.');
+      noBrand(e);
+    });
+
+    it.each([undefined, 'false'])('flag %s: does NOT point to zoma_status (it skips LinkedIn), and still never says AgentWeb', (value) => {
+      if (value === undefined) delete process.env[FLAG]; else process.env[FLAG] = value;
+      const e = unreadable();
+      expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected where you first connected LinkedIn Ads.');
+      expect(`${e.text}${e.html}`).not.toContain('zoma_status');
+      noBrand(e);
+    });
+
+    it('flag off: other platforms keep the zoma_status advice', () => {
+      delete process.env[FLAG];
+      expect(email([{ platform: 'meta', status: 'unreadable' }]).text).toContain('ask your agent to run zoma_status.');
+    });
   });
 
   it('only X Ads connected: says it is connected but not reported, never "no ad account is connected"', () => {

@@ -27,6 +27,7 @@ import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpU
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
+import { linkedInAdsToolkitEnabled } from './zomaToolDefinitions';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The usage window (calls and changes): the 7 x 24 hours before the send. */
@@ -103,9 +104,15 @@ export type AdPlatform = 'meta' | 'google_ads' | 'linkedin_ads' | 'x_ads';
 const PLATFORM_LABEL: Record<AdPlatform, string> = { meta: 'Meta ads', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
 const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: '#1877f2', google_ads: '#34a853', linkedin_ads: '#0a66c2', x_ads: '#000000' };
 const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
-/** Where a connection that could not be read gets fixed. ENG-3234: always Zoma's own words, whichever app connected it. */
-const reconnectAdvice = (_platform: AdPlatform) =>
-  'It may need to be reconnected: ask your agent to run zoma_status.';
+/**
+ * Where a connection that could not be read gets fixed, in Zoma's own words (ENG-3234). zoma_status only
+ * offers LinkedIn while the Zoma LinkedIn flag is on; with it off the account was connected elsewhere,
+ * so send the reader back there instead of to a tool that will not mention LinkedIn.
+ */
+const reconnectAdvice = (platform: AdPlatform) =>
+  platform === 'linkedin_ads' && !linkedInAdsToolkitEnabled()
+    ? 'It may need to be reconnected where you first connected LinkedIn Ads.'
+    : 'It may need to be reconnected: ask your agent to run zoma_status.';
 /** A connected ad platform whose numbers this email does not report yet: say so, never "nothing is connected". */
 const notReportedLine = (platform: AdPlatform) => `Your ${PLATFORM_LABEL[platform]} account is connected. Its numbers are not in this weekly email yet.`;
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
