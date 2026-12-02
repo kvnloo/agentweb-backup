@@ -4,7 +4,7 @@
 jest.mock('../services/db', () => ({
   userDb: { getUserByEmail: jest.fn(), updateUser: jest.fn() },
 }));
-jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn() } }));
+jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn(), sendZomaEmail: jest.fn() } }));
 
 import { forgotPassword } from '../controllers/auth';
 import { userDb } from '../services/db';
@@ -13,6 +13,7 @@ import { buildPasswordResetEmail } from '../services/passwordResetEmail';
 
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
 const sendEmail = emailService.sendEmail as jest.Mock;
+const sendZomaEmail = (emailService as any).sendZomaEmail as jest.Mock;
 
 function res() {
   const r: any = {};
@@ -25,9 +26,12 @@ async function requestReset(user: Record<string, unknown>) {
   mockUserDb.getUserByEmail.mockResolvedValue({ userId: 'u1', email: 'a@b.co', ...user } as any);
   (mockUserDb as any).updateUser.mockResolvedValue(undefined);
   sendEmail.mockResolvedValue(undefined);
+  sendZomaEmail.mockResolvedValue(undefined);
   await forgotPassword({ body: { email: 'a@b.co' } } as any, res());
-  const [, subject, text, html] = sendEmail.mock.calls[0];
-  return { subject, text, html } as { subject: string; text: string; html: string };
+  const zomaSender = sendZomaEmail.mock.calls.length === 1;
+  expect(sendEmail.mock.calls.length + sendZomaEmail.mock.calls.length).toBe(1);
+  const [, subject, text, html] = (zomaSender ? sendZomaEmail : sendEmail).mock.calls[0];
+  return { subject, text, html, zomaSender } as { subject: string; text: string; html: string; zomaSender: boolean };
 }
 
 beforeEach(() => jest.clearAllMocks());
@@ -38,6 +42,7 @@ describe('ENG-3234 password-reset email brand', () => {
     expect(mail.subject).toBe('Reset Your Zoma Password');
     expect(`${mail.subject}${mail.text}${mail.html}`).not.toMatch(/agentweb|emma/i);
     expect(mail.text).toContain('The Zoma Team');
+    expect(mail.zomaSender).toBe(true); // arrives "From: Zoma", not "From: AgentWeb"
   });
 
   it("a Zoma account's reset link opens the Zoma-branded reset page", async () => {
@@ -48,8 +53,9 @@ describe('ENG-3234 password-reset email brand', () => {
 
   it('an Emma account still gets the AgentWeb email with a plain reset link', async () => {
     for (const signupProduct of [undefined, 'emma_web', 'emma_mcp']) {
-      sendEmail.mockClear();
+      jest.clearAllMocks();
       const mail = await requestReset({ signupProduct });
+      expect(mail.zomaSender).toBe(false);
       expect(mail.subject).toBe('Reset Your AgentWeb Password');
       expect(mail.html).not.toContain('product=zoma');
       expect(mail.html).not.toContain('Zoma');
