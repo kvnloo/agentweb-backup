@@ -139,6 +139,11 @@ describe('ENG-3233 register: the Emma introduction email', () => {
     expect(emailService.sendTeamIntroductionEmail).toHaveBeenCalledTimes(1);
   });
 
+  it('is still sent for an Emma signup made on the connector consent page', async () => {
+    await send({ signupSource: 'mcp' });
+    expect(emailService.sendTeamIntroductionEmail).toHaveBeenCalledTimes(1);
+  });
+
   it('is not sent for a signup carrying a signed Zoma intent', async () => {
     await send({ signupSource: 'mcp', signupIntent: mintZomaSignupIntent() });
     expect(emailService.sendTeamIntroductionEmail).not.toHaveBeenCalled();
