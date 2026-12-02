@@ -109,6 +109,18 @@ describe('scan_website_links partial / failed outcomes (ENG-3197)', () => {
     expect(msg).toMatch(/some pages could not be crawled/);
   });
 
+  it('surfaces the DNS/robots reason to the model for an unresolvable (.invalid) host', async () => {
+    const dns = {
+      success: false, pagesScanned: 0, linksChecked: 0, deadlineExceeded: false, brokenLinks: [], unverifiableLinks: [],
+      robotsError: 'robots.txt for https://robots-x.invalid was unavailable because the host robots-x.invalid could not be resolved (DNS lookup failed)',
+    };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(dns)).execute({ url: 'https://robots-x.invalid/' }, ctx);
+    expect(result.success).toBe(false);
+    const msg = toolResultError(result)?.message ?? '';
+    expect(msg).toMatch(/^Site scan could not complete: robots\.txt .* could not be resolved \(DNS lookup failed\), so pages were not crawled/);
+    expect(msg).not.toMatch(/success=false/);
+  });
+
   it('leaves successful scans untouched', () => {
     const ok = { success: true, deadlineExceeded: false };
     expect(explainScanOutcome(ok)).toBe(ok);
