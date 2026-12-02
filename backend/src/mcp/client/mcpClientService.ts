@@ -1,4 +1,5 @@
 import { sanitizeMcpToolSchema } from '../../utils/mcpToolSchemaSanitizer';
+import { markAgentServerDisabled, markAgentServerEnabled } from './disabledAgentServers';
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -21,6 +22,20 @@ import {
   processIsAlive,
   withoutBrowserClientMeta,
 } from "./playwrightContainment";
+import {
+  BROWSER_SANDBOX_WORK_ROOT,
+  browserSandboxInstalled,
+  browserSandboxRequired,
+  browserSandboxSelfCheck,
+  decideBrowserLaunch,
+  isPlaywrightMcpLaunch,
+  isPlaywrightMcpPackage,
+  isSandboxWorkDir,
+  makeSandboxWorkDir,
+  removeSandboxWorkDir,
+  sandboxedBrowserCommand,
+  writeSandboxReadableFile,
+} from "./browserSandbox";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -437,6 +452,12 @@ export class McpClientService {
     // its pools; the per-pool cleanup can't reach those.
     this.sweepStalePlaywrightConfigs();
     this.sweepStalePlaywrightWorkDirs();
+    // ENG-3187 phase B: check the browser sandbox at start-up, so the result is in the log even while no browser server runs.
+    if (browserSandboxInstalled()) {
+      void browserSandboxSelfCheck();
+    } else if (browserSandboxRequired()) {
+      console.warn('MCP: the browser sandbox is not installed on this host; a browser server will not start here (ENG-3187)');
+    }
     try {
       // 1. Load Internal Config (from code)
       // Skip servers marked isInternal: true — they connect back to ourselves
@@ -494,8 +515,10 @@ export class McpClientService {
           // config, so no late/per-session discovery path can expose them to the agent.
           if ('excludeFromAgent' in serverConfig && (serverConfig as any).excludeFromAgent) {
             console.log(`MCP: Server "${serverName}" is backend-only (excludeFromAgent) — not exposing its tools to the agent`);
+            markAgentServerDisabled(toolPrefix ?? serverName);
             return;
           }
+          markAgentServerEnabled(toolPrefix ?? serverName);
 
           // Store config for creating session-specific clients later
           this.serverConfigs.set(serverName, { config: serverConfig, toolPrefix });
@@ -596,7 +619,13 @@ export class McpClientService {
    * browser's file tools to its working folder, so they no longer reach the backend's own folder. Every server gets a folder of its own, named after
    * this process, so releasing one pool never touches another's and a sweep can tell a live owner from a dead one.
    */
-  private createPlaywrightWorkDir(poolKey: string | undefined, name: string): string {
+  private createPlaywrightWorkDir(poolKey: string | undefined, name: string, sandboxed = false): string {
+    if (sandboxed) {
+      // ENG-3187 phase B: under the sandbox's own root, shared with the sandbox's throwaway user through the group (browserSandbox.ts).
+      const sandboxDir = makeSandboxWorkDir(poolKey || name);
+      this.playwrightLiveWorkDirs.add(sandboxDir);
+      return sandboxDir;
+    }
     fs.mkdirSync(PLAYWRIGHT_WORK_ROOT, { recursive: true, mode: 0o700 });
     const root = fs.lstatSync(PLAYWRIGHT_WORK_ROOT);
     // /tmp is shared: refuse a root that is a link, or that someone else made.
@@ -611,7 +640,9 @@ export class McpClientService {
   /** Best-effort delete of one working folder. */
   private removePlaywrightWorkDir(dir: string): void {
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // A sandbox folder is removed with GNU rm, which does not follow links the sandbox may plant (browserSandbox.ts).
+      if (isSandboxWorkDir(dir)) removeSandboxWorkDir(dir);
+      else fs.rmSync(dir, { recursive: true, force: true });
       this.playwrightLiveWorkDirs.delete(dir);
     } catch (error) {
       console.warn(`MCP: Could not remove Playwright working folder ${dir}:`, (error as Error).message);
@@ -670,7 +701,10 @@ export class McpClientService {
    * (a live process's folders are never touched, however old); a folder with no owner in its name is removed when it is a week old.
    */
   private sweepStalePlaywrightWorkDirs(): void {
-    const root = PLAYWRIGHT_WORK_ROOT;
+    for (const root of [PLAYWRIGHT_WORK_ROOT, BROWSER_SANDBOX_WORK_ROOT]) this.sweepStalePlaywrightWorkDirsIn(root);
+  }
+
+  private sweepStalePlaywrightWorkDirsIn(root: string): void {
     try {
       if (!fs.existsSync(root)) return;
       const now = Date.now();
@@ -681,7 +715,8 @@ export class McpClientService {
         const dir = path.join(root, entry);
         try {
           if (isAbandonedPlaywrightWorkDir(entry, fs.statSync(dir).mtimeMs, now, process.pid, processIsAlive, liveNames, processStartMs)) {
-            fs.rmSync(dir, { recursive: true, force: true });
+            if (root === BROWSER_SANDBOX_WORK_ROOT) removeSandboxWorkDir(dir);
+            else fs.rmSync(dir, { recursive: true, force: true });
             removed++;
           }
         } catch {
@@ -1277,11 +1312,18 @@ export class McpClientService {
     switch (transportType) {
       case "stdio": {
         const stdioConfig = config as StdioTransportConfig;
-        const isPlaywright =
-          stdioConfig.command?.includes(McpClientService.PLAYWRIGHT_MCP_PACKAGE) ||
-          stdioConfig.args?.some(arg => arg.includes(McpClientService.PLAYWRIGHT_MCP_PACKAGE));
+        // Judged on the resolved command line, as createStdioTransport does, so a ${VAR} that resolves to the browser server is caught too. Only the
+        // installed package is swapped for the bundled copy and sandboxed; anything else that looks like a browser server is spawned as configured
+        // where the sandbox is not required, and refused by createStdioTransport where it is.
+        const isPlaywright = isPlaywrightMcpPackage(
+          stdioConfig.command ? resolveEnvPlaceholders(stdioConfig.command) : undefined,
+          stdioConfig.args?.map(arg => resolveEnvPlaceholders(arg)),
+        );
         if (isPlaywright) {
           await this.ensurePlaywrightBrowsers();
+          // ENG-3187 phase B: in the sandbox, or (development/test only) outside it; throws when the browser server must not start at all.
+          const launch = await decideBrowserLaunch();
+          return this.createStdioTransport(name, stdioConfig, poolKey, launch.sandboxed);
         }
         return this.createStdioTransport(name, stdioConfig, poolKey);
       }
@@ -1434,15 +1476,22 @@ export class McpClientService {
   /**
    * Creates Stdio transport (for local subprocess MCP servers)
    */
-  private createStdioTransport(name: string, config: StdioTransportConfig, poolKey?: string): Transport {
+  private createStdioTransport(name: string, config: StdioTransportConfig, poolKey?: string, sandboxed = false): Transport {
     let resolvedCommand = resolveEnvPlaceholders(config.command);
     let resolvedArgs = config.args?.map(arg => resolveEnvPlaceholders(arg)) || [];
     let playwrightWorkDir: string | undefined;
+    // How many leading arguments belong to the launcher (npx's package name), not to Playwright MCP itself.
+    let launcherArgCount = 0;
 
-    // Auto-configure Playwright MCP for headless server environments
-    const isPlaywrightMcp =
-      resolvedCommand.includes('@playwright/mcp') ||
-      resolvedArgs.some(arg => arg.includes('@playwright/mcp'));
+    // Auto-configure Playwright MCP for headless server environments (the installed package only; another command is spawned as configured).
+    const isPlaywrightMcp = isPlaywrightMcpPackage(resolvedCommand, resolvedArgs);
+    // ENG-3187 phase B: the last word on fail-closed. Whatever path got here, a browser server never starts outside the sandbox where one is required,
+    // and one that is not the installed package (the only one the sandbox can run) is refused there.
+    if (isPlaywrightMcpLaunch(resolvedCommand, resolvedArgs) && browserSandboxRequired() && (!isPlaywrightMcp || !sandboxed)) {
+      throw new Error(isPlaywrightMcp
+        ? 'MCP: a browser server must start inside the browser sandbox on this host; refusing to start it outside (ENG-3187)'
+        : `MCP: ${name} looks like a browser server but is not the installed Playwright MCP package, which is the only one the browser sandbox can run; refusing to start it on this host (ENG-3187)`);
+    }
 
     // Rewrite npx @playwright/mcp@... to local binary to avoid npm registry lookups on cold start
     if (isPlaywrightMcp) {
@@ -1451,6 +1500,7 @@ export class McpClientService {
       resolvedArgs = resolvedArgs.filter(arg => !arg.startsWith('@playwright/mcp'));
       resolvedCommand = localBin.command;
       resolvedArgs = [...localBin.args, ...resolvedArgs];
+      launcherArgCount = localBin.args.length;
     }
     if (isPlaywrightMcp) {
       if (!resolvedArgs.includes('--headless')) {
@@ -1468,8 +1518,10 @@ export class McpClientService {
       // Anti-headless detection: pass Chromium args that prevent bot detection via config file.
       // The --launch-options CLI flag was removed in @playwright/mcp@0.0.68+, so we write
       // a config file and pass --config instead.
+      // In the sandbox the server has a /tmp of its own and sees only its work folder, so the folder comes first and its config goes inside it.
+      if (sandboxed) playwrightWorkDir = this.createPlaywrightWorkDir(poolKey, name, true);
       if (!resolvedArgs.some(arg => arg.startsWith('--config'))) {
-        const configDir = McpClientService.PLAYWRIGHT_CONFIG_DIR;
+        const configDir = playwrightWorkDir ?? McpClientService.PLAYWRIGHT_CONFIG_DIR;
         if (!fs.existsSync(configDir)) {
           fs.mkdirSync(configDir, { recursive: true });
         }
@@ -1508,7 +1560,8 @@ export class McpClientService {
           `try { document.addEventListener('DOMContentLoaded', () => { try { document.dispatchEvent(new Event('visibilitychange')); } catch(e) {} }, { once: true }); } catch(e) {}`,
         ].join('\n');
         const stealthScriptPath = path.join(configDir, `${configKey}-stealth.js`);
-        fs.writeFileSync(stealthScriptPath, stealthScriptContent);
+        if (sandboxed) writeSandboxReadableFile(stealthScriptPath, stealthScriptContent);
+        else fs.writeFileSync(stealthScriptPath, stealthScriptContent);
 
         const config = {
           browser: {
@@ -1528,14 +1581,15 @@ export class McpClientService {
             initScript: [stealthScriptPath],
           }
         };
-        fs.writeFileSync(configPath, JSON.stringify(config));
+        if (sandboxed) writeSandboxReadableFile(configPath, JSON.stringify(config));
+        else fs.writeFileSync(configPath, JSON.stringify(config));
         resolvedArgs.push('--config', configPath);
         // Remembered so the pair dies with its pool — since ENG-1118 these are written per
-        // chat session, not per user, so leaving them behind grows /tmp without bound.
-        this.trackPlaywrightConfigFiles(poolKey, [configPath, stealthScriptPath]);
+        // chat session, not per user, so leaving them behind grows /tmp without bound. (In the sandbox they go with the work folder.)
+        if (!sandboxed) this.trackPlaywrightConfigFiles(poolKey, [configPath, stealthScriptPath]);
       }
       // ENG-3187: the browser server works in its own fresh folder (also its output folder), not in the backend's.
-      playwrightWorkDir = this.createPlaywrightWorkDir(poolKey, name);
+      if (!playwrightWorkDir) playwrightWorkDir = this.createPlaywrightWorkDir(poolKey, name);
       if (!resolvedArgs.some(arg => arg === '--output-dir' || arg.startsWith('--output-dir='))) {
         resolvedArgs.push('--output-dir', playwrightWorkDir);
       }
@@ -1548,6 +1602,31 @@ export class McpClientService {
       for (const [key, value] of Object.entries(config.env)) {
         resolvedEnv[key] = resolveEnvPlaceholders(value);
       }
+    }
+
+    if (isPlaywrightMcp && sandboxed) {
+      // ENG-3187 phase B: the root-owned wrapper starts the installed Playwright MCP server itself, so only its arguments go across (not the local
+      // binary or npx). sudo resets the environment; the sandbox sets the few variables the server gets.
+      if (Object.keys(resolvedEnv).length > 0) {
+        console.warn(`MCP: ${name}: the server's configured environment (${Object.keys(resolvedEnv).join(', ')}) is not passed into the browser sandbox`);
+      }
+      const outsidePaths = ['--config', '--output-dir', '--user-data-dir', '--storage-state']
+        .map((flag) => { const at = resolvedArgs.indexOf(flag); return at >= 0 ? resolvedArgs[at + 1] : undefined; })
+        .filter((value): value is string =>
+          !!value && !!playwrightWorkDir && value !== playwrightWorkDir && !value.startsWith(`${playwrightWorkDir}/`));
+      if (outsidePaths.length > 0) {
+        console.warn(`MCP: ${name}: ${outsidePaths.join(', ')} is outside the browser sandbox's work folder and will not be visible inside it`);
+      }
+      const sandboxedCommand = sandboxedBrowserCommand(resolvedArgs.slice(launcherArgCount));
+      console.log(`MCP: Creating sandboxed Stdio transport for ${name} with command: ${sandboxedCommand.command} ${sandboxedCommand.args.join(' ')}`);
+      const sandboxTransport = new StdioClientTransport({
+        command: sandboxedCommand.command,
+        args: sandboxedCommand.args,
+        env: { PATH: '/usr/bin:/bin' },
+        cwd: playwrightWorkDir,
+      });
+      if (playwrightWorkDir) this.playwrightTransportDirs.set(sandboxTransport, playwrightWorkDir);
+      return sandboxTransport;
     }
 
     console.log(`MCP: Creating Stdio transport for ${name} with command: ${resolvedCommand} ${resolvedArgs.join(' ')}`);

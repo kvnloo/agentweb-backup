@@ -173,6 +173,44 @@ describe('blog: draft locally, create then publish in one confirmed call', () =>
     expect(paths()).toEqual(['/api/emma/create-blog-article']);
   });
 
+  // ENG-2840 (W2-11a): deep research can outlast this tool's wait (and the 600 s cut), so publishing with it is refused and points to
+  // perform_deep_research. A preview never reaches the create route, so deep_research changes nothing there and is not refused.
+  const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
+    + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
+
+  it.each([undefined, false, 'true'])('returns the normal preview with deep_research true when publish is %p (no refusal, no call)', async publish => {
+    const result = await run(NAMES[1], { ...BLOG, deep_research: true, publish });
+    expect(result).toStrictEqual({ published: false, title: BLOG.title_draft, content: BLOG.content_draft });
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('previews exactly as without deep_research', async () => {
+    const withIt = await run(NAMES[1], { ...BLOG, deep_research: true });
+    const without = await run(NAMES[1], { ...BLOG });
+    expect(withIt).toStrictEqual(without);
+  });
+
+  it('refuses deep_research with publish true before any call, and points to perform_deep_research', async () => {
+    const result = await run(NAMES[1], { ...BLOG, deep_research: true, publish: true });
+    expect(result).toStrictEqual({ status: 'failed', published: false, url: null, error: DEEP_RESEARCH_REFUSAL });
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses deep_research with publish true even before asking for categories', async () => {
+    const noCategories = { title_draft: BLOG.title_draft, content_draft: BLOG.content_draft };
+    const result = await run(NAMES[1], { ...noCategories, deep_research: true, publish: true });
+    expect(result).toStrictEqual({ status: 'failed', published: false, url: null, error: DEEP_RESEARCH_REFUSAL });
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('never forwards deep_research to the create route, and still accepts deep_research false', async () => {
+    mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockResolvedValueOnce({ success: true, data: { postUrl: 'https://blog.example.com/launch' } });
+    expect(await run(NAMES[1], { ...BLOG, deep_research: false, researchContext: '# Report', publish: true })).toMatchObject({ published: true });
+    expect(mockMcpFetch.mock.calls[0][0].body).not.toHaveProperty('deep_research');
+    expect(mockMcpFetch.mock.calls[0][0].body).toMatchObject({ researchContext: '# Report' });
+    expect(tool(NAMES[1]).definition.inputSchema.properties.deep_research.description).toMatch(/perform_deep_research/);
+  });
+
   it('reports a successful publication with an unavailable URL honestly so it is not retried', async () => {
     mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockResolvedValueOnce({ success: true, data: { cmsType: 'Webflow' } });
     expect(await run(NAMES[1], { ...BLOG, publish: true })).toMatchObject({ published: true, url: null, status: 'url_unavailable' });
