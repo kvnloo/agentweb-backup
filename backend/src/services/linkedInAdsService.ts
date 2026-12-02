@@ -272,7 +272,7 @@ class LinkedInUpdateRefusal extends Error {
   }
 }
 
-const isGiven = (value: unknown): boolean => value !== undefined && value !== null;
+const isGiven = (value: unknown): boolean => value !== undefined;
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -318,7 +318,11 @@ function readMoney(params: Record<string, any>, key: string, flat: string): { am
     if (isGiven(params[key]) || isGiven(currency)) throw new LinkedInUpdateRefusal(`${key} needs an amount.`, [key]);
     return undefined;
   }
-  return { amount: String(amount), currencyCode: String(currency || 'USD') };
+  const text = String(amount).trim();
+  if (!/^\d+(\.\d+)?$/.test(text) || Number(text) <= 0) {
+    throw new LinkedInUpdateRefusal(`${key} amount must be a positive number such as "25.00".`, [key]);
+  }
+  return { amount: text, currencyCode: String(currency || 'USD') };
 }
 
 function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: unknown } {
@@ -351,21 +355,23 @@ function readTargeting(params: Record<string, any>): unknown {
         ['targeting_include'],
       );
     }
-    if (isGiven(exclude)) {
-      if (!isTargetingClauseList(exclude)) {
-        throw new LinkedInUpdateRefusal('targeting_exclude must be a list of { facet_urn, values }.', ['targeting_exclude']);
-      }
-      if (new Set(exclude.map((clause) => clause.facet_urn)).size !== exclude.length) {
-        throw new LinkedInUpdateRefusal('List each facet only once in targeting_exclude, with all its values.', ['targeting_exclude']);
-      }
+    if (!isTargetingClauseList(exclude)) {
+      throw new LinkedInUpdateRefusal(
+        'A targeting change replaces exclusions too: targeting_exclude must list every exclusion the ad set should keep, each as { facet_urn, values }, or be [] for none.',
+        ['targeting_exclude'],
+      );
     }
-  } else {
-    const criteria = readNested(params, raw[0], ['include', 'exclude']);
-    if (!isGiven(criteria.include) && !isGiven(criteria.exclude)) {
-      throw new LinkedInUpdateRefusal(`${raw[0]} needs include or exclude.`, raw);
+    if (new Set(exclude.map((clause) => clause.facet_urn)).size !== exclude.length) {
+      throw new LinkedInUpdateRefusal('List each facet only once in targeting_exclude, with all its values.', ['targeting_exclude']);
     }
+    return resolveTargetingCriteria(params);
   }
-  return resolveTargetingCriteria(params);
+  const criteria = readNested(params, raw[0], ['include', 'exclude']);
+  if (!isGiven(criteria.include) && !isGiven(criteria.exclude)) {
+    throw new LinkedInUpdateRefusal(`${raw[0]} needs include or exclude.`, raw);
+  }
+  // Sent exactly as given: reshaping a raw object could lose part of it, and LinkedIn rejects what it cannot read.
+  return criteria;
 }
 
 function requireSomeChange(setFields: Record<string, any>, allowed: string[], label: string): Record<string, any> {
@@ -411,6 +417,17 @@ function campaignUpdateFields(params: Record<string, any>): Record<string, any> 
   return requireSomeChange(setFields, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE');
 }
 
+/** An explicit null reads as "remove this", which an update here cannot do; leaving it out would report success. */
+function refuseNulls(params: Record<string, any>): void {
+  const nulls = Object.entries(params).flatMap(([key, value]) => {
+    if (value === null) return [key];
+    return isPlainObject(value) ? Object.keys(value).filter((inner) => value[inner] === null).map((inner) => `${key}.${inner}`) : [];
+  });
+  if (nulls.length > 0) {
+    throw new LinkedInUpdateRefusal(`null cannot remove a value (${nulls.join(', ')}). Leave a field out to keep it.`, nulls);
+  }
+}
+
 /** PARTIAL_UPDATE of exactly what `params` ask for, then read back. `skip`: fields sent but not compared. */
 async function applyUpdate(
   accessToken: string,
@@ -421,6 +438,7 @@ async function applyUpdate(
 ): Promise<LinkedInAdsApiResult> {
   let setFields: Record<string, any>;
   try {
+    refuseNulls(params);
     setFields = toFields(params);
   } catch (err) {
     if (err instanceof LinkedInUpdateRefusal) return linkedInUpdateNotSent(err.message, err.fields);

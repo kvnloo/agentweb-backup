@@ -1654,8 +1654,8 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     Other required: name, status, campaignGroup (full URN), objectiveType (WEBSITE_VISIT|BRAND_AWARENESS|ENGAGEMENT|VIDEO_VIEWS|LEAD_GENERATION|WEBSITE_CONVERSIONS — omit entirely for DYNAMIC/JOBS campaigns), costType (CPM|CPC|CPV), unitCost, targeting_include (array)
     targeting_include format: array of { "facet_urn": "urn:li:adTargetingFacet:locations", "values": ["urn:li:geo:103644278"] }
     ALWAYS use targeting_include/targeting_exclude — never construct targetingCriteria manually
-  CAMPAIGN_GROUP UPDATE: campaign_group_id + only what changes: status, name, totalBudget {amount, currencyCode}, runSchedule {start, end}.
-  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end}, targeting_include/targeting_exclude (these REPLACE all targeting, so list every clause the ad set should keep). Any other param, in either UPDATE, refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
+  CAMPAIGN_GROUP UPDATE: campaign_group_id + only what changes: status, name, totalBudget {amount, currencyCode}, runSchedule {start, end} (give one and the other is kept).
+  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end} (give one and the other is kept), targeting_include AND targeting_exclude (together they REPLACE all targeting: list every clause and every exclusion the ad set should keep; targeting_exclude [] means none). Any other param, or a null, in either UPDATE refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
     LinkedIn re-validates it on EVERY update (even status-only ones like archiving) and rejects with the old stored value --
     pass a future runSchedule (or run_schedule_start) alongside whatever else you're changing to get past this.
   CREATIVE LIST: params.campaign_id required
@@ -1735,7 +1735,7 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
             runSchedule: { type: 'object', description: '{ start: <epoch_ms>, end?: <epoch_ms> }' },
             targeting_include: {
               type: 'array',
-              description: 'Targeting facets to include — used by both CAMPAIGN CREATE and TARGETING ESTIMATE_REACH. Each item: { facet_urn: string, values: string[] }. Use TARGETING SEARCH first to get value URNs.',
+              description: 'Targeting facets to include — used by CAMPAIGN CREATE, CAMPAIGN UPDATE and TARGETING ESTIMATE_REACH. Each item: { facet_urn: string, values: string[] }. Use TARGETING SEARCH first to get value URNs.',
               items: {
                 type: 'object',
                 properties: {
@@ -1746,7 +1746,7 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
             },
             targeting_exclude: {
               type: 'array',
-              description: 'Targeting facets to exclude (CAMPAIGN CREATE and TARGETING ESTIMATE_REACH). Same format as targeting_include.',
+              description: 'Targeting facets to exclude (CAMPAIGN CREATE, CAMPAIGN UPDATE and TARGETING ESTIMATE_REACH). Same format as targeting_include. Required on a CAMPAIGN UPDATE that changes targeting; [] for no exclusions.',
               items: {
                 type: 'object',
                 properties: {

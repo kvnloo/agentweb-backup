@@ -3622,7 +3622,7 @@ export async function callLinkedInMarketingApi(
         // ENG-2575: status change only (pause / resume / archive).
         if (!params.creative_id) throw new Error('CREATIVE UPDATE requires params.creative_id');
         // Anything besides the status would be dropped while the call reported success.
-        const unsendable = Object.keys(params).filter((key) => params[key] !== undefined && params[key] !== null
+        const unsendable = Object.keys(params).filter((key) => params[key] !== undefined
           && !['creative_id', 'campaign_id', 'status'].includes(key));
         if (unsendable.length > 0) {
           return linkedInReadBackFailure(linkedInAdsService.linkedInUpdateNotSent(
