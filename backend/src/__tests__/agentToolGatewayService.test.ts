@@ -3992,3 +3992,28 @@ describe('ENG-2572 — evaluate wrap runs even without a resolved input schema',
     expect(result.status).toBe('valid');
   });
 });
+
+describe('a tool refusing its own arguments before writing (refusedBeforeWrite)', () => {
+  beforeEach(() => {
+    _resetAgentToolFailureBreaker();
+  });
+
+  const refusal = () => Promise.resolve({
+    success: false,
+    refusedBeforeWrite: true,
+    errorType: 'invalid_update',
+    error: 'invalid_update: This tool does not take headline. Nothing was sent.',
+  });
+
+  it('does not count toward the breaker, so the corrected call still runs', async () => {
+    const runId = 'run-refused-before-write';
+    const args = { entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '1', params: { campaign_id: '7' } };
+    for (let i = 0; i < 6; i += 1) {
+      await executeAgentToolThroughGateway({ toolName: 'call_linkedin_marketing_api', args, runId, execute: refusal });
+    }
+    const corrected = await executeAgentToolThroughGateway({
+      toolName: 'call_linkedin_marketing_api', args, runId, execute: () => Promise.resolve({ success: true }),
+    });
+    expect(corrected.status).toBe('success');
+  });
+});

@@ -5,7 +5,7 @@
  * All of a user's templates, HTML included, live in ONE AW-Settings item (`templates_<userId>`, a JSON list). DynamoDB refuses an item
  * over 400 KB, and past that every template save of that user fails (portal and Emma too). So a save through this path is refused before
  * the stored list would pass `maxSettingBytes`, well under that limit, which leaves room for the portal's own edits. It also never
- * replaces a template: a name already in the list (compared ignoring case and surrounding spaces) is refused.
+ * replaces a template: a name already in the list (compared as a reader sees it, see `sameTemplateName`) is refused.
  *
  * Emma's own calls never carry these limits, and her save is unchanged.
  */
@@ -36,8 +36,28 @@ export function parseStoredTemplates(settingValue: unknown): any[] | null {
   }
 }
 
+/**
+ * A name as a reader sees it: compatibility forms folded (full-width letters, non-breaking and wide spaces), characters that show nothing
+ * dropped, a run of spaces counted as one, case ignored. Letters of another alphabet that merely look alike stay different.
+ */
+function nameAsRead(name: string): string {
+  const shown = name.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '').toLowerCase();
+  // Normalised again: dropping a character can leave a letter and its accent apart. U+2800, the blank braille pattern, shows as a space.
+  // A dot written above i or j adds nothing a reader sees (and is what lower-casing a dotted capital I leaves behind).
+  return shown.normalize('NFKC').replace(/([ij])\u0307+/g, '$1').replace(/[\s\u2800]+/g, ' ').trim();
+}
+
 export function sameTemplateName(stored: unknown, name: string): boolean {
-  return typeof stored === 'string' && stored.trim().toLowerCase() === name.trim().toLowerCase();
+  return typeof stored === 'string' && nameAsRead(stored) === nameAsRead(name);
+}
+
+/**
+ * Why a new template may not take `name` because AgentWeb's public templates use it, or null. Not a replacement: the public template stays.
+ * But list_html_templates shows both, so a model that picks a template by name could take the new one for the public one.
+ */
+export function publicNameRefusal(publicTemplates: readonly unknown[], name: string): TemplateRefusal | null {
+  if (!publicTemplates.some((t) => sameTemplateName((t as any)?.template_name, name))) return null;
+  return { code: 'template_name_taken', message: `AgentWeb already provides a template named "${name.slice(0, 100)}". Choose another name.` };
 }
 
 /**
