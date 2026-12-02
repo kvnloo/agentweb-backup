@@ -10,11 +10,11 @@
  *  - withoutBrowserClientMeta: a tool call cannot move that confinement (Playwright reads `arguments._meta.cwd` as the base for the paths it checks).
  *  - browserNavigationRefusal: the `browser_navigate` tool opens public http(s) pages only.
  *
- * What this does NOT do (tracked in ENG-3187, phase B): `browser_run_code` hands the caller Playwright's raw `page`. Through it a
- * caller can still `page.goto('file:///proc/<backend pid>/environ')`, call `page.request` (Node-side HTTP, not routed or checked) to
- * loopback or the cloud metadata address, or escape the Node `vm` it runs in. The child also runs as the same OS user as the backend. The
- * navigate check does not see redirects, links, meta refresh or DNS rebinding (Chrome resolves the name again). Closing all of that needs
- * the browser server under its own OS user or container with the metadata address blocked for it, or `browser_run_code` withdrawn from callers.
+ * What this alone does not do: `browser_run_code` hands the caller Playwright's raw `page`, so a caller can `page.goto('file:///...')`, call
+ * `page.request` (Node-side HTTP) or escape the Node `vm` it runs in, and the navigate check does not see redirects, links, meta refresh or DNS
+ * rebinding. Phase B (browserSandbox.ts) closes that where it matters: the server runs as a throwaway user in a sandbox with no view of the backend's
+ * process or the platform's files and a network of its own whose only way out is a proxy to public addresses, so what such code reaches is what an
+ * anonymous visitor on the internet reaches.
  */
 import { SsrfBlockedError, assertPublicHostname } from '../../utils/ssrfGuard';
 
