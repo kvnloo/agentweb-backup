@@ -3442,26 +3442,36 @@ async function withWholeSchedule(
   params: Record<string, any>,
   readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
 ): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
+  const halves = [params.runSchedule?.start, params.run_schedule_start, params.runSchedule?.end, params.run_schedule_end];
+  if (halves.includes(null)) return { params }; // the update itself refuses a null
   const start = params.runSchedule?.start ?? params.run_schedule_start;
   const end = params.runSchedule?.end ?? params.run_schedule_end;
   if ((start === undefined) === (end === undefined)) return { params };
   const read = await readCurrent();
-  if (!read.success || !read.data) {
+  if (!read.success || read.data?.runSchedule?.start === undefined) {
     return { notSent: linkedInAdsService.linkedInUpdateNotSent(
       `The current run schedule could not be read (${read.error || 'no answer'}), so changing half of it is not safe.`, ['runSchedule']) };
   }
-  const current = read.data.runSchedule ?? {};
+  const current = read.data.runSchedule;
   const newStart = start ?? current.start;
   const newEnd = end ?? current.end;
   if (newEnd !== undefined && newStart !== undefined && Number(newEnd) <= Number(newStart)) {
     return { notSent: linkedInAdsService.linkedInUpdateNotSent(
-      `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and run_schedule_end.`, ['runSchedule']) };
+      `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and a later run_schedule_end (an end date cannot be removed here).`, ['runSchedule']) };
   }
   return { params: {
     ...params,
     ...(start === undefined && newStart !== undefined ? { run_schedule_start: newStart } : {}),
     ...(end === undefined && newEnd !== undefined ? { run_schedule_end: newEnd } : {}),
   } };
+}
+
+/** `params.account_id` naming the account already being written to changes nothing, so it is left out. */
+function withoutOwnAccountId(params: Record<string, any>, accountId: string): Record<string, any> {
+  const id = (value: unknown) => String(value).split(':').pop();
+  if (params.account_id === undefined || id(params.account_id) !== id(accountId)) return params;
+  const { account_id: _same, ...rest } = params;
+  return rest;
 }
 
 /** The largest file call_linkedin_marketing_api downloads to upload to LinkedIn (LinkedIn's own limits are at or above these). */
@@ -3514,7 +3524,7 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_group_id) throw new Error('UPDATE requires campaign_group_id');
-        const schedule = await withWholeSchedule(params,
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
           () => linkedInAdsService.getCampaignGroup(accessToken, accountId, params.campaign_group_id));
         if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
         const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, schedule.params);
@@ -3539,7 +3549,7 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_id) throw new Error('UPDATE requires campaign_id');
-        const schedule = await withWholeSchedule(params,
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
           () => linkedInAdsService.getCampaign(accessToken, accountId, params.campaign_id));
         if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
         const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, schedule.params);
@@ -3622,7 +3632,7 @@ export async function callLinkedInMarketingApi(
         // ENG-2575: status change only (pause / resume / archive).
         if (!params.creative_id) throw new Error('CREATIVE UPDATE requires params.creative_id');
         // Anything besides the status would be dropped while the call reported success.
-        const unsendable = Object.keys(params).filter((key) => params[key] !== undefined
+        const unsendable = Object.keys(withoutOwnAccountId(params, accountId)).filter((key) => params[key] !== undefined
           && !['creative_id', 'campaign_id', 'status'].includes(key));
         if (unsendable.length > 0) {
           return linkedInReadBackFailure(linkedInAdsService.linkedInUpdateNotSent(

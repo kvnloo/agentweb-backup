@@ -98,6 +98,7 @@ import * as twitterImpl from './impl/twitter';
 // bags, so those keep calling `agentModeService.<method>` (the class's own
 // delegating wrapper, which injects the private dependencies internally).
 import * as adsApisImpl from './impl/adsApis';
+import { LINKEDIN_UPDATE_PARAM_NAMES, linkedInUpdateNotSent } from '../services/linkedInAdsService';
 import { listMetaAdsCampaignsTool, callMetaMarketingApiTool, callMetaAdsInsightsApiTool, getMetaAdsMetricsTool } from './metaTools';
 import { callGoogleAdsApiTool, callGoogleAdsReportingApiTool } from './googleAdsTools';
 // ENG-2103 (F2), cluster 19: Google Ads + HubSpot/Attio CRM passthrough
@@ -1655,9 +1656,9 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     targeting_include format: array of { "facet_urn": "urn:li:adTargetingFacet:locations", "values": ["urn:li:geo:103644278"] }
     ALWAYS use targeting_include/targeting_exclude — never construct targetingCriteria manually
   CAMPAIGN_GROUP UPDATE: campaign_group_id + only what changes: status, name, totalBudget {amount, currencyCode}, runSchedule {start, end} (give one and the other is kept).
-  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end} (give one and the other is kept), targeting_include AND targeting_exclude (together they REPLACE all targeting: list every clause and every exclusion the ad set should keep; targeting_exclude [] means none). Any other param, or a null, in either UPDATE refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
+  CAMPAIGN UPDATE: campaign_id + only what changes: status, name, dailyBudget {amount, currencyCode}, totalBudget, unitCost, runSchedule {start, end} (give one and the other is kept). Targeting of an existing ad set cannot be changed here. Put every change inside params. Any other param, or a null, in either UPDATE refuses the whole update. If the ad set was created with a runSchedule.start that has since elapsed,
     LinkedIn re-validates it on EVERY update (even status-only ones like archiving) and rejects with the old stored value --
-    pass a future runSchedule (or run_schedule_start) alongside whatever else you're changing to get past this.
+    pass a future runSchedule (or run_schedule_start) alongside whatever else you're changing to get past this (and a later end too if the stored end has also passed).
   CREATIVE LIST: params.campaign_id required
   CREATIVE CREATE: campaign_id + one of: post_urn (sponsored content/event/article/document), headline+description+landing_page (text ad), inmail_content_urn (message/conversation ad), vast_tag_url (VAST video). Optional: pre_event_registration_image (event ads). Lead Gen ad: also pass leadgen_form_urn + cta_label_type to attach an existing Lead Gen Form.
   CREATIVE CREATE_INLINE: Dark post only. Required: campaign_id, commentary, image_urn OR video_urn OR document_urn OR carousel_cards. Lead Gen ad (LEAD_GENERATION campaign): also pass leadgen_form_urn (adForm URN) + cta_label_type (e.g. SIGN_UP) to attach an existing Lead Gen Form.
@@ -1735,7 +1736,7 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
             runSchedule: { type: 'object', description: '{ start: <epoch_ms>, end?: <epoch_ms> }' },
             targeting_include: {
               type: 'array',
-              description: 'Targeting facets to include — used by CAMPAIGN CREATE, CAMPAIGN UPDATE and TARGETING ESTIMATE_REACH. Each item: { facet_urn: string, values: string[] }. Use TARGETING SEARCH first to get value URNs.',
+              description: 'Targeting facets to include — used by both CAMPAIGN CREATE and TARGETING ESTIMATE_REACH. Each item: { facet_urn: string, values: string[] }. Use TARGETING SEARCH first to get value URNs.',
               items: {
                 type: 'object',
                 properties: {
@@ -1746,7 +1747,7 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
             },
             targeting_exclude: {
               type: 'array',
-              description: 'Targeting facets to exclude (CAMPAIGN CREATE, CAMPAIGN UPDATE and TARGETING ESTIMATE_REACH). Same format as targeting_include. Required on a CAMPAIGN UPDATE that changes targeting; [] for no exclusions.',
+              description: 'Targeting facets to exclude (CAMPAIGN CREATE and TARGETING ESTIMATE_REACH). Same format as targeting_include.',
               items: {
                 type: 'object',
                 properties: {
@@ -1846,6 +1847,14 @@ SCOPES REQUIRED: r_ads, rw_ads (r_ads_reporting for analytics)`,
     }
   },
   execute: async (args, context) => {
+    // Only `params` is forwarded: a change written beside it would be dropped while the rest reported success.
+    const beside = args.action === 'UPDATE'
+      ? Object.keys(args).filter((key) => LINKEDIN_UPDATE_PARAM_NAMES.includes(key))
+      : [];
+    if (beside.length > 0) {
+      const refusal = linkedInUpdateNotSent(`Put every change inside params; found beside it: ${beside.join(', ')}.`, beside);
+      return { success: false, errorType: refusal.errorType, errorCode: refusal.errorType, fields: refusal.fields, error: refusal.error };
+    }
     return await adsApisImpl.callLinkedInMarketingApi(
       context?.userId,
       args.entity_type,
