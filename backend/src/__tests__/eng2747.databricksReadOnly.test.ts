@@ -275,6 +275,8 @@ describe('ENG-2747 Databricks tools/list view', () => {
   it('does not list reads that fail for every customer today, and keeps pixel health (ENG-3226)', () => {
     const names = view.map((t) => t.name);
     const known = all.map((t) => t.name);
+    // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
+    expect(DATABRICKS_UNLISTED_TOOLS.size).toBe(16);
     for (const name of DATABRICKS_UNLISTED_TOOLS) {
       expect(known).toContain(name); // a renamed tool must not silently come back
       expect(names).not.toContain(name);
