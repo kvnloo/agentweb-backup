@@ -61,6 +61,20 @@ describe('LinkedIn Ads Emma Tools', () => {
         });
     });
 
+    describe('call_linkedin_marketing_api changes written beside params', () => {
+        const run = (args: Record<string, unknown>) =>
+            emmaToolRegistry.getTool('call_linkedin_marketing_api')!.execute(args, { userId: 'user-123' });
+
+        it('refuses an UPDATE with a change outside params, which would otherwise be dropped', async () => {
+            const result: any = await run({
+                entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '123',
+                dailyBudget: { amount: '25' }, params: { campaign_id: '9', status: 'PAUSED' },
+            });
+            expect(result).toMatchObject({ success: false, errorType: 'invalid_update', fields: ['dailyBudget'] });
+            expect(adsApisImpl.callLinkedInMarketingApi).not.toHaveBeenCalled();
+        });
+    });
+
     describe('call_linkedin_ads_insights_api', () => {
         const toolName = 'call_linkedin_ads_insights_api';
 
