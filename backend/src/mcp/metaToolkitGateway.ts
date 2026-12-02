@@ -21,10 +21,11 @@ import {
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
 import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
+import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
-import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool } from './zomaToolDefinitions';
+import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
@@ -48,6 +49,18 @@ import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClie
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
+import { isZomaIndustryBenchmarkTool, runZomaIndustryBenchmark } from './zomaIndustryBenchmark';
+import { isZomaMeasurementReportTool, measurementReportsEnabledForUserId, runZomaMeasurementReport } from './zomaMeasurementReport';
+import {
+  defaultClassifyIndustry,
+  enrollReportSchedule,
+  assertReportScheduleToolCall,
+  isReportScheduleWrite,
+  isZomaReportScheduleTool,
+  runZomaReportScheduleTool,
+  type ScheduleNotice,
+  storedIndustry,
+} from './zomaReportSchedule';
 import crypto from 'crypto';
 import { assertZomaPublishAllowed, isBillableResult, isZomaPublishWrite, reportZomaBillableCall } from './zomaBilling';
 
@@ -143,6 +156,21 @@ export interface MetaToolkitGatewayDeps {
   accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
   runAdsReport?: (account: ConnectedAccount, accountId: string, args: any) => Promise<any>;
+  /** ENG-3156 zoma_industry_benchmark; defaults to runZomaIndustryBenchmark (Graph reads + one classification call). */
+  runIndustryBenchmark?: (account: ConnectedAccount, accountId: string, userId: string, args: any) => Promise<any>;
+  /** ENG-3155 per-user gate (flag or allowlist); defaults to measurementReportsEnabledForUserId. */
+  measurementReportsEnabledFor?: (userId: string) => Promise<boolean>;
+  /** ENG-3155 zoma_measurement_report (dark until the flag or the allowlist); defaults to runZomaMeasurementReport. */
+  runMeasurementReport?: (userId: string, account: ConnectedAccount, accountId: string, args: any) => Promise<any>;
+  /** ENG-3155 zoma_report_schedule; defaults to runZomaReportScheduleTool. */
+  runReportScheduleTool?: (userId: string, args: any) => Promise<any>;
+  /**
+   * ENG-3155 auto-enrollment after a confirmed launch; defaults to enrollReportSchedule (null while the flag is off)
+   * with a one-time background industry classification when none is stored.
+   */
+  enrollReportSchedule?: (userId: string, adAccountId: string) => Promise<ScheduleNotice | null>;
+  /** ENG-3155 the industry stored on the account's report schedule (null when none or unreadable); defaults to storedIndustry. */
+  getStoredIndustry?: (userId: string, adAccountId: string) => Promise<string | null>;
 }
 
 /** Per-credential ceiling, so one key/token cannot exceed its limit by spreading calls across IPs. */
@@ -337,7 +365,10 @@ function ambiguousAccountMessage(usable: ConnectedAccount[]): string {
 // Fail closed: if the manifest cannot be read, let the error propagate so the call is
 // refused (and not metered) rather than executing without the resolved account binding.
 function toolAcceptsAccountId(name: string): boolean {
-  const def = getMetaToolkitManifest().find((d: any) => d.name === name);
+  // ENG-3193: the legacy call_meta_marketing_api is no longer listed; its split tools carry the same schema.
+  const listed = name === META_MARKETING_API_TOOL ? META_ADS_READ_TOOL : name;
+  // Schema lookup only (listing is gated per caller elsewhere): include every gated definition.
+  const def = getMetaToolkitManifest(undefined, { measurementReports: true }).find((d: any) => d.name === listed);
   return !!def?.inputSchema?.properties?.account_id;
 }
 
@@ -364,7 +395,16 @@ export function stripCredentials<T>(value: T, depth = 0): T {
   return out as T;
 }
 
-type MetaToolkitCallRequest = { authorization?: string | null; toolName: string; args?: any; sessionId?: string; userAgent?: string; ref?: string };
+type MetaToolkitCallRequest = {
+  authorization?: string | null;
+  toolName: string;
+  args?: any;
+  sessionId?: string;
+  userAgent?: string;
+  ref?: string;
+  /** Told who the authenticated caller is (once, before the call runs), so the transport can shape its reply. */
+  onCaller?: (caller: MetaToolkitCaller) => void;
+};
 
 /**
  * A failure whose reason the caller must be able to read: a refusal, or a 403 about the caller's own
@@ -381,6 +421,7 @@ function isReadableFailure(error: unknown): error is Error {
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  request.onCaller?.(caller);
   try {
     return await runAuthenticatedMetaToolkitCall(caller, request, deps);
   } catch (error) {
@@ -396,12 +437,17 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
   }
 }
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+  // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
+  // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
+  const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
+  const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
+  const toolName = advertised.toolName;
   // ENG-2747 (option B): refused before any upstream call or metering.
-  if (caller.databricksOrigin && !isDatabricksAllowedCall(request.toolName, request.args)) {
+  if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
     console.warn('[meta-toolkit] databricks read-only gate refused', {
-      tool: String(request.toolName).slice(0, 80),
+      tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
     throw new MetaToolkitRefusal(DATABRICKS_READ_ONLY_MESSAGE);
@@ -418,7 +464,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
           (deps.recordFailure ?? recordMcpToolFailed)({
             product: TOOLKIT_PRODUCT,
             userId: caller.userId,
-            toolName: request.toolName,
+            toolName,
             ...(platform ? { platform } : {}),
             authMethod: caller.authMethod,
             apiKeyId: caller.apiKeyId,
@@ -438,7 +484,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     return deps.recordUsage({
       product: TOOLKIT_PRODUCT,
       userId: caller.userId,
-      toolName: request.toolName,
+      toolName,
       ...(platform ? { platform } : {}),
       authMethod: caller.authMethod,
       apiKeyId: caller.apiKeyId,
@@ -453,9 +499,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
 
   // ENG-3131: the paywall sits in front of writes that make ads live (preview included, so the
   // user never approves a launch that cannot run). Reads, drafts and paused creates never reach it.
-  const assertPublishAllowed = async (platform: 'meta' | 'google_ads') => {
+  const assertPublishAllowed = async (platform: 'meta' | 'google_ads' | 'x_ads' | 'linkedin_ads') => {
     try {
-      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, { platform, toolName: request.toolName });
+      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, { platform, toolName });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
@@ -471,7 +517,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     await (deps.recordWrite ?? recordMcpWriteExecuted)({
       product: TOOLKIT_PRODUCT,
       userId: caller.userId,
-      toolName: request.toolName,
+      toolName,
       authMethod: caller.authMethod,
       apiKeyId: caller.apiKeyId,
       clientId: caller.clientId,
@@ -484,7 +530,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
     }).then(() => {
-      journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName: request.toolName });
+      journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
       console.error('[meta-toolkit] write metering failed:', error instanceof Error ? error.message : error);
       result.metering = 'failed: this write executed but was not recorded in usage';
@@ -499,6 +545,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     return result;
   }
 
+  // ENG-3155: the measurement-report schedule is Zoma's own setting (no Meta call). Not routed unless the flag is
+  // on or the caller is allowlisted, so otherwise the call falls through to the v1 refusal like any unknown tool.
+  const reportsEnabled = () => (deps.measurementReportsEnabledFor ?? measurementReportsEnabledForUserId)(caller.userId);
+  if (isZomaReportScheduleTool(request.toolName) && (await reportsEnabled())) {
+    assertReportScheduleToolCall(request.toolName, request.args);
+    assertMetaToolkitScope(caller, request.toolName, isReportScheduleWrite(request.args));
+    const result = await (deps.runReportScheduleTool ?? runZomaReportScheduleTool)(caller.userId, request.args ?? {});
+    await meter(undefined, result);
+    return result;
+  }
+
   // ENG-2914: custom audiences run against the resolved Meta ad account. Reads need
   // tools:read; every write (and any unknown action) needs tools:execute.
   const audienceTool = request.toolName === AUDIENCE_TOOL_NAME;
@@ -508,7 +565,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     assertMetaToolkitScope(caller, request.toolName, false);
     let result;
     try {
-      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, { userId: caller.userId });
+      // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).
+      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
+        userId: caller.userId,
+        ...(caller.databricksOrigin ? { readOnly: true } : {}),
+      });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
@@ -523,7 +584,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     const google = await import('./googleToolkitGateway');
     if (google.isGoogleToolkitTool(request.toolName)) {
       const googleWrite = google.isGoogleToolkitWrite(request.toolName, request.args ?? {});
-      assertMetaToolkitScope(caller, request.toolName, googleWrite);
+      assertMetaToolkitScope(caller, toolName, googleWrite);
       if (googleWrite && isZomaPublishWrite('google_ads', request.args)) await assertPublishAllowed('google_ads');
       const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
       const googleResult = await google.handleGoogleToolkitCall(caller, request, {
@@ -531,21 +592,74 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
         now: deps.now,
         meter: (result) => meter('google_ads', result),
         recordWrite: async (input) => {
-          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT });
-          journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName: request.toolName });
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT, toolName });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
         accessError: (message) => new MetaToolkitAuthError(message, 403),
       });
-      if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName: request.toolName });
+      if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
+    }
+  }
+
+  // ENG-3142: X Ads provider (dark until ZOMA_X_ADS_ENABLED=true), loaded lazily like Google.
+  if (xAdsToolkitEnabled()) {
+    const x = await import('./xAdsToolkitGateway');
+    if (x.isXAdsToolkitTool(request.toolName)) {
+      const xWrite = x.isXAdsToolkitWrite(request.toolName);
+      assertMetaToolkitScope(caller, request.toolName, xWrite);
+      if (xWrite && isZomaPublishWrite('x_ads', request.args)) await assertPublishAllowed('x_ads');
+      const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
+      const xResult = await x.handleXAdsToolkitCall(caller, request, {
+        listAccounts: deps.listAccounts,
+        now: deps.now,
+        meter: (result) => meter('x_ads', result),
+        recordWrite: async (input) => {
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'x_ads', toolName: request.toolName });
+          return recorded;
+        },
+        accessError: (message) => new MetaToolkitAuthError(message, 403),
+      });
+      if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
+      return stripCredentials(xResult);
+    }
+  }
+
+  // LinkedIn Ads provider (dark until ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true"), loaded lazily like Google and X.
+  // In read mode the write tool reaches this branch only to be refused (before any lookup); it is not advertised.
+  if (linkedInAdsToolkitEnabled()) {
+    const li = await import('./linkedInAdsToolkitGateway');
+    if (li.isLinkedInAdsToolkitTool(request.toolName)) {
+      const liWrite = li.isLinkedInAdsToolkitWrite(request.toolName);
+      li.refuseLinkedInWriteWhenNotOffered(request.toolName); // read mode: refused before the scope check and the paywall
+      // Shape before anything coerces an argument: a non-string action is refused here, not stringified by the paywall below.
+      li.assertLinkedInAdsToolkitCall(request.toolName, request.args ?? {});
+      assertMetaToolkitScope(caller, request.toolName, liWrite);
+      if (liWrite && isZomaPublishWrite('linkedin_ads', request.args)) await assertPublishAllowed('linkedin_ads');
+      const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
+      const liResult = await li.handleLinkedInAdsToolkitCall(caller, request, {
+        listAccounts: deps.listAccounts,
+        now: deps.now,
+        meter: (result) => meter('linkedin_ads', result),
+        recordWrite: async (input) => {
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'linkedin_ads', toolName: request.toolName });
+          return recorded;
+        },
+        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        sleep: deps.sleep,
+      });
+      if (!liWrite && liResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'linkedin_ads', toolName: request.toolName });
+      return stripCredentials(liResult);
     }
   }
 
   const args = { ...(request.args ?? {}) };
   assertMetaToolkitScope(
     caller,
-    request.toolName,
+    toolName,
     audienceTool
       ? isAudienceWriteRequest(args)
       : isCreativeAssetRequest(request.toolName, args) || isGuardedWriteRequest(request.toolName, args)
@@ -566,17 +680,35 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
   return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
-  if (audienceTool || toolAcceptsAccountId(request.toolName)) args.account_id = accountId;
+  if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
-  if (isZomaAdsReportTool(request.toolName)) {
+  // ENG-3156: the industry benchmark reads the same report on the same account.
+  if (isZomaAdsReportTool(request.toolName) || isZomaIndustryBenchmarkTool(request.toolName)) {
     const account = (await deps.listAccounts(caller.userId)).find(
       (a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, deps.now()) && META_PROVIDER.accountIds(a).includes(accountId),
     );
     if (!account) throw new MetaToolkitAuthError('No usable Meta ad account is connected. Connect or reconnect Meta.', 403);
-    const report = await (deps.runAdsReport ?? ((acc, id, a) => runZomaAdsReport(acc, id, a)))(account, accountId, args);
+    const report = isZomaIndustryBenchmarkTool(request.toolName)
+      ? await (deps.runIndustryBenchmark ?? ((acc, id, uid, a) => runZomaIndustryBenchmark(acc, id, uid, a)))(account, accountId, caller.userId, args)
+      : await (deps.runAdsReport ?? ((acc, id, a) => runZomaAdsReport(acc, id, a)))(account, accountId, args);
     await meter('meta');
-    journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName: request.toolName });
+    journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
+    return stripCredentials(report);
+  }
+
+  // ENG-3155: the full measurement report (campaigns, CRM leads, breakdowns, hosted HTML) on the resolved account.
+  if (isZomaMeasurementReportTool(request.toolName) && (await reportsEnabled())) {
+    const account = (await deps.listAccounts(caller.userId)).find(
+      (a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, deps.now()) && META_PROVIDER.accountIds(a).includes(accountId),
+    );
+    if (!account) throw new MetaToolkitAuthError('No usable Meta ad account is connected. Connect or reconnect Meta.', 403);
+    // Caller omitted the industry: use the one stored on the report schedule (user-set or classified), if any.
+    const industry = args.industry === undefined ? await (deps.getStoredIndustry ?? storedIndustry)(caller.userId, accountId) : null;
+    const reportArgs = industry ? { ...args, industry } : args;
+    const report = await (deps.runMeasurementReport ?? runZomaMeasurementReport)(caller.userId, account, accountId, reportArgs);
+    await meter('meta');
+    journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
     return stripCredentials(report);
   }
 
@@ -690,10 +822,20 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, reques
     const entityType = audienceTool ? 'CUSTOM_AUDIENCE' : String(args.entity_type);
     const executedWrites: any[] = Array.isArray((result as any)?.results) ? (result as any).results : [result];
     for (const write of executedWrites) await recordExecutedWrite(entityType, String(args.action), write, args.params);
+    // ENG-3155: a confirmed launch enrolls the account in measurement reports (idempotent; no-op unless the flag
+    // is on or the caller is allowlisted). A schedule failure is logged and never makes the executed write look failed.
+    if (!audienceTool && !creativeAsset && !lifecycle && isZomaPublishWrite('meta', args) && result?.verification === 'CONFIRMED') {
+      try {
+        const notice = await (deps.enrollReportSchedule ?? ((u, a) => enrollReportSchedule(u, a, { classifyIndustry: defaultClassifyIndustry })))(caller.userId, accountId);
+        if (notice) result.report_schedule = notice;
+      } catch (error) {
+        console.error('[meta-toolkit] measurement report enrollment failed:', error instanceof Error ? error.message : error);
+      }
+    }
   }
 
   await meter('meta', result);
-  if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName: request.toolName });
+  if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   });
 }

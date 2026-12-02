@@ -12,10 +12,28 @@ export interface LinkedInAdsApiResult {
   data?: any;
   error?: string;
   status?: number;
-  /** ENG-3064: set when an update was accepted but could not be confirmed by reading the resource back. */
-  errorType?: 'unsupported_field' | 'read_back_failed';
-  /** ENG-3064: with `unsupported_field`, the LinkedIn field paths that did not land. */
+  /**
+   * ENG-3064: set when an update was accepted but could not be confirmed by reading the resource back.
+   * `invalid_update`: the update could not be sent exactly as asked, so nothing was sent.
+   */
+  errorType?: 'unsupported_field' | 'read_back_failed' | 'invalid_update';
+  /** With `unsupported_field`, the LinkedIn field paths that did not land; with `invalid_update`, the params at fault. */
   fields?: string[];
+  /** The call was turned down before anything was written, so a corrected call is expected (see toolResultError). */
+  refusedBeforeWrite?: true;
+}
+
+/**
+ * ENG-2840 (W2-9): optional bounds for one read, passed by the outside-agent read routes (routes/emmaLinkedInAdsReadRoutes.ts). Absent
+ * (Emma's own calls pass none), every request is exactly what it was before: no timeout, and every page is fetched.
+ */
+export interface LinkedInRequestBounds {
+  /** Each HTTP request to LinkedIn gives up after this many milliseconds (axios `timeout`). */
+  timeoutMs?: number;
+  /** fetchAllPages reads at most this many pages; `data.truncated` is true when LinkedIn had more. */
+  maxPages?: number;
+  /** fetchAllPages keeps at most this many elements (and asks for pages no larger); `data.truncated` is true when more existed. */
+  maxElements?: number;
 }
 
 // ─── UTM tagging (ENG-239) ─────────────────────────────────────────────────────
@@ -88,7 +106,8 @@ async function makeRequest(
   path: string,
   accessToken: string,
   body?: any,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   const url = `${LI_API_BASE}${path}`;
   const config: any = {
@@ -102,6 +121,7 @@ async function makeRequest(
       ...extraHeaders,
     },
     data: body,
+    ...(bounds?.timeoutMs ? { timeout: bounds.timeoutMs } : {}),
   };
 
   try {
@@ -226,6 +246,199 @@ function expectedFromSet(setFields: Record<string, any>, skip: string[] = []): R
   return expected;
 }
 
+// ─── Update parameters ────────────────────────────────────────────────────────
+//
+// An update used to read only some spellings of a field (`daily_budget_amount`) and drop the rest
+// without a word, so a budget sent the way the tool definition shows it (`dailyBudget: { amount }`)
+// never reached LinkedIn while the call reported success. Every supplied value is now either sent,
+// or the whole update is refused before anything reaches LinkedIn.
+
+const CAMPAIGN_GROUP_UPDATE_PARAMS = [
+  'campaign_group_id', 'status', 'name',
+  'totalBudget', 'total_budget_amount', 'total_budget_currency',
+  'runSchedule', 'run_schedule_start', 'run_schedule_end',
+];
+
+const CAMPAIGN_UPDATE_PARAMS = [
+  'campaign_id', 'status', 'name',
+  'dailyBudget', 'daily_budget_amount', 'daily_budget_currency',
+  'totalBudget', 'total_budget_amount', 'total_budget_currency',
+  'unitCost', 'unit_cost_amount', 'unit_cost_currency',
+  'runSchedule', 'run_schedule_start', 'run_schedule_end',
+];
+
+class LinkedInUpdateRefusal extends Error {
+  constructor(message: string, readonly fields: string[]) {
+    super(message);
+  }
+}
+
+const isGiven = (value: unknown): boolean => value !== undefined;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** An update that was not sent, in the shape the tool already relays as a typed failure. */
+export function linkedInUpdateNotSent(reason: string, fields: string[]): LinkedInAdsApiResult {
+  return {
+    success: false,
+    errorType: 'invalid_update',
+    refusedBeforeWrite: true,
+    fields,
+    error: `invalid_update: ${reason} Nothing was sent to LinkedIn and nothing changed; do not report it as done.`,
+  };
+}
+
+function refuseUnknownKeys(object: Record<string, unknown>, allowed: string[], label: string, alsoAllowed: string[] = []): void {
+  const unknown = Object.keys(object).filter((key) => isGiven(object[key]) && !allowed.includes(key) && !alsoAllowed.includes(key));
+  if (unknown.length === 0) return;
+  throw new LinkedInUpdateRefusal(`${label} cannot take: ${unknown.join(', ')}. It takes: ${allowed.join(', ')}.`, unknown);
+}
+
+/** One value that may be spelled two ways. Two different values are refused rather than one being picked. */
+function eitherSpelling(a: unknown, aName: string, b: unknown, bName: string, numeric = false): unknown {
+  if (isGiven(a) && isGiven(b) && (numeric ? Number(a) !== Number(b) : String(a) !== String(b))) {
+    throw new LinkedInUpdateRefusal(`${aName} and ${bName} give two different values.`, [aName, bName]);
+  }
+  return isGiven(a) ? a : b;
+}
+
+function readNested(params: Record<string, any>, key: string, allowed: string[]): Record<string, unknown> {
+  const value = params[key];
+  if (!isGiven(value)) return {};
+  if (!isPlainObject(value)) throw new LinkedInUpdateRefusal(`${key} must be an object with: ${allowed.join(', ')}.`, [key]);
+  refuseUnknownKeys(value, allowed, key);
+  return value;
+}
+
+/** `<key>: { amount, currencyCode }` (as the tool definition shows) or the flat `<flat>_amount` / `<flat>_currency`. */
+function readMoney(
+  params: Record<string, any>, key: string, flat: string, opts: { zeroAllowed?: boolean } = {},
+): { amount: string; currencyCode: string } | undefined {
+  const nested = readNested(params, key, ['amount', 'currencyCode']);
+  const amount = eitherSpelling(nested.amount, `${key}.amount`, params[`${flat}_amount`], `${flat}_amount`, true);
+  const currency = eitherSpelling(nested.currencyCode, `${key}.currencyCode`, params[`${flat}_currency`], `${flat}_currency`);
+  if (!isGiven(amount)) {
+    if (isGiven(params[key]) || isGiven(currency)) throw new LinkedInUpdateRefusal(`${key} needs an amount.`, [key]);
+    return undefined;
+  }
+  const text = String(amount).trim();
+  if (!/^\d+(\.\d+)?$/.test(text) || (Number(text) === 0 && !opts.zeroAllowed)) {
+    throw new LinkedInUpdateRefusal(`${key} amount must be a positive number such as "25.00".`, [key]);
+  }
+  return { amount: text, currencyCode: String(currency || 'USD') };
+}
+
+/** Thirteen digits: a time in epoch seconds would otherwise be sent as a date in January 1970. */
+export const isEpochMillis = (value: unknown) => /^[1-9]\d{12}$/.test(String(value));
+
+function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: unknown } {
+  const nested = readNested(params, 'runSchedule', ['start', 'end']);
+  const start = eitherSpelling(nested.start, 'runSchedule.start', params.run_schedule_start, 'run_schedule_start', true);
+  const end = eitherSpelling(nested.end, 'runSchedule.end', params.run_schedule_end, 'run_schedule_end', true);
+  for (const [name, value] of [['run schedule start', start], ['run schedule end', end]] as const) {
+    if (isGiven(value) && !isEpochMillis(value)) {
+      throw new LinkedInUpdateRefusal(`The ${name} must be a time in epoch milliseconds (13 digits).`, ['runSchedule']);
+    }
+  }
+  return { ...(isGiven(start) ? { start } : {}), ...(isGiven(end) ? { end } : {}) };
+}
+
+/**
+ * Targeting of an existing ad set is not rebuilt here: an update replaces all of it, and a rebuilt
+ * object can silently widen or narrow a live audience. Those params are refused. A raw
+ * `targeting_criteria` object goes to LinkedIn exactly as given, as it always has.
+ */
+function readTargeting(params: Record<string, any>): unknown {
+  const rebuilt = ['targeting_include', 'targeting_exclude', 'targetingCriteria'].filter((key) => isGiven(params[key]));
+  if (rebuilt.length > 0) {
+    throw new LinkedInUpdateRefusal(
+      'This tool cannot change the targeting of an existing ad set. If you are changing something else, leave the targeting params out; '
+      + 'otherwise tell the user to change targeting in LinkedIn Campaign Manager, which allows it (do not say LinkedIn forbids it). '
+      + 'Do not create a replacement ad set unless they ask for one.',
+      rebuilt,
+    );
+  }
+  return params.targeting_criteria;
+}
+
+function requireSomeChange(setFields: Record<string, any>, allowed: string[], label: string): Record<string, any> {
+  if (Object.keys(setFields).length > 0) return setFields;
+  throw new LinkedInUpdateRefusal(`No change was given. ${label} takes: ${allowed.join(', ')}.`, []);
+}
+
+function campaignGroupUpdateFields(params: Record<string, any>): Record<string, any> {
+  refuseUnknownKeys(params, CAMPAIGN_GROUP_UPDATE_PARAMS, 'CAMPAIGN_GROUP UPDATE');
+  const setFields: Record<string, any> = {};
+  if (isGiven(params.status)) setFields.status = params.status;
+  if (isGiven(params.name)) setFields.name = params.name;
+  const totalBudget = readMoney(params, 'totalBudget', 'total_budget');
+  if (totalBudget) setFields.totalBudget = totalBudget;
+  const schedule = readRunSchedule(params);
+  if (Object.keys(schedule).length > 0) setFields.runSchedule = schedule;
+  return requireSomeChange(setFields, CAMPAIGN_GROUP_UPDATE_PARAMS, 'CAMPAIGN_GROUP UPDATE');
+}
+
+function campaignUpdateFields(params: Record<string, any>): Record<string, any> {
+  const targetingCriteria = readTargeting(params);
+  refuseUnknownKeys(params, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE', ['targeting_criteria']);
+  const setFields: Record<string, any> = {};
+  if (isGiven(params.status)) setFields.status = params.status;
+  if (isGiven(params.name)) setFields.name = params.name;
+  const dailyBudget = readMoney(params, 'dailyBudget', 'daily_budget');
+  if (dailyBudget) setFields.dailyBudget = dailyBudget;
+  const totalBudget = readMoney(params, 'totalBudget', 'total_budget');
+  if (totalBudget) setFields.totalBudget = totalBudget;
+  // LinkedIn takes a zero bid (automated bidding).
+  const unitCost = readMoney(params, 'unitCost', 'unit_cost', { zeroAllowed: true });
+  if (unitCost) setFields.unitCost = unitCost;
+  if (targetingCriteria !== undefined) setFields.targetingCriteria = targetingCriteria;
+  // ENG-367: LinkedIn re-validates runSchedule.start on every UPDATE (even status-only ones), so a
+  // DRAFT campaign whose start had elapsed can only be updated by passing a corrected start.
+  const schedule = readRunSchedule(params);
+  if (isGiven(schedule.end) && !isGiven(schedule.start)) {
+    throw new LinkedInUpdateRefusal(
+      'A new end date needs the start date too: LinkedIn replaces the whole schedule.',
+      ['run_schedule_end'],
+    );
+  }
+  if (isGiven(schedule.start)) setFields.runSchedule = schedule;
+  return requireSomeChange(setFields, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE');
+}
+
+/** An explicit null reads as "remove this", which an update here cannot do; leaving it out would report success. */
+function refuseNulls(params: Record<string, any>): void {
+  const nulls = Object.entries(params).flatMap(([key, value]) => {
+    if (value === null) return [key];
+    // A raw targeting object is passed through as given, so its insides are LinkedIn's to judge.
+    return isPlainObject(value) && key !== 'targeting_criteria'
+      ? Object.keys(value).filter((inner) => value[inner] === null).map((inner) => `${key}.${inner}`) : [];
+  });
+  if (nulls.length > 0) {
+    throw new LinkedInUpdateRefusal(`null cannot remove a value (${nulls.join(', ')}). Leave a field out to keep it.`, nulls);
+  }
+}
+
+/** PARTIAL_UPDATE of exactly what `params` ask for, then read back. `skip`: fields sent but not compared. */
+async function applyUpdate(
+  accessToken: string,
+  path: string,
+  params: Record<string, any>,
+  toFields: (params: Record<string, any>) => Record<string, any>,
+  skip: string[] = [],
+): Promise<LinkedInAdsApiResult> {
+  let setFields: Record<string, any>;
+  try {
+    refuseNulls(params);
+    setFields = toFields(params);
+  } catch (err) {
+    if (err instanceof LinkedInUpdateRefusal) return linkedInUpdateNotSent(err.message, err.fields);
+    throw err;
+  }
+  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
+  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields, skip));
+}
+
 // ─── Token management ─────────────────────────────────────────────────────────
 
 /**
@@ -235,7 +448,8 @@ function expectedFromSet(setFields: Record<string, any>, skip: string[] = []): R
 export async function refreshAccessToken(
   refreshToken: string,
   clientId: string,
-  clientSecret: string
+  clientSecret: string,
+  bounds?: LinkedInRequestBounds
 ): Promise<{ access_token: string; refresh_token: string; expires_in: number }> {
   const response = await axios.post(
     INTEGRATION_CONFIG.linkedinAds.tokenUrl,
@@ -248,6 +462,7 @@ export async function refreshAccessToken(
         client_secret: clientSecret,
       },
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      ...(bounds?.timeoutMs ? { timeout: bounds.timeoutMs } : {}),
     }
   );
 
@@ -268,38 +483,56 @@ export async function refreshAccessToken(
  * @param accessToken - Bearer token
  * @param pageSize    - Items per page: 1000 for q=search, 100 for q=criteria
  * @param extraHeaders - Optional extra request headers (e.g. X-RestLi-Method)
+ * @param bounds      - Optional page and element caps and a per-request timeout (ENG-2840); absent, every page is read as before
  */
 async function fetchAllPages(
   baseUrl: string,
   accessToken: string,
   pageSize: number,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   const allElements: any[] = [];
   let pageToken: string | undefined;
+  const maxPages = bounds?.maxPages;
+  const maxElements = bounds?.maxElements;
+  const size = maxElements !== undefined ? Math.max(1, Math.min(pageSize, maxElements)) : pageSize;
+  let pages = 0;
+  let truncated = false;
 
   do {
     const sep = baseUrl.includes('?') ? '&' : '?';
     const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-    const url = `${baseUrl}${sep}pageSize=${pageSize}${tokenParam}`;
+    const url = `${baseUrl}${sep}pageSize=${size}${tokenParam}`;
 
-    const result = await makeRequest('GET', url, accessToken, undefined, extraHeaders);
+    const result = await makeRequest('GET', url, accessToken, undefined, extraHeaders, bounds);
     if (!result.success) return result;
 
     allElements.push(...(result.data?.elements ?? []));
     pageToken = result.data?.metadata?.nextPageToken ?? undefined;
+    pages++;
+    if (pageToken && ((maxPages !== undefined && pages >= maxPages) || (maxElements !== undefined && allElements.length >= maxElements))) {
+      truncated = true;
+      break;
+    }
   } while (pageToken);
 
-  return { success: true, data: { elements: allElements } };
+  if (maxElements !== undefined && allElements.length > maxElements) {
+    allElements.length = maxElements;
+    truncated = true;
+  }
+  return { success: true, data: truncated ? { elements: allElements, truncated: true } : { elements: allElements } };
 }
 
 // ─── Ad Account ───────────────────────────────────────────────────────────────
 
-export async function listAdAccounts(accessToken: string): Promise<LinkedInAdsApiResult> {
+export async function listAdAccounts(accessToken: string, bounds?: LinkedInRequestBounds): Promise<LinkedInAdsApiResult> {
   return fetchAllPages(
     '/rest/adAccounts?q=search&search=(type:(values:List(BUSINESS,ENTERPRISE)))',
     accessToken,
-    1000
+    1000,
+    undefined,
+    bounds
   );
 }
 
@@ -308,7 +541,8 @@ export async function listAdAccounts(accessToken: string): Promise<LinkedInAdsAp
 export async function listCampaignGroups(
   accessToken: string,
   adAccountId: string,
-  params: Record<string, any> = {}
+  params: Record<string, any> = {},
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   const statusFilter = params.status
     ? `(status:(values:List(${params.status})))`
@@ -316,8 +550,22 @@ export async function listCampaignGroups(
   return fetchAllPages(
     `/rest/adAccounts/${adAccountId}/adCampaignGroups?q=search&search=${statusFilter}`,
     accessToken,
-    1000
+    1000,
+    undefined,
+    bounds
   );
+}
+
+/**
+ * One campaign group by id (the same single-group path updateCampaignGroup reads back). Read-only.
+ * Used by the Zoma toolkit to describe a group in a preview and to read a change back.
+ */
+export async function getCampaignGroup(
+  accessToken: string,
+  adAccountId: string,
+  campaignGroupId: string
+): Promise<LinkedInAdsApiResult> {
+  return makeRequest('GET', `/rest/adAccounts/${adAccountId}/adCampaignGroups/${campaignGroupId}`, accessToken);
 }
 
 export async function createCampaignGroup(
@@ -359,22 +607,8 @@ export async function updateCampaignGroup(
   campaignGroupId: string,
   params: Record<string, any>
 ): Promise<LinkedInAdsApiResult> {
-  const setFields: Record<string, any> = {};
-  if (params.status !== undefined) setFields.status = params.status;
-  if (params.name !== undefined) setFields.name = params.name;
-  if (params.total_budget_amount !== undefined) {
-    setFields.totalBudget = {
-      amount: String(params.total_budget_amount),
-      currencyCode: params.total_budget_currency || 'USD',
-    };
-  }
-  if (params.run_schedule_end !== undefined) {
-    setFields.runSchedule = { end: params.run_schedule_end };
-  }
-
   const path = `/rest/adAccounts/${adAccountId}/adCampaignGroups/${campaignGroupId}`;
-  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
-  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields));
+  return applyUpdate(accessToken, path, params, campaignGroupUpdateFields);
 }
 
 // ─── Campaign ─────────────────────────────────────────────────────────────────
@@ -382,7 +616,8 @@ export async function updateCampaignGroup(
 export async function listCampaigns(
   accessToken: string,
   adAccountId: string,
-  params: Record<string, any> = {}
+  params: Record<string, any> = {},
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   // LinkedIn REST API does not support combining campaignGroup + status in a single search expression.
   // When filtering by campaign group, use it as the sole search filter.
@@ -396,7 +631,19 @@ export async function listCampaigns(
     const statuses = params.status || 'ACTIVE,PAUSED,DRAFT,ARCHIVED';
     path = `/rest/adAccounts/${adAccountId}/adCampaigns?q=search&search=(status:(values:List(${statuses})))`;
   }
-  return fetchAllPages(path, accessToken, 1000);
+  return fetchAllPages(path, accessToken, 1000, undefined, bounds);
+}
+
+/**
+ * One campaign by id (the same single-campaign path updateCampaign reads back). Read-only.
+ * Used by the Zoma toolkit to describe a campaign in a preview and to read a change back.
+ */
+export async function getCampaign(
+  accessToken: string,
+  adAccountId: string,
+  campaignId: string
+): Promise<LinkedInAdsApiResult> {
+  return makeRequest('GET', `/rest/adAccounts/${adAccountId}/adCampaigns/${campaignId}`, accessToken);
 }
 
 /**
@@ -600,44 +847,10 @@ export async function updateCampaign(
   campaignId: string,
   params: Record<string, any>
 ): Promise<LinkedInAdsApiResult> {
-  const setFields: Record<string, any> = {};
-  if (params.status !== undefined) setFields.status = params.status;
-  if (params.name !== undefined) setFields.name = params.name;
-  if (params.daily_budget_amount !== undefined) {
-    setFields.dailyBudget = {
-      amount: String(params.daily_budget_amount),
-      currencyCode: params.daily_budget_currency || 'USD',
-    };
-  }
-  if (params.total_budget_amount !== undefined) {
-    setFields.totalBudget = {
-      amount: String(params.total_budget_amount),
-      currencyCode: params.total_budget_currency || 'USD',
-    };
-  }
-  if (params.targeting_criteria !== undefined) setFields.targetingCriteria = params.targeting_criteria;
-  if (params.unit_cost_amount !== undefined) {
-    setFields.unitCost = {
-      amount: String(params.unit_cost_amount),
-      currencyCode: params.unit_cost_currency || 'USD',
-    };
-  }
-  // ENG-367: this override was previously dropped entirely -- LinkedIn re-validates
-  // runSchedule.start on every UPDATE (even status-only ones), so a DRAFT campaign
-  // whose start had elapsed could never be updated, including archived, because we
-  // never gave the caller a way to correct the stale stored value.
-  const scheduleStart = params.runSchedule?.start ?? params.run_schedule_start;
-  if (scheduleStart !== undefined) {
-    setFields.runSchedule = { start: scheduleStart };
-    const scheduleEnd = params.runSchedule?.end ?? params.run_schedule_end;
-    if (scheduleEnd !== undefined) setFields.runSchedule.end = scheduleEnd;
-  }
-
   const path = `/rest/adAccounts/${adAccountId}/adCampaigns/${campaignId}`;
-  const update = await makeRequest('POST', path, accessToken, { patch: { $set: setFields } }, { 'X-RestLi-Method': 'PARTIAL_UPDATE' });
   // targetingCriteria is sent but not compared: LinkedIn's echo shape for it is unconfirmed
   // (no test ad account), and a rewritten-but-equivalent echo would fail a change that landed.
-  return verifyUpdate(update, accessToken, path, expectedFromSet(setFields, ['targetingCriteria']));
+  return applyUpdate(accessToken, path, params, campaignUpdateFields, ['targetingCriteria']);
 }
 
 // ─── Post (sponsored dark post) ───────────────────────────────────────────────
@@ -766,7 +979,8 @@ function buildLeadGenCallToAction(
 export async function listCreatives(
   accessToken: string,
   adAccountId: string,
-  campaignId: string
+  campaignId: string,
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   const rawId = campaignId.startsWith('urn:li:sponsoredCampaign:') ? campaignId : `urn:li:sponsoredCampaign:${campaignId}`;
   const campaignUrn = encodeURIComponent(rawId);
@@ -775,8 +989,22 @@ export async function listCreatives(
     `/rest/adAccounts/${adAccountId}/creatives?q=criteria&campaigns=List(${campaignUrn})`,
     accessToken,
     100,
-    { 'X-RestLi-Method': 'FINDER' }
+    { 'X-RestLi-Method': 'FINDER' },
+    bounds
   );
+}
+
+/**
+ * One creative by id or URN (the same single-creative path updateCreativeStatus reads back). Read-only.
+ * Used by the Zoma toolkit to describe a creative in a preview and to read a change back.
+ */
+export async function getCreative(
+  accessToken: string,
+  adAccountId: string,
+  creativeId: string
+): Promise<LinkedInAdsApiResult> {
+  const creativeUrn = creativeId.startsWith('urn:') ? creativeId : `urn:li:sponsoredCreative:${creativeId}`;
+  return makeRequest('GET', `/rest/adAccounts/${adAccountId}/creatives/${encodeURIComponent(creativeUrn)}`, accessToken);
 }
 
 // ─── UTM audit (ENG-239 AC3, read side) ───────────────────────────────────────
@@ -1149,9 +1377,9 @@ export async function retagCreativeUtm(
  * action at all, so a referenced post's destination could never be inspected
  * directly (only inferred indirectly, e.g. via retag idempotency behavior).
  */
-export async function getPost(accessToken: string, postUrn: string): Promise<LinkedInAdsApiResult> {
+export async function getPost(accessToken: string, postUrn: string, bounds?: LinkedInRequestBounds): Promise<LinkedInAdsApiResult> {
   const encoded = encodeURIComponent(postUrn);
-  return makeRequest('GET', `/rest/posts/${encoded}`, accessToken);
+  return makeRequest('GET', `/rest/posts/${encoded}`, accessToken, undefined, undefined, bounds);
 }
 
 /**
@@ -1280,13 +1508,14 @@ export async function finalizeVideoUpload(
 
 // ─── Targeting ────────────────────────────────────────────────────────────────
 
-export async function listTargetingFacets(accessToken: string): Promise<LinkedInAdsApiResult> {
-  return makeRequest('GET', '/rest/adTargetingFacets', accessToken);
+export async function listTargetingFacets(accessToken: string, bounds?: LinkedInRequestBounds): Promise<LinkedInAdsApiResult> {
+  return makeRequest('GET', '/rest/adTargetingFacets', accessToken, undefined, undefined, bounds);
 }
 
 export async function searchTargetingEntities(
   accessToken: string,
-  params: Record<string, any>
+  params: Record<string, any>,
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   if (!params.facet_urn) {
     return { success: false, error: 'TARGETING SEARCH requires facet_urn' };
@@ -1322,12 +1551,13 @@ export async function searchTargetingEntities(
     path += `&locale=(language:${params.locale_language},country:${params.locale_country || 'US'})`;
   }
 
-  return makeRequest('GET', path, accessToken);
+  return makeRequest('GET', path, accessToken, undefined, undefined, bounds);
 }
 
 export async function getAudienceCount(
   accessToken: string,
-  targetingCriteria: Record<string, any>
+  targetingCriteria: Record<string, any>,
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   // The current REST audienceCounts endpoint uses the targetingCriteriaV2 finder: a single
   // RestLi-2.0-encoded `targetingCriteria` query param. The legacy dotted
@@ -1341,7 +1571,10 @@ export async function getAudienceCount(
   return makeRequest(
     'GET',
     `/rest/audienceCounts?q=targetingCriteriaV2&targetingCriteria=${encodedCriteria}`,
-    accessToken
+    accessToken,
+    undefined,
+    undefined,
+    bounds
   );
 }
 
@@ -1364,7 +1597,8 @@ export async function getAdAnalytics(
   timeGranularity: string,
   dateRange: { start: { year: number; month: number; day: number }; end: { year: number; month: number; day: number } },
   fields: string[],
-  filters: { campaign_group_ids?: string[]; campaign_ids?: string[]; creative_ids?: string[] } = {}
+  filters: { campaign_group_ids?: string[]; campaign_ids?: string[]; creative_ids?: string[] } = {},
+  bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   // LinkedIn RestLI requires dateRange as an encoded object, not flat dot-notation keys.
   // fields must not be URL-encoded (commas must stay literal).
@@ -1402,7 +1636,43 @@ export async function getAdAnalytics(
     parts.push(`creatives=List(${encodeUrns('urn:li:sponsoredCreative', filters.creative_ids)})`);
   }
 
-  return makeRequest('GET', `/rest/adAnalytics?${parts.join('&')}`, accessToken);
+  return makeRequest('GET', `/rest/adAnalytics?${parts.join('&')}`, accessToken, undefined, undefined, bounds);
+}
+
+// ─── Bounded reads (ENG-2840 W2-9) ────────────────────────────────────────────
+
+/** The calls a LinkedIn Ads read can make, with the signatures above. */
+export interface LinkedInAdsReadCalls {
+  refreshAccessToken: typeof refreshAccessToken;
+  listAdAccounts: typeof listAdAccounts;
+  listCampaignGroups: typeof listCampaignGroups;
+  listCampaigns: typeof listCampaigns;
+  listCreatives: typeof listCreatives;
+  getPost: typeof getPost;
+  listTargetingFacets: typeof listTargetingFacets;
+  searchTargetingEntities: typeof searchTargetingEntities;
+  getAudienceCount: typeof getAudienceCount;
+  getAdAnalytics: typeof getAdAnalytics;
+}
+
+/**
+ * The same calls with `bounds` applied to every request they make. Emma's implementation (emma/impl/adsApis.ts) uses this module itself
+ * when it is given no bounds, so her own calls keep their exact arguments; the outside-agent read routes give bounds.
+ */
+export function boundedReadCalls(bounds: LinkedInRequestBounds): LinkedInAdsReadCalls {
+  return {
+    refreshAccessToken: (refreshToken, clientId, clientSecret) => refreshAccessToken(refreshToken, clientId, clientSecret, bounds),
+    listAdAccounts: (accessToken) => listAdAccounts(accessToken, bounds),
+    listCampaignGroups: (accessToken, adAccountId, params) => listCampaignGroups(accessToken, adAccountId, params, bounds),
+    listCampaigns: (accessToken, adAccountId, params) => listCampaigns(accessToken, adAccountId, params, bounds),
+    listCreatives: (accessToken, adAccountId, campaignId) => listCreatives(accessToken, adAccountId, campaignId, bounds),
+    getPost: (accessToken, postUrn) => getPost(accessToken, postUrn, bounds),
+    listTargetingFacets: (accessToken) => listTargetingFacets(accessToken, bounds),
+    searchTargetingEntities: (accessToken, params) => searchTargetingEntities(accessToken, params, bounds),
+    getAudienceCount: (accessToken, targetingCriteria) => getAudienceCount(accessToken, targetingCriteria, bounds),
+    getAdAnalytics: (accessToken, sponsorAccountId, pivot, timeGranularity, dateRange, fields, filters) =>
+      getAdAnalytics(accessToken, sponsorAccountId, pivot, timeGranularity, dateRange, fields, filters, bounds),
+  };
 }
 
 // ─── InMail (Message Ad) ──────────────────────────────────────────────────────

@@ -596,11 +596,32 @@ describe('the email', () => {
     const chipTables = (html: string) => html.match(/<table width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0">.*?<\/table>/g) ?? [];
     const seven = chipTables(email({ platforms: [META_WEEK], usage: quiet }).html); // a row of four and a row of three
     expect(seven).toHaveLength(1);
-    expect(seven[0].match(/width="25%"/g)).toHaveLength(8);
-    expect(seven[0].match(/<tr>/g)).toHaveLength(3); // two rows and the spacer between them
+    expect(seven[0]!.match(/width="25%"/g)).toHaveLength(8);
+    expect(seven[0]!.match(/<tr>/g)).toHaveLength(3); // two rows and the spacer between them
     expect(seven[0]).toContain('colspan="8" height="6"'); // desktop Outlook ignores margins
     const six = chipTables(email({ platforms: [GOOGLE_WEEK], usage: quiet }).html); // four and two
-    expect(six[0].match(/width="25%"/g)).toHaveLength(8);
+    expect(six[0]!.match(/width="25%"/g)).toHaveLength(8);
+  });
+
+  it('every bar carries its width in CSS plus a spacer, so a client that drops width attributes (Gmail on Android) still draws it', () => {
+    const html = email({ platforms: [META_WEEK, GOOGLE_WEEK], usage: quiet }).html;
+    // Simulate the client: remove every width attribute. Each bar cell must still define its own width.
+    const stripped = html.replace(/ width="[^"]*"/g, '');
+    const bars = stripped.match(/<td height="\d+" bgcolor="#(?:1877f2|34a853|dadce0)" style="[^"]*">.*?<\/td>/g)!;
+    expect(bars).toHaveLength(17); // 7 days x 2 platforms + 3 campaigns
+    for (const b of bars) {
+      expect(b).toMatch(/style="width:\d+px;height:\d+px;/);
+      expect(b).toMatch(/<div style="width:\d+px;height:1px;/); // the spacer holds the width open
+    }
+    expect(html).not.toMatch(/<td width="\d+%" height=/); // no percentage-width bars
+  });
+
+  it('the bars fit a phone: seven day columns of 40px, campaign bars up to 250px', () => {
+    const html = email({ platforms: [META_WEEK], usage: quiet }).html;
+    expect(html.match(/style="padding:0 2px;width:40px"/g)).toHaveLength(7); // 7 x 40px = 280px
+    const campaignWidths = [...html.matchAll(/style="width:(\d+)px;height:10px;/g)].map((m) => Number(m[1]));
+    expect(campaignWidths).toEqual([250, 125]); // 80 and 40 against a 250px maximum
+    for (const w of [...html.matchAll(/style="width:(\d+)px;height:\d+px;/g)].map((m) => Number(m[1]))) expect(w).toBeLessThanOrEqual(250);
   });
 
   it('each top campaign is a name-and-figures row plus its own full-width bar row, so a phone cannot squeeze the figures', () => {
@@ -716,6 +737,14 @@ describe('runZomaWeeklyReports', () => {
     expect(early.getUsageByUser).not.toHaveBeenCalled();
     const tuesday = makeDeps({ now: () => Date.UTC(2026, 10, 24, 16, 0) });
     expect((await runZomaWeeklyReports(tuesday)).sent).toBe(0);
+  });
+
+  it('ENG-3155: skips a user who already gets the measurement report (no double email), without claiming the week', async () => {
+    const d = makeDeps({ hasMeasurementSchedule: jest.fn(async () => true) } as any);
+    const r = await runZomaWeeklyReports(d);
+    expect(r).toEqual({ checked: 1, sent: 0, failed: 0 });
+    expect(d.claim).not.toHaveBeenCalled();
+    expect(d.sent).toHaveLength(0);
   });
 
   it('sends one email to an eligible user, claiming the ISO week first, with the one-click headers', async () => {

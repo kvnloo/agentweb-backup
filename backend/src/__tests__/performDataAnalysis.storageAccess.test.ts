@@ -10,6 +10,8 @@ import axios from 'axios';
 import { getSecret } from '../utils/secretsManager';
 import { getS3ObjectAsString } from '../utils/s3Utils';
 
+// The download goes through utils/callerUrlFetch (guarded, covered in callerUrlFetch.test.ts); here it is handed to the axios mock below.
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('axios', () => ({ get: jest.fn(), post: jest.fn() }));
 jest.mock('@google/generative-ai', () => ({ GoogleGenerativeAI: jest.fn().mockImplementation(() => ({})) }));
 jest.mock('../utils/s3Utils', () => ({
@@ -81,6 +83,17 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
   };
 
   describe('s3:// URIs', () => {
+    it('reads an own file with a byte ceiling (what is left of the 50 MB total), and refuses an object over it without loading it', async () => {
+      const ok = await performDataAnalysis([`s3://${OUR_BUCKET}/users/me/files/1/abc/data.csv`], 'summarise', 'me');
+      expect(ok.success).toBe(true);
+      expect(readS3).toHaveBeenCalledWith('users/me/files/1/abc/data.csv', OUR_BUCKET, { maxBytes: 52428800 });
+      readS3.mockRejectedValueOnce(Object.assign(new Error('S3 object exceeds the 52428800 byte limit'), { name: 'S3ObjectTooLargeError' }));
+      post.mockClear();
+      const big = await performDataAnalysis([`s3://${OUR_BUCKET}/users/me/files/1/abc/huge.csv`], 'summarise', 'me');
+      expect(big).toMatchObject({ success: false, message: expect.stringMatching(/Total file size exceeds the 52428800 bytes limit/) });
+      expect(post).not.toHaveBeenCalled();
+    });
+
     it('refuses a bucket other than ours and reads nothing', async () => {
       const r = await performDataAnalysis(['s3://some-other-private-bucket/backups/db.sql'], 'summarise', 'me');
       refused(r);
@@ -120,7 +133,7 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
     it('follows the policy for files of anonymous plan visitors (readable by any signed-in user, as on the REST routes)', async () => {
       const key = 'users/anon_abc123/files/1/abc/plan.csv';
       await performDataAnalysis([`s3://${OUR_BUCKET}/${key}`], 'summarise', 'me');
-      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET);
+      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET, { maxBytes: 52428800 });
     });
 
     it('refuses the whole call when one file in the list is not the caller\'s, and sends nothing to the model', async () => {
@@ -166,20 +179,20 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
     it('reads the caller\'s own file', async () => {
       const key = 'users/me/files/1234/abc/data.csv';
       await performDataAnalysis([`s3://${OUR_BUCKET}/${key}`], 'summarise', 'me');
-      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET);
+      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET, { maxBytes: 52428800 });
     });
 
     it('reads a teammate\'s file of a kind shared inside the organisation (same rule as the REST routes)', async () => {
       const key = 'users/mate/files/1234/abc/data.csv';
       await performDataAnalysis([`s3://${OUR_BUCKET}/${key}`], 'summarise', 'me');
-      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET);
+      expect(readS3).toHaveBeenCalledWith(key, OUR_BUCKET, { maxBytes: 52428800 });
     });
 
     it('follows AWS_S3_BUCKET when the deployment names another bucket as ours', async () => {
       process.env.AWS_S3_BUCKET = 'custom-user-files';
       const key = 'users/me/files/1/abc/data.csv';
       await performDataAnalysis([`s3://custom-user-files/${key}`], 'summarise', 'me');
-      expect(readS3).toHaveBeenCalledWith(key, 'custom-user-files');
+      expect(readS3).toHaveBeenCalledWith(key, 'custom-user-files', { maxBytes: 52428800 });
       readS3.mockClear();
       const r = await performDataAnalysis([`s3://${OUR_BUCKET}/${key}`], 'summarise again', 'me');
       refused(r);
@@ -205,12 +218,20 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
     it('reads a tool response of the caller\'s own session', async () => {
       const key = `tool-responses/${MY_SESSION}/call1.txt`;
       await performDataAnalysis([key], 'summarise', 'me');
-      expect(readS3).toHaveBeenCalledWith(key);
+      expect(readS3).toHaveBeenCalledWith(key, undefined, { maxBytes: 52428800 });
     });
 
     it('refuses a tool response of another user\'s session', async () => {
       const r = await performDataAnalysis([`tool-responses/${OTHER_SESSION}/call1.txt`], 'summarise', 'me');
       refused(r);
+      expect(readS3).not.toHaveBeenCalled();
+    });
+
+    // ENG-3151: the "binary file" answer depends on the caller's own string, so it must not replace the uniform refusal for a key
+    // the caller may not read (that would make the two answers differ by key and leak nothing, but the rule stays: one answer).
+    it('gives another user\'s .xlsx / .pdf key the uniform refusal, not the "binary file" answer', async () => {
+      refused(await performDataAnalysis([`tool-responses/${OTHER_SESSION}/report.pdf`], 'summarise', 'me'));
+      refused(await performDataAnalysis([`s3://${OUR_BUCKET}/users/other/files/1/abc/data.xlsx`], 'summarise', 'me'));
       expect(readS3).not.toHaveBeenCalled();
     });
 
@@ -238,10 +259,37 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
   });
 
   describe('tool-response keys written inside the instruction text', () => {
+    it('reads an inlined key with a byte ceiling of what still fits (3 bytes a character), and refuses one over it unread', async () => {
+      const key = `tool-responses/${MY_SESSION}/call1.txt`;
+      const instruction = `Use ${key} and total the clicks.`;
+      await performDataAnalysis([], instruction, 'me');
+      expect(readS3).toHaveBeenCalledWith(key, undefined, { maxBytes: 3 * (200_000 - instruction.length) });
+      readS3.mockRejectedValueOnce(Object.assign(new Error('too large'), { name: 'S3ObjectTooLargeError' }));
+      post.mockClear();
+      const r = await performDataAnalysis([], instruction, 'me');
+      expect(r).toMatchObject({ success: false, message: expect.stringMatching(/analysis_instruction is too large/) });
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('the ceiling is shared by every place a key is named, so the multiplied text is never built for an object that cannot fit', async () => {
+      const key = `tool-responses/${MY_SESSION}/call1.txt`;
+      const instruction = Array(10).fill(key).join(' ');
+      await performDataAnalysis([], instruction, 'me');
+      expect(readS3).toHaveBeenCalledWith(key, undefined, { maxBytes: Math.floor((3 * (200_000 - instruction.length)) / 10) });
+    });
+
+    it('a key named many times stops as soon as the instruction is over the limit', async () => {
+      const key = `tool-responses/${MY_SESSION}/call1.txt`;
+      readS3.mockResolvedValueOnce('x'.repeat(5_000));
+      const r = await performDataAnalysis([], Array(60).fill(key).join(' '), 'me');
+      expect(r).toMatchObject({ success: false, message: expect.stringMatching(/analysis_instruction is too large/) });
+      expect(post).not.toHaveBeenCalled();
+    });
+
     it('inlines the caller\'s own tool response', async () => {
       const key = `tool-responses/${MY_SESSION}/call1.txt`;
       await performDataAnalysis([], `Use ${key} and total the clicks.`, 'me');
-      expect(readS3).toHaveBeenCalledWith(key);
+      expect(readS3).toHaveBeenCalledWith(key, undefined, { maxBytes: expect.any(Number) });
       const sent = post.mock.calls[0][1].contents[0].parts.at(-1).text as string;
       expect(sent).toContain('a,b\n1,2');
     });
@@ -320,6 +368,83 @@ describe('perform_data_analysis: what the server may read for the caller', () =>
       await performDataAnalysis([`https://${OUR_BUCKET}.s3.us-west-2.amazonaws.com/users/other/files/1/abc/public.csv`], 'summarise', 'me');
       expect(get).toHaveBeenCalledTimes(1);
       expect(readS3).not.toHaveBeenCalled();
+    });
+  });
+  // ENG-3151: the model wraps a real tool-responses key in an invented bucket host (agentweb-tool-responses-prod, aw-team-internal-storage,
+  // bare s3.amazonaws.com ...), which 404s. The key is what matters, and it goes through the same ownership rule as a bare key.
+  describe('tool-response keys wrapped in an amazonaws.com URL', () => {
+    const wrapped = (host: string, session: string) => `https://${host}/tool-responses/${session}/call_1.txt`;
+
+    it.each([
+      ['agentweb-tool-responses-prod.s3.us-east-1.amazonaws.com'],
+      ['aw-team-internal-storage.s3.amazonaws.com'],
+      ['s3.amazonaws.com'],
+      ['agentweb-production.s3.us-west-2.amazonaws.com'],
+      ['agentweb-tool-responses.s3.us-west-2.amazonaws.com'],
+    ])('reads the caller\'s own key by key, not by the invented host (%s)', async (host) => {
+      const r = await performDataAnalysis([wrapped(host, MY_SESSION)], 'summarise', 'me');
+      expect(readS3).toHaveBeenCalledWith(`tool-responses/${MY_SESSION}/call_1.txt`, undefined, { maxBytes: 52428800 });
+      expect(get).not.toHaveBeenCalled();
+      expect(r.success).not.toBe(false);
+    });
+
+    it('refuses another user\'s key wrapped the same way, and reads nothing', async () => {
+      const r = await performDataAnalysis([wrapped('s3.amazonaws.com', OTHER_SESSION)], 'summarise', 'me');
+      refused(r);
+      expect(readS3).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it('reads a presigned-style URL (uppercase host, query string) by key and drops the query', async () => {
+      const r = await performDataAnalysis([`https://AgentWeb-Prod.S3.US-WEST-2.AMAZONAWS.COM/tool-responses/${MY_SESSION}/call_1.txt?X-Amz-Signature=abc&X-Amz-Expires=60`], 'summarise', 'me');
+      expect(readS3).toHaveBeenCalledWith(`tool-responses/${MY_SESSION}/call_1.txt`, undefined, { maxBytes: 52428800 });
+      expect(get).not.toHaveBeenCalled();
+      expect(r.success).not.toBe(false);
+    });
+
+    it('does not rewrite a traversal: relies on WHATWG normalisation of dot segments (the case never reaches the regex)', async () => {
+      // new URL() resolves the dots, so the path is already /users/other/..., not a tool-responses key: a plain (guarded) download.
+      get.mockResolvedValue({ data: Buffer.from('a,b\n1,2'), status: 200, headers: {} });
+      await performDataAnalysis([`https://s3.amazonaws.com/tool-responses/${MY_SESSION}/../../users/other/files/1/abc/secret.csv`], 'summarise', 'me');
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(readS3).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a host that only starts with an Amazon name', `https://s3.amazonaws.com.evil.com/tool-responses/${MY_SESSION}/f.txt`],
+      ['a host that only ends with amazonaws.com text', `https://evilamazonaws.com/tool-responses/${MY_SESSION}/f.txt`],
+      ['the wrong scheme', `http://s3.amazonaws.com/tool-responses/${MY_SESSION}/f.txt`],
+      ['a path that is not a tool-responses key', 'https://s3.amazonaws.com/users/other/files/1/x.csv'],
+    ])('does not rewrite %s: a plain guarded download', async (_label, url) => {
+      get.mockResolvedValue({ data: Buffer.from('a,b\n1,2'), status: 200, headers: {} });
+      await performDataAnalysis([url], 'summarise', 'me');
+      expect(readS3).not.toHaveBeenCalled();
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['an encoded slash cannot smuggle a traversal', `https://s3.amazonaws.com/tool-responses/${MY_SESSION}%2f..%2f..%2fusers%2fother%2fx`],
+    ])('does not read by key: %s', async (_label, url) => {
+      get.mockResolvedValue({ data: Buffer.from('a,b\n1,2'), status: 200, headers: {} });
+      await performDataAnalysis([url], 'summarise', 'me');
+      // The decoded path has extra slashes, so it is not `tool-responses/<id>/<file>`: nothing is read by key (guarded download).
+      expect(readS3).not.toHaveBeenCalled();
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses an encoded ? in the filename: the key rule rejects "?" in a key, so nothing is read and nothing is fetched', async () => {
+      // %3F stays in the path (not a query delimiter) and decodes to a literal "?", so the helper does produce a key; the storage policy
+      // (storageAccessPolicy: keys may not contain ? # \\ or control characters) then refuses it, even for the caller's own session.
+      refused(await performDataAnalysis([`https://s3.amazonaws.com/tool-responses/${MY_SESSION}/f%3Fx.txt`], 'summarise', 'me'));
+      expect(readS3).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it('leaves a URL on a non-Amazon host alone (a plain download)', async () => {
+      get.mockResolvedValue({ data: Buffer.from('a,b\n1,2'), status: 200, headers: {} });
+      await performDataAnalysis([wrapped('example.com', MY_SESSION)], 'summarise', 'me');
+      expect(readS3).not.toHaveBeenCalled();
+      expect(get).toHaveBeenCalledTimes(1);
     });
   });
 });

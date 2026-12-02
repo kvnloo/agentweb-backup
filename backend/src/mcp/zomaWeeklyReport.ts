@@ -99,10 +99,15 @@ export function isReportRecipient(user: Pick<ZomaUserRecord, 'email' | 'isAdmin'
   return zomaLeadClassification(user.zomaAdsExperience) !== ZOMA_PAL;
 }
 
-export type AdPlatform = 'meta' | 'google_ads';
-const PLATFORM_LABEL: Record<AdPlatform, string> = { meta: 'Meta ads', google_ads: 'Google Ads' };
-const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: '#1877f2', google_ads: '#34a853' };
-const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads' };
+export type AdPlatform = 'meta' | 'google_ads' | 'linkedin_ads' | 'x_ads';
+const PLATFORM_LABEL: Record<AdPlatform, string> = { meta: 'Meta ads', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
+const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: '#1877f2', google_ads: '#34a853', linkedin_ads: '#0a66c2', x_ads: '#000000' };
+const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
+/** Where a connection that could not be read gets fixed. LinkedIn may be connected outside Zoma (in AgentWeb). */
+const reconnectAdvice = (platform: AdPlatform) =>
+  platform === 'linkedin_ads' ? 'It may need to be reconnected in AgentWeb.' : 'It may need to be reconnected: ask your agent to run zoma_status.';
+/** A connected ad platform whose numbers this email does not report yet: say so, never "nothing is connected". */
+const notReportedLine = (platform: AdPlatform) => `Your ${PLATFORM_LABEL[platform]} account is connected. Its numbers are not in this weekly email yet.`;
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -148,7 +153,9 @@ export type PlatformWeek =
   | { platform: AdPlatform; status: 'delivered'; ads: ZomaAdsWeek }
   /** `notIncluded`: usable accounts that were not checked (beyond the per-platform limit). */
   | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number }
-  | { platform: AdPlatform; status: 'unreadable' };
+  | { platform: AdPlatform; status: 'unreadable' }
+  /** Connected, but this email cannot report the platform's numbers yet (X Ads). */
+  | { platform: AdPlatform; status: 'not_reported' };
 
 // ---- dates -----------------------------------------------------------------------------------
 
@@ -265,26 +272,27 @@ export function weekInsight(ads: ZomaAdsWeek): string | undefined {
 // ---- escaping, signing -----------------------------------------------------------------------
 
 /** A key derived from the JWT secret, only for these links. */
-const tokenKey = (secret: string): Buffer => Buffer.from(crypto.hkdfSync('sha256', secret, UNSUBSCRIBE_CONTEXT, 'user-id-token', 32));
+/** `context` keeps each email's links apart (ENG-3155's measurement report uses its own). */
+const tokenKey = (secret: string, context: string = UNSUBSCRIBE_CONTEXT): Buffer => Buffer.from(crypto.hkdfSync('sha256', secret, context, 'user-id-token', 32));
 
 /**
  * An opaque, authenticated token for the user id (AES-256-GCM, key derived from the JWT secret): the link shows no
  * internal id, and any change to it is rejected. Random per send; opting out is idempotent, so reuse is harmless.
  */
-export function signUnsubscribeToken(userId: string, secret: string = getJwtSecret()): string {
+export function signUnsubscribeToken(userId: string, secret: string = getJwtSecret(), context: string = UNSUBSCRIBE_CONTEXT): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', tokenKey(secret), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', tokenKey(secret, context), iv);
   const ciphertext = Buffer.concat([cipher.update(userId, 'utf8'), cipher.final()]);
   return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64url');
 }
 
 /** The user id inside a valid token, else null. */
-export function verifyUnsubscribeToken(token: unknown, secret: string = getJwtSecret()): string | null {
+export function verifyUnsubscribeToken(token: unknown, secret: string = getJwtSecret(), context: string = UNSUBSCRIBE_CONTEXT): string | null {
   if (typeof token !== 'string' || token.length > 400 || !/^[A-Za-z0-9_-]+$/.test(token)) return null;
   const raw = Buffer.from(token, 'base64url');
   if (raw.length < 12 + 1 + 16 || raw.length > 12 + 120 + 16) return null;
   try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', tokenKey(secret), raw.subarray(0, 12));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', tokenKey(secret, context), raw.subarray(0, 12));
     decipher.setAuthTag(raw.subarray(raw.length - 16));
     const userId = Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString('utf8');
     return userId && userId.length <= 120 ? userId : null;
@@ -366,7 +374,7 @@ export function watchFlags(ads: ZomaAdsWeek, platform: AdPlatform): string[] {
   if (trailing >= 2 && trailing < ads.daily.length) {
     flags.push(`Spend stopped after ${weekdayOf(ads.daily[ads.daily.length - 1 - trailing].date)}. If that is not planned, check your budgets and campaign status.`);
   }
-  if (ads.conversions > 0 && (platform === 'google_ads' || event !== null)) {
+  if (ads.conversions > 0 && (platform !== 'meta' || event !== null)) {
     for (const c of ads.topCampaigns) if (c.spend > 0 && c.conversions === 0) flags.push(`${cleanName(c.name)} spent ${money(c.spend, ads.currency)} with no ${what}.`);
   }
   return flags.slice(0, 3);
@@ -417,6 +425,13 @@ function chipsHtml(chips: Chip[]): string {
 }
 
 const BAR_AREA_PX = 110;
+/** Gmail's Android app ignores width attributes on these tables, so every bar carries its width in CSS and a spacer. */
+const DAY_BAR_PX = 36;
+const CAMPAIGN_BAR_MAX_PX = 250;
+
+/** One solid bar: a table cell with a colour, an exact size in CSS (and attributes for Outlook), and a spacer that holds the width open. */
+const barCell = (widthPx: number, heightPx: number, color: string) =>
+  `<td width="${widthPx}" height="${heightPx}" bgcolor="${color}" style="width:${widthPx}px;height:${heightPx}px;${BAR_CELL}"><div style="width:${widthPx}px;height:1px;${BAR_CELL}">&nbsp;</div></td>`;
 
 /** Seven bars drawn with table cells (no images, no scripts), so they render in every mail client. */
 function dailyBarsHtml(daily: DailyPoint[], color: string, currency?: string): string {
@@ -424,10 +439,8 @@ function dailyBarsHtml(daily: DailyPoint[], color: string, currency?: string): s
   const cols = daily
     .map((d) => {
       const h = max > 0 && d.spend > 0 ? Math.max(2, Math.round((d.spend / max) * BAR_AREA_PX)) : 0;
-      const bar = h > 0
-        ? `<table cellpadding="0" cellspacing="0" width="44"><tr><td height="${h}" bgcolor="${color}" style="${BAR_CELL}">&nbsp;</td></tr></table>`
-        : `<table cellpadding="0" cellspacing="0" width="44"><tr><td height="1" bgcolor="#dadce0" style="${BAR_CELL}">&nbsp;</td></tr></table>`;
-      return `<td align="center" valign="bottom" style="padding:0 3px"><div style="font-size:11px;color:#5f6368;padding-bottom:3px">${escapeHtml(d.spend >= 100 ? int(d.spend) : d.spend === 0 ? '0' : d.spend.toFixed(d.spend >= 10 ? 0 : 1))}</div>${bar}<div style="font-size:11px;color:#5f6368;padding-top:4px">${escapeHtml(weekdayOf(d.date))}</div></td>`;
+      const bar = `<table cellpadding="0" cellspacing="0" align="center" style="width:${DAY_BAR_PX}px"><tr>${h > 0 ? barCell(DAY_BAR_PX, h, color) : barCell(DAY_BAR_PX, 1, '#dadce0')}</tr></table>`;
+      return `<td align="center" valign="bottom" style="padding:0 2px;width:${DAY_BAR_PX + 4}px"><div style="font-size:11px;color:#5f6368;padding-bottom:3px">${escapeHtml(d.spend >= 100 ? int(d.spend) : d.spend === 0 ? '0' : d.spend.toFixed(d.spend >= 10 ? 0 : 1))}</div>${bar}<div style="font-size:11px;color:#5f6368;padding-top:4px">${escapeHtml(weekdayOf(d.date))}</div></td>`;
     })
     .join('');
   return `<div style="font-size:12px;color:#5f6368;margin:12px 0 4px">Spend per day${currency ? ` (${escapeHtml(currency)})` : ''}</div><table cellpadding="0" cellspacing="0" style="margin:0 auto"><tr>${cols}</tr></table>`;
@@ -438,10 +451,10 @@ function campaignBarsHtml(top: TopCampaign[], color: string, currency?: string):
   // Each campaign is two rows: its name and figures (either may wrap on a phone), then a bar across the full width.
   const rows = top
     .map((c) => {
-      const w = max > 0 ? Math.max(2, Math.round((c.spend / max) * 100)) : 0;
+      const px = max > 0 ? Math.max(4, Math.round((c.spend / max) * CAMPAIGN_BAR_MAX_PX)) : 0;
       const cost = campaignCost(c);
       const each = cost === undefined ? '' : ` &middot; ${escapeHtml(money(cost, currency))} each`;
-      return `<tr><td valign="bottom" style="padding:8px 10px 2px 0;font-size:13px;color:#202124">${escapeHtml(cleanName(c.name))}</td><td valign="bottom" align="right" style="padding:8px 0 2px;font-size:12px;color:#202124">${escapeHtml(money(c.spend, currency))} &middot; ${escapeHtml(count(c.conversions))} conv.${each}</td></tr><tr><td colspan="2" style="padding:0 0 4px"><table cellpadding="0" cellspacing="0" width="100%"><tr><td width="${w}%" height="10" bgcolor="${color}" style="${BAR_CELL}">&nbsp;</td><td></td></tr></table></td></tr>`;
+      return `<tr><td valign="bottom" style="padding:8px 10px 2px 0;font-size:13px;color:#202124">${escapeHtml(cleanName(c.name))}</td><td valign="bottom" align="right" style="padding:8px 0 2px;font-size:12px;color:#202124">${escapeHtml(money(c.spend, currency))} &middot; ${escapeHtml(count(c.conversions))} conv.${each}</td></tr><tr><td colspan="2" style="padding:0 0 4px"><table cellpadding="0" cellspacing="0"><tr>${barCell(px, 10, color)}</tr></table></td></tr>`;
     })
     .join('');
   return `<div style="font-size:12px;color:#5f6368;margin:14px 0 2px">Top campaigns by spend</div><table width="100%" cellpadding="0" cellspacing="0">${rows}</table>`;
@@ -458,7 +471,8 @@ function platformHtml(week: PlatformWeek): string {
   const color = PLATFORM_COLOR[week.platform];
   const head = `<h3 style="margin:22px 0 2px;color:#111;border-left:4px solid ${color};padding-left:8px">${label}</h3>`;
   if (week.status === 'no_delivery') return `${head}<p style="margin:6px 0;color:#202124">No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${escapeHtml(notCheckedLine(week.platform, week.notIncluded))}` : ''}</p>`;
-  if (week.status === 'unreadable') return `${head}<p style="margin:6px 0;color:#202124">We could not read your ${label} account this week. It may need to be reconnected: ask your agent to run zoma_status.</p>`;
+  if (week.status === 'unreadable') return `${head}<p style="margin:6px 0;color:#202124">We could not read your ${label} account this week. ${escapeHtml(reconnectAdvice(week.platform))}</p>`;
+  if (week.status === 'not_reported') return `${head}<p style="margin:6px 0;color:#202124">${escapeHtml(notReportedLine(week.platform))}</p>`;
   const { ads } = week;
   const insight = weekInsight(ads);
   const flags = watchFlags(ads, week.platform);
@@ -483,7 +497,8 @@ function platformHtml(week: PlatformWeek): string {
 function platformText(week: PlatformWeek): string[] {
   const label = PLATFORM_LABEL[week.platform];
   if (week.status === 'no_delivery') return [label, `No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${notCheckedLine(week.platform, week.notIncluded)}` : ''}`];
-  if (week.status === 'unreadable') return [label, `We could not read your ${label} account this week. It may need to be reconnected: ask your agent to run zoma_status.`];
+  if (week.status === 'unreadable') return [label, `We could not read your ${label} account this week. ${reconnectAdvice(week.platform)}`];
+  if (week.status === 'not_reported') return [label, notReportedLine(week.platform)];
   const { ads } = week;
   const insight = weekInsight(ads);
   const flags = watchFlags(ads, week.platform);
@@ -599,6 +614,11 @@ export interface ZomaWeeklyReportDeps {
   backendUrl: () => string;
   secret: () => string;
   now: () => number;
+  /**
+   * ENG-3155: a user with an active measurement-report schedule already gets that report, so the weekly email
+   * skips them (no double email). Optional; absent means nobody is skipped.
+   */
+  hasMeasurementSchedule?: (userId: string) => Promise<boolean>;
 }
 
 export interface WeeklyReportRunResult {
@@ -648,6 +668,7 @@ export async function runZomaWeeklyReports(deps: ZomaWeeklyReportDeps = defaultZ
       const usage = usageByUser.get(user.userId);
       if (!usage || usage.toolCalls < 1) continue;
       if (await deps.hasClaimed(user.userId, week)) continue;
+      if (deps.hasMeasurementSchedule && (await deps.hasMeasurementSchedule(user.userId))) continue;
       // A transient failure here skips the user for this pass (nothing claimed, retried next hour) instead of
       // sending an email that claims "no ad account" or "could not read".
       const platforms = await deps.getAdsWeeks(user.userId, win, { final });
@@ -879,6 +900,98 @@ async function googleWeek(userId: string, customerId: string, win: AdsWindows): 
   return { platform: 'google_ads', status: 'delivered', ads: week };
 }
 
+const liDate = (iso: string) => {
+  const [year, month, day] = iso.split('-').map(Number);
+  return { year, month, day };
+};
+const liRowDate = (e: any): string | undefined => {
+  const d = e?.dateRange?.start;
+  if (!d || !Number.isFinite(d.year) || !Number.isFinite(d.month) || !Number.isFinite(d.day)) return undefined;
+  return `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
+};
+
+/** LinkedIn adAnalytics DAILY rows (ACCOUNT pivot) as the report's daily series. Conversions = website conversions + lead form leads. */
+export function linkedInDailyRows(elements: any[]): DailyInputRow[] {
+  const rows: DailyInputRow[] = [];
+  for (const e of elements ?? []) {
+    const date = liRowDate(e);
+    if (!date) continue;
+    rows.push({
+      date,
+      spend: num(e.costInLocalCurrency),
+      impressions: num(e.impressions),
+      clicks: num(e.clicks),
+      conversions: num(e.externalWebsiteConversions) + num(e.oneClickLeads),
+    });
+  }
+  return rows;
+}
+
+const LINKEDIN_WEEK_FIELDS = ['impressions', 'clicks', 'costInLocalCurrency', 'externalWebsiteConversions', 'oneClickLeads', 'dateRange', 'pivotValues'];
+
+async function linkedInWeek(ownerUserId: string, account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
+  const [{ getFreshLinkedInAdsToken }, { getAdAnalytics }] = await Promise.all([
+    import('../services/linkedInAdsCredentials'), import('../services/linkedInAdsService'),
+  ]);
+  const { accessToken } = await getFreshLinkedInAdsToken(ownerUserId, account);
+  const r = await getAdAnalytics(accessToken, accountId, 'ACCOUNT', 'DAILY', { start: liDate(win.prevSince), end: liDate(win.until) }, LINKEDIN_WEEK_FIELDS);
+  if (!r.success) {
+    // The service's own text can carry LinkedIn's; only the status decides permanence (401/403: reconnect or not enabled).
+    throw new Error(`LinkedIn Ads analytics failed: HTTP ${r.status ?? 0}`);
+  }
+  const elements: any[] = r.data?.elements ?? (Array.isArray(r.data) ? r.data : []);
+  const cfg: any = account?.config;
+  const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
+  const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
+  if (!week) return { platform: 'linkedin_ads', status: 'no_delivery' };
+  // Campaign ranking is a bonus, as for Meta and Google: if it cannot be read the rest of the report still goes out.
+  try {
+    const { listCampaigns } = await import('../services/linkedInAdsService');
+    const camp = await getAdAnalytics(accessToken, accountId, 'CAMPAIGN', 'ALL', { start: liDate(win.since), end: liDate(win.until) }, LINKEDIN_CAMPAIGN_FIELDS);
+    if (!camp.success) throw new Error(`HTTP ${camp.status ?? 0}`);
+    const campElements: any[] = camp.data?.elements ?? (Array.isArray(camp.data) ? camp.data : []);
+    let names: any[] = [];
+    if (campElements.length) {
+      const list = await listCampaigns(accessToken, accountId);
+      if (list.success) names = list.data?.elements ?? [];
+    }
+    week.topCampaigns = linkedInTopCampaigns(campElements, names);
+  } catch (error) {
+    console.error('[zoma-weekly-report] linkedin campaign breakdown skipped:', error instanceof Error ? error.message : error);
+  }
+  return { platform: 'linkedin_ads', status: 'delivered', ads: week };
+}
+
+const LINKEDIN_CAMPAIGN_FIELDS = ['costInLocalCurrency', 'externalWebsiteConversions', 'oneClickLeads', 'pivotValues'];
+
+const liCampaignId = (v: unknown): string | undefined => {
+  const m = /(\d+)\s*$/.exec(String(v ?? ''));
+  return m ? m[1] : undefined;
+};
+
+/**
+ * LinkedIn adAnalytics CAMPAIGN-pivot elements as the report's top three campaigns by spend.
+ * Conversions follow the daily series (website conversions + lead form leads). A campaign whose
+ * name cannot be resolved is shown by its id, never dropped.
+ */
+export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCampaign[] {
+  const nameById = new Map<string, string>();
+  for (const c of campaigns ?? []) {
+    const id = liCampaignId(c?.id);
+    if (id && typeof c?.name === 'string' && c.name.trim()) nameById.set(id, c.name.trim());
+  }
+  const byId = new Map<string, TopCampaign>();
+  for (const e of elements ?? []) {
+    const id = liCampaignId(Array.isArray(e?.pivotValues) ? e.pivotValues[0] : undefined);
+    if (!id) continue;
+    const row = byId.get(id) ?? { name: nameById.get(id) ?? `Campaign ${id}`, spend: 0, conversions: 0 };
+    row.spend += num(e.costInLocalCurrency);
+    row.conversions += num(e.externalWebsiteConversions) + num(e.oneClickLeads);
+    byId.set(id, row);
+  }
+  return topThree([...byId.values()]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Production wiring
 // ---------------------------------------------------------------------------------------------
@@ -907,7 +1020,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
   // Only the Zoma toolkit's rows: Emma's own MCP writes the same event type with product 'emma_mcp'.
   getUsageByUser: (range) => getMcpUsageByUser(range, { product: 'zoma' }),
   async getAdsWeeks(userId, win, opts) {
-    const [{ getAccountsByUserIdIncludingOrgShared }, { META_PROVIDER, GOOGLE_ADS_PROVIDER, googleToolkitEnabled }] = await Promise.all([
+    const [{ getAccountsByUserIdIncludingOrgShared }, { META_PROVIDER, GOOGLE_ADS_PROVIDER, LINKEDIN_ADS_PROVIDER, X_ADS_PROVIDER, googleToolkitEnabled }] = await Promise.all([
       import('../services/connectedAccountsDb'), import('./zomaProviders'),
     ]);
     const now = Date.now();
@@ -947,6 +1060,11 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
     await read('meta', META_PROVIDER, (a, id) => metaWeek(a, id, win));
     // The Google toolkit is dark until its flag is on: no Google section (and no "run zoma_status" advice) before then.
     if (googleToolkitEnabled()) await read('google_ads', GOOGLE_ADS_PROVIDER as typeof META_PROVIDER, (_a, id) => googleWeek(userId, id, win));
+    // LinkedIn is read whatever the Zoma LinkedIn toolkit flag says: the account may have been connected in AgentWeb,
+    // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
+    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
+    // X Ads has no weekly reader yet: name it, so a connected X account never reads as "no ad account is connected".
+    if (accounts.some((a) => X_ADS_PROVIDER.isAdAccount(a))) weeks.push({ platform: 'x_ads', status: 'not_reported' });
     return weeks;
   },
   async sendEmail(to, subject, text, html, headers) {
@@ -956,4 +1074,8 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
   backendUrl: getBackendUrl,
   secret: () => getJwtSecret(),
   now: () => Date.now(),
+  async hasMeasurementSchedule(userId) {
+    const { hasActiveReportSchedule } = await import('./zomaReportSchedule');
+    return hasActiveReportSchedule(userId);
+  },
 };

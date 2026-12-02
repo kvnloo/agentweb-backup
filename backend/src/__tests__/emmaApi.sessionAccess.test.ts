@@ -61,6 +61,9 @@ const mockService = {
   createTaskFromTemplate: jest.fn().mockResolvedValue(ok),
   createTaskFromPrompt: jest.fn().mockResolvedValue(ok),
   createImageTaskFromPrompt: jest.fn().mockResolvedValue(ok),
+  createHtmlFromTemplate: jest.fn().mockResolvedValue(ok),
+  updateHtmlFile: jest.fn().mockResolvedValue(ok),
+  describeVideo: jest.fn().mockResolvedValue(ok),
 };
 jest.mock('../services/agentModeService', () => ({ agentModeService: mockService }));
 
@@ -93,6 +96,10 @@ const ROUTES: RouteCase[] = [
   { name: 'task from template', method: 'post', path: '/api/emma/task-from-template', body: { template_id: 't', parameters_json: {} }, service: mockService.createTaskFromTemplate, required: false },
   { name: 'task from prompt', method: 'post', path: '/api/emma/task-from-prompt', body: { task_name: 't', prompt: 'p', category: 'c' }, service: mockService.createTaskFromPrompt, required: false },
   { name: 'image task from prompt', method: 'post', path: '/api/emma/image-task-from-prompt', body: { task_name: 't', prompt: 'p', category: 'c' }, service: mockService.createImageTaskFromPrompt, required: false },
+  // ENG-2840: these three record the caller's spend against session_id, so the session must be the caller's own.
+  { name: 'create html from template', method: 'post', path: '/api/emma/create-html-from-template', body: { template_id: 't', variable_values: {} }, service: mockService.createHtmlFromTemplate, required: false },
+  { name: 'update html file', method: 'post', path: '/api/emma/update-html-file', body: { file_url: 'https://example.com/a.html', update_type: 'css', operations: [] }, service: mockService.updateHtmlFile, required: false },
+  { name: 'describe video', method: 'post', path: '/api/emma/describe-media', body: { type: 'video', url: 'https://example.com/v.mp4' }, service: mockService.describeVideo, required: false },
 ];
 
 function userToken(id: string): string {
@@ -189,6 +196,17 @@ describe.each(ROUTES)('$method $path ($name)', (route) => {
       expect(mockChatbotDb.getChatSessionRecord).not.toHaveBeenCalled();
     });
   }
+});
+
+// ENG-2840 (Opslane run 2613): another account's session answers 404 before any model check, whatever llm_model names.
+describe('create-html-from-template checks the session before the model', () => {
+  it('answers 404 for another account\'s session even with a model the caller may not use', async () => {
+    const route = ROUTES.find((r) => r.path === '/api/emma/create-html-from-template')!;
+    const res = await send(route, userToken('other-1'), { ...route.body, session_id: 'sess-owner', llm_model: 'agentweb-model' });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ message: 'Session not found' });
+    expect(route.service).not.toHaveBeenCalled();
+  });
 });
 
 describe('MCP self-calls (real mcpFetch -> real authenticateToken -> route)', () => {
