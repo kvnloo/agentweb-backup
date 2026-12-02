@@ -59,7 +59,7 @@ describe('emma_run_marketing_task when the wait runs out', () => {
 
     expect(answer).toMatchObject({ task_id: 'sess-new', status: 'running', completion_confirmed: false, result: EMMA_STILL_WORKING_MESSAGE });
     expect(answer.next).toContain('Do not call this tool again');
-    expect(answer.next).toContain('isGenerating is false');
+    expect(answer.next).toContain('false with no new reply does not mean the work finished');
     // No session read: an unfinished turn has nothing to confirm yet.
     expect(mockMcpFetch.mock.calls.map((c) => c[0].path)).toEqual(['/api/agent-mode/sessions', GENERATE]);
   });
@@ -73,5 +73,57 @@ describe('emma_run_marketing_task when the wait runs out', () => {
 
     expect(answer).toMatchObject({ status: 'running', run_id: 'run-1' });
     expect(answer.next).toContain('detached into a longer build');
+  });
+});
+
+describe('emma_get_session on a long session, as an outside agent receives it', () => {
+  const history = (count: number) => Array.from({ length: count }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user', content: `message ${i}`, timestamp: `t${i}`, metadata: { timestamp: `t${i}`, n: i },
+  }));
+  const read = async (session: Record<string, unknown>, context: Record<string, unknown> = CALLER) => {
+    mockMcpFetch.mockResolvedValueOnce(session);
+    const result = await mcpToolRegistry.getTool('emma_get_session')!.execute({ session_id: 'sess-9' }, context as any);
+    return context.externalMcp ? decode('emma_get_session', result) : JSON.parse((result as any).content[0].text);
+  };
+
+  it('keeps the working state and the newest messages, and counts the earlier ones it left out', async () => {
+    const messages = history(3000);
+    // isGenerating follows the messages, as the session route sends it.
+    const answer = await read({ sessionId: 'sess-9', userId: 'user-1', messages, isGenerating: true });
+
+    expect(answer.isGenerating).toBe(true);
+    expect(answer.userId).toBe('user-1');
+    expect(answer.completion_confirmed).toBe(false);
+    expect(answer.omittedEarlierMessages).toBeGreaterThan(0);
+    expect(answer.omittedEarlierMessages + answer.messages.length).toBe(3000);
+    expect(answer.messages[answer.messages.length - 1]).toEqual(messages[2999]);
+    // Nothing left in the answer ran past the sanitiser's budget.
+    expect(answer.messages.every((m: any) => m && m.content && m.metadata?.n !== null)).toBe(true);
+  });
+
+  it('leaves a short session whole', async () => {
+    const messages = history(4);
+    const answer = await read({ sessionId: 'sess-9', messages, isGenerating: false });
+
+    expect(answer.messages).toEqual(messages);
+    expect(answer).not.toHaveProperty('omittedEarlierMessages');
+    expect(answer.isGenerating).toBe(false);
+  });
+
+  it('still shows what the newest reply says when that reply alone is over the budget', async () => {
+    const huge = { metadata: { rows: Array.from({ length: 3000 }, (_, i) => ({ a: i, b: i, c: i })) }, content: 'the final reply', role: 'assistant', timestamp: 't' };
+    const answer = await read({ sessionId: 'sess-9', messages: [...history(5), huge], isGenerating: false });
+
+    expect(answer.isGenerating).toBe(false);
+    expect(answer.messages).toHaveLength(1);
+    expect(answer.messages[0].content).toBe('the final reply');
+    expect(answer.omittedEarlierMessages).toBe(5);
+  });
+
+  it('gives in-process callers the whole session', async () => {
+    const answer = await read({ sessionId: 'sess-9', messages: history(3000), isGenerating: true }, { userId: 'user-1' });
+
+    expect(answer.messages).toHaveLength(3000);
+    expect(answer).not.toHaveProperty('omittedEarlierMessages');
   });
 });

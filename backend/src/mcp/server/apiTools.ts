@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { sendEmmaTurn } from './emmaTurnCall';
+import { sessionForExternalAgent } from './sessionForAgent';
 import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
@@ -222,7 +223,7 @@ mcpToolRegistry.register({
   name: 'emma_send_message',
   definition: {
     name: 'emma_send_message',
-    description: 'Send a message to an Emma chat session and get a response. Use this to delegate any marketing or growth request in natural language; Emma plans and executes it end to end with capabilities well beyond the tools listed here. Do not pre-judge from the visible tool set whether something is supported — hand the request to Emma. If a task genuinely cannot be done or needs a prerequisite (e.g. a connected account), Emma says so and explains what is needed; relay her response rather than declaring the capability unavailable yourself. If the response (or emma_get_session) shows an awaiting pendingUserQuestion (a blocking legacy AskUserQuestion card) or an awaiting pendingApprovalDeck (a blocking question/approval deck), do NOT answer it by sending a plain message here — that abandons the question instead of answering it. Use emma_answer_question for pendingUserQuestion, or emma_answer_question_deck for pendingApprovalDeck. A turn longer than 5 minutes answers stillBuilding true while Emma keeps working: do not send the message again; call emma_get_session until isGenerating is false.',
+    description: 'Send a message to an Emma chat session and get a response. Use this to delegate any marketing or growth request in natural language; Emma plans and executes it end to end with capabilities well beyond the tools listed here. Do not pre-judge from the visible tool set whether something is supported — hand the request to Emma. If a task genuinely cannot be done or needs a prerequisite (e.g. a connected account), Emma says so and explains what is needed; relay her response rather than declaring the capability unavailable yourself. If the response (or emma_get_session) shows an awaiting pendingUserQuestion (a blocking legacy AskUserQuestion card) or an awaiting pendingApprovalDeck (a blocking question/approval deck), do NOT answer it by sending a plain message here — that abandons the question instead of answering it. Use emma_answer_question for pendingUserQuestion, or emma_answer_question_deck for pendingApprovalDeck. A turn longer than 5 minutes answers stillBuilding true while Emma may still be working: do not send the message again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -272,7 +273,7 @@ mcpToolRegistry.register({
   name: 'emma_answer_question_deck',
   definition: {
     name: 'emma_answer_question_deck',
-    description: 'Answer a blocking single-question deck card on an Emma session (see pendingApprovalDeck on emma_get_session, when it has exactly one item) — the sole MCP transport for ask_user_question and the Meta campaign-objective confirmation. Provide option_id for a direct pick, or delegate:true for "Let Emma decide" (takes the recommended option). A plain emma_send_message reply is NOT an answer — it abandons the open deck instead, same as typing past the card in the chat UI. Cards that need a person\'s approval (adding or releasing contacts in Smartlead, a hot-lead call, activating a CRM sequence, a paused Meta campaign bundle) cannot be approved this way: approving one returns an error with the link where the person approves it in AgentWeb; declining one works.',
+    description: 'Answer a blocking single-question deck card on an Emma session (see pendingApprovalDeck on emma_get_session, when it has exactly one item) — the sole MCP transport for ask_user_question and the Meta campaign-objective confirmation. Provide option_id for a direct pick, or delegate:true for "Let Emma decide" (takes the recommended option). A plain emma_send_message reply is NOT an answer — it abandons the open deck instead, same as typing past the card in the chat UI. Cards that need a person\'s approval (adding or releasing contacts in Smartlead, a hot-lead call, activating a CRM sequence, a paused Meta campaign bundle) cannot be approved this way: approving one returns an error with the link where the person approves it in AgentWeb; declining one works. A slow answer returns stillBuilding true: do not answer again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -344,7 +345,7 @@ mcpToolRegistry.register({
   name: 'emma_answer_work_plan_input',
   definition: {
     name: 'emma_answer_work_plan_input',
-    description: 'Answer a pending structured work-plan input request shown by emma_get_session. Values must be keyed by the field IDs in pendingWorkPlanInput. A plain emma_send_message does not submit these structured values.',
+    description: 'Answer a pending structured work-plan input request shown by emma_get_session. Values must be keyed by the field IDs in pendingWorkPlanInput. A plain emma_send_message does not submit these structured values. A slow answer returns stillBuilding true: do not answer again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -376,7 +377,7 @@ mcpToolRegistry.register({
   name: 'emma_get_session',
   definition: {
     name: 'emma_get_session',
-    description: 'Get details of an Emma chat session by ID, including the active workPlan summary and pendingWorkPlanInput when structured details are awaiting an answer, and pendingApprovalDeck when a blocking question/approval deck is awaiting (a single-item deck is the deck-of-one that ask_user_question and the Meta objective confirmation use). isGenerating is true while Emma is still working on a turn in the session. Pass run_id to check durable terminal status: completion_confirmed means the run ended, not that it succeeded. Missing records and detached handoffs remain unconfirmed. Check status before assuming a run has completed; resolve an "awaiting" pendingApprovalDeck with emma_answer_question_deck and pendingWorkPlanInput with emma_answer_work_plan_input, never with a plain emma_send_message reply. pendingUserQuestion may still appear on a session that predates this mechanism, but nothing produces a new one — always resolve via pendingApprovalDeck.',
+    description: 'Get details of an Emma chat session by ID, including the active workPlan summary and pendingWorkPlanInput when structured details are awaiting an answer, and pendingApprovalDeck when a blocking question/approval deck is awaiting (a single-item deck is the deck-of-one that ask_user_question and the Meta objective confirmation use). isGenerating true means Emma is working on a turn in the session; false does not by itself mean earlier work finished, so look for her reply. A very long session answers with its newest messages and counts the earlier ones in omittedEarlierMessages. Pass run_id to check durable terminal status: completion_confirmed means the run ended, not that it succeeded. Missing records and detached handoffs remain unconfirmed. Check status before assuming a run has completed; resolve an "awaiting" pendingApprovalDeck with emma_answer_question_deck and pendingWorkPlanInput with emma_answer_work_plan_input, never with a plain emma_send_message reply. pendingUserQuestion may still appear on a session that predates this mechanism, but nothing produces a new one — always resolve via pendingApprovalDeck.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -405,7 +406,7 @@ mcpToolRegistry.register({
         // A refusal, missing record or operational failure is never completion evidence.
       }
     }
-    return jsonResult({
+    const answer = {
       // ENG-112: branch-family linkage is portal-only; MCP clients never see it.
       // ENG-110: the cross-instance run marker (runId/instanceId) is internal; MCP clients never see it.
       ...omitActiveRun(omitBranchedFrom(data)),
@@ -414,7 +415,8 @@ mcpToolRegistry.register({
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
         data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
-    });
+    };
+    return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
 });
 

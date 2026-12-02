@@ -11,8 +11,8 @@ import { SelfCallTimeoutError } from './selfCallTimeoutError';
 export const EMMA_STILL_WORKING_MESSAGE =
   'The wait for Emma’s reply ended after 5 minutes. The request was sent and she may still be working on it. ' +
   'Do not send it again: that could repeat actions already taken. ' +
-  'Call emma_get_session with this session id until isGenerating is false, then read her reply there. ' +
-  'If there is no new reply, check what the session shows was done before sending anything else.';
+  'Follow it with emma_get_session for this session id: isGenerating true means she is still working, and her reply appears there as a new message. ' +
+  'isGenerating false or missing with no new reply does not mean the work finished: check again later, and check what was done before sending anything else.';
 
 type FetchContext = Parameters<typeof mcpFetch>[0]['context'];
 

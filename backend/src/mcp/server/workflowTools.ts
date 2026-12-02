@@ -112,7 +112,7 @@ mcpToolRegistry.register({
       'Give Emma a marketing goal in plain language and she plans and executes it end to end — campaigns, content, research, outreach. ' +
       'Use this when none of the more specific emma_* tools fits the request. ' +
       'Starts a new task unless you pass task_id to continue an existing one. ' +
-      'A goal that takes more than 5 minutes returns status "running" while Emma keeps working: do not call again for the same goal. ' +
+      'A goal that takes more than 5 minutes returns status "running" while Emma may still be working: do not call again for the same goal. ' +
       'Usually returns the finished result directly (status "complete"). If status is "running" or "unconfirmed", ' +
       'call emma_get_session with session_id set to the returned task_id — "unconfirmed" means the result is real but we could not verify ' +
       'Emma is not waiting on you. When status is "awaiting_input", answer with emma_answer_question_deck (awaiting_question_deck set).',
@@ -234,7 +234,7 @@ mcpToolRegistry.register({
       next: pendingDeck
         ? 'Emma is waiting on an answer. Use emma_answer_question_deck — a plain message abandons the question.'
         : data?.waitTimedOut === true
-          ? 'Emma may still be working on this goal. Do not call this tool again for it: that could repeat actions already taken. Call emma_get_session with session_id set to this task_id until isGenerating is false.'
+          ? 'Emma may still be working on this goal. Do not call this tool again for it: that could repeat actions already taken. Call emma_get_session with session_id set to this task_id until her reply appears; isGenerating false with no new reply does not mean the work finished. A question deck waiting there is answered with emma_answer_question_deck.'
         : stillBuilding
           ? 'Emma detached into a longer build. Call emma_get_session with session_id set to this task_id and run_id if returned — an idle session or detached_still_building record does not confirm completion.'
           : confirmationFailed

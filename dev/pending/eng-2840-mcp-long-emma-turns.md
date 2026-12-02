@@ -11,9 +11,22 @@
   - the three session tools answer `{content, stillBuilding: true, waitTimedOut: true, sessionId}`, the shape the route already uses for a
     detached build;
   - `emma_run_marketing_task` answers `status: "running"`, `completion_confirmed: false` and its `task_id`;
-  - both say not to send the request again, and to read `emma_get_session` until `isGenerating` is false.
+  - both say not to send the request again and to follow it with `emma_get_session`. `isGenerating` true means still working; false or
+    missing with no new reply is not proof it finished (deck writes before the session lock, the 600 s cap and automatic continuations can
+    all read false while work goes on).
 - Any other failure is still an error. A timed-out self-call is now its own class (`SelfCallTimeoutError`) with the same message as
   before, so no other tool changes.
-- The `emma_send_message`, `emma_run_marketing_task` and `emma_get_session` descriptions say this. `isGenerating` was already returned to
-  the session's owner, and it covers other instances (the active-run guard is on in production).
+- The five tool descriptions involved say this. `isGenerating` was already returned to the session's owner, and it covers other instances
+  (the active-run guard is on in production).
+- `emma_get_session` on a long session, for outside agents (`mcp/server/sessionForAgent.ts`):
+  - the public sanitiser nulls everything past 10,000 values, in order, so a long session came back with its newest messages and
+    `isGenerating` as `null`, which is exactly what a caller following a turn needs;
+  - now the state fields go first, and the oldest messages are left out and counted in `omittedEarlierMessages`; the newest message is
+    always kept, text first;
+  - short sessions and in-process callers get every message, as before.
+- The work-plan verifier probe now fails an answer whose turn was still running when the wait ended (the answer is saved first, so its
+  read-back alone would pass).
 - No new stored data, route or setting. The 5-minute wait is unchanged.
+- Review: one fresh review returned FIX FIRST (long sessions, over-strong wording, the probe); all fixed here.
+- Proof: new tests use the real sanitiser on a 3,000-message session (they fail without the fix); one real 5-minute run against a local
+  late-answering server answered "still working" at 300 s, the turn was sent once and the route finished afterwards.
