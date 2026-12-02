@@ -375,6 +375,53 @@ export const emailService = {
     }
   },
 
+  /**
+   * ENG-3234: invitation for an applicant from the Zoma waitlist. Zoma signups start in the
+   * user's AI assistant, so the approved applicant goes back there and connects Zoma again;
+   * the link is Zoma's own setup guide. The AgentWeb sendInvitation above is unchanged.
+   */
+  async sendZomaInvitation(email: string) {
+    const setupUrl = 'https://docs.agentweb.pro/zoma';
+    const subject = "You're in - your Zoma invitation";
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+          <h2>Welcome to Zoma!</h2>
+          <p>Your spot on the Zoma waitlist has been approved.</p>
+          <p>To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.</p>
+          <div style="text-align: center; margin: 30px 0;">
+            <a href="${setupUrl}"
+               style="background-color: #1976d2; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px;">
+              Set Up Zoma
+            </a>
+          </div>
+          <p>If the button doesn't work, you can copy and paste this link into your browser:</p>
+          <p>${setupUrl}</p>
+          <p>If you have any questions, reply to this email or contact us at support@agentweb.pro.</p>
+          <p>Best regards,<br>The Zoma Team</p>
+        </div>
+      `;
+    const text = [
+      'Welcome to Zoma!',
+      '',
+      'Your spot on the Zoma waitlist has been approved.',
+      'To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.',
+      '',
+      `Set up Zoma: ${setupUrl}`,
+      '',
+      'If you have any questions, reply to this email or contact us at support@agentweb.pro.',
+      '',
+      'The Zoma Team',
+    ].join('\n');
+
+    try {
+      await resendService.sendEmail({ from: ZOMA_FROM, replyTo: SUPPORT_REPLY_TO, to: email, subject, text, html });
+      console.log('Zoma invitation email sent successfully to:', email);
+    } catch (error) {
+      console.error('Error sending Zoma invitation email:', error);
+      throw error;
+    }
+  },
+
   async sendWelcomeEmail(email: string, temporaryPassword?: string) {
     const isUpgrade = !temporaryPassword;
 
