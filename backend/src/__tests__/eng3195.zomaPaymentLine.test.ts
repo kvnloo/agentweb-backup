@@ -70,7 +70,7 @@ describe('ENG-3195 zoma_status payment line', () => {
       const r = await status(d);
       expect(r.summary.split('\n').slice(0, 4)).toEqual([
         'Zoma setup:',
-        '  [x] AgentWeb login (new@b.co)',
+        '  [x] Zoma login (new@b.co)',
         '  [x] How familiar you are with ads (runs_ads)',
         '  [x] Meta ad account connected (111, TWD)',
       ]);

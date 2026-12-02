@@ -149,10 +149,12 @@ describe('the email', () => {
     expect(e.text).not.toContain(NO_ACCOUNT);
   });
 
-  it('an unreadable LinkedIn account points to AgentWeb, not zoma_status', () => {
+  // ENG-3234: a Zoma email never sends the user to AgentWeb; zoma_status offers a LinkedIn connect link.
+  it('an unreadable LinkedIn account points to zoma_status, never to AgentWeb', () => {
     const e = email([{ platform: 'linkedin_ads', status: 'unreadable' }]);
-    expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected in AgentWeb.');
-    expect(e.text).not.toContain('zoma_status');
+    expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected: ask your agent to run zoma_status.');
+    // Addresses (support@agentweb.pro, docs.agentweb.pro) are not brand copy.
+    expect(`${e.text}${e.html}`.replace(/[\w.@/:-]*agentweb\.pro[\w./?=&#-]*/gi, '')).not.toMatch(/agentweb|emma/i);
   });
 
   it('only X Ads connected: says it is connected but not reported, never "no ad account is connected"', () => {
