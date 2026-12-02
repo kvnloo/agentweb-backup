@@ -5,8 +5,8 @@
   notice (its `req.on('close')` does not fire for an aborted POST), so the turn keeps running and keeps acting.
 - Before: the caller got a bare error. For `emma_run_marketing_task` on a new task it did not even get the task id, so a retry started a
   second session and could repeat real actions.
-- Seen in production 3 times in the 14 days of log retention. On 2026-12-01 the caller got the error at 17:16:48 UTC while Emma went on
-  searching LinkedIn and adding leads to a list until 17:17:59.
+- Seen in production 3 times in the 14 days of log retention. On 2026-12-01 the caller got the error at 17:16:48 UTC and the turn kept
+  going: Emma added leads to a list at 17:17:18 and finished the reply at about 17:17:59.
 - Now, only when our own wait runs out:
   - the three session tools answer `{content, stillBuilding: true, waitTimedOut: true, sessionId}`, the shape the route already uses for a
     detached build;
