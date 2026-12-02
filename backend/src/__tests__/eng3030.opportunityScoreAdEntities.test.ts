@@ -1,10 +1,11 @@
+import { resolveSplitAdsToolCall } from '../mcp/zomaSplitAdsTools';
 /**
  * ENG-3030 acceptance (ENG-2916 slice 2):
  *  1. ads_get_opportunity_score is advertised, read-only, tools:read only, no write metering.
  *  2. Arguments are allow-listed; unknown / malformed arguments are refused before any Graph read.
  *  3. Mocked Graph success returns the documented fields; a Graph error is the toolkit's
  *     structured refusal (HTTP 400 { error }), never a raw exception or the access token.
- *  4. ads_get_ad_entities is served by call_meta_marketing_api LIST on CAMPAIGN / AD_SET / AD.
+ *  4. ads_get_ad_entities is served by meta_ads_read LIST on CAMPAIGN / AD_SET / AD.
  *  5. Both matrix rows leave `gap`.
  * Mocked Graph only: no live Meta call.
  */
@@ -208,15 +209,16 @@ describe('ENG-3030 parity rows', () => {
 
   it('both rows leave gap', () => {
     expect(row(TOOL)).toMatchObject({ status: 'covered', zoma: { tool: TOOL } });
-    expect(row('ads_get_ad_entities')).toMatchObject({ status: 'covered', zoma: { tool: 'call_meta_marketing_api', action: 'LIST' } });
+    expect(row('ads_get_ad_entities')).toMatchObject({ status: 'covered', zoma: { tool: 'meta_ads_read', action: 'LIST' } });
   });
 
   it('ads_get_ad_entities: LIST is advertised and allowed for CAMPAIGN, AD_SET and AD as a read', () => {
-    const def: any = getMetaToolkitManifest().find((d: any) => d.name === 'call_meta_marketing_api');
+    const def: any = getMetaToolkitManifest().find((d: any) => d.name === 'meta_ads_read');
     expect(def.inputSchema.properties.action.enum).toContain('LIST');
     for (const entity of ['CAMPAIGN', 'AD_SET', 'AD']) {
       expect(def.inputSchema.properties.entity_type.enum).toContain(entity);
       expect(() => assertMetaToolkitV1Call('call_meta_marketing_api', { entity_type: entity, action: 'LIST' })).not.toThrow();
+      expect(resolveSplitAdsToolCall('meta_ads_read', { entity_type: entity, action: 'LIST' })).toBe('call_meta_marketing_api');
     }
   });
 });

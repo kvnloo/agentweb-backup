@@ -114,7 +114,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   covered(REP, 'ENG-2916', 'ads_insights_performance_trend', { tool: 'call_meta_ads_insights_api' }),
   // ENG-3030: no new tool. LIST on CAMPAIGN / AD_SET / AD already returns each entity with
   // status + effective_status (eng3030 test pins all three entity types to the manifest).
-  covered(REP, 'ENG-3030', 'ads_get_ad_entities', { tool: MMA, action: 'LIST' }),
+  covered(REP, 'ENG-3030', 'ads_get_ad_entities', { tool: MREAD, action: 'LIST' }),
 
   // ENG-2917
   same(SIG, 'ENG-2917', 'ads_get_datasets'),
