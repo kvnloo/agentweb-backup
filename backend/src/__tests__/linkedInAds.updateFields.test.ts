@@ -93,6 +93,12 @@ describe('updateCampaign sends the shapes the tool definition shows', () => {
     expect(sent()).toEqual({ targetingCriteria: raw });
   });
 
+  it('a null inside raw targeting is left for LinkedIn to judge, as before', async () => {
+    applyingLinkedIn();
+    await svc.updateCampaign(TOKEN, ACCT, '9', { targeting_criteria: { include: { and: [] }, exclude: null } });
+    expect(sent()).toEqual({ targetingCriteria: { include: { and: [] }, exclude: null } });
+  });
+
   it('a zero bid is sent: LinkedIn takes it for automated bidding', async () => {
     applyingLinkedIn();
     await svc.updateCampaign(TOKEN, ACCT, '9', { unitCost: { amount: '0' } });
@@ -123,10 +129,11 @@ describe('updateCampaign refuses what it cannot send, before calling LinkedIn', 
     ['two different budgets', { dailyBudget: { amount: '25' }, daily_budget_amount: '30' }, 'two different values'],
     ['a schedule end without a start', { status: 'PAUSED', run_schedule_end: 1800000000000 }, 'start'],
     ['two different starts', { runSchedule: { start: 1 }, run_schedule_start: 2 }, 'two different values'],
-    ['new inclusions for an existing ad set', { status: 'PAUSED', targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot be changed here'],
-    ['new exclusions for an existing ad set', { targeting_exclude: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot be changed here'],
-    ['an empty exclusion list, which would read as removing them', { status: 'PAUSED', targeting_exclude: [] }, 'cannot be changed here'],
-    ['a rebuilt targetingCriteria object', { targetingCriteria: { include: { and: [] } } }, 'cannot be changed here'],
+    ['a date written as text', { run_schedule_start: '2027-01-01T00:00:00Z' }, 'epoch milliseconds'],
+    ['new inclusions for an existing ad set', { status: 'PAUSED', targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot change the targeting'],
+    ['new exclusions for an existing ad set', { targeting_exclude: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot change the targeting'],
+    ['an empty exclusion list, which would read as removing them', { status: 'PAUSED', targeting_exclude: [] }, 'cannot change the targeting'],
+    ['a rebuilt targetingCriteria object', { targetingCriteria: { include: { and: [] } } }, 'cannot change the targeting'],
     ['a null budget beside a rename', { name: 'n', totalBudget: null }, 'null cannot remove'],
     ['a null end inside the schedule', { runSchedule: { start: 1, end: null } }, 'runSchedule.end'],
     ['an empty amount', { dailyBudget: { amount: '' } }, 'positive number'],

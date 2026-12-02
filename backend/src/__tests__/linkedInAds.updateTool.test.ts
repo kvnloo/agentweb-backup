@@ -82,8 +82,7 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
 
   it('an answer with no schedule in it sends nothing', async () => {
     stored = {};
-    const res = await call(entity, { [idKey]: '7', run_schedule_start: 2000 });
-    expect(res).toMatchObject({ success: false, errorType: 'invalid_update' });
+    await expect(call(entity, { [idKey]: '7', run_schedule_start: 2000 })).rejects.toThrow('Nothing was sent');
     expect(methods()).toEqual(['GET']);
   });
 
@@ -104,8 +103,7 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
 
   it('a schedule that cannot be read sends nothing', async () => {
     mockAxiosFn.mockRejectedValue(new Error('LinkedIn is down'));
-    const res = await call(entity, { [idKey]: '7', run_schedule_start: 2000 });
-    expect(res).toMatchObject({ success: false, errorType: 'invalid_update' });
+    await expect(call(entity, { [idKey]: '7', run_schedule_start: 2000 })).rejects.toThrow('Nothing was sent');
     expect(methods()).toEqual(['GET']);
   });
 });
@@ -113,7 +111,8 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
 describe('CREATIVE UPDATE', () => {
   it('refuses anything besides the status, which would otherwise be dropped', async () => {
     const res = await call('CREATIVE', { creative_id: '1', status: 'PAUSED', headline: 'new' });
-    expect(res).toMatchObject({ success: false, errorType: 'invalid_update', fields: ['headline'] });
+    // blocked: a refusal by design, so repeats do not lock the tool for the rest of the run.
+    expect(res).toMatchObject({ success: false, blocked: true, reason: 'invalid_update', errorType: 'invalid_update', fields: ['headline'] });
     expect(mockAxiosFn).not.toHaveBeenCalled();
   });
 });
