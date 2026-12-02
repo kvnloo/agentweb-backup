@@ -41,7 +41,9 @@ export function parseStoredTemplates(settingValue: unknown): any[] | null {
  * dropped, a run of spaces counted as one, case ignored. Letters of another alphabet that merely look alike stay different.
  */
 function nameAsRead(name: string): string {
-  return name.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const shown = name.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '').toLowerCase();
+  // Normalised again: dropping a character can leave a letter and its accent apart. U+2800, the blank braille pattern, shows as a space.
+  return shown.normalize('NFKC').replace(/[\s\u2800]+/g, ' ').trim();
 }
 
 export function sameTemplateName(stored: unknown, name: string): boolean {

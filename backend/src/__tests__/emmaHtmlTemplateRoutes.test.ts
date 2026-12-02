@@ -212,6 +212,17 @@ describe('public template names', () => {
     expect(mockExecute).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['an accent split off by a word joiner', `Cafe${String.fromCodePoint(0x2060, 0x301)} menu`],
+    ['a blank braille pattern for the space', `Caf${String.fromCodePoint(0xe9)}${String.fromCodePoint(0x2800)}menu`],
+    ['a blank braille pattern after it', `Caf${String.fromCodePoint(0xe9)} menu${String.fromCodePoint(0x2800)}`],
+  ])('refuses an accented public name written with %s', async (_label, template_name) => {
+    lists(null, [{ template_id: 'public-3', template_name: `Caf${String.fromCodePoint(0xe9)} menu` }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
   it('compares the caller\'s own names the same way', async () => {
     lists([{ template_id: 'mine', template_name: 'Welcome email' }], null);
     const res = await post({ ...VALID, template_name: `Welcome${String.fromCodePoint(0xa0)}email` });
