@@ -98,11 +98,32 @@ describe('updateCampaign sends the shapes the tool definition shows', () => {
     expect(result.success).toBe(true);
   });
 
+  it('an empty targeting_exclude is how a caller says there are no exclusions', async () => {
+    applyingLinkedIn();
+    await svc.updateCampaign(TOKEN, ACCT, '9', {
+      targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }],
+      targeting_exclude: [],
+    });
+    expect(sent()).toEqual({
+      targetingCriteria: { include: { and: [{ or: { 'urn:li:adTargetingFacet:locations': ['urn:li:geo:103644278'] } }] } },
+    });
+  });
+
+  it.each(['targeting_criteria', 'targetingCriteria'])('raw %s is sent exactly as given, so nothing in it can be lost', async (key) => {
+    applyingLinkedIn();
+    const raw = {
+      include: { and: [{ or: [{ titles: ['1'] }, { titles: ['2'] }] }], or: { locations: ['3'] } },
+      exclude: { or: [{ seniorities: ['1'] }, { seniorities: ['2'] }] },
+    };
+    await svc.updateCampaign(TOKEN, ACCT, '9', { [key]: raw });
+    expect(sent()).toEqual({ targetingCriteria: raw });
+  });
+
   it('the flat names keep working, and agreeing spellings are one change', async () => {
     applyingLinkedIn();
     await svc.updateCampaign(TOKEN, ACCT, '9', {
       daily_budget_amount: 25, dailyBudget: { amount: '25.00' }, unit_cost_amount: '3', unit_cost_currency: 'EUR',
-      total_budget_amount: undefined, totalBudget: null,
+      total_budget_amount: undefined,
     });
     expect(sent()).toEqual({
       dailyBudget: { amount: '25.00', currencyCode: 'USD' }, unitCost: { amount: '3', currencyCode: 'EUR' },
@@ -132,6 +153,13 @@ describe('updateCampaign refuses what it cannot send, before calling LinkedIn', 
     }, 'once'],
     ['both targeting shapes', { targeting_include: [{ facet_urn: 'f', values: ['v'] }], targeting_criteria: { include: { and: [] } } }, 'not both'],
     ['raw targeting without include or exclude', { status: 'PAUSED', targetingCriteria: { and: [] } }, 'include'],
+    ['new inclusions that do not say what happens to exclusions', { targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'targeting_exclude'],
+    ['a null budget beside a rename', { name: 'n', totalBudget: null }, 'null cannot remove'],
+    ['a null end inside the schedule', { runSchedule: { start: 1, end: null } }, 'runSchedule.end'],
+    ['an empty amount', { dailyBudget: { amount: '' } }, 'positive number'],
+    ['a zero amount', { daily_budget_amount: 0 }, 'positive number'],
+    ['an amount that is not a number', { unitCost: { amount: 'ten' } }, 'positive number'],
+    ['a negative amount', { total_budget_amount: -5 }, 'positive number'],
   ];
 
   it.each(refused)('%s', async (_label, params, mentions) => {
