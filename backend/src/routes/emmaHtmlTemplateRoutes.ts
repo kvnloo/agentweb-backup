@@ -160,9 +160,11 @@ export function registerHtmlTemplateRoutes(router: Router): void {
       if (early) return res.status(409).json({ message: early.message });
       // Nor a public template's name. Only this route asks: the public list is changed by admins, not during a save.
       const shared = await settingsService.getSetting('templates_public');
+      // A stored value that is not a list shows no public templates on the templates page either, so there is no name to compare with;
+      // it must not stop everyone's saves. A failed read is still a failure.
       const publicTemplates = shared ? parseStoredTemplates(shared.settingValue) : [];
-      if (!publicTemplates) return res.status(500).json({ message: FAILED_TEXT });
-      const taken = publicNameRefusal(publicTemplates, args.template_name);
+      if (!publicTemplates) console.warn('[emma new-html-template] templates_public is not a list: no public names compared');
+      const taken = publicNameRefusal(publicTemplates ?? [], args.template_name);
       if (taken) return res.status(409).json({ message: taken.message });
 
       const result = await runEmmaTool(args, caller);

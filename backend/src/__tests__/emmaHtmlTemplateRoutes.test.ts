@@ -238,11 +238,36 @@ describe('public template names', () => {
     expect(mockExecute).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['not json', '{"a":1}'])('fails when the public list is unreadable (%s) and runs nothing', async (shared) => {
+  it.each(['not json', '{"a":1}'])('saves when the public setting is not a list (%s): it shows no public templates', async (shared) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     lists([], shared);
+    mockExecute.mockResolvedValue(OK_RESULT);
+    expect((await post(VALID)).status).toBe(200);
+    expect(warn).toHaveBeenCalledWith('[emma new-html-template] templates_public is not a list: no public names compared');
+    warn.mockRestore();
+  });
+
+  it('fails when the public setting cannot be read, and runs nothing', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockGetSetting.mockImplementation(async (name: string) => {
+      if (name === 'templates_public') throw new Error('read failed');
+      return null;
+    });
     const res = await post(VALID);
     expect(res.status).toBe(500);
     expect(res.body.message).toBe('The template could not be saved. Try again later.');
+    expect(mockExecute).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it.each([
+    ['a dotted capital I against a plain i', `${String.fromCodePoint(0x130)}stanbul Report`, 'istanbul Report'],
+    ['a plain i with a dot written above it', 'multi_report', `mult${'i'}${String.fromCodePoint(0x307)}_report`],
+    ['a j with a dot written above it', 'project report', `proj${String.fromCodePoint(0x307)}ect report`],
+  ])('refuses %s', async (_label, publicName, template_name) => {
+    lists(null, [{ template_id: 'public-4', template_name: publicName }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
     expect(mockExecute).not.toHaveBeenCalled();
   });
 });

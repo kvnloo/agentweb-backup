@@ -43,7 +43,8 @@ export function parseStoredTemplates(settingValue: unknown): any[] | null {
 function nameAsRead(name: string): string {
   const shown = name.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '').toLowerCase();
   // Normalised again: dropping a character can leave a letter and its accent apart. U+2800, the blank braille pattern, shows as a space.
-  return shown.normalize('NFKC').replace(/[\s\u2800]+/g, ' ').trim();
+  // A dot written above i or j adds nothing a reader sees (and is what lower-casing a dotted capital I leaves behind).
+  return shown.normalize('NFKC').replace(/([ij])\u0307+/g, '$1').replace(/[\s\u2800]+/g, ' ').trim();
 }
 
 export function sameTemplateName(stored: unknown, name: string): boolean {
