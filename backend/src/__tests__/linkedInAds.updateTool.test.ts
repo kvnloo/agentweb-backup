@@ -80,6 +80,28 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
     expect(methods()).toEqual(['GET']);
   });
 
+  it('an answer with no schedule in it sends nothing', async () => {
+    stored = {};
+    const res = await call(entity, { [idKey]: '7', run_schedule_start: 2000 });
+    expect(res).toMatchObject({ success: false, errorType: 'invalid_update' });
+    expect(methods()).toEqual(['GET']);
+  });
+
+  it('a null half is refused as a null, without reading', async () => {
+    const res = await call(entity, { [idKey]: '7', runSchedule: { start: 6000, end: null } });
+    expect(res.error).toContain('null cannot remove');
+    expect(mockAxiosFn).not.toHaveBeenCalled();
+  });
+
+  it('the account already being written to may be repeated inside params; another may not', async () => {
+    await call(entity, { [idKey]: '7', account_id: 'urn:li:sponsoredAccount:556450004', name: 'n' });
+    expect(posted()).toEqual({ name: 'n' });
+    mockAxiosFn.mockClear();
+    const res = await call(entity, { [idKey]: '7', account_id: '999', name: 'n' });
+    expect(res).toMatchObject({ success: false, errorType: 'invalid_update', fields: ['account_id'] });
+    expect(mockAxiosFn).not.toHaveBeenCalled();
+  });
+
   it('a schedule that cannot be read sends nothing', async () => {
     mockAxiosFn.mockRejectedValue(new Error('LinkedIn is down'));
     const res = await call(entity, { [idKey]: '7', run_schedule_start: 2000 });

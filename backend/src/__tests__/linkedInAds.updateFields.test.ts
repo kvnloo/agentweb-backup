@@ -83,40 +83,20 @@ describe('updateCampaign sends the shapes the tool definition shows', () => {
     });
   });
 
-  it('targeting_include / targeting_exclude are sent in LinkedIn form', async () => {
-    applyingLinkedIn();
-    const result = await svc.updateCampaign(TOKEN, ACCT, '9', {
-      targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }],
-      targeting_exclude: [{ facet_urn: 'urn:li:adTargetingFacet:seniorities', values: ['urn:li:seniority:1'] }],
-    });
-    expect(sent()).toEqual({
-      targetingCriteria: {
-        include: { and: [{ or: { 'urn:li:adTargetingFacet:locations': ['urn:li:geo:103644278'] } }] },
-        exclude: { or: { 'urn:li:adTargetingFacet:seniorities': ['urn:li:seniority:1'] } },
-      },
-    });
-    expect(result.success).toBe(true);
-  });
-
-  it('an empty targeting_exclude is how a caller says there are no exclusions', async () => {
-    applyingLinkedIn();
-    await svc.updateCampaign(TOKEN, ACCT, '9', {
-      targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }],
-      targeting_exclude: [],
-    });
-    expect(sent()).toEqual({
-      targetingCriteria: { include: { and: [{ or: { 'urn:li:adTargetingFacet:locations': ['urn:li:geo:103644278'] } }] } },
-    });
-  });
-
-  it.each(['targeting_criteria', 'targetingCriteria'])('raw %s is sent exactly as given, so nothing in it can be lost', async (key) => {
+  it('a raw targeting_criteria object still goes to LinkedIn exactly as given', async () => {
     applyingLinkedIn();
     const raw = {
-      include: { and: [{ or: [{ titles: ['1'] }, { titles: ['2'] }] }], or: { locations: ['3'] } },
+      include: { and: [{ or: { titles: ['1'], skills: ['2'] } }] },
       exclude: { or: [{ seniorities: ['1'] }, { seniorities: ['2'] }] },
     };
-    await svc.updateCampaign(TOKEN, ACCT, '9', { [key]: raw });
+    await svc.updateCampaign(TOKEN, ACCT, '9', { targeting_criteria: raw });
     expect(sent()).toEqual({ targetingCriteria: raw });
+  });
+
+  it('a zero bid is sent: LinkedIn takes it for automated bidding', async () => {
+    applyingLinkedIn();
+    await svc.updateCampaign(TOKEN, ACCT, '9', { unitCost: { amount: '0' } });
+    expect(sent()).toEqual({ unitCost: { amount: '0', currencyCode: 'USD' } });
   });
 
   it('the flat names keep working, and agreeing spellings are one change', async () => {
@@ -143,21 +123,14 @@ describe('updateCampaign refuses what it cannot send, before calling LinkedIn', 
     ['two different budgets', { dailyBudget: { amount: '25' }, daily_budget_amount: '30' }, 'two different values'],
     ['a schedule end without a start', { status: 'PAUSED', run_schedule_end: 1800000000000 }, 'start'],
     ['two different starts', { runSchedule: { start: 1 }, run_schedule_start: 2 }, 'two different values'],
-    ['exclusions without inclusions', { status: 'PAUSED', targeting_exclude: [{ facet_urn: 'f', values: ['v'] }] }, 'targeting_include'],
-    ['an empty include list', { targeting_include: [] }, 'targeting_include'],
-    ['a clause with no values', { targeting_include: [{ facet_urn: 'f' }] }, 'targeting_include'],
-    ['an unknown key inside a clause', { targeting_include: [{ facet_urn: 'f', values: ['v'], operator: 'AND' }] }, 'targeting_include'],
-    ['the same facet excluded twice', {
-      targeting_include: [{ facet_urn: 'f', values: ['v'] }],
-      targeting_exclude: [{ facet_urn: 'g', values: ['1'] }, { facet_urn: 'g', values: ['2'] }],
-    }, 'once'],
-    ['both targeting shapes', { targeting_include: [{ facet_urn: 'f', values: ['v'] }], targeting_criteria: { include: { and: [] } } }, 'not both'],
-    ['raw targeting without include or exclude', { status: 'PAUSED', targetingCriteria: { and: [] } }, 'include'],
-    ['new inclusions that do not say what happens to exclusions', { targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'targeting_exclude'],
+    ['new inclusions for an existing ad set', { status: 'PAUSED', targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot be changed here'],
+    ['new exclusions for an existing ad set', { targeting_exclude: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot be changed here'],
+    ['an empty exclusion list, which would read as removing them', { status: 'PAUSED', targeting_exclude: [] }, 'cannot be changed here'],
+    ['a rebuilt targetingCriteria object', { targetingCriteria: { include: { and: [] } } }, 'cannot be changed here'],
     ['a null budget beside a rename', { name: 'n', totalBudget: null }, 'null cannot remove'],
     ['a null end inside the schedule', { runSchedule: { start: 1, end: null } }, 'runSchedule.end'],
     ['an empty amount', { dailyBudget: { amount: '' } }, 'positive number'],
-    ['a zero amount', { daily_budget_amount: 0 }, 'positive number'],
+    ['a zero budget', { daily_budget_amount: 0 }, 'positive number'],
     ['an amount that is not a number', { unitCost: { amount: 'ten' } }, 'positive number'],
     ['a negative amount', { total_budget_amount: -5 }, 'positive number'],
   ];
@@ -179,12 +152,6 @@ describe('updateCampaignGroup', () => {
     });
     expect(sent()).toEqual({ totalBudget: { amount: '500.00', currencyCode: 'USD' }, runSchedule: { start: 1, end: 2 } });
     expect(result.success).toBe(true);
-  });
-
-  it('an end date alone is still sent alone', async () => {
-    applyingLinkedIn();
-    await svc.updateCampaignGroup(TOKEN, ACCT, '77', { run_schedule_end: 2 });
-    expect(sent()).toEqual({ runSchedule: { end: 2 } });
   });
 
   it.each([
