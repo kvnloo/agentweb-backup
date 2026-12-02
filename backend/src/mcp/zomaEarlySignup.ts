@@ -24,7 +24,7 @@ export interface ZomaEarlySignupConfig {
  * fails closed rather than falling back.
  */
 export const DEFAULT_ZOMA_EARLY_SIGNUP_FROM = '2026-11-13T00:00:00-08:00';
-export const DEFAULT_ZOMA_EARLY_SIGNUP_UNTIL = '2026-12-03T23:59:59-08:00';
+export const DEFAULT_ZOMA_EARLY_SIGNUP_UNTIL = '2026-12-01T13:00:00-08:00';
 export const DEFAULT_ZOMA_EARLY_SIGNUP_FREE_UNTIL = '2027-01-01T00:00:00-08:00';
 
 // An explicit offset is required: a date-only or offset-less value would shift the window by hours.

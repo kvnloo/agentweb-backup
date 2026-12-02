@@ -3436,6 +3436,15 @@ function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult
 /** The largest file call_linkedin_marketing_api downloads to upload to LinkedIn (LinkedIn's own limits are at or above these). */
 export const LINKEDIN_UPLOAD_MAX_BYTES = { image: 20 * 1024 * 1024, document: 100 * 1024 * 1024, video: 200 * 1024 * 1024 } as const;
 
+/**
+ * ENG-3223: an unsupported entity/action pair is a model-input mistake (e.g. "GET" for INMAIL), not a
+ * handler crash. Return a structured error naming the valid actions so the model can self-correct,
+ * mirroring the adsCrmApis convention, instead of throwing (which the failure cluster scores as a bug).
+ */
+export function unknownLinkedInAction(entity: string, action: string, valid: string[]) {
+  return { success: false, error: `Unknown action "${action}" for ${entity}. Valid: ${valid.join(', ')}.` };
+}
+
 export async function callLinkedInMarketingApi(
   userId: string,
   entity_type: 'AD_ACCOUNT' | 'CAMPAIGN_GROUP' | 'CAMPAIGN' | 'CREATIVE' | 'POST' | 'TARGETING' | 'MEDIA' | 'INMAIL' | 'CONVERSATION_AD',
@@ -3458,7 +3467,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to list ad accounts');
         return { success: true, adAccounts: result.data?.elements || [], ...cut(result.data) };
       }
-      throw new Error(`Unknown action "${action}" for AD_ACCOUNT`);
+      return unknownLinkedInAction('AD_ACCOUNT', action, ['LIST']);
     }
 
     case 'CAMPAIGN_GROUP': {
@@ -3480,7 +3489,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to update campaign group');
         return { success: true, message: 'Campaign group updated', result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CAMPAIGN_GROUP`);
+      return unknownLinkedInAction('CAMPAIGN_GROUP', action, ['LIST', 'CREATE', 'UPDATE']);
     }
 
     case 'CAMPAIGN': {
@@ -3502,7 +3511,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to update campaign');
         return { success: true, message: 'Campaign updated', result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CAMPAIGN`);
+      return unknownLinkedInAction('CAMPAIGN', action, ['LIST', 'CREATE', 'UPDATE']);
     }
 
     case 'CREATIVE': {
@@ -3586,7 +3595,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to update creative');
         return { success: true, message: `Ad status set to ${status}`, result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CREATIVE`);
+      return unknownLinkedInAction('CREATIVE', action, ['LIST', 'CREATE', 'CREATE_INLINE', 'CREATE_DYNAMIC', 'RETAG_UTM', 'UPDATE']);
     }
 
     case 'POST': {
@@ -3608,7 +3617,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to get post');
         return { success: true, post: result.data };
       }
-      throw new Error(`Unknown action "${action}" for POST`);
+      return unknownLinkedInAction('POST', action, ['CREATE', 'GET']);
     }
 
     case 'TARGETING': {
@@ -3634,7 +3643,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to estimate audience reach');
         return { success: true, audienceCount: result.data };
       }
-      throw new Error(`Unknown action "${action}" for TARGETING`);
+      return unknownLinkedInAction('TARGETING', action, ['LIST_FACETS', 'SEARCH', 'ESTIMATE_REACH']);
     }
 
     case 'MEDIA': {
@@ -3749,7 +3758,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to finalize video upload');
         return { success: true, result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for MEDIA`);
+      return unknownLinkedInAction('MEDIA', action, ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'UPLOAD_DOCUMENT', 'INIT_IMAGE_UPLOAD', 'INIT_VIDEO_UPLOAD', 'FINALIZE_VIDEO']);
     }
 
     case 'INMAIL': {
@@ -3769,7 +3778,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to send test InMail');
         return { success: true, message: 'Test InMail sent successfully', data: result.data };
       }
-      throw new Error(`Unknown action "${action}" for INMAIL`);
+      return unknownLinkedInAction('INMAIL', action, ['CREATE_CONTENT', 'SEND_TEST']);
     }
 
     case 'CONVERSATION_AD': {
@@ -3795,7 +3804,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to set first content');
         return { success: true, message: 'First message node set. Conversation ad is ready. Create a CREATIVE with inmail_content_urn = conversation_ad_urn.' };
       }
-      throw new Error(`Unknown action "${action}" for CONVERSATION_AD`);
+      return unknownLinkedInAction('CONVERSATION_AD', action, ['CREATE', 'CREATE_CONTENT', 'SET_FIRST_CONTENT']);
     }
 
     default:
