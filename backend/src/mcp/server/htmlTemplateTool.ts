@@ -58,7 +58,7 @@ mcpToolRegistry.register({
     description: 'Save a NEW reusable HTML template to your Templates library: a model turns your HTML into an email-safe template with {{variable}} placeholders '
       + '(fill it later with create_html_from_template; see it with list_html_templates). Answers template_id, template_name, type, subject, variables and arrayVariables. '
       + `html is the HTML itself (starting with a tag or a doctype), at most ${MAX_TEMPLATE_HTML_BYTES} bytes; links are not fetched. `
-      + `template_name: 1 to ${MAX_TEMPLATE_NAME_CHARS} characters, one line. It never replaces a template: a name you already use (ignoring case) is refused. `
+      + `template_name: 1 to ${MAX_TEMPLATE_NAME_CHARS} characters, one line. It never replaces a template: a name you already use, or the name of a public template AgentWeb provides (ignoring case, extra spaces and invisible characters), is refused. `
       + `subject: optional email subject (at most ${MAX_TEMPLATE_SUBJECT_CHARS} characters, may hold {{variables}}). additional_instructions: optional, at most ${MAX_TEMPLATE_INSTRUCTIONS_CHARS} characters. `
       + 'types: "email" and/or "landing_page" (default ["email"]). '
       + `Your library can hold at most ${AGENT_TEMPLATE_LIMITS.maxTemplates} templates and about ${Math.floor(AGENT_TEMPLATE_LIMITS.maxSettingBytes / 1000)} KB through this tool; past that the call is refused. `
@@ -67,7 +67,7 @@ mcpToolRegistry.register({
     inputSchema: {
       type: 'object',
       properties: {
-        template_name: { type: 'string', description: 'A new name, not one you already use' },
+        template_name: { type: 'string', description: 'A new name: not one you already use, nor a public template\'s' },
         html: { type: 'string', description: 'The template\'s HTML itself' },
         subject: { type: 'string', description: 'Optional email subject line' },
         additional_instructions: { type: 'string', description: 'Optional, e.g. "Add variables for company name and logo"' },

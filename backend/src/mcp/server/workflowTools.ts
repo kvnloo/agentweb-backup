@@ -33,6 +33,7 @@
 
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
+import { sendEmmaTurn } from './emmaTurnCall';
 import { ctx, jsonResult } from './toolHelpers';
 import { resolveClientScopedContext } from './adminClientScope';
 import { withoutSignedStorageLinks } from './knowledgeBaseParams';
@@ -111,6 +112,7 @@ mcpToolRegistry.register({
       'Give Emma a marketing goal in plain language and she plans and executes it end to end — campaigns, content, research, outreach. ' +
       'Use this when none of the more specific emma_* tools fits the request. ' +
       'Starts a new task unless you pass task_id to continue an existing one. ' +
+      'A goal that takes more than 5 minutes returns status "running" while Emma may still be working: do not call again for the same goal. ' +
       'Usually returns the finished result directly (status "complete"). If status is "running" or "unconfirmed", ' +
       'call emma_get_session with session_id set to the returned task_id — "unconfirmed" means the result is real but we could not verify ' +
       'Emma is not waiting on you. When status is "awaiting_input", answer with emma_answer_question_deck (awaiting_question_deck set).',
@@ -144,19 +146,15 @@ mcpToolRegistry.register({
       taskId = session?.sessionId ?? session?.session_id ?? session?.id;
     }
 
-    const data: any = await mcpFetch({
-      method: 'POST',
-      path: '/api/agent-mode/generate',
-      context: ctx(context),
-      // The endpoint's field is `userMessage`, not `message` — see
-      // agentModeController. emma_send_message maps its own `message` argument
-      // onto `userMessage` for exactly this reason.
-      body: { sessionId: taskId, userMessage: args?.goal },
-    });
+    // The endpoint's field is `userMessage`, not `message` — see
+    // agentModeController. emma_send_message maps its own `message` argument
+    // onto `userMessage` for exactly this reason.
+    const data: any = await sendEmmaTurn(ctx(context), { sessionId: taskId, userMessage: args?.goal });
 
     // `/api/agent-mode/generate` is SYNCHRONOUS in the normal case: it returns
-    // `{ content }` once the turn is finished. It only returns early, with
-    // `stillBuilding: true`, when the run detached into a long build. So the
+    // `{ content }` once the turn is finished. It returns early, with
+    // `stillBuilding: true`, when the run detached into a long build; and
+    // sendEmmaTurn answers the same way when our wait ends first. So the
     // common path already has a confirmed terminal result and there is nothing
     // to poll for — telling every caller to poll would send them looking for an
     // answer they are already holding.
@@ -235,6 +233,8 @@ mcpToolRegistry.register({
       awaiting_question_deck: pendingDeck ?? null,
       next: pendingDeck
         ? 'Emma is waiting on an answer. Use emma_answer_question_deck — a plain message abandons the question.'
+        : data?.waitTimedOut === true
+          ? 'Emma may still be working on this goal. Do not call this tool again for it: that could repeat actions already taken. Call emma_get_session with session_id set to this task_id until her reply appears; isGenerating false with no new reply does not mean the work finished. A question deck waiting there is answered with emma_answer_question_deck.'
         : stillBuilding
           ? 'Emma detached into a longer build. Call emma_get_session with session_id set to this task_id and run_id if returned — an idle session or detached_still_building record does not confirm completion.'
           : confirmationFailed
