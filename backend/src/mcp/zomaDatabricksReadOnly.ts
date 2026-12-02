@@ -16,6 +16,7 @@
  *   - the legacy call_meta_marketing_api (still callable, no longer listed) with a read action
  *     (LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY) and no confirm / preview_token.
  * Everything else, including tools added later, is refused and hidden from tools/list.
+ * Some allowed reads are also left off tools/list while they cannot work (DATABRICKS_UNLISTED_TOOLS).
  */
 import { READ_ONLY_TOOLKIT_TOOLS } from './toolkitToolAnnotations';
 
@@ -62,9 +63,40 @@ export const DATABRICKS_READ_ONLY_MESSAGE =
   'Reads work here. To make changes, connect Zoma directly from Claude, ChatGPT, Codex or Cursor (https://api.agentweb.pro/api/meta-toolkit/skill.md).';
 
 /**
- * The tools a Databricks-origin caller sees: allowed tools only. Meta and Google reads are their own
- * read-only tools (meta_ads_read, google_ads_read — ENG-3193), so nothing needs narrowing here.
+ * ENG-3226: reads that fail for every customer today, so Databricks does not list them. Each was refused
+ * by Meta through the Databricks gateway on 2026-12-02. Temporary: remove a name once it works with a
+ * customer's token.
+ *   - Catalog, feed, event-source and business-Page reads need Meta's business_management permission,
+ *     which Zoma does not request (removed 2026-03-11; customers can grant it only once Meta gives the
+ *     app Advanced Access). meta_event_source_get_health stays: it still reports whether the pixel fires.
+ *   - ads_library_search is refused by Meta ("Application does not have permission for this action").
+ * Listing only: the gate is unchanged, so a direct call still returns Meta's own reason.
+ */
+export const DATABRICKS_UNLISTED_TOOLS: ReadonlySet<string> = new Set([
+  'meta_list_catalogs',
+  'meta_list_products',
+  'meta_list_product_sets',
+  'meta_list_product_feeds',
+  'meta_list_dpa_eligible_catalogs',
+  'meta_get_catalog_diagnostics',
+  'meta_get_dynamic_ads_health',
+  'meta_get_catalog_data_sources',
+  'meta_get_suggested_filter',
+  'meta_event_source_get',
+  'meta_event_source_get_catalogs',
+  'meta_event_source_get_recommendations',
+  'meta_feed_upload_get',
+  'meta_feed_rule_get',
+  'ads_get_pages_for_business',
+  'ads_library_search',
+]);
+
+/**
+ * The tools a Databricks-origin caller sees: allowed tools that can work today. Meta and Google reads are
+ * their own read-only tools (meta_ads_read, google_ads_read — ENG-3193), so nothing needs narrowing here.
  */
 export function databricksToolView<T extends { name: string }>(tools: T[]): T[] {
-  return tools.filter((tool) => READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name));
+  return tools.filter(
+    (tool) => (READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name)) && !DATABRICKS_UNLISTED_TOOLS.has(tool.name),
+  );
 }
