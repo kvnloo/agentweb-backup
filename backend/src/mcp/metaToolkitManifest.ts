@@ -97,10 +97,19 @@ function isV1Tool(name: string): name is MetaToolkitToolName {
 
 function narrowDefinition(definition: any): any {
   const def = JSON.parse(JSON.stringify(definition));
+  // ENG-2747: client_id is removed below, so no shared Emma text may advertise it either, at the
+  // tool or the parameter level (the toolkit list is public: docs, skill.md, anonymous tools/list).
+  const stripClientId = (holder: any) => {
+    if (holder && typeof holder.description === 'string') {
+      holder.description = holder.description.replace(/\s*[^.]*\bclient_id\b[^.]*\./g, '');
+    }
+  };
+  stripClientId(def);
   const props = def?.inputSchema?.properties;
   if (props) {
     // client_id is admin-only cross-client access: internal only (§4).
     delete props.client_id;
+    for (const prop of Object.values(props)) stripClientId(prop);
     if (def.name === META_MARKETING_API_TOOL) {
       if (props.action?.enum) {
         props.action.enum = [...META_TOOLKIT_V1_ACTIONS, ...GUARDED_WRITE_ACTIONS, ...LIFECYCLE_WRITE_ACTIONS, ...CREATIVE_UPLOAD_ACTIONS];
