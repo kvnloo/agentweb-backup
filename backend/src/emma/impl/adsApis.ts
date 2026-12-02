@@ -3444,7 +3444,8 @@ async function withWholeSchedule(
   readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
 ): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
   const halves = [params.runSchedule?.start, params.run_schedule_start, params.runSchedule?.end, params.run_schedule_end];
-  if (halves.includes(null)) return { params }; // the update itself refuses a null
+  // The update itself refuses a null or a time in the wrong units, with the reason; comparing it first would mask that.
+  if (halves.some((value) => value !== undefined && !linkedInAdsService.isEpochMillis(value))) return { params };
   const start = params.runSchedule?.start ?? params.run_schedule_start;
   const end = params.runSchedule?.end ?? params.run_schedule_end;
   if ((start === undefined) === (end === undefined)) return { params };

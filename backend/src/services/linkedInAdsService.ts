@@ -329,13 +329,15 @@ function readMoney(
   return { amount: text, currencyCode: String(currency || 'USD') };
 }
 
+/** Thirteen digits: a time in epoch seconds would otherwise be sent as a date in January 1970. */
+export const isEpochMillis = (value: unknown) => /^[1-9]\d{12}$/.test(String(value));
+
 function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: unknown } {
   const nested = readNested(params, 'runSchedule', ['start', 'end']);
   const start = eitherSpelling(nested.start, 'runSchedule.start', params.run_schedule_start, 'run_schedule_start', true);
   const end = eitherSpelling(nested.end, 'runSchedule.end', params.run_schedule_end, 'run_schedule_end', true);
   for (const [name, value] of [['run schedule start', start], ['run schedule end', end]] as const) {
-    // Thirteen digits: a time in epoch seconds would otherwise be sent as a date in January 1970.
-    if (isGiven(value) && !/^[1-9]\d{12}$/.test(String(value))) {
+    if (isGiven(value) && !isEpochMillis(value)) {
       throw new LinkedInUpdateRefusal(`The ${name} must be a time in epoch milliseconds (13 digits).`, ['runSchedule']);
     }
   }
