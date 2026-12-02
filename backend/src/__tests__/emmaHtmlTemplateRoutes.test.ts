@@ -194,6 +194,32 @@ describe('public template names', () => {
     expect(mockExecute).not.toHaveBeenCalled();
   });
 
+  const at = (...codes: number[]) => String.fromCodePoint(...codes);
+  it.each([
+    ['a word joiner after it', `Weekly Report${at(0x2060)}`],
+    ['a soft hyphen inside it', `Week${at(0xad)}ly Report`],
+    ['an emoji selector and a tag character', `Weekly Report${at(0xfe0f, 0xe0041)}`],
+    ['a Hangul filler', `Weekly${at(0x3164)} Report`],
+    ['a non-breaking space', `Weekly${at(0xa0)}Report`],
+    ['a wide space', `Weekly${at(0x2003)}Report`],
+    ['two spaces', 'Weekly  Report'],
+    ['a full-width first letter', `${at(0xff37)}eekly Report`],
+  ])('refuses a public name written with %s', async (_label, template_name) => {
+    lists(null, [{ template_id: 'public-2', template_name: 'Weekly Report' }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/^AgentWeb already provides a template named/);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it('compares the caller\'s own names the same way', async () => {
+    lists([{ template_id: 'mine', template_name: 'Welcome email' }], null);
+    const res = await post({ ...VALID, template_name: `Welcome${String.fromCodePoint(0xa0)}email` });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/already exists/);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
   it('lets another name through', async () => {
     lists([], [{ template_id: 'public-1', template_name: 'multi_campaign_performance_report' }]);
     mockExecute.mockResolvedValue(OK_RESULT);

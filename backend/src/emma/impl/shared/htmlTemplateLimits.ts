@@ -5,7 +5,7 @@
  * All of a user's templates, HTML included, live in ONE AW-Settings item (`templates_<userId>`, a JSON list). DynamoDB refuses an item
  * over 400 KB, and past that every template save of that user fails (portal and Emma too). So a save through this path is refused before
  * the stored list would pass `maxSettingBytes`, well under that limit, which leaves room for the portal's own edits. It also never
- * replaces a template: a name already in the list (compared ignoring case and surrounding spaces) is refused.
+ * replaces a template: a name already in the list (compared as a reader sees it, see `sameTemplateName`) is refused.
  *
  * Emma's own calls never carry these limits, and her save is unchanged.
  */
@@ -36,8 +36,16 @@ export function parseStoredTemplates(settingValue: unknown): any[] | null {
   }
 }
 
+/**
+ * A name as a reader sees it: compatibility forms folded (full-width letters, non-breaking and wide spaces), characters that show nothing
+ * dropped, a run of spaces counted as one, case ignored. Letters of another alphabet that merely look alike stay different.
+ */
+function nameAsRead(name: string): string {
+  return name.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export function sameTemplateName(stored: unknown, name: string): boolean {
-  return typeof stored === 'string' && stored.trim().toLowerCase() === name.trim().toLowerCase();
+  return typeof stored === 'string' && nameAsRead(stored) === nameAsRead(name);
 }
 
 /**
