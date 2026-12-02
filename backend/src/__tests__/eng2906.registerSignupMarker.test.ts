@@ -80,6 +80,8 @@ jest.mock('../services/journeyMilestones', () => ({
 }));
 
 import { register } from '../controllers/auth';
+import { emailService } from '../services/emailService';
+import { mintZomaSignupIntent } from '../services/zomaSignupIntent';
 
 function makeApp() {
   const app = express();
@@ -122,5 +124,34 @@ describe('ENG-2906 register: consent-page signup marker', () => {
     await request(makeApp()).post('/register').send({ email: 'new@user.com', password: 'ValidPass123!', signupSource: 'evil' });
     const tierUpdate = mockUpdateUser.mock.calls.find((c) => c[1]?.subscriptionType === 'Free');
     expect(tierUpdate?.[1]).not.toHaveProperty('signupSource');
+  });
+});
+
+describe('ENG-3233 register: the Emma introduction email', () => {
+  const send = async (extra: Record<string, unknown>) => {
+    const res = await request(makeApp()).post('/register').send({ email: 'new@user.com', password: 'ValidPass123!', ...extra });
+    expect(res.status).toBe(201);
+    await flush();
+  };
+
+  it('is sent for an Emma signup', async () => {
+    await send({});
+    expect(emailService.sendTeamIntroductionEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('is still sent for an Emma signup made on the connector consent page', async () => {
+    await send({ signupSource: 'mcp' });
+    expect(emailService.sendTeamIntroductionEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not sent for a signup carrying a signed Zoma intent', async () => {
+    await send({ signupSource: 'mcp', signupIntent: mintZomaSignupIntent() });
+    expect(emailService.sendTeamIntroductionEmail).not.toHaveBeenCalled();
+    expect(mockUpdateUser.mock.calls.some((c) => c[1]?.introductionEmailSent)).toBe(false);
+  });
+
+  it('is not sent for a signup marked as Zoma', async () => {
+    await send({ signupProduct: 'zoma' });
+    expect(emailService.sendTeamIntroductionEmail).not.toHaveBeenCalled();
   });
 });
