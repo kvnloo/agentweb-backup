@@ -115,9 +115,21 @@ describe('emma_get_session on a long session, as an outside agent receives it', 
     const answer = await read({ sessionId: 'sess-9', messages: [...history(5), huge], isGenerating: false });
 
     expect(answer.isGenerating).toBe(false);
-    expect(answer.messages).toHaveLength(1);
-    expect(answer.messages[0].content).toBe('the final reply');
-    expect(answer.omittedEarlierMessages).toBe(5);
+    expect(answer.messages).toHaveLength(6);
+    expect(answer.messages[5]).toEqual({ role: 'assistant', content: 'the final reply', timestamp: 't', detailsOmitted: true });
+    expect(answer.messages.slice(0, 5)).toEqual(history(5));
+    expect(answer).not.toHaveProperty('omittedEarlierMessages');
+  });
+
+  it('keeps the text of a heavy reply behind a newer message, and everything older', async () => {
+    const question = { role: 'user', content: 'invite the traders', timestamp: 't1' };
+    const reply = { role: 'assistant', content: 'invited 12 of 20', timestamp: 't2', metadata: { rows: Array.from({ length: 1200 }, (_, i) => ({ a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i })) } };
+    const followUp = { role: 'user', content: 'and the rest?', timestamp: 't3' };
+    const answer = await read({ sessionId: 'sess-9', messages: [question, reply, followUp], isGenerating: true });
+
+    expect(answer.isGenerating).toBe(true);
+    expect(answer.messages).toEqual([question, { role: 'assistant', content: 'invited 12 of 20', timestamp: 't2', detailsOmitted: true }, followUp]);
+    expect(answer).not.toHaveProperty('omittedEarlierMessages');
   });
 
   it('gives in-process callers the whole session', async () => {
