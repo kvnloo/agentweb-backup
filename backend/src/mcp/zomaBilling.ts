@@ -369,7 +369,7 @@ export async function createZomaTrialCheckoutLink(userId: string, deps: ZomaBill
   const missing = missingZomaBillingConfig(cfg);
   if (missing.length) throw new Error(`Zoma billing is enabled but not configured: ${missing.join(', ')}`);
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const customerId = (await deps.findCustomerId(userId)) ?? (await deps.createCustomer(userId));
   // A second open session would let one user buy two plans (two $1 charges, two metered subscriptions).
   const reusable = await deps.findOpenCheckoutSession(customerId, 60 * 60 * 1000);

@@ -122,7 +122,7 @@ function page(res: Response, status: number, title: string, body: string, formAc
 
 function codeForm(message?: string) {
   return (
-    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your AgentWeb account.</p>') +
+    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your account.</p>') +
     `<form method="get" action="activate"><input class="code" name="user_code" placeholder="XXXX-XXXX" autocomplete="off" autofocus required><button type="submit">Continue</button></form>`
   );
 }

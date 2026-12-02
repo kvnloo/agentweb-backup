@@ -103,9 +103,9 @@ export type AdPlatform = 'meta' | 'google_ads' | 'linkedin_ads' | 'x_ads';
 const PLATFORM_LABEL: Record<AdPlatform, string> = { meta: 'Meta ads', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
 const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: '#1877f2', google_ads: '#34a853', linkedin_ads: '#0a66c2', x_ads: '#000000' };
 const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
-/** Where a connection that could not be read gets fixed. LinkedIn may be connected outside Zoma (in AgentWeb). */
-const reconnectAdvice = (platform: AdPlatform) =>
-  platform === 'linkedin_ads' ? 'It may need to be reconnected in AgentWeb.' : 'It may need to be reconnected: ask your agent to run zoma_status.';
+/** Where a connection that could not be read gets fixed. ENG-3234: always Zoma's own words, whichever app connected it. */
+const reconnectAdvice = (_platform: AdPlatform) =>
+  'It may need to be reconnected: ask your agent to run zoma_status.';
 /** A connected ad platform whose numbers this email does not report yet: say so, never "nothing is connected". */
 const notReportedLine = (platform: AdPlatform) => `Your ${PLATFORM_LABEL[platform]} account is connected. Its numbers are not in this weekly email yet.`;
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
