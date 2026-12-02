@@ -3430,10 +3430,8 @@ async function getLinkedInAdsCredentials(
  */
 function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult) {
   if (result.success || !result.errorType) return null;
-  // A refusal made before writing is by design and names its remedy, so it must not count toward the
-  // tool's repeated-failure breaker, which would then block the corrected call.
-  const byDesign = result.errorType === 'invalid_update' ? { blocked: true, reason: result.errorType } : {};
-  return { success: false, ...byDesign, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+  const refused = result.refusedBeforeWrite ? { refusedBeforeWrite: true } : {};
+  return { success: false, ...refused, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
 }
 
 /**

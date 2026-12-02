@@ -19,6 +19,8 @@ export interface LinkedInAdsApiResult {
   errorType?: 'unsupported_field' | 'read_back_failed' | 'invalid_update';
   /** With `unsupported_field`, the LinkedIn field paths that did not land; with `invalid_update`, the params at fault. */
   fields?: string[];
+  /** The call was turned down before anything was written, so a corrected call is expected (see toolResultError). */
+  refusedBeforeWrite?: true;
 }
 
 /**
@@ -281,6 +283,7 @@ export function linkedInUpdateNotSent(reason: string, fields: string[]): LinkedI
   return {
     success: false,
     errorType: 'invalid_update',
+    refusedBeforeWrite: true,
     fields,
     error: `invalid_update: ${reason} Nothing was sent to LinkedIn and nothing changed; do not report it as done.`,
   };
@@ -331,8 +334,9 @@ function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: 
   const start = eitherSpelling(nested.start, 'runSchedule.start', params.run_schedule_start, 'run_schedule_start', true);
   const end = eitherSpelling(nested.end, 'runSchedule.end', params.run_schedule_end, 'run_schedule_end', true);
   for (const [name, value] of [['run schedule start', start], ['run schedule end', end]] as const) {
-    if (isGiven(value) && !/^[1-9]\d*$/.test(String(value))) {
-      throw new LinkedInUpdateRefusal(`The ${name} must be a time in epoch milliseconds.`, ['runSchedule']);
+    // Thirteen digits: a time in epoch seconds would otherwise be sent as a date in January 1970.
+    if (isGiven(value) && !/^[1-9]\d{12}$/.test(String(value))) {
+      throw new LinkedInUpdateRefusal(`The ${name} must be a time in epoch milliseconds (13 digits).`, ['runSchedule']);
     }
   }
   return { ...(isGiven(start) ? { start } : {}), ...(isGiven(end) ? { end } : {}) };
@@ -348,7 +352,8 @@ function readTargeting(params: Record<string, any>): unknown {
   if (rebuilt.length > 0) {
     throw new LinkedInUpdateRefusal(
       'This tool cannot change the targeting of an existing ad set. If you are changing something else, leave the targeting params out; '
-      + 'otherwise tell the user to change targeting in LinkedIn Campaign Manager. Do not create a replacement ad set unless they ask for one.',
+      + 'otherwise tell the user to change targeting in LinkedIn Campaign Manager, which allows it (do not say LinkedIn forbids it). '
+      + 'Do not create a replacement ad set unless they ask for one.',
       rebuilt,
     );
   }
