@@ -41,6 +41,14 @@ describe('ENG-2060 work-plan lifecycle probe', () => {
     }]);
   });
 
+  it('fails an answer whose turn was still running when the wait ended, though the answer is saved', async () => {
+    const { callTool } = fakeTools({
+      emma_answer_work_plan_input: [{ content: 'still working', stillBuilding: true, waitTimedOut: true, sessionId: 's-1' }],
+    });
+    const ev = await runWorkPlanLifecycleProbe(callTool, base);
+    expect(ev).toMatchObject({ ok: false, failedStep: 'answer' });
+  });
+
   it('never launches when the fixture is absent', async () => {
     const { callTool, calls } = fakeTools({ list_predefined_work_plans: [[{ id: 'cust-1', title: 'Customer plan' }]] });
     const ev = await runWorkPlanLifecycleProbe(callTool, base);
