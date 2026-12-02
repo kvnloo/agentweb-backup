@@ -180,6 +180,15 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
     let meta_page_count: number | undefined;
     let meta_page_health_error: string | undefined;
     if (flow === 'marketing') {
+        // Diagnostics: which Facebook profile authorized this connect (best-effort, never blocks).
+        try {
+            const apiVersion = process.env.META_API_VERSION || 'v25.0';
+            const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`);
+            const me: any = await meRes.json();
+            console.log(`[Meta Finalize] facebook_user_id=${me?.id ?? 'unknown'} for user ${userId}${me?.error ? ` (error: ${me.error.message})` : ''}`);
+        } catch (err: any) {
+            console.warn(`[Meta Finalize] Could not read Facebook user ID: ${err?.message ?? err}`);
+        }
         try {
             const health = await metaService.checkOAuthConnectionHealth(access_token, flowCfg.scopes);
             granted_scopes = health.grantedPermissions.length > 0 ? health.grantedPermissions : granted_scopes;
