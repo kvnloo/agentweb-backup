@@ -70,7 +70,8 @@ describe('LinkedIn Ads Emma Tools', () => {
                 entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '123',
                 dailyBudget: { amount: '25' }, params: { campaign_id: '9', status: 'PAUSED' },
             });
-            expect(result).toMatchObject({ success: false, blocked: true, errorType: 'invalid_update', fields: ['dailyBudget'] });
+            expect(result).toMatchObject({ success: false, refusedBeforeWrite: true, errorType: 'invalid_update', fields: ['dailyBudget'] });
+            expect(result.blocked).toBeUndefined();
             expect(adsApisImpl.callLinkedInMarketingApi).not.toHaveBeenCalled();
         });
 
@@ -78,9 +79,11 @@ describe('LinkedIn Ads Emma Tools', () => {
             const update = { entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '123', params: { campaign_id: '9', status: 'PAUSED' } };
             await run({ ...update, campaign_id: '9' });
             expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(1);
+            await run({ ...update, campaign_id: '9', params: { campaign_id: 'urn:li:sponsoredCampaign:9', status: 'PAUSED' } });
+            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(2);
             const result: any = await run({ ...update, campaign_id: '8' });
             expect(result).toMatchObject({ success: false, fields: ['campaign_id'] });
-            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(1);
+            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(2);
         });
     });
 

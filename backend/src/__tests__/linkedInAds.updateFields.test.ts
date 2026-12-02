@@ -130,6 +130,7 @@ describe('updateCampaign refuses what it cannot send, before calling LinkedIn', 
     ['a schedule end without a start', { status: 'PAUSED', run_schedule_end: 1800000000000 }, 'start'],
     ['two different starts', { runSchedule: { start: 1 }, run_schedule_start: 2 }, 'two different values'],
     ['a date written as text', { run_schedule_start: '2027-01-01T00:00:00Z' }, 'epoch milliseconds'],
+    ['a time in epoch seconds', { run_schedule_start: 1800000000 }, 'epoch milliseconds'],
     ['new inclusions for an existing ad set', { status: 'PAUSED', targeting_include: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot change the targeting'],
     ['new exclusions for an existing ad set', { targeting_exclude: [{ facet_urn: 'f', values: ['v'] }] }, 'cannot change the targeting'],
     ['an empty exclusion list, which would read as removing them', { status: 'PAUSED', targeting_exclude: [] }, 'cannot change the targeting'],
@@ -155,9 +156,9 @@ describe('updateCampaignGroup', () => {
   it('sends a total budget object and a new schedule', async () => {
     applyingLinkedIn();
     const result = await svc.updateCampaignGroup(TOKEN, ACCT, '77', {
-      campaign_group_id: '77', totalBudget: { amount: '500.00', currencyCode: 'USD' }, runSchedule: { start: 1, end: 2 },
+      campaign_group_id: '77', totalBudget: { amount: '500.00', currencyCode: 'USD' }, runSchedule: { start: 1800000000000, end: 1800000000002 },
     });
-    expect(sent()).toEqual({ totalBudget: { amount: '500.00', currencyCode: 'USD' }, runSchedule: { start: 1, end: 2 } });
+    expect(sent()).toEqual({ totalBudget: { amount: '500.00', currencyCode: 'USD' }, runSchedule: { start: 1800000000000, end: 1800000000002 } });
     expect(result.success).toBe(true);
   });
 
