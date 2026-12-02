@@ -35,11 +35,13 @@ jest.mock('../services/connectedAccountsDb', () => ({
 import { AgentModeService } from '../services/agentModeService';
 
 let stored: Record<string, any>;
+/** An epoch-millisecond time, offset from a fixed moment. */
+const at = (offset: number) => 1_800_000_000_000 + offset;
 const methods = () => mockAxiosFn.mock.calls.map((c) => c[0].method);
 const posted = () => mockAxiosFn.mock.calls.map((c) => c[0]).find((c) => c.method === 'POST')?.data.patch.$set;
 
 beforeEach(() => {
-  stored = { runSchedule: { start: 1000, end: 5000 } };
+  stored = { runSchedule: { start: at(1000), end: at(5000) } };
   mockAxiosFn.mockReset();
   mockAxiosFn.mockImplementation(async (config: any) => {
     if (config.method === 'POST') {
@@ -58,36 +60,36 @@ const ENTITIES = [['CAMPAIGN_GROUP', 'campaign_group_id'], ['CAMPAIGN', 'campaig
 
 describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is not changing', (entity, idKey) => {
   it('a new start keeps the end', async () => {
-    const res = await call(entity, { [idKey]: '7', runSchedule: { start: 2000 } });
-    expect(posted()).toEqual({ runSchedule: { start: 2000, end: 5000 } });
+    const res = await call(entity, { [idKey]: '7', runSchedule: { start: at(2000) } });
+    expect(posted()).toEqual({ runSchedule: { start: at(2000), end: at(5000) } });
     expect(res.success).not.toBe(false);
   });
 
   it('a new end keeps the start', async () => {
-    const res = await call(entity, { [idKey]: '7', run_schedule_end: 9000 });
-    expect(posted()).toEqual({ runSchedule: { start: 1000, end: 9000 } });
+    const res = await call(entity, { [idKey]: '7', run_schedule_end: at(9000) });
+    expect(posted()).toEqual({ runSchedule: { start: at(1000), end: at(9000) } });
     expect(res.success).not.toBe(false);
   });
 
   it('both halves given are sent without reading first', async () => {
-    await call(entity, { [idKey]: '7', runSchedule: { start: 2000, end: 3000 } });
+    await call(entity, { [idKey]: '7', runSchedule: { start: at(2000), end: at(3000) } });
     expect(methods()[0]).toBe('POST');
   });
 
   it('a start after the stored end sends nothing', async () => {
-    const res = await call(entity, { [idKey]: '7', run_schedule_start: 6000 });
+    const res = await call(entity, { [idKey]: '7', run_schedule_start: at(6000) });
     expect(res).toMatchObject({ success: false, errorType: 'invalid_update' });
     expect(methods()).toEqual(['GET']);
   });
 
   it('an answer with no schedule in it sends nothing', async () => {
     stored = {};
-    await expect(call(entity, { [idKey]: '7', run_schedule_start: 2000 })).rejects.toThrow('Nothing was sent');
+    await expect(call(entity, { [idKey]: '7', run_schedule_start: at(2000) })).rejects.toThrow('Nothing was sent');
     expect(methods()).toEqual(['GET']);
   });
 
   it('a null half is refused as a null, without reading', async () => {
-    const res = await call(entity, { [idKey]: '7', runSchedule: { start: 6000, end: null } });
+    const res = await call(entity, { [idKey]: '7', runSchedule: { start: at(6000), end: null } });
     expect(res.error).toContain('null cannot remove');
     expect(mockAxiosFn).not.toHaveBeenCalled();
   });
@@ -103,7 +105,7 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
 
   it('a schedule that cannot be read sends nothing', async () => {
     mockAxiosFn.mockRejectedValue(new Error('LinkedIn is down'));
-    await expect(call(entity, { [idKey]: '7', run_schedule_start: 2000 })).rejects.toThrow('Nothing was sent');
+    await expect(call(entity, { [idKey]: '7', run_schedule_start: at(2000) })).rejects.toThrow('Nothing was sent');
     expect(methods()).toEqual(['GET']);
   });
 });
@@ -111,8 +113,9 @@ describe.each(ENTITIES)('%s UPDATE keeps the half of the run schedule that is no
 describe('CREATIVE UPDATE', () => {
   it('refuses anything besides the status, which would otherwise be dropped', async () => {
     const res = await call('CREATIVE', { creative_id: '1', status: 'PAUSED', headline: 'new' });
-    // blocked: a refusal by design, so repeats do not lock the tool for the rest of the run.
-    expect(res).toMatchObject({ success: false, blocked: true, reason: 'invalid_update', errorType: 'invalid_update', fields: ['headline'] });
+    expect(res).toMatchObject({ success: false, refusedBeforeWrite: true, errorType: 'invalid_update', fields: ['headline'] });
+    // `blocked` is what the portal shows as a refused launch.
+    expect(res.blocked).toBeUndefined();
     expect(mockAxiosFn).not.toHaveBeenCalled();
   });
 });
