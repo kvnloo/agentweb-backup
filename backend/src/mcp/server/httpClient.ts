@@ -9,6 +9,7 @@ import { getJwtSecret } from '../../config/jwt';
 import { Agent, setGlobalDispatcher } from 'undici';
 import { SCHEDULED_SESSION_HEADER } from '../../utils/scheduledPublishConsentGuard';
 import { normalizeRestrictionClaim, type RestrictionProfileId } from '../../services/toolRestrictionProfiles';
+import { SelfCallTimeoutError } from './selfCallTimeoutError';
 
 // Extend Node's built-in fetch timeouts. The default undici headersTimeout (300s)
 // is too short for MCP tools that call slow endpoints (e.g. generate_landing_page
@@ -150,7 +151,9 @@ async function fetchSelfCallWithRetry(url: string, fetchOptions: RequestInit, me
 
       if (!isTransientNetworkError(error) || attempt >= maxAttempts) {
         console.error(`[MCP self-call ${correlationId}] ${method} ${path} failed after ${attempt} attempt(s): ${detail}`);
-        throw new Error(`MCP self-call ${method} ${path} failed after ${attempt} attempt(s) [correlationId=${correlationId}]: ${detail}`);
+        const message = `MCP self-call ${method} ${path} failed after ${attempt} attempt(s) [correlationId=${correlationId}]: ${detail}`;
+        // Our own wait ended (the only abort on this signal): the route may still be running.
+        throw fetchOptions.signal?.aborted ? new SelfCallTimeoutError(message) : new Error(message);
       }
 
       const backoffMs = SELF_CALL_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
