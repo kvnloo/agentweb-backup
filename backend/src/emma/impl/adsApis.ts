@@ -3426,15 +3426,67 @@ async function getLinkedInAdsCredentials(
 /**
  * ENG-3064: a LinkedIn update that was accepted but did not read back is returned to the tool
  * as a typed failure (same shape as the Google path), never thrown into a generic error and
- * never relayed as success.
+ * never relayed as success. The same applies to an update refused before it was sent.
  */
 function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult) {
   if (result.success || !result.errorType) return null;
-  return { success: false, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+  const refused = result.refusedBeforeWrite ? { refusedBeforeWrite: true } : {};
+  return { success: false, ...refused, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+}
+
+/**
+ * LinkedIn replaces a whole run schedule on update, so sending one half would remove the other: a new
+ * start alone would drop the end date and let the ads run on. The half not being changed is read from
+ * LinkedIn and sent along.
+ */
+async function withWholeSchedule(
+  params: Record<string, any>,
+  readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
+): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
+  const halves = [params.runSchedule?.start, params.run_schedule_start, params.runSchedule?.end, params.run_schedule_end];
+  if (halves.includes(null)) return { params }; // the update itself refuses a null
+  const start = params.runSchedule?.start ?? params.run_schedule_start;
+  const end = params.runSchedule?.end ?? params.run_schedule_end;
+  if ((start === undefined) === (end === undefined)) return { params };
+  const read = await readCurrent();
+  if (!read.success || read.data?.runSchedule?.start === undefined) {
+    // A real failure, unlike a refusal: thrown so that repeats count.
+    throw new Error(`The current run schedule could not be read (${read.error || 'no schedule in the answer'}), so changing half of it is not safe. Nothing was sent to LinkedIn.`);
+  }
+  const current = read.data.runSchedule;
+  const newStart = start ?? current.start;
+  const newEnd = end ?? current.end;
+  // Order is judged only between well-formed times; the update itself refuses any other, naming the real fault.
+  if (linkedInAdsService.isEpochMillis(newStart) && linkedInAdsService.isEpochMillis(newEnd) && Number(newEnd) <= Number(newStart)) {
+    return { notSent: linkedInAdsService.linkedInUpdateNotSent(
+      `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and a later run_schedule_end (an end date cannot be removed here).`, ['runSchedule']) };
+  }
+  return { params: {
+    ...params,
+    ...(start === undefined && newStart !== undefined ? { run_schedule_start: newStart } : {}),
+    ...(end === undefined && newEnd !== undefined ? { run_schedule_end: newEnd } : {}),
+  } };
+}
+
+/** `params.account_id` naming the account already being written to changes nothing, so it is left out. */
+function withoutOwnAccountId(params: Record<string, any>, accountId: string): Record<string, any> {
+  const id = (value: unknown) => String(value).split(':').pop();
+  if (params.account_id === undefined || id(params.account_id) !== id(accountId)) return params;
+  const { account_id: _same, ...rest } = params;
+  return rest;
 }
 
 /** The largest file call_linkedin_marketing_api downloads to upload to LinkedIn (LinkedIn's own limits are at or above these). */
 export const LINKEDIN_UPLOAD_MAX_BYTES = { image: 20 * 1024 * 1024, document: 100 * 1024 * 1024, video: 200 * 1024 * 1024 } as const;
+
+/**
+ * ENG-3223: an unsupported entity/action pair is a model-input mistake (e.g. "GET" for INMAIL), not a
+ * handler crash. Return a structured error naming the valid actions so the model can self-correct,
+ * mirroring the adsCrmApis convention, instead of throwing (which the failure cluster scores as a bug).
+ */
+export function unknownLinkedInAction(entity: string, action: string, valid: string[]) {
+  return { success: false, error: `Unknown action "${action}" for ${entity}. Valid: ${valid.join(', ')}.` };
+}
 
 export async function callLinkedInMarketingApi(
   userId: string,
@@ -3458,7 +3510,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to list ad accounts');
         return { success: true, adAccounts: result.data?.elements || [], ...cut(result.data) };
       }
-      throw new Error(`Unknown action "${action}" for AD_ACCOUNT`);
+      return unknownLinkedInAction('AD_ACCOUNT', action, ['LIST']);
     }
 
     case 'CAMPAIGN_GROUP': {
@@ -3474,13 +3526,16 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_group_id) throw new Error('UPDATE requires campaign_group_id');
-        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, params);
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
+          () => linkedInAdsService.getCampaignGroup(accessToken, accountId, params.campaign_group_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign group');
         return { success: true, message: 'Campaign group updated', result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CAMPAIGN_GROUP`);
+      return unknownLinkedInAction('CAMPAIGN_GROUP', action, ['LIST', 'CREATE', 'UPDATE']);
     }
 
     case 'CAMPAIGN': {
@@ -3496,13 +3551,16 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_id) throw new Error('UPDATE requires campaign_id');
-        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, params);
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
+          () => linkedInAdsService.getCampaign(accessToken, accountId, params.campaign_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign');
         return { success: true, message: 'Campaign updated', result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CAMPAIGN`);
+      return unknownLinkedInAction('CAMPAIGN', action, ['LIST', 'CREATE', 'UPDATE']);
     }
 
     case 'CREATIVE': {
@@ -3575,6 +3633,13 @@ export async function callLinkedInMarketingApi(
       if (action === 'UPDATE') {
         // ENG-2575: status change only (pause / resume / archive).
         if (!params.creative_id) throw new Error('CREATIVE UPDATE requires params.creative_id');
+        // Anything besides the status would be dropped while the call reported success.
+        const unsendable = Object.keys(withoutOwnAccountId(params, accountId)).filter((key) => params[key] !== undefined
+          && !['creative_id', 'campaign_id', 'status'].includes(key));
+        if (unsendable.length > 0) {
+          return linkedInReadBackFailure(linkedInAdsService.linkedInUpdateNotSent(
+            `CREATIVE UPDATE only changes status; it cannot take: ${unsendable.join(', ')}.`, unsendable));
+        }
         const allowed = linkedInAdsService.CREATIVE_INTENDED_STATUSES as readonly string[];
         const status = typeof params.status === 'string' ? params.status.trim().toUpperCase() : '';
         if (!allowed.includes(status)) {
@@ -3586,7 +3651,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to update creative');
         return { success: true, message: `Ad status set to ${status}`, result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for CREATIVE`);
+      return unknownLinkedInAction('CREATIVE', action, ['LIST', 'CREATE', 'CREATE_INLINE', 'CREATE_DYNAMIC', 'RETAG_UTM', 'UPDATE']);
     }
 
     case 'POST': {
@@ -3608,7 +3673,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to get post');
         return { success: true, post: result.data };
       }
-      throw new Error(`Unknown action "${action}" for POST`);
+      return unknownLinkedInAction('POST', action, ['CREATE', 'GET']);
     }
 
     case 'TARGETING': {
@@ -3634,7 +3699,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw linkedInReadError(result, 'Failed to estimate audience reach');
         return { success: true, audienceCount: result.data };
       }
-      throw new Error(`Unknown action "${action}" for TARGETING`);
+      return unknownLinkedInAction('TARGETING', action, ['LIST_FACETS', 'SEARCH', 'ESTIMATE_REACH']);
     }
 
     case 'MEDIA': {
@@ -3749,7 +3814,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to finalize video upload');
         return { success: true, result: result.data };
       }
-      throw new Error(`Unknown action "${action}" for MEDIA`);
+      return unknownLinkedInAction('MEDIA', action, ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'UPLOAD_DOCUMENT', 'INIT_IMAGE_UPLOAD', 'INIT_VIDEO_UPLOAD', 'FINALIZE_VIDEO']);
     }
 
     case 'INMAIL': {
@@ -3769,7 +3834,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to send test InMail');
         return { success: true, message: 'Test InMail sent successfully', data: result.data };
       }
-      throw new Error(`Unknown action "${action}" for INMAIL`);
+      return unknownLinkedInAction('INMAIL', action, ['CREATE_CONTENT', 'SEND_TEST']);
     }
 
     case 'CONVERSATION_AD': {
@@ -3795,7 +3860,7 @@ export async function callLinkedInMarketingApi(
         if (!result.success) throw new Error(result.error || 'Failed to set first content');
         return { success: true, message: 'First message node set. Conversation ad is ready. Create a CREATIVE with inmail_content_urn = conversation_ad_urn.' };
       }
-      throw new Error(`Unknown action "${action}" for CONVERSATION_AD`);
+      return unknownLinkedInAction('CONVERSATION_AD', action, ['CREATE', 'CREATE_CONTENT', 'SET_FIRST_CONTENT']);
     }
 
     default:

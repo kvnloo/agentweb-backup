@@ -217,13 +217,31 @@ export interface MuxResult {
   error?: string;
 }
 
+/** Largest video and audio file a mux downloads, and the total time allowed for each download (ENG-2840; there were no limits). */
+export const MUX_VIDEO_MAX_BYTES = 200 * 1024 * 1024;
+export const MUX_AUDIO_MAX_BYTES = 50 * 1024 * 1024;
+const MUX_DOWNLOAD_TIMEOUT_MS = 120_000;
+
 /**
- * Download a file from an S3 URL to a temp path.
+ * Download a caller-given file to a temp path. The URL comes from the agent's arguments, so it goes through the SSRF-guarded fetch
+ * (public addresses only, every redirect checked) with a byte cap and a total time limit; a refused URL gets one generic message.
  */
-async function downloadToTemp(url: string, ext: string): Promise<string> {
-  const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 120000 });
+async function downloadToTemp(url: string, ext: string, maxBytes: number, userId: string): Promise<string> {
+  const { fetchCallerUrlBuffer, CallerUrlTooLargeError } = await import('../utils/callerUrlFetch');
+  let buffer: Buffer;
+  try {
+    ({ buffer } = await fetchCallerUrlBuffer(url, {
+      tool: 'mux_video_with_audio',
+      userId,
+      maxBytes,
+      timeoutMs: MUX_DOWNLOAD_TIMEOUT_MS,
+    }));
+  } catch (error) {
+    if (error instanceof CallerUrlTooLargeError) throw new Error(`a file is larger than ${maxBytes / (1024 * 1024)} MB, the most a mux accepts`);
+    throw error;
+  }
   const tmpPath = path.join(os.tmpdir(), `remotion-mux-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
-  fs.writeFileSync(tmpPath, Buffer.from(response.data as ArrayBuffer));
+  fs.writeFileSync(tmpPath, buffer);
   return tmpPath;
 }
 
@@ -248,10 +266,15 @@ export async function muxVideoWithAudio(
     }
 
     console.log(`VoiceoverService: Downloading video and audio for mux...`);
-    [videoPath, audioPath] = await Promise.all([
-      downloadToTemp(videoUrl, '.mp4'),
-      downloadToTemp(audioUrl, '.mp3'),
+    // Both downloads are awaited before either failure is raised, so a file already written to /tmp is always recorded and removed below.
+    const [videoDownload, audioDownload] = await Promise.allSettled([
+      downloadToTemp(videoUrl, '.mp4', MUX_VIDEO_MAX_BYTES, userId),
+      downloadToTemp(audioUrl, '.mp3', MUX_AUDIO_MAX_BYTES, userId),
     ]);
+    if (videoDownload.status === 'fulfilled') videoPath = videoDownload.value;
+    if (audioDownload.status === 'fulfilled') audioPath = audioDownload.value;
+    if (videoDownload.status === 'rejected') throw videoDownload.reason;
+    if (audioDownload.status === 'rejected') throw audioDownload.reason;
 
     outputPath = path.join(os.tmpdir(), `muxed-${Date.now()}.mp4`);
 
