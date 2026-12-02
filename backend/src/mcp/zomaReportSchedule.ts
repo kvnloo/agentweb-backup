@@ -684,7 +684,7 @@ export const defaultMeasurementRunnerDeps: MeasurementRunnerDeps = {
   },
   async sendEmail(to, subject, text, html, headers) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html, undefined, headers);
+    return emailService.sendZomaEmail(to, subject, text, html, headers);
   },
   backendUrl: getBackendUrl,
   secret: () => getJwtSecret(),

@@ -831,13 +831,18 @@ export const forgotPassword = async (req: Request, res: Response) => {
     });
 
     // Send reset email. ENG-3234: a Zoma account gets a Zoma-branded email and reset page.
+    const zoma = (user as { signupProduct?: unknown }).signupProduct === 'zoma';
     const resetEmail = buildPasswordResetEmail({
       frontendUrl: process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174',
       resetToken,
-      brand: (user as { signupProduct?: unknown }).signupProduct === 'zoma' ? 'zoma' : 'agentweb',
+      brand: zoma ? 'zoma' : 'agentweb',
     });
 
-    await emailService.sendEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    if (zoma) {
+      await emailService.sendZomaEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    } else {
+      await emailService.sendEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    }
 
     res.json({ 
       message: "If an account with that email exists, we've sent a password reset link." 

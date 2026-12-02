@@ -70,6 +70,8 @@ dotenv.config();
 // through resendService; this is the default system sender for emails that
 // don't carry a customer-configured sender.
 const SYSTEM_FROM = `${RESEND_SYSTEM_NAME} <${RESEND_SYSTEM_EMAIL}>`;
+// ENG-3234: Zoma emails come from "Zoma", never "AgentWeb". Same address, so delivery is unchanged.
+export const ZOMA_FROM = `Zoma <${RESEND_SYSTEM_EMAIL}>`;
 const SUPPORT_REPLY_TO = 'support@agentweb.pro';
 
 /**
@@ -240,10 +242,10 @@ export const emailService = {
    * that records delivery (ENG-1552) can tell a real send from a swallowed failure or
    * a non-prod suppression. `void` only ever comes from a test stub; treat it as unknown.
    */
-  async sendEmail(to: string | string[], subject: string, text: string, html: string, cc?: string | string[], headers?: Record<string, string>): Promise<EmailSendOutcome | void> {
+  async sendEmail(to: string | string[], subject: string, text: string, html: string, cc?: string | string[], headers?: Record<string, string>, from: string = SYSTEM_FROM): Promise<EmailSendOutcome | void> {
     try {
       const result = await resendService.sendEmail({
-        from: SYSTEM_FROM,
+        from,
         to,
         cc,
         subject,
@@ -282,6 +284,11 @@ export const emailService = {
    * is on purpose: the old shape for best-effort UX notifications, this one
    * for audited, compliance-adjacent sends.
    */
+  /** ENG-3234: `sendEmail` with Zoma as the sender name, for every email a Zoma user receives. */
+  async sendZomaEmail(to: string | string[], subject: string, text: string, html: string, headers?: Record<string, string>): Promise<EmailSendOutcome | void> {
+    return emailService.sendEmail(to, subject, text, html, undefined, headers, ZOMA_FROM);
+  },
+
   async sendEmailStrict(
     to: string | string[],
     subject: string,

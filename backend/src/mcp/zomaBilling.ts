@@ -330,7 +330,7 @@ export const defaultZomaBillingDeps: ZomaBillingDeps = {
   },
   async sendEmail(to, subject, text, html) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html);
+    return emailService.sendZomaEmail(to, subject, text, html);
   },
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   async getAdsSummary(userId, range) {
