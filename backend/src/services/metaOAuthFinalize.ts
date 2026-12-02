@@ -183,7 +183,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
         // Diagnostics: which Facebook profile authorized this connect (best-effort, never blocks).
         try {
             const apiVersion = process.env.META_API_VERSION || 'v25.0';
-            const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`);
+            const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`, { signal: AbortSignal.timeout(5000) });
             const me: any = await meRes.json();
             console.log(`[Meta Finalize] facebook_user_id=${me?.id ?? 'unknown'} for user ${userId}${me?.error ? ` (error: ${me.error.message})` : ''}`);
         } catch (err: any) {
