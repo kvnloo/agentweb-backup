@@ -14,6 +14,29 @@ export function generateMetaOAuthState(userId: string, extra: Record<string, any
   return jwt.sign({ userId, ...extra, timestamp: Date.now(), nonce: crypto.randomBytes(16).toString('hex') }, getJwtSecret(), { expiresIn: '10m' });
 }
 
+/**
+ * ENG-3234: routing claims (`flow`, `zoma`) from a Meta OAuth state whose signature is valid but
+ * which may have EXPIRED. Routing only — it decides which product's callback page renders the
+ * result, so a Zoma user who returns after the 10-minute window lands on Zoma's own "link expired"
+ * page rather than the AgentWeb portal. Every consumer that acts on the state (portal /finalize,
+ * Zoma completeMetaConnect) still runs the full jwt.verify with expiry and rejects it. Unsigned or
+ * tampered states return null and route exactly as before.
+ */
+export function readMetaStateRoute(state: unknown): { flow?: MetaFlowType; zoma?: string } | null {
+  if (typeof state !== 'string' || !state) return null;
+  try {
+    const claims = jwt.verify(state, getJwtSecret(), { ignoreExpiration: true });
+    if (typeof claims !== 'object' || !claims) return null;
+    const { flow, zoma } = claims as { flow?: unknown; zoma?: unknown };
+    return {
+      ...(flow === 'marketing' || flow === 'instagram' ? { flow } : {}),
+      ...(typeof zoma === 'string' && zoma ? { zoma } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function buildOAuthUrl(params: { authorizationUrl: string; clientId: string; redirectUri: string; scopes: string[]; state: string; authType?: string }): string {
   const searchParams = new URLSearchParams({
     client_id: params.clientId,
