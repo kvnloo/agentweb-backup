@@ -263,7 +263,12 @@ const CAMPAIGN_UPDATE_PARAMS = [
   'totalBudget', 'total_budget_amount', 'total_budget_currency',
   'unitCost', 'unit_cost_amount', 'unit_cost_currency',
   'runSchedule', 'run_schedule_start', 'run_schedule_end',
-  'targeting_include', 'targeting_exclude', 'targeting_criteria', 'targetingCriteria',
+];
+
+/** Every name an update reads, for spotting a change written outside `params`. */
+export const LINKEDIN_UPDATE_PARAM_NAMES = [
+  ...new Set([...CAMPAIGN_GROUP_UPDATE_PARAMS, ...CAMPAIGN_UPDATE_PARAMS,
+    'creative_id', 'targeting_include', 'targeting_exclude', 'targeting_criteria', 'targetingCriteria']),
 ];
 
 class LinkedInUpdateRefusal extends Error {
@@ -287,8 +292,8 @@ export function linkedInUpdateNotSent(reason: string, fields: string[]): LinkedI
   };
 }
 
-function refuseUnknownKeys(object: Record<string, unknown>, allowed: string[], label: string): void {
-  const unknown = Object.keys(object).filter((key) => isGiven(object[key]) && !allowed.includes(key));
+function refuseUnknownKeys(object: Record<string, unknown>, allowed: string[], label: string, alsoAllowed: string[] = []): void {
+  const unknown = Object.keys(object).filter((key) => isGiven(object[key]) && !allowed.includes(key) && !alsoAllowed.includes(key));
   if (unknown.length === 0) return;
   throw new LinkedInUpdateRefusal(`${label} cannot take: ${unknown.join(', ')}. It takes: ${allowed.join(', ')}.`, unknown);
 }
@@ -310,7 +315,9 @@ function readNested(params: Record<string, any>, key: string, allowed: string[])
 }
 
 /** `<key>: { amount, currencyCode }` (as the tool definition shows) or the flat `<flat>_amount` / `<flat>_currency`. */
-function readMoney(params: Record<string, any>, key: string, flat: string): { amount: string; currencyCode: string } | undefined {
+function readMoney(
+  params: Record<string, any>, key: string, flat: string, opts: { zeroAllowed?: boolean } = {},
+): { amount: string; currencyCode: string } | undefined {
   const nested = readNested(params, key, ['amount', 'currencyCode']);
   const amount = eitherSpelling(nested.amount, `${key}.amount`, params[`${flat}_amount`], `${flat}_amount`, true);
   const currency = eitherSpelling(nested.currencyCode, `${key}.currencyCode`, params[`${flat}_currency`], `${flat}_currency`);
@@ -319,7 +326,7 @@ function readMoney(params: Record<string, any>, key: string, flat: string): { am
     return undefined;
   }
   const text = String(amount).trim();
-  if (!/^\d+(\.\d+)?$/.test(text) || Number(text) <= 0) {
+  if (!/^\d+(\.\d+)?$/.test(text) || (Number(text) === 0 && !opts.zeroAllowed)) {
     throw new LinkedInUpdateRefusal(`${key} amount must be a positive number such as "25.00".`, [key]);
   }
   return { amount: text, currencyCode: String(currency || 'USD') };
@@ -332,46 +339,21 @@ function readRunSchedule(params: Record<string, any>): { start?: unknown; end?: 
   return { ...(isGiven(start) ? { start } : {}), ...(isGiven(end) ? { end } : {}) };
 }
 
-const isTargetingClauseList = (value: unknown): value is Array<{ facet_urn: string; values: string[] }> =>
-  Array.isArray(value) && value.every((clause) =>
-    isPlainObject(clause)
-    && Object.keys(clause).every((key) => key === 'facet_urn' || key === 'values')
-    && typeof clause.facet_urn === 'string'
-    && Array.isArray(clause.values) && clause.values.length > 0);
-
-/** A targeting change replaces the ad set's whole targeting, so it is only built from a complete description. */
+/**
+ * Targeting of an existing ad set is not rebuilt here: an update replaces all of it, and a rebuilt
+ * object can silently widen or narrow a live audience. Those params are refused. A raw
+ * `targeting_criteria` object goes to LinkedIn exactly as given, as it always has.
+ */
 function readTargeting(params: Record<string, any>): unknown {
-  const flat = ['targeting_include', 'targeting_exclude'].filter((key) => isGiven(params[key]));
-  const raw = ['targeting_criteria', 'targetingCriteria'].filter((key) => isGiven(params[key]));
-  if (flat.length === 0 && raw.length === 0) return undefined;
-  if ((flat.length > 0 && raw.length > 0) || raw.length > 1) {
-    throw new LinkedInUpdateRefusal('Describe targeting one way, not both.', [...flat, ...raw]);
+  const rebuilt = ['targeting_include', 'targeting_exclude', 'targetingCriteria'].filter((key) => isGiven(params[key]));
+  if (rebuilt.length > 0) {
+    throw new LinkedInUpdateRefusal(
+      'The targeting of an existing ad set cannot be changed here (targeting_include and targeting_exclude work when creating one). '
+      + 'If you are changing something else, leave the targeting params out; otherwise tell the user to change targeting in LinkedIn Campaign Manager.',
+      rebuilt,
+    );
   }
-  if (flat.length > 0) {
-    const { targeting_include: include, targeting_exclude: exclude } = params;
-    if (!isTargetingClauseList(include) || include.length === 0) {
-      throw new LinkedInUpdateRefusal(
-        'A targeting change replaces all targeting: targeting_include must list every clause the ad set should keep, each as { facet_urn, values }.',
-        ['targeting_include'],
-      );
-    }
-    if (!isTargetingClauseList(exclude)) {
-      throw new LinkedInUpdateRefusal(
-        'A targeting change replaces exclusions too: targeting_exclude must list every exclusion the ad set should keep, each as { facet_urn, values }, or be [] for none.',
-        ['targeting_exclude'],
-      );
-    }
-    if (new Set(exclude.map((clause) => clause.facet_urn)).size !== exclude.length) {
-      throw new LinkedInUpdateRefusal('List each facet only once in targeting_exclude, with all its values.', ['targeting_exclude']);
-    }
-    return resolveTargetingCriteria(params);
-  }
-  const criteria = readNested(params, raw[0], ['include', 'exclude']);
-  if (!isGiven(criteria.include) && !isGiven(criteria.exclude)) {
-    throw new LinkedInUpdateRefusal(`${raw[0]} needs include or exclude.`, raw);
-  }
-  // Sent exactly as given: reshaping a raw object could lose part of it, and LinkedIn rejects what it cannot read.
-  return criteria;
+  return params.targeting_criteria;
 }
 
 function requireSomeChange(setFields: Record<string, any>, allowed: string[], label: string): Record<string, any> {
@@ -392,7 +374,8 @@ function campaignGroupUpdateFields(params: Record<string, any>): Record<string, 
 }
 
 function campaignUpdateFields(params: Record<string, any>): Record<string, any> {
-  refuseUnknownKeys(params, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE');
+  const targetingCriteria = readTargeting(params);
+  refuseUnknownKeys(params, CAMPAIGN_UPDATE_PARAMS, 'CAMPAIGN UPDATE', ['targeting_criteria']);
   const setFields: Record<string, any> = {};
   if (isGiven(params.status)) setFields.status = params.status;
   if (isGiven(params.name)) setFields.name = params.name;
@@ -400,10 +383,10 @@ function campaignUpdateFields(params: Record<string, any>): Record<string, any> 
   if (dailyBudget) setFields.dailyBudget = dailyBudget;
   const totalBudget = readMoney(params, 'totalBudget', 'total_budget');
   if (totalBudget) setFields.totalBudget = totalBudget;
-  const unitCost = readMoney(params, 'unitCost', 'unit_cost');
+  // LinkedIn takes a zero bid (automated bidding).
+  const unitCost = readMoney(params, 'unitCost', 'unit_cost', { zeroAllowed: true });
   if (unitCost) setFields.unitCost = unitCost;
-  const targetingCriteria = readTargeting(params);
-  if (targetingCriteria) setFields.targetingCriteria = targetingCriteria;
+  if (targetingCriteria !== undefined) setFields.targetingCriteria = targetingCriteria;
   // ENG-367: LinkedIn re-validates runSchedule.start on every UPDATE (even status-only ones), so a
   // DRAFT campaign whose start had elapsed can only be updated by passing a corrected start.
   const schedule = readRunSchedule(params);
