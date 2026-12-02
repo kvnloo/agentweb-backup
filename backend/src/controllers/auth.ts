@@ -346,7 +346,8 @@ export const register = async (req: Request, res: Response) => {
       createdAt: new Date().toISOString(),
     }).catch(() => {});
 
-    if (process.env.NODE_ENV !== "development") {
+    // ENG-3233: the introduction email is Emma's. A Zoma signup gets none.
+    if (process.env.NODE_ENV !== "development" && !zomaSignup) {
       emailService.sendTeamIntroductionEmail(email, finalDisplayName)
         .then(() => userDb.updateUser(userId, { introductionEmailSent: new Date().toISOString() }))
         .catch((err) => console.error("Failed to send team introduction email:", err));
@@ -659,7 +660,8 @@ export const googleCallback = async (
           subscriptionType: "Free",
         }).catch(() => {});
 
-        if (process.env.NODE_ENV !== "development") {
+        // ENG-3233: the introduction email is Emma's. A Zoma signup gets none.
+        if (process.env.NODE_ENV !== "development" && !zomaSignup) {
           emailService.sendTeamIntroductionEmail(email, finalDisplayName)
             .then(() => userDb.updateUser(user!.userId, { introductionEmailSent: new Date().toISOString() }))
             .catch((err) => console.error("Failed to send team introduction email:", err));

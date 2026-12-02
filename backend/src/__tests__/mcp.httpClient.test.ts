@@ -13,6 +13,7 @@ jest.mock('../services/db', () => ({
 }));
 
 import { generateSelfCallToken, mcpFetch, clearUserCache } from '../mcp/server/httpClient';
+import { SelfCallTimeoutError } from '../mcp/server/selfCallTimeoutError';
 import { userDb } from '../services/db';
 
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
@@ -69,6 +70,28 @@ describe('httpClient', () => {
       await expect(
         mcpFetch({ method: 'GET', path: '/api/test', context: { userId: 'nonexistent' } })
       ).rejects.toThrow('User not found: nonexistent');
+    });
+
+    it('names a wait that ran out as SelfCallTimeoutError, with the same message as before', async () => {
+      global.fetch = jest.fn((_url: string, init: any) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('This operation was aborted', 'AbortError')));
+      })) as any;
+
+      const error = await mcpFetch({
+        method: 'POST', path: '/api/agent-mode/generate', context: { userId: 'user-123' }, body: {}, timeoutMs: 20,
+      }).catch((e) => e);
+
+      expect(error).toBeInstanceOf(SelfCallTimeoutError);
+      expect(error.message).toMatch(/^MCP self-call POST \/api\/agent-mode\/generate failed after 1 attempt\(s\) .*This operation was aborted$/);
+    });
+
+    it('does not call a network failure a timed-out wait', async () => {
+      global.fetch = jest.fn().mockRejectedValue(new TypeError('fetch failed')) as any;
+
+      const error = await mcpFetch({ method: 'POST', path: '/api/agent-mode/generate', context: { userId: 'user-123' }, body: {} }).catch((e) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(SelfCallTimeoutError);
     });
 
     it('warns that a SERVER_RESTARTING turn may have saved the message before retrying', async () => {
