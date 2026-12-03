@@ -494,3 +494,19 @@ describe('a lapsed list given another account, or none', () => {
     expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('carol-acc')]);
   });
 });
+
+describe('a manual message never borrows a site-wide account', () => {
+  it.each([['a list with no account', 'nils-list', null], ['a list whose account has lapsed', 'nils-stale', 'victim-acc']])(
+    'on %s, a sender with no account of their own is told to connect one', async (_label, listId, assigned) => {
+      addUser('nils', []);
+      addList(listId as string, 'nils', assigned as string | null);
+      provider.firstDegree = true;
+
+      const res = await message('nils', listId as string);
+
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/No LinkedIn account connected/);
+      expect(sentAnything()).toEqual([]);
+      expect(requestsNaming('pool-acc')).toEqual([]);
+    });
+});

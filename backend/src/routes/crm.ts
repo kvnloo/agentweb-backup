@@ -5333,10 +5333,11 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
     }
 
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
-    // Use the caller-specified account (user's configured default) if provided, otherwise auto-resolve
+    // Use the caller-specified account (user's configured default) if provided, otherwise the user's OWN
+    // account. As for invitations, a message somebody types never borrows the site-wide shared pool.
     const accountId = (requestedAccountId && typeof requestedAccountId === 'string')
       ? requestedAccountId
-      : await linkedInOutreachService.resolveAccountId(userId);
+      : await linkedInOutreachService.resolveUserOwnedAccountId(userId);
     if (!accountId) {
       return res.status(400).json({ message: 'No LinkedIn account connected. Connect LinkedIn outreach in Settings first.' });
     }
