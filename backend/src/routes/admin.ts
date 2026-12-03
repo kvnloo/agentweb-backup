@@ -16,7 +16,7 @@ import { isValidUnipileAccountId } from "../utils/unipileIds";
 import { deleteAccountById, createAccount } from "../services/connectedAccountsDb";
 import { sanitizeUserForResponse } from "../utils/accountSecretRedaction";
 import { waitlistDb, WaitlistCapacityCounterError } from "../services/waitlistDb";
-import { applyZomaWaitlistDecision } from "../services/zomaAdmission";
+import { applyZomaWaitlistDecision, isZomaWaitlistApplicant } from "../services/zomaAdmission";
 import { emailService } from "../services/emailService";
 import { resendService } from "../services/resendService";
 import { sendGTMPlanUpdateNotifications, sendPhaseStatusReport, sendPlanStatusReport } from "../services/gtmPlanNotificationService";
@@ -2184,8 +2184,9 @@ router.put("/waitlist/:email/status", async (req, res) => {
     }
 
     // ENG-2881: under the Zoma gate, Invite/Reject is the admission decision (seat reserved first).
+    const priorEntry = await waitlistDb.getByEmail(email);
     const refusal = await applyZomaWaitlistDecision(
-      await waitlistDb.getByEmail(email), email, status, (req as any).user?.userId,
+      priorEntry, email, status, (req as any).user?.userId,
     );
     if (refusal) return res.status(refusal.statusCode).json(refusal.body);
 
@@ -2210,6 +2211,8 @@ router.put("/waitlist/:email/status", async (req, res) => {
             syncUserUpdateToLeadList(existingUser.email, { roles: updatedRoles });
           }
           await emailService.sendWelcomeEmail(email); // No password = upgrade email
+        } else if (isZomaWaitlistApplicant(priorEntry)) {
+          await emailService.sendZomaInvitation(email); // ENG-3234: Zoma applicant
         } else {
           await emailService.sendInvitation(email);
         }
@@ -2376,6 +2379,8 @@ router.post("/waitlist/resend-invitation", async (req, res) => {
           await userDb.updateUser(existingUser.userId, { roles: updatedRoles });
         }
         await emailService.sendWelcomeEmail(email); // No password = upgrade email
+      } else if (isZomaWaitlistApplicant(entry)) {
+        await emailService.sendZomaInvitation(email); // ENG-3234: Zoma applicant
       } else {
         await emailService.sendInvitation(email);
       }
