@@ -499,11 +499,14 @@ router.post('/publish-blog-article', async (req: Request, res: Response) => {
     const publishContext = status === 'published' ? publishRevalidationForForwardedRun(req, 'publish_blog_article') : undefined;
     const withdrawn = await publishWithdrawnMidFlight(publishContext);
     if (withdrawn) return res.json(withdrawn);
+    // ENG-2840: an outside agent's post goes only to the account's own CMS connection.
+    const outsideOnly: [ownCmsOnly?: boolean] = (req as AuthenticatedRequest).outsidePublishKeyId ? [true] : [];
     const svc = await getAgentModeService();
     return res.json(await svc.publishBlogArticle(
       args.title, args.description, args.hero_image_url, args.blog_html_url,
       userId(req), req.header(SCHEDULED_SESSION_HEADER) || '',
-      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized
+      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized,
+      ...outsideOnly
     ));
   } catch (err: any) {
     return res.status(500).json({ message: err.message });

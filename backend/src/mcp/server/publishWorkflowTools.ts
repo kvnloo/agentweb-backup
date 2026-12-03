@@ -71,7 +71,7 @@ mcpToolRegistry.register({
   requiresUserAccount: true,
   definition: {
     name: 'emma_publish_blog_post',
-    description: 'Prepare a blog article from a title and Markdown draft. Defaults to a local content preview. With publish true, creates the complete article and publishes it to the connected CMS in one call, returning the live URL. Do NOT use for social posts — use emma_publish_social_post.',
+    description: 'Prepare a blog article from a title and Markdown draft. Defaults to a local content preview. With publish true, creates the complete article and publishes it to the connected CMS in one call, returning the live URL. An outside agent can publish only to the account\'s own Webflow or WordPress connection. Do NOT use for social posts — use emma_publish_social_post.',
     inputSchema: {
       type: 'object',
       properties: {
