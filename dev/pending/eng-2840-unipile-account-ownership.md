@@ -37,7 +37,8 @@ from the caller.
   read that list.
 - Admin assign refuses a malformed id.
 - Emma `send-inmail` still sends, but records on a lead only when the caller may change its list.
-  `update-conversation-history` refuses otherwise.
+  `update-conversation-history` refuses otherwise. `withdraw-stale-invitations` still withdraws,
+  but records nothing on a named list the caller may not change.
 - The org-share guard (disconnect route and Emma `revoke_linkedin_account`) covers every row of the
   user that the revoke would cut off.
 - Emma `revoke_linkedin_account` revokes Unipile's id for a legacy row and pauses actions queued
