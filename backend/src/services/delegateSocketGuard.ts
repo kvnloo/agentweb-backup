@@ -37,15 +37,9 @@ export async function confirmDelegateVoiceEvent(socket: Socket, sessionId: strin
 /** Re-checks an open delegate socket until it disconnects. Only a definite refusal drops it: a failed account read is not one. */
 export function watchDelegateSocket(socket: Socket): void {
   if (!isDelegateSocket(socket)) return;
-  let checking = false;
+  // Each tick asks afresh, so a read that never comes back cannot stop a later tick from seeing that the token expired.
   const timer = setInterval(async () => {
-    if (checking) return;
-    checking = true;
-    try {
-      if ((await standingOf(socket)) === 'refused' && socket.connected) dropDelegateSocket(socket);
-    } finally {
-      checking = false;
-    }
+    if ((await standingOf(socket)) === 'refused' && socket.connected) dropDelegateSocket(socket);
   }, DELEGATE_SOCKET_RECHECK_MS);
   timer.unref();
   socket.once('disconnect', () => clearInterval(timer));

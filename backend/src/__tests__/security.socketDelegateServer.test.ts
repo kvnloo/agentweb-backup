@@ -127,12 +127,11 @@ function dial(token: string): Promise<Client> {
   });
 }
 
-/** Everything the client is told, in order, and why it was dropped. */
+/** The voice errors the client is told, and why it was dropped. */
 function listen(client: Client) {
-  const heard = { errors: [] as any[], dropped: undefined as string | undefined, events: [] as string[] };
+  const heard = { errors: [] as any[], dropped: undefined as string | undefined };
   client.on('live:error', (e) => heard.errors.push(e));
   client.on('disconnect', (reason) => { heard.dropped = reason; });
-  client.onAny((name) => heard.events.push(name));
   return heard;
 }
 
@@ -158,7 +157,7 @@ const WITHDRAWALS: Array<[string, () => string, () => void]> = [
 ];
 
 describe('the socket handshake', () => {
-  it.each([['an admin', byAdmin], ['an assigned contractor', byContractor], ['a sandbox delegator', bySandboxAdmin], ['the customer', ownLogin]])(
+  it.each<[string, () => string]>([['an admin', byAdmin], ['an assigned contractor', byContractor], ['a sandbox delegator', bySandboxAdmin], ['the customer', ownLogin]])(
     'admits %s',
     async (_label, mint) => {
       expect(await handshake(mint())).toBe('admitted');
@@ -263,7 +262,16 @@ describe('an open delegate socket', () => {
     await until(() => heard.dropped !== undefined, 'the socket to be dropped');
   });
 
-  it.each([['live:start', {}], ['live:text', { text: 'hello' }]])('refuses %s while the accounts cannot be read, and keeps the socket and call', async (event, extra) => {
+  it('is dropped at expiry even when an earlier account read never came back', async () => {
+    const { heard } = await openCall(shortLived());
+    mockRead.mockReturnValue(new Promise<never>(() => {}));
+    await jest.advanceTimersByTimeAsync(60_000);
+    passExpiry();
+    await jest.advanceTimersByTimeAsync(60_000);
+    await until(() => heard.dropped !== undefined, 'the socket to be dropped');
+  });
+
+  it.each<[string, object]>([['live:start', {}], ['live:text', { text: 'hello' }]])('refuses %s while the accounts cannot be read, and keeps the socket and call', async (event, extra) => {
     const { client, heard } = await openCall(byAdmin());
     mockRead.mockRejectedValue(new Error('read failed'));
     client.emit(event, { sessionId: 'sess-1', ...extra });
