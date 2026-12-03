@@ -1306,7 +1306,13 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
       // this tool fail 100% of the time. Fall back to the caller's own connected
       // LinkedIn account — the same resolution the CRM routes use (crm.ts).
       const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
-      let accountId = await resolveListLinkedInAccountId(list as any).catch(() => null);
+      // ENG-2840: whether the assigned account still holds takes account reads; if they fail, say the results may be short.
+      let listAccountUnchecked = false;
+      let accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+        console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+        listAccountUnchecked = true;
+        return null;
+      });
       if (!accountId) {
         const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
         accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1431,6 +1437,7 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
         listName: list.name,
         scannedLeads: scanned,
         scannedAllLeads: scannedAll,
+        ...(listAccountUnchecked ? { warning: "The LinkedIn account assigned to this list could not be checked right now, so these results use the user's own account and may miss people. Try again later." } : {}),
       };
     } catch (error) {
       console.error('AgentMode: Error getting leads needing follow-up:', error);

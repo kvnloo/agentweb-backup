@@ -534,6 +534,7 @@ describe('drafts and reads when the organization cannot be read', () => {
       expect(orgRead).toHaveBeenCalled();
       expect(details.lead.linkedInConnectionStatus.isConnected).toBe(true);
       expect(followUps.success).toBe(true);
+      expect(followUps.warning).toMatch(/could not be checked/);
       expect(statuses.success).toBe(true);
       expect(statuses.note).toMatch(/could not be checked/);
       expect(requestsNaming('victim-acc')).toEqual([]);

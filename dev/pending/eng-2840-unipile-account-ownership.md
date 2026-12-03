@@ -58,7 +58,8 @@ from the caller.
 - A message typed in the CRM goes from the account named, or else from one of the sender's own. It no
   longer falls back to a site-wide account; a user with none is asked to connect one.
 - Emma's three lead tools and invite-note drafting use the acting user's own account when the list's
-  account cannot be checked (a failed read); the conversation-status read says it could not check.
+  account cannot be checked (a failed read); the status and follow-up reads say it could not be
+  checked.
 - Anyone who may change a list can give it one of their own accounts or clear it. Either id of a
   row on their record is accepted and the list stores Unipile's; before, a legacy row was turned
   down under the id the portal sends.
