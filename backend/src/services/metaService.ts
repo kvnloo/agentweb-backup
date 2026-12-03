@@ -330,6 +330,10 @@ export function isMetaAccountScopeRefusal(error: unknown): boolean {
   return typeof message === 'string' && message.includes(META_ACCOUNT_SCOPE_REFUSAL_MARKER);
 }
 
+const META_GRANULAR_FETCH_TIMEOUT_MS = 5000;
+const META_GRANULAR_MAX_PAGES = 50;
+const META_GRANULAR_CONCURRENCY = 5;
+
 export class MetaService {
   private static instance: MetaService;
 
@@ -1152,7 +1156,8 @@ export class MetaService {
         // (Facebook Login for Business) return [] from /me/accounts while the
         // opted-in Page IDs are in debug_token granular_scopes. Without this,
         // such users were persisted as "confirmed zero Pages" and blocked.
-        for (const p of await this.getPagesFromGranularScopes(accessToken)) {
+        // strict: any fallback failure throws -> pagesError (never "confirmed zero"/partial).
+        for (const p of await this.getPagesFromGranularScopes(accessToken, { strict: true })) {
           if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
         }
       }
@@ -1355,7 +1360,20 @@ export class MetaService {
    * read each page directly. Returns [] on any failure rather than throwing —
    * callers treat "no pages" as a soft state.
    */
-  private async getPagesFromGranularScopes(accessToken: string): Promise<MetaPage[]> {
+  /**
+   * Pages opted in via Business Manager (Facebook Login for Business) are missing
+   * from /me/accounts but listed in debug_token granular_scopes.target_ids.
+   * strict=false (getPages): best-effort, failures return what was found / [].
+   * strict=true (OAuth health): debug_token errors, a pages_show_list grant with
+   * no target_ids (Meta omits them when the grant "applies to all"), or any
+   * failed Page read throw, so callers record pagesError instead of a confirmed
+   * zero or partial list.
+   */
+  private async getPagesFromGranularScopes(
+    accessToken: string,
+    opts: { strict?: boolean } = {},
+  ): Promise<MetaPage[]> {
+    const strict = opts.strict === true;
     try {
       const { getMetaCredentials } = await import('../utils/secretsManager');
       const creds = await getMetaCredentials();
@@ -1363,34 +1381,50 @@ export class MetaService {
       const appToken = `${creds.clientId}|${creds.clientSecret}`;
 
       const dbgRes = await fetch(
-        `https://graph.facebook.com/${apiVersion}/debug_token?input_token=${accessToken}&access_token=${appToken}`
+        `https://graph.facebook.com/${apiVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(appToken)}`,
+        { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
       );
       const dbg: any = await dbgRes.json();
-      const granular: any[] = dbg?.data?.granular_scopes || [];
-      const pageIds: string[] = granular.find((g: any) => g.scope === 'pages_show_list')?.target_ids || [];
+      if (dbg?.error) throw new Error(`debug_token failed: ${dbg.error.message || 'unknown error'}`);
+      const granular: any[] = Array.isArray(dbg?.data?.granular_scopes) ? dbg.data.granular_scopes : [];
+      const showList = granular.find((g: any) => g?.scope === 'pages_show_list');
+      const rawIds: unknown[] = Array.isArray(showList?.target_ids) ? showList.target_ids : [];
+      if (showList && rawIds.length === 0 && strict) {
+        throw new Error('pages_show_list granted without target_ids; Page access cannot be confirmed');
+      }
+      const pageIds = [...new Set(rawIds.filter((x): x is string => typeof x === 'string' && !!x.trim()).map(x => x.trim()))];
       if (pageIds.length === 0) return [];
+      if (pageIds.length > META_GRANULAR_MAX_PAGES) {
+        if (strict) throw new Error(`granular Page list exceeded ${META_GRANULAR_MAX_PAGES}; treating health as unknown`);
+        pageIds.length = META_GRANULAR_MAX_PAGES;
+      }
+
+      const readPage = async (pageId: string): Promise<MetaPage | null> => {
+        try {
+          const pageRes = await fetch(
+            `https://graph.facebook.com/${apiVersion}/${pageId}?fields=id,name,access_token,category&access_token=${encodeURIComponent(accessToken)}`,
+            { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
+          );
+          const page: any = await pageRes.json();
+          if (page?.error || !page?.id) throw new Error(page?.error?.message ?? 'no id in response');
+          // tasks omitted — the field is not readable on business-task-assigned pages
+          return { id: page.id, name: page.name, access_token: page.access_token, category: page.category };
+        } catch (err: any) {
+          if (strict) throw new Error(`Page ${pageId} read failed: ${err?.message ?? err}`);
+          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${err?.message ?? err}`);
+          return null;
+        }
+      };
 
       const pages: MetaPage[] = [];
-      for (const pageId of pageIds) {
-        const pageRes = await fetch(
-          `https://graph.facebook.com/${apiVersion}/${pageId}?fields=id,name,access_token,category&access_token=${accessToken}`
-        );
-        const page: any = await pageRes.json();
-        if (page?.error || !page?.id) {
-          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${page?.error?.message ?? 'no id in response'}`);
-          continue;
-        }
-        pages.push({
-          id: page.id,
-          name: page.name,
-          access_token: page.access_token,
-          category: page.category,
-          // tasks omitted — the field is not readable on business-task-assigned pages
-        });
+      for (let k = 0; k < pageIds.length; k += META_GRANULAR_CONCURRENCY) {
+        const batch = await Promise.all(pageIds.slice(k, k + META_GRANULAR_CONCURRENCY).map(readPage));
+        for (const p of batch) if (p) pages.push(p);
       }
       this.log(`getPages granular fallback returned ${pages.length} page(s)`);
       return pages;
     } catch (error: any) {
+      if (strict) throw error;
       console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
       return [];
     }

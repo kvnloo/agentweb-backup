@@ -180,7 +180,8 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
     let meta_page_count: number | undefined;
     let meta_page_health_error: string | undefined;
     if (flow === 'marketing') {
-        // Diagnostics: which Facebook profile authorized this connect (best-effort, never blocks).
+        // TEMPORARY diagnostics (remove by 2027-01-15, TeroAI Meta Page bug / PR #4320):
+        // which Facebook profile authorized this connect (best-effort, never blocks).
         try {
             const apiVersion = process.env.META_API_VERSION || 'v25.0';
             const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`, { signal: AbortSignal.timeout(5000) });
