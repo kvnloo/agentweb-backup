@@ -1,0 +1,134 @@
+/**
+ * PR #4320 (TeroAI): finalize + connect end to end, with Meta Graph (fetch/axios)
+ * and persistence mocked. Asserts what gets SAVED and the resulting capability,
+ * not just the health-check result.
+ */
+jest.mock('../utils/secretsManager', () => ({
+    getMetaCredentials: jest.fn().mockResolvedValue({ clientId: 'app', clientSecret: 'secret' }),
+    getInstagramCredentials: jest.fn(),
+}));
+const sessions = new Map<string, any>();
+jest.mock('../services/db', () => ({
+    oauthSessionDb: {
+        save: jest.fn(async (s: any) => { sessions.set(s.sessionId, s); }),
+        get: jest.fn(async (id: string, userId: string) => {
+            const s = sessions.get(id);
+            return s && s.userId === userId ? s : null;
+        }),
+    },
+}));
+let existing: any = null;
+const saved: any[] = [];
+jest.mock('../services/connectedAccountsDb', () => ({
+    getAccountById: jest.fn(async () => existing),
+    createAccount: jest.fn(async (_u: string, platform: string, acc: any) => {
+        const rec = { platform, ...acc };
+        saved.push(rec);
+        return rec;
+    }),
+}));
+jest.mock('../services/metaConnectionHandoff', () => ({
+    raiseMetaConnectionHandoff: jest.fn(),
+    verifyMetaAdAccountReadBack: jest.fn(async () => ({ ok: true })),
+}));
+jest.mock('../services/journeyMilestones', () => ({ zomaMilestone: jest.fn() }));
+jest.mock('../services/approvalInboxCustomerNotify', () => ({ safeAutoResolveCredentialDecision: jest.fn() }));
+jest.mock('axios', () => ({ get: jest.fn(async () => ({ data: { access_token: 'tok', expires_in: 3600 } })), post: jest.fn() }));
+
+import { finalizeMetaOAuth, connectMetaAdAccounts } from '../services/metaOAuthFinalize';
+import { metaService } from '../services/metaService';
+import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+
+const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
+
+/** Graph router: /me/accounts empty (Business Manager case) + configurable debug_token / Page reads. */
+function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[] }) {
+    return jest.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
+        const u = String(url);
+        const body = (b: any) => ({ json: async () => b }) as any;
+        if (u.includes('/me/accounts')) return body({ data: [] });
+        if (u.includes('/me/permissions')) return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
+        if (u.includes('/me?fields=id')) return body({ id: 'fb-user-1' });
+        if (u.includes('/debug_token')) {
+            const scope: any = { scope: 'pages_show_list' };
+            if (opts.targetIds !== 'omit') scope.target_ids = opts.targetIds;
+            return body({ data: { granular_scopes: [scope] } });
+        }
+        const id = u.split(/graph\.facebook\.com\/v[\d.]+\//)[1].split('?')[0];
+        return body(opts.readable.includes(id) ? { id, name: `Page ${id}` } : { error: { message: 'no access' } });
+    });
+}
+
+async function connect() {
+    const fin: any = await finalizeMetaOAuth({ userId: 'u1', code: 'c', flow: 'marketing' });
+    const res = await connectMetaAdAccounts({
+        userId: 'u1',
+        adAccounts: [{ account_id: '40202907319352521', name: 'TeroAI', currency: 'USD', account_status: 1 } as any],
+        tokenSessionId: fin.tokenSessionId,
+    });
+    const acc = saved[saved.length - 1];
+    return { fin, res, acc, cap: describeMetaAdsCapability(acc) };
+}
+
+describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)', () => {
+    let fetchSpy: jest.SpyInstance;
+    beforeEach(() => {
+        sessions.clear(); saved.length = 0; existing = null;
+        jest.spyOn(metaService, 'getGrantedScopes').mockResolvedValue(ADS_SCOPES);
+        jest.spyOn(metaService, 'getAdAccounts').mockResolvedValue([{ account_id: '40202907319352521', name: 'TeroAI' } as any]);
+        jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue([]);
+    });
+    afterEach(() => { fetchSpy?.mockRestore(); jest.restoreAllMocks(); });
+
+    it('saves the granted Page and stays ads-capable', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'] });
+        const { acc, cap, res } = await connect();
+        expect(acc.config.has_meta_pages).toBe(true);
+        expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
+        expect(acc.config.meta_page_health_error).toBeUndefined();
+        expect(cap.ads_capable).toBe(true);
+        expect(res.accountsMissingPages).toEqual([]);
+    });
+
+    it('case 1: one of two Pages unreadable -> keeps the readable one, ads-capable, not blocked (even on reconnect over has_meta_pages:false)', async () => {
+        existing = { config: { has_meta_pages: false, accessible_page_ids: [] } };
+        fetchSpy = graph({ targetIds: ['111', '222'], readable: ['111'] });
+        const { acc, cap, res } = await connect();
+        expect(acc.config.has_meta_pages).toBe(true);
+        expect(acc.config.accessible_page_ids).toEqual(['111']);
+        expect(acc.config.meta_page_health_error).toBeUndefined();
+        expect(cap.ads_capable).toBe(true);
+        expect(cap.can_create_ads).not.toBe(false);
+        expect(res.accountsMissingPages).toEqual([]);
+    });
+
+    it('all Pages unreadable -> Page access unknown: reads stay ads_capable, creation gated, no ads-permission warning', async () => {
+        fetchSpy = graph({ targetIds: ['222'], readable: [] });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_page_health_error).toMatch(/no granted Page could be read/);
+        expect(acc.config.meta_oauth_health_error).toBeUndefined();
+        expect(cap.ads_capable).toBe(true);
+        expect(cap.can_create_ads).toBe(false);
+        expect(cap.capability_warning).toMatch(/Facebook Pages/);
+    });
+
+    it.each([['omitted', 'omit' as const], ['empty', [] as unknown[]]])(
+        'case 2: target_ids %s -> previous behaviour, the "no Page" blocker with fix steps',
+        async (_label, targetIds) => {
+            fetchSpy = graph({ targetIds, readable: [] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.meta_page_health_error).toBeUndefined();
+            expect(cap.ads_capable).toBe(true);
+            expect(cap.can_create_ads).toBe(false);
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        },
+    );
+
+    it('case 3: numeric target_ids are read, saved as strings', async () => {
+        fetchSpy = graph({ targetIds: [1499619153225877], readable: ['1499619153225877'] });
+        const { acc, cap } = await connect();
+        expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
+        expect(cap.ads_capable).toBe(true);
+    });
+});

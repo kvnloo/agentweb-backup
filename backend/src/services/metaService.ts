@@ -330,6 +330,10 @@ export function isMetaAccountScopeRefusal(error: unknown): boolean {
   return typeof message === 'string' && message.includes(META_ACCOUNT_SCOPE_REFUSAL_MARKER);
 }
 
+const META_GRANULAR_FETCH_TIMEOUT_MS = 5000;
+const META_GRANULAR_MAX_PAGES = 50;
+const META_GRANULAR_CONCURRENCY = 5;
+
 export class MetaService {
   private static instance: MetaService;
 
@@ -1147,6 +1151,16 @@ export class MetaService {
           throw new Error(`Page list exceeded ${META_LIST_MAX_PAGES} pages; treating health as unknown`);
         }
       }
+      if (seen.size === 0) {
+        // Same Meta quirk as getPages(): Pages granted through Business Manager
+        // (Facebook Login for Business) return [] from /me/accounts while the
+        // opted-in Page IDs are in debug_token granular_scopes. Without this,
+        // such users were persisted as "confirmed zero Pages" and blocked.
+        // strict: any fallback failure throws -> pagesError (never "confirmed zero"/partial).
+        for (const p of await this.getPagesFromGranularScopes(accessToken, { strict: true })) {
+          if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
+        }
+      }
       result.pageIds = [...seen];
       result.pageCount = result.pageIds.length;
     } catch (error: any) {
@@ -1346,7 +1360,25 @@ export class MetaService {
    * read each page directly. Returns [] on any failure rather than throwing —
    * callers treat "no pages" as a soft state.
    */
-  private async getPagesFromGranularScopes(accessToken: string): Promise<MetaPage[]> {
+  /**
+   * Pages opted in via Business Manager (Facebook Login for Business) are missing
+   * from /me/accounts but listed in debug_token granular_scopes.target_ids.
+   *
+   * strict=false (getPages / sweep): best-effort; unreadable Pages are skipped,
+   *   any other failure returns []. Never truncates the list.
+   * strict=true (OAuth connect health): throws only when we end up with NO
+   *   readable Page but something actually failed (debug_token error, a Page
+   *   read failed, too many Pages), so the caller records pagesError instead
+   *   of a confirmed zero. If at least one Page reads OK we keep the readable
+   *   ones (the list may be partial). A grant with missing/empty target_ids
+   *   returns [] (same as before this change) until we have seen a live
+   *   response of that shape.
+   */
+  private async getPagesFromGranularScopes(
+    accessToken: string,
+    opts: { strict?: boolean } = {},
+  ): Promise<MetaPage[]> {
+    const strict = opts.strict === true;
     try {
       const { getMetaCredentials } = await import('../utils/secretsManager');
       const creds = await getMetaCredentials();
@@ -1354,34 +1386,53 @@ export class MetaService {
       const appToken = `${creds.clientId}|${creds.clientSecret}`;
 
       const dbgRes = await fetch(
-        `https://graph.facebook.com/${apiVersion}/debug_token?input_token=${accessToken}&access_token=${appToken}`
+        `https://graph.facebook.com/${apiVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(appToken)}`,
+        { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
       );
       const dbg: any = await dbgRes.json();
-      const granular: any[] = dbg?.data?.granular_scopes || [];
-      const pageIds: string[] = granular.find((g: any) => g.scope === 'pages_show_list')?.target_ids || [];
+      if (dbg?.error) throw new Error(`debug_token failed: ${dbg.error.message || 'unknown error'}`);
+      const granular: any[] = Array.isArray(dbg?.data?.granular_scopes) ? dbg.data.granular_scopes : [];
+      const rawIds: unknown[] = granular.find((g: any) => g?.scope === 'pages_show_list')?.target_ids;
+      // Meta documents target_ids as integers; we've only seen strings. Accept both.
+      const pageIds = [...new Set((Array.isArray(rawIds) ? rawIds : [])
+        .filter(x => (typeof x === 'string' || typeof x === 'number') && String(x).trim())
+        .map(x => String(x).trim()))];
       if (pageIds.length === 0) return [];
+      if (strict && pageIds.length > META_GRANULAR_MAX_PAGES) {
+        // Connect-time only: never present a truncated list as complete.
+        throw new Error(`granular Page list has ${pageIds.length} Pages (> ${META_GRANULAR_MAX_PAGES}); Page access not verified at connect`);
+      }
+
+      const failures: string[] = [];
+      const readPage = async (pageId: string): Promise<MetaPage | null> => {
+        try {
+          const pageRes = await fetch(
+            `https://graph.facebook.com/${apiVersion}/${pageId}?fields=id,name,access_token,category&access_token=${encodeURIComponent(accessToken)}`,
+            { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
+          );
+          const page: any = await pageRes.json();
+          if (page?.error || !page?.id) throw new Error(page?.error?.message ?? 'no id in response');
+          // tasks omitted — the field is not readable on business-task-assigned pages
+          return { id: String(page.id), name: page.name, access_token: page.access_token, category: page.category };
+        } catch (err: any) {
+          failures.push(`${pageId}: ${err?.message ?? err}`);
+          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${err?.message ?? err}`);
+          return null;
+        }
+      };
 
       const pages: MetaPage[] = [];
-      for (const pageId of pageIds) {
-        const pageRes = await fetch(
-          `https://graph.facebook.com/${apiVersion}/${pageId}?fields=id,name,access_token,category&access_token=${accessToken}`
-        );
-        const page: any = await pageRes.json();
-        if (page?.error || !page?.id) {
-          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${page?.error?.message ?? 'no id in response'}`);
-          continue;
-        }
-        pages.push({
-          id: page.id,
-          name: page.name,
-          access_token: page.access_token,
-          category: page.category,
-          // tasks omitted — the field is not readable on business-task-assigned pages
-        });
+      for (let k = 0; k < pageIds.length; k += META_GRANULAR_CONCURRENCY) {
+        const batch = await Promise.all(pageIds.slice(k, k + META_GRANULAR_CONCURRENCY).map(readPage));
+        for (const p of batch) if (p) pages.push(p);
       }
-      this.log(`getPages granular fallback returned ${pages.length} page(s)`);
+      if (strict && pages.length === 0 && failures.length > 0) {
+        throw new Error(`no granted Page could be read (${failures.join('; ')})`);
+      }
+      this.log(`getPages granular fallback returned ${pages.length}/${pageIds.length} page(s)`);
       return pages;
     } catch (error: any) {
+      if (strict) throw error;
       console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
       return [];
     }
