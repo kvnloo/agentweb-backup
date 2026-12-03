@@ -74,6 +74,8 @@ const HOSTILE: Array<[string, unknown]> = [
   ['leading slash', '/app/page.tsx'],
   ['empty segment', 'app//page.tsx'],
   ['already encoded', 'app/%5Bslug%5D/page.tsx'],
+  ['space at the end', 'app/page.tsx '],
+  ['space at the start', ' app/page.tsx'],
   ['not a string', ['app/page.tsx']],
 ];
 

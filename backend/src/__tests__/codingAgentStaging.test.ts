@@ -137,6 +137,18 @@ test('reads, search, listing, deletion and revert share the staged view until on
   expect(writes()[0][0].body.files).toEqual([{ file_path: 'app/page.tsx', content: 'export const title = "Restored";' }]);
 });
 
+// The file routes accept plain relative paths only, so a path the model wrote with "./", "/" or backslashes is tidied before it is read.
+test.each([['read_file', '/file-content'], ['revert_file', '/file-at-commit']])('%s asks for the plain form of the path', async (name, route) => {
+  const originalFetch = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async req => req.path.endsWith('/file-at-commit') ? { content: 'export const title = "Restored";' } : originalFetch(req));
+  model.mockResolvedValueOnce(call(name, { file_path: './app\\page.tsx', commit_sha: 'base' }))
+    .mockResolvedValueOnce(call('check_deployment')).mockResolvedValue(report());
+  await runCodingAgent('Read page', context, 3);
+  const reads = fetchMock.mock.calls.map(([req]) => req).filter(req => req.path.endsWith(route));
+  expect(reads.length).toBeGreaterThan(0);
+  reads.forEach(req => expect(req.queryParams.path).toBe('app/page.tsx'));
+});
+
 test.each(['read_file', 'search_in_file', 'edit_file', 'revert_file'])('%s refuses wrong-type repository content', async name => {
   fetchMock.mockResolvedValue({ content: { unexpected: true } });
   model.mockResolvedValueOnce(call(name, { file_path: 'app/page.tsx', pattern: 'x', commit_sha: 'base', edits: [{ search: 'x', replace: 'y' }] }))

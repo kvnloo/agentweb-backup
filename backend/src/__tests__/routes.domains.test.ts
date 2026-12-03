@@ -637,6 +637,8 @@ describe("Domain API Routes", () => {
     beforeEach(() => {
       mockRemovePageSubdomainFromVercel.mockResolvedValue(undefined);
       mockUpdateSubdomainMiddleware.mockResolvedValue(undefined);
+      // Removal, like setting, works only with a main domain attached to the page's project.
+      mockListDomains.mockResolvedValue([{ domain: "mysite.com", vercelProjectId: "proj-1" }]);
       mockDynamoInstance.get.mockReturnValue({
         promise: () =>
           Promise.resolve({
