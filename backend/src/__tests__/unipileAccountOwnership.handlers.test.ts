@@ -24,6 +24,8 @@ jest.mock('../middleware/auth', () =>
   require('./fixtures/unipileHarness').authModule(jest.requireActual('../middleware/auth')));
 
 import crmRouter from '../routes/crm';
+import outreachOnboardingRouter from '../routes/outreachOnboarding';
+import { reserveWriteSlot } from '../services/linkedInWritePacer';
 import { linkedinOutreach } from '../emma/impl/linkedin';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { initUnipileProfileService } from '../services/unipileProfileServiceFactory';
@@ -36,6 +38,7 @@ import {
 const app = express();
 app.use(express.json());
 app.use('/api/crm', crmRouter);
+app.use('/api/onboarding', outreachOnboardingRouter);
 
 const OLD = 90 * 24 * 60 * MINUTE;
 const noLLM = (async () => { throw new Error('no model call expected'); }) as any;
@@ -473,5 +476,61 @@ describe('a failed lookup answers only for the spelling that was sent', () => {
     expect(asked).toBeGreaterThan(0);
     expect(again.success).toBe(false);
     expect(sentFor(wrong)).toHaveLength(asked);
+  });
+});
+
+describe("a legacy row named by the provider's id", () => {
+  const asLegacy = (path: string) => request(app).get(`/api/crm/linkedin/${path}`).set('x-test-user', 'legacy');
+
+  beforeEach(() => {
+    store.pendingInvitations.push({ accountId: 'provider-id', invitationId: 'inv-9', sentAt: '2026-11-01T00:00:00.000Z' });
+  });
+  afterEach(() => { delete process.env.LINKEDIN_WRITE_MIN_GAP_MS; });
+
+  it.each(['sent-invitations?accountId=provider-id', 'sent-invitations'])('lists its pending invitations (%s)', async (path) => {
+    const res = await asLegacy(path);
+
+    expect(res.status).toBe(200);
+    expect(res.body.accountId).toBe('provider-id');
+    expect(res.body.invitations).toHaveLength(1);
+  });
+
+  it('lists the invitations it received', async () => {
+    const res = await asLegacy('received-invitations?accountId=provider-id');
+
+    expect(res.status).toBe(200);
+    expect(requestsNaming('provider-id').length).toBeGreaterThan(0);
+  });
+
+  it.each(['daily-quota?accountId=provider-id', 'daily-quota?accountId=stored-id', 'daily-quota'])(
+    'reports its quota and the cooldown its sends are paced under (%s)', async (path) => {
+      process.env.LINKEDIN_WRITE_MIN_GAP_MS = '60000';
+      await reserveWriteSlot('stored-id', { sleep: async () => undefined });
+
+      const res = await asLegacy(path);
+
+      expect(res.status).toBe(200);
+      expect(res.body.cooldown.active).toBe(true);
+    });
+
+  it('is still counted as one account when a draft picks its invitation length', async () => {
+    store.users.get('legacy')!.connected_accounts[0].config.is_premium = true;
+
+    const res = await request(app).post('/api/onboarding/outreach/draft-invites').set('x-test-user', 'legacy').send({ prospects: [] });
+
+    expect(res.body.charLimit).toBe(300);
+  });
+
+  it('is not reported to Emma as a shared account', async () => {
+    const result = await outreach('legacy', { action: 'get-profile', account_id: 'provider-id', provider_id: 'someone-else' });
+
+    expect(result.data.usedSharedAccount).toBe(false);
+  });
+
+  it.each(['sent-invitations', 'received-invitations', 'daily-quota'])("still refuses another customer's id on %s", async (path) => {
+    const res = await asLegacy(`${path}?accountId=victim-acc`);
+
+    expect(res.status).toBe(403);
+    expect(requestsNaming('victim-acc')).toEqual([]);
   });
 });
