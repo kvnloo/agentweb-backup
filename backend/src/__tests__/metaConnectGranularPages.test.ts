@@ -37,12 +37,12 @@ jest.mock('axios', () => ({ get: jest.fn(async () => ({ data: { access_token: 't
 
 import { finalizeMetaOAuth, connectMetaAdAccounts } from '../services/metaOAuthFinalize';
 import { metaService } from '../services/metaService';
-import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+import { describeMetaAdsCapability, getAccessiblePageIds } from '../utils/metaAdsScope';
 
 const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
 
 /** Graph router: /me/accounts empty (Business Manager case) + configurable debug_token / Page reads. */
-function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[] }) {
+function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[]; timeout?: string[] }) {
     return jest.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
         const u = String(url);
         const body = (b: any) => ({ json: async () => b }) as any;
@@ -55,6 +55,7 @@ function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[] }) {
             return body({ data: { granular_scopes: [scope] } });
         }
         const id = u.split(/graph\.facebook\.com\/v[\d.]+\//)[1].split('?')[0];
+        if (opts.timeout?.includes(id)) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
         return body(opts.readable.includes(id) ? { id, name: `Page ${id}` } : { error: { message: 'no access' } });
     });
 }
@@ -100,6 +101,33 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         expect(cap.ads_capable).toBe(true);
         expect(cap.can_create_ads).not.toBe(false);
         expect(res.accountsMissingPages).toEqual([]);
+    });
+
+    it('one Page read + one timeout -> keeps the read Page, flags the list incomplete, no wrong-Page verdict (PR #4320 follow-up)', async () => {
+        // Existing ads run under the Page that timed out: on an incomplete list a
+        // miss proves nothing, so the account must NOT be marked wrong-Page.
+        jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(['222']);
+        fetchSpy = graph({ targetIds: ['111', '222'], readable: ['111'], timeout: ['222'] });
+        const { acc, cap, res } = await connect();
+        expect(acc.config.has_meta_pages).toBe(true);
+        expect(acc.config.accessible_page_ids).toEqual(['111']);
+        expect(acc.config.meta_pages_incomplete).toBe(true);
+        expect(acc.config.existing_ads_page_id).toBeUndefined();
+        expect(metaService.getExistingAdPageIds).not.toHaveBeenCalled();
+        expect(res.accountsMissingPages).toEqual([]);
+        expect(cap.can_create_ads).not.toBe(false);
+        // The per-Page create gate must treat a lower-bound list as unknown.
+        expect(getAccessiblePageIds(acc.config)).toBeUndefined();
+    });
+
+    it('complete Page list -> no incomplete flag, wrong-Page verdict still runs', async () => {
+        jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(['999']);
+        fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+        const { acc, res } = await connect();
+        expect(acc.config.meta_pages_incomplete).toBeUndefined();
+        expect(acc.config.has_meta_pages).toBe(false);
+        expect(acc.config.existing_ads_page_id).toBe('999');
+        expect(res.accountsMissingPages).toEqual(['TeroAI']);
     });
 
     it('all Pages unreadable -> Page access unknown: reads stay ads_capable, creation gated, no ads-permission warning', async () => {
