@@ -41,7 +41,12 @@ export async function handleSocketChatMessage(
     if (decoded.delegateAccess) {
       const standing = await delegateTokenStanding(token);
       if (standing !== 'stands') {
-        throw new Error(standing === 'refused' ? 'delegated access has ended' : 'delegated access could not be checked');
+        const ended = standing === 'refused';
+        console.warn(`[delegateSocket] chat message refused on socket ${socket.id}: ${ended ? 'delegated access has ended' : 'delegated access could not be checked'}`);
+        socket.emit('error', ended
+          ? { message: 'Support access has ended', code: 'DELEGATE_ACCESS_ENDED' }
+          : { message: 'Support access could not be checked. Please try again.', code: 'DELEGATE_ACCESS_UNCHECKED' });
+        return;
       }
     }
     const userId = decoded.delegateAccess?.targetUserId || decoded.userId;

@@ -320,12 +320,14 @@ it('a person\'s own socket is not re-checked, at live:start, live:text or later'
 });
 
 describe('a typed chat message on an open delegate socket', () => {
-  const logged = () => (console.error as jest.Mock).mock.calls.flat().map((a) => (a instanceof Error ? a.message : String(a))).join('\n');
+  const logged = () => (console.warn as jest.Mock).mock.calls.flat().map(String).join('\n');
 
-  it.each<[string, () => void, RegExp, RegExp]>([
-    ['access is revoked', () => { mockUsers['cust-1'].delegateTokenEpoch = 2; }, /delegated access has ended/, /could not be checked/],
-    ['the accounts cannot be read', () => { mockRead.mockRejectedValue(new Error('read failed')); }, /delegated access could not be checked/, /has ended/],
-  ])('is refused when %s, and the log says which', async (_label, withdraw, says, never) => {
+  it.each<[string, () => void, object, RegExp, RegExp]>([
+    ['access is revoked', () => { mockUsers['cust-1'].delegateTokenEpoch = 2; },
+      { message: 'Support access has ended', code: 'DELEGATE_ACCESS_ENDED' }, /delegated access has ended/, /could not be checked/],
+    ['the accounts cannot be read', () => { mockRead.mockRejectedValue(new Error('read failed')); },
+      { message: 'Support access could not be checked. Please try again.', code: 'DELEGATE_ACCESS_UNCHECKED' }, /delegated access could not be checked/, /has ended/],
+  ])('is refused when %s, and the client and the log say which', async (_label, withdraw, told, says, never) => {
     const client = await dial(byAdmin());
     const errors: any[] = [];
     client.on('error' as any, (e: any) => errors.push(e));
@@ -333,7 +335,7 @@ describe('a typed chat message on an open delegate socket', () => {
     withdraw();
     client.emit('message', { sessionId: 'sess-1', message: 'hello' });
     await until(() => errors.length === 1, 'the refusal');
-    expect(errors[0]).toEqual({ message: 'Failed to process message' });
+    expect(errors[0]).toEqual(told);
     expect(mockRespond).not.toHaveBeenCalled();
     expect(logged()).toMatch(says);
     expect(logged()).not.toMatch(never);
