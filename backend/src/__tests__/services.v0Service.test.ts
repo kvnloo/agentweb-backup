@@ -5140,7 +5140,8 @@ describe("v0Service - addPageToExistingRepo (Vercel deployment polling)", () => 
     const build = (name: string) =>
       generateLandingPage("user-1", "Create a page", name, {}, undefined, undefined, { outsideCaller: true });
     const looks = (slug: string) => mockAxiosGet.mock.calls.filter(([url]: any[]) => String(url).includes(`/contents/app/${slug}?ref=main`));
-    const archived = () => mockUpdate.mock.calls.filter(([p]: any[]) => p.ExpressionAttributeValues?.[":archived"] === true);
+    const archived = () =>
+      mockUpdate.mock.calls.filter(([p]: any[]) => /\barchived = :archived\b/.test(p.UpdateExpression) && p.ExpressionAttributeValues[":archived"] === true);
     // Queued answers outlive `clearAllMocks`, and these cases count the requests in order.
     beforeEach(() => [mockAxiosGet, mockAxiosPost, mockAxiosPatch].forEach((m) => m.mockReset()));
 
