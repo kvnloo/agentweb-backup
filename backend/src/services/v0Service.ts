@@ -1378,6 +1378,12 @@ export class OutsidePageCreateRefused extends Error {
   }
 }
 
+/** ENG-2840: the live site could not be asked whether `/slug` is free, so nothing may be built there. The reason stays in the log. */
+function liveSiteNotChecked(slug: string, cause: any): OutsidePageCreateRefused {
+  console.warn(`[V0 SERVICE] Live-branch check for /${slug} failed: ${cause?.response?.status ?? cause?.message}`);
+  return new OutsidePageCreateRefused(`The page was not created: the live site could not be checked for files already at /${slug}. Try again.`, 502);
+}
+
 /**
  * ENG-2840: a new sub-page is committed straight to the live branch, and the repository can hold files no page record knows of. An outside
  * agent may only create a page whose folder is not there yet. Anything but a clear "not found" refuses.
@@ -1397,10 +1403,7 @@ async function assertNoLiveFilesAtRoute(repoFullName: string, slug: string, ghHe
         await sleepMs(attempt * 500);
         continue;
       }
-      throw new OutsidePageCreateRefused(
-        `The page was not created: the live site could not be checked for files already at /${slug}. Try again.`,
-        502
-      );
+      throw liveSiteNotChecked(slug, err);
     }
   }
   throw new OutsidePageCreateRefused(
@@ -2220,7 +2223,9 @@ async function addPageToExistingRepo(
 
   // ENG-2840: before anything is recorded or generated.
   if (outsideCaller) {
-    const { token } = await getGitHubOrgToken();
+    const { token } = await getGitHubOrgToken().catch((err) => {
+      throw liveSiteNotChecked(slug, err);
+    });
     await assertNoLiveFilesAtRoute(repoFullName, slug, { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" });
   }
 
