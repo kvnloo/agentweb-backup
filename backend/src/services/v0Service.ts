@@ -1316,15 +1316,17 @@ async function getV0Client() {
 export async function findReusablePageForRoute(
   userId: string,
   slug: string,
-  siteId?: string
+  siteId?: string,
+  opts?: { refuseOverLive?: boolean }
 ): Promise<GeneratedLandingPage | null> {
   const pages = await listLandingPages(userId);
   const nowMs = Date.now();
-  const match = pages.find((p) => {
-    // Routes are per-site: /book-a-demo on Site A must never satisfy a request
-    // targeting Site B (the guard key is siteId-scoped for the same reason).
-    if (siteId && p.siteId !== siteId && p.id !== siteId) return false;
-    if ((p.slug || (p.name ? buildPageSlug(p.name) : undefined)) !== slug) return false;
+  // Routes are per-site: /book-a-demo on Site A must never satisfy a request
+  // targeting Site B (the guard key is siteId-scoped for the same reason).
+  const atRoute = pages.filter(
+    (p) => (!siteId || p.siteId === siteId || p.id === siteId) && (p.slug || (p.name ? buildPageSlug(p.name) : undefined)) === slug
+  );
+  const match = atRoute.find((p) => {
     if (p.status === "deployed") return true;
     // In-flight records are only reusable while plausibly alive. A record stuck in
     // generating/deploying past the stuck ceiling was abandoned by a crash/redeploy —
@@ -1335,7 +1337,22 @@ export async function findReusablePageForRoute(
     const ageMs = nowMs - new Date(p.updatedAt || p.createdAt).getTime();
     return Number.isFinite(ageMs) && ageMs <= STUCK_CEILING_MS;
   });
+  // ENG-2840: a page that is not reused is built over. One with a URL may be live under unpublished changes (an edited page sits in
+  // `draft` or `failed`, or was abandoned mid-build), so a caller without the right to publish must not build over it.
+  const live = !match && opts?.refuseOverLive ? atRoute.find((p) => !!p.deployedUrl) : undefined;
+  if (live) throw new LivePageUnderEditError(live);
   return match || null;
+}
+
+/** ENG-2840: creating this page would write over one that may be live. See `findReusablePageForRoute`. */
+export class LivePageUnderEditError extends Error {
+  constructor(page: Pick<GeneratedLandingPage, "id" | "name">) {
+    super(
+      `The page was not created: "${page.name}" (page id ${page.id}) is at that address and may be live with changes that are not published, ` +
+        "so creating it again would replace the live page. Choose another name."
+    );
+    this.name = "LivePageUnderEditError";
+  }
 }
 
 export type LandingSiteMode = "unified" | "separate";
@@ -1384,6 +1401,8 @@ export interface GenerateLandingPageOptions {
   mode?: "unified" | "separate";
   /** The agent-mode session that spawned this build (durable-execution marker). */
   originatingSessionId?: string;
+  /** ENG-2840: set for a caller without the right to publish. Throws `LivePageUnderEditError` rather than build over a page that may be live. */
+  refuseOverLivePage?: boolean;
   /** See GeneratedLandingPage.bridgeOutUrl's own doc comment. */
   bridgeOutUrl?: string;
   /**
@@ -1496,7 +1515,7 @@ export async function generateLandingPage(
       const site = await findSiteById(opts.siteId, userId);
       if (site?.githubRepoUrl) {
         const slug = buildPageSlug(name);
-        const reuse = await findReusablePageForRoute(userId, slug, site.siteId ?? site.id);
+        const reuse = await findReusablePageForRoute(userId, slug, site.siteId ?? site.id, { refuseOverLive: opts?.refuseOverLivePage });
         if (reuse) {
           console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
           return reuse;
@@ -1522,7 +1541,7 @@ export async function generateLandingPage(
     const existing = await findUserSiteRecord(userId);
     if (existing?.githubRepoUrl) {
       const slug = buildPageSlug(name);
-      const reuse = await findReusablePageForRoute(userId, slug, existing.siteId ?? existing.id);
+      const reuse = await findReusablePageForRoute(userId, slug, existing.siteId ?? existing.id, { refuseOverLive: opts?.refuseOverLivePage });
       if (reuse) {
         console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
         return reuse;
@@ -1552,7 +1571,7 @@ export async function generateLandingPage(
     // were built >1x, every one from a DIFFERENT chat session re-asking the same
     // route — so route identity, not session, is the right key.
     const slug = buildPageSlug(name);
-    const reuse = await findReusablePageForRoute(userId, slug);
+    const reuse = await findReusablePageForRoute(userId, slug, undefined, { refuseOverLive: opts?.refuseOverLivePage });
     if (reuse) {
       console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
       return reuse;

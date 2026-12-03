@@ -26,6 +26,8 @@ export function ctx(context: any) {
     restrictionProfile: context?.restrictionProfile,
     // ENG-2840: an outside publish names its API key to the route, which reads it again before the live write.
     outsidePublishKeyId: context?.outsidePublishKeyId,
+    // ENG-2840: a route can tell an outside agent's self-call from an in-product one.
+    externalMcp: context?.externalMcp,
   };
 }
 

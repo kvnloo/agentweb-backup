@@ -50,6 +50,9 @@ import {
   updateLandingPageMetaTrackingInstalled,
   buildCaptureRoute,
   commitFilesToRepoMain,
+  buildPageSlug,
+  findReusablePageForRoute,
+  LivePageUnderEditError,
 } from "../services/v0Service";
 import { injectGtmIntoLayout, verifyGtmInjection } from "../utils/gtmInjection";
 import { injectGoogleAdsIntoLayout, verifyGoogleAdsInjection } from "../utils/googleAdsInjection";
@@ -668,6 +671,13 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
 
     const pageName = name || prompt.slice(0, 60);
 
+    // ENG-2840: creating a page needs no publish right, so an outside agent may not use it to build over a live page. Checked here
+    // before anything is written, and again by generateLandingPage where it decides what to build over.
+    const { isOutsideAgentCall } = req as unknown as AuthenticatedRequest;
+    if (isOutsideAgentCall) {
+      await findReusablePageForRoute(userId, buildPageSlug(pageName), typeof site_id === "string" ? site_id : undefined, { refuseOverLive: true });
+    }
+
     // Brand guidelines + market strategy for maximum context. The shared
     // projection resolves the persisted brand logo attachments-first and
     // org-aware — an org member's brand (incl. the uploaded logo) lives on
@@ -735,10 +745,12 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
       bridgeOutUrl: typeof bridge_out_url === "string" ? bridge_out_url : undefined,
       metaPixelOverride,
       googleAds,
+      refuseOverLivePage: isOutsideAgentCall,
     });
     void emitLanderLifecycle("created", { pageId: (result as any)?.id || "unknown", userId, channel: landerChannelFromRequest(req), mode: "cold_start", outcome: (result as any)?.status === "failed" ? "failed" : "ok" });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error instanceof LivePageUnderEditError) return res.status(409).json({ error: error.message });
     console.error("[LP GENERATION] Error generating landing page:", {
       userId: (req as unknown as AuthenticatedRequest).user?.userId,
       errorName: error?.name,
@@ -1116,6 +1128,9 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
 
     const { name } = req.body;
     const newName = name || `${original.name} (copy)`;
+    // ENG-2840: as for /generate.
+    const { isOutsideAgentCall } = req as AuthenticatedRequest;
+    if (isOutsideAgentCall) await findReusablePageForRoute(userId, buildPageSlug(newName), undefined, { refuseOverLive: true });
 
     // Re-generate using the original prompt + full brand context (shared
     // ENG-326 projection — org-aware, persisted logo attachments-first).
@@ -1162,9 +1177,10 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
     // permits.
     const leadListWarning = await ensureLeadListAcceptsPublicSubmissions(leadListId);
 
-    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId);
+    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId, undefined, { refuseOverLivePage: isOutsideAgentCall });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error instanceof LivePageUnderEditError) return res.status(409).json({ error: error.message });
     console.error("[LP GENERATION] Error duplicating:", error);
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }

@@ -46,6 +46,8 @@ interface McpFetchOptions {
      * that makes the live change can read that API key again at its own last moment.
      */
     outsidePublishKeyId?: string;
+    /** ENG-2840: true for an outside agent's call. Signed into the self-call token as the `_ext` claim. */
+    externalMcp?: boolean;
     /**
      * A pre-minted JWT to use as the Bearer token instead of self-call token
      * generation (ENG-1596). Set by adminClientScope.ts's
@@ -92,11 +94,11 @@ async function lookupUser(userId: string): Promise<UserRecord> {
 
 const SELF_CALL_TOKEN_TTL = 600; // seconds — must outlast slow operations like v0 generation
 
-export function generateSelfCallToken(user: UserRecord, restrictionProfile?: RestrictionProfileId, outsidePublishKeyId?: string): string {
+export function generateSelfCallToken(user: UserRecord, restrictionProfile?: RestrictionProfileId, outsidePublishKeyId?: string, forOutsideAgent?: boolean): string {
   const secret = getJwtSecret();
   return jwt.sign(
-    // `_rp` and `_opk` only when they apply: any other caller's token is byte-for-byte what it always was.
-    { userId: user.userId, email: user.email, isAdmin: user.isAdmin, _svc: true, ...(restrictionProfile ? { _rp: restrictionProfile } : {}), ...(outsidePublishKeyId ? { _opk: outsidePublishKeyId } : {}) },
+    // `_rp`, `_opk` and `_ext` only when they apply: an in-product caller's token is byte-for-byte what it always was.
+    { userId: user.userId, email: user.email, isAdmin: user.isAdmin, _svc: true, ...(restrictionProfile ? { _rp: restrictionProfile } : {}), ...(outsidePublishKeyId ? { _opk: outsidePublishKeyId } : {}), ...(forOutsideAgent ? { _ext: true } : {}) },
     secret,
     { expiresIn: SELF_CALL_TOKEN_TTL }
   );
@@ -232,7 +234,7 @@ export async function mcpFetch(options: McpFetchOptions): Promise<any> {
     // When called via admin delegated access, mint the token with isAdmin:true so
     // admin REST routes (requireAdmin middleware) accept the self-call.
     const tokenUser = context.isDelegatedAccess ? { ...user, isAdmin: true } : user;
-    token = generateSelfCallToken(tokenUser, restrictionProfile, context.outsidePublishKeyId);
+    token = generateSelfCallToken(tokenUser, restrictionProfile, context.outsidePublishKeyId, context.externalMcp === true);
   }
 
   // Build URL with query params
