@@ -14,3 +14,6 @@ under `.github/` in any letter case. Catch-all route folders such as `app/[...sl
 accident), by the one-file history filter too. A file whose name holds a literal `%` can be listed but not read or written through these
 routes. The coding agent tidies `./`, leading slashes and backslashes before it reads, and refuses to stage a delete of a path the routes
 would refuse (staged, it would block every later commit of the session).
+
+`read_landing_page_file`, `edit_landing_page_file` and `update_landing_page_files` rewrite `./x`, `/x` and backslash spellings to the
+plain path before they call the routes, which judge the result; a direct route call must send the plain path itself.
