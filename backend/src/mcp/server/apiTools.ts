@@ -59,6 +59,7 @@ import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, re
 import { executeBrandRead, executeBrandUpdate } from './manageBrandWrites';
 import { executeStrategyRead, executeStrategyUpdate } from './manageStrategyWrites';
 import { buildKbListQuery, KB_LIST_TYPES, MAX_KB_LIST_LIMIT, MAX_KB_LIST_OFFSET, withoutSignedStorageLinks } from './knowledgeBaseParams';
+import { assertNotCreatingOverLivePage } from './landingCreateGuard';
 import { buildLeadListQuery, executeLeadAdd, executeLeadDelete, executeLeadListDelete, executeLeadListUpdate, executeLeadUpdate, MAX_LEAD_ROWS_PER_CALL } from './manageLeadsWrites';
 
 function normalizeSkillQuery(value: unknown): string {
@@ -2500,6 +2501,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // The route names a page without a name after the start of its prompt.
+    await assertNotCreatingOverLivePage(args.name || String(args.prompt ?? '').slice(0, 60), context);
     const data = await mcpFetch({
       method: 'POST', path: '/api/landing-pages/v0/generate', context: ctx(context),
       body: { prompt: args.prompt, name: args.name, lead_list_id: args.lead_list_id, template_id: args.template_id, site_id: args.site_id, mode: args.mode, originating_session_id: context?.sessionId },

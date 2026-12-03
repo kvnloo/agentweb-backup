@@ -25,6 +25,7 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
+import { assertNotCreatingOverLivePage } from './landingCreateGuard';
 
 /** The reusable staging branch preview deployments build from. */
 const PREVIEW_BRANCH = 'draft/agentweb-preview';
@@ -58,6 +59,7 @@ mcpToolRegistry.register({
     },
   },
   execute: async (args: any, context: any) => {
+    await assertNotCreatingOverLivePage(args?.name, context);
     const generated: any = await mcpFetch({
       method: 'POST',
       path: '/api/landing-pages/v0/generate',
