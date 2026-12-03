@@ -6,6 +6,7 @@ import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { clearDisconnectFlag } from '../services/linkedInConnectionHealth';
 import {
   findOwnUnipileAccount,
+  hasCachedUnipileData,
   isSiteWideUnipileAccountId,
   isUnipileAccountHeldByOrgMember,
 } from '../services/unipileAccountOwnership';
@@ -190,14 +191,17 @@ const NOT_CONFIRMABLE: Refusal = {
 async function refusalFromRecords(userId: string, accountId: string): Promise<Refusal | null> {
   if (await isSiteWideUnipileAccountId(accountId)) return NOT_ADDABLE;
   if (await isUnipileAccountHeldByOrgMember(userId, accountId)) return NOT_ADDABLE;
+  // The provider no longer shows a deleted account either, so without this its former holder's
+  // cached connections and invitations would pass to whoever saved the id next.
+  if (await hasCachedUnipileData(accountId)) return NOT_ADDABLE;
   return null;
 }
 
 /**
  * The browser tells us which account it just connected, so the provider has to bear that out:
  * only an account it created moments ago can be new to this user. An account it does not show
- * yet is let through as a placeholder (it cannot be anyone's established account); any other
- * failure to get a record proves nothing and is refused.
+ * yet is let through as a placeholder (our records, checked first, show nobody using it); any
+ * other failure to get a record proves nothing and is refused.
  */
 function refusalFromProvider({ record, neverFound }: AccountLookup): Refusal | null {
   if (!record) return neverFound ? null : NOT_CONFIRMABLE;

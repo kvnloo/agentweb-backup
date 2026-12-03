@@ -97,6 +97,18 @@ export async function isSiteWideUnipileAccountId(accountId: string, opts: { enab
   return entries.some((entry) => entry.account_id === accountId && (!opts.enabledOnly || entry.enabled !== false));
 }
 
+/**
+ * Whether connections or invitations are cached under this id. That data outlives a disconnect,
+ * so an id that has any has been in use here and cannot be a connection new to whoever asks.
+ */
+export async function hasCachedUnipileData(accountId: string): Promise<boolean> {
+  const [{ hasConnectionCache }, { hasSentInvitationCache }] = await Promise.all([
+    import('./unipileConnectionsDb'),
+    import('./unipileSentInvitationsDb'),
+  ]);
+  return (await Promise.all([hasConnectionCache(accountId), hasSentInvitationCache(accountId)])).some(Boolean);
+}
+
 /** Whether another member of the caller's org already has this account on their record. */
 export async function isUnipileAccountHeldByOrgMember(userId: string, accountId: string): Promise<boolean> {
   const { userDb, orgDb } = await import('./db');
