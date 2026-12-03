@@ -379,10 +379,10 @@ export const emailService = {
   /**
    * ENG-3234: invitation for an applicant from the Zoma waitlist. Zoma signups start in the
    * user's AI assistant, so the approved applicant goes back there and connects Zoma again;
-   * the link is Zoma's own setup guide. The AgentWeb sendInvitation above is unchanged.
+   * the link is Zoma's own site. The AgentWeb sendInvitation above is unchanged.
    */
   async sendZomaInvitation(email: string) {
-    const setupUrl = 'https://docs.agentweb.pro/zoma';
+    const setupUrl = 'https://zomamcp.com';
     const subject = "You're in - your Zoma invitation";
     const html = zomaEmail(
       `<h2 style="${Z.heading}">Welcome to Zoma!</h2>` +

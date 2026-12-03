@@ -38,7 +38,7 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 /** At most this many ad accounts per platform are read for one user. */
 const MAX_ACCOUNTS_PER_PLATFORM = 5;
 const UNSUBSCRIBE_CONTEXT = 'zoma-weekly-report-unsubscribe';
-const DOCS_URL = 'https://docs.agentweb.pro/zoma';
+const DOCS_URL = 'https://zomamcp.com';
 const SUPPORT_EMAIL = 'support@agentweb.pro';
 
 // ---------------------------------------------------------------------------------------------
