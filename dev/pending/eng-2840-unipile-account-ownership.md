@@ -13,6 +13,12 @@ from the caller.
   before it is used: `resolveLinkedInAccountForWrite` (own or org-shared) for use,
   `findOwnUnipileAccount` (own record only) for disconnect and reconnect.
 - Site-wide accounts are usable only for the Emma read actions that fall back to them.
+- A `list_id` or `lead_id` from a model must pass `canDestructiveCrmList` before anything is
+  written to the lead.
+- To disconnect a LinkedIn row, ask `planUnipileDisconnect` which id to revoke and which rows stop
+  working. Two rows can name one Unipile account.
+- The Unipile SDK drops the HTTP status of a failed request and keeps only the response body. A
+  status is known only if the body states it (`structuredError.status`).
 
 ### What changed
 
@@ -30,11 +36,19 @@ from the caller.
 - `POST /api/crm/check-linkedin-connections` takes the account from a list only if the caller can
   read that list.
 - Admin assign refuses a malformed id.
+- Emma `send-inmail` still sends, but records on a lead only when the caller may change its list.
+  `update-conversation-history` refuses otherwise.
+- The org-share guard (disconnect route and Emma `revoke_linkedin_account`) covers every row of the
+  user that the revoke would cut off.
+- Emma `revoke_linkedin_account` revokes Unipile's id for a legacy row and pauses actions queued
+  under any id that goes out of use. For a replaced legacy row it removes the row only and says so.
 
 ### Assumptions to confirm against the live provider
 
 - A hosted-auth "create" connection always yields a new account whose `created_at` is current.
-- An account that is not yet provisioned answers 404, not another error.
+- An account that is not yet provisioned answers 404, with `status: 404` in a JSON body, not another
+  error. The body reading is covered against the real SDK and a local server
+  (`unipileAccountLookup.sdk.test.ts`); what the provider actually sends is not.
 
 If either is wrong the symptom is a refused first connection; refusals are logged as
 `Refused to add account`.
