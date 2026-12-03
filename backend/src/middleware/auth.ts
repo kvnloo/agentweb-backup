@@ -1,8 +1,7 @@
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { userDb } from '../services/db';
-import { getJwtSecret } from '../config/jwt';
+import { verifyLoginToken } from '../utils/loginToken';
 import { normalizeRestrictionClaim, type RestrictionProfileId } from '../services/toolRestrictionProfiles';
 
 export interface AuthenticatedRequest extends Request {
@@ -79,10 +78,7 @@ export async function getUserFromToken(req: Request): Promise<{
   }
 
   try {
-    const decoded = jwt.verify(
-      token,
-      getJwtSecret()
-    ) as UserPayload;
+    const decoded = verifyLoginToken<UserPayload>(token);
 
     // Evaluation Access Portal delegation stays a candidate principal; generic delegation remains denied.
     if (isEvaluationUser(decoded.userId) || isEvaluationUser(decoded.delegateAccess?.targetUserId) || isEvaluationUser(decoded.delegateAccess?.adminUserId)) {
