@@ -15,6 +15,8 @@ from the caller.
 - Site-wide accounts are usable only for the Emma read actions that fall back to them.
 - A `list_id` or `lead_id` from a model must pass `canDestructiveCrmList` before anything is
   written to the lead.
+- Never use `list.linkedInAccountId` as stored. Ask `resolveListLinkedInAccountId(list)`; null means
+  the list has no usable assignment.
 - To disconnect a LinkedIn row, ask `planUnipileDisconnect` which id to revoke and which rows stop
   working. Two rows can name one Unipile account.
 - The Unipile SDK drops the HTTP status of a failed request and keeps only the response body. A
@@ -29,9 +31,20 @@ from the caller.
 - A profile URL is reduced to the segment after its first `/in/`, the same one the profile cache
   keys on. A request refused by the path check is not cached.
 - Adding an account the user does not already hold needs all of: a well-formed id, not a site-wide
-  account, not on a teammate's record, and either a provider record created in the last 30 minutes or
-  "not found" on every lookup (the provisioning-delay placeholder). Any other lookup failure answers
-  503 and the user connects again. Saving an account the user already holds is unchanged.
+  account, not on a teammate's record, no cached connections or sent invitations under the id, and
+  either a provider record created in the last 30 minutes or "not found" on every lookup (the
+  provisioning-delay placeholder). Any other lookup failure answers 503 and the user connects again.
+  Cached rows outlive a disconnect and nothing deletes them. Saving an account the user already holds
+  is unchanged.
+- The account assigned to a CRM list holds while the list owner has it on their record, or a current
+  member of the owner's org has it and either shares it with the org or may still change the list
+  (org owner, org admin, listed CRM editor). Otherwise every reader treats the list as having no
+  assignment; the stored value is left in place. So after a list changes hands the former owner's
+  account stops being used, and sync, invites and drafts fall back to the acting user's own account
+  where they already did for an unassigned list, without a separate notice. The lead connection sync
+  and the Emma conversation-status read report that the assigned account is no longer available, the
+  connected-leads filter returns nothing and the connection-alert cron skips the list. A member who
+  left and kept the list keeps its assignment.
 - Emma `linkedin_outreach` refuses a named account the caller may not use, for every action.
 - `POST /api/crm/check-linkedin-connections` takes the account from a list only if the caller can
   read that list.
@@ -43,6 +56,12 @@ from the caller.
   user that the revoke would cut off.
 - Emma `revoke_linkedin_account` revokes Unipile's id for a legacy row and pauses actions queued
   under any id that goes out of use. For a replaced legacy row it removes the row only and says so.
+- The shared profile and company caches ask the provider under the id with surrounding spaces
+  removed. A failed or empty lookup is served again only to the same spelling, because the cache key
+  lower-cases ids.
+- `listUserOwnedUnipileAccountIds` returns both ids of a legacy row, Unipile's first (pass
+  `oneNamePerAccount` to count accounts). The CRM sent and received invitation lists and the daily
+  quota accept either, and default to Unipile's.
 
 ### Assumptions to confirm against the live provider
 
@@ -56,7 +75,13 @@ If either is wrong the symptom is a refused first connection; refusals are logge
 
 ### Not covered
 
-- Bindings saved before this change are not re-checked. Whether another customer outside the caller's
-  org already holds an id cannot be answered without an index on Unipile id, which is a data-plane
-  change. The 30-minute window is what protects established accounts across orgs.
-- The LinkedIn account stored on a CRM list is checked when it is set, not each time it is used.
+- Account records saved before this change are not re-checked. Whether another customer outside the
+  caller's org already holds an id cannot be answered without an index on Unipile id, which is a
+  data-plane change. For an account with nothing cached yet, the 30-minute window is what protects it
+  across orgs.
+- The company cache still stores a failure caused by the account used for the lookup, and serves it
+  to every customer for an hour. The profile cache already leaves those out.
+- A cached failure cannot be overwritten before it expires, so while one lasts, other spellings of
+  the id ask the provider each time.
+- Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
+  before: the cache is filed under Unipile's id.
