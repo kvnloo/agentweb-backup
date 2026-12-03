@@ -8,7 +8,7 @@ import { createZomaRouter } from '../routes/zoma';
 import { buildPasswordResetEmail } from '../services/passwordResetEmail';
 import { ZOMA_MARK_SVG, zomaEmail, zomaEmailLogoUrl, zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { measurementReportEmail } from '../mcp/zomaReportSchedule';
-import { ZOMA_MEASUREMENT_REPORT_TEMPLATE } from '../mcp/zomaMeasurementReport';
+import { renderMeasurementReportHtml, ZOMA_MEASUREMENT_REPORT_TEMPLATE } from '../mcp/zomaMeasurementReport';
 import { trialReminderEmail } from '../mcp/zomaBilling';
 
 const NIGHT = 'bgcolor="#070b0e"';
@@ -18,6 +18,25 @@ const expectZomaEmail = (html: string) => {
   expect(html).toContain(NIGHT);
   expect(html).toMatch(/<img src="[^"]+\/zoma-email-logo\.png" width="185" height="41" alt="ZOMA"/);
 };
+
+const report = (over: Record<string, unknown> = {}) =>
+  ({
+    account_id: '111',
+    currency: 'USD',
+    date_range: { since: '2026-11-01', until: '2026-11-07' },
+    conversion_event: 'purchase',
+    new_account: false,
+    totals: { spend: 1670, impressions: 73000, clicks: 1090, ctr: 1.49, cpc: 1.53, conversions: 12, roas: 1.79, crm_leads: 20, cost_per_lead: 83.5 },
+    campaigns: [{}, {}],
+    caveats: [{ scope: 'campaign', text: 'x' }],
+    findings: [{ type: 'no_conversions', campaign_id: '1', campaign_name: 'Old <b>offer</b>', text: 'Old <b>offer</b> spent 80.00 USD.' }],
+    excluded_from_conversion_findings: [{ campaign_id: '2', campaign_name: 'Brand video', reason: 'OUTCOME_ENGAGEMENT campaign with no destination URL' }],
+    breakdowns: {},
+    industryBenchmark: { line: 'Industry benchmark: N/A', industry: null, benchmark: 'N/A', note: 'Tell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).' },
+    report_url: 'https://files.test/r?a=1&b=2',
+    summary: 'Measurement report for act_111.\nIndustry benchmark: N/A\nTell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).',
+    ...over,
+  }) as any;
 
 describe('ENG-3234 Zoma emails', () => {
   const saved = process.env.CUSTOMER_FRONTEND_URL;
@@ -44,25 +63,6 @@ describe('ENG-3234 Zoma emails', () => {
     expect(agentweb.html).not.toContain('zoma-email-logo');
     expect(agentweb.html).not.toContain(NIGHT);
   });
-
-  const report = (over: Record<string, unknown> = {}) =>
-    ({
-      account_id: '111',
-      currency: 'USD',
-      date_range: { since: '2026-11-01', until: '2026-11-07' },
-      conversion_event: 'purchase',
-      new_account: false,
-      totals: { spend: 1670, impressions: 73000, clicks: 1090, ctr: 1.49, cpc: 1.53, conversions: 12, roas: 1.79, crm_leads: 20, cost_per_lead: 83.5 },
-      campaigns: [{}, {}],
-      caveats: [{ scope: 'campaign', text: 'x' }],
-      findings: [{ type: 'no_conversions', campaign_id: '1', campaign_name: 'Old <b>offer</b>', text: 'Old <b>offer</b> spent 80.00 USD.' }],
-      excluded_from_conversion_findings: [{ campaign_id: '2', campaign_name: 'Brand video', reason: 'OUTCOME_ENGAGEMENT campaign with no destination URL' }],
-      breakdowns: {},
-      industryBenchmark: { line: 'Industry benchmark: N/A', industry: null, note: 'Tell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).' },
-      report_url: 'https://files.test/r?a=1&b=2',
-      summary: 'Measurement report for act_111.\nIndustry benchmark: N/A\nTell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).',
-      ...over,
-    }) as any;
 
   it('lays the measurement report email out as figures and findings, and keeps both links, escaped', () => {
     const { html, text } = measurementReportEmail(report(), 'https://api.test/u?t=abc');
@@ -125,6 +125,14 @@ describe('ENG-3234 Zoma browser pages', () => {
   it('escapes the page title', () => {
     expect(zomaPageDocument('<x>', '')).toContain('<title>&lt;x&gt;</title>');
     expect(zomaPageDocument('<x>', '')).toContain('<h1>&lt;x&gt;</h1>');
+  });
+
+  it('keeps tool names and agent instructions off the full report page a person opens', () => {
+    const html = renderMeasurementReportHtml(report({ campaigns: [], findings: [], caveats: [] }));
+    expect(html).toContain('Industry benchmark: N/A');
+    expect(html).toContain('Tell your agent which industry you are in');
+    expect(html).toContain('Engagement campaign with no destination URL');
+    expect(html).not.toMatch(/zoma_|SET_INDUSTRY|Agent:|OUTCOME_/);
   });
 
   it('puts the mark on the measurement report page', () => {
