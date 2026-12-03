@@ -1363,11 +1363,16 @@ export class MetaService {
   /**
    * Pages opted in via Business Manager (Facebook Login for Business) are missing
    * from /me/accounts but listed in debug_token granular_scopes.target_ids.
-   * strict=false (getPages): best-effort, failures return what was found / [].
-   * strict=true (OAuth health): debug_token errors, a pages_show_list grant with
-   * no target_ids (Meta omits them when the grant "applies to all"), or any
-   * failed Page read throw, so callers record pagesError instead of a confirmed
-   * zero or partial list.
+   *
+   * strict=false (getPages / sweep): best-effort; unreadable Pages are skipped,
+   *   any other failure returns []. Never truncates the list.
+   * strict=true (OAuth connect health): throws only when we end up with NO
+   *   readable Page but something actually failed (debug_token error, a Page
+   *   read failed, too many Pages), so the caller records pagesError instead
+   *   of a confirmed zero. If at least one Page reads OK we keep the readable
+   *   ones (the list may be partial). A grant with missing/empty target_ids
+   *   returns [] (same as before this change) until we have seen a live
+   *   response of that shape.
    */
   private async getPagesFromGranularScopes(
     accessToken: string,
@@ -1387,18 +1392,18 @@ export class MetaService {
       const dbg: any = await dbgRes.json();
       if (dbg?.error) throw new Error(`debug_token failed: ${dbg.error.message || 'unknown error'}`);
       const granular: any[] = Array.isArray(dbg?.data?.granular_scopes) ? dbg.data.granular_scopes : [];
-      const showList = granular.find((g: any) => g?.scope === 'pages_show_list');
-      const rawIds: unknown[] = Array.isArray(showList?.target_ids) ? showList.target_ids : [];
-      if (showList && rawIds.length === 0 && strict) {
-        throw new Error('pages_show_list granted without target_ids; Page access cannot be confirmed');
-      }
-      const pageIds = [...new Set(rawIds.filter((x): x is string => typeof x === 'string' && !!x.trim()).map(x => x.trim()))];
+      const rawIds: unknown[] = granular.find((g: any) => g?.scope === 'pages_show_list')?.target_ids;
+      // Meta documents target_ids as integers; we've only seen strings. Accept both.
+      const pageIds = [...new Set((Array.isArray(rawIds) ? rawIds : [])
+        .filter(x => (typeof x === 'string' || typeof x === 'number') && String(x).trim())
+        .map(x => String(x).trim()))];
       if (pageIds.length === 0) return [];
-      if (pageIds.length > META_GRANULAR_MAX_PAGES) {
-        if (strict) throw new Error(`granular Page list exceeded ${META_GRANULAR_MAX_PAGES}; treating health as unknown`);
-        pageIds.length = META_GRANULAR_MAX_PAGES;
+      if (strict && pageIds.length > META_GRANULAR_MAX_PAGES) {
+        // Connect-time only: never present a truncated list as complete.
+        throw new Error(`granular Page list has ${pageIds.length} Pages (> ${META_GRANULAR_MAX_PAGES}); Page access not verified at connect`);
       }
 
+      const failures: string[] = [];
       const readPage = async (pageId: string): Promise<MetaPage | null> => {
         try {
           const pageRes = await fetch(
@@ -1408,9 +1413,9 @@ export class MetaService {
           const page: any = await pageRes.json();
           if (page?.error || !page?.id) throw new Error(page?.error?.message ?? 'no id in response');
           // tasks omitted — the field is not readable on business-task-assigned pages
-          return { id: page.id, name: page.name, access_token: page.access_token, category: page.category };
+          return { id: String(page.id), name: page.name, access_token: page.access_token, category: page.category };
         } catch (err: any) {
-          if (strict) throw new Error(`Page ${pageId} read failed: ${err?.message ?? err}`);
+          failures.push(`${pageId}: ${err?.message ?? err}`);
           console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${err?.message ?? err}`);
           return null;
         }
@@ -1421,7 +1426,10 @@ export class MetaService {
         const batch = await Promise.all(pageIds.slice(k, k + META_GRANULAR_CONCURRENCY).map(readPage));
         for (const p of batch) if (p) pages.push(p);
       }
-      this.log(`getPages granular fallback returned ${pages.length} page(s)`);
+      if (strict && pages.length === 0 && failures.length > 0) {
+        throw new Error(`no granted Page could be read (${failures.join('; ')})`);
+      }
+      this.log(`getPages granular fallback returned ${pages.length}/${pageIds.length} page(s)`);
       return pages;
     } catch (error: any) {
       if (strict) throw error;
