@@ -570,7 +570,10 @@ describe('the email', () => {
 
   it('the HTML draws the charts with table cells (no images, no scripts), one colour per platform', () => {
     const e = email();
-    expect(e.html).not.toMatch(/<img|<script|<svg|<canvas/i);
+    // ENG-3234: the one image is the Zoma logo in the header; the charts still need none.
+    expect(e.html.match(/<img[^>]*>/gi)).toHaveLength(1);
+    expect(e.html.match(/<img[^>]*>/i)![0]).toContain('/zoma-email-logo.png');
+    expect(e.html).not.toMatch(/<script|<svg|<canvas/i);
     // Bars must survive desktop Outlook (the Word renderer ignores font-size:0): 1px type and an exact line height.
     expect(e.html).not.toContain('font-size:0');
     expect(e.html).toContain('font-size:1px;line-height:1px;mso-line-height-rule:exactly');
