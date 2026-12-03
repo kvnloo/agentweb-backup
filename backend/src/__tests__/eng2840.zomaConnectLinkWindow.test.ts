@@ -183,7 +183,7 @@ const google: Flow = {
   name: 'Google Ads',
   platform: 'google_ads',
   arrive: (params) => arrival((finalize, connect) => completeGoogleConnect(params, googleDeps({ finalize, connect })), googleFound(['1234567890'])),
-  invalid: `This Google Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
+  invalid: `This Google Ads connection link is invalid or has expired.\n\n${ZOMA_BACK_TO_AGENT}`,
   first: () => defaultZomaGoogleDeps.mintLink('u1'),
   decline: (state) => completeGoogleConnect({ state, error: 'access_denied' }, googleDeps()),
   declined: { title: 'Google Ads not connected', message: 'Google Ads was not connected. Zoma needs read access to your Google Ads account to continue.', retryLabel: 'Connect Google Ads again' },
@@ -216,7 +216,7 @@ const linkedIn: Flow = {
   name: 'LinkedIn Ads',
   platform: 'linkedin_ads',
   arrive: (params) => arrival((finalize, connect) => completeLinkedInAdsConnect(params, linkedInDeps({ finalize, connect })), linkedInFound(1)),
-  invalid: `This LinkedIn Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
+  invalid: `This LinkedIn Ads connection link is invalid or has expired.\n\n${ZOMA_BACK_TO_AGENT}`,
   first: () => defaultZomaLinkedInAdsDeps.mintLink('u1'),
   decline: (state) => completeLinkedInAdsConnect({ state, error: 'user_cancelled_authorize' }, linkedInDeps()),
   declined: { title: 'LinkedIn Ads not connected', message: 'LinkedIn Ads was not connected. Zoma needs read access to your LinkedIn ad account to continue.', retryLabel: 'Connect LinkedIn Ads again' },
@@ -270,7 +270,7 @@ describe.each([meta, google, linkedIn].map((f): [string, Flow] => [f.name, f]))(
       state = stateOf(page.retryUrl);
     }
     expect(offeredAt).toEqual([9, 18, 27, 36, 45, 54]);
-    expect(page).toEqual({ kind: 'page', status: 400, title: flow.declined.title, message: `${flow.declined.message} ${ZOMA_BACK_TO_AGENT}` });
+    expect(page).toEqual({ kind: 'page', status: 400, title: flow.declined.title, message: `${flow.declined.message}\n\n${ZOMA_BACK_TO_AGENT}` });
   });
 
   it('declining twice within the hour shows the same page and retry button as the first time', async () => {
