@@ -452,7 +452,7 @@ router.post('/post-on-account', async (req: Request, res: Response) => {
     // YouTube's transfer — happens here, minutes later. Rebuild the run's re-check
     // hook from the session it forwarded so the adapters bind the write to consent
     // as it stands at the write. No session header means an ordinary interactive
-    // call, which is not gated and gets no hook.
+    // call, which is not gated and gets no hook. An outside agent's call carries the id of its key instead, and the hook reads that key again.
     const toolContext = buildScheduledPublishContext(req);
     const result = await svc.postOnConnectedAccount(
       userId(req), req.body.account_id, req.body.content, req.body.media_urls || [],

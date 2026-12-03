@@ -1900,7 +1900,8 @@ router.post("/generated/:id/publish", async (req, res: Response) => {
     // revokes in that window would otherwise still get a public deployment. Rebuild
     // the run's re-check from the session the tool forwarded and run it now, after all
     // the reads and immediately before the write, so no window is left after this
-    // point. No session header means an interactive publish, which is not gated.
+    // point. No session header means an interactive publish, which is not gated; an outside agent's
+    // publish carries the id of its key instead, and that key is read again here.
     // There are TWO writes that can advance main — the standard merge and the 409
     // fallback's force-update — and the fallback reaches its one through a failed
     // merge and another 30s branch read, so a single check up front would let that
