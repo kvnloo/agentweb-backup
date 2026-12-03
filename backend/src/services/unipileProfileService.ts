@@ -53,6 +53,8 @@ export interface UnipileCacheRow {
   rawData: any;
   status: 'hit' | 'not_found' | 'error';
   errorMessage?: string;
+  /** On a failed row, the id as the provider was asked for it. */
+  askedFor?: string;
   expiresAt: number;           // epoch seconds
   fetchedAt: string;
 }
@@ -161,6 +163,12 @@ function stripViewerRelativeFields(raw: any): any {
   return out;
 }
 
+/** The id the provider is asked for: the input itself, or the segment after /in/ of a URL. */
+function providerSpelling(identifierOrUrl: string): string {
+  const marker = identifierOrUrl.indexOf('/in/');
+  return marker < 0 ? identifierOrUrl : identifierOrUrl.slice(marker + '/in/'.length).split(/[/?#]/)[0];
+}
+
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 export class UnipileProfileService {
@@ -182,16 +190,21 @@ export class UnipileProfileService {
       throw new Error('UnipileProfileService.getProfile: account_id is required');
     }
     const mk = memKey(key);
+    // The key lower-cases ids and the provider's own are case-sensitive, so a cached failure
+    // answers only for the spelling that got it (ENG-2840).
+    const askedFor = providerSpelling(identifierOrUrl);
+    const answers = (row: UnipileCacheRow) =>
+      row.status === 'hit' || row.askedFor === undefined || row.askedFor === askedFor;
 
     if (!opts.forceRefresh) {
       const lruHit = memGet(mk);
-      if (lruHit) {
+      if (lruHit && answers(lruHit)) {
         if (lruHit.status === 'error') throw new Error(lruHit.errorMessage || 'cached upstream error');
         return this.rowToResult(lruHit, true);
       }
 
       const ddbHit = await this.deps.store.get(key.canonicalId, key.sk);
-      if (ddbHit) {
+      if (ddbHit && answers(ddbHit)) {
         memSet(mk, ddbHit);
         if (ddbHit.status === 'error') throw new Error(ddbHit.errorMessage || 'cached upstream error');
         return this.rowToResult(ddbHit, true);
@@ -234,6 +247,7 @@ export class UnipileProfileService {
         rawData: null,
         status: 'error',
         errorMessage: message,
+        askedFor,
         expiresAt: Math.floor(Date.now() / 1000) + ERROR_TTL_SECONDS,
         fetchedAt: new Date().toISOString(),
       };
@@ -252,6 +266,7 @@ export class UnipileProfileService {
       cacheType: 'unipile',
       rawData: persisted,
       status: negative ? 'not_found' : 'hit',
+      ...(negative ? { askedFor } : {}),
       expiresAt:
         Math.floor(Date.now() / 1000) +
         (negative ? NEGATIVE_TTL_SECONDS : HIT_TTL_SECONDS),

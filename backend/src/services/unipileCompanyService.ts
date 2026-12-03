@@ -44,6 +44,8 @@ export interface UnipileCompanyCacheRow {
   rawData: any;
   status: 'hit' | 'not_found' | 'error';
   errorMessage?: string;
+  /** On a failed row, the id as the provider was asked for it. */
+  askedFor?: string;
   expiresAt: number;
   fetchedAt: string;
 }
@@ -158,13 +160,17 @@ export class UnipileCompanyService {
       throw new Error('UnipileCompanyService.getCompany: account_id is required');
     }
     const mk = memKey(key);
+    // The key lower-cases ids and not every provider id ignores case, so a cached failure
+    // answers only for the spelling that got it (ENG-2840).
+    const answers = (row: UnipileCompanyCacheRow) =>
+      row.status === 'hit' || row.askedFor === undefined || row.askedFor === identifier;
 
     if (!opts.forceRefresh) {
       const lruHit = memGet(mk);
-      if (lruHit) return this.rowToResult(lruHit, true);
+      if (lruHit && answers(lruHit)) return this.rowToResult(lruHit, true);
 
       const ddbHit = await this.deps.store.get(key.canonicalId, key.sk);
-      if (ddbHit) {
+      if (ddbHit && answers(ddbHit)) {
         memSet(mk, ddbHit);
         return this.rowToResult(ddbHit, true);
       }
@@ -184,6 +190,7 @@ export class UnipileCompanyService {
         rawData: null,
         status: 'error',
         errorMessage: err?.message ?? String(err),
+        askedFor: identifier,
         expiresAt: Math.floor(Date.now() / 1000) + ERROR_TTL_SECONDS,
         fetchedAt: new Date().toISOString(),
       };
@@ -202,6 +209,7 @@ export class UnipileCompanyService {
       cacheType: 'unipile_company',
       rawData: persisted,
       status: negative ? 'not_found' : 'hit',
+      ...(negative ? { askedFor: identifier } : {}),
       expiresAt:
         Math.floor(Date.now() / 1000) +
         (negative ? NEGATIVE_TTL_SECONDS : HIT_TTL_SECONDS),
