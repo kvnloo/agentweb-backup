@@ -2397,6 +2397,8 @@ async function loadIntegrationsForPage(page: GeneratedLandingPage): Promise<{
   };
 }
 
+const UNKNOWN_ENV_VAR_ID = "This project has no environment variable with that id. Reload and try again.";
+
 // ---------------------------------------------------------------------------
 // Helper: save integrations for a given page (no auth check).
 // Upserts/deletes env vars on the Vercel project and triggers a redeployment.
@@ -2418,6 +2420,12 @@ async function saveIntegrationsForPage(
   const { recaptcha, custom } = body;
 
   const envMap = await getProjectEnvVars(vercelProjectId);
+  // An id to remove is the caller's text and goes into a Vercel URL signed with the team token: only an id this project lists is used.
+  // Checked before anything is written.
+  const listedIds = new Set<unknown>(Object.values(envMap).flatMap((entry) => entry.ids));
+  if (Array.isArray(custom) && custom.some((entry) => entry?.key && entry._delete && entry.id && !listedIds.has(entry.id))) {
+    throw new Error(UNKNOWN_ENV_VAR_ID);
+  }
   const updated: string[] = [];
   const allTargets = ["production", "preview", "development"];
 
@@ -2519,7 +2527,7 @@ router.put("/generated/:id/integrations", editRateLimiter, async (req: Request, 
       const { updated } = await saveIntegrationsForPage(page, req.body);
       res.json({ success: true, updated });
     } catch (saveErr: any) {
-      if (saveErr.message?.includes("no Vercel project")) {
+      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID) {
         return res.status(400).json({ error: saveErr.message });
       }
       throw saveErr;
@@ -3205,6 +3213,7 @@ router.put("/site/integrations", async (req: Request, res: Response) => {
     return res.json(payload);
   } catch (err) {
     console.error("PUT /site/integrations failed:", err);
+    if ((err as Error)?.message === UNKNOWN_ENV_VAR_ID) return res.status(400).json({ error: UNKNOWN_ENV_VAR_ID });
     return res.status(500).json({ error: "Failed to save integrations" });
   }
 });

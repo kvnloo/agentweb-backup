@@ -483,11 +483,19 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
     if (!page || page.userId !== userId) {
       return res.status(404).json({ error: "Landing page not found" });
     }
-    if (!page.subdomainPrefix) {
+    if (!page.subdomainPrefix || !page.vercelProjectId) {
       return res.status(400).json({ error: "No subdomain prefix set for this page" });
     }
 
-    const fullDomain = `${page.subdomainPrefix}.${mainDomain}`;
+    // mainDomain is the caller's text, and it goes into a Vercel URL signed with the team token and into the repo's middleware: as when
+    // the prefix was set, only a domain attached to this page's project is used.
+    const normalizedMain = mainDomain.toLowerCase().trim();
+    const ownedDomains = await listDomains(userId, page.vercelProjectId);
+    if (!ownedDomains.some((d) => d.domain?.toLowerCase() === normalizedMain)) {
+      return res.status(403).json({ error: "mainDomain is not attached to this project" });
+    }
+
+    const fullDomain = `${String(page.subdomainPrefix).toLowerCase().trim()}.${normalizedMain}`;
 
     // Remove from Vercel
     await removePageSubdomainFromVercel(page.vercelProjectId, fullDomain);
@@ -508,7 +516,7 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
 
     const domainMap: Record<string, string> = {};
     for (const p of remainingPages) {
-      domainMap[`${p.subdomainPrefix}.${mainDomain}`] = p.slug ? `/${p.slug}` : "/";
+      domainMap[`${p.subdomainPrefix}.${normalizedMain}`] = p.slug ? `/${p.slug}` : "/";
     }
 
     // Update GitHub middleware

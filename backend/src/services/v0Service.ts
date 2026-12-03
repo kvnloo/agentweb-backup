@@ -6,6 +6,7 @@ import path from "path";
 import { getV0ApiKey, getGitHubOrgToken, getVercelToken, getLandingPagesConfig } from "../utils/secretsManager";
 import { resolveLandingPageGa4 } from "../utils/landingPageGa4";
 import { encodeRepoFilePath } from "../utils/repoFilePath";
+import { urlPathSegment } from "../utils/urlPathSegment";
 import { injectGtmIntoLayoutFiles } from "../utils/gtmInjection";
 import { injectUtmDecorationIntoLayoutFiles, type LanderUtmLayers } from "../utils/landerUtmDecoration";
 import { getCustomerUtmDefault, getLanderUtmOverride } from "./landerUtmStore";
@@ -6461,7 +6462,7 @@ export async function upsertEnvVar(
   if (idsToDelete.length) {
     await Promise.all(
       idsToDelete.map((id) =>
-        axios.delete(`https://api.vercel.com/v10/projects/${vercelProjectId}/env/${id}`, {
+        axios.delete(`https://api.vercel.com/v10/projects/${urlPathSegment(vercelProjectId)}/env/${urlPathSegment(id)}`, {
           headers,
           timeout: VERCEL_API_TIMEOUT_MS,
         }).catch(() => {})
@@ -6480,9 +6481,10 @@ export async function deleteEnvVar(
   vercelProjectId: string,
   envId: string
 ): Promise<void> {
+  const url = `https://api.vercel.com/v10/projects/${urlPathSegment(vercelProjectId)}/env/${urlPathSegment(envId)}`;
   const vercelToken = await getVercelToken();
   await axios.delete(
-    `https://api.vercel.com/v10/projects/${vercelProjectId}/env/${envId}`,
+    url,
     {
       headers: { Authorization: `Bearer ${vercelToken}` },
       timeout: VERCEL_API_TIMEOUT_MS,
