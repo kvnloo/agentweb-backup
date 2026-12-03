@@ -5136,36 +5136,71 @@ describe("v0Service - addPageToExistingRepo (Vercel deployment polling)", () => 
   };
 
   describe("ENG-2840: a sub-page an outside agent asks for", () => {
-    const notFound = () => Object.assign(new Error("Not Found"), { response: { status: 404 } });
-    const build = () =>
-      generateLandingPage("user-1", "Create re-engagement page", "PHSA Re-engagement", {}, undefined, undefined, { outsideCaller: true });
+    const answered = (status: number) => Object.assign(new Error(`status ${status}`), { response: { status } });
+    const build = (name: string) =>
+      generateLandingPage("user-1", "Create a page", name, {}, undefined, undefined, { outsideCaller: true });
+    const looks = (slug: string) => mockAxiosGet.mock.calls.filter(([url]: any[]) => String(url).includes(`/contents/app/${slug}?ref=main`));
+    const archived = () => mockUpdate.mock.calls.filter(([p]: any[]) => p.ExpressionAttributeValues?.[":archived"] === true);
     // Queued answers outlive `clearAllMocks`, and these cases count the requests in order.
     beforeEach(() => [mockAxiosGet, mockAxiosPost, mockAxiosPatch].forEach((m) => m.mockReset()));
-    const looks = () => mockAxiosGet.mock.calls.filter(([url]: any[]) => String(url).includes("/contents/app/phsa-re-engagement?ref=main"));
+
+    /** Generated, and by the time it would be committed someone else's files are at its address. */
+    const refusedAtTheCommit = async (name: string) => {
+      setupSiteRecordMock();
+      mockAxiosGet.mockRejectedValueOnce(answered(404)); // before anything is generated
+      await setupV0Mocks();
+      mockAxiosGet.mockResolvedValueOnce({ data: { tree: [] } }); // import repair scan
+      mockAxiosGet.mockResolvedValueOnce({ data: [] }); // right before the commit
+      await expect(build(name)).rejects.toMatchObject({ name: "OutsidePageCreateRefused", status: 409 });
+    };
 
     it("is not started over files the live branch already holds", async () => {
       setupSiteRecordMock();
       mockAxiosGet.mockResolvedValueOnce({ data: [] });
 
-      await expect(build()).rejects.toThrow(/already has files at \/phsa-re-engagement/);
+      await expect(build("Outside One")).rejects.toThrow(/already has files at \/outside-one/);
       expect(mockChatsCreate).not.toHaveBeenCalled();
       expect(mockPut).not.toHaveBeenCalled();
     });
 
-    it("is not committed over files that appeared while it was generated", async () => {
-      setupSiteRecordMock();
-      mockAxiosGet.mockRejectedValueOnce(notFound()); // before anything is generated
-      await setupV0Mocks();
-      mockAxiosGet.mockResolvedValueOnce({ data: { tree: [] } }); // import repair scan
-      mockAxiosGet.mockResolvedValueOnce({ data: [] }); // right before the commit: someone else's files
+    it("is not committed over files that appeared while it was generated, and leaves no page behind", async () => {
+      await refusedAtTheCommit("Outside Two");
 
-      const result = await build();
-
-      expect(result.status).toBe("failed");
-      expect(result.errorMessage).toContain("already has files");
-      expect(looks()).toHaveLength(2);
+      expect(looks("outside-two")).toHaveLength(2);
       expect(mockAxiosPost).not.toHaveBeenCalled();
       expect(mockAxiosPatch).not.toHaveBeenCalled();
+      // A page left at this address could later read as deployed, and deleting it would remove the files that are there.
+      expect(archived()).toHaveLength(1);
+      expect(archived()[0][0].Key.id).toBe(mockPut.mock.calls.find(([p]: any[]) => p.Item?.slug === "outside-two")![0].Item.id);
+    });
+
+    it("leaves no generated chat for a later build of that name to commit", async () => {
+      await refusedAtTheCommit("Outside Three");
+      setupSiteRecordMock();
+      await setupV0Mocks();
+      setupGitHubMocks();
+      setupVercelDeploySuccessMock();
+
+      await generateLandingPage("user-1", "My own words", "Outside Three", {});
+
+      expect(mockChatsCreate).toHaveBeenCalledTimes(2);
+    });
+
+    it("asks again after a passing GitHub error", async () => {
+      setupSiteRecordMock();
+      mockAxiosGet.mockRejectedValueOnce(answered(502)).mockRejectedValueOnce(answered(503)).mockResolvedValueOnce({ data: [] });
+
+      await expect(build("Outside Four")).rejects.toThrow(/already has files/);
+      expect(looks("outside-four")).toHaveLength(3);
+    });
+
+    it.each([[502, 3], [403, 1]])("gives up on GitHub answering %i after %i looks", async (status, times) => {
+      setupSiteRecordMock();
+      mockAxiosGet.mockRejectedValue(answered(status));
+
+      await expect(build("Outside Five")).rejects.toMatchObject({ name: "OutsidePageCreateRefused", status: 502 });
+      expect(looks("outside-five")).toHaveLength(times);
+      expect(mockPut).not.toHaveBeenCalled();
     });
   });
 
