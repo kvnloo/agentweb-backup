@@ -43,7 +43,7 @@ const outreach = (userId: string, args: Record<string, unknown>) =>
   linkedinOutreach(noLLM, userId, args).catch((err: any) => ({ success: false, error: String(err?.message ?? err) }));
 
 // One account per write test: the send pacer keeps state per account.
-const writers = ['writer-1', 'writer-2', 'writer-3', 'writer-4', 'writer-5', 'writer-6', 'writer-7', 'writer-8'];
+const writers = Array.from({ length: 10 }, (_, i) => `writer-${i + 1}`);
 
 beforeAll(() => initUnipileCompanyService());
 
@@ -234,6 +234,25 @@ describe('Emma linkedin_outreach: which lead a send or a history sync may write 
 
     expect(result.success).toBe(true);
     expect(written().stamps).toEqual(['bob-list']);
+  });
+
+  it.each([
+    ["withdraws a stale invitation but records nothing on another customer's list", 'writer-9', 'victim-list', []],
+    ["records a withdrawal on the caller's own list", 'writer-10', 'writer-10-list', ['writer-10-list']],
+  ])('%s', async (_label, userId, listId, recordedOn) => {
+    lead('writer-10-list', 'writer-10');
+    store.pendingInvitations.push({
+      accountId: `${userId}-acc`, invitationId: '7234567890123456789', invitedUserName: 'Prospect',
+      publicProfileUrl: 'https://www.linkedin.com/in/prospect/', sentAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const result = await outreach(userId, {
+      action: 'withdraw-stale-invitations', account_id: `${userId}-acc`, older_than_days: 30, max_withdrawals: 1, list_id: listId,
+    });
+
+    expect(result.success).toBe(true);
+    expect(requestLines()).toContain('DELETE /api/v1/users/invite/sent/7234567890123456789');
+    expect(store.engagements.map((e) => e.listId)).toEqual(recordedOn);
   });
 });
 

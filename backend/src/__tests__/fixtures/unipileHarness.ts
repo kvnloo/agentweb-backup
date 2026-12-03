@@ -18,6 +18,8 @@ export const store = {
   emailEvents: [] as Row[],
   syncStamps: [] as Array<{ listId: string; leadId: string }>,
   schedules: [] as Row[],
+  pendingInvitations: [] as Row[],
+  engagements: [] as Array<{ listId: string; eventType: string }>,
 };
 
 export interface ProviderRequest {
@@ -156,6 +158,8 @@ export function resetWorld(): void {
   store.emailEvents.length = 0;
   store.syncStamps.length = 0;
   store.schedules.length = 0;
+  store.pendingInvitations.length = 0;
+  store.engagements.length = 0;
   provider.messages.length = 0;
   provider.requests.length = 0;
   provider.accounts.clear();
@@ -196,6 +200,11 @@ export function dbModule() {
       getLeadListById: async (listId: string) => clone(store.lists.get(listId)) ?? null,
       getLeadListsByUserId: async (userId: string) => clone([...store.lists.values()].filter((l) => l.userId === userId)),
       getLeadById: async (listId: string, leadId: string) => clone(store.leads.get(`${listId}/${leadId}`)) ?? null,
+      findLeadByLinkedinInList: async (listId: string) =>
+        clone([...store.leads.values()].find((l) => l.listId === listId)) ?? null,
+      addLeadEngagement: async (listId: string, _leadId: string, engagement: Row) => {
+        store.engagements.push({ listId, eventType: engagement.eventType });
+      },
       updateLeadLinkedInSyncAt: async (listId: string, leadId: string) => { store.syncStamps.push({ listId, leadId }); },
       getEnrichmentCacheItem: async (id: string, sk: string) => clone(store.cache.get(`${id}/${sk}`)) ?? null,
       putEnrichmentCacheItem: async (row: Row) => { store.cache.set(`${row.canonicalId}/${row.fieldGroup}`, clone(row)); },
@@ -235,7 +244,8 @@ export function connectionsDbModule() {
 
 export function sentInvitationsDbModule() {
   return {
-    getAllSentInvitationsByAccount: async () => [],
+    getAllSentInvitationsByAccount: async (accountId: string) =>
+      clone(store.pendingInvitations.filter((i) => i.accountId === accountId)),
     getSentInvitationByProfileUrlAndAccount: async () => null,
     deleteSentInvitationByInvitationId: async () => undefined,
     countSentInvitationsByAccount: async () => 0,
