@@ -676,7 +676,7 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
     const { isOutsideAgentCall } = req as unknown as AuthenticatedRequest;
     if (isOutsideAgentCall) {
       // Look where generateLandingPage will: it takes any page of a site to mean that site.
-      const site = typeof site_id === "string" ? await findSiteById(site_id, userId) : null;
+      const site = typeof site_id === "string" && site_id ? await findSiteById(site_id, userId) : null;
       await findReusablePageForRoute(userId, buildPageSlug(pageName), site?.githubRepoUrl ? site.siteId ?? site.id : undefined, { refuseOverLive: true });
     }
 
