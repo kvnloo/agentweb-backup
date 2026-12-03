@@ -14,7 +14,8 @@
  *
  * The signed state is a bearer link (15 minutes, not bound to a browser), like the Meta and Google
  * connect links: whoever completes consent with it connects THEIR LinkedIn account to that user. It is
- * minted only for the user's own agent.
+ * minted for the user's own agent; these pages re-issue it only within an hour of that first link
+ * (ENG-2840, zomaSetupLinks.ts).
  *
  * Connecting is read-only toward LinkedIn: it lists ad accounts and stores a connected_accounts row,
  * stored exactly like the portal's linkedin_ads accounts (same config fields). It creates no
@@ -23,7 +24,17 @@
  */
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/jwt';
-import { defaultZomaLinkCodec, ZOMA_LINKEDIN_SELECT_PATH, ZOMA_MCP_SETUP, type ZomaLinkCodec } from './zomaSetupLinks';
+import {
+  defaultZomaLinkCodec,
+  ZOMA_LINKEDIN_SELECT_PATH,
+  ZOMA_MCP_SETUP,
+  zomaChainIat,
+  zomaMayReissue,
+  zomaMcpStateClaims,
+  zomaStateIsFor,
+  type ZomaLinkCodec,
+  type ZomaStateClaims,
+} from './zomaSetupLinks';
 import { ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
 import { logZomaSetup } from './zomaSetupLog';
 import { linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
@@ -38,10 +49,11 @@ const plainEmail = (email: unknown): string | null =>
 export interface ZomaLinkedInAdsDeps {
   links: ZomaLinkCodec;
   /** Verifies a LinkedIn OAuth state (signature AND expiry); null when invalid/expired/tampered. */
-  verifyState: (state: unknown) => { userId?: unknown; zoma?: unknown } | null;
+  verifyState: (state: unknown) => ZomaStateClaims | null;
   finalize: (userId: string, code: string) => Promise<LinkedInAdsFinalizeResult>;
   connect: (userId: string, tokenSessionId: string, accounts: LinkedInAdsAccountChoice[]) => Promise<LinkedInAdsConnectResult>;
-  mintLink: (userId: string) => Promise<string>;
+  /** A connect link; `chainIat` is passed when one of these pages re-issues it. */
+  mintLink: (userId: string, chainIat?: number) => Promise<string>;
   /** The Zoma login's email, to show whose account is being connected; undefined when unknown. */
   getUserEmail?: (userId: string) => Promise<string | undefined>;
   /** ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true"; defaults to linkedInAdsToolkitEnabled(). Off: these pages are not offered. */
@@ -57,7 +69,7 @@ export const defaultZomaLinkedInAdsDeps: ZomaLinkedInAdsDeps = {
     if (typeof state !== 'string' || !state) return null;
     try {
       const claims = jwt.verify(state, getJwtSecret()); // signature and expiry
-      return typeof claims === 'object' && claims ? (claims as { userId?: unknown; zoma?: unknown }) : null;
+      return typeof claims === 'object' && claims ? (claims as ZomaStateClaims) : null;
     } catch {
       return null;
     }
@@ -67,9 +79,9 @@ export const defaultZomaLinkedInAdsDeps: ZomaLinkedInAdsDeps = {
     (await import('../services/linkedInAdsOAuthFinalize')).finalizeLinkedInAdsOAuth({ userId, code, scopes: await currentScopes(userId), recordGrantedScopes: true }),
   connect: async (userId, tokenSessionId, accounts) =>
     (await import('../services/linkedInAdsOAuthFinalize')).connectLinkedInAdsAccounts({ userId, tokenSessionId, accounts, keepWiderExisting: true }),
-  mintLink: async (userId) => {
+  mintLink: async (userId, chainIat) => {
     const { buildLinkedInAdsConnectUrl } = await import('../services/linkedInAdsConnectUrl');
-    return buildLinkedInAdsConnectUrl(userId, { zoma: ZOMA_MCP_SETUP }, await currentScopes(userId));
+    return buildLinkedInAdsConnectUrl(userId, zomaMcpStateClaims('linkedin_ads', chainIat), await currentScopes(userId));
   },
   getUserEmail: async (userId) => {
     const user = await (await import('../services/db')).userDb.getUserById(userId);
@@ -99,9 +111,14 @@ const NOTHING_CHANGED = 'Connecting only reads your accounts — no campaign was
 /** LinkedIn lists ad accounts in several states; only an ACTIVE one can be managed. */
 const isConnectable = (account: any) => String(account?.status ?? '').toUpperCase() === 'ACTIVE';
 
-async function retryLink(userId: string, deps: ZomaLinkedInAdsDeps): Promise<string | undefined> {
+/** Undefined once the chain is past the re-issue window (ENG-2840) or when minting fails. */
+async function retryLink(userId: string, chainIat: number | undefined, deps: ZomaLinkedInAdsDeps): Promise<string | undefined> {
+  if (!zomaMayReissue(chainIat, Date.now())) {
+    logZomaSetup({ userId, step: 'linkedin_link', outcome: 'rejected', reason: 'reissue_window_over' });
+    return undefined;
+  }
   try {
-    return await deps.mintLink(userId);
+    return await deps.mintLink(userId, chainIat);
   } catch (error) {
     logZomaSetup({ userId, step: 'linkedin_link', outcome: 'error', reason: error });
     return undefined;
@@ -115,8 +132,8 @@ interface FailedPage {
   steps?: readonly string[];
 }
 
-async function failedPage(userId: string, deps: ZomaLinkedInAdsDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
-  const retryUrl = await retryLink(userId, deps);
+async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaLinkedInAdsDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
+  const retryUrl = await retryLink(userId, chainIat, deps);
   return {
     kind: 'page',
     status,
@@ -173,10 +190,15 @@ export async function completeLinkedInAdsConnect(
     return EXPIRED;
   }
   const userId = claims.userId;
+  if (!zomaStateIsFor('linkedin_ads', claims)) {
+    logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'rejected', reason: 'other_platform_state' });
+    return EXPIRED;
+  }
+  const chainIat = zomaChainIat(claims);
   if (params.error !== undefined || typeof params.code !== 'string' || !params.code) {
     const reason = typeof params.error === 'string' ? params.error : 'no_code';
     logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'denied', reason });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 400,
       title: 'LinkedIn Ads not connected',
       message: 'LinkedIn Ads was not connected. Zoma needs read access to your LinkedIn ad account to continue.',
@@ -196,7 +218,7 @@ export async function completeLinkedInAdsConnect(
     result = await deps.finalize(userId, params.code);
   } catch (error) {
     logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'failed', reason: error });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 502,
       title: 'LinkedIn Ads not connected',
       message: 'We could not finish connecting LinkedIn Ads. Please try again. (If this page was reloaded after it said "LinkedIn Ads connected", you are already done.)',
@@ -207,7 +229,7 @@ export async function completeLinkedInAdsConnect(
     // Nothing could be read from LinkedIn: that is not "no ad account", so no create-an-account steps.
     const denied = result.listStatus === 401 || result.listStatus === 403;
     logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'failed', reason: denied ? `ad_account_list_denied_${result.listStatus}` : 'ad_account_list_failed' });
-    return failedPage(userId, deps, denied
+    return failedPage(userId, chainIat, deps, denied
       ? {
         status: 403,
         title: 'LinkedIn Ads not connected',
@@ -228,7 +250,7 @@ export async function completeLinkedInAdsConnect(
   if (accounts.length === 0) {
     const other = result.adAccounts.length > 0;
     logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'failed', reason: other ? 'no_active_linkedin_ad_accounts' : 'no_linkedin_ad_accounts' });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 400,
       title: other ? 'No active LinkedIn ad account' : 'No LinkedIn ad account found',
       message: other
@@ -243,7 +265,7 @@ export async function completeLinkedInAdsConnect(
   // to a LinkedIn user so that the victim's ad accounts land on the sender's Zoma account. So the page always names
   // the Zoma account being connected and waits for an explicit Connect.
   const token = deps.links.sign(
-    { purpose: 'pick_linkedin_account', zoma: ZOMA_MCP_SETUP, uid: userId, tokenSessionId: result.tokenSessionId, linkedinAccounts: accounts },
+    { purpose: 'pick_linkedin_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, linkedinAccounts: accounts },
     600, // the parked token session lives 10 minutes
   );
   return picker(token, accounts, email);
@@ -268,6 +290,7 @@ function picker(token: string, accounts: Array<{ account_id: string; name: strin
 
 async function connectAccounts(
   userId: string,
+  chainIat: number | undefined,
   tokenSessionId: string,
   accounts: Array<{ account_id: string; name: string; currency: string; status: string }>,
   deps: ZomaLinkedInAdsDeps,
@@ -277,11 +300,11 @@ async function connectAccounts(
     result = await deps.connect(userId, tokenSessionId, accounts.map((a) => ({ adAccountId: a.account_id, adAccountName: a.name, currency: a.currency, status: a.status })));
   } catch (error) {
     logZomaSetup({ userId, step: 'linkedin_connect', outcome: 'failed', reason: error });
-    return failedPage(userId, deps, { status: 502, title: 'LinkedIn Ads not connected', message: 'We could not save your LinkedIn Ads account.' });
+    return failedPage(userId, chainIat, deps, { status: 502, title: 'LinkedIn Ads not connected', message: 'We could not save your LinkedIn Ads account.' });
   }
   if (!result.ok) {
     logZomaSetup({ userId, step: 'linkedin_connect', outcome: 'rejected', reason: result.reason });
-    return failedPage(userId, deps, { status: 400, title: 'LinkedIn Ads not connected', message: 'This connection expired before it finished. (If it already said "LinkedIn Ads connected", you are already done.)' });
+    return failedPage(userId, chainIat, deps, { status: 400, title: 'LinkedIn Ads not connected', message: 'This connection expired before it finished. (If it already said "LinkedIn Ads connected", you are already done.)' });
   }
   logZomaSetup({ userId, step: 'linkedin_connect', outcome: 'ok', reason: `${result.accounts.length}_ad_accounts${result.kept.length ? `_${result.kept.length}_kept` : ''}${result.replaced.length ? `_${result.replaced.length}_replaced_dead` : ''}` });
   return connectedPage(result.accounts.length, result.kept.length, result.replaced.length);
@@ -308,5 +331,5 @@ export async function selectLinkedInAdsAccounts(
     if (!email) return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
     return picker(params.t as string, claims.linkedinAccounts, email, 'Choose at least one LinkedIn ad account.');
   }
-  return connectAccounts(claims.uid, claims.tokenSessionId, chosen, deps);
+  return connectAccounts(claims.uid, zomaChainIat(claims), claims.tokenSessionId, chosen, deps);
 }
