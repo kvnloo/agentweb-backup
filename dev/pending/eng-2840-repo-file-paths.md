@@ -15,8 +15,10 @@ than the old checks assumed, so such a request was not confined to the caller's 
 **Behaviour changes.**
 - github-edit, update-files, file-content and file-at-commit refuse, with an explanation, paths with `%`, backslashes, control characters,
   `.` or empty parts, a leading slash, a space at either end or more than 1024 characters, and anything under `.github/` in any letter
-  case. Catch-all route folders such as `app/[...slug]/` are now accepted (the old check refused them by accident). A file whose name
-  holds a literal `%` can be listed but not read or written through these routes. The coding agent tidies `./`, leading slashes and
-  backslashes before it reads.
+  case. Catch-all route folders such as `app/[...slug]/` are now accepted (the old check refused them by accident), by the one-file
+  history filter too. A file whose name holds a literal `%` can be listed but not read or written through these routes. The coding agent
+  tidies `./`, leading slashes and backslashes before it reads, and refuses to stage a delete of a path the routes would refuse (staged,
+  it would block every later commit of the session).
 - Saving integrations with a removal that names an environment variable id the project does not list answers 400 and writes nothing.
-- Removing a page subdomain needs a main domain attached to the page's project (403 otherwise), as setting one already did.
+- Removing a page subdomain needs a main domain attached to the page's project (403 otherwise), as setting one already did. A page left
+  with a prefix after its main domain was removed needs that domain attached again first.
