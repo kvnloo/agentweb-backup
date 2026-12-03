@@ -550,6 +550,22 @@ describe('describeMetaAdsCapability — Page access (ENG-2232)', () => {
     ).toEqual({ ads_capable: false, can_create_ads: false, capability_warning: META_ADS_NO_PAGES_MESSAGE });
   });
 
+  it('does not claim reading works when the ads permission is unknown and the Page lookup failed', () => {
+    const cap = describeMetaAdsCapability(adAccount({ meta_page_health_error: 'debug_token failed' }));
+    expect(cap.ads_capable).toBe(false);
+    expect(cap.can_create_ads).toBe(false);
+    expect(cap.capability_warning).not.toMatch(/Reading ads still works/);
+    expect(cap.capability_warning).toMatch(/Ads read access is not confirmed either/);
+  });
+
+  it('still says reading works when the ads permission is granted and the Page lookup failed', () => {
+    const cap = describeMetaAdsCapability(
+      adAccount({ granted_scopes: ['ads_read'], meta_page_health_error: 'debug_token failed' })
+    );
+    expect(cap.ads_capable).toBe(true);
+    expect(cap.capability_warning).toMatch(/Reading ads still works/);
+  });
+
   it('stays capable when ads_read is granted and Pages are confirmed accessible', () => {
     expect(
       describeMetaAdsCapability(adAccount({ granted_scopes: ['ads_read'], has_meta_pages: true }))
@@ -637,6 +653,10 @@ describe('getAccessiblePageIds', () => {
 
   it('treats a non-array value as never-probed', () => {
     expect(getAccessiblePageIds({ accessible_page_ids: 'page_1' })).toBeUndefined();
+  });
+
+  it('treats an incomplete (lower-bound) list as unknown so per-Page gates do not block on it', () => {
+    expect(getAccessiblePageIds({ accessible_page_ids: ['111'], meta_pages_incomplete: true })).toBeUndefined();
   });
 });
 
