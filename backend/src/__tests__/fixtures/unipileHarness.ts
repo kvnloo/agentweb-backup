@@ -128,18 +128,20 @@ function installProvider(): void {
       return reply(201, { object: 'HostedAuthURL', url: 'https://account.unipile.test.invalid/link' });
     }
     const profile = path.match(/^\/api\/v1\/users\/([^/]+)$/);
-    // Nobody is known under an id with stray spaces around it.
+    // Nobody is known under an id with stray spaces around it, or under these lower-cased ones.
+    const misspelled = (slug: string) =>
+      slug !== slug.trim() || ['acocaseexact', 'casefirm', 'acocaseagain', 'casefirmagain'].includes(slug);
     const unknown = () => reply(404, { status: 404, type: 'errors/resource_not_found', title: 'Resource not found' });
     const company = path.match(/^\/api\/v1\/linkedin\/company\/([^/]+)$/);
     if (company && method === 'GET') {
       const slug = decodeURIComponent(company[1]);
-      return slug === slug.trim()
-        ? reply(200, { object: 'CompanyProfile', id: `id-${slug}`, public_identifier: slug, name: slug })
-        : unknown();
+      return misspelled(slug)
+        ? unknown()
+        : reply(200, { object: 'CompanyProfile', id: `id-${slug}`, public_identifier: slug, name: slug });
     }
     if (profile && method === 'GET' && profile[1] !== 'relations') {
       const slug = decodeURIComponent(profile[1]);
-      if (slug !== slug.trim()) return unknown();
+      if (misspelled(slug)) return unknown();
       return reply(200, {
         object: 'UserProfile',
         provider_id: `ACo-${slug}`,

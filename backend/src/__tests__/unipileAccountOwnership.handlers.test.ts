@@ -444,3 +444,34 @@ describe('a padded identifier cannot cache a failure under the real one', () => 
     expect(provider.requests.filter((r) => decodeURIComponent(r.path).includes(id)).map((r) => r.path)).toEqual([path]);
   });
 });
+
+describe('a failed lookup answers only for the spelling that was sent', () => {
+  const cases: Array<[string, Record<string, unknown>, string, string, string]> = [
+    ['profile', { action: 'get-profile' }, 'provider_id', 'acocaseexact', 'ACoCaseExact'],
+    ['company', { action: 'get-company' }, 'company_id', 'casefirm', 'CaseFirm'],
+  ];
+  const sentFor = (id: string) => provider.requests.filter((r) => decodeURIComponent(r.path).includes(id));
+
+  it.each(cases)('a %s id in the wrong case does not fail it for another customer', async (_kind, args, field, wrong, right) => {
+    const miss = await outreach('mallory', { ...args, account_id: 'mallory-acc', [field]: wrong });
+    const found = await outreach('carol', { ...args, account_id: 'carol-acc', [field]: right });
+
+    expect(miss.success).toBe(false);
+    expect(found.success).toBe(true);
+  });
+
+  // Ids of their own: the services also keep rows in process memory, which outlives a test.
+  it.each([
+    ['profile', { action: 'get-profile' }, 'provider_id', 'acocaseagain'],
+    ['company', { action: 'get-company' }, 'company_id', 'casefirmagain'],
+  ])('a repeated %s failure is still answered without asking again', async (_kind, args, field, wrong) => {
+    await outreach('mallory', { ...args, account_id: 'mallory-acc', [field]: wrong });
+    const asked = sentFor(wrong).length;
+
+    const again = await outreach('carol', { ...args, account_id: 'carol-acc', [field]: wrong });
+
+    expect(asked).toBeGreaterThan(0);
+    expect(again.success).toBe(false);
+    expect(sentFor(wrong)).toHaveLength(asked);
+  });
+});
