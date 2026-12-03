@@ -38,7 +38,7 @@ export function zomaEmailLogoUrl(portalUrl = process.env.CUSTOMER_FRONTEND_URL |
 
 /** Inline styles for the pieces of an email body, so every Zoma email reads the same. */
 export const ZOMA_EMAIL_STYLE = {
-  heading: `margin:0 0 12px;font-family:${ZOMA_DISPLAY_FONT};font-size:24px;line-height:1.25;font-weight:600;letter-spacing:-.02em;color:${C.ink}`,
+  heading: `margin:0 0 12px;font-family:${ZOMA_DISPLAY_FONT};font-size:20px;line-height:1.3;font-weight:600;letter-spacing:-.015em;color:${C.ink}`,
   paragraph: `margin:0 0 14px;color:${C.ink}`,
   small: `margin:14px 0 0;font-size:13px;color:${C.inkSoft}`,
   link: `color:${C.sandDark}`,
