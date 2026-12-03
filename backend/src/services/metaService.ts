@@ -298,6 +298,12 @@ export interface MetaOAuthConnectionHealth {
   pageCount: number;
   pageIds: string[];
   pagesError?: string;
+  /**
+   * At least one Page was read but some granted Page could not be, so `pageIds`
+   * is a lower bound, not the full set. Callers must not use it for exact
+   * membership verdicts (wrong-Page cross-check, per-Page create gate).
+   */
+  pagesIncomplete?: boolean;
   grantedPermissions: string[];
   declinedRequiredPermissions: string[];
   permissionsError?: string;
@@ -330,7 +336,10 @@ export function isMetaAccountScopeRefusal(error: unknown): boolean {
   return typeof message === 'string' && message.includes(META_ACCOUNT_SCOPE_REFUSAL_MARKER);
 }
 
-const META_GRANULAR_FETCH_TIMEOUT_MS = 5000;
+/** Per-request bound for raw Graph fetches (debug_token, /me/accounts, /me/permissions, Page reads). */
+const META_GRAPH_FETCH_TIMEOUT_MS = 5000;
+/** /me/permissions is slow under load; 5s produced false "permission not granted" at connect (PR #4321 review). */
+const META_PERMISSIONS_FETCH_TIMEOUT_MS = 15000;
 const META_GRANULAR_MAX_PAGES = 50;
 const META_GRANULAR_CONCURRENCY = 5;
 
@@ -1095,12 +1104,72 @@ export class MetaService {
       // assignment (Facebook Login for Business) return [] from /me/accounts even
       // though the user opted those pages in during consent. The opted-in page IDs
       // ARE present in debug_token granular_scopes, and direct per-page reads work.
-      return await this.getPagesFromGranularScopes(accessToken);
+      return (await this.getPagesFromGranularScopes(accessToken)).pages;
 
     } catch (error: any) {
       this.handleError(error);
       return []; // Unreachable
     }
+  }
+
+  /**
+   * The Page ids this token can use, with failures kept distinct from a true
+   * zero (never throws). Shared by the OAuth connect check and the twice-daily
+   * sweep so both read Page access the same way:
+   *   - pagesError: the lookup failed; Page access is unknown.
+   *   - pagesIncomplete: some granted Pages were read, others could not be;
+   *     pageIds is a lower bound.
+   */
+  public async getPageAccess(
+    accessToken: string,
+    opts: { capGranularPages?: boolean } = {},
+  ): Promise<{ pageIds: string[]; pagesError?: string; pagesIncomplete?: boolean }> {
+    const apiVersion = process.env.META_API_VERSION || 'v25.0';
+    const result: { pageIds: string[]; pagesIncomplete?: boolean } = { pageIds: [] };
+    try {
+      let after: string | undefined;
+      const seen = new Set<string>();
+      for (let page = 0; page < META_LIST_MAX_PAGES; page++) {
+        const qs = new URLSearchParams({
+          fields: 'id,name,access_token,category,tasks',
+          limit: String(META_LIST_PAGE_SIZE),
+          access_token: accessToken,
+          ...(after ? { after } : {}),
+        });
+        const res = await fetch(`https://graph.facebook.com/${apiVersion}/me/accounts?${qs.toString()}`, {
+          signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS),
+        });
+        const body: any = await res.json();
+        if (body?.error) throw new Error(body.error.message || 'Meta returned an error reading Pages');
+        if (!Array.isArray(body?.data)) throw new Error('Meta returned an unexpected Page list shape');
+        for (const raw of body.data) {
+          const id = raw?.id;
+          if (typeof id === 'string' && id.trim()) seen.add(id.trim());
+        }
+        const next = body?.paging?.cursors?.after;
+        if (!body?.paging?.next || typeof next !== 'string' || !next.trim()) break;
+        after = next.trim();
+        if (page === META_LIST_MAX_PAGES - 1) {
+          throw new Error(`Page list exceeded ${META_LIST_MAX_PAGES} pages; treating health as unknown`);
+        }
+      }
+      if (seen.size === 0) {
+        // Same Meta quirk as getPages(): Pages granted through Business Manager
+        // (Facebook Login for Business) return [] from /me/accounts while the
+        // opted-in Page IDs are in debug_token granular_scopes. Without this,
+        // such users were persisted as "confirmed zero Pages" and blocked.
+        // strict: total failure throws -> pagesError (never "confirmed zero"); a partial read is flagged pagesIncomplete.
+        const granular = await this.getPagesFromGranularScopes(accessToken, { strict: true, capGranularPages: opts.capGranularPages === true });
+        for (const p of granular.pages) {
+          if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
+        }
+        if (granular.incomplete) result.pagesIncomplete = true;
+      }
+      result.pageIds = [...seen];
+    } catch (error: any) {
+      return { pageIds: [], pagesError: error?.message || String(error) };
+    }
+    return result;
   }
 
   /**
@@ -1126,50 +1195,17 @@ export class MetaService {
       declinedRequiredPermissions: [],
     };
 
-    try {
-      let after: string | undefined;
-      const seen = new Set<string>();
-      for (let page = 0; page < META_LIST_MAX_PAGES; page++) {
-        const qs = new URLSearchParams({
-          fields: 'id,name,access_token,category,tasks',
-          limit: String(META_LIST_PAGE_SIZE),
-          access_token: accessToken,
-          ...(after ? { after } : {}),
-        });
-        const res = await fetch(`https://graph.facebook.com/${apiVersion}/me/accounts?${qs.toString()}`);
-        const body: any = await res.json();
-        if (body?.error) throw new Error(body.error.message || 'Meta returned an error reading Pages');
-        if (!Array.isArray(body?.data)) throw new Error('Meta returned an unexpected Page list shape');
-        for (const raw of body.data) {
-          const id = raw?.id;
-          if (typeof id === 'string' && id.trim()) seen.add(id.trim());
-        }
-        const next = body?.paging?.cursors?.after;
-        if (!body?.paging?.next || typeof next !== 'string' || !next.trim()) break;
-        after = next.trim();
-        if (page === META_LIST_MAX_PAGES - 1) {
-          throw new Error(`Page list exceeded ${META_LIST_MAX_PAGES} pages; treating health as unknown`);
-        }
-      }
-      if (seen.size === 0) {
-        // Same Meta quirk as getPages(): Pages granted through Business Manager
-        // (Facebook Login for Business) return [] from /me/accounts while the
-        // opted-in Page IDs are in debug_token granular_scopes. Without this,
-        // such users were persisted as "confirmed zero Pages" and blocked.
-        // strict: any fallback failure throws -> pagesError (never "confirmed zero"/partial).
-        for (const p of await this.getPagesFromGranularScopes(accessToken, { strict: true })) {
-          if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
-        }
-      }
-      result.pageIds = [...seen];
-      result.pageCount = result.pageIds.length;
-    } catch (error: any) {
-      result.pagesError = error?.message || String(error);
-    }
+    // Connect only: the 50-Page cap. The sweep reads every granted Page.
+    const pages = await this.getPageAccess(accessToken, { capGranularPages: true });
+    result.pageIds = pages.pageIds;
+    result.pageCount = pages.pageIds.length;
+    if (pages.pagesError) result.pagesError = pages.pagesError;
+    if (pages.pagesIncomplete) result.pagesIncomplete = true;
 
     try {
       const res = await fetch(
-        `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`
+        `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`,
+        { signal: AbortSignal.timeout(META_PERMISSIONS_FETCH_TIMEOUT_MS) },
       );
       const body: any = await res.json();
       if (body?.error) throw new Error(body.error.message || 'Meta returned an error reading permissions');
@@ -1294,7 +1330,8 @@ export class MetaService {
     try {
       const apiVersion = process.env.META_API_VERSION || 'v25.0';
       const res = await fetch(
-        `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`
+        `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`,
+        { signal: AbortSignal.timeout(META_PERMISSIONS_FETCH_TIMEOUT_MS) },
       );
       const body: any = await res.json();
 
@@ -1328,7 +1365,8 @@ export class MetaService {
       const res = await fetch(
         `https://graph.facebook.com/${apiVersion}/debug_token` +
           `?input_token=${encodeURIComponent(accessToken)}` +
-          `&access_token=${encodeURIComponent(appToken)}`
+          `&access_token=${encodeURIComponent(appToken)}`,
+        { signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS) },
       );
       const body: any = await res.json();
 
@@ -1370,14 +1408,14 @@ export class MetaService {
    *   readable Page but something actually failed (debug_token error, a Page
    *   read failed, too many Pages), so the caller records pagesError instead
    *   of a confirmed zero. If at least one Page reads OK we keep the readable
-   *   ones (the list may be partial). A grant with missing/empty target_ids
-   *   returns [] (same as before this change) until we have seen a live
-   *   response of that shape.
+   *   ones and return incomplete:true so callers skip exact-membership
+   *   checks. A grant with missing/empty target_ids returns [] (same as before
+   *   this change) until we have seen a live response of that shape.
    */
   private async getPagesFromGranularScopes(
     accessToken: string,
-    opts: { strict?: boolean } = {},
-  ): Promise<MetaPage[]> {
+    opts: { strict?: boolean; capGranularPages?: boolean } = {},
+  ): Promise<{ pages: MetaPage[]; incomplete: boolean }> {
     const strict = opts.strict === true;
     try {
       const { getMetaCredentials } = await import('../utils/secretsManager');
@@ -1387,7 +1425,7 @@ export class MetaService {
 
       const dbgRes = await fetch(
         `https://graph.facebook.com/${apiVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(appToken)}`,
-        { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
+        { signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS) },
       );
       const dbg: any = await dbgRes.json();
       if (dbg?.error) throw new Error(`debug_token failed: ${dbg.error.message || 'unknown error'}`);
@@ -1397,8 +1435,8 @@ export class MetaService {
       const pageIds = [...new Set((Array.isArray(rawIds) ? rawIds : [])
         .filter(x => (typeof x === 'string' || typeof x === 'number') && String(x).trim())
         .map(x => String(x).trim()))];
-      if (pageIds.length === 0) return [];
-      if (strict && pageIds.length > META_GRANULAR_MAX_PAGES) {
+      if (pageIds.length === 0) return { pages: [], incomplete: false };
+      if (strict && opts.capGranularPages === true && pageIds.length > META_GRANULAR_MAX_PAGES) {
         // Connect-time only: never present a truncated list as complete.
         throw new Error(`granular Page list has ${pageIds.length} Pages (> ${META_GRANULAR_MAX_PAGES}); Page access not verified at connect`);
       }
@@ -1408,7 +1446,7 @@ export class MetaService {
         try {
           const pageRes = await fetch(
             `https://graph.facebook.com/${apiVersion}/${pageId}?fields=id,name,access_token,category&access_token=${encodeURIComponent(accessToken)}`,
-            { signal: AbortSignal.timeout(META_GRANULAR_FETCH_TIMEOUT_MS) },
+            { signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS) },
           );
           const page: any = await pageRes.json();
           if (page?.error || !page?.id) throw new Error(page?.error?.message ?? 'no id in response');
@@ -1430,11 +1468,11 @@ export class MetaService {
         throw new Error(`no granted Page could be read (${failures.join('; ')})`);
       }
       this.log(`getPages granular fallback returned ${pages.length}/${pageIds.length} page(s)`);
-      return pages;
+      return { pages, incomplete: failures.length > 0 };
     } catch (error: any) {
       if (strict) throw error;
       console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
-      return [];
+      return { pages: [], incomplete: false };
     }
   }
 
@@ -2042,7 +2080,9 @@ export class MetaService {
    */
   public async getExistingAdPageIds(adAccountId: string, accessToken: string): Promise<string[]> {
     try {
-      const { creatives } = await this.listAdCreatives(adAccountId, accessToken, { maxPages: 1 });
+      // listAdCreatives adds the act_ prefix; stored ids sometimes already carry it (act_act_… in prod logs).
+      const bareId = String(adAccountId).replace(/^act_/, '');
+      const { creatives } = await this.listAdCreatives(bareId, accessToken, { maxPages: 1 });
       const pageIds = new Set<string>();
       for (const creative of creatives) {
         const pageId = creative?.object_story_spec?.page_id;

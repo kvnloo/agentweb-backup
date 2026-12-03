@@ -16,6 +16,7 @@
  * Overage is billed by Stripe: every successful call is one meter event, and the overage
  * price is a graduated metered price whose first tier (0–5,000 units) is $0.
  */
+import { ZOMA_EMAIL_STYLE, zomaEmail } from '../services/zomaBrandKit';
 import crypto from 'crypto';
 import type Stripe from 'stripe';
 import { getJwtSecret } from '../config/jwt';
@@ -330,7 +331,7 @@ export const defaultZomaBillingDeps: ZomaBillingDeps = {
   },
   async sendEmail(to, subject, text, html) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html);
+    return emailService.sendZomaEmail(to, subject, text, html);
   },
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   async getAdsSummary(userId, range) {
@@ -369,7 +370,7 @@ export async function createZomaTrialCheckoutLink(userId: string, deps: ZomaBill
   const missing = missingZomaBillingConfig(cfg);
   if (missing.length) throw new Error(`Zoma billing is enabled but not configured: ${missing.join(', ')}`);
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const customerId = (await deps.findCustomerId(userId)) ?? (await deps.createCustomer(userId));
   // A second open session would let one user buy two plans (two $1 charges, two metered subscriptions).
   const reusable = await deps.findOpenCheckoutSession(customerId, 60 * 60 * 1000);
@@ -798,7 +799,11 @@ export function trialReminderEmail(input: { usage: McpUserUsage; adsSummary?: st
       : 'To keep going, do nothing. To cancel before you are charged, reply to this email.',
   ].join('\n');
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
-  const html = text.split('\n\n').map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+  const linked = (s: string) => esc(s).replace(/https:\/\/[^\s<]+/g, (url) => `<a href="${url}" style="${ZOMA_EMAIL_STYLE.longLink}">${url}</a>`);
+  const html = zomaEmail(
+    `<h2 style="${ZOMA_EMAIL_STYLE.heading}">${esc(subject)}</h2>` +
+      text.split('\n\n').map((p) => `<p style="${ZOMA_EMAIL_STYLE.paragraph}">${linked(p).replace(/\n/g, '<br>')}</p>`).join(''),
+  );
   return { subject, text, html };
 }
 

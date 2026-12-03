@@ -21,7 +21,7 @@ import { userDb } from '../services/db';
 import { stripeService, type UserPaymentMethod } from '../services/stripeService';
 import { buildMetaConnectUrl } from '../services/metaConnectUrl';
 import { getBackendUrl } from './oauth/authChallenge';
-import { ZOMA_MCP_SETUP } from './zomaSetupLinks';
+import { zomaMcpStateClaims } from './zomaSetupLinks';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getMcpUserUsage, type McpUserUsage } from '../services/mcpUsageEventsService';
 import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState } from '../utils/metaAdsScope';
@@ -210,7 +210,7 @@ const defaultDeps: ZomaOnboardingDeps = {
   resolvePaymentMethod: (user, userId) => stripeService.resolveUserPaymentMethod(user, userId),
   createPaymentMethodSetupSession: (p) => stripeService.createPaymentMethodSetupSession(p),
   // ENG-3134: the callback finishes on Zoma's pages for this user, not in the AgentWeb portal.
-  buildMetaConnectUrl: (userId) => buildMetaConnectUrl(userId, 'marketing', { zoma: ZOMA_MCP_SETUP }),
+  buildMetaConnectUrl: (userId) => buildMetaConnectUrl(userId, 'marketing', zomaMcpStateClaims('meta')),
   pagesUrl: getBackendUrl,
   now: () => Date.now(),
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
@@ -350,12 +350,12 @@ async function defaultLinkedInAdsConnectUrl(userId: string): Promise<string> {
   // Consent asks only for the scopes of the current mode (read: no write scope).
   // The user's existing LinkedIn connections' scopes are asked for too, so a reconnect never narrows one.
   const { buildZomaLinkedInConnectUrl } = await import('../services/linkedInAdsConnectUrl');
-  return buildZomaLinkedInConnectUrl(userId, linkedInAdsWritesEnabled(), { zoma: ZOMA_MCP_SETUP });
+  return buildZomaLinkedInConnectUrl(userId, linkedInAdsWritesEnabled(), zomaMcpStateClaims('linkedin_ads'));
 }
 
 async function defaultGoogleAdsConnectUrl(userId: string): Promise<string> {
   // ENG-3135: state carries `zoma` so the callback finishes on Zoma's pages for this user, not the Emma portal.
-  return (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, { zoma: ZOMA_MCP_SETUP });
+  return (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims('google_ads'));
 }
 
 function zomaPaymentMethodRequired(): boolean {
@@ -406,7 +406,7 @@ export async function createZomaPaymentSetupLink(
   deps: ZomaOnboardingDeps = defaultDeps,
 ): Promise<string> {
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   return paymentSetupLink(user, userId, deps, returnUrls);
 }
 
@@ -423,7 +423,7 @@ export async function getZomaReadiness(
 ): Promise<ZomaReadiness> {
   const readOnly = opts.readOnly === true;
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const adsExperience = parseZomaAdsExperience(user.zomaAdsExperience);
   // ENG-3128: no setup links until the question is answered, and none for "just a friend".
   const mintLinks = opts.mintLinks !== false && adsExperience !== null && adsExperience !== 'not_interested';
@@ -629,7 +629,7 @@ export function formatZomaStatus(r: ZomaReadiness): string {
   const box = (ok: boolean) => (ok ? '[x]' : '[ ]');
   const lines = [
     'Zoma setup:',
-    `  [x] AgentWeb login${r.email ? ` (${r.email})` : ''}`,
+    `  [x] Zoma login${r.email ? ` (${r.email})` : ''}`,
     `  ${box(r.ads_experience !== null)} How familiar you are with ads${r.ads_experience ? ` (${r.ads_experience})` : ''}`,
     // ENG-3195: no card is asked for at setup, so there is nothing to claim as on file.
     ...(r.payment.required === false ? [] : [`  ${box(r.payment.ready)} Payment method on file`]),
@@ -738,7 +738,7 @@ export async function assertZomaWriteReady(
   platform: ZomaPlatform = 'meta',
 ): Promise<void> {
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   let paid = false;
   try {
     paid = await hasPaymentMethod(user, userId, deps);
