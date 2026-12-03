@@ -34,6 +34,8 @@ export interface MetaOAuthTokenSession {
     meta_page_ids?: string[];
     meta_page_count?: number;
     meta_page_health_error?: string;
+    /** Some granted Pages could not be read: meta_page_ids is a lower bound, not the full set. */
+    meta_pages_incomplete?: boolean;
     flow: MetaFlowType;
 }
 
@@ -179,12 +181,31 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
     let meta_page_ids: string[] | undefined;
     let meta_page_count: number | undefined;
     let meta_page_health_error: string | undefined;
+    let meta_pages_incomplete: boolean | undefined;
     if (flow === 'marketing') {
+        // TODO(2027-01-15): remove this Facebook user ID log.
+        // TEMPORARY diagnostics (remove by 2027-01-15, TeroAI Meta Page bug / PR #4320):
+        // which Facebook profile authorized this connect (best-effort, never blocks).
+        try {
+            const apiVersion = process.env.META_API_VERSION || 'v25.0';
+            const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`, { signal: AbortSignal.timeout(5000) });
+            const me: any = await meRes.json();
+            console.log(`[Meta Finalize] facebook_user_id=${me?.id ?? 'unknown'} for user ${userId}${me?.error ? ` (error: ${me.error.message})` : ''}`);
+        } catch (err: any) {
+            console.warn(`[Meta Finalize] Could not read Facebook user ID: ${err?.message ?? err}`);
+        }
         try {
             const health = await metaService.checkOAuthConnectionHealth(access_token, flowCfg.scopes);
             granted_scopes = health.grantedPermissions.length > 0 ? health.grantedPermissions : granted_scopes;
             declined_required_permissions = health.declinedRequiredPermissions;
-            meta_oauth_health_error = health.permissionsError;
+            // debug_token (getGrantedScopes) already answered which scopes were
+            // granted, so a slow/failed /me/permissions is not evidence the ads
+            // permission is missing — don't record it as an OAuth health error.
+            if (health.permissionsError && granted_scopes && granted_scopes.length > 0) {
+                console.warn(`[Meta Finalize] /me/permissions failed but debug_token granted scopes are known; ignoring: ${health.permissionsError}`);
+            } else {
+                meta_oauth_health_error = health.permissionsError;
+            }
             if (health.pagesError) {
                 meta_page_health_error = health.pagesError;
                 console.warn(`[Meta Finalize] Could not determine Page access: ${health.pagesError}`);
@@ -192,7 +213,8 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
                 has_meta_pages = health.pageCount > 0;
                 meta_page_count = health.pageCount;
                 meta_page_ids = health.pageIds;
-                console.log(`[Meta Finalize] has_meta_pages: ${has_meta_pages} (${health.pageCount} Page(s))`);
+                if (health.pagesIncomplete) meta_pages_incomplete = true;
+                console.log(`[Meta Finalize] has_meta_pages: ${has_meta_pages} (${health.pageCount} Page(s)) page_ids=${health.pageIds.join(',') || 'none'}${health.pagesIncomplete ? ' (incomplete: some granted Pages unreadable)' : ''}`);
             }
         } catch (err: any) {
             console.warn(`[Meta Finalize] Could not determine Page access: ${err?.message ?? err}`);
@@ -211,6 +233,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
         ...(meta_page_ids ? { meta_page_ids } : {}),
         ...(meta_page_count !== undefined ? { meta_page_count } : {}),
         ...(meta_page_health_error ? { meta_page_health_error } : {}),
+        ...(meta_pages_incomplete ? { meta_pages_incomplete } : {}),
         flow
     });
 
@@ -311,6 +334,10 @@ export async function connectMetaAdAccounts(params: {
         const accessible_page_ids: string[] | undefined = session.meta_page_ids !== undefined
             ? session.meta_page_ids
             : existingConfig?.accessible_page_ids;
+        // Travels with the list it describes: a carried-over list keeps its own flag.
+        const meta_pages_incomplete = session.meta_page_ids !== undefined
+            ? session.meta_pages_incomplete === true
+            : existingConfig?.meta_pages_incomplete === true;
 
         // ENG-2232: "this login can see at least one Page" isn't the same as
         // "this specific ad account's existing ads run under one of them" —
@@ -318,8 +345,10 @@ export async function connectMetaAdAccounts(params: {
         // `getExistingAdPageIds` is itself best-effort (never throws, returns
         // [] on failure), so this only ever tightens a positive answer, never
         // loosens a negative one.
+        // Skipped when the list is incomplete: the unreadable Page could be the
+        // one existing ads use, so a miss proves nothing (PR #4320 follow-up).
         let existing_ads_page_id: string | undefined;
-        if (has_meta_pages === true && session.meta_page_ids) {
+        if (has_meta_pages === true && session.meta_page_ids && !meta_pages_incomplete) {
             const existingPageIds = await metaService.getExistingAdPageIds(
                 adAccount.account_id,
                 session.access_token
@@ -330,6 +359,20 @@ export async function connectMetaAdAccounts(params: {
                 has_meta_pages = false;
                 existing_ads_page_id = existingPageIds[0];
             }
+        }
+        // Same preserve rule as the sweep (metaAdsCapabilitySync): an incomplete
+        // list can't overturn a recorded wrong-Page verdict unless the stored
+        // existing-ads Page is among the Pages this login could read.
+        const storedExistingAdsPageId =
+            typeof existingConfig?.existing_ads_page_id === 'string' ? existingConfig.existing_ads_page_id : undefined;
+        if (
+            meta_pages_incomplete &&
+            existingConfig?.has_meta_pages === false &&
+            storedExistingAdsPageId &&
+            !(accessible_page_ids ?? []).includes(storedExistingAdsPageId)
+        ) {
+            has_meta_pages = false;
+            existing_ads_page_id = storedExistingAdsPageId;
         }
 
         const account = await createAccount(userId, 'meta', {
@@ -363,6 +406,9 @@ export async function connectMetaAdAccounts(params: {
                 // The actual accessible Page ids, read back by getAccessiblePageIds
                 // for the AD_CREATIVE CREATE page_id gate (ENG-2232).
                 ...(accessible_page_ids !== undefined ? { accessible_page_ids } : {}),
+                // accessible_page_ids is a lower bound; getAccessiblePageIds then
+                // reports "unknown" so the per-Page create gate can't block on it.
+                ...(meta_pages_incomplete ? { meta_pages_incomplete: true } : {}),
             }
         });
         connectedAccounts.push(account);

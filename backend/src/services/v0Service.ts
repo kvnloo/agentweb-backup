@@ -5,6 +5,7 @@ import fs from "fs";
 import path from "path";
 import { getV0ApiKey, getGitHubOrgToken, getVercelToken, getLandingPagesConfig } from "../utils/secretsManager";
 import { resolveLandingPageGa4 } from "../utils/landingPageGa4";
+import { encodeRepoFilePath } from "../utils/repoFilePath";
 import { injectGtmIntoLayoutFiles } from "../utils/gtmInjection";
 import { injectUtmDecorationIntoLayoutFiles, type LanderUtmLayers } from "../utils/landerUtmDecoration";
 import { getCustomerUtmDefault, getLanderUtmOverride } from "./landerUtmStore";
@@ -1316,15 +1317,24 @@ async function getV0Client() {
 export async function findReusablePageForRoute(
   userId: string,
   slug: string,
-  siteId?: string
+  siteId?: string,
+  opts?: { refuseOverLive?: boolean }
 ): Promise<GeneratedLandingPage | null> {
+  // ENG-2840: with no slug the page's files would not get a folder of their own.
+  if (opts?.refuseOverLive && !slug) {
+    throw new OutsidePageCreateRefused(
+      "The page was not created: its name needs at least one letter (a to z) or digit, because its web address is made from them.",
+      400
+    );
+  }
   const pages = await listLandingPages(userId);
   const nowMs = Date.now();
+  // Routes are per-site: /book-a-demo on Site A must never satisfy a request
+  // targeting Site B (the guard key is siteId-scoped for the same reason).
+  const atSlug = (p: GeneratedLandingPage) => (p.slug || (p.name ? buildPageSlug(p.name) : undefined)) === slug;
   const match = pages.find((p) => {
-    // Routes are per-site: /book-a-demo on Site A must never satisfy a request
-    // targeting Site B (the guard key is siteId-scoped for the same reason).
     if (siteId && p.siteId !== siteId && p.id !== siteId) return false;
-    if ((p.slug || (p.name ? buildPageSlug(p.name) : undefined)) !== slug) return false;
+    if (!atSlug(p)) return false;
     if (p.status === "deployed") return true;
     // In-flight records are only reusable while plausibly alive. A record stuck in
     // generating/deploying past the stuck ceiling was abandoned by a crash/redeploy —
@@ -1335,7 +1345,71 @@ export async function findReusablePageForRoute(
     const ageMs = nowMs - new Date(p.updatedAt || p.createdAt).getTime();
     return Number.isFinite(ageMs) && ageMs <= STUCK_CEILING_MS;
   });
+  // ENG-2840: a page that is not reused is built over. One with a URL may be live under unpublished changes (an edited page sits in
+  // `draft` or `failed`, or was abandoned mid-build), so a caller without the right to publish must not build over it. Older records
+  // carry no `siteId`, so here only a page known to sit in another repository is out of the way.
+  if (!match && opts?.refuseOverLive) {
+    const repoKey = (url?: string) => url?.toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "");
+    const target = siteId ? repoKey((pages.find((p) => p.id === siteId) ?? pages.find((p) => p.siteId === siteId))?.githubRepoUrl) : undefined;
+    const live = pages.find(
+      (p) => !!p.deployedUrl && atSlug(p) && !(target && p.githubRepoUrl && repoKey(p.githubRepoUrl) !== target)
+    );
+    if (live) throw new LivePageUnderEditError(live);
+  }
   return match || null;
+}
+
+/** ENG-2840: creating this page would write over one that may be live. See `findReusablePageForRoute`. */
+export class LivePageUnderEditError extends Error {
+  constructor(page: Pick<GeneratedLandingPage, "id" | "name">) {
+    super(
+      `The page was not created: "${page.name}" (page id ${page.id}) is at that address and may be live with changes that are not published, ` +
+        "so creating it again would replace the live page. Choose another name."
+    );
+    this.name = "LivePageUnderEditError";
+  }
+}
+
+/** ENG-2840: a page creation an outside agent asked for is refused; `status` is the answer the route gives. */
+export class OutsidePageCreateRefused extends Error {
+  constructor(message: string, readonly status: 400 | 409 | 502) {
+    super(message);
+    this.name = "OutsidePageCreateRefused";
+  }
+}
+
+/** ENG-2840: the live site could not be asked whether `/slug` is free, so nothing may be built there. The reason stays in the log. */
+function liveSiteNotChecked(slug: string, cause: any): OutsidePageCreateRefused {
+  console.warn(`[V0 SERVICE] Live-branch check for /${slug} failed: ${cause?.response?.status ?? cause?.message}`);
+  return new OutsidePageCreateRefused(`The page was not created: the live site could not be checked for files already at /${slug}. Try again.`, 502);
+}
+
+/**
+ * ENG-2840: a new sub-page is committed straight to the live branch, and the repository can hold files no page record knows of. An outside
+ * agent may only create a page whose folder is not there yet. Anything but a clear "not found" refuses.
+ */
+async function assertNoLiveFilesAtRoute(repoFullName: string, slug: string, ghHeaders: Record<string, string>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await axios.get(`https://api.github.com/repos/${repoFullName}/contents/app/${slug}?ref=main`, {
+        headers: ghHeaders,
+        timeout: GITHUB_API_TIMEOUT_MS,
+      });
+      break;
+    } catch (err: any) {
+      if (err?.response?.status === 404) return;
+      // A passing GitHub error should not throw away a generation that took minutes.
+      if (attempt < 3 && isRetryableGithubPushError(err).retryable) {
+        await sleepMs(attempt * 500);
+        continue;
+      }
+      throw liveSiteNotChecked(slug, err);
+    }
+  }
+  throw new OutsidePageCreateRefused(
+    `The page was not created: the live site already has files at /${slug}, so creating it would replace them. Choose another name.`,
+    409
+  );
 }
 
 export type LandingSiteMode = "unified" | "separate";
@@ -1384,6 +1458,11 @@ export interface GenerateLandingPageOptions {
   mode?: "unified" | "separate";
   /** The agent-mode session that spawned this build (durable-execution marker). */
   originatingSessionId?: string;
+  /**
+   * ENG-2840: set for an outside agent, which holds no right to publish through creation. Throws `LivePageUnderEditError` rather than
+   * build over a page that may be live, and never uses an engine that publishes the draft branch itself.
+   */
+  outsideCaller?: boolean;
   /** See GeneratedLandingPage.bridgeOutUrl's own doc comment. */
   bridgeOutUrl?: string;
   /**
@@ -1436,7 +1515,8 @@ async function addSubPage(
   templateHtml?: string,
   originatingSessionId?: string,
   bridgeOutUrl?: string,
-  metaPixelOverride?: { pixelId: string; accountId: string }
+  metaPixelOverride?: { pixelId: string; accountId: string },
+  outsideCaller?: boolean
 ): Promise<GeneratedLandingPage> {
   /*
    * ENG-1141: the coding-agent engine has NO Meta tracking installation of its own — it never
@@ -1451,7 +1531,9 @@ async function addSubPage(
    * one v0 generation for the page that sets a site's pixel up. Every later page on that site
    * inherits it and goes back through the agent.
    */
-  const codingAgentEnabled = process.env.CODING_AGENT_SUBPAGES === "true";
+  // ENG-2840: the engine finishes by merging the whole draft branch into the live one, including changes staged there earlier, so an
+  // outside agent's page takes the v0 path.
+  const codingAgentEnabled = process.env.CODING_AGENT_SUBPAGES === "true" && !outsideCaller;
   const overrideNeedsInstalling = Boolean(
     !site.metaPixelId && metaPixelOverride?.pixelId && metaPixelOverride?.accountId,
   );
@@ -1470,7 +1552,7 @@ async function addSubPage(
     });
   }
   return addPageToExistingRepo(
-    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride
+    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, outsideCaller
   );
 }
 
@@ -1496,13 +1578,13 @@ export async function generateLandingPage(
       const site = await findSiteById(opts.siteId, userId);
       if (site?.githubRepoUrl) {
         const slug = buildPageSlug(name);
-        const reuse = await findReusablePageForRoute(userId, slug, site.siteId ?? site.id);
+        const reuse = await findReusablePageForRoute(userId, slug, site.siteId ?? site.id, { refuseOverLive: opts?.outsideCaller });
         if (reuse) {
           console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
           return reuse;
         }
         return addSubPage(
-          site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride
+          site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, opts.outsideCaller
         );
       }
       // siteId given but not a usable site (deleted / never deployed) → fall through.
@@ -1522,13 +1604,13 @@ export async function generateLandingPage(
     const existing = await findUserSiteRecord(userId);
     if (existing?.githubRepoUrl) {
       const slug = buildPageSlug(name);
-      const reuse = await findReusablePageForRoute(userId, slug, existing.siteId ?? existing.id);
+      const reuse = await findReusablePageForRoute(userId, slug, existing.siteId ?? existing.id, { refuseOverLive: opts?.outsideCaller });
       if (reuse) {
         console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
         return reuse;
       }
       return addSubPage(
-        existing, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride
+        existing, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, opts?.outsideCaller
       );
     }
     return generateFirstPage(
@@ -1552,7 +1634,7 @@ export async function generateLandingPage(
     // were built >1x, every one from a DIFFERENT chat session re-asking the same
     // route — so route identity, not session, is the right key.
     const slug = buildPageSlug(name);
-    const reuse = await findReusablePageForRoute(userId, slug);
+    const reuse = await findReusablePageForRoute(userId, slug, undefined, { refuseOverLive: opts?.outsideCaller });
     if (reuse) {
       console.log(`[V0 SERVICE] Route /${slug} is already ${reuse.status} (${reuse.id}) — reusing, skipping duplicate build`);
       return reuse;
@@ -1560,7 +1642,7 @@ export async function generateLandingPage(
     // ── Add new page route to existing repo (no v0 call) ──
     // Legacy (DURABLE_LANDING_GENERATION off) also adds sub-pages, so the override has to
     // reach here too — otherwise the picker is silently ignored wherever the flag isn't on.
-    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride);
+    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, opts?.outsideCaller);
   }
 
   const existingPages = await listLandingPages(userId);
@@ -2038,7 +2120,8 @@ async function addPageToExistingRepo(
   templateHtml?: string,
   originatingSessionId?: string,
   bridgeOutUrl?: string,
-  metaPixelOverride?: { pixelId: string; accountId: string }
+  metaPixelOverride?: { pixelId: string; accountId: string },
+  outsideCaller?: boolean
 ): Promise<GeneratedLandingPage> {
   const id = uuidv4();
   const now = new Date().toISOString();
@@ -2137,6 +2220,14 @@ async function addPageToExistingRepo(
   if (existingPage.googleAdsConversionId) record.googleAdsConversionId = existingPage.googleAdsConversionId;
   if (existingPage.googleAdsConversionLabel) record.googleAdsConversionLabel = existingPage.googleAdsConversionLabel;
   if (existingPage.googleAdsCustomerId) record.googleAdsCustomerId = existingPage.googleAdsCustomerId;
+
+  // ENG-2840: before anything is recorded or generated.
+  if (outsideCaller) {
+    const { token } = await getGitHubOrgToken().catch((err) => {
+      throw liveSiteNotChecked(slug, err);
+    });
+    await assertNoLiveFilesAtRoute(repoFullName, slug, { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" });
+  }
 
   await dynamodb.put({ TableName: TABLE_NAME, Item: record }).promise();
 
@@ -2654,6 +2745,9 @@ async function addPageToExistingRepo(
        */
     }
 
+    // ENG-2840: looked at again right before the commit, because generating the page takes minutes.
+    if (outsideCaller) await assertNoLiveFilesAtRoute(repoFullName, slug, ghHeaders);
+
     const { pushedCommitSha, pushTimestampMs } = await commitFilesToRepoMain(
       repoFullName,
       ghHeaders,
@@ -2964,6 +3058,24 @@ async function addPageToExistingRepo(
     return deployedSubPage;
   } catch (error: any) {
     console.error("[V0 SERVICE] Failed to add page to repo:", error);
+
+    if (error?.name === "OutsidePageCreateRefused") {
+      // ENG-2840: whatever sits at this address is not this build's. A failed page would keep the address: it could read as deployed once
+      // the site answers there, and deleting it would remove those files. So nothing of it is left: the record is archived, the
+      // repository is not touched, the generated chat is freed so no later build commits it, and the caller gets the refusal.
+      await dynamodb
+        .update({
+          TableName: TABLE_NAME,
+          Key: { id },
+          UpdateExpression:
+            "SET #status = :status, errorMessage = :error, archived = :archived, archivedAt = :updatedAt, updatedAt = :updatedAt",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":status": "failed", ":error": error.message, ":archived": true, ":updatedAt": new Date().toISOString() },
+        })
+        .promise();
+      await clearV0UsageForPage({ userId, pageId: id, siteId: existingPage.siteId ?? existingPage.id, slug });
+      throw error;
+    }
 
     if (isDeadEndV0Failure(error)) {
       // Dead-end chat (see generateFirstPage catch) — free the route identity so the retry
@@ -3355,7 +3467,8 @@ export async function repairPoisonedSubPagesInRepo(
   const files = await Promise.all(
     scanned.map(async (p) => {
       const res = await axios.get<any>(
-        `https://api.github.com/repos/${repoFullName}/contents/${p}`,
+        // A file name in the repository is whatever its owner committed, so it is encoded like a caller's path.
+        `https://api.github.com/repos/${repoFullName}/contents/${encodeRepoFilePath(p)}`,
         { headers: ghHeaders, timeout: GITHUB_API_TIMEOUT_MS },
       );
       return { path: p, content: Buffer.from(res.data.content, "base64").toString("utf-8") };
@@ -7755,7 +7868,7 @@ async function readRepoFile(
 ): Promise<string | null> {
   try {
     const res = await axios.get<any>(
-      `https://api.github.com/repos/${repoFullName}/contents/${path}?ref=main`,
+      `https://api.github.com/repos/${repoFullName}/contents/${encodeRepoFilePath(path)}?ref=main`,
       { headers: ghHeaders, timeout: GITHUB_API_TIMEOUT_MS }
     );
     const data = res.data;

@@ -107,6 +107,8 @@ describe('handleSocketChatMessage — session ownership (ENG-1222)', () => {
   });
 
   it('resolves delegated-admin access against the delegated target user, not the admin', async () => {
+    // ENG-2840: a delegate token is checked against both accounts, as over HTTP.
+    mockGetUserById.mockImplementation(async (id: string) => ({ userId: id, email: `${id}@x.com`, isAdmin: id === 'admin-user' }));
     mockJwtVerify.mockReturnValue({
       userId: 'admin-user',
       delegateAccess: { adminUserId: 'admin-user', adminEmail: 'a@x.com', targetUserId: 'customer-user', targetEmail: 'c@x.com' },
