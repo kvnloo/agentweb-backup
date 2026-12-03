@@ -30,12 +30,13 @@ const FINDING_STYLE: Record<FindingType, { label: string; color: string }> = {
   highest_cost_per_conversion: { label: 'Needs a look', color: C.sandDark },
 };
 
-/** The plain-text part: the report summary, with the agent's instructions about the industry put in people's words. */
+/** The plain-text part: the report summary, with Meta's codes and the agent's instructions about the industry put in people's words. */
 export function measurementTextForPeople(report: MeasurementReport): string {
+  const text = (report.excluded_from_conversion_findings ?? []).reduce((s, e) => s.replace(`(${e.reason})`, () => `(${plainReason(e.reason)})`), report.summary);
   const ib = report.industryBenchmark;
   const note = industryNoteForPeople(ib);
-  if (!note) return report.summary;
-  return report.summary.replace([ib.line, ib.note].filter(Boolean).join('\n'), `Industry comparison: ${note}`);
+  if (!note) return text;
+  return text.replace([ib.line, ib.note].filter(Boolean).join('\n'), () => `Industry comparison: ${note}`);
 }
 
 const sectionHeading = (text: string) =>

@@ -81,6 +81,16 @@ describe('ENG-3234 Zoma emails', () => {
     expect(text).toContain('Full report: https://files.test/r?a=1&b=2');
   });
 
+  it("puts Meta's objective codes in words in the plain-text part too", () => {
+    const r = report({
+      summary: 'Measurement report for act_111.\n• Not judged on conversions: Brand video (OUTCOME_ENGAGEMENT campaign with no destination URL)\nIndustry benchmark: N/A\nTell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).',
+    });
+    const { text } = measurementReportEmail(r, 'https://api.test/u');
+    expect(text).toContain('Not judged on conversions: Brand video (Engagement campaign with no destination URL)');
+    expect(text).not.toMatch(/OUTCOME_|zoma_report_schedule/);
+    expect(r.summary).toContain('OUTCOME_ENGAGEMENT');
+  });
+
   it('shows a published industry comparison as the report words it, with its source linked', () => {
     const line = 'vs. industry (education): your CPA 33.00 USD vs 40.00 USD benchmark CPA (source: LocaliQ, 2025, https://localiq.com/b/)';
     const { html } = measurementReportEmail(report({ industryBenchmark: { line, industry: 'education', note: null } }), 'https://api.test/u');
