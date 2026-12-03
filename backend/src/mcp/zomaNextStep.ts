@@ -10,6 +10,7 @@
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
+import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -53,8 +54,16 @@ const META_FIX_READ_NEXT =
   "Meta rejected a value in this request; the setup is not the problem. Read Meta's error_user_title / error_user_msg and the code / subcode in the error above, " +
   'correct the field they name (ads_get_errors explains a code), then retry the corrected read. Do not retry it unchanged.';
 
+/** ENG-3226: next step after a refusal for a tool that is not available in Zoma yet. */
+const UNAVAILABLE_NEXT =
+  'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
+  'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
+  // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
+  // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
+  if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
   // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
   // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
   // the read-only step.
