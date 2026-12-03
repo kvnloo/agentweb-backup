@@ -1162,7 +1162,8 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
         // account assigned (list.linkedInAccountId is null), so without this
         // fallback every lead reports "not connected" even when the user is a
         // genuine 1st-degree connection — the misinformation reported in ENG-376.
-        let accountId: string | null = (list as any).linkedInAccountId ?? null;
+        const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+        let accountId = await resolveListLinkedInAccountId(list as any).catch(() => null);
         if (!accountId) {
           const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
           accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1304,7 +1305,8 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
       // ENG-2937: most lists never get an explicit linkedInAccountId, which made
       // this tool fail 100% of the time. Fall back to the caller's own connected
       // LinkedIn account — the same resolution the CRM routes use (crm.ts).
-      let accountId: string | null = (list as any).linkedInAccountId ?? null;
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+      let accountId = await resolveListLinkedInAccountId(list as any);
       if (!accountId) {
         const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
         accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1482,7 +1484,8 @@ export async function getLeadConversationStatuses(listId: string, userId: string
       }
 
       // --- Constant-query signal loading (NO per-lead fan-out) ---
-      const accountId: string | null = (list as any).linkedInAccountId ?? null;
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+      const accountId = await resolveListLinkedInAccountId(list as any);
       const { emailEventsDb } = await import('../../services/emailEventsDb');
       const { getAllConnectionsByAccount, normalizeLinkedInUrl } = await import('../../services/unipileConnectionsDb');
       const user = await userDb.getUserById(userId);
@@ -1554,7 +1557,11 @@ export async function getLeadConversationStatuses(listId: string, userId: string
       const base = {
         listName: list.name,
         linkedInAccountAssigned: !!accountId,
-        ...(accountId ? {} : { note: 'No LinkedIn account on this list, so connectionState is "unknown"; message history is still reported.' }),
+        ...(accountId ? {} : {
+          note: (list as any).linkedInAccountId
+            ? 'The LinkedIn account assigned to this list is no longer available, so connectionState is "unknown"; message history is still reported. The user can assign another account in the list settings.'
+            : 'No LinkedIn account on this list, so connectionState is "unknown"; message history is still reported.',
+        }),
         ...(unavailableSignals.length ? { unavailableSignals, warning: `Signal read failed (${unavailableSignals.join(', ')}); affected fields are reported as "unknown", not as confirmed negatives.` } : {}),
       };
 
@@ -3158,8 +3165,9 @@ ${emailDraftFormat === 'text'
       // direction, so nothing caught it.
       const wantsLinkedInNote = !!String((lead as any).linkedin ?? '').trim();
       const { linkedInOutreachService, LinkedInOutreachService } = await import('../../services/linkedInOutreachService');
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
       const inviteAccountId = wantsLinkedInNote
-        ? ((list as any)?.linkedInAccountId
+        ? ((await resolveListLinkedInAccountId(list as any).catch(() => null))
           || await linkedInOutreachService.resolveUserOwnedAccountId(userId))
         : null;
       const inviteCharLimit = inviteAccountId

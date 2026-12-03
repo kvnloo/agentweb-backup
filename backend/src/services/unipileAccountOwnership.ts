@@ -52,6 +52,42 @@ export function planUnipileDisconnect(rows: any[], storedAccountId: string): Uni
   return { providerAccountId: providerId, affected, retiredIds: Array.from(retired) };
 }
 
+/**
+ * The LinkedIn account assigned to a CRM list, while the assignment still holds; null otherwise,
+ * which callers treat as no assignment.
+ *
+ * The id is stored on the list, and a list can change hands (member removal) with it still
+ * there, so it is judged each time it is used and nothing stored is changed. Assigning an
+ * account takes the right to change the list and the account on one's own record. It holds
+ * while the list owner has the account, or while a member of the owner's org has it and either
+ * may still change the list or shares it with the org.
+ */
+export async function resolveListLinkedInAccountId(
+  list: { userId?: string; listId?: string; linkedInAccountId?: unknown } | null | undefined,
+): Promise<string | null> {
+  const accountId = list?.linkedInAccountId;
+  const ownerId = list?.userId;
+  if (typeof accountId !== 'string' || !accountId || !ownerId) return null;
+  if (await findOwnUnipileAccount(ownerId, accountId)) return accountId;
+
+  const { userDb, orgDb } = await import('./db');
+  const orgId = ((await userDb.getUserById(ownerId)) as { orgId?: string } | null | undefined)?.orgId;
+  if (orgId) {
+    const { canDestructiveCrmList } = await import('./crmAccessControl');
+    for (const member of (await orgDb.getOrgMembers(orgId)) as any[]) {
+      if (member.userId === ownerId) continue;
+      const rows: any[] = Array.isArray(member.connected_accounts) ? member.connected_accounts : [];
+      const held = rows.filter((row) => isUnipileRowNamed(row, accountId));
+      if (!held.length) continue;
+      if (held.some((row) => row.sharedWithOrg) || (await canDestructiveCrmList(member.userId, { userId: ownerId }))) {
+        return accountId;
+      }
+    }
+  }
+  console.warn(`[listLinkedInAccount] list ${list?.listId}: nobody may stand behind the assigned LinkedIn account any more, ignoring it`);
+  return null;
+}
+
 /** Whether the id is one of the platform's site-wide accounts, which belong to no customer. */
 export async function isSiteWideUnipileAccountId(accountId: string, opts: { enabledOnly?: boolean } = {}): Promise<boolean> {
   const { settingsService } = await import('./settingsService');
