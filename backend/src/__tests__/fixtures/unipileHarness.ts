@@ -35,6 +35,8 @@ export const provider = {
   accounts: new Map<string, Row>(),
   /** Force a status for GET /accounts/:id. */
   accountFailures: new Map<string, number>(),
+  /** Fail every profile and company lookup made through an account, its session preflight apart. */
+  lookupFailures: new Map<string, { status: number; type: string; title: string }>(),
   /** The one conversation the stand-in holds, whoever asks. */
   messages: [] as Row[],
 };
@@ -132,15 +134,18 @@ function installProvider(): void {
     const misspelled = (slug: string) =>
       slug !== slug.trim() || ['acocaseexact', 'casefirm', 'acocaseagain', 'casefirmagain'].includes(slug);
     const unknown = () => reply(404, { status: 404, type: 'errors/resource_not_found', title: 'Resource not found' });
+    const failing = provider.lookupFailures.get(url.searchParams.get('account_id') ?? '');
     const company = path.match(/^\/api\/v1\/linkedin\/company\/([^/]+)$/);
     if (company && method === 'GET') {
       const slug = decodeURIComponent(company[1]);
+      if (failing) return reply(failing.status, failing);
       return misspelled(slug)
         ? unknown()
         : reply(200, { object: 'CompanyProfile', id: `id-${slug}`, public_identifier: slug, name: slug });
     }
     if (profile && method === 'GET' && profile[1] !== 'relations') {
       const slug = decodeURIComponent(profile[1]);
+      if (failing && !slug.startsWith('slug-')) return reply(failing.status, failing);
       if (misspelled(slug)) return unknown();
       return reply(200, {
         object: 'UserProfile',
@@ -176,6 +181,7 @@ export function resetWorld(): void {
   provider.requests.length = 0;
   provider.accounts.clear();
   provider.accountFailures.clear();
+  provider.lookupFailures.clear();
   installProvider();
 }
 

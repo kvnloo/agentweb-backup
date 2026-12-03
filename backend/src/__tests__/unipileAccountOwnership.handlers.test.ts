@@ -534,3 +534,45 @@ describe("a legacy row named by the provider's id", () => {
     expect(requestsNaming('victim-acc')).toEqual([]);
   });
 });
+
+describe('the shared lookup caches and a failing lookup', () => {
+  const kinds: Array<[string, Record<string, unknown>, string]> = [
+    ['profile', { action: 'get-profile' }, 'provider_id'],
+    ['company', { action: 'get-company' }, 'company_id'],
+  ];
+  type Fault = [string, number, string, string];
+  const perKind = (faults: Fault[]) => kinds.flatMap(([kind, args, field]) =>
+    faults.map(([label, status, type, title]) => ({ kind, args, field, label, fault: { status, type, title } })));
+
+  /** One account's lookup fails, then another customer looks the same thing up. */
+  async function twoLookups({ kind, args, field, label, fault }: ReturnType<typeof perKind>[number]) {
+    // Ids of their own: the services also keep rows in process memory, which outlives a test.
+    const id = `${kind}-${label}`.replace(/[^a-z0-9]+/g, '-');
+    provider.lookupFailures.set('mallory-acc', fault);
+    const first = await outreach('mallory', { ...args, account_id: 'mallory-acc', [field]: id });
+    const second = await outreach('carol', { ...args, account_id: 'carol-acc', [field]: id });
+    const askedAgain = requestsNaming('carol-acc').some((r) => decodeURIComponent(r.path).endsWith(`/${id}`));
+    return { first, second, askedAgain };
+  }
+
+  it.each(perKind([
+    ['disconnected', 401, 'errors/disconnected_account', 'Disconnected account'],
+    ['bad credentials', 401, 'errors/invalid_credentials', 'Invalid credentials'],
+    ['restricted', 403, 'errors/account_restricted', 'Account restricted'],
+  ]))('a $kind lookup through a $label account does not fail it for another customer', async (scenario) => {
+    const { first, second } = await twoLookups(scenario);
+
+    expect(first.success).toBe(false);
+    expect(second.success).toBe(true);
+  });
+
+  it.each(perKind([
+    ['server fault', 500, 'errors/unexpected_error', 'Internal error'],
+    ['unknown target', 404, 'errors/resource_not_found', 'Resource not found'],
+  ]))('a $kind lookup failing with a $label is still answered from the cache', async (scenario) => {
+    const { second, askedAgain } = await twoLookups(scenario);
+
+    expect(second.success).toBe(false);
+    expect(askedAgain).toBe(false);
+  });
+});
