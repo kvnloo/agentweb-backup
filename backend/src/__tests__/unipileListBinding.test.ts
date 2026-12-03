@@ -471,6 +471,17 @@ describe('a lapsed list given another account, or none', () => {
     expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining(accountId)]);
   });
 
+  it('a legacy row can be chosen by the id the portal holds, and is stored under the provider id', async () => {
+    addList('lena-stale', 'lena', 'pool-acc');
+
+    expect((await assign('lena', 'lena-stale', 'lena-stored')).status).toBe(200);
+    expect(store.lists.get('lena-stale')!.linkedInAccountId).toBe('lena-provider');
+    const res = await invite('lena', 'lena-stale');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('lena-provider')]);
+  });
+
   it("an account that is not on the chooser's own record is still turned down", async () => {
     expect((await assign('erin', 'carol-stale', 'carol-acc')).status).toBe(400);
     expect(store.lists.get('carol-stale')!.linkedInAccountId).toBe('pool-acc');
