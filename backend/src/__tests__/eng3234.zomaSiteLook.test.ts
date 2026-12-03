@@ -6,7 +6,7 @@ import express from 'express';
 import request from 'supertest';
 import { createZomaRouter } from '../routes/zoma';
 import { buildPasswordResetEmail } from '../services/passwordResetEmail';
-import { ZOMA_MARK_SVG, zomaEmail, zomaEmailLogoUrl, zomaPageDocument } from '../services/zomaBrandKit';
+import { ZOMA_MARK_SVG, zomaEmail, zomaEmailLogoUrl, zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { measurementReportEmail } from '../mcp/zomaReportSchedule';
 import { ZOMA_MEASUREMENT_REPORT_TEMPLATE } from '../mcp/zomaMeasurementReport';
 import { trialReminderEmail } from '../mcp/zomaBilling';
@@ -45,16 +45,47 @@ describe('ENG-3234 Zoma emails', () => {
     expect(agentweb.html).not.toContain(NIGHT);
   });
 
-  it('frames the measurement report email and keeps both links, escaped', () => {
-    const { html } = measurementReportEmail(
-      { summary: 'Spend <b>10</b>', report_url: 'https://files.test/r?a=1&b=2', date_range: { since: '2026-11-01', until: '2026-11-07' } } as any,
-      'https://api.test/u?t=abc',
-    );
+  const report = (over: Record<string, unknown> = {}) =>
+    ({
+      account_id: '111',
+      currency: 'USD',
+      date_range: { since: '2026-11-01', until: '2026-11-07' },
+      conversion_event: 'purchase',
+      new_account: false,
+      totals: { spend: 1670, impressions: 73000, clicks: 1090, ctr: 1.49, cpc: 1.53, conversions: 12, roas: 1.79, crm_leads: 20, cost_per_lead: 83.5 },
+      campaigns: [{}, {}],
+      caveats: [{ scope: 'campaign', text: 'x' }],
+      findings: [{ type: 'no_conversions', campaign_id: '1', campaign_name: 'Old <b>offer</b>', text: 'Old <b>offer</b> spent 80.00 USD.' }],
+      excluded_from_conversion_findings: [{ campaign_id: '2', campaign_name: 'Brand video', reason: 'OUTCOME_ENGAGEMENT campaign with no destination URL' }],
+      breakdowns: {},
+      industryBenchmark: { line: 'Industry benchmark: N/A', industry: null, note: 'Tell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).' },
+      report_url: 'https://files.test/r?a=1&b=2',
+      summary: 'Measurement report for act_111.\nIndustry benchmark: N/A\nTell us your industry. Agent: set it with zoma_report_schedule (action SET_INDUSTRY).',
+      ...over,
+    }) as any;
+
+  it('lays the measurement report email out as figures and findings, and keeps both links, escaped', () => {
+    const { html, text } = measurementReportEmail(report(), 'https://api.test/u?t=abc');
     expectZomaEmail(html);
     expect(html).toContain(BUTTON);
     expect(html).toContain('href="https://files.test/r?a=1&amp;b=2"');
     expect(html).toContain('href="https://api.test/u?t=abc"');
-    expect(html).toContain('Spend &lt;b&gt;10&lt;/b&gt;');
+    expect(html).toContain('1,670.00 USD');
+    expect(html).toContain('73,000');
+    expect(html).toContain('Old &lt;b&gt;offer&lt;/b&gt; spent 80.00 USD.');
+    expect(html).not.toContain('<b>offer</b>');
+    expect(html).toContain('Engagement campaign with no destination URL');
+    // A person reads this email: no tool names or agent instructions in either part.
+    expect(html + text).not.toMatch(/zoma_|SET_INDUSTRY|Agent:/);
+    expect(text).toContain('Tell your agent which industry you are in');
+    expect(text).toContain('Full report: https://files.test/r?a=1&b=2');
+  });
+
+  it('shows a published industry comparison as the report words it, with its source linked', () => {
+    const line = 'vs. industry (education): your CPA 33.00 USD vs 40.00 USD benchmark CPA (source: LocaliQ, 2025, https://localiq.com/b/)';
+    const { html } = measurementReportEmail(report({ industryBenchmark: { line, industry: 'education', note: null } }), 'https://api.test/u');
+    expect(html).toContain('vs. industry (education): your CPA 33.00 USD');
+    expect(html).toContain('<a href="https://localiq.com/b/"');
   });
 
   it('frames the trial reminder with the same wording and a clickable cancel link', () => {
@@ -81,6 +112,14 @@ describe('ENG-3234 Zoma browser pages', () => {
     expect(res.text).toContain('background:#0e151a');
     // The policy loads nothing from anywhere, so the page must not ask for anything.
     expect(res.text).not.toMatch(/<img|<script|<link|@import|url\((?!#)/i);
+  });
+
+  it('sets the "what to do next" line apart, escaped', () => {
+    expect(zomaMessageParts('Connected <acme>.\n\nYou can now go back to your agent.')).toEqual({
+      body: '<p>Connected &lt;acme&gt;.</p>',
+      next: '<p class="next">You can now go back to your agent.</p>',
+    });
+    expect(zomaMessageParts('One line.')).toEqual({ body: '<p>One line.</p>', next: '' });
   });
 
   it('escapes the page title', () => {

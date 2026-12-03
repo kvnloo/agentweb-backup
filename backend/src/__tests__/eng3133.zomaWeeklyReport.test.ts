@@ -578,10 +578,10 @@ describe('the email', () => {
     expect(e.html).not.toContain('font-size:0');
     expect(e.html).toContain('font-size:1px;line-height:1px;mso-line-height-rule:exactly');
     expect(e.html).toContain('background:#ffffff');
-    expect(e.html).toContain('border-left:4px solid #1877f2');
-    expect(e.html).toContain('border-left:4px solid #34a853');
-    expect(e.html).toContain('bgcolor="#1877f2"');
-    expect(e.html).toContain('bgcolor="#34a853"');
+    expect(e.html).toContain('border-left:4px solid #8b6748');
+    expect(e.html).toContain('border-left:4px solid #3a505c');
+    expect(e.html).toContain('bgcolor="#8b6748"');
+    expect(e.html).toContain('bgcolor="#3a505c"');
     expect(e.html).toContain('Spend per day (USD)');
     expect(e.html).toContain('Spend per day (INR)');
     expect(e.html).toContain('Top campaigns by spend');
@@ -610,7 +610,7 @@ describe('the email', () => {
     const html = email({ platforms: [META_WEEK, GOOGLE_WEEK], usage: quiet }).html;
     // Simulate the client: remove every width attribute. Each bar cell must still define its own width.
     const stripped = html.replace(/ width="[^"]*"/g, '');
-    const bars = stripped.match(/<td height="\d+" bgcolor="#(?:1877f2|34a853|dadce0)" style="[^"]*">.*?<\/td>/g)!;
+    const bars = stripped.match(/<td height="\d+" bgcolor="#(?:8b6748|3a505c|ddd5c9)" style="[^"]*">.*?<\/td>/g)!;
     expect(bars).toHaveLength(17); // 7 days x 2 platforms + 3 campaigns
     for (const b of bars) {
       expect(b).toMatch(/style="width:\d+px;height:\d+px;/);
@@ -633,13 +633,13 @@ describe('the email', () => {
     expect(block.match(/<td colspan="2" style="padding:0 0 4px">/g)).toHaveLength(2); // one bar row per campaign
     expect(block).not.toContain('white-space:nowrap');
     expect(block).toContain('80.00 USD &middot; 15 conv. &middot; 5.33 USD each');
-    expect(block.match(/height="10" bgcolor="#1877f2"/g)).toHaveLength(2);
+    expect(block.match(/height="10" bgcolor="#8b6748"/g)).toHaveLength(2);
   });
 
   it('a day with no spend is drawn as a flat line, not a bar, and the tallest day gets the full height', () => {
     const html = email({ platforms: [META_WEEK] }).html;
-    expect(html.match(/height="110" bgcolor="#1877f2"/g)).toHaveLength(1); // Wed, the 30.00 day
-    expect(html).toContain('height="1" bgcolor="#dadce0"'); // Thu, no spend
+    expect(html.match(/height="110" bgcolor="#8b6748"/g)).toHaveLength(1); // Wed, the 30.00 day
+    expect(html).toContain('height="1" bgcolor="#ddd5c9"'); // Thu, no spend
   });
 
   it('never adds the platforms together: currencies differ and a combined number would be wrong', () => {
