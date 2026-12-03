@@ -2598,7 +2598,7 @@ mcpToolRegistry.register({
   name: 'delete_landing_page',
   definition: {
     name: 'delete_landing_page',
-    description: 'Delete a generated landing page record.',
+    description: 'Delete a generated landing page record. A page that is a path under a live site is also removed from that site. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2608,6 +2608,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({ method: 'DELETE', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}`, context: ctx(context) });
     return jsonResult(data);
   }

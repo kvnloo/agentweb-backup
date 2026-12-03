@@ -1073,6 +1073,12 @@ router.delete("/generated/:id", async (req, res: Response) => {
       }
     }
 
+    // ENG-2840: an outside agent's key is read again right before the page is taken off the site.
+    if ((req as unknown as AuthenticatedRequest).outsidePublishKeyId) {
+      const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "delete_landing_page"));
+      if (withdrawn) return res.status(403).json({ error: withdrawn.error });
+    }
+
     const { githubCleanupWarning } = await deleteLandingPageByRecord(page);
     res.json({ success: true, ...(githubCleanupWarning ? { warning: githubCleanupWarning } : {}) });
   } catch (error: any) {

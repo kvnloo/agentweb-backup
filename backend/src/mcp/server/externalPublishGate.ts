@@ -1,12 +1,13 @@
 /**
  * ENG-2840: publishing directly over MCP, by an outside agent holding a customer's API key. What goes live cannot be taken back unseen, so a
- * call that `liveAction` classifies as publishing or rolling back, from an external caller, passes this gate or does not run
- * (McpToolRegistry.execute):
+ * call that `liveAction` classifies as publishing, rolling back or removing something live, from an external caller, passes this gate or
+ * does not run (McpToolRegistry.execute):
  *
  *  - only an `aw_` key that holds `content:publish` (apiKeyScopes.ts). OAuth and every other external caller are refused;
- *  - an ACCOUNT may publish at most OUTSIDE_PUBLISH_HOURLY_LIMIT times in any rolling hour, all of its keys together, and the same publish
- *    (same tool, same declared arguments) is refused while it runs and for OUTSIDE_PUBLISH_COOLDOWN_MS after, so an agent that retries does
- *    not post twice. This catches retries, not a caller who rewords a post: the hourly limit is what bounds that;
+ *  - an ACCOUNT may publish or remove at most OUTSIDE_PUBLISH_HOURLY_LIMIT times in any rolling hour, all of its keys together;
+ *  - the same call (same tool, same declared arguments) is refused while it runs. A post (social, blog) is also refused for
+ *    OUTSIDE_PUBLISH_COOLDOWN_MS after, so an agent that retries does not post twice; the SAFE_TO_REPEAT calls are not, because doing them
+ *    again writes nothing twice. This catches retries, not a caller who rewords a post: the hourly limit is what bounds that;
  *  - a rollback (undoing the last publish of a landing page) needs the same key but is not counted: it can only undo a publish, once, and a
  *    used-up hour must not keep a bad page live;
  *  - at the last moment before the write, the key is read again: by the tool, and again by the route that writes (the id of the key travels
@@ -39,11 +40,19 @@ const MAX_TRACKED_ACCOUNTS = 1000;
  */
 const REFUSED_BEFORE_WRITING = new Set([400, 401, 403, 409, 422, 429]);
 
-export type LiveAction = 'publish' | 'rollback';
+/**
+ * Calls whose repetition writes nothing a second time (a landing publish with no new draft finds none to merge, tracking that is already
+ * installed is not committed again, a removed page has no files left). New content is a new publish, so these are only held off while one
+ * runs or while its outcome is unknown.
+ */
+const SAFE_TO_REPEAT = new Set(['publish_landing_page_changes', 'enable_session_tracking', 'delete_landing_page']);
 
-/** What a call does to something live, when made from outside: publishes to it, rolls a publish back, or neither. */
+export type LiveAction = 'publish' | 'rollback' | 'removal';
+
+/** What a call does to something live, when made from outside: publishes to it, rolls a publish back, removes it, or none of these. */
 export function liveAction(tool: string, args: any): LiveAction | null {
   if (tool === 'revert_landing_page_publish') return 'rollback';
+  if (tool === 'delete_landing_page') return 'removal';
   if (tool === 'emma_edit_landing_page') {
     if (args?.revert_last_publish === true) return 'rollback';
     return args?.publish === true ? 'publish' : null;
@@ -200,7 +209,13 @@ export interface AdmittedPublish {
   run: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
-/** Admits an external caller's publish or rollback, or throws the refusal to answer it with. */
+const WORDS: Record<LiveAction, { doing: string; noun: string; done: string; nothing: string }> = {
+  publish: { doing: 'publishing', noun: 'publish', done: 'published', nothing: 'Nothing was published.' },
+  rollback: { doing: 'rolling a publish back', noun: 'rollback', done: 'rolled_back', nothing: 'Nothing was changed.' },
+  removal: { doing: 'removing a page', noun: 'removal', done: 'removed', nothing: 'Nothing was changed.' },
+};
+
+/** Admits an external caller's publish, rollback or removal, or throws the refusal to answer it with. */
 export function admitOutsidePublish(
   tool: string,
   args: any,
@@ -210,7 +225,9 @@ export function admitOutsidePublish(
 ): AdmittedPublish {
   const userId: string = context?.userId;
   const apiKeyId: string = context?.apiKeyId;
-  const rollback = liveAction(tool, args) === 'rollback';
+  const action: LiveAction = liveAction(tool, args) ?? 'publish';
+  const words = WORDS[action];
+  const rollback = action === 'rollback';
   const log = (outcome: string) => console.log(`[mcp_publish] ${JSON.stringify({
     tool, outcome, userId, apiKeyId, authMethod: context?.authMethod, ...targetOf(args),
     usedThisHour: userId ? deps.limiter.used(userId) : 0,
@@ -220,11 +237,10 @@ export function admitOutsidePublish(
     throw new Error(message);
   };
 
-  const what = rollback ? 'rolling a publish back' : 'publishing';
-  const nothing = rollback ? 'Nothing was changed.' : 'Nothing was published.';
+  const { nothing } = words;
   const preview = tool.startsWith('emma_publish_') ? ' A preview (without publish: true) still works.' : '';
   if (context?.authMethod !== 'api_key' || !apiKeyId || !userId) {
-    refuse('refused_not_api_key', `${tool} was not run: ${what} from an outside agent needs an AgentWeb API key that holds the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. A signed-in (OAuth) connection cannot ${rollback ? 'do that' : 'publish'}. ${nothing}${preview}`);
+    refuse('refused_not_api_key', `${tool} was not run: ${words.doing} from an outside agent needs an AgentWeb API key that holds the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. A signed-in (OAuth) connection cannot ${action === 'publish' ? 'publish' : 'do that'}. ${nothing}${preview}`);
   }
   if (!(context.apiKeyScopes ?? []).includes(API_KEY_SCOPE_CONTENT_PUBLISH)) {
     refuse('refused_scope', `${tool} was not run: this API key does not hold the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. The account owner grants it by creating a key with that scope (see https://api.agentweb.pro/skill.md). ${nothing}${preview}`);
@@ -238,6 +254,7 @@ export function admitOutsidePublish(
   }
   const release = () => { if (ticket) deps.limiter.release(userId, ticket); };
   const settle = (holdMs: number) => { if (ticket) deps.limiter.settle(ticket, holdMs); };
+  const holdAfterAnswer = SAFE_TO_REPEAT.has(tool) ? 0 : OUTSIDE_PUBLISH_COOLDOWN_MS;
 
   /** Set once the handler has passed the last check and is about to write. */
   let writing = false;
@@ -257,9 +274,9 @@ export function admitOutsidePublish(
           release();
           log('not_published');
         } else {
-          settle(OUTSIDE_PUBLISH_COOLDOWN_MS);
+          settle(holdAfterAnswer);
           const done = answer?.published === true || answer?.success === true || answer?.reverted === true;
-          log(!done ? 'unconfirmed' : rollback ? 'rolled_back' : 'published');
+          log(done ? words.done : 'unconfirmed');
         }
         return result;
       } catch (error) {
@@ -269,11 +286,11 @@ export function admitOutsidePublish(
           log('not_published');
         } else {
           // The route may still be working on a write we stopped waiting for: no repeat for as long as the attempt counts.
-          settle(writing && timedOut ? OUTSIDE_PUBLISH_WINDOW_MS : OUTSIDE_PUBLISH_COOLDOWN_MS);
+          settle(!timedOut ? holdAfterAnswer : writing ? OUTSIDE_PUBLISH_WINDOW_MS : OUTSIDE_PUBLISH_COOLDOWN_MS);
           log('unconfirmed');
         }
         if (writing && timedOut) {
-          throw new Error(`${tool}: AgentWeb stopped waiting before the ${rollback ? 'rollback' : 'publish'} finished. It may still be going out. Do not send it again; check the account or page first.`);
+          throw new Error(`${tool}: AgentWeb stopped waiting before the ${words.noun} finished. It may still be going out. Do not send it again; check the account or page first.`);
         }
         throw error;
       }
