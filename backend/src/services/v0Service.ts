@@ -1382,17 +1382,25 @@ export class OutsidePageCreateRefused extends Error {
  * agent may only create a page whose folder is not there yet. Anything but a clear "not found" refuses.
  */
 async function assertNoLiveFilesAtRoute(repoFullName: string, slug: string, ghHeaders: Record<string, string>): Promise<void> {
-  try {
-    await axios.get(`https://api.github.com/repos/${repoFullName}/contents/app/${slug}?ref=main`, {
-      headers: ghHeaders,
-      timeout: GITHUB_API_TIMEOUT_MS,
-    });
-  } catch (err: any) {
-    if (err?.response?.status === 404) return;
-    throw new OutsidePageCreateRefused(
-      `The page was not created: the live site could not be checked for files already at /${slug}. Try again.`,
-      502
-    );
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await axios.get(`https://api.github.com/repos/${repoFullName}/contents/app/${slug}?ref=main`, {
+        headers: ghHeaders,
+        timeout: GITHUB_API_TIMEOUT_MS,
+      });
+      break;
+    } catch (err: any) {
+      if (err?.response?.status === 404) return;
+      // A passing GitHub error should not throw away a generation that took minutes.
+      if (attempt < 3 && isRetryableGithubPushError(err).retryable) {
+        await sleepMs(attempt * 500);
+        continue;
+      }
+      throw new OutsidePageCreateRefused(
+        `The page was not created: the live site could not be checked for files already at /${slug}. Try again.`,
+        502
+      );
+    }
   }
   throw new OutsidePageCreateRefused(
     `The page was not created: the live site already has files at /${slug}, so creating it would replace them. Choose another name.`,
@@ -3044,6 +3052,24 @@ async function addPageToExistingRepo(
     return deployedSubPage;
   } catch (error: any) {
     console.error("[V0 SERVICE] Failed to add page to repo:", error);
+
+    if (error?.name === "OutsidePageCreateRefused") {
+      // ENG-2840: whatever sits at this address is not this build's. A failed page would keep the address: it could read as deployed once
+      // the site answers there, and deleting it would remove those files. So nothing of it is left: the record is archived, the
+      // repository is not touched, the generated chat is freed so no later build commits it, and the caller gets the refusal.
+      await dynamodb
+        .update({
+          TableName: TABLE_NAME,
+          Key: { id },
+          UpdateExpression:
+            "SET #status = :status, errorMessage = :error, archived = :archived, archivedAt = :updatedAt, updatedAt = :updatedAt",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":status": "failed", ":error": error.message, ":archived": true, ":updatedAt": new Date().toISOString() },
+        })
+        .promise();
+      await clearV0UsageForPage({ userId, pageId: id, siteId: existingPage.siteId ?? existingPage.id, slug });
+      throw error;
+    }
 
     if (isDeadEndV0Failure(error)) {
       // Dead-end chat (see generateFirstPage catch) — free the route identity so the retry
