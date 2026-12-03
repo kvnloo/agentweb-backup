@@ -4,6 +4,7 @@
  */
 import type { AddressInfo } from 'net';
 import type { Server as HttpServer } from 'http';
+import jwt from 'jsonwebtoken';
 import { io as connectClient, Socket as Client } from 'socket.io-client';
 
 const mockUsers: Record<string, any> = {};
@@ -44,6 +45,7 @@ jest.mock('@google/genai', () => ({
   ActivityHandling: {},
 }));
 
+import { getJwtSecret } from '../config/jwt';
 import { mintDelegateToken } from '../services/delegateAccessToken';
 
 let io: any;
@@ -93,6 +95,7 @@ afterEach(async () => {
   for (const client of clients.splice(0)) client.disconnect();
   await until(() => io.sockets.sockets.size === 0);
   live.closeLiveSession('sess-1');
+  live.closeLiveSession('sess-2');
   jest.useRealTimers();
   jest.restoreAllMocks();
 });
@@ -106,9 +109,11 @@ async function until(condition: () => boolean, label = 'condition'): Promise<voi
   throw new Error(`timed out waiting for ${label}`);
 }
 
-async function dialDelegate() {
+const ownLogin = () => jwt.sign({ userId: 'cust-1', email: 'cust@example.test', sv: 2 }, getJwtSecret(), { expiresIn: '1h' });
+
+async function dialDelegate(token: string = mintDelegateToken(mockUsers['admin-1'], mockUsers['cust-1'], '1h')) {
   const client = connectClient(url, {
-    auth: { token: mintDelegateToken(mockUsers['admin-1'], mockUsers['cust-1'], '1h') },
+    auth: { token },
     forceNew: true,
     reconnection: false,
     transports: ['websocket'],
@@ -190,4 +195,19 @@ it('a restart that fails leaves no call behind when the socket is dropped', asyn
   await revokeAndDrop(heard);
   expect(live.hasLiveSession('sess-1')).toBe(false);
   expect(mockClosed).toHaveLength(opened);
+});
+
+it('dropping one socket leaves the calls of other sockets open', async () => {
+  const own = await dialDelegate(ownLogin());
+  own.client.emit('live:start', { sessionId: 'sess-2' });
+  await until(() => own.heard.ready === 1, 'the account holder\'s call');
+  const support = await dialDelegate();
+  support.client.emit('live:start', { sessionId: 'sess-1' });
+  await until(() => support.heard.ready === 1, 'the support call');
+
+  await revokeAndDrop(support.heard);
+
+  expect(live.hasLiveSession('sess-1')).toBe(false);
+  expect(live.hasLiveSession('sess-2')).toBe(true);
+  expect(own.heard.dropped).toBeUndefined();
 });
