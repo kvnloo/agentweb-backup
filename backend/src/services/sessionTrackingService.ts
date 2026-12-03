@@ -81,6 +81,7 @@ export async function createTrackerSessionList(
 
 export type SessionTrackingFailureCode =
   | 'external_page'
+  | 'publish_withdrawn'
   | 'no_repo'
   | 'invalid_repo'
   | 'not_deployed'
@@ -113,6 +114,8 @@ export interface EnableSessionTrackingOptions {
   overrideExistingTracker?: boolean;
   /** Static-HTML page to tag (`public/<name>.html`); default is `public/<slug>.html`, then `public/index.html`. */
   htmlPath?: string;
+  /** Run immediately before each commit to the live branch; throwing abandons the commit (ENG-2840). */
+  beforeCommit?: () => Promise<void>;
 }
 
 export interface SessionTrackingResult {
@@ -414,6 +417,7 @@ async function commitOneFile(
   headers: Record<string, string>,
   htmlPath: string | undefined,
   compute: (file: RepoFile) => { content: string; message: string } | null,
+  beforeCommit?: () => Promise<void>,
 ): Promise<{ file: RepoFile; commitSha?: string }> {
   for (let attempt = 1; attempt <= MAX_CAS_ATTEMPTS; attempt++) {
     const sha = await readMainSha(repoFullName, headers);
@@ -422,6 +426,7 @@ async function commitOneFile(
     if (!next) return { file };
     assertSafePath(file.path);
     if ((await readMainSha(repoFullName, headers)) !== sha) continue; // main moved while we computed: redo from a fresh read
+    await beforeCommit?.();
     const { pushedCommitSha } = await commitFilesToRepoMain(
       repoFullName,
       headers,
@@ -516,7 +521,7 @@ export async function enableSessionTrackingForPage(
           content: injectFor(f, listId, override),
           message: `chore: add AgentWeb session tracking (${listId})`,
         };
-      });
+      }, opts.beforeCommit);
       if (commitSha) {
         // Trust but verify: read main back and confirm the tag is really there.
         const after = await readRepoFile(repoFullName, headers, file.path, 'main');
