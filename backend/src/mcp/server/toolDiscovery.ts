@@ -59,6 +59,9 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
+  // The two draft publishers are listed for everyone (previews need no scope); a key that may publish is also offered the landing page one.
+  // Its page_id comes from list_landing_pages, found with emma_search_tools.
+  'content:publish': ['publish_landing_page_changes'],
 };
 
 /** What an external client sees in `tools/list`. `grantedScopes` is set only for api_key sessions. */
