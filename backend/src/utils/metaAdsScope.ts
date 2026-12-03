@@ -134,6 +134,12 @@ export interface MetaAdsScopeConfigLike {
    */
   existing_ads_page_id?: unknown;
   /**
+   * True when some granted Pages could not be read at probe time, so
+   * `accessible_page_ids` is a lower bound rather than the full set
+   * (PR #4320 follow-up). Exact-membership checks must treat the list as unknown.
+   */
+  meta_pages_incomplete?: unknown;
+  /**
    * The actual accessible Facebook Page ids, probed alongside `has_meta_pages`
    * (ENG-2232) — lets a gate check a SPECIFIC page_id (e.g. the one an
    * AD_CREATIVE CREATE call is about to use) against the real set, rather
@@ -213,8 +219,11 @@ export const buildMetaOAuthHealthUnknownMessage = (reason: string): string =>
   `Meta Ads access could not be fully verified for this connection (${reason}). Reconnect Meta under Settings -> ` +
   `Connected accounts if this keeps happening, and make sure Edit access includes all current and future Pages and all requested permissions.`;
 
-export const buildMetaPageAccessUnknownMessage = (reason: string): string =>
-  `Meta could not confirm which Facebook Pages this connection can use (${reason}). Reading ads still works; ` +
+export const buildMetaPageAccessUnknownMessage = (reason: string, adsReadConfirmed = true): string =>
+  `Meta could not confirm which Facebook Pages this connection can use (${reason}). ` +
+  (adsReadConfirmed
+    ? 'Reading ads still works; '
+    : 'Ads read access is not confirmed either; ') +
   `creating ads needs a Page. Reconnect Meta under Settings -> Connected accounts and, when Meta opens, choose ` +
   `Edit access and select all current and future Pages. No ads were created.`;
 
@@ -247,14 +256,14 @@ export const buildMetaAdsPageNotAccessibleMessage = (requestedPageId: string): s
 
 /**
  * The accessible Facebook Page ids themselves, when probed. `undefined`
- * (not `[]`) when never probed, so a gate can tell "we don't know" apart
- * from "we checked and it's empty" (ENG-2232).
+ * (not `[]`) when never probed or when the probe only read some granted Pages,
+ * so a gate can tell "we don't know" apart from "we checked" (ENG-2232).
  */
 export const getAccessiblePageIds = (
   config: MetaAdsScopeConfigLike | null | undefined
 ): string[] | undefined => {
   const ids = config?.accessible_page_ids;
-  if (!Array.isArray(ids)) return undefined;
+  if (!Array.isArray(ids) || config?.meta_pages_incomplete === true) return undefined;
   return ids.filter((id): id is string => typeof id === 'string');
 };
 
@@ -407,7 +416,7 @@ export const describeMetaAdsCapability = (
     return {
       ads_capable: state === 'granted',
       can_create_ads: false,
-      capability_warning: buildMetaPageAccessUnknownMessage(pageHealthError),
+      capability_warning: buildMetaPageAccessUnknownMessage(pageHealthError, state === 'granted'),
     };
   }
 
