@@ -73,8 +73,8 @@ router.get('/callback', async (req, res) => {
         const { code, state } = req.query;
         let flow = 'marketing';
         
-        // Routing only: an expired-but-signed state still names its product (ENG-3234), so a Zoma
-        // user who returns late sees Zoma's own "link expired" page, not the AgentWeb portal.
+        // Routing only: an expired-but-signed Zoma state still names its product (ENG-3234), so a
+        // Zoma user who returns late sees Zoma's own "link expired" page, not the AgentWeb portal.
         // The state is fully verified (expiry included) by /finalize and Zoma's callback.
         const route = readMetaStateRoute(state);
         if (route?.flow) flow = route.flow;

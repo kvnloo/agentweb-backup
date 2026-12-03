@@ -15,22 +15,24 @@ export function generateMetaOAuthState(userId: string, extra: Record<string, any
 }
 
 /**
- * ENG-3234: routing claims (`flow`, `zoma`) from a Meta OAuth state whose signature is valid but
- * which may have EXPIRED. Routing only — it decides which product's callback page renders the
- * result, so a Zoma user who returns after the 10-minute window lands on Zoma's own "link expired"
- * page rather than the AgentWeb portal. Every consumer that acts on the state (portal /finalize,
- * Zoma completeMetaConnect) still runs the full jwt.verify with expiry and rejects it. Unsigned or
- * tampered states return null and route exactly as before.
+ * ENG-3234: routing claims (`flow`, `zoma`) from a signed Meta OAuth state. A Zoma state counts
+ * even after it has EXPIRED, so a Zoma user who returns after the 10-minute window lands on Zoma's
+ * own "link expired" page rather than the AgentWeb portal. Routing only: every consumer that acts on
+ * the state (portal /finalize, Zoma completeMetaConnect) still runs the full jwt.verify with expiry
+ * and rejects it. Expired portal states, and unsigned or tampered ones, return null and route as
+ * they always have.
  */
 export function readMetaStateRoute(state: unknown): { flow?: MetaFlowType; zoma?: string } | null {
   if (typeof state !== 'string' || !state) return null;
   try {
     const claims = jwt.verify(state, getJwtSecret(), { ignoreExpiration: true });
     if (typeof claims !== 'object' || !claims) return null;
-    const { flow, zoma } = claims as { flow?: unknown; zoma?: unknown };
+    const { flow, zoma, exp } = claims as { flow?: unknown; zoma?: unknown; exp?: number };
+    const isZoma = typeof zoma === 'string' && !!zoma;
+    if (!isZoma && typeof exp === 'number' && exp <= Math.floor(Date.now() / 1000)) return null;
     return {
       ...(flow === 'marketing' || flow === 'instagram' ? { flow } : {}),
-      ...(typeof zoma === 'string' && zoma ? { zoma } : {}),
+      ...(isZoma ? { zoma: zoma as string } : {}),
     };
   } catch {
     return null;

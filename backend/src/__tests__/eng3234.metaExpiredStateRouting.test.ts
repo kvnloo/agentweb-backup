@@ -72,8 +72,14 @@ describe('GET /api/oauth/meta/callback — expired-state routing (ENG-3234)', ()
     expect(res.headers.location).toBe(`${PORTAL}/oauth/meta/callback?code=c1&state=${state}`);
   });
 
-  it('Emma/portal output unchanged: an expired portal state still redirects to the portal (instagram path kept)', async () => {
+  it('Emma/portal output unchanged: an expired portal state routes as it did before, even for Instagram', async () => {
     const state = expired({ flow: 'instagram' });
+    const res = await request(app).get('/api/oauth/meta/callback').query({ code: 'c1', state });
+    expect(res.headers.location).toBe(`${PORTAL}/oauth/meta/callback?code=c1&state=${state}`);
+  });
+
+  it('a live portal Instagram state still redirects to the Instagram page', async () => {
+    const state = sign({ flow: 'instagram' });
     const res = await request(app).get('/api/oauth/meta/callback').query({ code: 'c1', state });
     expect(res.headers.location).toBe(`${PORTAL}/oauth/instagram/callback?code=c1&state=${state}`);
   });
