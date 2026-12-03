@@ -234,6 +234,7 @@
  * sibling-method-spy reason documented in the FOLLOW-UP section above.
  */
 import { linkedInOutreachService, isProvenDisconnectError } from '../../services/linkedInOutreachService';
+import { isSiteWideUnipileAccountId } from '../../services/unipileAccountOwnership';
 import {
   isAnonymizedIdentifier,
   usablePublicIdentifier,
@@ -1266,6 +1267,9 @@ export async function shadowCheckUnlinkedLinkedInDuplicate(params: {
   }
 }
 
+const accountNotConnectedError = (accountId: unknown) =>
+  `Account ${accountId} is not connected to your profile. Connect a LinkedIn Outreach account in Settings to use this action.`;
+
 export async function linkedinOutreach(
   callLLM: Pick<AgentModeService, 'callLLM'>['callLLM'],
   userId: string,
@@ -1321,7 +1325,7 @@ export async function linkedinOutreach(
       resolvedLinkedInAccount = await resolveLinkedInAccountForWrite(userId, account_id);
     }
     if (!resolvedLinkedInAccount) {
-      return { success: false, error: `Account ${account_id} is not connected to your profile. Connect a LinkedIn Outreach account in Settings to use this action.` };
+      return { success: false, error: accountNotConnectedError(account_id) };
     }
   }
 
@@ -1409,6 +1413,22 @@ export async function linkedinOutreach(
       success: false,
       error: 'No LinkedIn account is connected. To use LinkedIn Outreach, please connect your LinkedIn account in Settings → Connected Accounts.',
     };
+  }
+
+  // ENG-2840: every call from here on goes out under the platform key, so an account the
+  // caller names must be one they may use. Their own or an org-shared one covers any action.
+  // A fallback read also takes an enabled site-wide account, which is the `sharedAccountId`
+  // an earlier read disclosed. Writes were checked above, and an account resolved here for
+  // the caller needs no check.
+  if (args.account_id && !resolvedLinkedInAccount) {
+    const isFallbackRead = READ_ACTIONS_WITH_FALLBACK.includes(action);
+    const mayUse =
+      (isFallbackRead && !usedSharedAccount) // on the caller's own record
+      || !!(await resolveLinkedInAccountForWrite(userId, account_id))
+      || (isFallbackRead && await isSiteWideUnipileAccountId(account_id, { enabledOnly: true }));
+    if (!mayUse) {
+      return { success: false, error: accountNotConnectedError(account_id) };
+    }
   }
 
   // Preflight the session before spending a call on it (ENG-281). A Unipile

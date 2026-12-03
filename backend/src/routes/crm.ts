@@ -4892,7 +4892,10 @@ router.post('/check-linkedin-connections', async (req: Request, res: Response) =
     let accountId: string | null = null;
     if (inboxListId) {
       const inboxList = await crmDb.getLeadListById(inboxListId);
-      accountId = (inboxList as any)?.linkedInAccountId ?? null;
+      // ENG-2840: only a list the caller can read may choose whose connections are reported.
+      if (inboxList && (await canAccessCrmList(userId, inboxList as any))) {
+        accountId = (inboxList as any).linkedInAccountId ?? null;
+      }
     }
     if (!accountId) {
       const userLists = await crmDb.getLeadListsByUserId(userId);

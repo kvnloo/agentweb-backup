@@ -25,6 +25,7 @@ import {
   unipileCacheKey,
   type UnipileCacheKey,
 } from './unipileProfileCacheKeys';
+import { isUnipilePathRejection } from '../utils/unipileIds';
 
 // ─── TTLs ────────────────────────────────────────────────────────────────────
 
@@ -214,6 +215,8 @@ export class UnipileProfileService {
       //     failures (5xx / validation) get the error-row backoff.
       const cls = err?.classification || err?.structuredError?.classification;
       const doNotCache =
+        // Refused before anything was sent (ENG-2840): not a fact about any profile.
+        isUnipilePathRejection(err) ||
         err?.isTimeout === true ||
         cls === 'TIMEOUT_ERROR' ||
         cls === 'AUTH_ERROR' ||

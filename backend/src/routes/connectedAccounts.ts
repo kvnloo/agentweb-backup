@@ -9,6 +9,8 @@ import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCa
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
 import { describeMetaAdsCapability } from '../utils/metaAdsScope';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import { findOwnUnipileAccount } from '../services/unipileAccountOwnership';
+import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
 import { FathomApiService } from '../services/fathomApiService';
 import { getAllowedConnectedAccounts } from '../services/subscriptionService';
 import { withConnectedPlatforms } from '../utils/visibleConnectedPlatforms';
@@ -528,20 +530,35 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
   const { platform, accountId } = req.params;
 
   try {
-    const disconnectGuard = await canCallerDisconnectAccount(userId, platform, accountId);
+    // ENG-2840: the Unipile delete below runs under the platform key, so only an account on
+    // the caller's own record may be named. A legacy row answers to either of its ids.
+    const unipileRow = platform === 'unipile' ? await findOwnUnipileAccount(userId, accountId) : undefined;
+    if (platform === 'unipile' && !unipileRow) {
+      return res.status(404).json({ error: 'LinkedIn account not found on your profile' });
+    }
+    const storedAccountId: string = unipileRow ? unipileRow.account_id : accountId;
+
+    const disconnectGuard = await canCallerDisconnectAccount(userId, platform, storedAccountId);
     if (!disconnectGuard.allowed) {
       return res.status(403).json({ error: disconnectGuard.error });
     }
 
     // For LinkedIn Outreach accounts, also delete from Unipile so the
     // connection is fully revoked — not just removed from our DB.
-    if (platform === 'unipile') {
-      try {
-        await linkedInOutreachService.deleteAccount(accountId);
-        console.log(`[LinkedIn Outreach] Deleted Unipile account ${accountId} for user ${userId}`);
-      } catch (unipileErr: any) {
-        // Non-fatal: log and continue with DB deletion so the user isn't stuck
-        console.warn(`[LinkedIn Outreach] Failed to delete Unipile account ${accountId}:`, unipileErr?.message);
+    if (unipileRow) {
+      const providerAccountId = probeIdForAccount(unipileRow as any);
+      // A legacy row can sit next to a later row for the same Unipile account (a reconnect
+      // adds one). Removing the old row must not revoke what the other one still uses.
+      const usedByAnotherRow = providerAccountId !== storedAccountId
+        && (await findOwnUnipileAccount(userId, providerAccountId))?.account_id === providerAccountId;
+      if (!usedByAnotherRow) {
+        try {
+          await linkedInOutreachService.deleteAccount(providerAccountId);
+          console.log(`[LinkedIn Outreach] Deleted Unipile account ${providerAccountId} for user ${userId}`);
+        } catch (unipileErr: any) {
+          // Non-fatal: log and continue with DB deletion so the user isn't stuck
+          console.warn(`[LinkedIn Outreach] Failed to delete Unipile account ${providerAccountId}:`, unipileErr?.message);
+        }
       }
     }
 
@@ -553,7 +570,7 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // strip that teammate's webhooks. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' && accountId === `smartlead-${userId}` ? await prepareSmartleadEventCleanup(userId, accountId) : null;
 
-    await deleteAccountById(userId, platform, accountId);
+    await deleteAccountById(userId, platform, storedAccountId);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
     res.json({ success: true, message: `${platform} account ${accountId} disconnected` });
   } catch (error) {
