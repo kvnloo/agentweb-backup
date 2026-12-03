@@ -167,10 +167,13 @@ export class UnipileProfileService {
   constructor(private deps: UnipileProfileServiceDeps) {}
 
   async getProfile(
-    identifierOrUrl: string,
+    rawIdentifierOrUrl: string,
     accountId: string,
     opts: GetProfileOptions = {},
   ): Promise<GetProfileResult> {
+    // The cache key ignores surrounding spaces, so the provider is asked without them too:
+    // the failure a padded id gets back would otherwise be cached for the real one (ENG-2840).
+    const identifierOrUrl = String(rawIdentifierOrUrl ?? '').trim();
     const key = unipileCacheKey(identifierOrUrl);
     if (!key) {
       throw new Error('UnipileProfileService.getProfile: invalid identifier');

@@ -143,10 +143,13 @@ export class UnipileCompanyService {
   constructor(private deps: UnipileCompanyServiceDeps) {}
 
   async getCompany(
-    identifier: string,
+    rawIdentifier: string,
     accountId: string,
     opts: GetCompanyOptions = {},
   ): Promise<GetCompanyResult> {
+    // The cache key ignores surrounding spaces, so the provider is asked without them too:
+    // the failure a padded id gets back would otherwise be cached for the real one (ENG-2840).
+    const identifier = String(rawIdentifier ?? '').trim();
     const key = unipileCompanyCacheKey(identifier);
     if (!key) {
       throw new Error('UnipileCompanyService.getCompany: invalid identifier');
