@@ -5,6 +5,9 @@
  * the FIRST link of the chain (its signed iat, carried through every re-issued state and picker
  * token). Links the user's agent asks for start a new chain.
  *
+ * Each state also names the platform it was signed for, and only that platform's callback takes it,
+ * so one link cannot attach accounts on all three. States signed before that name existed carry none.
+ *
  * Real link builders, state verification, picker tokens and page functions. Faked: provider config,
  * the provider's token exchange / account connect, persistence, and the clock (Date.now).
  */
@@ -20,15 +23,22 @@ jest.mock('../config/integrations', () => ({
   }),
 }));
 jest.mock('../utils/secretsManager', () => ({ getMetaCredentials: async () => ({ clientId: 'meta-app-id' }) }));
-jest.mock('../services/db', () => ({ userDb: {} }));
-jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserId: async () => [] }));
+let mockAccounts: any[] = [];
+jest.mock('../services/db', () => ({ userDb: { getUserById: async () => ({ userId: 'u1', email: 'owner@shop.example', zomaAdsExperience: 'runs_ads' }) } }));
+jest.mock('../services/connectedAccountsDb', () => ({
+  getAccountsByUserId: async () => [],
+  getAccountsByUserIdIncludingOrgShared: async () => mockAccounts,
+}));
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
 jest.mock('../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), noteSignup: jest.fn(), zomaMilestone: jest.fn() }));
 jest.mock('../services/journeyTracking', () => ({ aliasJourney: jest.fn(), anonymousSetupId: (id: string) => id, trackJourney: jest.fn() }));
 jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: {} }));
 
+import fs from 'fs';
+import path from 'path';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/jwt';
+import { executeMetaToolkitWrite } from '../mcp/metaToolkitWrites';
 import {
   buildZomaMcpMetaConnectUrl,
   completeMetaConnect,
@@ -40,6 +50,7 @@ import {
 } from '../mcp/zomaDeviceFlow';
 import { completeGoogleConnect, defaultZomaGoogleDeps, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
+import { getZomaReadiness } from '../mcp/zomaOnboarding';
 import { defaultZomaLinkCodec, ZOMA_MCP_SETUP, type ZomaLinkPurpose } from '../mcp/zomaSetupLinks';
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z');
@@ -60,6 +71,12 @@ const claimsOf = (state: string) => jwt.verify(state, getJwtSecret()) as Record<
 /** Everything a page says to the person looking at it. */
 const said = (page: any) => [page.message, ...(page.steps ?? [])].join(' ');
 const SENT_BACK = /Go back to your agent|ask your agent for a fresh Meta connect link/i;
+type Params = { state: string; code?: string; error?: string };
+/** One arrival at a public callback whose code exchange WOULD succeed: only a refusal stops it. */
+const arrival = async (run: (exchange: jest.Mock, connect: jest.Mock) => Promise<any>, exchange: jest.Mock) => {
+  const connect = jest.fn().mockResolvedValue({ ok: true, accounts: [] });
+  return { page: await run(exchange, connect), exchange, connect };
+};
 
 // ─── Meta ────────────────────────────────────────────────────────────────────
 
@@ -115,6 +132,12 @@ const linkedInDeps = (over: Partial<ZomaLinkedInAdsDeps> = {}): ZomaLinkedInAdsD
 
 interface Flow {
   name: string;
+  /** The name its connect states carry. */
+  platform: 'meta' | 'google_ads' | 'linkedin_ads';
+  /** The public callback receiving `params`. */
+  arrive: (params: Params) => ReturnType<typeof arrival>;
+  /** What the callback says about a state it will not take. */
+  invalid: string;
   /** The link zoma_status hands the agent. */
   first: () => Promise<string>;
   /** The public callback with nothing but the state and an error. */
@@ -128,6 +151,9 @@ interface Flow {
 
 const meta: Flow = {
   name: 'Meta',
+  platform: 'meta',
+  arrive: (params) => arrival((finalizeMeta, connectAdAccounts) => completeMetaConnect(params, metaDeps({ finalizeMeta, connectAdAccounts })), metaFound(1)),
+  invalid: 'This Meta connection link is invalid or has expired. Ask your agent for a new link.',
   first: () => buildZomaMcpMetaConnectUrl('u1'),
   decline: (state) => completeMetaConnect({ state, error: 'access_denied' }, metaDeps()),
   declined: { title: 'Meta not connected', message: 'Meta was not connected. Zoma needs access to your ad account to continue.', retryLabel: 'Connect Meta again' },
@@ -155,6 +181,9 @@ const meta: Flow = {
 
 const google: Flow = {
   name: 'Google Ads',
+  platform: 'google_ads',
+  arrive: (params) => arrival((finalize, connect) => completeGoogleConnect(params, googleDeps({ finalize, connect })), googleFound(['1234567890'])),
+  invalid: `This Google Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
   first: () => defaultZomaGoogleDeps.mintLink('u1'),
   decline: (state) => completeGoogleConnect({ state, error: 'access_denied' }, googleDeps()),
   declined: { title: 'Google Ads not connected', message: 'Google Ads was not connected. Zoma needs read access to your Google Ads account to continue.', retryLabel: 'Connect Google Ads again' },
@@ -185,6 +214,9 @@ const google: Flow = {
 
 const linkedIn: Flow = {
   name: 'LinkedIn Ads',
+  platform: 'linkedin_ads',
+  arrive: (params) => arrival((finalize, connect) => completeLinkedInAdsConnect(params, linkedInDeps({ finalize, connect })), linkedInFound(1)),
+  invalid: `This LinkedIn Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
   first: () => defaultZomaLinkedInAdsDeps.mintLink('u1'),
   decline: (state) => completeLinkedInAdsConnect({ state, error: 'user_cancelled_authorize' }, linkedInDeps()),
   declined: { title: 'LinkedIn Ads not connected', message: 'LinkedIn Ads was not connected. Zoma needs read access to your LinkedIn ad account to continue.', retryLabel: 'Connect LinkedIn Ads again' },
@@ -249,14 +281,14 @@ describe.each([meta, google, linkedIn].map((f): [string, Flow] => [f.name, f]))(
       const page: any = await flow.decline(state);
       expect(page).toEqual({ kind: 'page', status: 400, ...flow.declined, retryUrl: expect.any(String) });
       state = stateOf(page.retryUrl);
-      expect(claimsOf(state)).toMatchObject({ userId: 'u1', zoma: ZOMA_MCP_SETUP, iat: T0_SEC + minute * 60, chainIat: T0_SEC });
+      expect(claimsOf(state)).toMatchObject({ userId: 'u1', zoma: ZOMA_MCP_SETUP, zomaPlatform: flow.platform, iat: T0_SEC + minute * 60, chainIat: T0_SEC });
     }
   });
 
   it.each(flow.offers)('%s: a new link at 59 minutes, none from 60 on', async (_label, run) => {
     const inside: any = await run(await chainStateAt(flow, 59));
     expect(inside.retryUrl).toEqual(expect.any(String));
-    expect(claimsOf(stateOf(inside.retryUrl))).toMatchObject({ userId: 'u1', chainIat: T0_SEC });
+    expect(claimsOf(stateOf(inside.retryUrl))).toMatchObject({ userId: 'u1', zomaPlatform: flow.platform, chainIat: T0_SEC });
     expect(said(inside)).not.toMatch(SENT_BACK);
 
     for (const minute of [60, 61]) {
@@ -276,7 +308,7 @@ describe.each([meta, google, linkedIn].map((f): [string, Flow] => [f.name, f]))(
 
     at(56);
     const inside: any = await flow.picker.submit(picker.token);
-    expect(claimsOf(stateOf(inside.retryUrl))).toMatchObject({ chainIat: T0_SEC });
+    expect(claimsOf(stateOf(inside.retryUrl))).toMatchObject({ zomaPlatform: flow.platform, chainIat: T0_SEC });
 
     at(61);
     const after: any = await flow.picker.submit(picker.token);
@@ -297,6 +329,80 @@ describe.each([meta, google, linkedIn].map((f): [string, Flow] => [f.name, f]))(
     expect(page.title).toBe(flow.declined.title);
     expect(page.retryUrl).toBeUndefined();
     expect(page.message).toContain(ZOMA_BACK_TO_AGENT);
+  });
+});
+
+const flows = [meta, google, linkedIn].map((f): [string, Flow] => [f.name, f]);
+const crossed = [meta, google, linkedIn].flatMap((from) =>
+  [meta, google, linkedIn].filter((to) => to !== from).map((to): [string, string, Flow, Flow] => [from.name, to.name, from, to]));
+
+describe('an MCP connect state works only at the callback of the platform it names', () => {
+  it.each(crossed)('a %s link is refused by the %s callback: nothing is exchanged, connected or offered', async (_from, _to, from, to) => {
+    const first = stateOf(await from.first());
+    for (const state of [first, await chainStateAt(from, 9)]) {
+      for (const outcome of [{ code: 'c' }, { error: 'access_denied' }]) {
+        const { page, exchange, connect } = await to.arrive({ state, ...outcome });
+        expect(page).toEqual({ kind: 'page', status: 400, title: 'Zoma setup', message: to.invalid });
+        expect(exchange).not.toHaveBeenCalled();
+        expect(connect).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it.each(flows)('%s: its own link reaches the code exchange', async (_name, flow) => {
+    const { exchange } = await flow.arrive({ state: stateOf(await flow.first()), code: 'c' });
+    expect(exchange).toHaveBeenCalledWith('u1', 'c');
+  });
+
+  it.each(flows)('%s: a state signed before the deploy names no platform and still works; its retry link names this one', async (_name, flow) => {
+    const unnamed = jwt.sign({ userId: 'u1', zoma: ZOMA_MCP_SETUP, nonce: 'n' }, getJwtSecret(), { expiresIn: '10m' });
+    expect((await flow.arrive({ state: unnamed, code: 'c' })).exchange).toHaveBeenCalledWith('u1', 'c');
+    at(5);
+    const page: any = await flow.decline(unnamed);
+    expect(page).toEqual({ kind: 'page', status: 400, ...flow.declined, retryUrl: expect.any(String) });
+    expect(claimsOf(stateOf(page.retryUrl))).toMatchObject({ zomaPlatform: flow.platform, chainIat: T0_SEC });
+  });
+});
+
+describe('every MCP connect link the agent hands out names its platform', () => {
+  const env = { ...process.env };
+  beforeEach(() => {
+    mockAccounts = [];
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
+  });
+  afterAll(() => { process.env = env; });
+
+  const platformOf = (url: string) => claimsOf(stateOf(url)).zomaPlatform;
+  const metaLinkIn = (value: unknown) => JSON.stringify(value).match(/https:\/\/www\.facebook\.com\/[^\s"\\]*dialog\/oauth[^\s"\\]*/)![0];
+
+  it('zoma_status: the Meta, Google Ads and LinkedIn Ads links', async () => {
+    const status = await getZomaReadiness('u1');
+    expect(platformOf(status.meta.link!)).toBe('meta');
+    expect(platformOf(status.google_ads.link!)).toBe('google_ads');
+    expect(platformOf(status.linkedin_ads!.link!)).toBe('linkedin_ads');
+  });
+
+  it('the Meta reconnect link for a missing Facebook Page, from zoma_status and from a refused ad', async () => {
+    mockAccounts = [{
+      platform: 'meta', account_id: 'act_111', account_name: 'Acct 1',
+      config: { account_type: 'ad_account', access_token: 'tok', ad_account_id: '111', granted_scopes: ['ads_read', 'ads_management'], has_meta_pages: false },
+    }];
+    expect(platformOf(metaLinkIn((await getZomaReadiness('u1')).blocker))).toBe('meta');
+    const refusal = await executeMetaToolkitWrite('u1', { entity_type: 'AD', action: 'CREATE', account_id: '111', ad_set_id: '22', params: { name: 'Ad', creative_id: '33' } })
+      .then(() => '', (error: Error) => error.message);
+    expect(platformOf(metaLinkIn(refusal))).toBe('meta');
+  });
+
+  // A state that names no platform passes as one signed before the deploy, so a new one must not be written by hand.
+  it('no source file writes an MCP connect state without zomaMcpStateClaims', () => {
+    const src = path.join(__dirname, '..');
+    const byHand = (fs.readdirSync(src, { recursive: true }) as string[])
+      .filter((file) => file.endsWith('.ts') && !file.includes('__tests__') && file !== path.join('mcp', 'zomaSetupLinks.ts'))
+      .flatMap((file) => fs.readFileSync(path.join(src, file), 'utf8').split('\n')
+        .filter((line) => /\bzoma:[^,}]*(ZOMA_MCP_SETUP|['"]mcp['"])/.test(line) && !/^\s*(\*|\/\/|\/\*)/.test(line) && !line.includes('purpose:'))
+        .map((line) => `${file}: ${line.trim()}`));
+    expect(byHand).toEqual([]);
   });
 });
 
