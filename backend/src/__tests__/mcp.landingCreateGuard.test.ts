@@ -145,6 +145,14 @@ describe('records that name no site', () => {
     expect(leadListTouched()).toEqual([]);
   });
 
+  it.each(['sub-1', 'root'])('a deployed page of the site is reused when the build names %s', async (siteId) => {
+    const sibling = underEdit({ status: 'deployed', siteId: 'root' });
+    mockPageReads = [[root, { ...olderSubPage, siteId: 'root' }, sibling]];
+    const result: any = await build(siteId);
+    expect(result.content[0].text).toContain('live-1');
+    expect(mockPuts.some((item) => item?.name === 'Summer sale')).toBe(false); // nothing new was built
+  });
+
   it('a page of another repository does not stand in the way', async () => {
     const previous = process.env.DURABLE_LANDING_GENERATION; // naming a site only means something with several sites on
     process.env.DURABLE_LANDING_GENERATION = 'true';
