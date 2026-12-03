@@ -1155,6 +1155,7 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
         isConnected: boolean;
         connectedAt?: string;
         connectedAtTimestamp?: number;
+        note?: string;
       } | null = null;
       if (lead.linkedin) {
         // Prefer the account explicitly assigned to the list; fall back to the
@@ -1163,7 +1164,12 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
         // fallback every lead reports "not connected" even when the user is a
         // genuine 1st-degree connection — the misinformation reported in ENG-376.
         const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
-        let accountId = await resolveListLinkedInAccountId(list as any).catch(() => null);
+        let listAccountUnchecked = false;
+        let accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+          console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+          listAccountUnchecked = true;
+          return null;
+        });
         if (!accountId) {
           const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
           accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1183,6 +1189,10 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
             : { isConnected: false };
         } else {
           linkedInConnectionStatus = { isConnected: false };
+        }
+        // ENG-2840: without the list's account, "not connected" is not established.
+        if (listAccountUnchecked && !linkedInConnectionStatus.isConnected) {
+          linkedInConnectionStatus.note = "The LinkedIn account assigned to this list could not be checked right now, so this may be wrong. Try again later.";
         }
       }
 
@@ -1316,6 +1326,13 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
       if (!accountId) {
         const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
         accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
+      }
+      if (!accountId && listAccountUnchecked) {
+        return {
+          success: false,
+          message: 'LinkedIn account could not be checked',
+          error: 'The LinkedIn account assigned to this list could not be checked right now. Try again later.',
+        };
       }
       if (!accountId) {
         return {

@@ -542,4 +542,20 @@ describe('drafts and reads when the organization cannot be read', () => {
       orgRead.mockRestore();
     }
   });
+
+  it('say so, rather than report no account or no connection, to a caller with no account of their own', async () => {
+    addUser('nils', [], { orgId: 'org-1', orgRole: 'member' });
+    addList('nils-stale', 'nils', 'victim-acc');
+    const orgRead = jest.spyOn(orgDb, 'getOrgMembers').mockRejectedValue(new Error('storage unavailable'));
+    try {
+      const followUps = await getLeadsNeedingFollowup('nils-stale', 'nils', {});
+      const details = await getLeadDetails('nils-stale', 'lead-1', 'nils');
+
+      expect(followUps.success).toBe(false);
+      expect(followUps.error).toMatch(/could not be checked.*Try again/);
+      expect(details.lead.linkedInConnectionStatus).toEqual({ isConnected: false, note: expect.stringMatching(/could not be checked/) });
+    } finally {
+      orgRead.mockRestore();
+    }
+  });
 });
