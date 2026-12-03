@@ -12,7 +12,8 @@ from the caller.
 - An account id that comes from a request, a tool argument or a model must pass an ownership check
   before it is used: `resolveLinkedInAccountForWrite` (own or org-shared) for use,
   `findOwnUnipileAccount` (own record only) for disconnect and reconnect.
-- Site-wide accounts are usable only for the Emma read actions that fall back to them.
+- Site-wide accounts serve background work (sequence steps, enrichment), the list-wide connection
+  sync and the Emma read actions that fall back to them. A send a person asks for never borrows one.
 - A `list_id` or `lead_id` from a model must pass `canDestructiveCrmList` before anything is
   written to the lead.
 - Never use `list.linkedInAccountId` as stored. Ask `resolveListLinkedInAccountId(list)`; null means
@@ -48,13 +49,16 @@ from the caller.
   available, the connected-leads filter returns nothing and the connection-alert cron skips the list.
   A member who left and kept the list keeps its assignment.
 - On a list whose assignment has lapsed, no other account is quietly sent from. The CRM invite route
-  and Emma `send-invite` with `list_id` refuse when no account is named, when the lapsed one is, and
-  when the sender's own is (the portal fills in the user's default). An invitation still goes from
-  an account somebody else shares with the org, though not when cap routing would move it to the
-  sender's own. The CRM message route and Emma `send-message` / `send-inmail` with `list_id` refuse
-  when the lapsed account is named. The refusal has code `list_linkedin_account_unavailable` (HTTP
-  400 on the routes) and asks for another account in the list settings. A list with a working
-  assignment, or none, behaves as before.
+  and Emma `send-invite` with `list_id` refuse when no account is named, since the sender would have
+  come from the list, and when the lapsed one is. The CRM message route and Emma `send-message` /
+  `send-inmail` with `list_id` refuse when the lapsed one is named. An account named on purpose, the
+  sender's own included (the portal fills in the user's default, on any list), sends as on any list.
+  The refusal has code `list_linkedin_account_unavailable` (HTTP 400 on the routes) and asks for
+  another account in the list settings. A list with a working assignment, or none, behaves as before.
+- A message typed in the CRM goes from the account named, or else from one of the sender's own. It no
+  longer falls back to a site-wide account; a user with none is asked to connect one.
+- Emma's three lead tools and invite-note drafting use the acting user's own account when the list's
+  account cannot be checked (a failed read); the conversation-status read says it could not check.
 - Anyone who may change a list can give it one of their own accounts or clear it. Either id of a
   row on their record is accepted and the list stores Unipile's; before, a legacy row was turned
   down under the id the portal sends.
@@ -104,8 +108,10 @@ The error types and wording that mark a lookup failure as the account's own, bey
 - Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
   before: the cache is filed under Unipile's id.
 - The lapsed-list refusal needs the list to be named: an Emma send without `list_id` consults no
-  list. A message or InMail that names no account, or the sender's own, still goes, because no
-  message path takes its account from a list. Sequence steps never did either.
+  list. A send that names the sender's own account still goes. A message that names no account goes
+  from the sender's own, because no message path takes its account from a list.
+- Sequence steps and the list-wide connection sync still fall back to a site-wide account for a user
+  with none of their own, as before.
 - In the customer portal (separate repo) the list settings offer to clear an assignment only when
   the assigned account is one of the viewer's own, so a lapsed one can be replaced there but not
   cleared; the API accepts the clear. After a legacy row is assigned the settings do not mark it as
