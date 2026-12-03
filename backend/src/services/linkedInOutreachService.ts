@@ -3,6 +3,7 @@ import { getUnipileCredentials } from '../utils/secretsManager';
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { userDb } from './db';
 import { guardUnipileRequestPaths } from '../utils/unipileIds';
+import { probeIdForAccount, unipileIdsForAccount } from '../utils/scheduledRunAccountGate';
 
 // NOTE: Unipile actively maintains: Emails, WhatsApp, LinkedIn, Telegram, Instagram (as of March 2026).
 // Twitter/X support is suspended — see dev.md for details.
@@ -703,9 +704,9 @@ export class LinkedInOutreachService {
     try {
       const { getAccountsByUserIdIncludingOrgShared } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserIdIncludingOrgShared(userId);
-      const account = (accounts as any[]).find(
-        (a) => a.platform === 'unipile' && a.account_id === accountId
-      );
+      const rows = (accounts as any[]).filter((a) => a.platform === 'unipile');
+      const account = rows.find((a) => a.account_id === accountId)
+        ?? rows.find((a) => unipileIdsForAccount(a).includes(accountId));
       if (account?.config?.is_premium === true) {
         return LinkedInOutreachService.INVITE_MESSAGE_MAX_CHARS;
       }
@@ -1898,18 +1899,20 @@ export class LinkedInOutreachService {
   }
 
   /**
-   * List ALL of the user's own connected Unipile account_ids (no site-wide
-   * shared pool). Where `resolveUserOwnedAccountId` returns just the first,
-   * callers that must reason about ambiguity — e.g. "which account will
-   * actually send?" — need the full set. Returns [] on any failure.
+   * Every id the user's own connected Unipile accounts go by (no site-wide
+   * shared pool). A legacy row goes by two, and the one Unipile knows comes
+   * first. Callers that count accounts — e.g. "which account will actually
+   * send?" — pass `oneNamePerAccount` to get only that one. Returns [] on any
+   * failure.
    */
-  async listUserOwnedUnipileAccountIds(userId: string): Promise<string[]> {
+  async listUserOwnedUnipileAccountIds(userId: string, opts: { oneNamePerAccount?: boolean } = {}): Promise<string[]> {
     try {
       const { getAccountsByUserId } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserId(userId);
-      return (accounts as any[])
+      const ids = (accounts as any[])
         .filter((a) => a.platform === 'unipile' && a.account_id)
-        .map((a) => a.account_id as string);
+        .flatMap((a) => (opts.oneNamePerAccount ? [probeIdForAccount(a)] : [probeIdForAccount(a), a.account_id as string]));
+      return Array.from(new Set(ids));
     } catch { /* ignore */ }
     return [];
   }

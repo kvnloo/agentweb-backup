@@ -5019,8 +5019,8 @@ router.get('/linkedin/sent-invitations', async (req: Request, res: Response) => 
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
     const requestedAccountId = typeof req.query.accountId === 'string' ? req.query.accountId : null;
 
-    // Only ever list invitations for an account this user actually owns (their own
-    // connected account, or an org-shared one) — never an arbitrary accountId string.
+    // Only ever list invitations for an account on this user's own record — never an
+    // arbitrary accountId string.
     const ownedAccountIds = await linkedInOutreachService.listUserOwnedUnipileAccountIds(userId);
     let accountId: string | null = requestedAccountId;
     if (accountId && !ownedAccountIds.includes(accountId)) {
@@ -5239,7 +5239,8 @@ router.get('/linkedin/daily-quota', async (req: Request, res: Response) => {
         remaining: messageCap > 0 ? Math.max(0, messageCap - messageUsed) : null,
         windowResetsAt: messageWindowExpired ? null : new Date(messageWindow!.windowStartedAt + DAY_MS).toISOString(),
       },
-      cooldown: peekWriteCooldown(accountId, now),
+      // Sends are paced under the stored id, which a legacy row's provider id differs from.
+      cooldown: peekWriteCooldown(resolvedAccount.storedAccountId || accountId, now),
     });
   } catch (error: any) {
     console.error('Error fetching LinkedIn daily quota:', error);
