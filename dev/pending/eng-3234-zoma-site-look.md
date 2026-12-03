@@ -9,3 +9,4 @@
 - Weekly report email: charts and up/down tones use the Zoma palette instead of Meta blue and Google green.
 - Finish pages: politer wording, with "go back to your agent" set apart as the next step. X Ads no longer prints "zoma" in lower case in two of its messages.
 - LinkedIn connect page: the Zoma account stands on its own, then the warning, then the account list; the "only reads your accounts" line sits under the button. Nothing about who can connect what has changed.
+- The Zoma waitlist invite and the weekly report's docs link now go to https://zomamcp.com instead of the Zoma page inside the AgentWeb docs site.
