@@ -7,5 +7,13 @@ creation needs no publish scope, so an outside agent could replace such files.
 **What.** For outside callers only: before anything is recorded or generated, and again right before the commit, `app/<slug>` must not
 exist on the live branch. Anything but a clear "not found" refuses. A name that yields an empty slug is refused too.
 
+**A refusal after generation keeps no page.** A failed record would keep the address: `getDeploymentStatus` reads a failed page as
+deployed once its URL answers, and deleting it removes `app/<slug>/`, which here is not its own. So the record is archived, the repository
+is not touched, and the v0 chat is freed (otherwise a later in-product build of the name would commit the outside agent's page).
+
 **Behaviour changes (outside agents only).** A build that committed and then failed leaves its folder behind, so a retry under the same
-name is refused; choose another name. A GitHub error during the look refuses the build (502). In-product creation is unchanged.
+name is refused; choose another name. A GitHub error that stays through three looks refuses the build (502). In-product creation is
+unchanged.
+
+**Not covered.** The folder is looked at, not the address (a catch-all route can answer it today). Shared files the platform writes during
+a sub-page build. Pages Emma builds inside a turn an outside key started carry no outside mark.
