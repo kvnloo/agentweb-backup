@@ -5135,6 +5135,40 @@ describe("v0Service - addPageToExistingRepo (Vercel deployment polling)", () => 
     }
   };
 
+  describe("ENG-2840: a sub-page an outside agent asks for", () => {
+    const notFound = () => Object.assign(new Error("Not Found"), { response: { status: 404 } });
+    const build = () =>
+      generateLandingPage("user-1", "Create re-engagement page", "PHSA Re-engagement", {}, undefined, undefined, { outsideCaller: true });
+    // Queued answers outlive `clearAllMocks`, and these cases count the requests in order.
+    beforeEach(() => [mockAxiosGet, mockAxiosPost, mockAxiosPatch].forEach((m) => m.mockReset()));
+    const looks = () => mockAxiosGet.mock.calls.filter(([url]: any[]) => String(url).includes("/contents/app/phsa-re-engagement?ref=main"));
+
+    it("is not started over files the live branch already holds", async () => {
+      setupSiteRecordMock();
+      mockAxiosGet.mockResolvedValueOnce({ data: [] });
+
+      await expect(build()).rejects.toThrow(/already has files at \/phsa-re-engagement/);
+      expect(mockChatsCreate).not.toHaveBeenCalled();
+      expect(mockPut).not.toHaveBeenCalled();
+    });
+
+    it("is not committed over files that appeared while it was generated", async () => {
+      setupSiteRecordMock();
+      mockAxiosGet.mockRejectedValueOnce(notFound()); // before anything is generated
+      await setupV0Mocks();
+      mockAxiosGet.mockResolvedValueOnce({ data: { tree: [] } }); // import repair scan
+      mockAxiosGet.mockResolvedValueOnce({ data: [] }); // right before the commit: someone else's files
+
+      const result = await build();
+
+      expect(result.status).toBe("failed");
+      expect(result.errorMessage).toContain("already has files");
+      expect(looks()).toHaveLength(2);
+      expect(mockAxiosPost).not.toHaveBeenCalled();
+      expect(mockAxiosPatch).not.toHaveBeenCalled();
+    });
+  });
+
   it("FAIL: READY deployment for a different commit → not accepted, record set to failed (empathiaai 404 bug)", async () => {
     setupSiteRecordMock();
     await setupV0Mocks();

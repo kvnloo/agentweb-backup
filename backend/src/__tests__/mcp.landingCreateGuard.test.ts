@@ -6,7 +6,14 @@
 let mockPageReads: Array<Array<Record<string, unknown>>> = [];
 const mockEngine = jest.fn();
 const mockPuts: any[] = [];
+/** Route folders the live branch of the site's repository already holds. */
+const mockLiveFolders = new Set<string>();
+let mockRepoUnreadable = false;
 jest.mock('../services/codingAgentSubpageService', () => ({ addPageViaCodingAgent: (...a: any[]) => mockEngine(...a) }));
+jest.mock('../utils/secretsManager', () => ({
+  ...jest.requireActual('../utils/secretsManager'),
+  getGitHubOrgToken: async () => ({ token: 'unit-test-placeholder' }),
+}));
 
 jest.mock('aws-sdk', () => {
   const pages = () => (mockPageReads.length > 1 ? mockPageReads.shift()! : mockPageReads[0]) ?? [];
@@ -45,6 +52,7 @@ import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import jwt from 'jsonwebtoken';
+import axios from 'axios';
 import request from 'supertest';
 import { getJwtSecret } from '../config/jwt';
 import landingPageGenerationRouter, { _resetRateLimitState } from '../routes/landingPageGeneration';
@@ -86,6 +94,16 @@ beforeEach(() => {
   _resetRateLimitState();
   jest.clearAllMocks();
   mockPuts.length = 0;
+  mockLiveFolders.clear();
+  mockRepoUnreadable = false;
+  // No request leaves this suite: the one repository read it answers is the look for a route's folder.
+  axios.defaults.adapter = async () => { throw new Error('no network in this suite'); };
+  jest.spyOn(axios, 'get').mockImplementation(async (url: string) => {
+    const folder = /\/contents\/app\/([a-z0-9-]*)\?ref=main$/.exec(url)?.[1];
+    if (folder === undefined || mockRepoUnreadable) throw Object.assign(new Error('unavailable'), { response: { status: 500 } });
+    if (mockLiveFolders.has(folder)) return { data: [] } as any;
+    throw Object.assign(new Error('Not Found'), { response: { status: 404 } });
+  });
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -233,5 +251,58 @@ describe('creations that go ahead', () => {
     const res = await request(app).post('/api/landing-pages/v0/generate').set('Authorization', `Bearer ${token}`).send({ prompt: 'a page', name: 'Summer sale' });
     expect(res.status).toBe(201);
     expect(res.body.siteId).toBe('live-1'); // a new build on that site, as before this change
+  });
+});
+
+describe('files on the live site that no page record knows of', () => {
+  const root = underEdit({ id: 'root', name: 'Home', slug: 'home', status: 'deployed', isRootPage: true, siteId: 'root' });
+  const previous = process.env.DURABLE_LANDING_GENERATION;
+  afterEach(() => { if (previous === undefined) delete process.env.DURABLE_LANDING_GENERATION; else process.env.DURABLE_LANDING_GENERATION = previous; });
+  const built = () => mockPuts.filter((item) => item?.slug === 'summer-sale');
+  const holder = () => jwt.sign({ userId: 'owner-1', email: 'owner-1@example.test' }, getJwtSecret(), { expiresIn: '5m' });
+  const post = (body: Record<string, unknown>) =>
+    request(app).post('/api/landing-pages/v0/generate').set('Authorization', `Bearer ${holder()}`).send(body);
+
+  describe.each(['true', 'false'])('durable generation %s', (flag) => {
+    beforeEach(() => { process.env.DURABLE_LANDING_GENERATION = flag; mockPageReads = [[root, source]]; });
+
+    it.each(CREATES)('%s %s does not build over them for an outside agent', async (tool, _how, args) => {
+      mockLiveFolders.add('summer-sale');
+      await expect(mcpToolRegistry.execute(tool, args, CALLERS[0][1])).rejects.toThrow(/already has files at \/summer-sale/);
+      expect(built()).toEqual([]);
+    });
+
+    it('builds where the live site has nothing yet', async () => {
+      await mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: 'Summer sale' }, CALLERS[0][1]);
+      expect(built().length).toBeGreaterThan(0);
+    });
+
+    it('builds nothing when the live site cannot be looked at', async () => {
+      mockRepoUnreadable = true;
+      await expect(mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: 'Summer sale' }, CALLERS[0][1]))
+        .rejects.toThrow(/could not be checked/);
+      expect(built()).toEqual([]);
+    });
+
+    it("does not look for the account holder's own request", async () => {
+      mockLiveFolders.add('summer-sale');
+      const res = await post({ prompt: 'a page', name: 'Summer sale' });
+      expect(res.status).toBe(201);
+      expect(built().length).toBeGreaterThan(0);
+      expect((axios.get as jest.Mock).mock.calls.filter(([url]) => String(url).includes('/contents/app/summer-sale'))).toEqual([]);
+    });
+  });
+
+  it.each(CALLERS)('%s cannot create a page whose name makes no web address', async (_who, context) => {
+    mockPageReads = [[root]];
+    await expect(mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: '¡¡¡' }, context)).rejects.toThrow(/at least one letter/);
+    expect(leadListTouched()).toEqual([]);
+    expect(mockPuts).toEqual([]);
+  });
+
+  it("leaves such a name to the account holder as before", async () => {
+    mockPageReads = [[root]];
+    const res = await post({ prompt: 'a page', name: '¡¡¡' });
+    expect(res.status).toBe(201);
   });
 });
