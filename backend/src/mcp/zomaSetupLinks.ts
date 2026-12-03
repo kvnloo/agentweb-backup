@@ -29,12 +29,48 @@ export type ZomaLinkPurpose = 'continue' | 'pick_meta_account' | 'pick_google_ac
 /** `zoma` value of a Meta connect state / picker link minted for an MCP-connected user (no device). */
 export const ZOMA_MCP_SETUP = 'mcp';
 
+/**
+ * ENG-2840: an MCP user's connect state names the user, and the public pages behind it offer a new
+ * link when something fails. They may do so only this long after the FIRST link of the chain was
+ * issued, so a leaked link cannot be renewed for ever. A link the user's agent asks for starts a new
+ * chain. `chainIat` (that first signed `iat`) rides every re-issued state and picker token.
+ */
+export const ZOMA_REISSUE_WINDOW_SEC = 3600;
+
+/** What the MCP connect handlers read from a verified OAuth state. */
+export interface ZomaStateClaims {
+  userId?: unknown;
+  zoma?: unknown;
+  iat?: unknown;
+  chainIat?: unknown;
+}
+
+/** Signed claims of an MCP connect state; `chainIat` only on a re-issued one. */
+export function zomaMcpStateClaims(chainIat?: number): Record<string, string | number> {
+  return chainIat === undefined ? { zoma: ZOMA_MCP_SETUP } : { zoma: ZOMA_MCP_SETUP, chainIat };
+}
+
+/** When the chain of a VERIFIED state or picker token began: the carried `chainIat`, else (a first link) its own `iat`. */
+export function zomaChainIat(claims: { iat?: unknown; chainIat?: unknown }): number | undefined {
+  const iat = claims.chainIat ?? claims.iat;
+  return typeof iat === 'number' ? iat : undefined;
+}
+
+/** Whether a browser page may still offer a new link in this chain. A chain that cannot be dated may not. */
+export function zomaMayReissue(chainIat: number | undefined, nowMs: number): boolean {
+  return chainIat !== undefined && nowMs < (chainIat + ZOMA_REISSUE_WINDOW_SEC) * 1000;
+}
+
 export interface ZomaLinkClaims {
   purpose: ZomaLinkPurpose;
   /** deviceId (sha256 of the device_code) of the setup this link belongs to, or ZOMA_MCP_SETUP. */
   zoma: string;
   /** ZOMA_MCP_SETUP links only: the user the link was minted for. */
   uid?: string;
+  /** ZOMA_MCP_SETUP pickers: when the chain's first connect link was issued (ENG-2840). */
+  chainIat?: number;
+  /** Set by signing; read back on verify. */
+  iat?: number;
   /** pick_meta_account only: the token session from finalize + the accounts offered. */
   tokenSessionId?: string;
   accounts?: Array<{ account_id: string; name: string; currency: string; account_status: number }>;

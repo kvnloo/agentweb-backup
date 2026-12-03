@@ -30,7 +30,7 @@ export function buildOAuthUrl(params: { authorizationUrl: string; clientId: stri
  * `stateExtra` adds signed claims to the OAuth state (ENG-2496: `{ zoma: deviceId }` routes the
  * callback to Zoma's server-side finalize instead of the portal).
  */
-export async function buildMetaConnectUrl(userId: string, flow: MetaFlowType = 'marketing', stateExtra: Record<string, string> = {}): Promise<string> {
+export async function buildMetaConnectUrl(userId: string, flow: MetaFlowType = 'marketing', stateExtra: Record<string, string | number> = {}): Promise<string> {
   // Instagram Business Login uses its own app credentials; marketing/pages use the Facebook app.
   const creds = flow === 'instagram' ? await getInstagramCredentials() : await getMetaCredentials();
   const flowCfg = getMetaFlowConfig(flow);

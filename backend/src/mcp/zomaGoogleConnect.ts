@@ -7,7 +7,8 @@
  * page, and every end state points back to the agent.
  *
  * The signed state is a bearer link (15 minutes, not bound to a browser), like the Meta connect link: whoever
- * completes consent with it connects THEIR Google account to that user. It is minted only for the user's own agent.
+ * completes consent with it connects THEIR Google account to that user. It is minted for the user's own agent;
+ * these pages re-issue it only within an hour of that first link (ENG-2840, zomaSetupLinks.ts).
  *
  * Connecting is read-only toward Google: it lists accounts and stores a connected_accounts row. It
  * creates no campaign, budget, billing setup or account, and sets no country/currency/time zone. A
@@ -15,7 +16,16 @@
  */
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/jwt';
-import { defaultZomaLinkCodec, ZOMA_GOOGLE_SELECT_PATH, ZOMA_MCP_SETUP, type ZomaLinkCodec } from './zomaSetupLinks';
+import {
+  defaultZomaLinkCodec,
+  ZOMA_GOOGLE_SELECT_PATH,
+  ZOMA_MCP_SETUP,
+  zomaChainIat,
+  zomaMayReissue,
+  zomaMcpStateClaims,
+  type ZomaLinkCodec,
+  type ZomaStateClaims,
+} from './zomaSetupLinks';
 import { ZOMA_GOOGLE_NEW_ACCOUNT_STEPS } from './zomaAdsExperience';
 import { ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
 import { logZomaSetup } from './zomaSetupLog';
@@ -28,10 +38,11 @@ type PageStep = Extract<BrowserStep, { kind: 'page' }>;
 export interface ZomaGoogleDeps {
   links: ZomaLinkCodec;
   /** Verifies a Google OAuth state exactly as the portal does; null when invalid/expired. */
-  verifyState: (state: unknown) => { userId?: unknown; zoma?: unknown } | null;
+  verifyState: (state: unknown) => ZomaStateClaims | null;
   finalize: (userId: string, code: string) => Promise<GoogleAdsFinalizeResult>;
   connect: (userId: string, tokenSessionId: string, customerIds: string[]) => Promise<GoogleAdsConnectResult>;
-  mintLink: (userId: string) => Promise<string>;
+  /** A connect link; `chainIat` is passed when one of these pages re-issues it. */
+  mintLink: (userId: string, chainIat?: number) => Promise<string>;
   /** ZOMA_GOOGLE_ENABLED; defaults to googleToolkitEnabled(). Off: these pages are not offered. */
   enabled?: () => boolean;
 }
@@ -42,7 +53,7 @@ export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
     if (typeof state !== 'string' || !state) return null;
     try {
       const claims = jwt.verify(state, getJwtSecret());
-      return typeof claims === 'object' && claims ? (claims as { userId?: unknown; zoma?: unknown }) : null;
+      return typeof claims === 'object' && claims ? (claims as ZomaStateClaims) : null;
     } catch {
       return null;
     }
@@ -50,8 +61,8 @@ export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
   finalize: async (userId, code) => (await import('../services/googleAdsOAuthFinalize')).finalizeGoogleAdsOAuth({ userId, code }),
   connect: async (userId, tokenSessionId, customerIds) =>
     (await import('../services/googleAdsOAuthFinalize')).connectGoogleAdsAccounts({ userId, tokenSessionId, customerIds }),
-  mintLink: async (userId) =>
-    (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, { zoma: ZOMA_MCP_SETUP }),
+  mintLink: async (userId, chainIat) =>
+    (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims(chainIat)),
 };
 
 /** ZOMA_GOOGLE_ENABLED off: a Zoma Google page names nothing Google-specific. */
@@ -87,9 +98,14 @@ const MANAGER_ONLY_STEPS: readonly string[] = [
 
 const NOTHING_CHANGED = 'Connecting only reads your accounts — no campaign was created and nothing was spent.';
 
-async function retryLink(userId: string, deps: ZomaGoogleDeps): Promise<string | undefined> {
+/** Undefined once the chain is past the re-issue window (ENG-2840) or when minting fails. */
+async function retryLink(userId: string, chainIat: number | undefined, deps: ZomaGoogleDeps): Promise<string | undefined> {
+  if (!zomaMayReissue(chainIat, Date.now())) {
+    logZomaSetup({ userId, step: 'google_link', outcome: 'rejected', reason: 'reissue_window_over' });
+    return undefined;
+  }
   try {
-    return await deps.mintLink(userId);
+    return await deps.mintLink(userId, chainIat);
   } catch (error) {
     logZomaSetup({ userId, step: 'google_link', outcome: 'error', reason: error });
     return undefined;
@@ -103,8 +119,8 @@ interface FailedPage {
   steps?: readonly string[];
 }
 
-async function failedPage(userId: string, deps: ZomaGoogleDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
-  const retryUrl = await retryLink(userId, deps);
+async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaGoogleDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
+  const retryUrl = await retryLink(userId, chainIat, deps);
   return {
     kind: 'page',
     status,
@@ -124,11 +140,11 @@ const connectedPage = (count: number): PageStep => ({
 });
 
 /** Nothing to connect: say why (unfinished account, manager without clients, or no account), never "create one" when one exists. */
-function noConnectableAccountPage(userId: string, result: GoogleAdsFinalizeResult, deps: ZomaGoogleDeps): Promise<PageStep> {
+function noConnectableAccountPage(userId: string, chainIat: number | undefined, result: GoogleAdsFinalizeResult, deps: ZomaGoogleDeps): Promise<PageStep> {
   if (result.notEnabledCustomerIds.length > 0) {
     const ids = result.notEnabledCustomerIds.filter((id) => /^\d+$/.test(id)).join(', ');
     logZomaSetup({ userId, step: 'google_callback', outcome: 'failed', reason: 'google_ads_account_not_enabled' });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 400,
       title: 'Google Ads account not finished',
       message: `Google found a Google Ads account on this login${ids ? ` (${ids})` : ''}, but it is not active — its setup was started and not finished, or it was deactivated. Zoma did not create it and did not change it.`,
@@ -137,7 +153,7 @@ function noConnectableAccountPage(userId: string, result: GoogleAdsFinalizeResul
   }
   if (result.accountTree.length > 0) {
     logZomaSetup({ userId, step: 'google_callback', outcome: 'failed', reason: 'manager_without_connectable_accounts' });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 400,
       title: 'No active Google Ads account to connect',
       message: 'Google shared a manager (MCC) account on this login, but Zoma could not find an active ad account under it to connect (this can also be a temporary Google problem). Zoma did not create or change anything.',
@@ -145,11 +161,11 @@ function noConnectableAccountPage(userId: string, result: GoogleAdsFinalizeResul
     });
   }
   logZomaSetup({ userId, step: 'google_callback', outcome: 'failed', reason: 'no_google_ads_accounts' });
-  return noGoogleAdsAccountPage(userId, deps);
+  return noGoogleAdsAccountPage(userId, chainIat, deps);
 }
 
-function noGoogleAdsAccountPage(userId: string, deps: ZomaGoogleDeps): Promise<PageStep> {
-  return failedPage(userId, deps, {
+function noGoogleAdsAccountPage(userId: string, chainIat: number | undefined, deps: ZomaGoogleDeps): Promise<PageStep> {
+  return failedPage(userId, chainIat, deps, {
     status: 400,
     title: 'No Google Ads account found',
     message: 'Google did not share any Google Ads accounts. If you already have one, connect again and sign in with the Google account that owns it. If you do not have one yet, create it yourself first (a few minutes), then connect again:',
@@ -172,10 +188,11 @@ export async function completeGoogleConnect(
     return EXPIRED;
   }
   const userId = claims.userId;
+  const chainIat = zomaChainIat(claims);
   if (params.error !== undefined || typeof params.code !== 'string' || !params.code) {
     const reason = typeof params.error === 'string' ? params.error : 'no_code';
     logZomaSetup({ userId, step: 'google_callback', outcome: 'denied', reason });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: 400,
       title: 'Google Ads not connected',
       message: 'Google Ads was not connected. Zoma needs read access to your Google Ads account to continue.',
@@ -190,11 +207,11 @@ export async function completeGoogleConnect(
     // Google answers 401 NOT_ADS_USER when this login has never used Google Ads: that is "no account", not a failure.
     if (codes.includes('NOT_ADS_USER')) {
       logZomaSetup({ userId, step: 'google_callback', outcome: 'failed', reason: 'no_google_ads_accounts [NOT_ADS_USER]' });
-      return noGoogleAdsAccountPage(userId, deps);
+      return noGoogleAdsAccountPage(userId, chainIat, deps);
     }
     const scopes = error instanceof GoogleAdsInsufficientScopesError;
     logZomaSetup({ userId, step: 'google_callback', outcome: 'failed', reason: scopes ? 'insufficient_scopes' : `${error instanceof Error ? error.message : error}${codes.length ? ` [${codes.join(',')}]` : ''}` });
-    return failedPage(userId, deps, {
+    return failedPage(userId, chainIat, deps, {
       status: scopes ? 422 : 502,
       title: 'Google Ads not connected',
       message: scopes
@@ -204,13 +221,13 @@ export async function completeGoogleConnect(
   }
 
   const leaves = result.connectableLeaves;
-  if (leaves.length === 0) return noConnectableAccountPage(userId, result, deps);
+  if (leaves.length === 0) return noConnectableAccountPage(userId, chainIat, result, deps);
   logZomaSetup({ userId, step: 'google_callback', outcome: 'ok', reason: `${leaves.length}_ad_accounts` });
-  if (leaves.length === 1) return connectAccounts(userId, result.tokenSessionId, [leaves[0].customerId], deps);
+  if (leaves.length === 1) return connectAccounts(userId, chainIat, result.tokenSessionId, [leaves[0].customerId], deps);
 
   const googleAccounts = leaves.map((l) => ({ customer_id: l.customerId, name: l.name, currency: l.currency }));
   const token = deps.links.sign(
-    { purpose: 'pick_google_account', zoma: ZOMA_MCP_SETUP, uid: userId, tokenSessionId: result.tokenSessionId, googleAccounts },
+    { purpose: 'pick_google_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, googleAccounts },
     600, // the parked token session lives 10 minutes
   );
   return picker(token, googleAccounts);
@@ -228,17 +245,17 @@ function picker(token: string, accounts: Array<{ customer_id: string; name: stri
   };
 }
 
-async function connectAccounts(userId: string, tokenSessionId: string, customerIds: string[], deps: ZomaGoogleDeps): Promise<BrowserStep> {
+async function connectAccounts(userId: string, chainIat: number | undefined, tokenSessionId: string, customerIds: string[], deps: ZomaGoogleDeps): Promise<BrowserStep> {
   let result: GoogleAdsConnectResult;
   try {
     result = await deps.connect(userId, tokenSessionId, customerIds);
   } catch (error) {
     logZomaSetup({ userId, step: 'google_connect', outcome: 'failed', reason: error });
-    return failedPage(userId, deps, { status: 502, title: 'Google Ads not connected', message: 'We could not save your Google Ads account.' });
+    return failedPage(userId, chainIat, deps, { status: 502, title: 'Google Ads not connected', message: 'We could not save your Google Ads account.' });
   }
   if (!result.ok) {
     logZomaSetup({ userId, step: 'google_connect', outcome: 'rejected', reason: result.reason });
-    return failedPage(userId, deps, { status: 400, title: 'Google Ads not connected', message: 'This connection expired before it finished. (If it already said "Google Ads connected", you are already done.)' });
+    return failedPage(userId, chainIat, deps, { status: 400, title: 'Google Ads not connected', message: 'This connection expired before it finished. (If it already said "Google Ads connected", you are already done.)' });
   }
   logZomaSetup({ userId, step: 'google_connect', outcome: 'ok', reason: `${result.connected}_ad_accounts` });
   return connectedPage(result.connected);
@@ -261,5 +278,5 @@ export async function selectGoogleAccounts(
   const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
   const chosen = claims.googleAccounts.filter((a) => wanted.has(a.customer_id));
   if (chosen.length === 0) return picker(params.t as string, claims.googleAccounts, 'Choose at least one Google Ads account.');
-  return connectAccounts(claims.uid, claims.tokenSessionId, chosen.map((a) => a.customer_id), deps);
+  return connectAccounts(claims.uid, zomaChainIat(claims), claims.tokenSessionId, chosen.map((a) => a.customer_id), deps);
 }

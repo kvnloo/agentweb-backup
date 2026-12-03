@@ -55,7 +55,7 @@ export async function buildZomaLinkedInConnectUrl(userId: string, writes: boolea
   return buildLinkedInAdsConnectUrl(userId, stateExtra, await zomaLinkedInConsentScopes(userId, writes));
 }
 
-export const generateLinkedInAdsOAuthState = (userId: string, extra: Record<string, string> = {}): string =>
+export const generateLinkedInAdsOAuthState = (userId: string, extra: Record<string, string | number> = {}): string =>
   jwt.sign({ ...extra, userId, nonce: crypto.randomBytes(16).toString('hex') }, getJwtSecret(), { expiresIn: STATE_EXPIRATION });
 
 /**
@@ -64,7 +64,7 @@ export const generateLinkedInAdsOAuthState = (userId: string, extra: Record<stri
  * URI is the one already registered for the LinkedIn app (/api/oauth/linkedin-ads/callback), so no
  * LinkedIn app change is needed.
  */
-export async function buildLinkedInAdsConnectUrl(userId: string, stateExtra: Record<string, string>, scopes: string[]): Promise<string> {
+export async function buildLinkedInAdsConnectUrl(userId: string, stateExtra: Record<string, string | number>, scopes: string[]): Promise<string> {
   const config = await getLinkedInAdsConfig();
   const params = new URLSearchParams({
     response_type: 'code',
