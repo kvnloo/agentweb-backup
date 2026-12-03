@@ -18,6 +18,7 @@
  * render) and hosted with the same S3 upload create_html_from_template uses. Empty sections are left
  * out; no number is ever invented. Dark until ZOMA_MEASUREMENT_REPORTS_ENABLED=true.
  */
+import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_MARK_SVG } from '../services/zomaBrandKit';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { kpiOfConversionEvent, runZomaAdsReport, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
@@ -679,27 +680,34 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{{report_title}}</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1F2937; background: #F9FAFB; margin: 0; padding: 32px; }
-  .report { max-width: 1040px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 32px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-  header h1 { margin: 0 0 4px; font-size: 24px; }
-  header p { margin: 0; color: #6B7280; }
-  .caveat { margin: 20px 0; padding: 12px 16px; background: #FFF8E1; border-left: 4px solid #F9AB00; font-size: 14px; }
+  body { font-family: ${ZOMA_BODY_FONT}; color: ${ZOMA_COLORS.ink}; background: ${ZOMA_COLORS.paper}; margin: 0; padding: 32px; }
+  .report { max-width: 1040px; margin: 0 auto; background: #fff; border-radius: 16px; padding: 32px; box-shadow: 0 18px 50px rgba(7,11,14,0.08); }
+  .brandbar { display: flex; align-items: center; gap: 14px; margin: -32px -32px 28px; padding: 22px 32px; background: ${ZOMA_COLORS.night}; border-radius: 16px 16px 0 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .brandbar span { color: ${ZOMA_COLORS.fg}; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 22px; font-weight: 500; letter-spacing: 0.36em; line-height: 1; text-transform: uppercase; }
+  header h1 { margin: 0 0 4px; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 28px; font-weight: 600; letter-spacing: -0.025em; }
+  header p { margin: 0; color: ${ZOMA_COLORS.inkSoft}; }
+  .caveat { margin: 20px 0; padding: 12px 16px; background: #F8F1E9; border-left: 4px solid #C99B72; font-size: 14px; }
   .summary-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; margin: 28px 0; }
-  .stat-tile { background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; padding: 16px; text-align: center; }
-  .stat-tile span { display: block; font-size: 20px; font-weight: 700; color: #2563EB; }
-  .stat-tile label { display: block; font-size: 12px; color: #6B7280; margin-top: 4px; }
+  .stat-tile { background: #F5F2ED; border: 1px solid #E6E1D8; border-radius: 10px; padding: 16px; text-align: center; }
+  .stat-tile span { display: block; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 21px; font-weight: 600; color: ${ZOMA_COLORS.ink}; }
+  .stat-tile label { display: block; font-size: 12px; color: ${ZOMA_COLORS.inkSoft}; margin-top: 4px; }
   section { margin: 28px 0; }
-  section h2 { font-size: 18px; margin-bottom: 12px; }
+  section h2 { font-family: ${ZOMA_DISPLAY_FONT}; font-size: 18px; font-weight: 600; margin-bottom: 12px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #E5E7EB; font-size: 13px; }
-  th { color: #6B7280; font-weight: 600; }
-  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #FFF8E1; color: #5B4A00; margin-left: 6px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #E6E1D8; font-size: 12.5px; }
+  .scroll { overflow-x: auto; }
+  li { margin-bottom: 6px; }
+  @media (max-width: 820px) { body { padding: 12px; } .report { padding: 20px; } .brandbar { margin: -20px -20px 22px; padding: 18px 20px; } }
+  th { color: ${ZOMA_COLORS.inkSoft}; font-weight: 600; }
+  a { color: ${ZOMA_COLORS.sandDark}; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #F8F1E9; color: #6E4F34; margin-left: 6px; }
   ul { padding-left: 20px; }
-  footer { color: #6B7280; font-size: 12px; margin-top: 28px; }
+  footer { color: ${ZOMA_COLORS.inkSoft}; font-size: 12px; margin-top: 28px; }
 </style>
 </head>
 <body>
 <div class="report">
+  <div class="brandbar">${ZOMA_MARK_SVG}<span>Zoma</span></div>
   <header>
     <h1>{{report_title}}</h1>
     <p>act_{{account_id}} &middot; {{date_range}}</p>
@@ -719,9 +727,22 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
 </body>
 </html>`;
 
+/** What a person reads about the industry comparison, or undefined when the report's own line is fit to show. */
+export function industryNoteForPeople(ib: MeasurementIndustryBenchmark | undefined): string | undefined {
+  if (ib?.line !== INDUSTRY_BENCHMARK_NA_LINE) return undefined;
+  return ib.industry
+    ? `There is no published benchmark for the ${ib.industry.replace(/_/g, ' ')} industry and this kind of conversion yet. If that is not your industry, tell your agent.`
+    : 'Not set up yet. Tell your agent which industry you are in, and Zoma will compare your cost per conversion with it.';
+}
+
+/** Meta's objective codes, in words. */
+export const plainReason = (reason: string) =>
+  reason.replace(/\b(?:OUTCOME_([A-Z_]+)|LINK_CLICKS)\b/g, (code, outcome) => (outcome ?? code).toLowerCase().replace(/_/g, ' ')).replace(/^[a-z]/, (c) => c.toUpperCase());
+
 function industrySection(ib: MeasurementIndustryBenchmark): string {
   const link = ib.benchmark !== BENCHMARK_NA ? ` <a href="${esc(ib.benchmark.url)}">${esc(ib.benchmark.source_name)}, ${esc(ib.benchmark.year)}</a>` : '';
-  const note = ib.note && ib.line === INDUSTRY_BENCHMARK_NA_LINE ? `<p>${esc(ib.note)}</p>` : '';
+  const people = industryNoteForPeople(ib);
+  const note = people ? `<p>${esc(people)}</p>` : '';
   return `  <section><h2>vs. Industry</h2><p>${esc(ib.line)}</p>${link ? `<p>Source:${link}</p>` : ''}${note}</section>`;
 }
 
@@ -741,7 +762,7 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
   const showLeads = r.campaigns.some((c) => c.crm_leads !== null);
   const campaignRows = r.campaigns.map((c) => `<tr><td>${esc(c.campaign_name)}${c.new_delivery ? '<span class="tag">new</span>' : ''}</td><td>${esc(money(c.spend))}</td><td>${esc(n(c.impressions))}</td><td>${esc(n(c.clicks))}</td><td>${esc(pct(c.ctr))}</td><td>${esc(money(c.cpc))}</td><td>${esc(n(c.conversions))}</td><td>${esc(c.roas === null ? '—' : `${c.roas}x`)}</td>${showLeads ? `<td>${esc(n(c.crm_leads))}</td><td>${esc(money(c.cost_per_lead))}</td>` : ''}</tr>`).join('');
   const table = (title: string, rows: BreakdownRow[]) =>
-    `  <section><h2>${esc(title)}</h2><table><thead><tr><th></th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th></tr></thead><tbody>${rows.map((x) => `<tr><td>${esc(x.label)}</td><td>${esc(money(x.spend))}</td><td>${esc(n(x.impressions))}</td><td>${esc(n(x.clicks))}</td><td>${esc(pct(x.ctr))}</td></tr>`).join('')}</tbody></table></section>`;
+    `  <section><h2>${esc(title)}</h2><div class="scroll"><table><thead><tr><th></th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th></tr></thead><tbody>${rows.map((x) => `<tr><td>${esc(x.label)}</td><td>${esc(money(x.spend))}</td><td>${esc(n(x.impressions))}</td><td>${esc(n(x.clicks))}</td><td>${esc(pct(x.ctr))}</td></tr>`).join('')}</tbody></table></div></section>`;
   const caveatText = r.new_account
     ? NEW_DELIVERY_CAVEAT
     : r.caveats.length ? `${NEW_DELIVERY_CAVEAT} Applies to: ${r.caveats.map((c) => c.campaign_name).join(', ')}.` : '';
@@ -754,10 +775,10 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
     summary_tiles: tiles,
     findings_section: r.findings.length ? `  <section><h2>Findings</h2><ul>${r.findings.map((f) => `<li>${esc(f.text)}</li>`).join('')}</ul></section>` : '',
     campaign_section: r.campaigns.length
-      ? `  <section><h2>Campaign Breakdown</h2><table><thead><tr><th>Campaign</th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Conversions</th><th>ROAS</th>${showLeads ? '<th>CRM Leads</th><th>Cost / Lead</th>' : ''}</tr></thead><tbody>${campaignRows}</tbody></table></section>`
+      ? `  <section><h2>Campaign Breakdown</h2><div class="scroll"><table><thead><tr><th>Campaign</th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Conversions</th><th>ROAS</th>${showLeads ? '<th>CRM Leads</th><th>Cost / Lead</th>' : ''}</tr></thead><tbody>${campaignRows}</tbody></table></div></section>`
       : '  <section><p>No campaign spent in this window.</p></section>',
     excluded_section: r.excluded_from_conversion_findings.length
-      ? `  <section><h2>Not judged on conversions</h2><ul>${r.excluded_from_conversion_findings.map((e) => `<li>${esc(e.campaign_name)}: ${esc(e.reason)}</li>`).join('')}</ul></section>`
+      ? `  <section><h2>Not judged on conversions</h2><ul>${r.excluded_from_conversion_findings.map((e) => `<li>${esc(e.campaign_name)}: ${esc(plainReason(e.reason))}</li>`).join('')}</ul></section>`
       : '',
     ads_section: b.top_ads?.length ? table('Top Ads by Spend', b.top_ads) : '',
     demographics_section: b.demographics?.length ? table('Demographics', b.demographics) : '',

@@ -406,7 +406,7 @@ export async function createZomaPaymentSetupLink(
   deps: ZomaOnboardingDeps = defaultDeps,
 ): Promise<string> {
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   return paymentSetupLink(user, userId, deps, returnUrls);
 }
 
@@ -423,7 +423,7 @@ export async function getZomaReadiness(
 ): Promise<ZomaReadiness> {
   const readOnly = opts.readOnly === true;
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const adsExperience = parseZomaAdsExperience(user.zomaAdsExperience);
   // ENG-3128: no setup links until the question is answered, and none for "just a friend".
   const mintLinks = opts.mintLinks !== false && adsExperience !== null && adsExperience !== 'not_interested';
@@ -629,7 +629,7 @@ export function formatZomaStatus(r: ZomaReadiness): string {
   const box = (ok: boolean) => (ok ? '[x]' : '[ ]');
   const lines = [
     'Zoma setup:',
-    `  [x] AgentWeb login${r.email ? ` (${r.email})` : ''}`,
+    `  [x] Zoma login${r.email ? ` (${r.email})` : ''}`,
     `  ${box(r.ads_experience !== null)} How familiar you are with ads${r.ads_experience ? ` (${r.ads_experience})` : ''}`,
     // ENG-3195: no card is asked for at setup, so there is nothing to claim as on file.
     ...(r.payment.required === false ? [] : [`  ${box(r.payment.ready)} Payment method on file`]),
@@ -738,7 +738,7 @@ export async function assertZomaWriteReady(
   platform: ZomaPlatform = 'meta',
 ): Promise<void> {
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   let paid = false;
   try {
     paid = await hasPaymentMethod(user, userId, deps);

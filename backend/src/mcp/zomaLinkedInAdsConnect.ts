@@ -94,7 +94,7 @@ const UNAVAILABLE: PageStep = {
   kind: 'page',
   status: 404,
   title: 'Zoma setup',
-  message: `This link is not available. ${ZOMA_BACK_TO_AGENT}`,
+  message: `This link is not available.\n\n${ZOMA_BACK_TO_AGENT}`,
 };
 
 const linkedInOff = (deps: ZomaLinkedInAdsDeps) => !(deps.enabled ?? linkedInAdsToolkitEnabled)();
@@ -103,7 +103,7 @@ const EXPIRED: PageStep = {
   kind: 'page',
   status: 400,
   title: 'Zoma setup',
-  message: `This LinkedIn Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
+  message: `This LinkedIn Ads connection link is invalid or has expired.\n\n${ZOMA_BACK_TO_AGENT}`,
 };
 
 const NOTHING_CHANGED = 'Connecting only reads your accounts — no campaign was created and nothing was spent.';
@@ -138,7 +138,7 @@ async function failedPage(userId: string, chainIat: number | undefined, deps: Zo
     kind: 'page',
     status,
     title,
-    message: retryUrl ? message : `${message} ${ZOMA_BACK_TO_AGENT}`,
+    message: retryUrl ? message : `${message}\n\n${ZOMA_BACK_TO_AGENT}`,
     ...(steps ? { steps } : {}),
     ...(retryUrl ? { retryUrl, retryLabel: 'Connect LinkedIn Ads again' } : {}),
   };
@@ -158,7 +158,7 @@ const connectedPage = (savedCount: number, keptCount = 0, replacedCount = 0): Pa
   if (keptCount > 0) {
     parts.push(`${keptCount} ${plural(keptCount, 'account was', 'accounts were')} already connected with wider access that still works, so ${plural(keptCount, 'it was', 'they were')} left exactly as ${plural(keptCount, 'it was', 'they were')}.`);
   }
-  return { kind: 'page', status: 200, title: 'LinkedIn Ads connected', message: `${parts.join(' ')} ${NOTHING_CHANGED} ${ZOMA_BACK_TO_AGENT}`, done: true };
+  return { kind: 'page', status: 200, title: 'LinkedIn Ads connected', message: `Thank you. ${parts.join(' ')} ${NOTHING_CHANGED}\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
 };
 
 /**
@@ -268,20 +268,22 @@ export async function completeLinkedInAdsConnect(
     { purpose: 'pick_linkedin_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, linkedinAccounts: accounts },
     600, // the parked token session lives 10 minutes
   );
-  return picker(token, accounts, `the Zoma account ${email}`);
+  return picker(token, accounts, email);
 }
 
-function pickMessage(who: string, extra?: string): string {
-  return `${extra ? `${extra} ` : ''}Connect your LinkedIn ad account(s) to ${who}? Only continue if that is your Zoma account: a link like this can be sent to you by someone else. Connecting only reads your accounts; nothing is created or changed in LinkedIn.`;
-}
+const CONFIRM_WARNING = 'Only continue if that is your Zoma account: a link like this can be sent to you by someone else.';
+const CONFIRM_NOTE = 'Connecting only reads your accounts; nothing is created or changed in LinkedIn.';
 
-function picker(token: string, accounts: Array<{ account_id: string; name: string; currency: string }>, who: string, extra?: string): BrowserStep {
+function picker(token: string, accounts: Array<{ account_id: string; name: string; currency: string }>, zomaAccount: string, problem?: string): BrowserStep {
   return {
     kind: 'pick_account',
     action: ZOMA_LINKEDIN_SELECT_PATH,
     token,
     accounts: accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency })),
-    message: pickMessage(who, extra),
+    title: 'Connect LinkedIn Ads',
+    ...(problem ? { message: problem, alert: true } : {}),
+    confirm: { zomaAccount, warning: CONFIRM_WARNING },
+    note: CONFIRM_NOTE,
     submitLabel: 'Connect',
   };
 }
@@ -320,14 +322,14 @@ export async function selectLinkedInAdsAccounts(
   const claims = deps.links.verify(params.t, 'pick_linkedin_account');
   if (!claims || claims.zoma !== ZOMA_MCP_SETUP || !claims.uid || !claims.tokenSessionId || !Array.isArray(claims.linkedinAccounts)) {
     logZomaSetup({ step: 'linkedin_connect', outcome: 'rejected', reason: 'invalid_picker_link' });
-    return { ...EXPIRED, message: `This page has expired. ${ZOMA_BACK_TO_AGENT}` };
+    return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
   }
   const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
   const chosen = claims.linkedinAccounts.filter((a) => wanted.has(a.account_id));
   if (chosen.length === 0) {
     const email = await accountEmail(claims.uid, deps);
-    if (!email) return { ...EXPIRED, message: `This page has expired. ${ZOMA_BACK_TO_AGENT}` };
-    return picker(params.t as string, claims.linkedinAccounts, `the Zoma account ${email}`, 'Choose at least one LinkedIn ad account.');
+    if (!email) return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
+    return picker(params.t as string, claims.linkedinAccounts, email, 'Choose at least one LinkedIn ad account.');
   }
   return connectAccounts(claims.uid, zomaChainIat(claims), claims.tokenSessionId, chosen, deps);
 }

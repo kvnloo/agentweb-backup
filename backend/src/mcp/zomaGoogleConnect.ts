@@ -71,7 +71,7 @@ const UNAVAILABLE: PageStep = {
   kind: 'page',
   status: 404,
   title: 'Zoma setup',
-  message: `This link is not available. ${ZOMA_BACK_TO_AGENT}`,
+  message: `This link is not available.\n\n${ZOMA_BACK_TO_AGENT}`,
 };
 
 const googleOff = (deps: ZomaGoogleDeps) => !(deps.enabled ?? googleToolkitEnabled)();
@@ -80,7 +80,7 @@ const EXPIRED: PageStep = {
   kind: 'page',
   status: 400,
   title: 'Zoma setup',
-  message: `This Google Ads connection link is invalid or has expired. ${ZOMA_BACK_TO_AGENT}`,
+  message: `This Google Ads connection link is invalid or has expired.\n\n${ZOMA_BACK_TO_AGENT}`,
 };
 
 /** Google lists the account but reports it not enabled (signup unfinished, or deactivated). */
@@ -126,7 +126,7 @@ async function failedPage(userId: string, chainIat: number | undefined, deps: Zo
     kind: 'page',
     status,
     title,
-    message: retryUrl ? message : `${message} ${ZOMA_BACK_TO_AGENT}`,
+    message: retryUrl ? message : `${message}\n\n${ZOMA_BACK_TO_AGENT}`,
     ...(steps ? { steps } : {}),
     ...(retryUrl ? { retryUrl, retryLabel: 'Connect Google Ads again' } : {}),
   };
@@ -136,7 +136,7 @@ const connectedPage = (count: number): PageStep => ({
   kind: 'page',
   status: 200,
   title: 'Google Ads connected',
-  message: `Your Google Ads ${count === 1 ? 'account is' : 'accounts are'} connected to Zoma. ${NOTHING_CHANGED} ${ZOMA_BACK_TO_AGENT}`,
+  message: `Thank you. Your Google Ads ${count === 1 ? 'account is' : 'accounts are'} connected to Zoma. ${NOTHING_CHANGED}\n\n${ZOMA_BACK_TO_AGENT}`,
   done: true,
 });
 
@@ -238,15 +238,18 @@ export async function completeGoogleConnect(
   return picker(token, googleAccounts);
 }
 
-const PICK_MESSAGE = 'Pick the Google Ads account(s) Zoma should manage. Choosing one only connects it — nothing is created or changed in it.';
+const PICK_MESSAGE = 'Pick the Google Ads account(s) Zoma should manage.';
+const PICK_NOTE = 'Choosing one only connects it — nothing is created or changed in it.';
 
-function picker(token: string, accounts: Array<{ customer_id: string; name: string; currency: string }>, message = PICK_MESSAGE): BrowserStep {
+function picker(token: string, accounts: Array<{ customer_id: string; name: string; currency: string }>, problem?: string): BrowserStep {
   return {
     kind: 'pick_account',
     action: ZOMA_GOOGLE_SELECT_PATH,
     token,
     accounts: accounts.map((a) => ({ account_id: a.customer_id, name: a.name, currency: a.currency })),
-    message,
+    message: problem ?? PICK_MESSAGE,
+    ...(problem ? { alert: true } : {}),
+    note: PICK_NOTE,
   };
 }
 
@@ -278,7 +281,7 @@ export async function selectGoogleAccounts(
   const claims = deps.links.verify(params.t, 'pick_google_account');
   if (!claims || claims.zoma !== ZOMA_MCP_SETUP || !claims.uid || !claims.tokenSessionId || !Array.isArray(claims.googleAccounts)) {
     logZomaSetup({ step: 'google_connect', outcome: 'rejected', reason: 'invalid_picker_link' });
-    return { ...EXPIRED, message: `This page has expired. ${ZOMA_BACK_TO_AGENT}` };
+    return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
   }
   const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
   const chosen = claims.googleAccounts.filter((a) => wanted.has(a.customer_id));
