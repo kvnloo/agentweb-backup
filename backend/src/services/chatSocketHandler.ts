@@ -1,5 +1,4 @@
-import jwt from 'jsonwebtoken';
-import { getJwtSecret } from '../config/jwt';
+import { verifyLoginToken } from '../utils/loginToken';
 import { generateChatResponse, chatbotDb } from './chatbotService';
 import { checkTokenUsage, TURN_ADMISSION, toCustomerTokenUsage } from './tokenUsageService';
 import { userDb } from './db';
@@ -36,7 +35,7 @@ export async function handleSocketChatMessage(
       throw new Error('No authentication token provided');
     }
 
-    const decoded = jwt.verify(token, getJwtSecret()) as { userId: string; isAdmin?: boolean; delegateAccess?: { adminUserId: string; adminEmail: string; targetUserId: string; targetEmail: string } };
+    const decoded = verifyLoginToken<{ userId: string; isAdmin?: boolean; delegateAccess?: { adminUserId: string; adminEmail: string; targetUserId: string; targetEmail: string } }>(token);
     const userId = decoded.delegateAccess?.targetUserId || decoded.userId;
     const isDelegatedAdmin = !!decoded.delegateAccess || decoded.isAdmin === true;
 
