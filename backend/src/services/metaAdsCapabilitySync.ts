@@ -142,19 +142,17 @@ export const syncMetaAdsCapability = async (
         }
       }
       // Incomplete list: an unreadable Page could be any of the granted ones,
-      // so it can't overturn a recorded wrong-Page verdict. Keep the previous
-      // verdict unless the stored existing-ads Page is among the readable IDs.
-      const storedExistingAdsPageId =
-        typeof config.existing_ads_page_id === 'string' ? config.existing_ads_page_id : undefined;
-      if (
-        newIncomplete &&
-        config.has_meta_pages === false &&
-        storedExistingAdsPageId &&
-        !newAccessiblePageIds.includes(storedExistingAdsPageId)
-      ) {
-        newHasPages = false;
-        newExistingAdsPageId = storedExistingAdsPageId;
-      }
+      // so it can't overturn a recorded wrong-Page verdict. Keep the recorded
+      // verdict unless its existing-ads Page is among the readable IDs. Takes the
+      // config to judge against: the write below must use its own fresh read.
+      const verdictAgainst = (cfg: Record<string, any>) => {
+        const stored = typeof cfg.existing_ads_page_id === 'string' ? cfg.existing_ads_page_id : undefined;
+        if (newIncomplete && cfg.has_meta_pages === false && stored && !newAccessiblePageIds.includes(stored)) {
+          return { hasPages: false, existingAdsPageId: stored };
+        }
+        return { hasPages: newHasPages, existingAdsPageId: newExistingAdsPageId };
+      };
+      let verdict = verdictAgainst(config);
 
       // Order-independent — Graph API doesn't guarantee stable ordering across calls.
       const pageIdSetChanged = (a: string[], b: string[]) =>
@@ -180,8 +178,8 @@ export const syncMetaAdsCapability = async (
       // before ever calling updateAccountConfig. The actual write decision is
       // made fresh inside the function form below, never from this snapshot.
       const likelyChanged =
-        config.has_meta_pages !== newHasPages ||
-        currentExistingAdsPageId !== newExistingAdsPageId ||
+        config.has_meta_pages !== verdict.hasPages ||
+        currentExistingAdsPageId !== verdict.existingAdsPageId ||
         pageIdSetChanged(newAccessiblePageIds, currentAccessiblePageIds) ||
         derivedChanged(config);
 
@@ -208,11 +206,12 @@ export const syncMetaAdsCapability = async (
           const freshAccessiblePageIds: string[] = Array.isArray(freshConfig.accessible_page_ids)
             ? freshConfig.accessible_page_ids
             : [];
-          const existingAdsPageIdChanged = freshExistingAdsPageId !== newExistingAdsPageId;
+          verdict = verdictAgainst(freshConfig);
+          const existingAdsPageIdChanged = freshExistingAdsPageId !== verdict.existingAdsPageId;
           const accessiblePageIdsChanged = pageIdSetChanged(newAccessiblePageIds, freshAccessiblePageIds);
 
           if (
-            freshConfig.has_meta_pages === newHasPages &&
+            freshConfig.has_meta_pages === verdict.hasPages &&
             !existingAdsPageIdChanged &&
             !accessiblePageIdsChanged &&
             !derivedChanged(freshConfig)
@@ -226,7 +225,7 @@ export const syncMetaAdsCapability = async (
 
           return {
             updates: {
-              has_meta_pages: newHasPages,
+              has_meta_pages: verdict.hasPages,
               page_access_probed_at: pageProbedAt,
               // Only written when it's actually changing — explicit null (not
               // omitted) so a stale Page id from a PRIOR wrong-page verdict is
@@ -234,7 +233,7 @@ export const syncMetaAdsCapability = async (
               // to zero Pages entirely, or was fixed). Omitted entirely when
               // nothing about it changed, so an unrelated has_meta_pages flip
               // doesn't rewrite a field that was never set to begin with.
-              ...(existingAdsPageIdChanged ? { existing_ads_page_id: newExistingAdsPageId ?? null } : {}),
+              ...(existingAdsPageIdChanged ? { existing_ads_page_id: verdict.existingAdsPageId ?? null } : {}),
               // The actual accessible Page ids, read back by
               // getAccessiblePageIds for the AD_CREATIVE CREATE page_id gate
               // (ENG-2232). Same only-when-changed discipline as the fields
@@ -246,8 +245,8 @@ export const syncMetaAdsCapability = async (
             ...(unset.length ? { unset } : {}),
           };
         });
-        config.has_meta_pages = newHasPages;
-        config.existing_ads_page_id = newExistingAdsPageId;
+        config.has_meta_pages = verdict.hasPages;
+        config.existing_ads_page_id = verdict.existingAdsPageId;
         config.accessible_page_ids = newAccessiblePageIds;
         config.page_access_probed_at = pageProbedAt;
         config.meta_page_count = newPageCount;
@@ -255,8 +254,8 @@ export const syncMetaAdsCapability = async (
         if (newIncomplete) config.meta_pages_incomplete = true;
         else delete config.meta_pages_incomplete;
         console.log(
-          `[MetaAdsCapabilitySync] Page access ${newHasPages ? 'confirmed' : 'missing'} for user ${userId} account ${account.account_id} ` +
-          `(${newPageCount} Page(s)${newIncomplete ? ', list incomplete' : ''}${newExistingAdsPageId ? `, existing ads use Page ${newExistingAdsPageId}` : ''})`
+          `[MetaAdsCapabilitySync] Page access ${verdict.hasPages ? 'confirmed' : 'missing'} for user ${userId} account ${account.account_id} ` +
+          `(${newPageCount} Page(s)${newIncomplete ? ', list incomplete' : ''}${verdict.existingAdsPageId ? `, existing ads use Page ${verdict.existingAdsPageId}` : ''})`
         );
       }
     } catch (pageError: any) {
