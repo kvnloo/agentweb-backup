@@ -24,6 +24,7 @@
  * nothing. A stored industry (user-set or classified) is never overwritten by classification.
  */
 import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from '../services/zomaBrandKit';
+import { measurementEmailBody, measurementTextForPeople } from './zomaMeasurementEmail';
 import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
@@ -553,20 +554,21 @@ const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 export function measurementReportEmail(report: MeasurementReport, unsubscribeUrl: string): { subject: string; text: string; html: string } {
   const subject = `Your Zoma measurement report (${report.date_range.since} to ${report.date_range.until})`;
   const link = report.report_url ?? '';
+  const howOften = 'To change how often this report comes, or to stop it, just ask your agent.';
   const lines = [
-    report.summary,
+    measurementTextForPeople(report),
     '',
     `Full report: ${link}`,
     '',
-    'Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.',
+    howOften,
     `Stop these measurement report emails: ${unsubscribeUrl}`,
   ];
   const html = zomaEmail(
     [
-      `<h2 style="${Z.heading}">Your Zoma measurement report</h2>`,
-      ...report.summary.split('\n').map((l) => `<p style="${Z.paragraph}">${escapeHtml(l)}</p>`),
+      `<h2 style="${Z.heading};margin-bottom:4px">Your Zoma measurement report</h2>`,
+      measurementEmailBody(report),
       zomaEmailButton(escapeHtml(link), 'Open the full report'),
-      `<p style="${Z.small}">Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.</p>`,
+      `<p style="${Z.small}">${howOften}</p>`,
       `<p style="${Z.small}"><a href="${escapeHtml(unsubscribeUrl)}" style="${Z.link}">Stop these measurement report emails</a></p>`,
     ].join(''),
   );

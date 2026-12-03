@@ -17,6 +17,13 @@ export const ZOMA_COLORS = {
   inkSoft: '#4d5961',
   cta: '#e4c5a8',
   ctaInk: '#16191b',
+  // Report figures: tiles, platform accents and up/down tones from the same warm palette.
+  tile: '#f5f2ed',
+  rule: '#ddd5c9',
+  slate: '#3a505c',
+  bronzeLight: '#b08d70',
+  good: '#4a6b4f',
+  bad: '#a0452f',
 } as const;
 
 const C = ZOMA_COLORS;
@@ -49,6 +56,40 @@ export function zomaEmailButton(href: string, label: string): string {
     `<a href="${href}" style="display:inline-block;padding:14px 30px;font-family:${ZOMA_BODY_FONT};font-size:15px;font-weight:700;color:${C.ctaInk};text-decoration:none">${label}</a>` +
     `</td></tr></table>`
   );
+}
+
+/** Cells that only draw a bar or a gap: 1px type keeps desktop Outlook (Word) from inflating them. */
+export const ZOMA_EMAIL_HAIRLINE = 'font-size:1px;line-height:1px;mso-line-height-rule:exactly';
+
+export interface ZomaStat {
+  label: string;
+  value: string;
+  /** A line under the value, already escaped. */
+  detailHtml?: string;
+}
+
+/** Figures as a grid of tiles, `perRow` to a row, drawn with table cells so every mail client shows it. */
+export function zomaStatGrid(stats: ZomaStat[], perRow: number): string {
+  const width = `${Math.floor(100 / perRow)}%`;
+  const rows: ZomaStat[][] = [];
+  for (let i = 0; i < stats.length; i += perRow) rows.push(stats.slice(i, i + perRow));
+  const body = rows
+    .map((row, i) => {
+      const cells = row
+        .map(
+          (s) =>
+            `<td valign="top" width="${width}" style="padding:7px 7px;background:${C.tile};border:3px solid #ffffff;border-radius:9px">` +
+            `<div style="font-size:11px;color:${C.inkSoft}">${escapeHtml(s.label)}</div><div style="font-size:17px;font-weight:600;color:${C.ink}">${escapeHtml(s.value)}</div>${s.detailHtml ?? ''}</td><td width="6"></td>`,
+        )
+        .join('');
+      // A short last row is padded to a full one so its boxes line up with the row above.
+      const blanks = `<td width="${width}" style="padding:10px 10px"></td><td width="6"></td>`.repeat(perRow - row.length);
+      // Desktop Outlook ignores margins, so rows are separated by a real spacer row.
+      const spacer = i ? `<tr><td colspan="${perRow * 2}" height="6" style="${ZOMA_EMAIL_HAIRLINE}">&nbsp;</td></tr>` : '';
+      return `${spacer}<tr>${cells}${blanks}</tr>`;
+    })
+    .join('');
+  return `<table width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0">${body}</table>`;
 }
 
 /** The frame of every Zoma email: night header with the logo, a white card on paper, the site's line underneath. */
@@ -100,10 +141,25 @@ export const ZOMA_PAGE_CSS =
   `button.choice{display:block;width:100%;margin:.55rem 0;padding:.95rem 1.05rem;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.035);color:${C.fg};font-weight:500;text-align:left;box-shadow:none}` +
   `button.choice:hover{border-color:rgba(242,222,202,.5);background:rgba(255,255,255,.07);box-shadow:none}` +
   `button:focus-visible,a:focus-visible{outline:2px solid ${C.sandLight};outline-offset:3px}` +
+  `.account{display:inline-block;max-width:100%;margin:0;padding:.6rem 1.1rem;border:1px solid rgba(217,184,154,.45);border-radius:999px;background:rgba(217,184,154,.1);color:${C.sandLight};font-weight:600;overflow-wrap:anywhere}` +
+  `.warn,.alert{margin:1.1rem 0 0;padding:.75rem .95rem;border-left:3px solid ${C.sand};border-radius:0 10px 10px 0;background:rgba(217,184,154,.08);color:${C.fg};font-size:.9rem;text-align:left}` +
+  `.alert{margin:.6rem 0}` +
+  `.group{margin:1.5rem 0 .1rem;color:${C.fgSoft};font-size:.72rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;text-align:left}.group+form{margin-top:0}` +
+  `.fine{margin:1.1rem 0 0;font-size:.84rem}` +
+  `.next{margin:1.4rem 0 0;padding:.95rem 1.05rem;border:1px solid rgba(217,184,154,.35);border-radius:10px;background:rgba(217,184,154,.08);color:${C.fg}}` +
   `@media(max-width:30rem){main{padding:1.6rem 1.25rem}}`;
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+
+/**
+ * A finish-page message. Text after a blank line is the "what to do next" line, set apart so it is easy to find.
+ * Both parts come back escaped.
+ */
+export function zomaMessageParts(message: string): { body: string; next: string } {
+  const [body, ...rest] = message.split('\n\n');
+  return { body: `<p>${escapeHtml(body)}</p>`, next: rest.map((p) => `<p class="next">${escapeHtml(p)}</p>`).join('') };
+}
 
 /** A whole Zoma browser page. `title` is escaped here; `bodyHtml` is the caller's markup. */
 export function zomaPageDocument(title: string, bodyHtml: string): string {

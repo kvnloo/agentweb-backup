@@ -20,7 +20,7 @@
  * is signed; GET shows a confirm button and changes nothing (mail scanners that open links cannot
  * unsubscribe anyone), POST records it.
  */
-import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_EMAIL_STYLE, zomaEmail } from '../services/zomaBrandKit';
+import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_EMAIL_HAIRLINE, ZOMA_EMAIL_STYLE, zomaEmail, zomaStatGrid } from '../services/zomaBrandKit';
 import crypto from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { accountFlag } from '../services/journeyProductBackfill';
@@ -103,7 +103,7 @@ export function isReportRecipient(user: Pick<ZomaUserRecord, 'email' | 'isAdmin'
 
 export type AdPlatform = 'meta' | 'google_ads' | 'linkedin_ads' | 'x_ads';
 const PLATFORM_LABEL: Record<AdPlatform, string> = { meta: 'Meta ads', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
-const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: '#1877f2', google_ads: '#34a853', linkedin_ads: '#0a66c2', x_ads: '#000000' };
+const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: ZOMA_COLORS.sandDark, google_ads: ZOMA_COLORS.slate, linkedin_ads: ZOMA_COLORS.bronzeLight, x_ads: ZOMA_COLORS.night };
 const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
 /**
  * Where a connection that could not be read gets fixed, in Zoma's own words (ENG-3234). zoma_status only
@@ -327,11 +327,10 @@ function describeWrite(w: McpUserUsage['recentWrites'][number]): string {
 
 // ---- the email -------------------------------------------------------------------------------
 
-const TONE_COLOR: Record<Chip['tone'], string> = { good: '#188038', bad: '#c5221f', neutral: '#5f6368' };
+const TONE_COLOR: Record<Chip['tone'], string> = { good: ZOMA_COLORS.good, bad: ZOMA_COLORS.bad, neutral: ZOMA_COLORS.inkSoft };
 const NO_ACCOUNT_LINE = 'No ad account is connected to Zoma yet. Ask your agent to run zoma_status for the connect link.';
 const LAG_NOTE = 'Ad platforms often add conversions for a few days after a click, so the newest numbers can still go up.';
-/** Cells that draw a bar hold a non-breaking space: 1px type keeps desktop Outlook (Word) from inflating them. */
-const BAR_CELL = 'font-size:1px;line-height:1px;mso-line-height-rule:exactly';
+const BAR_CELL = ZOMA_EMAIL_HAIRLINE;
 
 const dayList = (days: string[]) =>
   days.length <= 1 ? (days[0] ?? '') : days.length <= 3 ? `${days.slice(0, -1).join(', ')} and ${days[days.length - 1]}` : `${days.length} days`;
@@ -410,26 +409,14 @@ const notIncludedLine = (platform: AdPlatform, n: number) =>
 const notCheckedLine = (platform: AdPlatform, n: number) => `${n} other ${PLATFORM_LABEL[platform]} account${n === 1 ? ' was' : 's were'} not checked.`;
 
 function chipsHtml(chips: Chip[]): string {
-  const rows: Chip[][] = [];
-  for (let i = 0; i < chips.length; i += 4) rows.push(chips.slice(i, i + 4));
-  const body = rows
-    .map((row, i) => {
-      const cells = row
-        .map((c) => {
-          const delta = c.deltaText
-            ? `<div style="font-size:12px;color:${TONE_COLOR[c.tone]}">${c.arrow ? `${c.arrow} ` : ''}${escapeHtml(c.deltaText)}</div>`
-            : '';
-          return `<td valign="top" width="25%" style="padding:7px 7px;background:#f5f2ed;border:3px solid #ffffff;border-radius:9px"><div style="font-size:11px;color:#5f6368">${escapeHtml(c.label)}</div><div style="font-size:17px;font-weight:600;color:#111">${escapeHtml(c.value)}</div>${delta}</td><td width="6"></td>`;
-        })
-        .join('');
-      // A short last row is padded to four columns so its boxes line up with the row above.
-      const blanks = '<td width="25%" style="padding:10px 10px"></td><td width="6"></td>'.repeat(4 - row.length);
-      // Desktop Outlook ignores margins, so rows are separated by a real spacer row.
-      const spacer = i ? `<tr><td colspan="8" height="6" style="${BAR_CELL}">&nbsp;</td></tr>` : '';
-      return `${spacer}<tr>${cells}${blanks}</tr>`;
-    })
-    .join('');
-  return `<table width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0">${body}</table>`;
+  return zomaStatGrid(
+    chips.map((c) => ({
+      label: c.label,
+      value: c.value,
+      detailHtml: c.deltaText ? `<div style="font-size:12px;color:${TONE_COLOR[c.tone]}">${c.arrow ? `${c.arrow} ` : ''}${escapeHtml(c.deltaText)}</div>` : '',
+    })),
+    4,
+  );
 }
 
 const BAR_AREA_PX = 110;
@@ -447,11 +434,11 @@ function dailyBarsHtml(daily: DailyPoint[], color: string, currency?: string): s
   const cols = daily
     .map((d) => {
       const h = max > 0 && d.spend > 0 ? Math.max(2, Math.round((d.spend / max) * BAR_AREA_PX)) : 0;
-      const bar = `<table cellpadding="0" cellspacing="0" align="center" style="width:${DAY_BAR_PX}px"><tr>${h > 0 ? barCell(DAY_BAR_PX, h, color) : barCell(DAY_BAR_PX, 1, '#dadce0')}</tr></table>`;
-      return `<td align="center" valign="bottom" style="padding:0 2px;width:${DAY_BAR_PX + 4}px"><div style="font-size:11px;color:#5f6368;padding-bottom:3px">${escapeHtml(d.spend >= 100 ? int(d.spend) : d.spend === 0 ? '0' : d.spend.toFixed(d.spend >= 10 ? 0 : 1))}</div>${bar}<div style="font-size:11px;color:#5f6368;padding-top:4px">${escapeHtml(weekdayOf(d.date))}</div></td>`;
+      const bar = `<table cellpadding="0" cellspacing="0" align="center" style="width:${DAY_BAR_PX}px"><tr>${h > 0 ? barCell(DAY_BAR_PX, h, color) : barCell(DAY_BAR_PX, 1, ZOMA_COLORS.rule)}</tr></table>`;
+      return `<td align="center" valign="bottom" style="padding:0 2px;width:${DAY_BAR_PX + 4}px"><div style="font-size:11px;color:${ZOMA_COLORS.inkSoft};padding-bottom:3px">${escapeHtml(d.spend >= 100 ? int(d.spend) : d.spend === 0 ? '0' : d.spend.toFixed(d.spend >= 10 ? 0 : 1))}</div>${bar}<div style="font-size:11px;color:${ZOMA_COLORS.inkSoft};padding-top:4px">${escapeHtml(weekdayOf(d.date))}</div></td>`;
     })
     .join('');
-  return `<div style="font-size:12px;color:#5f6368;margin:12px 0 4px">Spend per day${currency ? ` (${escapeHtml(currency)})` : ''}</div><table cellpadding="0" cellspacing="0" style="margin:0 auto"><tr>${cols}</tr></table>`;
+  return `<div style="font-size:12px;color:${ZOMA_COLORS.inkSoft};margin:12px 0 4px">Spend per day${currency ? ` (${escapeHtml(currency)})` : ''}</div><table cellpadding="0" cellspacing="0" style="margin:0 auto"><tr>${cols}</tr></table>`;
 }
 
 function campaignBarsHtml(top: TopCampaign[], color: string, currency?: string): string {
@@ -465,10 +452,10 @@ function campaignBarsHtml(top: TopCampaign[], color: string, currency?: string):
       return `<tr><td valign="bottom" style="padding:8px 10px 2px 0;font-size:13px;color:${ZOMA_COLORS.ink}">${escapeHtml(cleanName(c.name))}</td><td valign="bottom" align="right" style="padding:8px 0 2px;font-size:12px;color:${ZOMA_COLORS.ink}">${escapeHtml(money(c.spend, currency))} &middot; ${escapeHtml(count(c.conversions))} conv.${each}</td></tr><tr><td colspan="2" style="padding:0 0 4px"><table cellpadding="0" cellspacing="0"><tr>${barCell(px, 10, color)}</tr></table></td></tr>`;
     })
     .join('');
-  return `<div style="font-size:12px;color:#5f6368;margin:14px 0 2px">Top campaigns by spend</div><table width="100%" cellpadding="0" cellspacing="0">${rows}</table>`;
+  return `<div style="font-size:12px;color:${ZOMA_COLORS.inkSoft};margin:14px 0 2px">Top campaigns by spend</div><table width="100%" cellpadding="0" cellspacing="0">${rows}</table>`;
 }
 
-const smallNote = (text: string, margin = '6px 0 0') => `<div style="font-size:12px;color:#5f6368;margin:${margin}">${escapeHtml(text)}</div>`;
+const smallNote = (text: string, margin = '6px 0 0') => `<div style="font-size:12px;color:${ZOMA_COLORS.inkSoft};margin:${margin}">${escapeHtml(text)}</div>`;
 
 /** "Top campaign: X (41% of spend)." The share can never read above 100%. */
 const topShareSentence = (ads: ZomaAdsWeek): string =>
@@ -496,7 +483,7 @@ function platformHtml(week: PlatformWeek): string {
     head, intro, flagsHtml, chipsHtml(weekChips(ads)),
     ads.notIncluded ? smallNote(notIncludedLine(week.platform, ads.notIncluded), '2px 0 6px') : '',
     dailyBarsHtml(ads.daily, color, ads.currency),
-    dayLine ? `<div style="font-size:12px;color:#5f6368;margin:6px 0 0;text-align:center">${escapeHtml(dayLine)}</div>` : '',
+    dayLine ? `<div style="font-size:12px;color:${ZOMA_COLORS.inkSoft};margin:6px 0 0;text-align:center">${escapeHtml(dayLine)}</div>` : '',
     top,
     costLine ? smallNote(costLine) : '',
   ].join('');
@@ -580,15 +567,15 @@ export function weeklyReportEmail(input: WeeklyReportEmailInput): { subject: str
   const html = zomaEmail([
     `<div style="max-width:600px;margin:0 auto;background:#ffffff;font-family:${ZOMA_BODY_FONT};color:${ZOMA_COLORS.ink}">`,
     `<h2 style="${ZOMA_EMAIL_STYLE.heading};margin-bottom:2px">Your Zoma week in ads</h2>`,
-    `<div style="color:#5f6368;font-size:13px">${escapeHtml(period)}</div>`,
+    `<div style="color:${ZOMA_COLORS.inkSoft};font-size:13px">${escapeHtml(period)}</div>`,
     anyDelivered ? smallNote(LAG_NOTE, '4px 0 0') : '',
     perfHtml,
     `<h3 style="margin:26px 0 4px;font-family:${ZOMA_DISPLAY_FONT};font-weight:600;color:${ZOMA_COLORS.ink}">What happened in Zoma</h3>`,
     `<p style="margin:6px 0">${escapeHtml(changes)}</p>`,
-    recent.length ? `<div style="font-size:12px;color:#5f6368;margin-top:8px">Latest changes</div><ul style="margin:4px 0;padding-left:18px">${recent.map((w) => `<li>${escapeHtml(recentLine(w))}</li>`).join('')}</ul>` : '',
+    recent.length ? `<div style="font-size:12px;color:${ZOMA_COLORS.inkSoft};margin-top:8px">Latest changes</div><ul style="margin:4px 0;padding-left:18px">${recent.map((w) => `<li>${escapeHtml(recentLine(w))}</li>`).join('')}</ul>` : '',
     `<p style="margin:6px 0">${escapeHtml(callLine)}</p>`,
-    `<p style="margin:20px 0 6px;color:#5f6368;font-size:13px">Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}" style="${ZOMA_EMAIL_STYLE.link}">${SUPPORT_EMAIL}</a>. <a href="${DOCS_URL}" style="${ZOMA_EMAIL_STYLE.link}">Zoma docs</a></p>`,
-    `<p style="color:#80868b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#80868b">Stop this weekly email</a></p>`,
+    `<p style="margin:20px 0 6px;color:${ZOMA_COLORS.inkSoft};font-size:13px">Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}" style="${ZOMA_EMAIL_STYLE.link}">${SUPPORT_EMAIL}</a>. <a href="${DOCS_URL}" style="${ZOMA_EMAIL_STYLE.link}">Zoma docs</a></p>`,
+    `<p style="color:${ZOMA_COLORS.inkSoft};font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:${ZOMA_COLORS.inkSoft}">Stop this weekly email</a></p>`,
     `</div>`,
   ].join(''));
 

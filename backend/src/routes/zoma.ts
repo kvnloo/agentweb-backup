@@ -23,7 +23,7 @@
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
-import { zomaPageDocument } from '../services/zomaBrandKit';
+import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import {
@@ -129,19 +129,28 @@ function renderStep(res: Response, step: BrowserStep, req?: Request) {
           `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})</small></span></label>`,
       )
       .join('');
+    const lead = step.message ?? (step.confirm ? '' : 'Pick the Meta ad account(s) Zoma should manage.');
+    // A page that connects into a named Zoma account shows the name on its own, then the warning, then the list.
+    const confirm = step.confirm
+      ? `<p>To this Zoma account</p><p class="account">${escapeHtml(step.confirm.zomaAccount)}</p>` +
+        `<p class="warn">${escapeHtml(step.confirm.warning)}</p><p class="group">Ad accounts to connect</p>`
+      : '';
     return page(
       res,
       200,
-      'Choose your ad account',
-      (step.message ? `<p><strong>${escapeHtml(step.message)}</strong></p>` : '<p>Pick the Meta ad account(s) Zoma should manage.</p>') +
+      step.title ?? 'Choose your ad account',
+      (lead ? `<p${step.alert ? ' class="alert"' : ''}>${escapeHtml(lead)}</p>` : '') +
+        confirm +
         `<form method="post" action="${escapeHtml(step.action)}"><input type="hidden" name="t" value="${escapeHtml(step.token)}">${options}` +
-        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>`,
+        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>` +
+        (step.note ? `<p class="fine">${escapeHtml(step.note)}</p>` : ''),
       PICKER_FORM_ACTION,
     );
   }
+  const { body, next } = zomaMessageParts(step.message);
   const retry = step.retryUrl ? `<p><a class="button" href="${escapeHtml(step.retryUrl)}">${escapeHtml(step.retryLabel ?? 'Try again')}</a></p>` : '';
   const steps = step.steps?.length ? `<ol>${step.steps.map((s) => `<li>${linkifyHttps(s)}</li>`).join('')}</ol>` : '';
-  return page(res, step.status, step.title, `<p>${escapeHtml(step.message)}</p>${steps}${retry}`);
+  return page(res, step.status, step.title, `${body}${steps}${retry}${next}`);
 }
 
 function failPage(res: Response, step: string, error: unknown) {
@@ -297,7 +306,7 @@ export function createZomaRouter(
 
   router.get('/billing/done', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     if (req.query.result === 'paid') {
-      return page(res, 200, "You're on the Zoma plan", '<p>Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then. Go back to your agent and ask it to try the launch again.</p>');
+      return page(res, 200, "You're on the Zoma plan", '<p>Thank you. Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then.</p><p class="next">You can now go back to your agent and ask it to try the launch again.</p>');
     }
     // Funnel only (ENG-3131 R5): a failed write must never change what the user sees.
     await recordZomaCheckoutCanceled(req.query, billingDeps).catch((e) => console.error('[zoma-billing] cancel record failed:', e));
