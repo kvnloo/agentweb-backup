@@ -125,7 +125,8 @@ router.get('/init', authenticateToken, async (req: any, res) => {
     const requested = req.query.frontend_url;
     const frontendUrl = ownFrontendOrigin(requested) ?? undefined;
     if (requested && !frontendUrl) {
-      console.warn('[ClickUp OAuth /init] frontend_url is not one of our frontends, so the configured portal is used:', String(requested).slice(0, 200));
+      // Quoted, so a value with line breaks stays on one log line.
+      console.warn('[ClickUp OAuth /init] frontend_url is not one of our frontends, so the configured portal is used:', JSON.stringify(requested).slice(0, 200));
     }
     const state = generateState(req.user.userId, frontendUrl);
 
