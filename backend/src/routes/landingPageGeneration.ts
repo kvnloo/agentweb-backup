@@ -52,6 +52,7 @@ import {
   commitFilesToRepoMain,
   buildPageSlug,
   findReusablePageForRoute,
+  findSiteById,
 } from "../services/v0Service";
 import { injectGtmIntoLayout, verifyGtmInjection } from "../utils/gtmInjection";
 import { injectGoogleAdsIntoLayout, verifyGoogleAdsInjection } from "../utils/googleAdsInjection";
@@ -674,7 +675,9 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
     // before anything is written, and again by generateLandingPage where it decides what to build over.
     const { isOutsideAgentCall } = req as unknown as AuthenticatedRequest;
     if (isOutsideAgentCall) {
-      await findReusablePageForRoute(userId, buildPageSlug(pageName), typeof site_id === "string" ? site_id : undefined, { refuseOverLive: true });
+      // Look where generateLandingPage will: it takes any page of a site to mean that site.
+      const site = typeof site_id === "string" ? await findSiteById(site_id, userId) : null;
+      await findReusablePageForRoute(userId, buildPageSlug(pageName), site?.githubRepoUrl ? site.siteId ?? site.id : undefined, { refuseOverLive: true });
     }
 
     // Brand guidelines + market strategy for maximum context. The shared
