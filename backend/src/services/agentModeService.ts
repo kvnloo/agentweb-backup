@@ -19007,9 +19007,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // irreversible one, exactly like the YouTube upload did. Callers that publish on a
     // schedule pass the hook so the decision is re-made against live consent at the
     // last reachable point instead.
-    assertStillAuthorized?: () => Promise<{ error: string } | null>
+    assertStillAuthorized?: () => Promise<{ error: string } | null>,
+    ownCmsOnly?: boolean
   ): Promise<any> {
-    return blogImpl.publishBlogArticle(title, description, heroImageUrl, blogHtmlUrl, userId, sessionId, status, author, categories, assertStillAuthorized);
+    return blogImpl.publishBlogArticle(title, description, heroImageUrl, blogHtmlUrl, userId, sessionId, status, author, categories, assertStillAuthorized, ownCmsOnly);
   }
 
   // ENG-2103 (F2): blog tool cluster. Body moved verbatim to emma/impl/blog.ts;

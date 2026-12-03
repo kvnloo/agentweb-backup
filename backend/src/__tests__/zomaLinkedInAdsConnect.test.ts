@@ -211,9 +211,7 @@ describe('the Zoma pages: user bound from the verified state, invalid links get 
     expect(d.connect).not.toHaveBeenCalled();
     expect(step).toMatchObject({ kind: 'pick_account', action: ZOMA_LINKEDIN_SELECT_PATH, submitLabel: 'Connect' });
     expect(step.accounts).toEqual([{ account_id: '5001', name: 'Acme', currency: 'EUR' }]);
-    expect(step.message).toContain('the Zoma account mvarma@argusoft.com');
-    expect(step.message).not.toContain('***');
-    expect(step.message).toMatch(/Only continue if that is your Zoma account/);
+    expect(step.confirm).toEqual({ zomaAccount: 'mvarma@argusoft.com', warning: expect.stringMatching(/Only continue if that is your Zoma account/) });
     expect(d.getUserEmail).toHaveBeenCalledWith('user-42');
     // The click is what connects, for the user named in the signed picker link, and nobody else.
     const done: any = await selectLinkedInAdsAccounts({ t: step.token, account_id: '5001' }, d);
@@ -227,11 +225,10 @@ describe('the Zoma pages: user bound from the verified state, invalid links get 
     const d = deps({ getUserEmail: jest.fn(async (id: string) => emails[id]) });
     const a: any = await completeLinkedInAdsConnect({ code: 'c', state: zomaState('user-a') }, d);
     const b: any = await completeLinkedInAdsConnect({ code: 'c', state: zomaState('user-b') }, d);
-    expect(a.message).toContain('mvarma@argusoft.com');
-    expect(b.message).toContain('mmarcos@argusoft.com');
-    expect(a.message).not.toBe(b.message);
+    expect(a.confirm.zomaAccount).toBe('mvarma@argusoft.com');
+    expect(b.confirm.zomaAccount).toBe('mmarcos@argusoft.com');
     // the old shape ("m***@argusoft.com") would have been the same for both
-    expect(`${a.message}${b.message}`).not.toMatch(/\*\*\*/);
+    expect(`${a.confirm.zomaAccount}${b.confirm.zomaAccount}`).not.toMatch(/\*\*\*/);
   });
 
   it('an account with no usable email is not connected at all: the generic invalid-link page, and the OAuth code is never exchanged', async () => {
@@ -262,6 +259,11 @@ describe('the Zoma pages: user bound from the verified state, invalid links get 
     expect(res.text).toMatch(/<button type="submit">Connect<\/button>/);
     expect(res.text).not.toMatch(/<button type="submit">Continue<\/button>/);
     expect(res.text).toContain('action="/api/zoma/linkedin/select"');
+    // The name stands on its own, and the warning is read before the button that connects.
+    expect(res.text).toContain('<p class="account">mvarma@argusoft.com</p>');
+    expect(res.text).toContain('<p class="warn">Only continue if that is your Zoma account: a link like this can be sent to you by someone else.</p>');
+    expect(res.text.indexOf('class="warn"')).toBeLessThan(res.text.indexOf('<button'));
+    expect(res.text).toContain('Connecting only reads your accounts; nothing is created or changed in LinkedIn.');
     expect(d.connect).not.toHaveBeenCalled();
   });
 
