@@ -51,7 +51,7 @@ export async function zomaLinkedInConsentScopes(userId: string, writes: boolean)
 }
 
 /** The Zoma connect URL for `userId`, with the consent described above. */
-export async function buildZomaLinkedInConnectUrl(userId: string, writes: boolean, stateExtra: Record<string, string>): Promise<string> {
+export async function buildZomaLinkedInConnectUrl(userId: string, writes: boolean, stateExtra: Record<string, string | number>): Promise<string> {
   return buildLinkedInAdsConnectUrl(userId, stateExtra, await zomaLinkedInConsentScopes(userId, writes));
 }
 

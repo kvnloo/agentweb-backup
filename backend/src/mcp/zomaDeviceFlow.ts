@@ -63,6 +63,7 @@ import {
   zomaChainIat,
   zomaMayReissue,
   zomaMcpStateClaims,
+  zomaStateIsFor,
   type ZomaLinkClaims,
   type ZomaLinkCodec,
   type ZomaStateClaims,
@@ -98,7 +99,7 @@ export const ZOMA_ADS_EXPERIENCE_PATH = '/api/zoma/ads-experience';
  */
 export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: number): Promise<string> {
   const { buildMetaConnectUrl } = await import('../services/metaConnectUrl');
-  return buildMetaConnectUrl(userId, 'marketing', zomaMcpStateClaims(chainIat));
+  return buildMetaConnectUrl(userId, 'marketing', zomaMcpStateClaims('meta', chainIat));
 }
 
 /** ENG-3134: what to say to the agent once a browser step is finished. */
@@ -382,6 +383,13 @@ const EXPIRED_PAGE: PageStep = {
   title: 'Zoma setup',
   message: 'This setup link has expired or is no longer valid. Ask your agent to start Zoma setup again.',
 };
+
+/** A Meta callback state Zoma will not take. */
+function refusedMetaState(reason: string, userId?: string): PageStep {
+  logZomaSetup({ userId, step: 'meta_callback', outcome: 'rejected', reason });
+  return { ...EXPIRED_PAGE, message: 'This Meta connection link is invalid or has expired. Ask your agent for a new link.' };
+}
+
 const DONE_PAGE: PageStep = {
   kind: 'page',
   status: 200,
@@ -561,12 +569,12 @@ export async function completeMetaConnect(
 ): Promise<BrowserStep> {
   const claims = deps.verifyMetaState(params.state);
   if (claims?.zoma === ZOMA_MCP_SETUP && typeof claims.userId === 'string' && claims.userId) {
+    if (!zomaStateIsFor('meta', claims)) return refusedMetaState('other_platform_state', claims.userId);
     return completeMcpMetaConnect(claims.userId, zomaChainIat(claims), params, deps);
   }
   const deviceId = typeof claims?.zoma === 'string' && /^[0-9a-f]{64}$/.test(claims.zoma) ? claims.zoma : null;
   if (!claims || !deviceId || typeof claims.userId !== 'string' || !claims.userId) {
-    logZomaSetup({ step: 'meta_callback', outcome: 'rejected', reason: claims ? 'not_a_zoma_state' : 'invalid_state' });
-    return { ...EXPIRED_PAGE, message: 'This Meta connection link is invalid or has expired. Ask your agent for a new link.' };
+    return refusedMetaState(claims ? 'not_a_zoma_state' : 'invalid_state');
   }
   const raw = await deps.store.getDevice(deviceId);
   const device = journeyDevice(raw, deps.now());

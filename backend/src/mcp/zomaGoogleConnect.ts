@@ -23,6 +23,7 @@ import {
   zomaChainIat,
   zomaMayReissue,
   zomaMcpStateClaims,
+  zomaStateIsFor,
   type ZomaLinkCodec,
   type ZomaStateClaims,
 } from './zomaSetupLinks';
@@ -62,7 +63,7 @@ export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
   connect: async (userId, tokenSessionId, customerIds) =>
     (await import('../services/googleAdsOAuthFinalize')).connectGoogleAdsAccounts({ userId, tokenSessionId, customerIds }),
   mintLink: async (userId, chainIat) =>
-    (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims(chainIat)),
+    (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims('google_ads', chainIat)),
 };
 
 /** ZOMA_GOOGLE_ENABLED off: a Zoma Google page names nothing Google-specific. */
@@ -188,6 +189,10 @@ export async function completeGoogleConnect(
     return EXPIRED;
   }
   const userId = claims.userId;
+  if (!zomaStateIsFor('google_ads', claims)) {
+    logZomaSetup({ userId, step: 'google_callback', outcome: 'rejected', reason: 'other_platform_state' });
+    return EXPIRED;
+  }
   const chainIat = zomaChainIat(claims);
   if (params.error !== undefined || typeof params.code !== 'string' || !params.code) {
     const reason = typeof params.error === 'string' ? params.error : 'no_code';

@@ -37,17 +37,27 @@ export const ZOMA_MCP_SETUP = 'mcp';
  */
 export const ZOMA_REISSUE_WINDOW_SEC = 3600;
 
+/** The ad platform an MCP connect state is signed for; only that platform's callback takes it (ENG-2840). */
+export type ZomaConnectPlatform = 'meta' | 'google_ads' | 'linkedin_ads';
+
 /** What the MCP connect handlers read from a verified OAuth state. */
 export interface ZomaStateClaims {
   userId?: unknown;
   zoma?: unknown;
+  zomaPlatform?: unknown;
   iat?: unknown;
   chainIat?: unknown;
 }
 
-/** Signed claims of an MCP connect state; `chainIat` only on a re-issued one. */
-export function zomaMcpStateClaims(chainIat?: number): Record<string, string | number> {
-  return chainIat === undefined ? { zoma: ZOMA_MCP_SETUP } : { zoma: ZOMA_MCP_SETUP, chainIat };
+/** Signed claims of an MCP connect state: every one is minted through here. `chainIat` only on a re-issued one. */
+export function zomaMcpStateClaims(platform: ZomaConnectPlatform, chainIat?: number): Record<string, string | number> {
+  const claims = { zoma: ZOMA_MCP_SETUP, zomaPlatform: platform };
+  return chainIat === undefined ? claims : { ...claims, chainIat };
+}
+
+/** False when a VERIFIED state names another platform. A state signed before the name existed carries none and passes. */
+export function zomaStateIsFor(platform: ZomaConnectPlatform, claims: ZomaStateClaims): boolean {
+  return claims.zomaPlatform === undefined || claims.zomaPlatform === platform;
 }
 
 /** When the chain of a VERIFIED state or picker token began: the carried `chainIat`, else (a first link) its own `iat`. */
