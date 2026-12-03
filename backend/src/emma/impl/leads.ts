@@ -1306,7 +1306,7 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
       // this tool fail 100% of the time. Fall back to the caller's own connected
       // LinkedIn account — the same resolution the CRM routes use (crm.ts).
       const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
-      let accountId = await resolveListLinkedInAccountId(list as any);
+      let accountId = await resolveListLinkedInAccountId(list as any).catch(() => null);
       if (!accountId) {
         const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
         accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1485,7 +1485,13 @@ export async function getLeadConversationStatuses(listId: string, userId: string
 
       // --- Constant-query signal loading (NO per-lead fan-out) ---
       const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
-      const accountId = await resolveListLinkedInAccountId(list as any);
+      // ENG-2840: whether the assigned account still holds takes account reads; if they fail, say so rather than call it lapsed.
+      let listAccountUnchecked = false;
+      const accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+        console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+        listAccountUnchecked = true;
+        return null;
+      });
       const { emailEventsDb } = await import('../../services/emailEventsDb');
       const { getAllConnectionsByAccount, normalizeLinkedInUrl } = await import('../../services/unipileConnectionsDb');
       const user = await userDb.getUserById(userId);
@@ -1558,7 +1564,9 @@ export async function getLeadConversationStatuses(listId: string, userId: string
         listName: list.name,
         linkedInAccountAssigned: !!accountId,
         ...(accountId ? {} : {
-          note: (list as any).linkedInAccountId
+          note: listAccountUnchecked
+            ? 'The LinkedIn account assigned to this list could not be checked right now, so connectionState is "unknown"; message history is still reported. Try again later.'
+            : (list as any).linkedInAccountId
             ? 'The LinkedIn account assigned to this list is no longer available, so connectionState is "unknown"; message history is still reported. The user can assign another account in the list settings.'
             : 'No LinkedIn account on this list, so connectionState is "unknown"; message history is still reported.',
         }),

@@ -41,6 +41,7 @@ import { linkedinOutreach } from '../emma/impl/linkedin';
 import { notifyNewConnections } from '../cron/linkedInConnectionSyncCron';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { OWNED_FEATURES } from '../services/orgShareService';
+import { orgDb } from '../services/db';
 import {
   MINUTE, accountsOf, addUser, provider, providerAccount, requestsNaming, resetWorld, setSitePool, store, unipileRow,
 } from './fixtures/unipileHarness';
@@ -518,4 +519,26 @@ describe('a manual message never borrows a site-wide account', () => {
       expect(sentAnything()).toEqual([]);
       expect(requestsNaming('pool-acc')).toEqual([]);
     });
+});
+
+describe('drafts and reads when the organization cannot be read', () => {
+  it("still answer on a list whose account needs that read, from the caller's own account", async () => {
+    addList('ada-stale', 'ada', 'victim-acc');
+    connect('ada-acc');
+    const orgRead = jest.spyOn(orgDb, 'getOrgMembers').mockRejectedValue(new Error('storage unavailable'));
+    try {
+      const details = await getLeadDetails('ada-stale', 'lead-1', 'ada');
+      const followUps = await getLeadsNeedingFollowup('ada-stale', 'ada', {});
+      const statuses = await getLeadConversationStatuses('ada-stale', 'ada', {});
+
+      expect(orgRead).toHaveBeenCalled();
+      expect(details.lead.linkedInConnectionStatus.isConnected).toBe(true);
+      expect(followUps.success).toBe(true);
+      expect(statuses.success).toBe(true);
+      expect(statuses.note).toMatch(/could not be checked/);
+      expect(requestsNaming('victim-acc')).toEqual([]);
+    } finally {
+      orgRead.mockRestore();
+    }
+  });
 });
