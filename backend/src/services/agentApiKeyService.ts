@@ -112,6 +112,22 @@ export class AgentApiKeyService {
     }
   }
 
+  /**
+   * Whether this key, as stored right now, still belongs to this user, would still pass `validateKey` (active, unexpired, a live
+   * evaluation) and holds the scope. For a last-moment check before something that cannot be taken back. A strongly consistent read; a
+   * read failure throws.
+   */
+  async keyStillHoldsScope(keyId: string, userId: string, scope: string): Promise<boolean> {
+    const result = await dynamodb.get({ TableName: this.tableName, Key: { keyId }, ConsistentRead: true }).promise();
+    const key = result.Item as AgentApiKey | undefined;
+    if (!key || key.userId !== userId || key.status !== "active") return false;
+    if (key.expiresAt !== undefined && !(typeof key.expiresAt === "string" && Date.parse(key.expiresAt) > Date.now())) return false;
+    if (isEvaluationUser(userId)) {
+      try { await requireActiveEvaluation(userId); } catch { return false; }
+    }
+    return Array.isArray(key.scopes) && key.scopes.includes(scope);
+  }
+
   async getKeysByUserId(userId: string): Promise<AgentApiKey[]> {
     try {
       const result = await dynamodb
