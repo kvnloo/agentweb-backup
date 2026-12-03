@@ -66,6 +66,7 @@ import { isExternalLandingPageRecord } from "../services/externalLandingPageCata
 import { verifyLanderLiveMapping } from "../services/landerLiveMappingCheck";
 import { assertOwnedMetaPixel } from "../services/metaAccountCredentials";
 import { evaluateRequiredTestsGate } from "../services/publishGateVerifier";
+import { encodeRepoFilePath, isSafeRepoFilePath, REPO_FILE_PATH_RULE } from "../utils/repoFilePath";
 
 const router = Router();
 
@@ -1230,10 +1231,10 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       return res.status(400).json({ error: "Invalid branch name. Must be 'main' or 'draft/agentweb-preview'." });
     }
 
-    // Prevent path traversal attacks
-    if (file_path.includes('..') || file_path.startsWith('.github/') || file_path.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(file_path)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
+    const urlPath = encodeRepoFilePath(file_path);
 
     const repoName = repo.replace('.git', '');
     const { getGitHubOrgToken } = await import("../utils/secretsManager");
@@ -1257,7 +1258,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       try {
         const refParam = branch !== "main" ? `?ref=${branch}` : "";
         const fileRes = await axios.get<any>(
-          `${repoBase}/contents/${file_path}${refParam}`,
+          `${repoBase}/contents/${urlPath}${refParam}`,
           { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
         );
         return fileRes.data.sha;
@@ -1270,7 +1271,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
             await new Promise(r => setTimeout(r, 1000));
             try {
               const retryRes = await axios.get<any>(
-                `${repoBase}/contents/${file_path}?ref=${branch}`,
+                `${repoBase}/contents/${urlPath}?ref=${branch}`,
                 { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
               );
               return retryRes.data.sha;
@@ -1295,7 +1296,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       if (branch !== "main") putBody.branch = branch;
 
       return axios.put<any>(
-        `${repoBase}/contents/${file_path}`,
+        `${repoBase}/contents/${urlPath}`,
         putBody,
         { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
       );
@@ -1472,8 +1473,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
       if (!filePath || typeof filePath !== "string") {
         return res.status(400).json({ error: "Each file requires a file_path" });
       }
-      if (filePath.includes("..") || filePath.startsWith(".github/") || filePath.startsWith(".github\\")) {
-        return res.status(400).json({ error: `Invalid file path: ${filePath}` });
+      if (!isSafeRepoFilePath(filePath)) {
+        return res.status(400).json({ error: `Invalid file path: ${filePath}. ${REPO_FILE_PATH_RULE}` });
       }
       if (!f.deleted && (f.content === undefined || f.content === null)) {
         return res.status(400).json({ error: `File ${filePath} requires content (or deleted: true)` });
@@ -1666,10 +1667,10 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
       return res.status(400).json({ error: "Invalid branch name" });
     }
 
-    // Prevent path traversal attacks
-    if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(filePath)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
+    const urlPath = encodeRepoFilePath(filePath);
 
     const repoMatch = page.githubRepoUrl.match(/github\.com\/([^\/]+)\/([^\/]+)/);
     if (!repoMatch) return res.status(400).json({ error: "Invalid GitHub repo URL" });
@@ -1683,7 +1684,7 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
     let fileRes;
     try {
       fileRes = await axios.get<any>(
-        `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}${refParam}`,
+        `https://api.github.com/repos/${owner}/${repoName}/contents/${urlPath}${refParam}`,
         { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" } }
       );
     } catch (refErr: any) {
@@ -1692,7 +1693,7 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
         if (branch !== "main") {
           try {
             fileRes = await axios.get<any>(
-              `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}`,
+              `https://api.github.com/repos/${owner}/${repoName}/contents/${urlPath}`,
               { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" } }
             );
           } catch (mainErr: any) {
@@ -1739,9 +1740,6 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
 
     const [, owner, repo] = repoMatch;
     const repoName = repo.replace('.git', '');
-    const { getGitHubOrgToken } = await import("../utils/secretsManager");
-    const { token } = await getGitHubOrgToken();
-
     const branch = (req.query.branch as string) || "main";
     if (!validateBranchName(branch)) {
       return res.status(400).json({ error: "Invalid branch name" });
@@ -1750,11 +1748,15 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
     const params: Record<string, string> = { per_page: "20", sha: branch };
     const filePath = req.query.path as string | undefined;
     if (filePath) {
-      if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
+      // Sent as a query parameter, not as part of the URL path: a ".." part or the workflow folder is refused, "[...slug]" is a folder name.
+      if (typeof filePath !== 'string' || filePath.split(/[\\/]/).includes('..') || /^\.github[\\/]/i.test(filePath)) {
         return res.status(400).json({ error: "Invalid file path" });
       }
       params.path = filePath;
     }
+
+    const { getGitHubOrgToken } = await import("../utils/secretsManager");
+    const { token } = await getGitHubOrgToken();
 
     let commitsRes;
     try {
@@ -1817,8 +1819,8 @@ router.get("/generated/:id/file-at-commit", async (req, res: Response) => {
     if (!filePath) return res.status(400).json({ error: "path query parameter is required" });
     if (!ref) return res.status(400).json({ error: "ref query parameter is required" });
 
-    if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(filePath)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
 
     // Validate ref is a hex SHA prefix (7-40 chars) to prevent injection
@@ -1835,7 +1837,7 @@ router.get("/generated/:id/file-at-commit", async (req, res: Response) => {
     const { token } = await getGitHubOrgToken();
 
     const fileRes = await axios.get<any>(
-      `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}?ref=${ref}`,
+      `https://api.github.com/repos/${owner}/${repoName}/contents/${encodeRepoFilePath(filePath)}?ref=${ref}`,
       { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" }, timeout: 30_000 }
     );
 
