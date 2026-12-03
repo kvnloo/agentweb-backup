@@ -20,13 +20,13 @@ export function generateMetaOAuthState(userId: string, extra: Record<string, any
  * own "link expired" page rather than the AgentWeb portal. Routing only: every consumer that acts on
  * the state (portal /finalize, Zoma completeMetaConnect) still runs the full jwt.verify with expiry
  * and rejects it. Expired portal states, and unsigned or tampered ones, return null and route as
- * they always have.
+ * they always have. Only a connect state (it carries `nonce`) is read, so a login token never is (ENG-2840).
  */
 export function readMetaStateRoute(state: unknown): { flow?: MetaFlowType; zoma?: string } | null {
   if (typeof state !== 'string' || !state) return null;
   try {
     const claims = jwt.verify(state, getJwtSecret(), { ignoreExpiration: true });
-    if (typeof claims !== 'object' || !claims) return null;
+    if (typeof claims !== 'object' || !claims || !('nonce' in claims)) return null;
     const { flow, zoma, exp } = claims as { flow?: unknown; zoma?: unknown; exp?: number };
     const isZoma = typeof zoma === 'string' && !!zoma;
     if (!isZoma && typeof exp === 'number' && exp <= Math.floor(Date.now() / 1000)) return null;

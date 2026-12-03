@@ -106,6 +106,8 @@ describe('state security is unchanged (ENG-3234)', () => {
   it('readMetaStateRoute exposes only routing claims, never userId', () => {
     expect(readMetaStateRoute(expired({ flow: 'marketing', zoma: 'mcp' }))).toEqual({ flow: 'marketing', zoma: 'mcp' });
     expect(readMetaStateRoute('not-a-jwt')).toBeNull();
+    // A login token (no nonce) is never read, even one that names Zoma.
+    expect(readMetaStateRoute(jwt.sign({ userId: 'u1', zoma: 'mcp' }, SECRET, { expiresIn: '10m' }))).toBeNull();
     expect(readMetaStateRoute(undefined)).toBeNull();
   });
 });
