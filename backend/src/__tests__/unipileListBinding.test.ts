@@ -1,0 +1,332 @@
+/**
+ * ENG-2840: the LinkedIn account assigned to a CRM list is judged each time it is used. The list
+ * can change hands (member removal) with the assignment still stored on it. The real routers,
+ * Emma lead tools, connection cron and Unipile SDK run unchanged; only storage and outgoing HTTP
+ * are replaced (see fixtures/unipileHarness).
+ */
+import express from 'express';
+import request from 'supertest';
+
+jest.mock('../server', () => ({ io: { to: () => ({ emit: () => undefined }), emit: () => undefined }, app: {} }));
+jest.mock('../controllers/templates', () => ({
+  createTemplate: jest.fn(), getTemplates: jest.fn(), getTemplate: jest.fn(),
+  updateTemplate: jest.fn(), deleteTemplate: jest.fn(), publishTemplate: jest.fn(),
+}));
+jest.mock('../services/db', () => require('./fixtures/unipileHarness').dbModule());
+jest.mock('../services/settingsService', () => require('./fixtures/unipileHarness').settingsModule());
+jest.mock('../services/unipileConnectionsDb', () => require('./fixtures/unipileHarness').connectionsDbModule());
+jest.mock('../services/unipileSentInvitationsDb', () => require('./fixtures/unipileHarness').sentInvitationsDbModule());
+jest.mock('../services/emailEventsDb', () => require('./fixtures/unipileHarness').emailEventsDbModule());
+jest.mock('../services/linkedInConnectionHealth', () => require('./fixtures/unipileHarness').connectionHealthModule());
+jest.mock('../services/serverSignalEmitter', () => ({ emitAppSignal: async () => undefined }));
+jest.mock('../services/leadListAlertService', () => ({
+  leadListAlertService: { notifyLinkedInConnectionAccepted: jest.fn() },
+}));
+// The removal route also moves other kinds of work; only the CRM transfer is exercised here.
+jest.mock('../routes/org', () => ({
+  billingRootMayDepart: async () => ({ ok: true }),
+  reassignBillingRootOnDeparture: async () => true,
+}));
+jest.mock('../utils/secretsManager', () =>
+  require('./fixtures/unipileHarness').secretsModule(jest.requireActual('../utils/secretsManager')));
+jest.mock('../middleware/auth', () =>
+  require('./fixtures/unipileHarness').authModule(jest.requireActual('../middleware/auth')));
+
+import crmRouter from '../routes/crm';
+import orgMemberRemovalRouter from '../routes/orgMemberRemoval';
+import { authenticateToken } from '../middleware/auth';
+import { getLeadConversationStatuses, getLeadDetails, getLeadsNeedingFollowup } from '../emma/impl/leads';
+import { notifyNewConnections } from '../cron/linkedInConnectionSyncCron';
+import { leadListAlertService } from '../services/leadListAlertService';
+import { OWNED_FEATURES } from '../services/orgShareService';
+import {
+  MINUTE, accountsOf, addUser, provider, providerAccount, requestsNaming, resetWorld, setSitePool, store, unipileRow,
+} from './fixtures/unipileHarness';
+
+const app = express();
+app.use(express.json());
+app.use('/api/crm', authenticateToken, crmRouter);
+app.use('/api/orgs/me/members', authenticateToken, orgMemberRemovalRouter);
+
+const OLD = 90 * 24 * 60 * MINUTE;
+const PROSPECT = 'https://www.linkedin.com/in/prospect';
+const alerts = leadListAlertService.notifyLinkedInConnectionAccepted as jest.Mock;
+
+const as = (userId: string) => ({
+  get: (path: string) => request(app).get(path).set('x-test-user', userId),
+  post: (path: string, body: object = {}) => request(app).post(path).set('x-test-user', userId).send(body),
+  put: (path: string, body: object) => request(app).put(path).set('x-test-user', userId).send(body),
+});
+
+function addList(listId: string, userId: string, linkedInAccountId: string | null): void {
+  store.lists.set(listId, { listId, userId, name: listId, linkedInAccountId });
+  store.leads.set(`${listId}/lead-1`, { listId, leadId: 'lead-1', linkedin: PROSPECT, messageDraft: { content: 'kept' } });
+}
+
+function connect(accountId: string): void {
+  store.connections.push({ accountId, publicProfileUrl: `${PROSPECT}/`, connectedAt: Date.parse('2026-11-01T00:00:00Z') });
+}
+
+const syncMessages = (userId: string, listId: string) =>
+  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/sync-linkedin-messages`);
+const syncConnection = (userId: string, listId: string) =>
+  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/sync-linkedin-connection`);
+const assign = (userId: string, listId: string, linkedInAccountId: string) =>
+  as(userId).put(`/api/crm/lists/${listId}`, { linkedInAccountId });
+const listCheck = (userId: string, listId: string) =>
+  as(userId).post(`/api/crm/lists/${listId}/check-linkedin-connections`, { urls: [PROSPECT] });
+const crossListCheck = (userId: string, listId?: string) =>
+  as(userId).post('/api/crm/check-linkedin-connections', { urls: [PROSPECT], ...(listId ? { listId } : {}) });
+const invite = (userId: string, listId: string) =>
+  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/send-linkedin-invite`);
+const invitesSent = () => provider.requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/users/invite');
+const senderOf = (r: { body: any }) => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body));
+const readsBy = (accountId: string) => provider.requests.filter((r) => r.query.get('account_id') === accountId);
+
+/** The removal an org owner or admin performs in the portal, handing the member's lists to themselves. */
+const removeMember = (callerId: string, targetId: string, crm: 'transfer' | 'leave' = 'transfer') =>
+  as(callerId).post(`/api/orgs/me/members/${targetId}/remove`, {
+    confirm: true,
+    decisions: Object.fromEntries(OWNED_FEATURES.map((f) => [f, f === 'crm' ? crm : 'leave'])),
+  });
+
+beforeAll(() => { process.env.LINKEDIN_CONNECTION_NOTIFY = 'true'; });
+afterAll(() => { delete process.env.LINKEDIN_CONNECTION_NOTIFY; });
+
+beforeEach(() => {
+  resetWorld();
+  alerts.mockClear();
+  store.orgs.set('org-1', { orgId: 'org-1', ownerUserId: 'olivia', shareSettings: { crm: { enabled: true, editors: ['erin'] } } });
+  const member = (userId: string, orgRole: string, rows: Array<Record<string, any>>) => addUser(userId, rows, { orgId: 'org-1', orgRole });
+  member('olivia', 'owner', [unipileRow('olivia-acc')]);
+  member('ada', 'admin', [unipileRow('ada-acc')]);
+  member('dave', 'member', [unipileRow('dave-private'), unipileRow('dave-shared', { sharedWithOrg: true })]);
+  member('erin', 'member', [unipileRow('erin-acc')]);
+  member('carol', 'member', [unipileRow('carol-acc')]);
+  member('bob', 'member', [unipileRow('bob-shared', { sharedWithOrg: true })]);
+  member('lena', 'member', [unipileRow('lena-stored', { config: { unipile_account_id: 'lena-provider' } })]);
+  addUser('victim', [unipileRow('victim-acc')]);
+  for (const id of ['olivia-acc', 'ada-acc', 'dave-private', 'dave-shared', 'erin-acc', 'carol-acc', 'bob-shared', 'lena-provider', 'victim-acc', 'pool-acc']) {
+    provider.accounts.set(id, providerAccount(id, OLD));
+  }
+  setSitePool([{ account_id: 'pool-acc' }]);
+  provider.messages.push({ id: 'm1', provider_id: 'm1', is_sender: 1, text: 'a private note', timestamp: '2026-11-02T00:00:00Z' });
+  addList('dave-list', 'dave', 'dave-private');
+  addList('dave-shared-list', 'dave', 'dave-shared');
+  addList('carol-list', 'carol', null);
+  connect('dave-private');
+  connect('dave-shared');
+});
+
+describe("a list handed on when its owner is removed from the org", () => {
+  beforeEach(async () => {
+    const removed = await removeMember('ada', 'dave');
+    expect(removed.status).toBe(200);
+    expect(removed.body.summary.crm).toEqual({ updated: 2, deleted: 0, errors: [] });
+    expect(store.lists.get('dave-list')).toEqual(expect.objectContaining({ userId: 'ada', linkedInAccountId: 'dave-private' }));
+    expect(store.users.get('dave')!.orgId).toBeUndefined();
+  });
+
+  it.each([['dave-list', 'dave-private'], ['dave-shared-list', 'dave-shared']])(
+    "message sync on %s reads nothing through the departed member's account", async (listId, departed) => {
+      const res = await syncMessages('ada', listId);
+
+      expect(res.body).toEqual(expect.objectContaining({ synced: 0, connected: false }));
+      expect(readsBy(departed)).toEqual([]);
+      expect(store.emailEvents).toEqual([]);
+    });
+
+  it("message sync uses the new owner's own account", async () => {
+    connect('ada-acc');
+
+    const res = await syncMessages('ada', 'dave-list');
+
+    expect(res.body).toEqual(expect.objectContaining({ synced: 1, connected: true }));
+    expect(readsBy('ada-acc').length).toBeGreaterThan(0);
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it('connection sync is refused until an account is assigned again', async () => {
+    const res = await syncConnection('ada', 'dave-list');
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/no longer available/);
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it("the connection check falls back to the caller's own account", async () => {
+    const res = await listCheck('ada', 'dave-list');
+
+    expect(res.body).toEqual({ connected: [], invited: [], accountId: 'ada-acc', accountSource: 'user' });
+  });
+
+  it.each([['naming the list', 'dave-list'], ['across lists', undefined]])(
+    'the inbox check %s reports nothing from the departed account', async (_label, listId) => {
+      const res = await crossListCheck('ada', listId as string | undefined);
+
+      expect(res.body).toEqual({ connected: [], invited: [] });
+    });
+
+  it('the connected-only lead filter matches nobody', async () => {
+    const res = await as('ada').get('/api/crm/lists/dave-list/leads?linkedInConnected=true');
+
+    expect(res.status).toBe(200);
+    expect(res.body.leads).toEqual([]);
+  });
+
+  it("an invitation goes out from the sender's own account", async () => {
+    const res = await invite('ada', 'dave-list');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('ada-acc')]);
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it("Emma's lead details do not report the departed account's connection", async () => {
+    const result = await getLeadDetails('dave-list', 'lead-1', 'ada');
+
+    expect(result.success).toBe(true);
+    expect(result.lead.linkedInConnectionStatus).toEqual({ isConnected: false });
+  });
+
+  it("Emma's follow-up list does not draw on the departed account", async () => {
+    const result = await getLeadsNeedingFollowup('dave-list', 'ada', {});
+
+    expect(result.success).toBe(true);
+    expect(result.leads).toEqual([]);
+  });
+
+  it("Emma's lead statuses report the assignment as unavailable", async () => {
+    const result = await getLeadConversationStatuses('dave-list', 'ada', {});
+
+    expect(result.linkedInAccountAssigned).toBe(false);
+    expect(result.note).toMatch(/no longer available/);
+    expect(result.leads.map((l: any) => l.connectionState)).toEqual(['unknown']);
+  });
+
+  it('no acceptance alert is raised from the departed account', async () => {
+    await notifyNewConnections([{ accountId: 'dave-private', publicProfileUrl: `${PROSPECT}/` } as any]);
+
+    expect(alerts).not.toHaveBeenCalled();
+  });
+});
+
+describe('assignments that nobody may stand behind any more', () => {
+  const lapsed: Array<[string, string, () => void]> = [
+    ['an account its holder removed', 'carol-acc', () => { store.users.get('carol')!.connected_accounts = []; }],
+    ['an editor who is no longer an editor and does not share it', 'erin-acc', () => { store.orgs.get('org-1')!.shareSettings.crm.editors = []; }],
+    ['a site-wide account nobody in the org holds', 'pool-acc', () => undefined],
+    ['an account of somebody outside the org', 'victim-acc', () => undefined],
+  ];
+
+  it.each(lapsed)('does not read through %s', async (_label, accountId, arrange) => {
+    arrange();
+    addList('olivia-list', 'olivia', accountId);
+    connect(accountId);
+    accountsOf('olivia').length = 0;
+
+    const sync = await syncConnection('olivia', 'olivia-list');
+    const check = await listCheck('olivia', 'olivia-list');
+
+    expect(sync.status).toBe(400);
+    expect(check.body.connected).toEqual([]);
+    expect(requestsNaming(accountId)).toEqual([]);
+  });
+});
+
+describe('assignments that still hold', () => {
+  const readsThrough = async (userId: string, listId: string, accountId: string) => {
+    connect(accountId);
+    const res = await syncMessages(userId, listId);
+
+    expect(res.body).toEqual(expect.objectContaining({ synced: 1, connected: true }));
+    expect(readsBy(accountId).length).toBeGreaterThan(0);
+  };
+
+  it("the owner's own account", async () => {
+    await readsThrough('dave', 'dave-list', 'dave-private');
+  });
+
+  it("the owner's private account, used by a listed editor", async () => {
+    await readsThrough('erin', 'dave-list', 'dave-private');
+  });
+
+  it.each([['erin', 'erin-acc', 'a listed editor'], ['olivia', 'olivia-acc', 'the org owner'], ['ada', 'ada-acc', 'an org admin']])(
+    "%s's own account assigned to a teammate's list (%s, %s)", async (assigner, accountId) => {
+      expect((await assign(assigner, 'carol-list', accountId)).status).toBe(200);
+
+      await readsThrough('carol', 'carol-list', accountId);
+    });
+
+  it('an account a teammate shares with the org', async () => {
+    addList('carol-borrowed', 'carol', 'bob-shared');
+
+    await readsThrough('carol', 'carol-borrowed', 'bob-shared');
+  });
+
+  it('a legacy row assigned by its provider id', async () => {
+    addList('lena-list', 'lena', null);
+    expect((await assign('lena', 'lena-list', 'lena-provider')).status).toBe(200);
+
+    await readsThrough('lena', 'lena-list', 'lena-provider');
+  });
+
+  it('an account on a list its departed owner kept', async () => {
+    expect((await removeMember('ada', 'dave', 'leave')).status).toBe(200);
+
+    await readsThrough('dave', 'dave-list', 'dave-private');
+  });
+
+  it('an account held by a person who is in no org', async () => {
+    addList('victim-list', 'victim', 'victim-acc');
+
+    await readsThrough('victim', 'victim-list', 'victim-acc');
+  });
+
+  it("an invitation by a listed editor from the owner's assigned account", async () => {
+    const res = await invite('erin', 'dave-list');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('dave-private')]);
+  });
+
+  it('the connection check and the connected-only filter', async () => {
+    const check = await listCheck('carol', 'dave-list');
+    const filtered = await as('dave').get('/api/crm/lists/dave-list/leads?linkedInConnected=true');
+    const inbox = await crossListCheck('dave');
+
+    expect(check.body).toEqual(expect.objectContaining({ accountId: 'dave-private', accountSource: 'list' }));
+    expect(check.body.connected).toHaveLength(1);
+    expect(filtered.body.leads).toHaveLength(1);
+    expect(inbox.body.connected).toHaveLength(1);
+  });
+
+  it('the inbox check passes over a lapsed assignment to a working one', async () => {
+    addList('olivia-stale', 'olivia', 'pool-acc');
+    addList('olivia-live', 'olivia', 'olivia-acc');
+    connect('olivia-acc');
+
+    const res = await crossListCheck('olivia');
+
+    expect(res.body.connected).toHaveLength(1);
+  });
+
+  it("Emma's lead tools", async () => {
+    const details = await getLeadDetails('dave-list', 'lead-1', 'dave');
+    const followUps = await getLeadsNeedingFollowup('dave-list', 'dave', {});
+    const statuses = await getLeadConversationStatuses('dave-list', 'dave', {});
+
+    expect(details.lead.linkedInConnectionStatus.isConnected).toBe(true);
+    expect(followUps.leads).toHaveLength(1);
+    expect(statuses.linkedInAccountAssigned).toBe(true);
+  });
+
+  it('the acceptance alert', async () => {
+    store.lists.delete('dave-shared-list');
+    store.leads.delete('dave-shared-list/lead-1');
+
+    await notifyNewConnections([{ accountId: 'dave-private', publicProfileUrl: `${PROSPECT}/` } as any]);
+
+    expect(alerts).toHaveBeenCalledTimes(1);
+  });
+});

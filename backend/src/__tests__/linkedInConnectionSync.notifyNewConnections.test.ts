@@ -51,6 +51,13 @@ jest.mock('../services/db', () => ({
     setLeadFields: jest.fn().mockResolvedValue(undefined),
     getLeadEngagements: jest.fn().mockResolvedValue({ engagements: [] }),
   },
+  // ENG-2840: the list owner holds the account assigned to the list.
+  userDb: {
+    getUserById: jest.fn().mockResolvedValue({
+      userId: 'user-1',
+      connected_accounts: [{ platform: 'unipile', account_id: 'account-1', config: {} }],
+    }),
+  },
 }));
 
 jest.mock('../services/settingsService', () => ({

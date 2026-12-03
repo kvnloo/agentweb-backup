@@ -184,6 +184,10 @@ export function dbModule() {
       getUserById: getUser,
       getUserByIdConsistent: getUser,
       getUserByEmail: async (email: string) => clone([...store.users.values()].find((u) => u.email === email)),
+      clearOrgMembership: async (userId: string) => {
+        const user = store.users.get(userId);
+        if (user) { delete user.orgId; delete user.orgRole; }
+      },
       getAllUsers: async () => clone([...store.users.values()]),
       updateUser: async (userId: string, updates: Row) => {
         const user = store.users.get(userId);
@@ -195,6 +199,8 @@ export function dbModule() {
     orgDb: {
       getOrgById: async (orgId: string) => clone(store.orgs.get(orgId)),
       getOrgMembers: async (orgId: string) => clone([...store.users.values()].filter((u) => u.orgId === orgId)),
+      pruneEditorListsForUser: async () => undefined,
+      claimOwnerChange: async () => true,
     },
     crmDb: {
       getLeadListById: async (listId: string) => clone(store.lists.get(listId)) ?? null,
@@ -206,6 +212,26 @@ export function dbModule() {
         store.engagements.push({ listId, eventType: engagement.eventType });
       },
       updateLeadLinkedInSyncAt: async (listId: string, leadId: string) => { store.syncStamps.push({ listId, leadId }); },
+      updateLeadList: async (listId: string, updates: Row) => {
+        const list = store.lists.get(listId);
+        if (list) Object.assign(list, clone(updates));
+        return clone(list);
+      },
+      transferLeadListOwner: async (listId: string, newUserId: string) => {
+        const list = store.lists.get(listId);
+        if (list) list.userId = newUserId;
+      },
+      canOrgMemberAccessList: async (userId: string, list: Row) => {
+        const orgId = store.users.get(userId)?.orgId;
+        return list.userId === userId || (!!orgId && orgId === store.users.get(list.userId)?.orgId);
+      },
+      getLeadsByListId: async (listId: string) =>
+        ({ items: clone([...store.leads.values()].filter((l) => l.listId === listId)), lastEvaluatedKey: undefined }),
+      findLeadsByLinkedin: async (url: string) => clone([...store.leads.values()].filter((l) => l.linkedin === url)),
+      getLeadEngagements: async () => ({ engagements: [] }),
+      getLeadEngagementCount: async () => ({ total: 0, last7Days: 0, totalAllMessages: 0 }),
+      setLeadFields: async () => undefined,
+      updateLead: async () => undefined,
       getEnrichmentCacheItem: async (id: string, sk: string) => clone(store.cache.get(`${id}/${sk}`)) ?? null,
       putEnrichmentCacheItem: async (row: Row) => { store.cache.set(`${row.canonicalId}/${row.fieldGroup}`, clone(row)); },
     },
@@ -238,7 +264,10 @@ export function connectionsDbModule() {
     getConnectionByProfileUrlAndAccount: async (url: string, accountId: string) => find(url, accountId),
     getAllConnectionsByAccount: async (accountId: string) => store.connections.filter((c) => c.accountId === accountId),
     upsertConnections: async () => undefined,
-    normalizeLinkedInUrl: (url: string) => url,
+    getLatestConnectedAt: async () => null,
+    getFullSyncCompletedAt: async () => null,
+    markFullSyncCompleted: async () => undefined,
+    normalizeLinkedInUrl: jest.requireActual('../../utils/linkedInUrl').normalizeLinkedInUrl,
   };
 }
 
@@ -256,6 +285,7 @@ export function emailEventsDbModule() {
   return {
     emailEventsDb: {
       addLinkedInMessageEvent: async (event: Row) => { store.emailEvents.push(event); },
+      getEventsByEmailDomain: async (emailDomain: string) => clone(store.emailEvents.filter((e) => e.emailDomain === emailDomain)),
     },
   };
 }
