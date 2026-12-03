@@ -137,8 +137,29 @@ Send that key as `Authorization: Bearer aw_YOUR_KEY` on requests to `https://api
 
 **Session Behavior:**
 - Sessions auto-expire after 1 hour of inactivity
+- A session belongs to the API key (or OAuth sign-in) that opened it; with another credential, start a new session (the old id answers 404, which MCP clients handle by reinitializing)
 - All tools are available immediately (no skill installation required)
 - Tool execution is synchronous except for browser automation tasks
+
+### Publishing Directly (opt-in scope)
+
+`emma_publish_social_post` and `emma_publish_blog_post` with `publish: true`, `publish_landing_page_changes` and `enable_session_tracking` put something live that cannot be taken back. Over MCP they need an API key that holds the `content:publish` scope. Default keys do not have it, a signed-in OAuth client cannot publish, and someone acting through delegated access cannot grant it. Previews (without `publish: true`) need no scope.
+
+```http
+POST https://api.agentweb.pro/api/v1/agent/api-keys
+Authorization: Bearer JWT_TOKEN
+Content-Type: application/json
+
+{
+  "keyName": "Publishing agent",
+  "scopes": ["tools:read", "tools:execute", "content:publish"]
+}
+```
+
+- An account may publish 10 times an hour this way, all of its keys together.
+- The same call (same tool and arguments) is refused for 10 minutes after it was started, unless it is known that nothing went out.
+- If an answer says a publish may still be going out, check the account or page before sending anything again.
+- `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
 
 ---
 

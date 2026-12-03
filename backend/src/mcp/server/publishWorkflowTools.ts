@@ -10,7 +10,7 @@ const failed = (error: string, extra: object = {}) => jsonResult({ status: 'fail
 const select = (args: any, keys: string[]) => Object.fromEntries(keys.filter(key => args?.[key] !== undefined).map(key => [key, args[key]]));
 const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
   + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
-const publishProperty = { type: 'boolean', default: false, description: 'Set true only after approval to publish. Otherwise returns a draft preview without posting.' };
+const publishProperty = { type: 'boolean', default: false, description: 'Set true only after approval to publish. Otherwise returns a draft preview without posting. Publishing needs an API key with the content:publish scope; a preview does not.' };
 
 function liveUrl(value: any): string | null {
   for (const candidate of [value?.post_url, value?.url, value?.data?.postUrl, value?.data?.url]) {
