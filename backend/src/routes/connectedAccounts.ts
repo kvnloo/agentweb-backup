@@ -7,7 +7,7 @@ import { refreshCalendlyAccessToken } from './calendlyAuth';
 import { registerProcessor, updateJobPayload } from '../services/asyncJobQueue';
 import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCalendlyWebhookCleanup, getOrphanedCalendlyWebhook, recordOrphanedCalendlyWebhook } from '../services/calendlyWebhookCleanupQueue';
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
-import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+import { describeMetaAdsCapability, META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { FathomApiService } from '../services/fathomApiService';
 import { getAllowedConnectedAccounts } from '../services/subscriptionService';
@@ -356,7 +356,12 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // multi-day zero-data reporting outage go unnoticed (ENG-1158) — surface it
         // as needing reconnection so the row shows the Reconnect action.
         status = 'disconnected';
-        expiryMessage = 'Reconnect required — Meta Ads permission not granted';
+        // ENG-3241: when the ad account itself refuses this person, reconnecting the
+        // same login changes nothing, so the row must not tell them it will. Keyed on
+        // the warning so the label can never disagree with the reason shown with it.
+        expiryMessage = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE
+          ? 'Ad account access needed — ask an admin to add you in Meta Business Settings'
+          : 'Reconnect required — Meta Ads permission not granted';
       } else if (
         adsCapability.can_create_ads === false &&
         ((acc.config as any).refresh_token || getTokenStatus(acc.config.token_expires_at) !== 'expired')
