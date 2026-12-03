@@ -16,7 +16,8 @@ import { ZOMA_MCP_SETUP } from '../mcp/zomaSetupLinks';
 describe('metaToolkitCreatives default connectLink (ENG-3234)', () => {
   it('builds the marketing connect URL with the Zoma MCP state claim', async () => {
     await expect(defaultDeps.connectLink!('user-1')).resolves.toBe('https://facebook.test/dialog');
-    expect(buildMetaConnectUrl).toHaveBeenCalledWith('user-1', 'marketing', { zoma: ZOMA_MCP_SETUP });
+    // ENG-2840: every MCP connect state also names the platform it is for; only that platform's callback accepts it.
+    expect(buildMetaConnectUrl).toHaveBeenCalledWith('user-1', 'marketing', { zoma: ZOMA_MCP_SETUP, zomaPlatform: 'meta' });
   });
 
   it('never builds a claim-less (portal-callback) link', async () => {

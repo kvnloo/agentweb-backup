@@ -141,7 +141,7 @@ export const defaultDeps: MetaToolkitCreativeDeps = {
     (await ams()).manageMetaAdsAdCreatives(userId, 'GET', accountId, { creative_id: creativeId }),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages, not the portal.
   connectLink: async (userId) =>
-    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', { zoma: (await import('./zomaSetupLinks')).ZOMA_MCP_SETUP }),
+    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   now: () => Date.now(),
   videoWaitMs: 90_000,
