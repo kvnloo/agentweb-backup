@@ -124,6 +124,39 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     expect(account.expiry_message).toMatch(/ads/i);
   });
 
+  it('ENG-3241: an ad-account access refusal does not tell the owner that reconnecting fixes it', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ granted_scopes: [], ads_scope_revoked_at: '2026-08-14T20:13:02.400Z', ads_scope_tier: 'asset' }),
+    ]);
+
+    const account = await listAccounts();
+
+    // Still disconnected, so the row keeps its action (a login that has access can be connected).
+    expect(account.status).toBe('disconnected');
+    expect(account.expiry_message).toBe('Ad account access needed — ask an admin to add you in Meta Business Settings');
+    expect(account.capability_warning).toContain('Reconnecting will not fix this');
+  });
+
+  it('ENG-3241: an app-permission refusal still asks for a reconnect', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ granted_scopes: [], ads_scope_revoked_at: '2026-08-14T20:13:02.400Z', ads_scope_tier: 'oauth' }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+  });
+
+  it('ENG-3241: declined permissions outrank a recorded asset tier', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ ads_scope_tier: 'asset', declined_required_permissions: ['ads_read'] }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+  });
+
   it('carries the actionable reason so the UI can explain what to approve', async () => {
     (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
       metaAdAccount({ granted_scopes: ['pages_show_list'] }),
