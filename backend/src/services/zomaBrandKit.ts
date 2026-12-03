@@ -129,7 +129,7 @@ export const ZOMA_PAGE_CSS =
   `main{width:100%;max-width:31rem;background:${C.card};border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:2.25rem 2rem;text-align:center;box-shadow:0 30px 90px rgba(0,0,0,.45)}` +
   `.brand{display:flex;align-items:center;justify-content:center;gap:.9rem;margin:0 0 1.5rem}` +
   `.brand span{margin-right:-.36em;color:${C.fg};font-family:${ZOMA_DISPLAY_FONT};font-size:1.55rem;font-weight:500;letter-spacing:.36em;line-height:1;text-transform:uppercase}` +
-  `h1{margin:0 0 .6rem;font-family:${ZOMA_DISPLAY_FONT};font-size:1.65rem;font-weight:500;line-height:1.2;letter-spacing:-.025em;text-wrap:balance}` +
+  `h1{margin:0 0 .6rem;font-family:${ZOMA_DISPLAY_FONT};font-size:1.35rem;font-weight:500;line-height:1.25;letter-spacing:-.02em;text-wrap:balance}` +
   `p{margin:.6rem 0;color:${C.fgSoft}}strong{color:${C.fg}}small{color:${C.fgFaint}}a{color:${C.sandLight};overflow-wrap:anywhere}` +
   `ol{margin:1rem 0;padding-left:1.25rem;color:${C.fgSoft};text-align:left}li{margin:.45rem 0}li::marker{color:${C.sand}}` +
   `form{margin:1.2rem 0 0}form p{margin:1rem 0 0}form button:not(.choice){width:100%}` +
