@@ -2,8 +2,7 @@ import { enforceEvaluationTool } from '../../services/evaluationPolicy';
 import { currentRunFunding, resolveRunFunding, withRunFunding } from '../../services/funding/runFunding';
 import { isAnonymousUserId, buildAnonymousToolRefusal } from '../anonymousToolAccess';
 import { refuseUnauthorizedScheduledPublish, attachPublishRevalidation } from '../../utils/scheduledPublishConsentGuard';
-import { isPublishCall } from '../../utils/schedulePublishAuthorization';
-import { admitOutsidePublish } from './externalPublishGate';
+import { admitOutsidePublish, liveAction } from './externalPublishGate';
 
 export interface McpToolHandler {
   name: string;
@@ -194,10 +193,11 @@ export class McpToolRegistry {
       return buildAnonymousToolRefusal(name);
     }
 
-    // ENG-2840: an outside agent publishing directly has its own gate (key scope, limits, audit line). It is not a scheduled run, and the
-    // id on its context names the MCP connection, not a chat session the check below could read. Throws when the call may not publish.
-    const outside = context?.externalMcp === true && isPublishCall(name, args)
-      ? admitOutsidePublish(name, args, context, Object.keys(handler.definition?.inputSchema?.properties ?? {}))
+    // ENG-2840: an outside agent publishing directly, or rolling a publish back, has its own gate (key scope, limits, audit line). It is not a
+    // scheduled run, and the id on its context names the MCP connection, not a chat session the check below could read. Throws when the call
+    // may not run.
+    const outside = context?.externalMcp === true && liveAction(name, args)
+      ? admitOutsidePublish(name, args, context, handler.definition?.inputSchema?.properties ?? {})
       : null;
 
     let publishContext: any;

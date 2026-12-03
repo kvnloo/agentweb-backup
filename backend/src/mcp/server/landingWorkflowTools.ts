@@ -24,6 +24,7 @@
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
+import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 
 /** The reusable staging branch preview deployments build from. */
 const PREVIEW_BRANCH = 'draft/agentweb-preview';
@@ -101,7 +102,8 @@ mcpToolRegistry.register({
       'Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. ' +
       'One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. ' +
       'Do NOT use this to create a new page — use emma_create_landing_page for that. ' +
-      'Pass revert_last_publish true (and nothing else) to undo the most recent publish.',
+      'Pass revert_last_publish true (and nothing else) to undo the most recent publish. ' +
+      'An outside agent needs an API key with the content:publish scope to publish or to undo a publish.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -127,6 +129,8 @@ mcpToolRegistry.register({
     const pageId = args?.page_id;
     const encodedPageId = encodeURIComponent(pageId);
     if (args?.revert_last_publish === true) {
+      const withdrawn = await publishWithdrawnMidFlight(context);
+      if (withdrawn) return jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error });
       const reverted: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/revert-publish`,
@@ -137,6 +141,7 @@ mcpToolRegistry.register({
     if (typeof args?.instructions !== 'string' || args.instructions.trim() === '') {
       return jsonResult({
         status: 'failed',
+        published: false,
         url: null,
         page_id: pageId ?? null,
         error: 'instructions is required unless revert_last_publish is true — nothing was revised.',
@@ -156,6 +161,8 @@ mcpToolRegistry.register({
     });
     const previewUrl = preview?.previewUrl ?? preview?.preview_url ?? null;
     if (args?.publish === true) {
+      const withdrawn = await publishWithdrawnMidFlight(context);
+      if (withdrawn) return jsonResult({ published: false, page_id: pageId, preview_url: previewUrl, error: withdrawn.error });
       const published: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/publish`,

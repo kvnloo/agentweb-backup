@@ -54,11 +54,12 @@ export const API_KEY_SCOPE_MEMORY_ORG = 'memory:org';
  */
 export const API_KEY_SCOPE_GTM_EMAIL = 'gtm:email';
 /**
- * Publishing directly over MCP (ENG-2840): a live social post or blog article, or a change pushed to a customer's live landing page. Opt-in
- * like the others, and for `aw_` keys only: it cannot be taken back, so the person who owns the account decides which keys may do it by
+ * Publishing directly over MCP (ENG-2840): a live social post or blog article, or a change to a customer's live landing page, including
+ * rolling a publish back. Opt-in like the others, and for `aw_` keys only: it acts in public, so the person who owns the account decides
+ * which keys may do it by
  * minting a scoped key. A signed-in OAuth client does not get it, and a delegated (admin-as-customer) session cannot grant it. It is asked
  * for per CALL, not per tool: a preview (`publish` not true) needs no scope. Enforced, with limits and an audit line, in
- * externalPublishGate.ts for every call `isPublishCall` classifies as publishing.
+ * externalPublishGate.ts for every call its `liveAction` names.
  *
  * It controls the publishing TOOLS, not every way an outside agent can cause a post: a key that may start an Emma agent run, or create a
  * schedule that requires a publish tool, publishes through Emma or the schedule with no scope and no cap (see agentExecutionTools.ts).

@@ -1,13 +1,17 @@
 /**
- * ENG-2840: publishing directly over MCP, by an outside agent holding a customer's API key. A publish cannot be taken back, so a call that
- * `isPublishCall` classifies as publishing, from an external caller, passes this gate or does not run (McpToolRegistry.execute):
+ * ENG-2840: publishing directly over MCP, by an outside agent holding a customer's API key. What goes live cannot be taken back unseen, so a
+ * call that `liveAction` classifies as publishing or rolling back, from an external caller, passes this gate or does not run
+ * (McpToolRegistry.execute):
  *
  *  - only an `aw_` key that holds `content:publish` (apiKeyScopes.ts). OAuth and every other external caller are refused;
- *  - an ACCOUNT may publish at most OUTSIDE_PUBLISH_HOURLY_LIMIT times in any rolling hour, all of its keys together, and the same call
- *    (same tool, same declared arguments) is refused for OUTSIDE_PUBLISH_COOLDOWN_MS, so an agent that retries does not post twice. This
- *    catches retries, not a caller who rewords a post: the hourly limit is what bounds that;
- *  - at the last moment before the write, the key is read again: one revoked while the tool was working publishes nothing;
- *  - every attempt and refusal writes one `[mcp_publish]` log line with ids only, never the content.
+ *  - an ACCOUNT may publish at most OUTSIDE_PUBLISH_HOURLY_LIMIT times in any rolling hour, all of its keys together, and the same publish
+ *    (same tool, same declared arguments) is refused while it runs and for OUTSIDE_PUBLISH_COOLDOWN_MS after, so an agent that retries does
+ *    not post twice. This catches retries, not a caller who rewords a post: the hourly limit is what bounds that;
+ *  - a rollback (undoing the last publish of a landing page) needs the same key but is not counted: it can only undo a publish, once, and a
+ *    used-up hour must not keep a bad page live;
+ *  - at the last moment before the write, the key is read again: by the tool, and again by the route that writes (the id of the key travels
+ *    in the signed self-call token), so one revoked while the work was under way changes nothing;
+ *  - each attempt that reaches this gate, and each refusal it makes, writes one `[mcp_publish]` log line with ids only, never the content.
  *
  * It replaces, for these callers only, the scheduled-run consent check (scheduledPublishConsentGuard.ts). That check identifies an
  * unattended run by its chat session; an external caller has none, and the id on its context names the MCP connection. The handler gets the
@@ -17,6 +21,8 @@
  * are exact there; if the backend scales out, each instance counts separately. A restart empties them.
  */
 import { createHash } from 'crypto';
+import { isPublishCall } from '../../utils/schedulePublishAuthorization';
+import { outsideKeyWithdrawn, KeyStillHoldsScope } from '../../utils/scheduledPublishConsentGuard';
 import { API_KEY_SCOPE_CONTENT_PUBLISH } from './apiKeyScopes';
 import { SelfCallTimeoutError } from './selfCallTimeoutError';
 
@@ -33,9 +39,23 @@ const MAX_TRACKED_ACCOUNTS = 1000;
  */
 const REFUSED_BEFORE_WRITING = new Set([400, 401, 403, 409, 422, 429]);
 
+export type LiveAction = 'publish' | 'rollback';
+
+/** What a call does to something live, when made from outside: publishes to it, rolls a publish back, or neither. */
+export function liveAction(tool: string, args: any): LiveAction | null {
+  if (tool === 'revert_landing_page_publish') return 'rollback';
+  if (tool === 'emma_edit_landing_page') {
+    if (args?.revert_last_publish === true) return 'rollback';
+    return args?.publish === true ? 'publish' : null;
+  }
+  return isPublishCall(tool, args) ? 'publish' : null;
+}
+
 interface Attempt {
   at: number;
   fingerprint: string;
+  /** The same publish is refused until then. Infinity while it is still running. */
+  blockedUntil: number;
 }
 
 export type Reservation =
@@ -45,12 +65,12 @@ export type Reservation =
 const minutes = (ms: number) => Math.max(1, Math.ceil(ms / 60_000));
 
 export class OutsidePublishLimiter {
-  /** Attempts of the last hour that count, oldest first, per account. */
+  /** Attempts that still count or still block a repeat, oldest first, per account. */
   private readonly accounts = new Map<string, Attempt[]>();
 
   constructor(private readonly clock: () => number = Date.now) {}
 
-  /** Start a publish: refuse it, or count it against the account's hour and remember it for the cooldown. */
+  /** Start a publish: refuse it, or count it against the account's hour and block a repeat of it. */
   reserve(account: string, fingerprint: string): Reservation {
     const now = this.clock();
     if (!this.accounts.has(account) && this.accounts.size >= MAX_TRACKED_ACCOUNTS) {
@@ -61,22 +81,28 @@ export class OutsidePublishLimiter {
       }
     }
     const attempts = this.recent(account, now);
-    const same = [...attempts].reverse().find((a) => a.fingerprint === fingerprint && now - a.at < OUTSIDE_PUBLISH_COOLDOWN_MS);
+    const same = [...attempts].reverse().find((a) => a.fingerprint === fingerprint && now < a.blockedUntil);
     if (same) {
-      return {
-        ok: false, reason: 'cooldown',
-        message: `An identical publish (same tool and arguments) was started from this account less than ${minutes(OUTSIDE_PUBLISH_COOLDOWN_MS)} minutes ago. Nothing was sent now. Check whether it already went out. To publish it again, wait about ${minutes(same.at + OUTSIDE_PUBLISH_COOLDOWN_MS - now)} minutes or change it.`,
-      };
+      const wait = same.blockedUntil === Infinity
+        ? 'is still running. Nothing was sent now. Check whether it went out before trying again.'
+        : `was already sent. Nothing was sent now. Check whether it went out. To publish it again, wait about ${minutes(same.blockedUntil - now)} minutes or change it.`;
+      return { ok: false, reason: 'cooldown', message: `An identical publish (same tool and arguments) from this account ${wait}` };
     }
-    if (attempts.length >= OUTSIDE_PUBLISH_HOURLY_LIMIT) {
+    const counted = attempts.filter((a) => now - a.at < OUTSIDE_PUBLISH_WINDOW_MS);
+    if (counted.length >= OUTSIDE_PUBLISH_HOURLY_LIMIT) {
       return {
         ok: false, reason: 'limit',
-        message: `This account has used, or has in progress, its ${OUTSIDE_PUBLISH_HOURLY_LIMIT} direct publishes from outside agents for the last hour (all of its API keys together). Nothing was published. Try again in about ${minutes(attempts[0].at + OUTSIDE_PUBLISH_WINDOW_MS - now)} minutes.`,
+        message: `This account has used, or has in progress, its ${OUTSIDE_PUBLISH_HOURLY_LIMIT} direct publishes from outside agents for the last hour (all of its API keys together). Nothing was published. Try again in about ${minutes(counted[0].at + OUTSIDE_PUBLISH_WINDOW_MS - now)} minutes.`,
       };
     }
-    const ticket: Attempt = { at: now, fingerprint };
+    const ticket: Attempt = { at: now, fingerprint, blockedUntil: Infinity };
     this.accounts.set(account, [...attempts, ticket]);
     return { ok: true, ticket };
+  }
+
+  /** The attempt ended and something went, or may have gone, out: it keeps counting, and a repeat is refused for `holdMs` from now. */
+  settle(ticket: Attempt, holdMs: number): void {
+    ticket.blockedUntil = this.clock() + holdMs;
   }
 
   /** Nothing went out: the attempt no longer counts, and the same call may be made again at once. */
@@ -90,11 +116,12 @@ export class OutsidePublishLimiter {
 
   /** Attempts counted against the account in the last hour. */
   used(account: string): number {
-    return this.recent(account, this.clock()).length;
+    const now = this.clock();
+    return this.recent(account, now).filter((a) => now - a.at < OUTSIDE_PUBLISH_WINDOW_MS).length;
   }
 
   private recent(account: string, now: number): Attempt[] {
-    const attempts = (this.accounts.get(account) ?? []).filter((a) => now - a.at < OUTSIDE_PUBLISH_WINDOW_MS);
+    const attempts = (this.accounts.get(account) ?? []).filter((a) => now - a.at < OUTSIDE_PUBLISH_WINDOW_MS || now < a.blockedUntil);
     if (attempts.length) this.accounts.set(account, attempts);
     else this.accounts.delete(account);
     return attempts;
@@ -104,17 +131,12 @@ export class OutsidePublishLimiter {
 export const outsidePublishLimiter = new OutsidePublishLimiter();
 
 export interface OutsidePublishDeps {
-  keyStillHoldsScope: (keyId: string, userId: string, scope: string) => Promise<boolean>;
+  /** Absent: the stored key record is read. */
+  keyStillHoldsScope?: KeyStillHoldsScope;
   limiter: OutsidePublishLimiter;
 }
 
-const defaultDeps: OutsidePublishDeps = {
-  keyStillHoldsScope: async (keyId, userId, scope) => {
-    const { agentApiKeyService } = await import('../../services/agentApiKeyService');
-    return agentApiKeyService.keyStillHoldsScope(keyId, userId, scope);
-  },
-  limiter: outsidePublishLimiter,
-};
+const defaultDeps: OutsidePublishDeps = { limiter: outsidePublishLimiter };
 
 /** The same value for the same arguments, whatever order their keys came in. */
 function canonical(value: unknown): string {
@@ -126,15 +148,20 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/** The argument names a tool's schema declares, each with its default if the schema states one. */
+export type DeclaredArguments = Record<string, { default?: unknown } | undefined>;
+
 /**
  * What makes two publish calls "the same": the tool and the arguments it declares. Text is compared trimmed, and an argument that is
- * absent, empty or not part of the tool's schema makes no difference, so a retry that only differs in those is still a retry.
+ * absent, empty, equal to its declared default or not part of the tool's schema makes no difference, so a retry that only differs in those
+ * is still a retry.
  */
-function fingerprintOf(tool: string, args: any, declared: readonly string[]): string {
+function fingerprintOf(tool: string, args: any, declared: DeclaredArguments): string {
   const meant: Record<string, unknown> = {};
-  for (const name of declared) {
+  for (const name of Object.keys(declared)) {
     const value = typeof args?.[name] === 'string' ? args[name].trim() : args?.[name];
     if (value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0)) continue;
+    if (value === declared[name]?.default) continue;
     meant[name] = value;
   }
   return createHash('sha256').update(canonical([tool, meant])).digest('hex');
@@ -173,16 +200,17 @@ export interface AdmittedPublish {
   run: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
-/** Admits an external caller's publish, or throws the refusal to answer it with. `declared` is the argument names in the tool's schema. */
+/** Admits an external caller's publish or rollback, or throws the refusal to answer it with. */
 export function admitOutsidePublish(
   tool: string,
   args: any,
   context: any,
-  declared: readonly string[],
+  declared: DeclaredArguments,
   deps: OutsidePublishDeps = defaultDeps,
 ): AdmittedPublish {
   const userId: string = context?.userId;
   const apiKeyId: string = context?.apiKeyId;
+  const rollback = liveAction(tool, args) === 'rollback';
   const log = (outcome: string) => console.log(`[mcp_publish] ${JSON.stringify({
     tool, outcome, userId, apiKeyId, authMethod: context?.authMethod, ...targetOf(args),
     usedThisHour: userId ? deps.limiter.used(userId) : 0,
@@ -192,62 +220,60 @@ export function admitOutsidePublish(
     throw new Error(message);
   };
 
+  const what = rollback ? 'rolling a publish back' : 'publishing';
+  const nothing = rollback ? 'Nothing was changed.' : 'Nothing was published.';
   const preview = tool.startsWith('emma_publish_') ? ' A preview (without publish: true) still works.' : '';
   if (context?.authMethod !== 'api_key' || !apiKeyId || !userId) {
-    refuse('refused_not_api_key', `${tool} was not run: publishing from an outside agent needs an AgentWeb API key that holds the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. A signed-in (OAuth) connection cannot publish. Nothing was published.${preview}`);
+    refuse('refused_not_api_key', `${tool} was not run: ${what} from an outside agent needs an AgentWeb API key that holds the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. A signed-in (OAuth) connection cannot ${rollback ? 'do that' : 'publish'}. ${nothing}${preview}`);
   }
   if (!(context.apiKeyScopes ?? []).includes(API_KEY_SCOPE_CONTENT_PUBLISH)) {
-    refuse('refused_scope', `${tool} was not run: this API key does not hold the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. The account owner grants it by creating a key with that scope (see https://api.agentweb.pro/skill.md). Nothing was published.${preview}`);
+    refuse('refused_scope', `${tool} was not run: this API key does not hold the '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope. The account owner grants it by creating a key with that scope (see https://api.agentweb.pro/skill.md). ${nothing}${preview}`);
   }
 
-  const reservation = deps.limiter.reserve(userId, fingerprintOf(tool, args, declared));
-  if (reservation.ok === false) refuse(`refused_${reservation.reason}`, `${tool} was not run. ${reservation.message}`);
-  const { ticket } = reservation as Extract<Reservation, { ok: true }>;
+  let ticket: Attempt | undefined;
+  if (!rollback) {
+    const reservation = deps.limiter.reserve(userId, fingerprintOf(tool, args, declared));
+    if (reservation.ok === false) refuse(`refused_${reservation.reason}`, `${tool} was not run. ${reservation.message}`);
+    ticket = (reservation as Extract<Reservation, { ok: true }>).ticket;
+  }
+  const release = () => { if (ticket) deps.limiter.release(userId, ticket); };
+  const settle = (holdMs: number) => { if (ticket) deps.limiter.settle(ticket, holdMs); };
 
   /** Set once the handler has passed the last check and is about to write. */
   let writing = false;
   const assertPublishStillAuthorized = async () => {
-    let holds = false;
-    try {
-      holds = await deps.keyStillHoldsScope(apiKeyId, userId, API_KEY_SCOPE_CONTENT_PUBLISH);
-    } catch (error) {
-      console.error(`[mcp_publish] could not re-read key ${apiKeyId} before ${tool} wrote; withholding the publish:`, error);
-    }
-    if (holds) {
-      writing = true;
-      return null;
-    }
-    return {
-      success: false as const,
-      blocked: true as const,
-      reason: 'publish_consent' as const,
-      error: `${tool} stopped before publishing: this API key could not be confirmed as still allowed to publish. Nothing was published.`,
-    };
+    const withdrawn = await outsideKeyWithdrawn(tool, userId, apiKeyId, deps.keyStillHoldsScope);
+    if (!withdrawn) writing = true;
+    return withdrawn;
   };
 
   return {
-    context: { ...context, sessionId: undefined, assertPublishStillAuthorized },
+    context: { ...context, sessionId: undefined, outsidePublishKeyId: apiKeyId, assertPublishStillAuthorized },
     run: async <T>(work: () => Promise<T>): Promise<T> => {
       try {
         const result = await work();
         const answer: any = answerOf(result);
         if (!writing && (answer?.published === false || answer?.success === false || (result as any)?.isError === true)) {
-          deps.limiter.release(userId, ticket);
+          release();
           log('not_published');
         } else {
-          log(answer?.published === true || answer?.success === true ? 'published' : 'unconfirmed');
+          settle(OUTSIDE_PUBLISH_COOLDOWN_MS);
+          const done = answer?.published === true || answer?.success === true || answer?.reverted === true;
+          log(!done ? 'unconfirmed' : rollback ? 'rolled_back' : 'published');
         }
         return result;
       } catch (error) {
         const timedOut = error instanceof SelfCallTimeoutError;
         if (writing ? refusedBeforeWriting(error) : !timedOut) {
-          deps.limiter.release(userId, ticket);
+          release();
           log('not_published');
         } else {
+          // The route may still be working on a write we stopped waiting for: no repeat for as long as the attempt counts.
+          settle(writing && timedOut ? OUTSIDE_PUBLISH_WINDOW_MS : OUTSIDE_PUBLISH_COOLDOWN_MS);
           log('unconfirmed');
         }
         if (writing && timedOut) {
-          throw new Error(`${tool}: AgentWeb stopped waiting before the publish finished. It may still be going out. Do not send it again; check the account or page first.`);
+          throw new Error(`${tool}: AgentWeb stopped waiting before the ${rollback ? 'rollback' : 'publish'} finished. It may still be going out. Do not send it again; check the account or page first.`);
         }
         throw error;
       }

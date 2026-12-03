@@ -2792,12 +2792,17 @@ mcpToolRegistry.register({
         file_path: { type: 'string', description: 'Path to the file in the repo (e.g., "src/app/page.tsx")' },
         content: { type: 'string', description: 'The new file content' },
         commit_message: { type: 'string', description: 'Git commit message (optional)' },
-        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility.' }
+        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility. An outside agent must pass the draft branch; it cannot write "main".' }
       },
       required: ['page_id', 'file_path', 'content']
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-2840: a direct commit to "main" (also the route's default) goes live at once, past the publish checks, and no rollback records it.
+    // An outside caller stages on the draft branch and publishes, which needs the content:publish scope.
+    if (context?.externalMcp === true && args.branch !== LANDING_PAGE_DRAFT_BRANCH) {
+      throw new Error(`edit_landing_page_file was not run: an outside agent cannot write to the live branch. Pass branch "${LANDING_PAGE_DRAFT_BRANCH}", then publish with publish_landing_page_changes. Nothing was changed.`);
+    }
     const data = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/github-edit`, context: ctx(context),
       body: { file_path: args.file_path, content: args.content, commit_message: args.commit_message, branch: args.branch }
@@ -2992,7 +2997,7 @@ mcpToolRegistry.register({
   name: 'revert_landing_page_publish',
   definition: {
     name: 'revert_landing_page_publish',
-    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation.',
+    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3002,6 +3007,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({
       method: 'POST',
       path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/revert-publish`,
