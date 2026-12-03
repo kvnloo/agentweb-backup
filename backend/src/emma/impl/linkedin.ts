@@ -2477,6 +2477,19 @@ export async function linkedinOutreach(
         }
         const rawMax = Number(args.max_withdrawals);
 
+        // ENG-2840: list_id is LLM-supplied. As in send-invite, nothing is recorded on a
+        // list the caller may not change; the withdrawals themselves still happen.
+        let mayRecord = true;
+        if (args.list_id) {
+          const { crmDb } = await import('../../services/db');
+          const namedList = await crmDb.getLeadListById(args.list_id).catch(() => null);
+          const { canDestructiveCrmList } = await import('../../services/crmAccessControl');
+          mayRecord = namedList ? await canDestructiveCrmList(userId, namedList) : false;
+          if (!mayRecord) {
+            console.warn(`[AgentMode] withdraw-stale-invitations: not recording on list ${args.list_id} — not accessible to user ${userId}`);
+          }
+        }
+
         const result = await withdrawStaleInvitations({
           accountId: account_id,
           olderThanDays: rawDays,
@@ -2504,6 +2517,7 @@ export async function linkedinOutreach(
             },
             forget: (acc, invitationId) => deleteSentInvitationByInvitationId(acc, invitationId),
             recordWithdrawal: async (candidate) => {
+              if (!mayRecord) return null;
               const { recordInviteWithdrawnInCrm } = await import('../../services/linkedInInviteCrmMirror');
               return recordInviteWithdrawnInCrm({
                 userId,
