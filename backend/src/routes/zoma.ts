@@ -23,6 +23,7 @@
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
+import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import {
@@ -83,26 +84,6 @@ export function linkifyHttps(text: string): string {
 // submit continues on to Stripe Checkout (or back to Meta), so that page allows those hops.
 const PICKER_FORM_ACTION = "'self' https://checkout.stripe.com https://www.facebook.com";
 
-// One stylesheet for every Zoma browser step (code entry, the ads question, account pickers, result pages).
-// Inline only: the CSP below allows inline styles and nothing external. Palette matches the Zoma weekly email.
-const ZOMA_PAGE_CSS =
-  `*{box-sizing:border-box}` +
-  `body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:1.25rem;background:#f6f8fa;color:#202124;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.55}` +
-  `main{width:100%;max-width:30rem;background:#fff;border:1px solid #dadce0;border-radius:12px;padding:2rem 1.75rem;box-shadow:0 1px 3px rgba(60,64,67,.1)}` +
-  `.brand{margin:0 0 1.25rem;font-size:.8rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#5f6368}` +
-  `h1{margin:0 0 .5rem;font-size:1.45rem;line-height:1.25}p{margin:.5rem 0;color:#3c4043}small{color:#5f6368}a{color:#1a73e8}` +
-  `ol{padding-left:1.25rem;color:#3c4043}li{margin:.35rem 0}form{margin:1rem 0 0}` +
-  `label{display:flex;align-items:flex-start;gap:.7rem;margin:.55rem 0;padding:.8rem .9rem;border:1px solid #dadce0;border-radius:8px;cursor:pointer}` +
-  `label:hover{border-color:#80868b}label:focus-within{outline:2px solid #1a73e8;outline-offset:1px}` +
-  `input[type=checkbox]{flex:none;width:1.1rem;height:1.1rem;margin:.2rem 0 0;accent-color:#202124}` +
-  `input.code{display:block;width:100%;margin:0 0 .75rem;padding:.65rem .75rem;border:1px solid #dadce0;border-radius:8px;font:inherit;font-size:1.25rem;letter-spacing:.15em;text-transform:uppercase}` +
-  `input.code:focus{outline:2px solid #1a73e8;border-color:transparent}` +
-  `button,a.button{display:inline-block;padding:.65rem 1.25rem;border:0;border-radius:8px;background:#202124;color:#fff;font:inherit;font-weight:600;text-decoration:none;cursor:pointer}` +
-  `button:hover,a.button:hover{background:#3c4043}a.button{margin-top:.5rem}` +
-  `button.choice{display:block;width:100%;margin:.55rem 0;padding:.9rem 1rem;border:1px solid #dadce0;background:#fff;color:#202124;font-weight:500;text-align:left}` +
-  `button.choice:hover{border-color:#202124;background:#f6f8fa}` +
-  `@media(max-width:30rem){main{padding:1.5rem 1.25rem}}`;
-
 function page(res: Response, status: number, title: string, body: string, formAction = "'self'") {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}`);
@@ -113,16 +94,12 @@ function page(res: Response, status: number, title: string, body: string, formAc
   return res
     .status(status)
     .type('html')
-    .send(
-      `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-        `<title>${escapeHtml(title)}</title><style>${ZOMA_PAGE_CSS}</style></head>` +
-        `<body><main><p class="brand">Zoma</p><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`,
-    );
+    .send(zomaPageDocument(title, body));
 }
 
 function codeForm(message?: string) {
   return (
-    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your AgentWeb account.</p>') +
+    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your account.</p>') +
     `<form method="get" action="activate"><input class="code" name="user_code" placeholder="XXXX-XXXX" autocomplete="off" autofocus required><button type="submit">Continue</button></form>`
   );
 }
@@ -152,19 +129,28 @@ function renderStep(res: Response, step: BrowserStep, req?: Request) {
           `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})</small></span></label>`,
       )
       .join('');
+    const lead = step.message ?? (step.confirm ? '' : 'Pick the Meta ad account(s) Zoma should manage.');
+    // A page that connects into a named Zoma account shows the name on its own, then the warning, then the list.
+    const confirm = step.confirm
+      ? `<p>To this Zoma account</p><p class="account">${escapeHtml(step.confirm.zomaAccount)}</p>` +
+        `<p class="warn">${escapeHtml(step.confirm.warning)}</p><p class="group">Ad accounts to connect</p>`
+      : '';
     return page(
       res,
       200,
-      'Choose your ad account',
-      (step.message ? `<p><strong>${escapeHtml(step.message)}</strong></p>` : '<p>Pick the Meta ad account(s) Zoma should manage.</p>') +
+      step.title ?? 'Choose your ad account',
+      (lead ? `<p${step.alert ? ' class="alert"' : ''}>${escapeHtml(lead)}</p>` : '') +
+        confirm +
         `<form method="post" action="${escapeHtml(step.action)}"><input type="hidden" name="t" value="${escapeHtml(step.token)}">${options}` +
-        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>`,
+        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>` +
+        (step.note ? `<p class="fine">${escapeHtml(step.note)}</p>` : ''),
       PICKER_FORM_ACTION,
     );
   }
+  const { body, next } = zomaMessageParts(step.message);
   const retry = step.retryUrl ? `<p><a class="button" href="${escapeHtml(step.retryUrl)}">${escapeHtml(step.retryLabel ?? 'Try again')}</a></p>` : '';
   const steps = step.steps?.length ? `<ol>${step.steps.map((s) => `<li>${linkifyHttps(s)}</li>`).join('')}</ol>` : '';
-  return page(res, step.status, step.title, `<p>${escapeHtml(step.message)}</p>${steps}${retry}`);
+  return page(res, step.status, step.title, `${body}${steps}${retry}${next}`);
 }
 
 function failPage(res: Response, step: string, error: unknown) {
@@ -320,7 +306,7 @@ export function createZomaRouter(
 
   router.get('/billing/done', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     if (req.query.result === 'paid') {
-      return page(res, 200, "You're on the Zoma plan", '<p>Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then. Go back to your agent and ask it to try the launch again.</p>');
+      return page(res, 200, "You're on the Zoma plan", '<p>Thank you. Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then.</p><p class="next">You can now go back to your agent and ask it to try the launch again.</p>');
     }
     // Funnel only (ENG-3131 R5): a failed write must never change what the user sees.
     await recordZomaCheckoutCanceled(req.query, billingDeps).catch((e) => console.error('[zoma-billing] cancel record failed:', e));

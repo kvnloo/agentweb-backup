@@ -30,19 +30,19 @@
 const mockProbeAdsAccountAccess = jest.fn();
 const mockClassifyAdsRefusalTier = jest.fn().mockResolvedValue('unknown');
 // Rejects by default, matching the pre-ENG-2232 behaviour of an unmocked
-// getPages — no write from the Page-access block unless a test opts in, so
+// Page lookup — no write from the Page-access block unless a test opts in, so
 // existing ads-scope tests (and their `mock.calls[0]` assumptions) are
 // unaffected.
-const mockGetPages = jest.fn().mockRejectedValue(new Error('getPages not stubbed for this test'));
+const mockGetPageAccess = jest.fn().mockRejectedValue(new Error('getPageAccess not stubbed for this test'));
 // ENG-2232: defaults to [] (never throws), matching the real method's own
 // best-effort contract — the wrong-Page cross-check is a no-op unless a test
-// explicitly opts in, so pre-existing getPages-only assertions are unaffected.
+// explicitly opts in, so pre-existing Page-lookup-only assertions are unaffected.
 const mockGetExistingAdPageIds = jest.fn().mockResolvedValue([]);
 jest.mock('../services/metaService', () => ({
   metaService: {
     probeAdsAccountAccess: (...args: any[]) => mockProbeAdsAccountAccess(...args),
     classifyAdsRefusalTier: (...args: any[]) => mockClassifyAdsRefusalTier(...args),
-    getPages: (...args: any[]) => mockGetPages(...args),
+    getPageAccess: (...args: any[]) => mockGetPageAccess(...args),
     getExistingAdPageIds: (...args: any[]) => mockGetExistingAdPageIds(...args),
   },
 }));
@@ -57,7 +57,7 @@ jest.mock('../services/connectedAccountsDb', () => {
 });
 
 import { syncMetaAdsCapability } from '../services/metaAdsCapabilitySync';
-import { getMetaAdsScopeState } from '../utils/metaAdsScope';
+import { getMetaAdsScopeState, describeMetaAdsCapability } from '../utils/metaAdsScope';
 
 const AD_ACCOUNT_ID = '922903076601160';
 
@@ -642,13 +642,13 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('persists has_meta_pages:true the first time Pages are found for an unprobed account', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: '1010991085424542', name: 'My Health Surveys' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       const account = metaAccount({ granted_scopes: ['ads_read'] });
       const configSnapshot = { ...account.config };
 
       await syncMetaAdsCapability(account, 'user1');
 
-      expect(mockGetPages).toHaveBeenCalledWith('EAA-token');
+      expect(mockGetPageAccess).toHaveBeenCalledWith('EAA-token');
       const [userId, platform, accountId] = mockUpdateAccountConfig.mock.calls[0];
       expect(userId).toBe('user1');
       expect(platform).toBe('meta');
@@ -657,6 +657,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       expect(updates).toEqual({
         has_meta_pages: true,
         accessible_page_ids: ['1010991085424542'],
+        meta_page_count: 1,
         page_access_probed_at: expect.any(String),
       });
       expect(account.config.has_meta_pages).toBe(true);
@@ -667,14 +668,14 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       // stayed ads_capable:true indefinitely because nothing but a manual
       // OAuth reconnect ever probed Page access. The twice-daily sweep now
       // catches it without the customer having to reconnect.
-      mockGetPages.mockResolvedValueOnce([]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: [] });
       const account = metaAccount({ granted_scopes: ['ads_read'] });
       const configSnapshot = { ...account.config };
 
       await syncMetaAdsCapability(account, 'user1');
 
       const { updates } = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
-      expect(updates).toEqual({ has_meta_pages: false, page_access_probed_at: expect.any(String) });
+      expect(updates).toEqual({ has_meta_pages: false, meta_page_count: 0, page_access_probed_at: expect.any(String) });
       expect(account.config.has_meta_pages).toBe(false);
     });
 
@@ -687,7 +688,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
      * recovery has already superseded' above.
      */
     it('defers to a fresher concurrent Page probe instead of overwriting it with stale data', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: '1010991085424542', name: 'My Health Surveys' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       const account = metaAccount({ granted_scopes: ['ads_read'] });
       const configSnapshot = { ...account.config };
 
@@ -712,11 +713,12 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('does not write when the newly-probed answer matches what is already recorded', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: '1010991085424542', name: 'My Health Surveys' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       const account = metaAccount({
         granted_scopes: ['ads_read'],
         has_meta_pages: true,
         accessible_page_ids: ['1010991085424542'],
+        meta_page_count: 1,
       });
 
       await syncMetaAdsCapability(account, 'user1');
@@ -725,13 +727,159 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('leaves the recorded value untouched when the Page probe itself fails', async () => {
-      mockGetPages.mockRejectedValueOnce(new Error('rate limited'));
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: [], pagesError: 'rate limited' });
       const account = metaAccount({ granted_scopes: ['ads_read'], has_meta_pages: true });
 
       await syncMetaAdsCapability(account, 'user1');
 
       expect(mockUpdateAccountConfig).not.toHaveBeenCalled();
       expect(account.config.has_meta_pages).toBe(true);
+    });
+  });
+
+  /**
+   * PR #4320 follow-up (post-merge review items 2–4, 1 for the sweep).
+   */
+  describe('Page lookup failures, stale fields, incomplete lists (PR #4320 follow-up)', () => {
+    beforeEach(() => {
+      mockProbeAdsAccountAccess.mockResolvedValue('unknown');
+    });
+
+    it.each([
+      ['a debug_token error', 'debug_token failed: (#100) invalid'],
+      ['a timeout', 'The operation was aborted due to timeout'],
+    ])('keeps Page access unknown after %s: never writes has_meta_pages:false', async (_label, pagesError) => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: [], pagesError });
+      const account = metaAccount({ granted_scopes: ['ads_read'], meta_page_health_error: 'no granted Page could be read' });
+
+      const result = await syncMetaAdsCapability(account, 'user1');
+
+      expect(mockUpdateAccountConfig).not.toHaveBeenCalled();
+      expect(account.config.has_meta_pages).toBeUndefined();
+      expect(result.outcome).toBe('undetermined');
+    });
+
+    it('clears meta_page_health_error and updates meta_page_count after a successful probe', async () => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1499619153225877'] });
+      const account = metaAccount({
+        granted_scopes: ['ads_read'],
+        has_meta_pages: true,
+        accessible_page_ids: ['1499619153225877'],
+        meta_page_count: 0,
+        meta_page_health_error: 'no granted Page could be read',
+      });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      const mutation = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(mutation.updates).toEqual({
+        has_meta_pages: true,
+        meta_page_count: 1,
+        page_access_probed_at: expect.any(String),
+      });
+      expect(mutation.unset).toEqual(['meta_page_health_error']);
+      expect(account.config.meta_page_health_error).toBeUndefined();
+      expect(account.config.meta_page_count).toBe(1);
+    });
+
+    it('keeps a partial Page list, flags it incomplete, and skips the wrong-Page verdict', async () => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['111'], pagesIncomplete: true });
+      mockGetExistingAdPageIds.mockResolvedValueOnce(['222']);
+      const account = metaAccount({ granted_scopes: ['ads_read'] });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(mockGetExistingAdPageIds).not.toHaveBeenCalled();
+      const { updates } = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(updates).toEqual({
+        has_meta_pages: true,
+        accessible_page_ids: ['111'],
+        meta_page_count: 1,
+        meta_pages_incomplete: true,
+        page_access_probed_at: expect.any(String),
+      });
+    });
+
+    it('drops the incomplete flag once a later probe reads every Page', async () => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['111', '222'] });
+      const account = metaAccount({
+        granted_scopes: ['ads_read'],
+        has_meta_pages: true,
+        accessible_page_ids: ['111'],
+        meta_page_count: 1,
+        meta_pages_incomplete: true,
+      });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      const mutation = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(mutation.unset).toEqual(['meta_pages_incomplete']);
+      expect(mutation.updates.accessible_page_ids).toEqual(['111', '222']);
+      expect(account.config.meta_pages_incomplete).toBeUndefined();
+    });
+
+    it('incomplete list keeps a recorded wrong-Page verdict when that Page is not among the readable IDs', async () => {
+      // Francisco's personal account: ads run under 357155994139096, which the login can't access.
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1499619153225877'], pagesIncomplete: true });
+      const account = metaAccount({
+        granted_scopes: ['ads_read', 'ads_management'],
+        has_meta_pages: false,
+        existing_ads_page_id: '357155994139096',
+        accessible_page_ids: [],
+        meta_page_count: 0,
+      });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      const mutation = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(mutation.updates.has_meta_pages).toBe(false);
+      expect(mutation.updates).not.toHaveProperty('existing_ads_page_id');
+      expect(mutation.updates.meta_pages_incomplete).toBe(true);
+      const saved = { ...configSnapshot, ...mutation.updates };
+      expect(saved.existing_ads_page_id).toBe('357155994139096');
+      expect(account.config.has_meta_pages).toBe(false);
+      expect(account.config.existing_ads_page_id).toBe('357155994139096');
+      const cap = describeMetaAdsCapability(account);
+      expect(cap.can_create_ads).toBe(false);
+      expect(cap.capability_warning).toContain('357155994139096');
+    });
+
+    it('incomplete list may lift the wrong-Page verdict when the stored Page IS readable', async () => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['357155994139096'], pagesIncomplete: true });
+      const account = metaAccount({
+        granted_scopes: ['ads_read', 'ads_management'],
+        has_meta_pages: false,
+        existing_ads_page_id: '357155994139096',
+      });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      const mutation = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(mutation.updates.has_meta_pages).toBe(true);
+      expect(account.config.has_meta_pages).toBe(true);
+      expect(describeMetaAdsCapability(account).can_create_ads).not.toBe(false);
+    });
+
+    it('sweep reads all 51 granted Pages (no connect-only cap) and recovers a stale zero record', async () => {
+      const ids = Array.from({ length: 51 }, (_, n) => String(1000 + n));
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ids });
+      const account = metaAccount({ granted_scopes: ['ads_read', 'ads_management'], has_meta_pages: false, meta_page_count: 0, accessible_page_ids: [] });
+      const configSnapshot = { ...account.config };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(mockGetPageAccess.mock.calls[0][1]?.capGranularPages).not.toBe(true);
+      const { updates } = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(updates.has_meta_pages).toBe(true);
+      expect(updates.meta_page_count).toBe(51);
+      expect(account.config.accessible_page_ids).toHaveLength(51);
+      expect(describeMetaAdsCapability(account).ads_capable).toBe(true);
+      expect(describeMetaAdsCapability(account).can_create_ads).not.toBe(false);
     });
   });
 
@@ -747,7 +895,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('downgrades has_meta_pages to false and names the Page when existing ads use a Page outside the accessible set', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: 'page_unrelated', name: 'Some Other Page' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['page_unrelated'] });
       mockGetExistingAdPageIds.mockResolvedValueOnce(['1010991085424542']);
       const account = metaAccount({ granted_scopes: ['ads_read'] });
       const configSnapshot = { ...account.config };
@@ -760,6 +908,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
         has_meta_pages: false,
         existing_ads_page_id: '1010991085424542',
         accessible_page_ids: ['page_unrelated'],
+        meta_page_count: 1,
         page_access_probed_at: expect.any(String),
       });
       expect(account.config.has_meta_pages).toBe(false);
@@ -767,12 +916,13 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('keeps has_meta_pages true (no write) when the accessible Pages already match the one existing ads use', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: '1010991085424542', name: 'My Health Surveys' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       mockGetExistingAdPageIds.mockResolvedValueOnce(['1010991085424542']);
       const account = metaAccount({
         granted_scopes: ['ads_read'],
         has_meta_pages: true,
         accessible_page_ids: ['1010991085424542'],
+        meta_page_count: 1,
       });
 
       await syncMetaAdsCapability(account, 'user1');
@@ -782,7 +932,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('does not run the cross-check when PAGE LIST itself is already empty (nothing to tighten)', async () => {
-      mockGetPages.mockResolvedValueOnce([]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: [] });
       const account = metaAccount({ granted_scopes: ['ads_read'] });
 
       await syncMetaAdsCapability(account, 'user1');
@@ -791,7 +941,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     });
 
     it('clears a stale existing_ads_page_id once the mismatch is fixed', async () => {
-      mockGetPages.mockResolvedValueOnce([{ id: '1010991085424542', name: 'My Health Surveys' }]);
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       mockGetExistingAdPageIds.mockResolvedValueOnce(['1010991085424542']);
       const account = metaAccount({
         granted_scopes: ['ads_read'],
@@ -807,6 +957,7 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
         has_meta_pages: true,
         existing_ads_page_id: null,
         accessible_page_ids: ['1010991085424542'],
+        meta_page_count: 1,
         page_access_probed_at: expect.any(String),
       });
       expect(account.config.has_meta_pages).toBe(true);
