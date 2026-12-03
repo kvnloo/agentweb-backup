@@ -754,6 +754,7 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
     if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error generating landing page:", {
       userId: (req as unknown as AuthenticatedRequest).user?.userId,
       errorName: error?.name,
@@ -1184,6 +1185,7 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
     if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error duplicating:", error);
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }

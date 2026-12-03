@@ -1320,6 +1320,13 @@ export async function findReusablePageForRoute(
   siteId?: string,
   opts?: { refuseOverLive?: boolean }
 ): Promise<GeneratedLandingPage | null> {
+  // ENG-2840: with no slug the page's files would not get a folder of their own.
+  if (opts?.refuseOverLive && !slug) {
+    throw new OutsidePageCreateRefused(
+      "The page was not created: its name needs at least one letter (a to z) or digit, because its web address is made from them.",
+      400
+    );
+  }
   const pages = await listLandingPages(userId);
   const nowMs = Date.now();
   // Routes are per-site: /book-a-demo on Site A must never satisfy a request
@@ -1361,6 +1368,48 @@ export class LivePageUnderEditError extends Error {
     );
     this.name = "LivePageUnderEditError";
   }
+}
+
+/** ENG-2840: a page creation an outside agent asked for is refused; `status` is the answer the route gives. */
+export class OutsidePageCreateRefused extends Error {
+  constructor(message: string, readonly status: 400 | 409 | 502) {
+    super(message);
+    this.name = "OutsidePageCreateRefused";
+  }
+}
+
+/** ENG-2840: the live site could not be asked whether `/slug` is free, so nothing may be built there. The reason stays in the log. */
+function liveSiteNotChecked(slug: string, cause: any): OutsidePageCreateRefused {
+  console.warn(`[V0 SERVICE] Live-branch check for /${slug} failed: ${cause?.response?.status ?? cause?.message}`);
+  return new OutsidePageCreateRefused(`The page was not created: the live site could not be checked for files already at /${slug}. Try again.`, 502);
+}
+
+/**
+ * ENG-2840: a new sub-page is committed straight to the live branch, and the repository can hold files no page record knows of. An outside
+ * agent may only create a page whose folder is not there yet. Anything but a clear "not found" refuses.
+ */
+async function assertNoLiveFilesAtRoute(repoFullName: string, slug: string, ghHeaders: Record<string, string>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await axios.get(`https://api.github.com/repos/${repoFullName}/contents/app/${slug}?ref=main`, {
+        headers: ghHeaders,
+        timeout: GITHUB_API_TIMEOUT_MS,
+      });
+      break;
+    } catch (err: any) {
+      if (err?.response?.status === 404) return;
+      // A passing GitHub error should not throw away a generation that took minutes.
+      if (attempt < 3 && isRetryableGithubPushError(err).retryable) {
+        await sleepMs(attempt * 500);
+        continue;
+      }
+      throw liveSiteNotChecked(slug, err);
+    }
+  }
+  throw new OutsidePageCreateRefused(
+    `The page was not created: the live site already has files at /${slug}, so creating it would replace them. Choose another name.`,
+    409
+  );
 }
 
 export type LandingSiteMode = "unified" | "separate";
@@ -1503,7 +1552,7 @@ async function addSubPage(
     });
   }
   return addPageToExistingRepo(
-    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride
+    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, outsideCaller
   );
 }
 
@@ -1593,7 +1642,7 @@ export async function generateLandingPage(
     // ── Add new page route to existing repo (no v0 call) ──
     // Legacy (DURABLE_LANDING_GENERATION off) also adds sub-pages, so the override has to
     // reach here too — otherwise the picker is silently ignored wherever the flag isn't on.
-    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride);
+    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, opts?.outsideCaller);
   }
 
   const existingPages = await listLandingPages(userId);
@@ -2071,7 +2120,8 @@ async function addPageToExistingRepo(
   templateHtml?: string,
   originatingSessionId?: string,
   bridgeOutUrl?: string,
-  metaPixelOverride?: { pixelId: string; accountId: string }
+  metaPixelOverride?: { pixelId: string; accountId: string },
+  outsideCaller?: boolean
 ): Promise<GeneratedLandingPage> {
   const id = uuidv4();
   const now = new Date().toISOString();
@@ -2170,6 +2220,14 @@ async function addPageToExistingRepo(
   if (existingPage.googleAdsConversionId) record.googleAdsConversionId = existingPage.googleAdsConversionId;
   if (existingPage.googleAdsConversionLabel) record.googleAdsConversionLabel = existingPage.googleAdsConversionLabel;
   if (existingPage.googleAdsCustomerId) record.googleAdsCustomerId = existingPage.googleAdsCustomerId;
+
+  // ENG-2840: before anything is recorded or generated.
+  if (outsideCaller) {
+    const { token } = await getGitHubOrgToken().catch((err) => {
+      throw liveSiteNotChecked(slug, err);
+    });
+    await assertNoLiveFilesAtRoute(repoFullName, slug, { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" });
+  }
 
   await dynamodb.put({ TableName: TABLE_NAME, Item: record }).promise();
 
@@ -2687,6 +2745,9 @@ async function addPageToExistingRepo(
        */
     }
 
+    // ENG-2840: looked at again right before the commit, because generating the page takes minutes.
+    if (outsideCaller) await assertNoLiveFilesAtRoute(repoFullName, slug, ghHeaders);
+
     const { pushedCommitSha, pushTimestampMs } = await commitFilesToRepoMain(
       repoFullName,
       ghHeaders,
@@ -2997,6 +3058,24 @@ async function addPageToExistingRepo(
     return deployedSubPage;
   } catch (error: any) {
     console.error("[V0 SERVICE] Failed to add page to repo:", error);
+
+    if (error?.name === "OutsidePageCreateRefused") {
+      // ENG-2840: whatever sits at this address is not this build's. A failed page would keep the address: it could read as deployed once
+      // the site answers there, and deleting it would remove those files. So nothing of it is left: the record is archived, the
+      // repository is not touched, the generated chat is freed so no later build commits it, and the caller gets the refusal.
+      await dynamodb
+        .update({
+          TableName: TABLE_NAME,
+          Key: { id },
+          UpdateExpression:
+            "SET #status = :status, errorMessage = :error, archived = :archived, archivedAt = :updatedAt, updatedAt = :updatedAt",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":status": "failed", ":error": error.message, ":archived": true, ":updatedAt": new Date().toISOString() },
+        })
+        .promise();
+      await clearV0UsageForPage({ userId, pageId: id, siteId: existingPage.siteId ?? existingPage.id, slug });
+      throw error;
+    }
 
     if (isDeadEndV0Failure(error)) {
       // Dead-end chat (see generateFirstPage catch) — free the route identity so the retry
