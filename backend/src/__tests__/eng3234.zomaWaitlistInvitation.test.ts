@@ -41,8 +41,9 @@ describe('emailService invitation content (ENG-3234)', () => {
       expect(body).not.toMatch(/AgentWeb|Emma/);
       expect(body).not.toContain('/register');
     }
-    expect(o.html).toContain('href="https://docs.agentweb.pro/zoma"');
-    expect(o.text).toContain('https://docs.agentweb.pro/zoma');
+    expect(o.html).toContain('href="https://zomamcp.com"');
+    expect(o.text).toContain('https://zomamcp.com');
+    expect(o.html + o.text).not.toContain('docs.agentweb.pro');
     expect(o.html).toContain('The Zoma Team');
   });
 });

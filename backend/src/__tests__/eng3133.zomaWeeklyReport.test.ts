@@ -306,6 +306,13 @@ describe('the numbers: week-over-week, chips, one insight sentence', () => {
     expect(e.text).toContain('Top campaign: Big (100% of spend).');
   });
 
+  it('sends the weekly docs link to zomamcp.com, never into the AgentWeb docs site', () => {
+    const e = weeklyReportEmail({ usage: usage(), platforms: [{ platform: 'meta', status: 'delivered', ads: META_ADS }], range: USAGE_RANGE, unsubscribeUrl: 'x' });
+    expect(e.html).toContain('href="https://zomamcp.com"');
+    expect(e.text).toContain('Docs: https://zomamcp.com');
+    expect(e.html + e.text).not.toContain('docs.agentweb.pro');
+  });
+
   it('no clicks or impressions means "none yet" for the click numbers, never a division by zero', () => {
     const c = weekChips({ ...META_ADS, impressions: 0, clicks: 0, previous: undefined });
     expect(c.find((x) => x.label === 'Click rate')).toMatchObject({ value: 'none yet', tone: 'neutral' });
