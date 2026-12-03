@@ -159,3 +159,10 @@ describe('the history of one file', () => {
     expect(sent()).toEqual([]);
   });
 });
+
+it('says what the length limit is when that is why a path is refused', async () => {
+  const res = await request(app).put('/lp/generated/page-123/github-edit').send({ file_path: `a/${'b'.repeat(1023)}`, content: 'x' });
+  expect(res.status).toBe(400);
+  expect(res.body.error).toContain('at most 1024 characters');
+  expect(sent()).toEqual([]);
+});

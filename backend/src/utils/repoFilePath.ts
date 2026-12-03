@@ -3,10 +3,10 @@
  * reaches every repository, and the URL parser the HTTP client uses reads an encoded dot-dot as a real one, a backslash as a slash, and
  * drops tabs and newlines. So a path is accepted segment by segment, and every segment is encoded before it goes into a URL.
  */
-export const REPO_FILE_PATH_RULE =
-  'Pass a plain relative path inside the repository, such as app/page.tsx: no "." or ".." parts, no "%" or backslashes, no space at either end, and nothing under .github/.';
-
 const MAX_REPO_FILE_PATH = 1024;
+
+export const REPO_FILE_PATH_RULE =
+  `Pass a plain relative path inside the repository, such as app/page.tsx, of at most ${MAX_REPO_FILE_PATH} characters: no "." or ".." parts, no "%" or backslashes, no space at either end, and nothing under .github/.`;
 
 export function isSafeRepoFilePath(path: unknown): path is string {
   if (typeof path !== 'string' || path.length === 0 || path.length > MAX_REPO_FILE_PATH) return false;
