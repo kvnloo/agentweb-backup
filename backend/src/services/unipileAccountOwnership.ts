@@ -7,7 +7,7 @@
  * `config.unipile_account_id`, which differ on legacy rows). Org-shared use is a separate
  * question, answered by `resolveLinkedInAccountForWrite`.
  */
-import { unipileIdsForAccount } from '../utils/scheduledRunAccountGate';
+import { probeIdForAccount, unipileIdsForAccount } from '../utils/scheduledRunAccountGate';
 import type { ConnectedAccount } from './connectedAccountsDb';
 
 const isUnipileRowNamed = (row: any, accountId: string): boolean =>
@@ -18,6 +18,38 @@ export async function findOwnUnipileAccount(userId: string, accountId: string): 
   const { getAccountsByUserId } = await import('./connectedAccountsDb');
   const named = ((await getAccountsByUserId(userId)) ?? []).filter((row) => isUnipileRowNamed(row, accountId));
   return named.find((row) => row.account_id === accountId) ?? named[0];
+}
+
+export interface UnipileDisconnectPlan {
+  /** The id to revoke at Unipile, or null to leave the provider account alone. */
+  providerAccountId: string | null;
+  /** The rows that stop working. The org-share guard has to allow every one of them. */
+  affected: any[];
+  /** The ids that go out of use, under which queued work may be filed. */
+  retiredIds: string[];
+}
+
+/**
+ * What disconnecting one stored row amounts to, given all of that user's rows.
+ *
+ * The provider account the row names is revoked, which cuts off every row naming it. The
+ * exception is a legacy row that a later row for the same account has replaced: removing it
+ * revokes nothing, and only its own stored id goes out of use.
+ */
+export function planUnipileDisconnect(rows: any[], storedAccountId: string): UnipileDisconnectPlan {
+  const unipileRows = rows.filter((row) => row?.platform === 'unipile');
+  const named = unipileRows.filter((row) => row.account_id === storedAccountId);
+  if (!named.length) return { providerAccountId: null, affected: [], retiredIds: [] };
+  const providerId = probeIdForAccount(named[0]);
+  if (providerId !== storedAccountId && unipileRows.some((row) => row.account_id === providerId)) {
+    return { providerAccountId: null, affected: named, retiredIds: [storedAccountId] };
+  }
+  const affected = unipileRows.filter(
+    (row) => row.account_id === storedAccountId || unipileIdsForAccount(row).includes(providerId),
+  );
+  const retired = new Set<string>();
+  for (const row of affected) for (const id of unipileIdsForAccount(row)) retired.add(id);
+  return { providerAccountId: providerId, affected, retiredIds: Array.from(retired) };
 }
 
 /** Whether the id is one of the platform's site-wide accounts, which belong to no customer. */

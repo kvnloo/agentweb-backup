@@ -9,8 +9,7 @@ import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCa
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
 import { describeMetaAdsCapability } from '../utils/metaAdsScope';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
-import { findOwnUnipileAccount } from '../services/unipileAccountOwnership';
-import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
+import { findOwnUnipileAccount, planUnipileDisconnect } from '../services/unipileAccountOwnership';
 import { FathomApiService } from '../services/fathomApiService';
 import { getAllowedConnectedAccounts } from '../services/subscriptionService';
 import { withConnectedPlatforms } from '../utils/visibleConnectedPlatforms';
@@ -43,10 +42,14 @@ export async function canCallerDisconnectAccount(userId: string, platform: strin
     return { allowed: true };
   }
 
-  const matchingAccounts = (user.connected_accounts || []).filter((account: any) => {
-    if (account.platform !== platform) return false;
-    return accountId ? account.account_id === accountId : true;
-  });
+  // ENG-2840: revoking at Unipile cuts off every row that names the account, so a disconnect
+  // of one row is judged on all of them.
+  const matchingAccounts: any[] = platform === 'unipile' && accountId
+    ? planUnipileDisconnect(user.connected_accounts || [], accountId).affected
+    : (user.connected_accounts || []).filter((account: any) => {
+      if (account.platform !== platform) return false;
+      return accountId ? account.account_id === accountId : true;
+    });
 
   const hasOrgSharedAccount = matchingAccounts.some((account: any) => account.sharedWithOrg === true);
   if (!hasOrgSharedAccount) {
@@ -546,12 +549,10 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // For LinkedIn Outreach accounts, also delete from Unipile so the
     // connection is fully revoked — not just removed from our DB.
     if (unipileRow) {
-      const providerAccountId = probeIdForAccount(unipileRow as any);
       // A legacy row can sit next to a later row for the same Unipile account (a reconnect
       // adds one). Removing the old row must not revoke what the other one still uses.
-      const usedByAnotherRow = providerAccountId !== storedAccountId
-        && (await findOwnUnipileAccount(userId, providerAccountId))?.account_id === providerAccountId;
-      if (!usedByAnotherRow) {
+      const { providerAccountId } = planUnipileDisconnect(await getAccountsByUserId(userId), storedAccountId);
+      if (providerAccountId) {
         try {
           await linkedInOutreachService.deleteAccount(providerAccountId);
           console.log(`[LinkedIn Outreach] Deleted Unipile account ${providerAccountId} for user ${userId}`);
