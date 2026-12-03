@@ -10,3 +10,5 @@
 - Finish pages: politer wording, with "go back to your agent" set apart as the next step. X Ads no longer prints "zoma" in lower case in two of its messages.
 - LinkedIn connect page: the Zoma account stands on its own, then the warning, then the account list; the "only reads your accounts" line sits under the button. Nothing about who can connect what has changed.
 - The Zoma waitlist invite and the weekly report's docs link now go to https://zomamcp.com instead of the Zoma page inside the AgentWeb docs site.
+- Phones: the four-across figure tiles and the email frame are drawn tighter so they fit a 360px screen, and the weekly report puts figures two across once an amount reaches 10,000.
+- An expired AgentWeb Meta connect link routes as it did before; only Zoma links are routed after expiry. The measurement email's plain-text part puts Meta's objective codes in words.
