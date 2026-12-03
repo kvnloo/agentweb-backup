@@ -408,14 +408,18 @@ const notIncludedLine = (platform: AdPlatform, n: number) =>
   `Not included here: ${n} other ${PLATFORM_LABEL[platform]} account${n === 1 ? '' : 's'} (in a different currency, not checked, or could not be read).`;
 const notCheckedLine = (platform: AdPlatform, n: number) => `${n} other ${PLATFORM_LABEL[platform]} account${n === 1 ? ' was' : 's were'} not checked.`;
 
+/** The longest figure (the part of a value before its unit) that still fits four across on a phone. */
+const MAX_FIGURE_FOUR_ACROSS = 8;
+
 function chipsHtml(chips: Chip[]): string {
+  const long = chips.some((c) => c.value.split(' ')[0].length > MAX_FIGURE_FOUR_ACROSS);
   return zomaStatGrid(
     chips.map((c) => ({
       label: c.label,
       value: c.value,
       detailHtml: c.deltaText ? `<div style="font-size:12px;color:${TONE_COLOR[c.tone]}">${c.arrow ? `${c.arrow} ` : ''}${escapeHtml(c.deltaText)}</div>` : '',
     })),
-    4,
+    long ? 2 : 4,
   );
 }
 

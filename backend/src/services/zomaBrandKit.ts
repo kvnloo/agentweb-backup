@@ -71,6 +71,9 @@ export interface ZomaStat {
 /** Figures as a grid of tiles, `perRow` to a row, drawn with table cells so every mail client shows it. */
 export function zomaStatGrid(stats: ZomaStat[], perRow: number): string {
   const width = `${Math.floor(100 / perRow)}%`;
+  // Four across has to fit a 360px phone, so those tiles are drawn tighter.
+  const tight = perRow >= 4;
+  const gap = '<td width="6"></td>';
   const rows: ZomaStat[][] = [];
   for (let i = 0; i < stats.length; i += perRow) rows.push(stats.slice(i, i + perRow));
   const body = rows
@@ -78,15 +81,14 @@ export function zomaStatGrid(stats: ZomaStat[], perRow: number): string {
       const cells = row
         .map(
           (s) =>
-            `<td valign="top" width="${width}" style="padding:7px 7px;background:${C.tile};border:3px solid #ffffff;border-radius:9px">` +
-            `<div style="font-size:11px;color:${C.inkSoft}">${escapeHtml(s.label)}</div><div style="font-size:17px;font-weight:600;color:${C.ink}">${escapeHtml(s.value)}</div>${s.detailHtml ?? ''}</td><td width="6"></td>`,
-        )
-        .join('');
+            `<td valign="top" width="${width}" style="padding:7px ${tight ? 5 : 7}px;background:${C.tile};border:${tight ? 2 : 3}px solid #ffffff;border-radius:9px">` +
+            `<div style="font-size:11px;color:${C.inkSoft}">${escapeHtml(s.label)}</div><div style="font-size:${tight ? 15 : 17}px;font-weight:600;color:${C.ink}">${escapeHtml(s.value)}</div>${s.detailHtml ?? ''}</td>`,
+        );
       // A short last row is padded to a full one so its boxes line up with the row above.
-      const blanks = `<td width="${width}" style="padding:10px 10px"></td><td width="6"></td>`.repeat(perRow - row.length);
+      const blanks = Array<string>(perRow - row.length).fill(`<td width="${width}"></td>`);
       // Desktop Outlook ignores margins, so rows are separated by a real spacer row.
-      const spacer = i ? `<tr><td colspan="${perRow * 2}" height="6" style="${ZOMA_EMAIL_HAIRLINE}">&nbsp;</td></tr>` : '';
-      return `${spacer}<tr>${cells}${blanks}</tr>`;
+      const spacer = i ? `<tr><td colspan="${perRow * 2 - 1}" height="6" style="${ZOMA_EMAIL_HAIRLINE}">&nbsp;</td></tr>` : '';
+      return `${spacer}<tr>${[...cells, ...blanks].join(gap)}</tr>`;
     })
     .join('');
   return `<table width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0">${body}</table>`;
@@ -95,12 +97,12 @@ export function zomaStatGrid(stats: ZomaStat[], perRow: number): string {
 /** The frame of every Zoma email: night header with the logo, a white card on paper, the site's line underneath. */
 export function zomaEmail(bodyHtml: string, opts: { logoUrl?: string } = {}): string {
   return [
-    `<div style="margin:0;padding:16px 8px;background:${C.paper}">`,
+    `<div style="margin:0;padding:16px 4px;background:${C.paper}">`,
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" align="center" style="max-width:600px;margin:0 auto;border-collapse:separate">`,
     `<tr><td align="center" bgcolor="${C.night}" style="background:${C.night};border-radius:16px 16px 0 0;padding:26px 20px">`,
     `<img src="${opts.logoUrl ?? zomaEmailLogoUrl()}" width="185" height="41" alt="ZOMA" style="display:block;border:0;margin:0 auto;color:${C.fg};font-family:${ZOMA_DISPLAY_FONT};font-size:20px;letter-spacing:.36em">`,
     `</td></tr>`,
-    `<tr><td bgcolor="#ffffff" style="background:#ffffff;border-radius:0 0 16px 16px;padding:30px 20px;font-family:${ZOMA_BODY_FONT};font-size:15px;line-height:1.6;color:${C.ink};text-align:left">`,
+    `<tr><td bgcolor="#ffffff" style="background:#ffffff;border-radius:0 0 16px 16px;padding:28px 14px;font-family:${ZOMA_BODY_FONT};font-size:15px;line-height:1.6;color:${C.ink};text-align:left">`,
     bodyHtml,
     `</td></tr>`,
     `<tr><td align="center" style="padding:16px 20px 4px;font-family:${ZOMA_BODY_FONT};font-size:12px;line-height:1.6;color:${C.inkSoft}">Meta, Google and X Ads for the rest of us.</td></tr>`,

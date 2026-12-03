@@ -313,6 +313,15 @@ describe('the numbers: week-over-week, chips, one insight sentence', () => {
     expect(e.html + e.text).not.toContain('docs.agentweb.pro');
   });
 
+  it('figures sit four across, and two across once an amount is too long for a phone', () => {
+    const email = (spend: number) =>
+      weeklyReportEmail({ usage: usage(), platforms: [{ platform: 'meta', status: 'delivered', ads: { ...META_ADS, spend } }], range: USAGE_RANGE, unsubscribeUrl: 'x' }).html;
+    expect(email(9999.99)).toContain('width="25%"');
+    expect(email(9999.99)).not.toContain('width="50%"');
+    expect(email(12345.67)).toContain('width="50%"');
+    expect(email(12345.67)).not.toContain('width="25%"');
+  });
+
   it('no clicks or impressions means "none yet" for the click numbers, never a division by zero', () => {
     const c = weekChips({ ...META_ADS, impressions: 0, clicks: 0, previous: undefined });
     expect(c.find((x) => x.label === 'Click rate')).toMatchObject({ value: 'none yet', tone: 'neutral' });
@@ -608,7 +617,7 @@ describe('the email', () => {
     expect(seven).toHaveLength(1);
     expect(seven[0]!.match(/width="25%"/g)).toHaveLength(8);
     expect(seven[0]!.match(/<tr>/g)).toHaveLength(3); // two rows and the spacer between them
-    expect(seven[0]).toContain('colspan="8" height="6"'); // desktop Outlook ignores margins
+    expect(seven[0]).toContain('colspan="7" height="6"'); // desktop Outlook ignores margins; no spare gap after the last tile
     const six = chipTables(email({ platforms: [GOOGLE_WEEK], usage: quiet }).html); // four and two
     expect(six[0]!.match(/width="25%"/g)).toHaveLength(8);
   });
