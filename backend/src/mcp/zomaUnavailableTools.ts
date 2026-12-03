@@ -58,21 +58,24 @@ export const ZOMA_UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set<string>([...C
 
 const CATALOG_SET: ReadonlySet<string> = new Set<string>(CATALOG_TOOLS);
 
-/** Matches every refusal below, so the next step can tell the agent not to retry (zomaNextStep.ts). */
-export const ZOMA_UNAVAILABLE_PATTERN = /not available in Zoma yet/;
+const CATALOG_UNAVAILABLE =
+  'Product catalogs, product feeds and business Pages are not available in Zoma yet: Meta has not given Zoma ' +
+  'the permission they need. Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
+const AD_LIBRARY_UNAVAILABLE = 'Meta Ad Library search (competitor ads) is not available in Zoma yet. Nothing was searched.';
 
 /** The refusal for a call to an unavailable tool (null when the tool is available). */
 export function zomaUnavailableToolMessage(toolName: string): string | null {
-  if (CATALOG_SET.has(toolName)) {
-    return (
-      'Product catalogs, product feeds and business Pages are not available in Zoma yet: Meta has not given Zoma ' +
-      'the permission they need. Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.'
-    );
-  }
-  if (AD_LIBRARY_TOOLS.includes(toolName as (typeof AD_LIBRARY_TOOLS)[number])) {
-    return 'Meta Ad Library search (competitor ads) is not available in Zoma yet. Nothing was searched.';
-  }
+  if (CATALOG_SET.has(toolName)) return CATALOG_UNAVAILABLE;
+  if ((AD_LIBRARY_TOOLS as readonly string[]).includes(toolName)) return AD_LIBRARY_UNAVAILABLE;
   return null;
+}
+
+/**
+ * True only for the exact refusal above, so the next step can tell the agent not to retry (zomaNextStep.ts).
+ * Exact match, not a substring: other errors echo the caller's own text (field names, params).
+ */
+export function isZomaUnavailableRefusal(message: string): boolean {
+  return message === CATALOG_UNAVAILABLE || message === AD_LIBRARY_UNAVAILABLE;
 }
 
 /** A tools/list without the unavailable tools. */

@@ -446,6 +446,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
   const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
   const toolName = advertised.toolName;
+  // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
+  // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
+  const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName);
+  if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // ENG-2747 (option B): refused before any upstream call or metering.
   if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
@@ -455,10 +459,6 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     });
     throw new MetaToolkitRefusal(DATABRICKS_READ_ONLY_MESSAGE);
   }
-  // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
-  // or metering, on every client, with the reason instead of Meta's raw permission error.
-  const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName);
-  if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // ENG-3130: a call is billable only when it succeeded. Thrown calls never get here; a result
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
   // metered either. Each metered call is one Stripe meter event (no-op while billing is off);

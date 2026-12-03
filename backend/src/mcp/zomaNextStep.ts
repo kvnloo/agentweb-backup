@@ -10,7 +10,7 @@
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
-import { ZOMA_UNAVAILABLE_PATTERN } from './zomaUnavailableTools';
+import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -63,7 +63,7 @@ const UNAVAILABLE_NEXT =
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
-  if (ZOMA_UNAVAILABLE_PATTERN.test(message)) return UNAVAILABLE_NEXT;
+  if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
   // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
   // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
   // the read-only step.
