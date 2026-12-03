@@ -15,6 +15,7 @@ const mockStartLive = jest.fn(async () => {});
 const mockSendText = jest.fn(async () => {});
 const mockSendAudio = jest.fn(async () => {});
 const mockCloseLive = jest.fn();
+const mockCloseOfSocket = jest.fn();
 const mockRespond = jest.fn(async () => 'a response');
 
 jest.mock('../app', () => ({ __esModule: true, default: (_req: any, res: any) => res.end() }));
@@ -47,6 +48,7 @@ jest.mock('../services/liveVoiceService', () => ({
   sendAudioChunk: (...a: any[]) => (mockSendAudio as any)(...a),
   sendAudioStreamEnd: jest.fn(async () => {}),
   closeLiveSession: (...a: any[]) => mockCloseLive(...a),
+  closeLiveSessionsOfSocket: (...a: any[]) => mockCloseOfSocket(...a),
   hasLiveSession: () => true,
   drainLiveVoiceToolExecutions: jest.fn(),
   LiveSessionStartCancelledError: class extends Error {},
@@ -210,7 +212,7 @@ describe('an open delegate socket', () => {
     client.emit('live:text', { sessionId: 'sess-1', text: 'post this' });
     await until(() => heard.dropped !== undefined, 'the socket to be dropped');
     expect(mockSendText).not.toHaveBeenCalled();
-    expect(mockCloseLive).toHaveBeenCalledWith('sess-1', socket.id);
+    expect(mockCloseOfSocket).toHaveBeenCalledWith(socket.id);
   });
 
   it.each(WITHDRAWALS)('is dropped within a minute, with no message from it, once %s', async (_label, mint, withdraw) => {
@@ -219,7 +221,7 @@ describe('an open delegate socket', () => {
     withdraw();
     await jest.advanceTimersByTimeAsync(60_000);
     await until(() => heard.dropped !== undefined, 'the socket to be dropped');
-    expect(mockCloseLive).toHaveBeenCalledWith('sess-1', socket.id);
+    expect(mockCloseOfSocket).toHaveBeenCalledWith(socket.id);
     expect(await io.in(room).fetchSockets()).toHaveLength(0);
   });
 
@@ -230,6 +232,7 @@ describe('an open delegate socket', () => {
     await until(() => mockSendText.mock.calls.length === 1, 'the text to be sent');
     expect(heard.dropped).toBeUndefined();
     expect(mockCloseLive).not.toHaveBeenCalled();
+    expect(mockCloseOfSocket).not.toHaveBeenCalled();
   });
 
   it('survives a failed account read, and is dropped once the reads recover and refuse it', async () => {
@@ -239,6 +242,7 @@ describe('an open delegate socket', () => {
     await pause();
     expect(heard.dropped).toBeUndefined();
     expect(mockCloseLive).not.toHaveBeenCalled();
+    expect(mockCloseOfSocket).not.toHaveBeenCalled();
 
     mockUsers['cust-1'].delegateTokenEpoch = 2;
     mockRead.mockImplementation(async (id: string) => mockUsers[id]);
@@ -281,6 +285,7 @@ describe('an open delegate socket', () => {
     expect(mockStartLive).not.toHaveBeenCalled();
     expect(mockSendText).not.toHaveBeenCalled();
     expect(mockCloseLive).not.toHaveBeenCalled();
+    expect(mockCloseOfSocket).not.toHaveBeenCalled();
     expect(heard.dropped).toBeUndefined();
   });
 
