@@ -26,7 +26,7 @@ const { toolkitManifest, zomaMcpInstructions } = require('../routes/metaToolkit'
 
 const PLATFORM_FLAGS = { ZOMA_GOOGLE_ENABLED: 'true', ZOMA_X_ADS_ENABLED: 'true', ZOMA_LINKEDIN_ADS_ENABLED: 'true' };
 
-function makeDeps() {
+function makeDeps(redirectUris: string[] = ['https://claude.ai/api/mcp/auth_callback']) {
   const raw = {
     validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }),
     validateOAuthToken: jest.fn().mockResolvedValue({ userId: 'u1', clientId: 'c1' }),
@@ -46,7 +46,7 @@ function makeDeps() {
     prepareUpload: jest.fn().mockResolvedValue({ url: 'u' }),
     runZomaTool: jest.fn().mockResolvedValue({ ok: true }),
     // Claude's redirect: not a Databricks caller, so only the new gate can refuse.
-    getOAuthClientRedirectUris: jest.fn().mockResolvedValue(['https://claude.ai/api/mcp/auth_callback']),
+    getOAuthClientRedirectUris: jest.fn().mockResolvedValue(redirectUris),
   };
   return { deps: raw as unknown as MetaToolkitGatewayDeps, raw };
 }
@@ -124,4 +124,25 @@ describe('ENG-3226 the next step after the refusal is a dead end for retries, no
       expect(step).not.toMatch(/then retry|Call zoma_status/);
     }
   });
+
+  it('a message that only quotes the phrase (e.g. an echoed field name) keeps its normal next step', () => {
+    for (const message of [
+      'Unsupported campaign field(s): not available in Zoma yet. Supported fields: id, name.',
+      'Not allowed: not available in Zoma yet.',
+    ]) {
+      const step = zomaNextStep('meta_ads_read', {}, { success: false, message }, {}) ?? '';
+      expect(step).not.toMatch(/^Tell the user this is not available in Zoma yet/);
+    }
+  });
 });
+
+describe('ENG-3226 a Databricks caller gets the same refusal, not the switch-clients advice', () => {
+  it.each(['meta_catalog_create', 'meta_list_catalogs', 'ads_library_search'])('%s', async (toolName) => {
+    const { deps, raw } = makeDeps(['https://dbc-519ea225-682e.cloud.databricks.com/login/oauth/http.html']);
+    const r: any = await handleMetaToolkitCall({ authorization: 'Bearer oauth_fixture', toolName, args: { account_id: '123' } }, deps);
+    expect(r).toEqual({ success: false, message: zomaUnavailableToolMessage(toolName) });
+    expect(r.message).not.toMatch(/read-only|Claude, ChatGPT/);
+    for (const fn of [raw.execute, raw.executeWrite, raw.recordUsage, raw.recordWrite, raw.reportBillableCall]) expect(fn).not.toHaveBeenCalled();
+  });
+});
+
