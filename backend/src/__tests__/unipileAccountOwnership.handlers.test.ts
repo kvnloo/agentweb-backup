@@ -1,0 +1,318 @@
+/**
+ * ENG-2840: the Emma outreach tool, the CRM LinkedIn routes and the Unipile SDK itself may only
+ * act with an account the caller may use, and a caller-supplied id never changes which provider
+ * endpoint is called. Only storage and outgoing HTTP are replaced (see fixtures/unipileHarness).
+ */
+import express from 'express';
+import request from 'supertest';
+
+jest.mock('../server', () => ({ io: { to: () => ({ emit: () => undefined }), emit: () => undefined }, app: {} }));
+jest.mock('../controllers/templates', () => ({
+  createTemplate: jest.fn(), getTemplates: jest.fn(), getTemplate: jest.fn(),
+  updateTemplate: jest.fn(), deleteTemplate: jest.fn(), publishTemplate: jest.fn(),
+}));
+jest.mock('../services/db', () => require('./fixtures/unipileHarness').dbModule());
+jest.mock('../services/settingsService', () => require('./fixtures/unipileHarness').settingsModule());
+jest.mock('../services/unipileConnectionsDb', () => require('./fixtures/unipileHarness').connectionsDbModule());
+jest.mock('../services/unipileSentInvitationsDb', () => require('./fixtures/unipileHarness').sentInvitationsDbModule());
+jest.mock('../services/emailEventsDb', () => require('./fixtures/unipileHarness').emailEventsDbModule());
+jest.mock('../services/linkedInConnectionHealth', () => require('./fixtures/unipileHarness').connectionHealthModule());
+jest.mock('../services/serverSignalEmitter', () => ({ emitAppSignal: async () => undefined }));
+jest.mock('../utils/secretsManager', () =>
+  require('./fixtures/unipileHarness').secretsModule(jest.requireActual('../utils/secretsManager')));
+jest.mock('../middleware/auth', () =>
+  require('./fixtures/unipileHarness').authModule(jest.requireActual('../middleware/auth')));
+
+import crmRouter from '../routes/crm';
+import { linkedinOutreach } from '../emma/impl/linkedin';
+import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import { initUnipileProfileService } from '../services/unipileProfileServiceFactory';
+import { __resetUnipileProfileServiceForTesting } from '../services/unipileProfileService';
+import { initUnipileCompanyService } from '../services/unipileCompanyServiceFactory';
+import {
+  MINUTE, addUser, provider, providerAccount, requestLines, requestsNaming, resetWorld, setSitePool, store, unipileRow,
+} from './fixtures/unipileHarness';
+
+const app = express();
+app.use(express.json());
+app.use('/api/crm', crmRouter);
+
+const OLD = 90 * 24 * 60 * MINUTE;
+const noLLM = (async () => { throw new Error('no model call expected'); }) as any;
+const outreach = (userId: string, args: Record<string, unknown>) =>
+  linkedinOutreach(noLLM, userId, args).catch((err: any) => ({ success: false, error: String(err?.message ?? err) }));
+
+const writers = ['writer-1', 'writer-2', 'writer-3', 'writer-4', 'writer-5', 'writer-6'];
+
+beforeAll(() => initUnipileCompanyService());
+
+beforeEach(() => {
+  resetWorld();
+  __resetUnipileProfileServiceForTesting();
+  initUnipileProfileService();
+  store.orgs.set('org-1', { orgId: 'org-1', ownerUserId: 'olivia', shareSettings: { crm: { enabled: true } } });
+  addUser('victim', [unipileRow('victim-acc')]);
+  addUser('mallory', [unipileRow('mallory-acc')]);
+  addUser('olivia', [], { orgId: 'org-1', orgRole: 'owner' });
+  addUser('bob', [unipileRow('bob-shared', { sharedWithOrg: true }), unipileRow('bob-private')], { orgId: 'org-1', orgRole: 'member' });
+  addUser('carol', [unipileRow('carol-acc')], { orgId: 'org-1', orgRole: 'member' });
+  addUser('legacy', [unipileRow('stored-id', { config: { unipile_account_id: 'provider-id' } })]);
+  for (const w of writers) addUser(w, [unipileRow(`${w}-acc`)]);
+  const ids = ['victim-acc', 'mallory-acc', 'bob-shared', 'bob-private', 'carol-acc', 'stored-id', 'provider-id', 'pool-acc', 'pool-off', ...writers.map((w) => `${w}-acc`)];
+  for (const id of ids) provider.accounts.set(id, providerAccount(id, OLD));
+  setSitePool([{ account_id: 'pool-acc' }, { account_id: 'pool-off', enabled: false }]);
+});
+
+const profileLookups = () => provider.requests.filter((r) => r.query.get('linkedin_sections') === '*');
+
+describe('Emma linkedin_outreach: which account a caller may name', () => {
+  const everyAction: Array<[string, Record<string, unknown>]> = [
+    ['get-profile', { provider_id: 'someone' }],
+    ['search-people', { keywords: 'cto' }],
+    ['get-company', { company_id: 'acme' }],
+    ['search-parameters', { type: 'COMPANY', keywords: 'acme' }],
+    ['list-post-engagers', { post_id: 'urn:li:activity:123' }],
+    ['list-connections', {}],
+    ['list-sent-invitations', {}],
+    ['list-received-invitations', {}],
+    ['update-conversation-history', { provider_id: 'someone', list_id: 'l', lead_id: 'x' }],
+    ['not-an-action', {}],
+  ];
+
+  it.each(everyAction)("%s refuses another customer's account", async (action, args) => {
+    const result = await outreach('mallory', { action, account_id: 'victim-acc', ...args });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not connected to your profile/);
+    expect(requestsNaming('victim-acc')).toEqual([]);
+  });
+
+  it("refuses a teammate's account that is not shared with the org", async () => {
+    const result = await outreach('carol', { action: 'list-connections', account_id: 'bob-private' });
+
+    expect(result.success).toBe(false);
+    expect(requestsNaming('bob-private')).toEqual([]);
+  });
+
+  it('refuses a disabled site-wide account', async () => {
+    const result = await outreach('mallory', { action: 'get-profile', account_id: 'pool-off', provider_id: 'someone' });
+
+    expect(result.success).toBe(false);
+    expect(requestsNaming('pool-off')).toEqual([]);
+  });
+
+  it("refuses to list a site-wide account's connections", async () => {
+    const result = await outreach('mallory', { action: 'list-connections', account_id: 'pool-acc' });
+
+    expect(result.success).toBe(false);
+    expect(requestsNaming('pool-acc')).toEqual([]);
+  });
+
+  it("reads with the caller's own account", async () => {
+    const result = await outreach('mallory', { action: 'get-profile', account_id: 'mallory-acc', provider_id: 'someone' });
+
+    expect(result.success).toBe(true);
+    expect(result.data.usedSharedAccount).toBe(false);
+  });
+
+  it("reads with the caller's own account when none is named", async () => {
+    const result = await outreach('mallory', { action: 'get-profile', provider_id: 'someone' });
+
+    expect(result.success).toBe(true);
+    expect(profileLookups().map((r) => r.query.get('account_id'))).toEqual(['mallory-acc']);
+  });
+
+  it('lists connections of an account a teammate shared with the org', async () => {
+    const result = await outreach('carol', { action: 'list-connections', account_id: 'bob-shared' });
+
+    expect(result.success).toBe(true);
+    expect(requestLines()).toContain('GET /api/v1/users/relations');
+  });
+
+  it('accepts an enabled site-wide account echoed back for a profile read', async () => {
+    const result = await outreach('mallory', { action: 'get-profile', account_id: 'pool-acc', provider_id: 'someone' });
+
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual(expect.objectContaining({ usedSharedAccount: true, sharedAccountId: 'pool-acc' }));
+  });
+
+  it("accepts the provider id of the caller's own legacy row", async () => {
+    const result = await outreach('legacy', { action: 'list-connections', account_id: 'provider-id' });
+
+    expect(result.success).toBe(true);
+  });
+});
+
+describe('caller-supplied ids cannot change the provider endpoint', () => {
+  const crafted: Array<[string, Record<string, unknown>]> = [
+    ['a profile URL with a dot segment', { action: 'get-profile', profile_url: 'https://www.linkedin.com/in/../accounts' }],
+    ['a profile URL with an encoded dot segment', { action: 'get-profile', profile_url: 'https://www.linkedin.com/in/%2E%2E' }],
+    ['a provider id with separators', { action: 'get-profile', provider_id: '../accounts' }],
+    ['a provider id with a backslash', { action: 'get-profile', provider_id: '..\\accounts' }],
+    ['a provider id with an encoded separator', { action: 'get-profile', provider_id: 'a%2F..%2Faccounts' }],
+    ['a provider id with a tab inside a dot segment', { action: 'get-profile', provider_id: '.\t.' }],
+    ['a provider id with a query string', { action: 'get-profile', provider_id: 'someone?account_id=victim-acc' }],
+    ['a company id with separators', { action: 'get-company', company_id: '../../accounts' }],
+  ];
+
+  it.each(crafted)('Emma refuses %s', async (_label, args) => {
+    const result = await outreach('mallory', { account_id: 'mallory-acc', ...args });
+
+    expect(result.success).toBe(false);
+    // Only the session preflight (its own account record and own profile) may have gone out.
+    const allowed = ['GET /api/v1/accounts/mallory-acc', 'GET /api/v1/users/slug-mallory-acc'];
+    expect(requestLines().filter((line) => !allowed.includes(line))).toEqual([]);
+  });
+
+  it.each([
+    'https://www.linkedin.com/in/john-doe?originalSubdomain=uk',
+    'https://www.linkedin.com/in/john-doe/details/experience/',
+    'https://www.linkedin.com/in/john-doe/#about',
+    'https://www.linkedin.com/in/john-doe/',
+    // The profile cache keys on the first /in/, so the lookup must be for the same person.
+    'https://www.linkedin.com/in/john-doe/overlay/in/someone-else',
+  ])('reduces %s to the profile id', async (profileUrl) => {
+    const result = await outreach('mallory', { action: 'get-profile', account_id: 'mallory-acc', profile_url: profileUrl });
+
+    expect(result.success).toBe(true);
+    expect(profileLookups().map((r) => [r.path, r.query.get('account_id')])).toEqual([['/api/v1/users/john-doe', 'mallory-acc']]);
+  });
+
+  it.each([
+    [{ profile_url: 'https://www.linkedin.com/in/j%C3%B6rg-m' }, '/api/v1/users/j%C3%B6rg-m'],
+    [{ provider_id: 'urn:li:member:12345' }, '/api/v1/users/urn:li:member:12345'],
+    [{ provider_id: 'ACoAAB_x-y' }, '/api/v1/users/ACoAAB_x-y'],
+  ])('still looks up %j', async (target, path) => {
+    const result = await outreach('mallory', { action: 'get-profile', account_id: 'mallory-acc', ...target });
+
+    expect(result.success).toBe(true);
+    expect(profileLookups().map((r) => r.path)).toEqual([path]);
+  });
+
+  it('a refused company URL leaves no cached answer behind for the real company', async () => {
+    const refused = await outreach('mallory', { action: 'get-company', account_id: 'mallory-acc', company_id: 'https://www.linkedin.com/company/acme-co' });
+    expect(refused.success).toBe(false);
+
+    await outreach('victim', { action: 'get-company', account_id: 'victim-acc', company_id: 'acme-co' });
+
+    expect(requestLines()).toContain('GET /api/v1/linkedin/company/acme-co');
+  });
+
+  const accept = (userId: string, invitationId: string) =>
+    request(app).post(`/api/crm/linkedin/received-invitations/${encodeURIComponent(invitationId)}/accept`)
+      .set('x-test-user', userId).send({ accountId: `${userId}-acc`, sharedSecret: 'placeholder' });
+  const withdraw = (userId: string, invitationId: string) =>
+    request(app).post(`/api/crm/linkedin/sent-invitations/${encodeURIComponent(invitationId)}/withdraw`)
+      .set('x-test-user', userId).send({ accountId: `${userId}-acc` });
+
+  it('CRM invitation withdraw cannot delete another account', async () => {
+    const res = await withdraw('writer-1', '../../../accounts/victim-acc');
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(provider.requests).toEqual([]);
+  });
+
+  it('CRM invitation accept cannot post to another endpoint', async () => {
+    const res = await accept('writer-2', '../../../webhooks');
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(provider.requests).toEqual([]);
+  });
+
+  it('CRM invitation withdraw still works', async () => {
+    const res = await withdraw('writer-3', '7234567890123456789');
+
+    expect(res.status).toBe(200);
+    expect(requestLines()).toEqual(['DELETE /api/v1/users/invite/sent/7234567890123456789']);
+  });
+
+  it('CRM invitation accept still works', async () => {
+    const res = await accept('writer-4', '7234567890123456789');
+
+    expect(res.status).toBe(200);
+    expect(requestLines()).toEqual(['POST /api/v1/users/invite/received/7234567890123456789']);
+  });
+
+  it('Emma accept-invitation cannot post to another endpoint', async () => {
+    const result = await outreach('writer-5', { action: 'accept-invitation', account_id: 'writer-5-acc', invitation_id: '../../../webhooks', shared_secret: 'placeholder' });
+
+    expect(result.success).toBe(false);
+    expect(provider.requests.filter((r) => r.method !== 'GET')).toEqual([]);
+  });
+
+  it('Emma cancel-invitation cannot delete another account', async () => {
+    const result = await outreach('writer-6', { action: 'cancel-invitation', account_id: 'writer-6-acc', invitation_id: '../../../accounts/victim-acc' });
+
+    expect(result.success).toBe(false);
+    expect(provider.requests.filter((r) => r.method !== 'GET')).toEqual([]);
+  });
+});
+
+describe('every Unipile SDK resource goes through the path check', () => {
+  const rejected: Array<[string, (client: any) => Promise<unknown>]> = [
+    ['an empty account id', (c) => c.account.getOne('')],
+    ['a blank account id', (c) => c.account.getOne('   ')],
+    ['a dot account id', (c) => c.account.delete('..')],
+    ['a padded dot account id', (c) => c.account.delete(' .. ')],
+    ['a webhook id with separators', (c) => c.webhook.delete('../accounts/victim-acc')],
+    ['a chat id with separators', (c) => c.messaging.getChat('a/../../accounts')],
+    ['a company id with a query', (c) => c.users.getCompanyProfile({ account_id: 'a', identifier: 'x?y=1' })],
+    ['a post id with a fragment', (c) => c.users.getPost({ account_id: 'a', post_id: 'x#y' })],
+    ['an invitation id with a newline', (c) => c.users.cancelInvitationSent({ account_id: 'a', invitation_id: 'x\ny' })],
+    ['an invitation id with an encoded backslash', (c) => c.users.cancelInvitationSent({ account_id: 'a', invitation_id: 'x%5Cy' })],
+    ['a raw request with a missing segment', (c) => c.request.send({ method: 'GET', path: ['users', undefined], parameters: {} })],
+  ];
+
+  it.each(rejected)('rejects %s before anything is sent', async (_label, call) => {
+    const client = await linkedInOutreachService.getClient();
+
+    await expect(call(client)).rejects.toThrow(/Invalid LinkedIn/);
+    expect(provider.requests).toEqual([]);
+  });
+
+  it('does not read a rejected id as a disconnected session', async () => {
+    await expect(linkedInOutreachService.probeAccountSession('x/y')).resolves.toBe('unknown');
+  });
+
+  it('lets ordinary ids through, including URNs', async () => {
+    const client = await linkedInOutreachService.getClient();
+
+    await client.users.getPost({ account_id: 'a', post_id: 'urn:li:ugcPost:123' });
+
+    expect(requestLines()).toEqual(['GET /api/v1/posts/urn:li:ugcPost:123']);
+  });
+});
+
+describe('POST /api/crm/check-linkedin-connections', () => {
+  const url = 'https://www.linkedin.com/in/known-person/';
+  const check = (userId: string, listId: string) =>
+    request(app).post('/api/crm/check-linkedin-connections').set('x-test-user', userId).send({ urls: [url], listId });
+
+  beforeEach(() => {
+    store.lists.set('victim-list', { listId: 'victim-list', userId: 'victim', linkedInAccountId: 'victim-acc' });
+    store.lists.set('bob-list', { listId: 'bob-list', userId: 'bob', linkedInAccountId: 'bob-shared' });
+    store.connections.push(
+      { accountId: 'victim-acc', publicProfileUrl: url, connectedAt: 1 },
+      { accountId: 'bob-shared', publicProfileUrl: url, connectedAt: 2 },
+    );
+  });
+
+  it("does not report another customer's connections through their list id", async () => {
+    const res = await check('mallory', 'victim-list');
+
+    expect(res.status).toBe(200);
+    expect(res.body.connected).toEqual([]);
+  });
+
+  it("still reports the connections behind the caller's own list", async () => {
+    const res = await check('victim', 'victim-list');
+
+    expect(res.body.connected).toHaveLength(1);
+  });
+
+  it('still reports the connections behind a list shared within the org', async () => {
+    const res = await check('carol', 'bob-list');
+
+    expect(res.body.connected).toHaveLength(1);
+  });
+});
