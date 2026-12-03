@@ -59,6 +59,10 @@ from the caller.
 - The shared profile and company caches ask the provider under the id with surrounding spaces
   removed. A failed or empty lookup is served again only to the same spelling, because the cache key
   lower-cases ids.
+- Neither shared lookup cache stores a failure of the account that made the lookup (auth status,
+  rate limit, or wording or error type naming a disconnect, credentials, checkpoint, restriction or
+  removed account) or a timeout; the next lookup asks the provider. Server and validation faults and
+  an unknown target are cached as before. The rule is `isCacheableUnipileLookupFailure`.
 - `listUserOwnedUnipileAccountIds` returns both ids of a legacy row, Unipile's first (pass
   `oneNamePerAccount` to count accounts). The CRM sent and received invitation lists and the daily
   quota accept either, and default to Unipile's.
@@ -73,14 +77,15 @@ from the caller.
 If either is wrong the symptom is a refused first connection; refusals are logged as
 `Refused to add account`.
 
+The error types and wording that mark a lookup failure as the account's own, beyond a 401, 403 or
+429 status, have also not been seen from the live provider.
+
 ### Not covered
 
 - Account records saved before this change are not re-checked. Whether another customer outside the
   caller's org already holds an id cannot be answered without an index on Unipile id, which is a
   data-plane change. For an account with nothing cached yet, the 30-minute window is what protects it
   across orgs.
-- The company cache still stores a failure caused by the account used for the lookup, and serves it
-  to every customer for an hour. The profile cache already leaves those out.
 - A cached failure cannot be overwritten before it expires, so while one lasts, other spellings of
   the id ask the provider each time.
 - Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
