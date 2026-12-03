@@ -28,7 +28,8 @@ jest.mock('../services/v0Service', () => ({
   resolveLandingPageLiveUrl: jest.fn(async () => mockPage.deployedUrl),
   commitFilesToRepoMain: (...a: any[]) => mockCommit(...a),
 }));
-jest.mock('../utils/secretsManager', () => ({ getGitHubOrgToken: jest.fn().mockResolvedValue({ token: 'placeholder' }) }));
+const mockToken = jest.fn();
+jest.mock('../utils/secretsManager', () => ({ getGitHubOrgToken: () => mockToken() }));
 jest.mock('axios');
 
 import router, { _resetRateLimitState } from '../routes/landingPageGeneration';
@@ -50,6 +51,7 @@ beforeEach(() => {
   http.post.mockImplementation(() => ok({ sha: SHA }));
   http.patch.mockImplementation(() => ok({}));
   mockCommit.mockResolvedValue({ pushedCommitSha: SHA });
+  mockToken.mockResolvedValue({ token: 'placeholder' });
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -94,6 +96,7 @@ describe.each(HOSTILE)('a hostile file path (%s)', (_label, path) => {
     const res = await request(app).put('/lp/generated/page-123/github-edit').send({ file_path: path, content: 'x', branch: 'draft/agentweb-preview' });
     expect(res.status).toBe(400);
     expect(sent()).toEqual([]);
+    expect(mockToken).not.toHaveBeenCalled();
   });
 
   it('is refused by update-files before anything is committed', async () => {
@@ -101,6 +104,7 @@ describe.each(HOSTILE)('a hostile file path (%s)', (_label, path) => {
     expect(res.status).toBe(400);
     expect(sent()).toEqual([]);
     expect(mockCommit).not.toHaveBeenCalled();
+    expect(mockToken).not.toHaveBeenCalled();
   });
 
   if (typeof path === 'string') {
@@ -111,6 +115,7 @@ describe.each(HOSTILE)('a hostile file path (%s)', (_label, path) => {
       const res = await request(app).get(`/lp/generated/page-123/${route}`).query({ path, ...extra });
       expect(res.status).toBe(400);
       expect(sent()).toEqual([]);
+      expect(mockToken).not.toHaveBeenCalled();
     });
   }
 });
@@ -155,8 +160,11 @@ describe('the history of one file', () => {
   });
 
   it.each(['..', 'app/../../x', 'app\\..\\x', '.github/workflows/x.yml', '.GitHub/workflows/x.yml'])('is refused for %j', async (path) => {
+    // Refused on what was asked, so also when the organisation token cannot be had.
+    mockToken.mockRejectedValue(new Error('no token'));
     expect((await history(path)).status).toBe(400);
     expect(sent()).toEqual([]);
+    expect(mockToken).not.toHaveBeenCalled();
   });
 });
 
