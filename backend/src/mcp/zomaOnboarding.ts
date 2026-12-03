@@ -103,7 +103,7 @@ export interface ZomaReadiness {
    * ads_management grant, so reads work but the write gate refuses every change on it. `link` is
    * then a reconnect link (auth_type=rerequest) and setup is not "All set".
    */
-  meta: { ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string; reason?: 'meta_reconnect_for_changes' };
+  meta: { ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string; reason?: 'meta_reconnect_for_changes'; reconnect_account_ids?: string[] };
   /**
    * ENG-2823/ENG-2973: always present. While the Google Ads provider is disabled
    * (ZOMA_GOOGLE_ENABLED off) it is `{ available: false, ready: false, accounts: [],
@@ -458,8 +458,10 @@ export async function getZomaReadiness(
   // A connection without a recorded ads_management grant reads fine, but the write gate refuses every
   // change on it and tells the user to get a reconnect link from zoma_status, so offer that link here.
   // Read-only callers never change ads, so it does not apply to them.
-  if (!readOnly && meta.ready && meta.accounts.some((a) => a.ads_management !== 'granted')) {
+  const lackingAdsPermission = meta.accounts.filter((a) => a.ads_management !== 'granted').map((a) => a.account_id);
+  if (!readOnly && meta.ready && lackingAdsPermission.length > 0) {
     meta.reason = 'meta_reconnect_for_changes';
+    meta.reconnect_account_ids = lackingAdsPermission;
     if (mintLinks) {
       try {
         meta.link = await deps.buildMetaConnectUrl(userId);
@@ -553,7 +555,9 @@ export async function getZomaReadiness(
   // A read-only caller never needs a payment method: reads work without one.
   readiness.next_step = nextStep(adsExperience, readOnly ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads)
     ?? (blocker ? formatMetaPageBlocker(blocker) : null)
-    ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested' ? metaReconnectForChangesText(meta.link) : null);
+    ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested'
+      ? metaReconnectForChangesText(meta.link, meta.reconnect_account_ids, meta.accounts.length)
+      : null);
   if (readOnly) {
     readiness.payment = { ready: payment.ready, required: false };
     readiness.read_only = true;
@@ -563,9 +567,11 @@ export async function getZomaReadiness(
 }
 
 /** What zoma_status says when a Meta connection can read but was not granted permission to change ads. */
-export function metaReconnectForChangesText(link?: string): string {
+export function metaReconnectForChangesText(link?: string, accountIds: string[] = [], totalAccounts = accountIds.length): string {
+  // Name the accounts only when some others can already be changed, so the user knows which ones this is about.
+  const which = accountIds.length && accountIds.length < totalAccounts ? ` on ${accountIds.map((id) => `act_${id}`).join(', ')}` : '';
   return [
-    'Reading your Meta campaigns and reports works. Changing ads needs one more permission from Meta.',
+    `Reading your Meta campaigns and reports works. Changing ads${which} needs one more permission from Meta.`,
     link
       ? `Reconnect Meta and allow Zoma to manage your ads → ${link}`
       : 'Call zoma_status again for a fresh Meta reconnect link (the link could not be created just now).',
@@ -668,7 +674,13 @@ export function formatZomaStatus(r: ZomaReadiness): string {
     `  ${box(r.meta.ready)} Meta ad account connected${
       r.meta.accounts.length ? ` (${r.meta.accounts.map((a) => `${a.account_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})` : ''
     }${!r.meta.ready && r.google_ads.available && r.google_ads.ready && r.meta.link ? ` → ${r.meta.link}` : ''}`,
-    ...(r.meta.reason === 'meta_reconnect_for_changes' ? ['  [ ] Meta permission to change ads'] : []),
+    ...(r.meta.reason === 'meta_reconnect_for_changes'
+      ? [`  [ ] Meta permission to change ads${
+        r.meta.reconnect_account_ids?.length && r.meta.reconnect_account_ids.length < r.meta.accounts.length
+          ? ` (${r.meta.reconnect_account_ids.join('; ')})`
+          : ''
+      }`]
+      : []),
     ...(r.blocker ? ['  [ ] Facebook Page usable for ads'] : []),
     ...(r.google_ads.available
       ? [`  ${box(r.google_ads.ready)} Google Ads account connected${
