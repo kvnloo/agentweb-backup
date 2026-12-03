@@ -1390,12 +1390,6 @@ export async function linkedinOutreach(
     }
   }
   const withRouting = (data: any) => withAccountRoutingDisclosure(accountRouting, data);
-  // ENG-2840: an account routed to in place of the named one is judged like any other.
-  if (accountRouting) {
-    const refused = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
-    if (refused) return withRouting(refused);
-  }
-
   // For read-only actions (get-profile, search-people, get-company), fall back to
   // site-wide Unipile accounts when the user has no personally-connected account.
   // Write actions (send-invite, send-message, etc.) are excluded from this fallback —
