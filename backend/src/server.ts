@@ -613,6 +613,10 @@ createTestAccount().then(async () => {
   // Skipped under Jest (shouldBootstrapBackgroundJobs), where no settings I/O may happen.
   // (refresh never rejects and logs its own failure once.)
   if (shouldBootstrapBackgroundJobs()) {
+    // Non-secret config moved out of the full EB environment (4096-char limit) into SSM
+    // Parameter Store. EB properties still win; bounded 3s, never blocks boot on failure.
+    const { loadSsmConfigEnv } = await import('./config/ssmConfigEnv');
+    await loadSsmConfigEnv();
     const { refreshVendorRateOverrides } = await import('./utils/vendorRateCard');
     await refreshVendorRateOverrides();
   }
