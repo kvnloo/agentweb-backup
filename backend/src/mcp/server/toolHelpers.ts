@@ -24,6 +24,8 @@ export function ctx(context: any) {
     // own; mcpFetch signs this into the token as a claim, and the route on the far side learns who is really writing. Copied here
     // because this whitelist is the one place a tool's context becomes a self-call's: a field left out of it is a claim lost.
     restrictionProfile: context?.restrictionProfile,
+    // ENG-2840: an outside publish names its API key to the route, which reads it again before the live write.
+    outsidePublishKeyId: context?.outsidePublishKeyId,
   };
 }
 

@@ -2231,6 +2231,10 @@ router.post("/generated/:id/revert-publish", async (req, res: Response) => {
       });
     }
 
+    // ENG-2840: an outside agent's rollback re-reads its API key here, immediately before the live write.
+    const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req, "revert_landing_page_publish"));
+    if (withdrawn) return res.status(403).json({ error: withdrawn.error });
+
     // Force-reset main back to the pre-merge SHA. Safe for these system-managed
     // repos (no external contributors) — same primitive publish uses to advance main.
     await axios.patch<any>(
@@ -3106,9 +3110,19 @@ router.post("/generated/:id/session-tracking", editRateLimiter, async (req, res:
       return res.status(400).json({ error: "htmlPath must be a string" });
     }
 
+    // ENG-2840: an outside agent's call re-reads its API key immediately before the commit to the live branch.
+    const outsideRecheck = (req as unknown as AuthenticatedRequest).outsidePublishKeyId
+      ? publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "enable_session_tracking")
+      : undefined;
     const result = await enableSessionTrackingForPage(auth.page, {
       overrideExistingTracker: overrideExistingTracker === true,
       ...(htmlPath !== undefined ? { htmlPath } : {}),
+      ...(outsideRecheck ? {
+        beforeCommit: async () => {
+          const withdrawn = await publishWithdrawnMidFlight(outsideRecheck);
+          if (withdrawn) throw new SessionTrackingError("publish_withdrawn", withdrawn.error, 403);
+        },
+      } : {}),
     });
     res.json({
       success: true,

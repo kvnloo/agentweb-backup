@@ -30,6 +30,11 @@ export interface AuthenticatedRequest extends Request {
    * is a visitor's write.
    */
   restrictionProfile?: RestrictionProfileId;
+  /**
+   * ENG-2840: the id of the outside caller's API key when this is a self-call made while it publishes or rolls a publish back (the `_opk`
+   * claim). Set ONLY from a verified `_svc` token. The route reads the key again immediately before it changes anything live.
+   */
+  outsidePublishKeyId?: string;
 }
 
 export interface UserPayload {
@@ -47,6 +52,8 @@ export interface UserPayload {
   _svc?: boolean;
   /** ENG-2816 (step 3): the restriction profile the self-call acts under. Only meaningful on a `_svc` token; see `restrictionProfileOfToken`. */
   _rp?: unknown;
+  /** ENG-2840: API key id of an outside publish. Only meaningful on a `_svc` token; see `outsidePublishKeyOfToken`. */
+  _opk?: unknown;
   // Delegation fields
   delegateAccess?: {
     scope?: 'evaluation';
@@ -234,6 +241,12 @@ export function restrictionProfileOfToken(decoded: UserPayload | undefined): Res
   return normalizeRestrictionClaim(decoded._rp);
 }
 
+/** ENG-2840: the outside publishing key a verified self-call token names, or undefined. Trusted only on `_svc`, like `_rp` above. */
+export function outsidePublishKeyOfToken(decoded: UserPayload | undefined): string | undefined {
+  if (!decoded || decoded._svc !== true || decoded.delegateAccess) return undefined;
+  return typeof decoded._opk === 'string' && decoded._opk ? decoded._opk : undefined;
+}
+
 export async function authenticateToken(req: Request, res: Response, next: NextFunction) {
   const result = await getUserFromToken(req);
 
@@ -256,6 +269,7 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
   authReq.user = result.user;
   authReq.isSelfCall = result.decoded?._svc === true;
   authReq.restrictionProfile = restrictionProfileOfToken(result.decoded);
+  authReq.outsidePublishKeyId = outsidePublishKeyOfToken(result.decoded);
 
   // Handle delegate info if needed (for backward compatibility)
   if (result.decoded?.delegateAccess && result.adminUser) {
