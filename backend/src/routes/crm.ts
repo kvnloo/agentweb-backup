@@ -5328,7 +5328,7 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
     }
 
     // ENG-2840: a message that names the list's lapsed account took it from the list.
-    if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', userId, accountId: requestedAccountId })) {
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', accountId: requestedAccountId })) {
       return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
     }
 
@@ -5466,7 +5466,7 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     }
 
     // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
-    if (await isSendRefusedOnLapsedList(list as any, { kind: 'invite', userId, accountId: requestedAccountId })) {
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'invite', accountId: requestedAccountId })) {
       return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
     }
 

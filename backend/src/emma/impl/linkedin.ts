@@ -1288,11 +1288,11 @@ async function lapsedListSendRefusal(userId: string, action: string, listId: unk
   if (!list?.linkedInAccountId) return null;
   const { canDestructiveCrmList } = await import('../../services/crmAccessControl');
   if (!(await canDestructiveCrmList(userId, list))) return null;
-  if (!(await isSendRefusedOnLapsedList(list, { kind, userId, accountId }))) return null;
+  if (!(await isSendRefusedOnLapsedList(list, { kind, accountId }))) return null;
   return {
     success: false,
     code: LIST_ACCOUNT_UNAVAILABLE.code,
-    error: `${LIST_ACCOUNT_UNAVAILABLE.message} Ask the user to do that; do not retry without list_id.`,
+    error: `${LIST_ACCOUNT_UNAVAILABLE.message} Ask the user to do that, or to say which account to send from; do not pick one yourself or retry without list_id.`,
   };
 }
 

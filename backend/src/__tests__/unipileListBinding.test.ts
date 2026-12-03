@@ -356,11 +356,18 @@ describe('sending on a list whose assigned account has lapsed', () => {
 
   it.each([
     ['that names no account', {}],
-    ["naming the sender's own account, as the portal does with a default", { accountId: 'ada-acc' }],
     ['naming the lapsed account', { accountId: 'dave-private' }],
     ['naming something that is not an id', { accountId: 7 }],
   ])('an invitation %s is refused', async (_label, body) => {
     expectRefused(await invite('ada', 'dave-list', body));
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it("an invitation naming the sender's own account, as the portal does with a default, is sent from it", async () => {
+    const res = await invite('ada', 'dave-list', { accountId: 'ada-acc' });
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('ada-acc')]);
     expect(requestsNaming('dave-private')).toEqual([]);
   });
 
@@ -386,7 +393,6 @@ describe('sending on a list whose assigned account has lapsed', () => {
 
   it.each([
     ['send-invite', 'naming no account', undefined],
-    ['send-invite', "naming the sender's own account", 'ada-acc'],
     ['send-invite', 'naming the lapsed account', 'dave-private'],
     ['send-message', 'naming the lapsed account', 'dave-private'],
     ['send-inmail', 'naming the lapsed account', 'dave-private'],
@@ -407,6 +413,13 @@ describe('sending on a list whose assigned account has lapsed', () => {
     expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('bob-shared')]);
   });
 
+  it("Emma's send-invite naming the sender's own account is sent from it", async () => {
+    const res = await emma('ada', { action: 'send-invite', account_id: 'ada-acc', list_id: 'dave-list' });
+    expect(res.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('ada-acc')]);
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
   it.each(['send-message', 'send-inmail'])("Emma's %s from the sender's own account is unchanged", async (action) => {
     provider.firstDegree = true;
     const res = await emma('ada', { action, account_id: 'ada-acc', list_id: 'dave-list' });
@@ -415,19 +428,15 @@ describe('sending on a list whose assigned account has lapsed', () => {
     expect(chatSenders()).toEqual(['ada-acc']);
   });
 
-  it("an invitation moved to the sender's own account because the named one is at its cap is refused", async () => {
+  it("an invitation moved off a named account at its cap routes as on any list", async () => {
     process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
     try {
       accountsOf('bob')[0].config.daily_invite_cap = 0;
 
       const res = await emma('ada', { action: 'send-invite', account_id: 'bob-shared', list_id: 'dave-list' });
-
-      expect(res).toEqual(expect.objectContaining({
-        success: false,
-        code: UNAVAILABLE_CODE,
-        accountRouting: expect.objectContaining({ fromAccountId: 'bob-shared', toAccountId: 'ada-acc' }),
-      }));
-      expect(invitesSent()).toEqual([]);
+      expect(res.data.accountRouting).toEqual(expect.objectContaining({ fromAccountId: 'bob-shared', toAccountId: 'ada-acc' }));
+      expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('ada-acc')]);
+      expect(requestsNaming('dave-private')).toEqual([]);
     } finally {
       delete process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX;
     }
