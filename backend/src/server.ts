@@ -8,12 +8,12 @@ import { DRAIN_CEILING_MS } from './utils/shutdownConstants';
 import { agentModeService } from './services/agentModeService';
 import { generateMarketingResponseWorkerService } from './services/generateMarketingResponseWorkerService';
 import dotenv from 'dotenv';
-import { getJwtSecret, assertJwtSecretAtBoot } from './config/jwt';
+import { assertJwtSecretAtBoot } from './config/jwt';
 import { logServiceSecretResolutionAtBoot } from './middleware/serviceAuth';
 import bcrypt from 'bcryptjs';
 import http from 'http';
 import { Server, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
+import { verifyLoginToken } from './utils/loginToken';
 import { chatbotDb } from './services/chatbotService';
 import { userDb } from './services/db';
 import { registerIo } from './services/sessionSockets';
@@ -123,7 +123,7 @@ io.use(async (socket, next) => {
 
   if (token) {
     try {
-      const decoded = jwt.verify(token, getJwtSecret()) as {
+      const decoded = verifyLoginToken<{
         userId?: string;
         email?: string;
         sv?: number;
@@ -131,7 +131,7 @@ io.use(async (socket, next) => {
         delegateAccess?: unknown;
         _svc?: boolean;
         isAdmin?: boolean;
-      };
+      }>(token);
 
       // Sandbox principals stream Emma over this socket like any customer, on the
       // same policy check as the HTTP layer; the primary record is read by email
@@ -184,7 +184,7 @@ io.on('connection', (socket: Socket) => {
   try {
     const token = socket.handshake.auth.token;
     if (token) {
-      const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
+      const decoded = verifyLoginToken(token);
       if (decoded.userId) {
         socket.join(`user:${decoded.userId}`);
       }
