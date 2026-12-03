@@ -1319,6 +1319,13 @@ export async function findReusablePageForRoute(
   siteId?: string,
   opts?: { refuseOverLive?: boolean }
 ): Promise<GeneratedLandingPage | null> {
+  // ENG-2840: with no slug the page's files would not get a folder of their own.
+  if (opts?.refuseOverLive && !slug) {
+    throw new OutsidePageCreateRefused(
+      "The page was not created: its name needs at least one letter (a to z) or digit, because its web address is made from them.",
+      400
+    );
+  }
   const pages = await listLandingPages(userId);
   const nowMs = Date.now();
   // Routes are per-site: /book-a-demo on Site A must never satisfy a request
@@ -1360,6 +1367,37 @@ export class LivePageUnderEditError extends Error {
     );
     this.name = "LivePageUnderEditError";
   }
+}
+
+/** ENG-2840: a page creation an outside agent asked for is refused; `status` is the answer the route gives. */
+export class OutsidePageCreateRefused extends Error {
+  constructor(message: string, readonly status: 400 | 409 | 502) {
+    super(message);
+    this.name = "OutsidePageCreateRefused";
+  }
+}
+
+/**
+ * ENG-2840: a new sub-page is committed straight to the live branch, and the repository can hold files no page record knows of. An outside
+ * agent may only create a page whose folder is not there yet. Anything but a clear "not found" refuses.
+ */
+async function assertNoLiveFilesAtRoute(repoFullName: string, slug: string, ghHeaders: Record<string, string>): Promise<void> {
+  try {
+    await axios.get(`https://api.github.com/repos/${repoFullName}/contents/app/${slug}?ref=main`, {
+      headers: ghHeaders,
+      timeout: GITHUB_API_TIMEOUT_MS,
+    });
+  } catch (err: any) {
+    if (err?.response?.status === 404) return;
+    throw new OutsidePageCreateRefused(
+      `The page was not created: the live site could not be checked for files already at /${slug}. Try again.`,
+      502
+    );
+  }
+  throw new OutsidePageCreateRefused(
+    `The page was not created: the live site already has files at /${slug}, so creating it would replace them. Choose another name.`,
+    409
+  );
 }
 
 export type LandingSiteMode = "unified" | "separate";
@@ -1502,7 +1540,7 @@ async function addSubPage(
     });
   }
   return addPageToExistingRepo(
-    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride
+    site, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, outsideCaller
   );
 }
 
@@ -1592,7 +1630,7 @@ export async function generateLandingPage(
     // ── Add new page route to existing repo (no v0 call) ──
     // Legacy (DURABLE_LANDING_GENERATION off) also adds sub-pages, so the override has to
     // reach here too — otherwise the picker is silently ignored wherever the flag isn't on.
-    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride);
+    return addPageToExistingRepo(siteRecord, userId, prompt, name, brandContext, leadListId, templateHtml, originatingSessionId, bridgeOutUrl, metaPixelOverride, opts?.outsideCaller);
   }
 
   const existingPages = await listLandingPages(userId);
@@ -2070,7 +2108,8 @@ async function addPageToExistingRepo(
   templateHtml?: string,
   originatingSessionId?: string,
   bridgeOutUrl?: string,
-  metaPixelOverride?: { pixelId: string; accountId: string }
+  metaPixelOverride?: { pixelId: string; accountId: string },
+  outsideCaller?: boolean
 ): Promise<GeneratedLandingPage> {
   const id = uuidv4();
   const now = new Date().toISOString();
@@ -2169,6 +2208,12 @@ async function addPageToExistingRepo(
   if (existingPage.googleAdsConversionId) record.googleAdsConversionId = existingPage.googleAdsConversionId;
   if (existingPage.googleAdsConversionLabel) record.googleAdsConversionLabel = existingPage.googleAdsConversionLabel;
   if (existingPage.googleAdsCustomerId) record.googleAdsCustomerId = existingPage.googleAdsCustomerId;
+
+  // ENG-2840: before anything is recorded or generated.
+  if (outsideCaller) {
+    const { token } = await getGitHubOrgToken();
+    await assertNoLiveFilesAtRoute(repoFullName, slug, { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" });
+  }
 
   await dynamodb.put({ TableName: TABLE_NAME, Item: record }).promise();
 
@@ -2685,6 +2730,9 @@ async function addPageToExistingRepo(
        * needs it to refuse the launch.
        */
     }
+
+    // ENG-2840: looked at again right before the commit, because generating the page takes minutes.
+    if (outsideCaller) await assertNoLiveFilesAtRoute(repoFullName, slug, ghHeaders);
 
     const { pushedCommitSha, pushTimestampMs } = await commitFilesToRepoMain(
       repoFullName,
