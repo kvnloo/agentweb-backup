@@ -185,6 +185,7 @@ export function assertSafeSelfCallPath(path: string): void {
     !pathname.startsWith('/api/') ||
     /[\\#\u0000-\u001f\u007f]/.test(String(path)) ||
     /%2e/i.test(pathname) ||
+    String(path).endsWith(' ') || // the URL parser drops a space at the end, which can leave a dot segment behind
     segments.some((segment, i) => segment === '.' || segment === '..' || (segment === '' && i < segments.length - 1));
   if (unsafe) {
     throw new Error('Invalid request: an id in this call contains characters that are not allowed. Nothing was sent.');
