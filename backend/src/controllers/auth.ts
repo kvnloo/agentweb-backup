@@ -10,6 +10,7 @@ import { Profile } from "passport-google-oauth20";
 import { waitlistDb } from "../services/waitlistDb";
 import { v4 as uuidv4 } from "uuid";
 import { emailService } from "../services/emailService";
+import { buildPasswordResetEmail } from "../services/passwordResetEmail";
 import crypto from "crypto";
 import { getTierConfig, DEFAULT_PAGES } from "../services/subscriptionService";
 import { syncNewUserToLeadList } from "../services/crmAutoSyncService";
@@ -832,69 +833,19 @@ export const forgotPassword = async (req: Request, res: Response) => {
       resetPasswordExpires: resetTokenExpiry.toISOString()
     });
 
-    // Send reset email
-    const resetUrl = `${process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174'}/reset-password?token=${resetToken}`;
-    
-    const emailHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="text-align: center; margin-bottom: 30px;">
-          <h1 style="color: #1B2549; margin: 0;">AgentWeb</h1>
-          <p style="color: #666; margin: 5px 0;">Customer Portal</p>
-        </div>
-        
-        <div style="background: #f8f9fa; padding: 30px; border-radius: 8px; margin-bottom: 20px;">
-          <h2 style="color: #1B2549; margin-top: 0;">Password Reset Request</h2>
-          <p style="color: #333; line-height: 1.6;">
-            You requested a password reset for your AgentWeb account. Click the button below to reset your password:
-          </p>
-          
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${resetUrl}" 
-               style="background: linear-gradient(90deg, #643B7E 0%, #6F3DFD 100%); 
-                      color: white; 
-                      padding: 12px 30px; 
-                      text-decoration: none; 
-                      border-radius: 6px; 
-                      display: inline-block;
-                      font-weight: bold;">
-              Reset Password
-            </a>
-          </div>
-          
-          <p style="color: #666; font-size: 14px; margin-top: 20px;">
-            If the button doesn't work, copy and paste this link into your browser:<br>
-            <a href="${resetUrl}" style="color: #643B7E; word-break: break-all;">${resetUrl}</a>
-          </p>
-        </div>
-        
-        <div style="text-align: center; color: #666; font-size: 12px;">
-          <p>This link will expire in 1 hour for security reasons.</p>
-          <p>If you didn't request this password reset, please ignore this email.</p>
-        </div>
-      </div>
-    `;
+    // Send reset email. ENG-3234: a Zoma account gets a Zoma-branded email and reset page.
+    const zoma = (user as { signupProduct?: unknown }).signupProduct === 'zoma';
+    const resetEmail = buildPasswordResetEmail({
+      frontendUrl: process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174',
+      resetToken,
+      brand: zoma ? 'zoma' : 'agentweb',
+    });
 
-    const emailText = `
-AgentWeb Customer Portal - Password Reset Request
-
-You requested a password reset for your AgentWeb account.
-
-To reset your password, visit: ${resetUrl}
-
-This link will expire in 1 hour for security reasons.
-
-If you didn't request this password reset, please ignore this email.
-
-Best regards,
-The AgentWeb Team
-    `;
-
-    await emailService.sendEmail(
-      email,
-      'Reset Your AgentWeb Password',
-      emailText,
-      emailHtml
-    );
+    if (zoma) {
+      await emailService.sendZomaEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    } else {
+      await emailService.sendEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    }
 
     res.json({ 
       message: "If an account with that email exists, we've sent a password reset link." 

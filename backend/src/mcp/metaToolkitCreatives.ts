@@ -101,7 +101,7 @@ export interface MetaToolkitCreativeDeps {
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
 const s3 = async () => import('../utils/s3Utils');
 
-const defaultDeps: MetaToolkitCreativeDeps = {
+export const defaultDeps: MetaToolkitCreativeDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
   // ENG-2928: a staged file can also feed a Google Ads ASSET UPLOAD, so a Google-only user may stage.
   assertUploadReady: async (userId) => {
@@ -139,7 +139,9 @@ const defaultDeps: MetaToolkitCreativeDeps = {
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readCreative: async (userId, accountId, creativeId) =>
     (await ams()).manageMetaAdsAdCreatives(userId, 'GET', accountId, { creative_id: creativeId }),
-  connectLink: async (userId) => (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing'),
+  // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages, not the portal.
+  connectLink: async (userId) =>
+    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   now: () => Date.now(),
   videoWaitMs: 90_000,

@@ -39,6 +39,8 @@ describe('assertSafeSelfCallPath', () => {
     '/api/tasks/abc?x=1#frag', // a raw # after the ? is refused too
     '/api/tasks/abc?x=a\\b',
     '/api/tasks/a\nb/execute',
+    '/api/tasks/.. ', // the URL parser reads this as "/api/"
+    '/api/tasks/. ',
     '/mcp',
     'http://evil.example/api/x',
   ])('refuses %j', (p) => expect(() => assertSafeSelfCallPath(p)).toThrow(/not allowed/));

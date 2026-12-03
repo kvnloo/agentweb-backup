@@ -137,8 +137,35 @@ Send that key as `Authorization: Bearer aw_YOUR_KEY` on requests to `https://api
 
 **Session Behavior:**
 - Sessions auto-expire after 1 hour of inactivity
+- A session belongs to the kind of credential that opened it and, for API keys, to that key. Switching to another key, or between a key and a sign-in, needs a new session (the old id answers 404, which MCP clients handle by reinitializing). Another credential cannot end a live session either
 - All tools are available immediately (no skill installation required)
 - Tool execution is synchronous except for browser automation tasks
+
+### Publishing Directly (opt-in scope)
+
+These put something live, change what is live, or take it down: `emma_publish_social_post` and `emma_publish_blog_post` with `publish: true`, `publish_landing_page_changes`, `enable_session_tracking`, `revert_landing_page_publish`, `delete_landing_page`, and `emma_edit_landing_page` with `publish: true` or `revert_last_publish: true`. Over MCP they need an API key that holds the `content:publish` scope. Default keys do not have it, a signed-in OAuth client cannot call them, and someone acting through delegated access cannot grant it. Previews (without `publish: true`) need no scope.
+
+A blog post published this way goes only to the account's own Webflow or WordPress connection.
+
+An outside agent cannot write straight to a landing page's live branch: `edit_landing_page_file` must be given `branch: "draft/agentweb-preview"`, then publish with `publish_landing_page_changes`.
+
+```http
+POST https://api.agentweb.pro/api/v1/agent/api-keys
+Authorization: Bearer JWT_TOKEN
+Content-Type: application/json
+
+{
+  "keyName": "Publishing agent",
+  "scopes": ["tools:read", "tools:execute", "content:publish"]
+}
+```
+
+- An account may publish or delete 10 times an hour this way, all of its keys together.
+- The same publish or removal (same tool and arguments) is refused while it runs. A social or blog post, and an `emma_edit_landing_page` publish, are also refused for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting, the refusal lasts an hour when the write had started and 10 minutes when it had not.
+- Undoing a publish needs the scope but does not count towards the hourly limit.
+- If an answer says a publish may still be going out, check the account or page before sending anything again.
+- `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
+- The scope does not cover creating a new page: `generate_landing_page`, `emma_create_landing_page` and `duplicate_landing_page` put a new page online (by default under your existing site's address) with any key that may call them. Over MCP they refuse to build over a page at that address that may be live and is not up to date: one with unpublished changes, or whose build failed or was abandoned (looked for on all your sites when no `site_id` is given). They also refuse to add a page to a site whose live repository already has files at that address, even if no page record knows of them, and a name with no letter (a to z) or digit, which makes no address. Choose another name.
 
 ---
 
