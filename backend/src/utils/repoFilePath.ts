@@ -12,7 +12,7 @@ export function isSafeRepoFilePath(path: unknown): path is string {
   if (typeof path !== 'string' || path.length === 0 || path.length > MAX_REPO_FILE_PATH) return false;
   // A "%" is refused as well as encoded: an already-encoded path would otherwise silently name a different file.
   if (path.includes('%') || path.includes('\\')) return false;
-  // The URL parser drops spaces at the end of a URL, so such a path would not name the file it appears to name.
+  // A space at either end is almost always a slip in the caller's text; refused, so a path names exactly the file it appears to name.
   if (path !== path.trim()) return false;
   if (Array.from(path).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) return false;
   const segments = path.split('/');

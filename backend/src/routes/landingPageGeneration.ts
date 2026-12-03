@@ -1727,7 +1727,8 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
     const params: Record<string, string> = { per_page: "20", sha: branch };
     const filePath = req.query.path as string | undefined;
     if (filePath) {
-      if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
+      // Sent as a query parameter, not as part of the URL path: a ".." part or the workflow folder is refused, "[...slug]" is a folder name.
+      if (typeof filePath !== 'string' || filePath.split(/[\\/]/).includes('..') || /^\.github[\\/]/i.test(filePath)) {
         return res.status(400).json({ error: "Invalid file path" });
       }
       params.path = filePath;
