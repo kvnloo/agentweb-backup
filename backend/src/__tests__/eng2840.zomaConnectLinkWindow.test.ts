@@ -83,6 +83,11 @@ const metaDeps = (over: Record<string, unknown> = {}): ZomaDeviceFlowDeps => ({
 const googleLeaf = (customerId: string) => ({ type: 'leaf', customerId, name: `Acct ${customerId}`, currency: 'EUR', loginCustomerId: customerId, testAccount: false });
 const googleFound = (ids: string[], extra: Record<string, unknown> = {}) =>
   jest.fn().mockResolvedValue({ tokenSessionId: 'ts', connectableLeaves: ids.map(googleLeaf), accountTree: [], notEnabledCustomerIds: [], ...extra });
+/** Google's 401 for a login that has never used Google Ads: the callback treats it as "no account". */
+const notAdsUser = () =>
+  Object.assign(new Error('Request failed with status code 401'), {
+    response: { status: 401, data: { error: { details: [{ errors: [{ errorCode: { authenticationError: 'NOT_ADS_USER' } }] }] } } },
+  });
 const googleDeps = (over: Partial<ZomaGoogleDeps> = {}): ZomaGoogleDeps => ({
   ...defaultZomaGoogleDeps,
   enabled: () => true,
@@ -158,6 +163,7 @@ const google: Flow = {
     ['state only', (state) => completeGoogleConnect({ state }, googleDeps())],
     ['junk code', (state) => completeGoogleConnect({ state, code: 'junk' }, googleDeps())],
     ['no account', (state) => completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound([]) }))],
+    ['login never used Google Ads', (state) => completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: jest.fn().mockRejectedValue(notAdsUser()) }))],
     ['account not enabled', (state) => completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound([], { notEnabledCustomerIds: ['999'] }) }))],
     ['manager without clients', (state) =>
       completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound([], { accountTree: [{ type: 'manager', customerId: '9', children: [] }] }) }))],
