@@ -13,8 +13,10 @@ jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { keySt
 
 import { mcpToolRegistry } from '../mcp/server/mcpServerCore';
 import '../mcp/server/apiTools';
+import '../mcp/server/landingWorkflowTools';
 import {
   admitOutsidePublish,
+  liveAction,
   OutsidePublishLimiter,
   OUTSIDE_PUBLISH_COOLDOWN_MS,
   OUTSIDE_PUBLISH_HOURLY_LIMIT,
@@ -181,6 +183,17 @@ describe('the publishing tools outside agents can reach', () => {
     expect(writes()).toHaveLength(2);
   });
 
+  it('spelling out a declared default does not make it a different publish', async () => {
+    const context = outside(nextUser());
+    const args = { title_draft: 'Title', content_draft: 'Body', categories: ['news'], publish: true };
+    await mcpToolRegistry.execute('emma_publish_blog_post', args, context);
+    for (const retry of [{ ...args, length: 'medium' }, { ...args, style: 'default' }, { ...args, deep_research: false }]) {
+      await expect(mcpToolRegistry.execute('emma_publish_blog_post', retry, context)).rejects.toThrow('identical publish');
+    }
+    await mcpToolRegistry.execute('emma_publish_blog_post', { ...args, length: 'long' }, context);
+    expect(writes()).toHaveLength(2);
+  });
+
   it('asking for the account list with publish set publishes nothing and costs nothing', async () => {
     const context = outside(nextUser());
     for (let i = 0; i <= OUTSIDE_PUBLISH_HOURLY_LIMIT; i += 1) {
@@ -198,8 +211,10 @@ describe('limits', () => {
   beforeEach(() => { now = 1_000_000; limiter = new OutsidePublishLimiter(clock); });
 
   const deps = () => ({ limiter, keyStillHoldsScope: async () => true });
+  const apiError = (status: number) => new Error(`API error (${status}): no`);
+  const timeout = () => new SelfCallTimeoutError('MCP self-call timed out');
   const admit = (userId: string, args: any, over: Record<string, unknown> = {}) =>
-    admitOutsidePublish('publish_landing_page_changes', args, outside(userId, over), ['page_id', 'branch'], deps());
+    admitOutsidePublish('publish_landing_page_changes', args, outside(userId, over), { page_id: {}, branch: {} }, deps());
 
   it(`an account gets ${OUTSIDE_PUBLISH_HOURLY_LIMIT} an hour across all its keys; other accounts keep their own`, () => {
     for (let i = 0; i < OUTSIDE_PUBLISH_HOURLY_LIMIT; i += 1) admit('acc', { page_id: `p${i}` }, { apiKeyId: `key-${i % 3}` });
@@ -210,24 +225,47 @@ describe('limits', () => {
     expect(auditLines(log).some((l) => l.outcome === 'refused_limit')).toBe(true);
   });
 
-  it('the same call is refused until the cooldown has passed', () => {
-    admit('acc', { page_id: 'p', branch: 'b' });
+  it('the same call is refused until the cooldown has passed, counted from when the publish ended', async () => {
+    const first = admit('acc', { page_id: 'p', branch: 'b' });
+    now += OUTSIDE_PUBLISH_COOLDOWN_MS; // a publish that takes this long
+    await first.run(async () => ({ success: true }));
     now += OUTSIDE_PUBLISH_COOLDOWN_MS - 1;
     expect(() => admit('acc', { branch: 'b', page_id: 'p' })).toThrow('identical publish');
     now += 1;
     expect(() => admit('acc', { page_id: 'p', branch: 'b' })).not.toThrow();
   });
 
+  it('refuses a repeat for as long as the first is still running, however long that is', async () => {
+    const first = admit('acc', { page_id: 'p' });
+    now += 3 * OUTSIDE_PUBLISH_WINDOW_MS;
+    expect(() => admit('acc', { page_id: 'p' })).toThrow(/identical publish .* still running/);
+    await first.run(async () => ({ published: false }));
+    expect(() => admit('acc', { page_id: 'p' })).not.toThrow();
+  });
+
+  it('refuses a repeat for an hour when we stopped waiting during the write', async () => {
+    const first = admit('acc', { page_id: 'p' });
+    await first.run(async () => {
+      await first.context.assertPublishStillAuthorized();
+      throw timeout();
+    }).catch(() => {});
+    now += OUTSIDE_PUBLISH_WINDOW_MS - 1;
+    expect(() => admit('acc', { page_id: 'p' })).toThrow('identical publish');
+    now += 1;
+    expect(() => admit('acc', { page_id: 'p' })).not.toThrow();
+  });
+
   it('never forgets an account it is counting to make room for another', () => {
-    for (let i = 0; i < 1000; i += 1) expect(limiter.reserve(`a${i}`, 'f').ok).toBe(true);
+    for (let i = 0; i < 1000; i += 1) {
+      const reserved = limiter.reserve(`a${i}`, 'f');
+      expect(reserved.ok).toBe(true);
+      if (reserved.ok === true) limiter.settle(reserved.ticket, OUTSIDE_PUBLISH_COOLDOWN_MS);
+    }
     expect(limiter.reserve('late', 'f')).toMatchObject({ ok: false, reason: 'capacity' });
     expect(limiter.reserve('a0', 'f')).toMatchObject({ ok: false, reason: 'cooldown' });
     now += OUTSIDE_PUBLISH_WINDOW_MS;
     expect(limiter.reserve('late', 'f').ok).toBe(true);
   });
-
-  const apiError = (status: number) => new Error(`API error (${status}): no`);
-  const timeout = () => new SelfCallTimeoutError('MCP self-call timed out');
 
   /** `ready`: the tool passed the last check and started the write. */
   const cases: Array<[string, boolean, () => Promise<unknown>, number]> = [
@@ -279,5 +317,119 @@ describe('the audit line', () => {
   it('leaves out a target that is not id-shaped', async () => {
     await mcpToolRegistry.execute('emma_publish_social_post', { account_id: 'x\n[mcp_publish] forged', content: 'c', publish: true }, outside(nextUser()));
     expect(auditLines(log)[0]).not.toHaveProperty('account_id');
+  });
+});
+
+describe('every outside tool that calls a route which changes something live', () => {
+  const LIVE_WRITE_ROUTE = /\/(publish|revert-publish|session-tracking|github-edit|post-on-account|publish-blog-article)(?![-\w])/;
+
+  it('is listed here with how an outside caller is held back: a new one fails this until it is decided', () => {
+    const callers = mcpToolRegistry.getAllTools()
+      .filter((t) => !t.internalOnly && t.readOnly !== true && LIVE_WRITE_ROUTE.test(t.execute.toString()))
+      .map((t) => t.name);
+    expect(callers.sort()).toEqual([
+      'edit_landing_page_file', // draft branch only
+      'emma_edit_landing_page', // gate
+      'emma_publish_blog_post', // gate
+      'emma_publish_social_post', // gate
+      'enable_session_tracking', // gate
+      'publish_landing_page_changes', // gate
+      'revert_landing_page_publish', // gate
+    ]);
+  });
+});
+
+describe('writing a landing page file from outside', () => {
+  const file = { page_id: 'page-1', file_path: 'app/page.tsx', content: 'x' };
+  const DRAFT = 'draft/agentweb-preview';
+
+  it.each([undefined, '', 'main', 'refs/heads/main', 'Main', ['draft/agentweb-preview']])('refuses branch %p, whatever the credential', async (branch) => {
+    for (const over of [{}, { apiKeyScopes: DEFAULT_SCOPES }, { authMethod: 'oauth', apiKeyId: undefined }]) {
+      await expect(mcpToolRegistry.execute('edit_landing_page_file', { ...file, branch }, outside(nextUser(), over))).rejects.toThrow('cannot write to the live branch');
+    }
+    expect(events).toEqual([]);
+  });
+
+  it('writes the draft branch with a default key', async () => {
+    await mcpToolRegistry.execute('edit_landing_page_file', { ...file, branch: DRAFT }, outside(nextUser(), { apiKeyScopes: DEFAULT_SCOPES }));
+    expect(events).toEqual(['PUT /api/landing-pages/v0/generated/page-1/github-edit']);
+    expect(mockFetch.mock.calls[0][0].body.branch).toBe(DRAFT);
+  });
+
+  it("leaves Emma's own calls as they were", async () => {
+    await mcpToolRegistry.execute('edit_landing_page_file', file, { userId: 'portal-user' });
+    expect(events).toEqual(['PUT /api/landing-pages/v0/generated/page-1/github-edit']);
+  });
+});
+
+describe('rolling a publish back, and publishing through the edit tool', () => {
+  const REVERT = 'POST /api/landing-pages/v0/generated/page-1/revert-publish';
+  const PUBLISH = 'POST /api/landing-pages/v0/generated/page-1/publish';
+  const ROLLBACKS: Array<[string, Record<string, unknown>]> = [
+    ['revert_landing_page_publish', { page_id: 'page-1' }],
+    ['emma_edit_landing_page', { page_id: 'page-1', revert_last_publish: true }],
+  ];
+  const edit = { page_id: 'page-1', instructions: 'new headline', publish: true };
+
+  describe.each(ROLLBACKS)('%s', (tool, args) => {
+    it.each([
+      ['a default key', { apiKeyScopes: DEFAULT_SCOPES }],
+      ['a signed-in OAuth client', { authMethod: 'oauth', apiKeyId: undefined, apiKeyScopes: undefined }],
+    ])('is refused for %s', async (_label, over) => {
+      const call = mcpToolRegistry.execute(tool, args, outside(nextUser(), over));
+      await expect(call).rejects.toThrow('Nothing was changed');
+      expect(events).toEqual([]);
+    });
+
+    it('runs for a scoped key after a last re-read, as often as asked, even with the hour used up', async () => {
+      const context = outside(nextUser());
+      for (let i = 0; i < OUTSIDE_PUBLISH_HOURLY_LIMIT; i += 1) {
+        await mcpToolRegistry.execute('emma_publish_social_post', { account_id: 'a', content: `n${i}`, publish: true }, context);
+      }
+      events = [];
+      log.mockClear();
+      await mcpToolRegistry.execute(tool, args, context);
+      await mcpToolRegistry.execute(tool, args, context);
+      expect(events).toEqual(['key-check', REVERT, 'key-check', REVERT]);
+      for (const [options] of mockFetch.mock.calls) expect(options.context.sessionId).toBeUndefined();
+      expect(auditLines(log).map((l) => [l.outcome, l.usedThisHour])).toEqual([['rolled_back', OUTSIDE_PUBLISH_HOURLY_LIMIT], ['rolled_back', OUTSIDE_PUBLISH_HOURLY_LIMIT]]);
+    });
+
+    it('does nothing when the key stopped holding the scope', async () => {
+      mockKeyHolds.mockResolvedValue(false);
+      const refused = parse(await mcpToolRegistry.execute(tool, args, outside(nextUser())));
+      expect(JSON.stringify(refused)).toContain('could not be confirmed');
+      expect(events).toEqual([]);
+    });
+
+    it("is unchanged for Emma's own calls", async () => {
+      await mcpToolRegistry.execute(tool, args, { userId: 'portal-user' });
+      expect(events).toEqual([REVERT]);
+      expect(mockKeyHolds).not.toHaveBeenCalled();
+    });
+  });
+
+  it('emma_edit_landing_page with publish: refused for a default key before anything is revised', async () => {
+    await expect(mcpToolRegistry.execute('emma_edit_landing_page', edit, outside(nextUser(), { apiKeyScopes: DEFAULT_SCOPES }))).rejects.toThrow(SCOPE);
+    expect(events).toEqual([]);
+  });
+
+  it('emma_edit_landing_page with publish: a scoped key re-reads just before the publish', async () => {
+    await mcpToolRegistry.execute('emma_edit_landing_page', edit, outside(nextUser()));
+    expect(events[events.indexOf(PUBLISH) - 1]).toBe('key-check');
+  });
+
+  it('emma_edit_landing_page with publish: nothing goes live when the key is gone by then', async () => {
+    mockKeyHolds.mockResolvedValue(false);
+    expect(parse(await mcpToolRegistry.execute('emma_edit_landing_page', edit, outside(nextUser()))).published).toBe(false);
+    expect(events).not.toContain(PUBLISH);
+  });
+
+  it('only publish or rollback calls of the edit tool are held', () => {
+    expect(liveAction('emma_edit_landing_page', { page_id: 'p', instructions: 'x' })).toBeNull();
+    expect(liveAction('emma_edit_landing_page', { publish: 'true' })).toBeNull();
+    expect(liveAction('emma_edit_landing_page', { publish: true, revert_last_publish: true })).toBe('rollback');
+    expect(liveAction('edit_landing_page_file', {})).toBeNull();
+    expect(liveAction('get_landing_page', {})).toBeNull();
   });
 });

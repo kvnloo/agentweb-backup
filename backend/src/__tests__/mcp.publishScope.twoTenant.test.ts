@@ -162,4 +162,32 @@ describe('an outside agent publishing a social post', () => {
     expect(result.text).toContain('could not be confirmed');
     expect(createPost).not.toHaveBeenCalled();
   });
+
+  it('posts nothing when the key is revoked after the tool handed over, while the route is still working', async () => {
+    const routed = global.fetch;
+    global.fetch = (async (url: any, init: any = {}) => {
+      if (new URL(String(url)).pathname === '/api/emma/post-on-account') seedKey(TENANT_A.owner, { status: 'revoked' });
+      return routed(url, init);
+    }) as any;
+    try {
+      const result = await publish(publisherA, ACCOUNT_A);
+      expect(selfCalls.some((c) => c.path === '/api/emma/post-on-account')).toBe(true);
+      expect(result.text).toContain('could not be confirmed as still allowed to publish');
+      expect(createPost).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = routed;
+    }
+  });
+
+  it('hands the platform adapter the same re-read, for a revocation during a long upload', async () => {
+    let atUpload: any = 'not asked';
+    createPost.mockImplementation(async (...a: any[]) => {
+      seedKey(TENANT_A.owner, { status: 'revoked' });
+      atUpload = await a[4]();
+      return atUpload ? { success: false, message: atUpload.error } : { success: true, postUrl: 'https://x.test/status/2' };
+    });
+    const result = await publish(publisherA, ACCOUNT_A);
+    expect(atUpload).toMatchObject({ blocked: true });
+    expect(result.json).toMatchObject({ published: false });
+  });
 });
