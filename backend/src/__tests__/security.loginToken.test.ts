@@ -68,6 +68,7 @@ const NOT_LOGINS: Array<[string, () => string | Promise<string>]> = [
   ['a plain integration state', () => sign({ userId: ADMIN.userId, nonce: 'n' })],
   ['a state with extra claims', () => sign({ userId: ADMIN.userId, nonce: 'n', codeVerifier: 'v', accountType: 'a' })],
   ['a one-purpose token naming a user', () => sign({ userId: ADMIN.userId, purpose: 'anything' })],
+  ['the token that wraps a stored password, without its wrapper or an expiry', () => jwt.sign({ userId: ADMIN.userId, password: 'placeholder' }, getJwtSecret())],
   ['a token naming nobody', () => sign({ sub: ADMIN.userId })],
 ];
 
@@ -105,8 +106,8 @@ describe('real logins still work', () => {
 });
 
 /**
- * Who signs and who verifies with `jsonwebtoken`. A new call changes a count here: a token that is not a login must carry `nonce` or
- * `purpose` (or use a key of its own), and a login is verified only with `verifyLoginToken`.
+ * Who signs and who verifies with `jsonwebtoken`. A new call changes a count here: a token that is not a login must carry a claim the login
+ * verifier refuses (or use a key of its own), and a login is verified only with `verifyLoginToken`.
  */
 describe('token call sites', () => {
   const SRC = path.join(__dirname, '..');
@@ -148,16 +149,17 @@ describe('token call sites', () => {
     'services/linkedInAdsConnectUrl.ts': 1,
     'services/metaConnectUrl.ts': 1,
   };
-  /** Use a key of their own, or encrypt the token before it is stored. */
+  /** Use a key of their own. */
   const OWN_KEY_SIGNERS = {
     'mcp/zomaSetupLinks.ts': 1,
     'services/featurebaseService.ts': 1,
     'services/subscriberTokens.ts': 2,
-    'utils/crypto.ts': 1,
   };
+  /** Wraps a stored password with the login secret; the `password` claim is what the login verifier refuses. */
+  const PASSWORD_WRAPPERS = { 'utils/crypto.ts': 1 };
 
   it('every signer is accounted for', () => {
-    expect(calls(/\bjwt\.sign\(/g)).toEqual({ ...LOGIN_SIGNERS, ...OTHER_SIGNERS, ...OWN_KEY_SIGNERS });
+    expect(calls(/\bjwt\.sign\(/g)).toEqual({ ...LOGIN_SIGNERS, ...OTHER_SIGNERS, ...OWN_KEY_SIGNERS, ...PASSWORD_WRAPPERS });
   });
 
   it.each(Object.keys(OTHER_SIGNERS))('%s marks what it signs as not a login', (file) => {
