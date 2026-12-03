@@ -12,7 +12,8 @@ deployed once its URL answers, and deleting it removes `app/<slug>/`, which here
 is not touched, and the v0 chat is freed (otherwise a later in-product build of the name would commit the outside agent's page).
 
 **Behaviour changes (outside agents only).** A build that committed and then failed leaves its folder behind, so a retry under the same
-name is refused; choose another name. A GitHub error that stays through three looks refuses the build (502). In-product creation is
+name is refused; choose another name. A GitHub error that stays through three looks, or a platform GitHub
+token that cannot be read, refuses the build (502). In-product creation is
 unchanged.
 
 **Not covered.** The folder is looked at, not the address (a catch-all route can answer it today). Shared files the platform writes during
