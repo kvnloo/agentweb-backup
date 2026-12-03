@@ -4541,6 +4541,20 @@ describe("v0Service - repairPoisonedSubPagesInRepo", () => {
     expect(page!.content!.toString()).toContain('"@/app/eng287-race/_components/landing/nav"');
   });
 
+  it("never reads outside the repository, whatever its files are called", async () => {
+    // A file name the repository's owner can commit; left as it is, the HTTP client reads each "%2e%2e" as "..".
+    const hostile = "app/x/%2e%2e/%2e%2e/%2e%2e/%2e%2e/other-repo/contents/secret.tsx";
+    mockAxiosGet.mockImplementation((url: string) =>
+      Promise.resolve(String(url).includes("/git/trees/") ? tree([hostile]) : blob("export default 1;\n")),
+    );
+
+    await repairPoisonedSubPagesInRepo("o/r", {}, new Set());
+
+    const reads = mockAxiosGet.mock.calls.map((c) => new URL(String(c[0])).pathname).filter((p) => p.includes("/contents/"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0].startsWith("/repos/o/r/contents/")).toBe(true);
+  });
+
   it("returns nothing for a healthy repo — no commit, no rebuild", async () => {
     mockAxiosGet.mockImplementation((url: string) => {
       const u = String(url);
