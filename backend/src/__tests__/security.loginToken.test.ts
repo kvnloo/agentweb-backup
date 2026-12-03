@@ -197,6 +197,8 @@ describe('token call sites', () => {
       'routes/outlookAuth.ts': 1,
       'routes/stripeConnect.ts': 1,
       'routes/youtubeAuth.ts': 1,
+      // ENG-3234: routing-only read of a Meta connect state (needs `nonce`); returns flow/zoma, never userId.
+      'services/metaConnectUrl.ts': 1,
       'services/subscriberTokens.ts': 2,
       'utils/crypto.ts': 1,
       'utils/loginToken.ts': 1,
