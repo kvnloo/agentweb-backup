@@ -8,7 +8,8 @@ publish routes) looks that id up as a chat session, finds none and refuses. It f
 `delete_landing_page`, and `emma_edit_landing_page` with `publish` or `revert_last_publish` go through
 `mcp/server/externalPublishGate.ts` instead (`liveAction`): an `aw_` key holding `content:publish` only (OAuth refused), a `[mcp_publish]`
 log line (ids only), and a last-moment strongly consistent re-read of the key. Publishes and removals are limited to 10 per account per
-rolling hour. The same call is refused while it runs, and for an hour when we stopped waiting for it during the write. A social or blog post
+rolling hour. The same publish or removal is refused while it runs, and for an hour when we stopped waiting for it during the write (10
+minutes when we stopped before it). A social or blog post
 (and `emma_edit_landing_page` with `publish`) is also refused for 10 minutes after; a landing publish, session tracking and a removal are
 not, because repeating them writes nothing twice. A route that answers `success: false` after the key was re-read still costs its slot.
 Rollbacks are not counted. The handler gets no `sessionId`, so no `X-AgentWeb-Session` header travels. Emma, scheduled runs, the Claude
@@ -29,8 +30,9 @@ page, and `findReusablePageForRoute` refuses again on the read it decides from (
 non-reused page at that address that has a URL counts, so a new page whose first build failed or was abandoned also refuses a retry under
 the same name. Records without a `siteId` count too: only a page known to sit in another repository is ignored, and without a `site_id`
 every site of the account is looked at. An outside agent's sub-page never goes to the coding-agent engine (`CODING_AGENT_SUBPAGES`, not
-set in production), which merges the whole draft branch into the live one by itself. Files in a repository that have no page record are
-not detected.
+set in production), which merges the whole draft branch into the live one by itself. It does so for the account holder's own builds too,
+including changes staged there earlier: settle that before setting the flag. Files in a repository that have no page record are not
+detected.
 
 **Direct writes to a live page.** `edit_landing_page_file` committed any content straight to `main` (also the default) for any key or
 sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
@@ -63,4 +65,4 @@ It must call `publishWithdrawnMidFlight(context)` immediately before the write:
 that is where the key is re-read, and the limiter's settle rules depend on it. Its route should do the same with
 `publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls one of the publish, rollback or
 delete routes it knows is listed there; it does not see a new route or a tool that publishes in process. A new route that builds a page must
-check `isOutsideAgentCall` and pass `refuseOverLivePage`, and a tool that calls it must use `pageBuildCtx`.
+check `isOutsideAgentCall` and pass `outsideCaller`, and a tool that calls it must use `pageBuildCtx`.
