@@ -137,7 +137,7 @@ Send that key as `Authorization: Bearer aw_YOUR_KEY` on requests to `https://api
 
 **Session Behavior:**
 - Sessions auto-expire after 1 hour of inactivity
-- A session belongs to the kind of credential that opened it and, for API keys, to that key. Switching to another key, or between a key and a sign-in, needs a new session (the old id answers 404, which MCP clients handle by reinitializing)
+- A session belongs to the kind of credential that opened it and, for API keys, to that key. Switching to another key, or between a key and a sign-in, needs a new session (the old id answers 404, which MCP clients handle by reinitializing). Another credential cannot end a live session either
 - All tools are available immediately (no skill installation required)
 - Tool execution is synchronous except for browser automation tasks
 

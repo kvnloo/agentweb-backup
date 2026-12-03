@@ -19,9 +19,9 @@ publish, rollback and session tracking routes and the posting adapters read the 
 sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
 
 **Also fixed.** A live MCP session was reusable by any credential of the same user, while handlers read the opener's key scopes.
-`ownsLocalSession` now requires the same auth method and, for API keys, the same key; others get 404 and reinitialize. A second OAuth
-sign-in of the same user, a session rehydrated from the shared store and `DELETE /mcp` still match on the user (none of them lends scopes:
-rehydration uses the current request's).
+`ownsLocalSession` now requires the same auth method and, for API keys, the same key; others get 404 and reinitialize, and cannot end it
+with `DELETE /mcp`. A second OAuth sign-in of the same user still matches. A session that exists only in the shared store (not live on the
+instance) is still rehydrated or deleted by user: neither lends scopes, since rehydration uses the current request's.
 
 **Behaviour changes for outside callers.** `revert_landing_page_publish` and the `emma_edit_landing_page` rollback were open to default keys
 and sign-ins; they now need the scope. `edit_landing_page_file` without the draft branch is now refused. No outside call to any of the

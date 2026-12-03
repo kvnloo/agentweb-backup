@@ -676,8 +676,9 @@ export function setupMcpServer(
       return;
     }
 
-    // Live on this instance — only the owner may terminate it.
-    if (!ownsSession(local)) {
+    // Live on this instance — only the owner may terminate it, and with the credential that opened it (ENG-2840: another key of the
+    // same account could otherwise end it). Both checks: ownsLocalSession alone would let any anonymous caller end an anonymous session.
+    if (!ownsSession(local) || !ownsLocalSession(req, local)) {
       res.status(204).send();
       return;
     }

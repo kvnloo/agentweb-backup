@@ -104,6 +104,26 @@ describe('a session opened by a publishing key', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  const list = { jsonrpc: '2.0', id: 98, method: 'tools/list' };
+  const end = (token: string, sessionId: string) => request(app).delete('/mcp')
+    .set('Authorization', `Bearer ${token}`).set('mcp-session-id', sessionId).set('mcp-protocol-version', '2025-03-26');
+
+  it.each([
+    ['a default key of the same account', 'aw_default'],
+    ['an OAuth sign-in of the same account', 'oauth-first'],
+    ['another account', 'aw_stranger'],
+  ])('cannot be ended by %s', async (_label, token) => {
+    const session = await open('aw_publisher');
+    expect((await end(token, session)).status).toBe(204);
+    expect((await post('aw_publisher', list, session)).status).toBe(200);
+  });
+
+  it('is ended by the key that opened it', async () => {
+    const session = await open('aw_publisher');
+    expect((await end('aw_publisher', session)).status).toBeLessThan(300);
+    expect((await post('aw_publisher', list, session)).status).toBe(404);
+  });
+
   it('cannot be listened to by another key of the same account', async () => {
     const session = await open('aw_publisher');
     const res = await request(app).get('/mcp').set('Authorization', 'Bearer aw_default').set('Accept', 'text/event-stream').set('mcp-session-id', session);
