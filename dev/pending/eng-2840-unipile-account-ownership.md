@@ -17,6 +17,8 @@ from the caller.
   written to the lead.
 - Never use `list.linkedInAccountId` as stored. Ask `resolveListLinkedInAccountId(list)`; null means
   the list has no usable assignment.
+- A send on a CRM list asks `isSendRefusedOnLapsedList` before it picks a sender. Falling back to
+  another account is for reads and drafts only.
 - To disconnect a LinkedIn row, ask `planUnipileDisconnect` which id to revoke and which rows stop
   working. Two rows can name one Unipile account.
 - The Unipile SDK drops the HTTP status of a failed request and keeps only the response body. A
@@ -40,11 +42,22 @@ from the caller.
   member of the owner's org has it and either shares it with the org or may still change the list
   (org owner, org admin, listed CRM editor). Otherwise every reader treats the list as having no
   assignment; the stored value is left in place. So after a list changes hands the former owner's
-  account stops being used, and sync, invites and drafts fall back to the acting user's own account
-  where they already did for an unassigned list, without a separate notice. The lead connection sync
-  and the Emma conversation-status read report that the assigned account is no longer available, the
-  connected-leads filter returns nothing and the connection-alert cron skips the list. A member who
-  left and kept the list keeps its assignment.
+  account stops being used, and sync and drafts fall back to the acting user's own account where
+  they already did for an unassigned list, without a separate notice (sends: next item). The lead
+  connection sync and the Emma conversation-status read report that the assigned account is no longer
+  available, the connected-leads filter returns nothing and the connection-alert cron skips the list.
+  A member who left and kept the list keeps its assignment.
+- On a list whose assignment has lapsed, no other account is quietly sent from. The CRM invite route
+  and Emma `send-invite` with `list_id` refuse when no account is named, when the lapsed one is, and
+  when the sender's own is (the portal fills in the user's default). An invitation still goes from
+  an account somebody else shares with the org, though not when cap routing would move it to the
+  sender's own. The CRM message route and Emma `send-message` / `send-inmail` with `list_id` refuse
+  when the lapsed account is named. The refusal has code `list_linkedin_account_unavailable` (HTTP
+  400 on the routes) and asks for another account in the list settings. A list with a working
+  assignment, or none, behaves as before.
+- Anyone who may change a list can give it one of their own accounts or clear it. Either id of a
+  row on their record is accepted and the list stores Unipile's; before, a legacy row was turned
+  down under the id the portal sends.
 - Emma `linkedin_outreach` refuses a named account the caller may not use, for every action.
 - `POST /api/crm/check-linkedin-connections` takes the account from a list only if the caller can
   read that list.
@@ -90,3 +103,10 @@ The error types and wording that mark a lookup failure as the account's own, bey
   the id ask the provider each time.
 - Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
   before: the cache is filed under Unipile's id.
+- The lapsed-list refusal needs the list to be named: an Emma send without `list_id` consults no
+  list. A message or InMail that names no account, or the sender's own, still goes, because no
+  message path takes its account from a list. Sequence steps never did either.
+- In the customer portal (separate repo) the list settings offer to clear an assignment only when
+  the assigned account is one of the viewer's own, so a lapsed one can be replaced there but not
+  cleared; the API accepts the clear. After a legacy row is assigned the settings do not mark it as
+  the list's account, since the list holds Unipile's id.
