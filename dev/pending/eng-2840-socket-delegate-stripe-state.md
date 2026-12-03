@@ -8,6 +8,9 @@
   chunks are not checked. A definite refusal drops the socket and ends its calls. A failed account read is not a refusal: the voice event or
   chat message is refused, the socket stays. So access withdrawn on an open socket can last up to a minute (longer only while reads fail;
   expiry is always enforced). A dropped client does not reconnect by itself.
+- A socket's calls are closed by asking the voice service which sessions it owns (`closeLiveSessionsOfSocket`), not from the list kept on the
+  socket: with the account check ahead of a start, a superseded start used to drop the newer call from that list, and a failed restart already
+  did. A superseded start leaves the list alone and says nothing about a check that failed late.
 - The Stripe Connect callback has no session, so its signed state alone names the account. States now claim `integration: 'stripe-connect'`
   and the callback requires it. A connect link opened before this shipped (states live 15 minutes) answers "invalid state"; starting the
   connection again works.
