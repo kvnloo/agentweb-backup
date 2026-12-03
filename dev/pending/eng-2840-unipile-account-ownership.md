@@ -13,7 +13,8 @@ from the caller.
   before it is used: `resolveLinkedInAccountForWrite` (own or org-shared) for use,
   `findOwnUnipileAccount` (own record only) for disconnect and reconnect.
 - Site-wide accounts serve background work (sequence steps, enrichment), the list-wide connection
-  sync and the Emma read actions that fall back to them. A send a person asks for never borrows one.
+  sync, the prospect preview and the Emma read actions that fall back to them. A send a person asks
+  for never borrows one.
 - A `list_id` or `lead_id` from a model must pass `canDestructiveCrmList` before anything is
   written to the lead.
 - Never use `list.linkedInAccountId` as stored. Ask `resolveListLinkedInAccountId(list)`; null means
@@ -57,9 +58,10 @@ from the caller.
   another account in the list settings. A list with a working assignment, or none, behaves as before.
 - A message typed in the CRM goes from the account named, or else from one of the sender's own. It no
   longer falls back to a site-wide account; a user with none is asked to connect one.
-- Emma's three lead tools and invite-note drafting use the acting user's own account when the list's
-  account cannot be checked (a failed read); the status and follow-up reads say it could not be
-  checked.
+- When the list's account cannot be checked (a failed read), invite-note drafting, lead details and
+  the follow-up read use the acting user's own account; the conversation-status read reports
+  connection state as unknown. The three lead reads say it could not be checked (lead details only
+  when it would otherwise answer "not connected").
 - Anyone who may change a list can give it one of their own accounts or clear it. Either id of a
   row on their record is accepted and the list stores Unipile's; before, a legacy row was turned
   down under the id the portal sends.
@@ -109,8 +111,10 @@ The error types and wording that mark a lookup failure as the account's own, bey
 - Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
   before: the cache is filed under Unipile's id.
 - The lapsed-list refusal needs the list to be named: an Emma send without `list_id` consults no
-  list. A send that names the sender's own account still goes. A message that names no account goes
-  from the sender's own, because no message path takes its account from a list.
+  list. A send that names the sender's own account still goes. A CRM message that names no account
+  goes from the sender's own, because no message path takes its account from a list.
+- An account stored under a legacy id is still named by that id when a send names none, as for
+  invitations before.
 - Sequence steps and the list-wide connection sync still fall back to a site-wide account for a user
   with none of their own, as before.
 - In the customer portal (separate repo) the list settings offer to clear an assignment only when
