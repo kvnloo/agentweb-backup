@@ -38,7 +38,7 @@ jest.mock('../services/v0Service', () => ({
 
 import landingRouter, { _resetRateLimitState } from '../routes/landingPageGeneration';
 import domainsRouter from '../routes/domains';
-import { deleteEnvVar } from '../services/v0Service';
+import { deleteEnvVar, upsertEnvVar } from '../services/v0Service';
 import { removePageSubdomainFromVercel } from '../services/customDomainService';
 
 const http = axios as jest.Mocked<typeof axios>;
@@ -124,6 +124,7 @@ describe('DELETE /page-subdomain/:landingPageId', () => {
 describe('the Vercel removals themselves', () => {
   it.each([
     ['an environment variable id', () => deleteEnvVar('prj_own', '../../prj_other')],
+    ['an older record id replaced by a new value', () => upsertEnvVar('prj_own', 'KEY', 'v', ['production'], ['../../prj_other'])],
     ['a bare parent as the id', () => deleteEnvVar('prj_own', '..')],
     ['a domain', () => removePageSubdomainFromVercel('prj_own', 'a.com/../../prj_other')],
     ['a project id', () => removePageSubdomainFromVercel('prj_own/../prj_other', 'a.com')],

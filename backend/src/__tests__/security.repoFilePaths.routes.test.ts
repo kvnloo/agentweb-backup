@@ -126,6 +126,12 @@ describe.each(ORDINARY)('an ordinary file path (%s)', (path) => {
     sent().forEach((u) => expect(u.pathname.startsWith(OWN)).toBe(true));
   });
 
+  it('is committed under that name by update-files', async () => {
+    const res = await request(app).put('/lp/generated/page-123/update-files').send({ files: [{ file_path: path, content: 'x' }], commit_message: 'm', branch: 'draft/agentweb-preview' });
+    expect(res.status).toBe(200);
+    expect(JSON.stringify(mockCommit.mock.calls[0])).toContain(JSON.stringify(path));
+  });
+
   it.each([
     ['file-content', {}],
     ['file-at-commit', { ref: SHA }],
@@ -134,5 +140,22 @@ describe.each(ORDINARY)('an ordinary file path (%s)', (path) => {
     expect(res.status).toBe(200);
     expect(res.body.path).toBe(path);
     reaches(new URL(http.get.mock.calls[0][0] as string));
+  });
+});
+
+describe('the history of one file', () => {
+  const history = (path: string) => {
+    http.get.mockImplementation(() => ok([]));
+    return request(app).get('/lp/generated/page-123/commits').query({ path });
+  };
+
+  it.each(['app/page.tsx', 'app/[...slug]/page.tsx'])('is listed for %s', async (path) => {
+    expect((await history(path)).status).toBe(200);
+    expect((http.get.mock.calls[0][1] as any).params.path).toBe(path);
+  });
+
+  it.each(['..', 'app/../../x', 'app\\..\\x', '.github/workflows/x.yml', '.GitHub/workflows/x.yml'])('is refused for %j', async (path) => {
+    expect((await history(path)).status).toBe(400);
+    expect(sent()).toEqual([]);
   });
 });

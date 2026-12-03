@@ -149,6 +149,16 @@ test.each([['read_file', '/file-content'], ['revert_file', '/file-at-commit']])(
   reads.forEach(req => expect(req.queryParams.path).toBe('app/page.tsx'));
 });
 
+test('a delete of a path the file routes refuse is not staged, so later edits still commit', async () => {
+  model.mockResolvedValueOnce(call('edit_files', { files: [{ file_path: 'public/100%.txt', deleted: true }] }))
+    .mockImplementationOnce(async () => {
+      expect(feedback()).toContain('Pass a plain relative path');
+      return edit('app/page.tsx', 'Old', 'New');
+    }).mockResolvedValueOnce(call('check_deployment')).mockResolvedValueOnce(report());
+  expect((await runCodingAgent('Delete and edit', context, 5)).success).toBe(true);
+  expect(writes()[0][0].body.files.map((f: any) => f.file_path)).toEqual(['app/page.tsx']);
+});
+
 test.each(['read_file', 'search_in_file', 'edit_file', 'revert_file'])('%s refuses wrong-type repository content', async name => {
   fetchMock.mockResolvedValue({ content: { unexpected: true } });
   model.mockResolvedValueOnce(call(name, { file_path: 'app/page.tsx', pattern: 'x', commit_sha: 'base', edits: [{ search: 'x', replace: 'y' }] }))
