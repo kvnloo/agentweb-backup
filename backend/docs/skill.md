@@ -137,13 +137,15 @@ Send that key as `Authorization: Bearer aw_YOUR_KEY` on requests to `https://api
 
 **Session Behavior:**
 - Sessions auto-expire after 1 hour of inactivity
-- A session belongs to the API key (or OAuth sign-in) that opened it; with another credential, start a new session (the old id answers 404, which MCP clients handle by reinitializing)
+- A session belongs to the kind of credential that opened it and, for API keys, to that key. Switching to another key, or between a key and a sign-in, needs a new session (the old id answers 404, which MCP clients handle by reinitializing)
 - All tools are available immediately (no skill installation required)
 - Tool execution is synchronous except for browser automation tasks
 
 ### Publishing Directly (opt-in scope)
 
-`emma_publish_social_post` and `emma_publish_blog_post` with `publish: true`, `publish_landing_page_changes` and `enable_session_tracking` put something live that cannot be taken back. Over MCP they need an API key that holds the `content:publish` scope. Default keys do not have it, a signed-in OAuth client cannot publish, and someone acting through delegated access cannot grant it. Previews (without `publish: true`) need no scope.
+These put something live, or change what is live: `emma_publish_social_post` and `emma_publish_blog_post` with `publish: true`, `publish_landing_page_changes`, `enable_session_tracking`, `revert_landing_page_publish`, and `emma_edit_landing_page` with `publish: true` or `revert_last_publish: true`. Over MCP they need an API key that holds the `content:publish` scope. Default keys do not have it, a signed-in OAuth client cannot use them, and someone acting through delegated access cannot grant it. Previews (without `publish: true`) need no scope.
+
+An outside agent cannot write straight to a landing page's live branch: `edit_landing_page_file` must be given `branch: "draft/agentweb-preview"`, then publish with `publish_landing_page_changes`.
 
 ```http
 POST https://api.agentweb.pro/api/v1/agent/api-keys
@@ -157,9 +159,11 @@ Content-Type: application/json
 ```
 
 - An account may publish 10 times an hour this way, all of its keys together.
-- The same call (same tool and arguments) is refused for 10 minutes after it was started, unless it is known that nothing went out.
+- The same publish (same tool and arguments) is refused while it runs and for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting for it, the refusal lasts an hour.
+- Undoing a publish needs the scope but does not count towards the hourly limit.
 - If an answer says a publish may still be going out, check the account or page before sending anything again.
 - `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
+- The scope does not cover creating a new page: `generate_landing_page` and `emma_create_landing_page` put a new page online (by default under your existing site's address) with any key that may call them.
 
 ---
 

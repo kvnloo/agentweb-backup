@@ -4,22 +4,42 @@
 connection's transport session id in `context.sessionId`; `refuseUnauthorizedScheduledPublish` (and, over the self-call header, the
 publish routes) looks that id up as a chat session, finds none and refuses. It failed closed, but with a misleading message.
 
-**What it does now.** A publish-class call (`isPublishCall`) from an external caller goes through `mcp/server/externalPublishGate.ts`
-instead: an `aw_` key holding `content:publish` only (OAuth refused), 10 publishes per account per rolling hour, the same call refused for
-10 minutes, a last-moment strongly consistent re-read of the key, and a `[mcp_publish]` log line (ids only). The handler gets no
-`sessionId`, so no `X-AgentWeb-Session` header travels. Emma, scheduled runs, the Claude plan route and the internal token are unchanged.
+**What it does now.** From an external caller, a publish-class call (`isPublishCall`), `revert_landing_page_publish`, and
+`emma_edit_landing_page` with `publish` or `revert_last_publish` go through `mcp/server/externalPublishGate.ts` instead (`liveAction`):
+an `aw_` key holding `content:publish` only (OAuth refused), a `[mcp_publish]` log line (ids only), and a last-moment strongly consistent
+re-read of the key. Publishes are also limited to 10 per account per rolling hour, and the same publish is refused while it runs and for 10
+minutes after (an hour when we stopped waiting for it). Rollbacks are not counted. The handler gets no `sessionId`, so no
+`X-AgentWeb-Session` header travels. Emma, scheduled runs, the Claude plan route and the internal token are unchanged.
+
+**The key is re-read on both sides of the self-call.** The gate puts the key id on the handler context; `mcpFetch` signs it into the
+self-call token (`_opk`, trusted only on `_svc` tokens). `publishRevalidationForForwardedRun` rebuilds the check from it, so the landing
+publish, rollback and session tracking routes and the posting adapters read the key again immediately before they write.
+
+**Direct writes to a live page.** `edit_landing_page_file` committed any content straight to `main` (also the default) for any key or
+sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
 
 **Also fixed.** A live MCP session was reusable by any credential of the same user, while handlers read the opener's key scopes.
-`ownsLocalSession` now requires the same auth method and, for API keys, the same key; others get 404 and reinitialize.
+`ownsLocalSession` now requires the same auth method and, for API keys, the same key; others get 404 and reinitialize. A second OAuth
+sign-in of the same user, a session rehydrated from the shared store and `DELETE /mcp` still match on the user (none of them lends scopes:
+rehydration uses the current request's).
+
+**Behaviour changes for outside callers.** `revert_landing_page_publish` and the `emma_edit_landing_page` rollback were open to default keys
+and sign-ins; they now need the scope. `edit_landing_page_file` without the draft branch is now refused. No outside call to any of the
+three was recorded between 2026-09-01 and 2026-12-03.
 
 **Not covered.** A `tools:execute` key can still cause posts without this scope or cap through Emma turns (`emma_send_message` and the other
-agent-execution tools) and through schedules that require a publish tool (a new schedule counts as authorized). That is the agent-execution
-scope decision noted in `agentExecutionTools.ts` (ENG-2910). `deploy_landing_page`, `generate_landing_page`, `edit_landing_page_file` and
-`revert_landing_page_publish` are not publish-class and are unchanged.
+agent-execution tools), through schedules that require a publish tool (a new schedule counts as authorized) and through browser tasks. That
+is the agent-execution scope decision noted in `agentExecutionTools.ts` (ENG-2910). Creating pages is unchanged: `generate_landing_page`,
+`emma_create_landing_page` (by default a new page under the existing site's address) and `deploy_landing_page`. So are settings that touch a
+live site without writing caller content (`set_landing_page_lead_list`, `configure_landing_page_subdomain`). In an org, a member's scoped
+key can publish to an account or page shared with the org, and the hourly limit is per member.
+
+**Found, not fixed.** `emma_edit_landing_page` cannot revise: it sends `instructions` where the iterate route requires `message`, and iterate
+does not write the draft branch the tool then previews and publishes, so renaming the field alone would report success for nothing.
 
 **Operating it.** Scoped keys are minted through `POST /api/v1/agent/api-keys` (see `backend/docs/skill.md`); the portal key form does not
 offer opt-in scopes. The counters are in memory: exact on one instance, per instance if the backend ever scales out.
 
 **Adding a publish tool.** If an outside agent can call it, it must call `publishWithdrawnMidFlight(context)` immediately before the write:
-that is where the key is re-read, and the limiter's settle rules depend on it. `mcp.externalPublishGate.test.ts` fails until the new tool is
-listed there with its write call.
+that is where the key is re-read, and the limiter's settle rules depend on it. Its route should do the same with
+`publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls a live-write route is listed there.
