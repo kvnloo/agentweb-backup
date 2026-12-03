@@ -429,3 +429,18 @@ describe('POST /api/crm/check-linkedin-connections', () => {
     expect(res.body.connected).toHaveLength(1);
   });
 });
+
+describe('a padded identifier cannot cache a failure under the real one', () => {
+  it.each([
+    ['profile', { action: 'get-profile' }, 'provider_id', 'padded-person', '/api/v1/users/padded-person'],
+    ['company', { action: 'get-company' }, 'company_id', 'padded-firm', '/api/v1/linkedin/company/padded-firm'],
+  ])("another customer's %s lookup is unaffected", async (_kind, args, field, id, path) => {
+    const padded = await outreach('mallory', { ...args, account_id: 'mallory-acc', [field]: `  ${id} ` });
+    const plain = await outreach('carol', { ...args, account_id: 'carol-acc', [field]: id });
+
+    expect(padded.success).toBe(true);
+    expect(plain.success).toBe(true);
+    // One lookup went out, for the id itself, and the second was answered from the cache it filled.
+    expect(provider.requests.filter((r) => decodeURIComponent(r.path).includes(id)).map((r) => r.path)).toEqual([path]);
+  });
+});
