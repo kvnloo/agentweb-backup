@@ -82,6 +82,14 @@ describe('ENG-3234 zoma_status offers a Meta reconnect when the ads permission i
     expect(d.buildMetaConnectUrl).not.toHaveBeenCalled();
   });
 
+  it('two accounts, one granted: names the one that needs the permission', async () => {
+    const r = await status(deps([metaAccount({}, '111'), metaAccount({ granted_scopes: ['ads_read'] }, '222')]));
+    expect(r.summary).toContain('  [ ] Meta permission to change ads (222)');
+    expect(r.next_step).toContain('Changing ads on act_222 needs one more permission from Meta.');
+    expect(r.meta.reconnect_account_ids).toEqual(['222']);
+    expect(r.writes_enabled).toBe(true);
+  });
+
   it('the link could not be made: says to call zoma_status again, never a dead arrow', async () => {
     const d = deps([metaAccount({ granted_scopes: ['ads_read'] })]);
     (d.buildMetaConnectUrl as jest.Mock).mockRejectedValue(new Error('boom'));
