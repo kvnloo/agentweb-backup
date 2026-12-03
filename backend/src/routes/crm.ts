@@ -7204,9 +7204,16 @@ router.post('/lists/:listId/group-email/prepare', async (req: Request, res: Resp
 
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
-    // Only consider eligible leads (have email, not do-not-contact/unsubscribed, valid syntax/domain)
+    // Only consider eligible leads (have email, not do-not-contact/unsubscribed,
+    // not undeliverable, valid syntax/domain) — same filter preview and send
+    // use by default, so "ready" matches what the send will actually email.
     const eligibleLeads = leads.filter(
-      (l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && isEligibleGroupEmailRecipient(l.email),
+      (l: any) =>
+        l.email &&
+        !isDoNotContact(l) &&
+        !isPushedToSmartlead(l) &&
+        l?.customFields?.email_validation?.status !== 'undeliverable' &&
+        isEligibleGroupEmailRecipient(l.email),
     );
     const eligibleCount = eligibleLeads.length;
 
