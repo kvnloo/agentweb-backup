@@ -22,8 +22,8 @@ export const ZOMA_COLORS = {
   rule: '#ddd5c9',
   slate: '#3a505c',
   bronzeLight: '#b08d70',
-  good: '#4a6b4f',
-  bad: '#a0452f',
+  good: '#2f7a47',
+  bad: '#a8432b',
 } as const;
 
 const C = ZOMA_COLORS;

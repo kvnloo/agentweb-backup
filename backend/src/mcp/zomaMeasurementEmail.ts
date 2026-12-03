@@ -91,7 +91,7 @@ export function measurementEmailBody(report: MeasurementReport): string {
 
   const early = report.caveats.length
     ? block(
-        C.sand,
+        C.slate,
         'Early numbers',
         escapeHtml(
           `${report.new_account ? 'This ad account' : `${report.caveats.length} campaign${report.caveats.length === 1 ? '' : 's'}`} started delivering in the last ${NEW_DELIVERY_DAYS} days. ` +
