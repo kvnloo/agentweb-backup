@@ -23,7 +23,7 @@ import {
   sendAudioChunk,
   sendAudioStreamEnd,
   sendTextTurn,
-  closeLiveSession,
+  closeLiveSessionsOfSocket,
   hasLiveSession,
   drainLiveVoiceToolExecutions,
 } from './services/liveVoiceService';
@@ -211,11 +211,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('disconnect', (reason: string) => {
     console.log('Client disconnected:', socket.id, 'Reason:', reason);
     // Clean up any live voice sessions owned by this socket
-    socket.data.liveSessions?.forEach((sessionId: string) => {
-      if (hasLiveSession(sessionId)) {
-        closeLiveSession(sessionId, socket.id);
-      }
-    });
+    closeLiveSessionsOfSocket(socket.id);
   });
 
   // ---------------------------------------------------------------------------

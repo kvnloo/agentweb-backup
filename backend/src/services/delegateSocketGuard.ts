@@ -22,10 +22,12 @@ function dropDelegateSocket(socket: Socket): void {
  * For a voice event that starts or feeds a call: whether it may go on. When a delegate socket may not, the client is told why, and on a
  * definite refusal the socket is dropped.
  */
-export async function confirmDelegateVoiceEvent(socket: Socket, sessionId: string): Promise<boolean> {
+export async function confirmDelegateVoiceEvent(socket: Socket, sessionId: string, superseded?: AbortSignal): Promise<boolean> {
   if (!isDelegateSocket(socket)) return true;
   const standing = await standingOf(socket);
   if (standing === 'stands') return true;
+  // A start the client has since replaced or stopped has nobody to tell that its check failed.
+  if (standing === 'unchecked' && superseded?.aborted) return false;
   socket.emit('live:error', {
     sessionId,
     error: standing === 'refused' ? 'Support access has ended' : 'Support access could not be checked. Please try again.',

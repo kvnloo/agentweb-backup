@@ -144,7 +144,7 @@ export function registerLiveStartHandler(socket: Socket): void {
         throw new Error('Session ID mismatch for conversable socket');
       }
       // ENG-2840: support access can be withdrawn while the socket stays open.
-      if (!(await confirmDelegateVoiceEvent(socket, sessionId))) return;
+      if (!(await confirmDelegateVoiceEvent(socket, sessionId, controller.signal))) return;
 
       const userId = getEffectiveLiveUserId(socket);
       console.log(`[liveVoice] live:start received for session ${sessionId} on socket ${socket.id}`);
@@ -170,8 +170,9 @@ export function registerLiveStartHandler(socket: Socket): void {
       socket.data.liveSessions.add(sessionId);
       console.log(`[liveVoice] live:start completed for session ${sessionId}`);
     } catch (err: any) {
-      socket.data.liveSessions?.delete(sessionId);
+      // A superseded start must leave the newer call's entry alone (ENG-2840); live:close and disconnect clear their own.
       if (err instanceof LiveSessionStartCancelledError) return;
+      socket.data.liveSessions?.delete(sessionId);
       console.error(`[liveVoice] live:start error for session ${sessionId}:`, err?.message);
       socket.emit('live:error', {
         sessionId,
