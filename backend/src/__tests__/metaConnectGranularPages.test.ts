@@ -37,17 +37,27 @@ jest.mock('axios', () => ({ get: jest.fn(async () => ({ data: { access_token: 't
 
 import { finalizeMetaOAuth, connectMetaAdAccounts } from '../services/metaOAuthFinalize';
 import { metaService } from '../services/metaService';
-import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+import { describeMetaAdsCapability, getAccessiblePageIds } from '../utils/metaAdsScope';
 
 const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
 
 /** Graph router: /me/accounts empty (Business Manager case) + configurable debug_token / Page reads. */
-function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[] }) {
-    return jest.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
+function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[]; timeout?: string[]; permissionsDelayMs?: number; permissionsTimeout?: boolean }) {
+    return jest.spyOn(global, 'fetch').mockImplementation(async (url: any, init?: any) => {
         const u = String(url);
         const body = (b: any) => ({ json: async () => b }) as any;
         if (u.includes('/me/accounts')) return body({ data: [] });
-        if (u.includes('/me/permissions')) return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
+        if (u.includes('/me/permissions')) {
+            if (opts.permissionsTimeout) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+            if (opts.permissionsDelayMs) {
+                // Honour the real AbortSignal.timeout the code passes.
+                await new Promise<void>((resolve, reject) => {
+                    const t = setTimeout(resolve, opts.permissionsDelayMs);
+                    init?.signal?.addEventListener('abort', () => { clearTimeout(t); reject(init.signal.reason); });
+                });
+            }
+            return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
+        }
         if (u.includes('/me?fields=id')) return body({ id: 'fb-user-1' });
         if (u.includes('/debug_token')) {
             const scope: any = { scope: 'pages_show_list' };
@@ -55,6 +65,7 @@ function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[] }) {
             return body({ data: { granular_scopes: [scope] } });
         }
         const id = u.split(/graph\.facebook\.com\/v[\d.]+\//)[1].split('?')[0];
+        if (opts.timeout?.includes(id)) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
         return body(opts.readable.includes(id) ? { id, name: `Page ${id}` } : { error: { message: 'no access' } });
     });
 }
@@ -102,6 +113,33 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         expect(res.accountsMissingPages).toEqual([]);
     });
 
+    it('one Page read + one timeout -> keeps the read Page, flags the list incomplete, no wrong-Page verdict (PR #4320 follow-up)', async () => {
+        // Existing ads run under the Page that timed out: on an incomplete list a
+        // miss proves nothing, so the account must NOT be marked wrong-Page.
+        jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(['222']);
+        fetchSpy = graph({ targetIds: ['111', '222'], readable: ['111'], timeout: ['222'] });
+        const { acc, cap, res } = await connect();
+        expect(acc.config.has_meta_pages).toBe(true);
+        expect(acc.config.accessible_page_ids).toEqual(['111']);
+        expect(acc.config.meta_pages_incomplete).toBe(true);
+        expect(acc.config.existing_ads_page_id).toBeUndefined();
+        expect(metaService.getExistingAdPageIds).not.toHaveBeenCalled();
+        expect(res.accountsMissingPages).toEqual([]);
+        expect(cap.can_create_ads).not.toBe(false);
+        // The per-Page create gate must treat a lower-bound list as unknown.
+        expect(getAccessiblePageIds(acc.config)).toBeUndefined();
+    });
+
+    it('complete Page list -> no incomplete flag, wrong-Page verdict still runs', async () => {
+        jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(['999']);
+        fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+        const { acc, res } = await connect();
+        expect(acc.config.meta_pages_incomplete).toBeUndefined();
+        expect(acc.config.has_meta_pages).toBe(false);
+        expect(acc.config.existing_ads_page_id).toBe('999');
+        expect(res.accountsMissingPages).toEqual(['TeroAI']);
+    });
+
     it('all Pages unreadable -> Page access unknown: reads stay ads_capable, creation gated, no ads-permission warning', async () => {
         fetchSpy = graph({ targetIds: ['222'], readable: [] });
         const { acc, cap } = await connect();
@@ -130,5 +168,56 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         const { acc, cap } = await connect();
         expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
         expect(cap.ads_capable).toBe(true);
+    });
+
+    it('/me/permissions answering in 6s (slower than the old 5s limit) still connects cleanly', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsDelayMs: 6000 });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toBeUndefined();
+        expect(cap.ads_capable).toBe(true);
+        expect(cap.capability_warning).toBeUndefined();
+    }, 20000);
+
+    it('/me/permissions slower than the 15s limit, debug_token scopes known -> no OAuth health error, still ads-capable', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsTimeout: true });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toBeUndefined();
+        expect(acc.config.granted_scopes).toEqual(ADS_SCOPES);
+        expect(cap.ads_capable).toBe(true);
+    });
+
+    it('/me/permissions times out AND debug_token scopes unknown -> OAuth health error is still recorded', async () => {
+        (metaService.getGrantedScopes as jest.Mock).mockResolvedValue(undefined);
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsTimeout: true });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toMatch(/timeout/);
+        expect(cap.ads_capable).toBe(false);
+    });
+
+    describe('reconnect over a recorded wrong-Page block, incomplete list', () => {
+        const blocked = () => ({ config: { has_meta_pages: false, existing_ads_page_id: '357155994139096', accessible_page_ids: [] } });
+
+        it('stored Page unreadable -> keeps has_meta_pages:false and the Page ID (same as main)', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['1499619153225877', '999'], readable: ['1499619153225877'], timeout: ['999'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBe(true);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe('357155994139096');
+            expect(cap.can_create_ads).toBe(false);
+            expect(cap.capability_warning).toContain('357155994139096');
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('stored Page readable -> lifts the block', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['357155994139096', '999'], readable: ['357155994139096'], timeout: ['999'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBe(true);
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+            expect(cap.can_create_ads).not.toBe(false);
+            expect(res.accountsMissingPages).toEqual([]);
+        });
     });
 });
