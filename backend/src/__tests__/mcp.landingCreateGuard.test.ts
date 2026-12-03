@@ -4,6 +4,9 @@
  * tools, self-call token, auth, router and service; only storage and the brand lookup are doubles.
  */
 let mockPageReads: Array<Array<Record<string, unknown>>> = [];
+const mockEngine = jest.fn();
+const mockPuts: any[] = [];
+jest.mock('../services/codingAgentSubpageService', () => ({ addPageViaCodingAgent: (...a: any[]) => mockEngine(...a) }));
 
 jest.mock('aws-sdk', () => {
   const pages = () => (mockPageReads.length > 1 ? mockPageReads.shift()! : mockPageReads[0]) ?? [];
@@ -11,7 +14,8 @@ jest.mock('aws-sdk', () => {
   const op = answer(() => ({}));
   const query = jest.fn((params: any) => ({ promise: async () => (/GeneratedLandingPages|LandingPage/i.test(params.TableName) ? { Items: pages() } : {}) }));
   const get = jest.fn((params: any) => ({ promise: async () => ({ Item: (mockPageReads[0] ?? []).find((p) => p.id === params.Key?.id) }) }));
-  const client = jest.fn(() => ({ put: op, update: op, get, query, delete: op, scan: op, batchWrite: op }));
+  const put = jest.fn((params: any) => ({ promise: async () => { mockPuts.push(params.Item); return {}; } }));
+  const client = jest.fn(() => ({ put, update: op, get, query, delete: op, scan: op, batchWrite: op }));
   const secrets = jest.fn(() => ({ getSecretValue: answer(() => { throw new Error('no secret expected'); }) }));
   const service = jest.fn(() => ({}));
   const sdk: any = { DynamoDB: Object.assign(jest.fn(() => ({})), { DocumentClient: client }), SecretsManager: secrets, S3: service, SES: service, config: { update: jest.fn() } };
@@ -34,6 +38,8 @@ jest.mock('../services/v0Service', () => ({
   buildBrandContextFromUser: () => ({ brandName: 'T', logoUrl: 'https://example.test/logo.png' }),
 }));
 
+import fs from 'fs';
+import path from 'path';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
@@ -76,6 +82,7 @@ afterAll(() => restore());
 beforeEach(() => {
   _resetRateLimitState();
   jest.clearAllMocks();
+  mockPuts.length = 0;
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -124,6 +131,74 @@ describe('the service decides again on what it reads when it picks what to build
       process.env.DURABLE_LANDING_GENERATION = previous;
     }
   });
+});
+
+describe('records that name no site', () => {
+  const root = underEdit({ id: 'root', name: 'Home', slug: 'home', status: 'deployed', isRootPage: true, siteId: 'root' });
+  const olderSubPage = underEdit({ id: 'sub-1', name: 'Pricing', slug: 'pricing', status: 'deployed' });
+  const build = (site_id: string) =>
+    mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: 'Summer sale', site_id }, CALLERS[0][1]);
+
+  it.each(['root', 'sub-1'])('a page of the same repository is protected when the build names %s', async (siteId) => {
+    mockPageReads = [[root, olderSubPage, underEdit()]];
+    await expect(build(siteId)).rejects.toThrow(REFUSED);
+    expect(leadListTouched()).toEqual([]);
+  });
+
+  it('a page of another repository does not stand in the way', async () => {
+    const previous = process.env.DURABLE_LANDING_GENERATION; // naming a site only means something with several sites on
+    process.env.DURABLE_LANDING_GENERATION = 'true';
+    try {
+      mockPageReads = [[root, underEdit({ siteId: 'other', githubRepoUrl: 'https://github.com/o/other' })]];
+      await expect(build('root')).resolves.toBeDefined();
+      expect(mockPuts.some((item) => item?.name === 'Summer sale' && item?.githubRepoUrl === REPO)).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.DURABLE_LANDING_GENERATION; else process.env.DURABLE_LANDING_GENERATION = previous;
+    }
+  });
+});
+
+describe('the sub-page engine that publishes by itself', () => {
+  const flags = ['DURABLE_LANDING_GENERATION', 'CODING_AGENT_SUBPAGES'] as const;
+  const previous = flags.map((f) => process.env[f]);
+  beforeAll(() => flags.forEach((f) => { process.env[f] = 'true'; }));
+  afterAll(() => flags.forEach((f, i) => { if (previous[i] === undefined) delete process.env[f]; else process.env[f] = previous[i]; }));
+  beforeEach(() => {
+    mockEngine.mockResolvedValue({ id: 'agent-page', status: 'deployed', deployedUrl: 'https://site.test/winter-sale' });
+    mockPageReads = [[underEdit({ id: 'root', name: 'Home', slug: 'home', status: 'deployed', isRootPage: true, siteId: 'root' }), source]];
+  });
+
+  it.each([
+    ['generate_landing_page', { prompt: 'a page', name: 'Winter sale' }],
+    ['generate_landing_page', { prompt: 'a page', name: 'Winter sale', site_id: 'root' }],
+    ['emma_create_landing_page', { description: 'Winter sale' }],
+    ['duplicate_landing_page', { page_id: 'src', name: 'Winter sale' }],
+  ])('is never used for an outside agent (%s %o)', async (tool, args) => {
+    // `emma_create_landing_page` reads the new page back afterwards, which this store cannot answer.
+    await mcpToolRegistry.execute(tool, args, CALLERS[0][1]).catch((e) => expect(e.message).toContain('Landing page not found'));
+    expect(mockPuts.some((item) => item?.name === 'Winter sale')).toBe(true); // built, on the other path
+    expect(mockEngine).not.toHaveBeenCalled();
+  });
+
+  it("still builds the account holder's own page", async () => {
+    const token = jwt.sign({ userId: 'owner-1', email: 'owner-1@example.test' }, getJwtSecret(), { expiresIn: '5m' });
+    const res = await request(app).post('/api/landing-pages/v0/generate').set('Authorization', `Bearer ${token}`).send({ prompt: 'a page', name: 'Winter sale' });
+    expect(res.status).toBe(201);
+    expect(mockEngine).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('every tool that calls a route that builds a page says whether the caller is outside', () => {
+  const dir = path.join(__dirname, '../mcp/server');
+  const calls: Array<{ file: string; call: string }> = [];
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+    const source = fs.readFileSync(path.join(dir, file), 'utf8');
+    for (const match of source.matchAll(/\/api\/landing-pages\/v0\/(generate[`'"]|generated\/[^`'"]*\/duplicate)/g)) {
+      calls.push({ file, call: source.slice(source.lastIndexOf('mcpFetch(', match.index), source.indexOf('});', match.index)) });
+    }
+  }
+  expect(calls.map((c) => c.file).sort()).toEqual(['apiTools.ts', 'apiTools.ts', 'landingWorkflowTools.ts']);
+  expect(calls.filter((c) => !c.call.includes('pageBuildCtx(context)'))).toEqual([]);
 });
 
 describe('creations that go ahead', () => {
