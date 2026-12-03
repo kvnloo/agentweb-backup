@@ -23,10 +23,14 @@ to shared Webflow or WordPress credentials. An outside agent's publish uses only
 
 **Creating over a live page.** A page that is not `deployed` and not mid-build does not count as taken when a page of the same name is
 created or duplicated, so the new build wrote over the live version (a page with unpublished changes sits in `draft`, or `failed`). Outside
-callers are refused. `mcpFetch` marks their self-calls in the signed token (`_ext`, trusted only on `_svc`), and the generate and duplicate
-routes refuse before writing anything; `findReusablePageForRoute` refuses again on the read it decides from. Any non-reused page at that
-address that has a URL counts, so a new page whose first build failed or was abandoned also refuses a retry under the same name. Files in
-a repository that have no page record are not detected.
+callers are refused. The page building tools hand the outside flag to `mcpFetch` (`pageBuildCtx`), which signs it into the self-call
+token (`_ext`, trusted only on `_svc`). The generate and duplicate routes refuse before writing anything when their own look finds the
+page, and `findReusablePageForRoute` refuses again on the read it decides from (a refusal there can follow the lead-list step). Any
+non-reused page at that address that has a URL counts, so a new page whose first build failed or was abandoned also refuses a retry under
+the same name. Records without a `siteId` count too: only a page known to sit in another repository is ignored, and without a `site_id`
+every site of the account is looked at. An outside agent's sub-page never goes to the coding-agent engine (`CODING_AGENT_SUBPAGES`, not
+set in production), which merges the whole draft branch into the live one by itself. Files in a repository that have no page record are
+not detected.
 
 **Direct writes to a live page.** `edit_landing_page_file` committed any content straight to `main` (also the default) for any key or
 sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
@@ -59,4 +63,4 @@ It must call `publishWithdrawnMidFlight(context)` immediately before the write:
 that is where the key is re-read, and the limiter's settle rules depend on it. Its route should do the same with
 `publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls one of the publish, rollback or
 delete routes it knows is listed there; it does not see a new route or a tool that publishes in process. A new route that builds a page must
-check `isOutsideAgentCall` and pass `refuseOverLivePage`.
+check `isOutsideAgentCall` and pass `refuseOverLivePage`, and a tool that calls it must use `pageBuildCtx`.
