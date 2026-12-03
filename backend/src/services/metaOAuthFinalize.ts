@@ -198,7 +198,14 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
             const health = await metaService.checkOAuthConnectionHealth(access_token, flowCfg.scopes);
             granted_scopes = health.grantedPermissions.length > 0 ? health.grantedPermissions : granted_scopes;
             declined_required_permissions = health.declinedRequiredPermissions;
-            meta_oauth_health_error = health.permissionsError;
+            // debug_token (getGrantedScopes) already answered which scopes were
+            // granted, so a slow/failed /me/permissions is not evidence the ads
+            // permission is missing — don't record it as an OAuth health error.
+            if (health.permissionsError && granted_scopes && granted_scopes.length > 0) {
+                console.warn(`[Meta Finalize] /me/permissions failed but debug_token granted scopes are known; ignoring: ${health.permissionsError}`);
+            } else {
+                meta_oauth_health_error = health.permissionsError;
+            }
             if (health.pagesError) {
                 meta_page_health_error = health.pagesError;
                 console.warn(`[Meta Finalize] Could not determine Page access: ${health.pagesError}`);

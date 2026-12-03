@@ -42,12 +42,22 @@ import { describeMetaAdsCapability, getAccessiblePageIds } from '../utils/metaAd
 const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
 
 /** Graph router: /me/accounts empty (Business Manager case) + configurable debug_token / Page reads. */
-function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[]; timeout?: string[] }) {
-    return jest.spyOn(global, 'fetch').mockImplementation(async (url: any) => {
+function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[]; timeout?: string[]; permissionsDelayMs?: number; permissionsTimeout?: boolean }) {
+    return jest.spyOn(global, 'fetch').mockImplementation(async (url: any, init?: any) => {
         const u = String(url);
         const body = (b: any) => ({ json: async () => b }) as any;
         if (u.includes('/me/accounts')) return body({ data: [] });
-        if (u.includes('/me/permissions')) return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
+        if (u.includes('/me/permissions')) {
+            if (opts.permissionsTimeout) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+            if (opts.permissionsDelayMs) {
+                // Honour the real AbortSignal.timeout the code passes.
+                await new Promise<void>((resolve, reject) => {
+                    const t = setTimeout(resolve, opts.permissionsDelayMs);
+                    init?.signal?.addEventListener('abort', () => { clearTimeout(t); reject(init.signal.reason); });
+                });
+            }
+            return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
+        }
         if (u.includes('/me?fields=id')) return body({ id: 'fb-user-1' });
         if (u.includes('/debug_token')) {
             const scope: any = { scope: 'pages_show_list' };
@@ -158,5 +168,29 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         const { acc, cap } = await connect();
         expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
         expect(cap.ads_capable).toBe(true);
+    });
+
+    it('/me/permissions answering in 6s (slower than the old 5s limit) still connects cleanly', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsDelayMs: 6000 });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toBeUndefined();
+        expect(cap.ads_capable).toBe(true);
+        expect(cap.capability_warning).toBeUndefined();
+    }, 20000);
+
+    it('/me/permissions slower than the 15s limit, debug_token scopes known -> no OAuth health error, still ads-capable', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsTimeout: true });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toBeUndefined();
+        expect(acc.config.granted_scopes).toEqual(ADS_SCOPES);
+        expect(cap.ads_capable).toBe(true);
+    });
+
+    it('/me/permissions times out AND debug_token scopes unknown -> OAuth health error is still recorded', async () => {
+        (metaService.getGrantedScopes as jest.Mock).mockResolvedValue(undefined);
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'], permissionsTimeout: true });
+        const { acc, cap } = await connect();
+        expect(acc.config.meta_oauth_health_error).toMatch(/timeout/);
+        expect(cap.ads_capable).toBe(false);
     });
 });

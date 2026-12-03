@@ -141,6 +141,20 @@ export const syncMetaAdsCapability = async (
           newExistingAdsPageId = existingPageIds[0];
         }
       }
+      // Incomplete list: an unreadable Page could be any of the granted ones,
+      // so it can't overturn a recorded wrong-Page verdict. Keep the previous
+      // verdict unless the stored existing-ads Page is among the readable IDs.
+      const storedExistingAdsPageId =
+        typeof config.existing_ads_page_id === 'string' ? config.existing_ads_page_id : undefined;
+      if (
+        newIncomplete &&
+        config.has_meta_pages === false &&
+        storedExistingAdsPageId &&
+        !newAccessiblePageIds.includes(storedExistingAdsPageId)
+      ) {
+        newHasPages = false;
+        newExistingAdsPageId = storedExistingAdsPageId;
+      }
 
       // Order-independent — Graph API doesn't guarantee stable ordering across calls.
       const pageIdSetChanged = (a: string[], b: string[]) =>

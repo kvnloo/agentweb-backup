@@ -1721,7 +1721,7 @@ describe('MetaService', () => {
 
             const result = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
 
-            expect(fallback).toHaveBeenCalledWith(mockAccessToken, { strict: true });
+            expect(fallback).toHaveBeenCalledWith(mockAccessToken, { strict: true, capGranularPages: true });
             expect(result.pageCount).toBe(1);
             expect(result.pageIds).toEqual(['1499619153225877']);
             expect(result.pagesError).toBeUndefined();
@@ -1822,6 +1822,22 @@ describe('MetaService', () => {
                     .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
                 const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
                 expect(r.pagesError).toMatch(/> 50/);
+            });
+
+            it('getPageAccess without the connect cap returns all 51 granted Pages (sweep path)', async () => {
+                const ids = Array.from({ length: 51 }, (_, n) => String(n + 1));
+                mockFetch.mockImplementation(async (url: any) => {
+                    const u = String(url);
+                    if (u.includes('/me/accounts')) return { json: async () => ({ data: [] }) } as any;
+                    if (u.includes('/debug_token')) return { json: async () => ({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any;
+                    const id = u.split('graph.facebook.com/v25.0/')[1].split('?')[0];
+                    return { json: async () => ({ id, name: 'P' + id }) } as any;
+                });
+                const sweep = await service.getPageAccess(mockAccessToken);
+                expect(sweep.pagesError).toBeUndefined();
+                expect(sweep.pageIds).toHaveLength(51);
+                const connect = await service.getPageAccess(mockAccessToken, { capGranularPages: true });
+                expect(connect.pagesError).toMatch(/> 50/);
             });
 
             it('getPages (sweep) never truncates the granular list', async () => {

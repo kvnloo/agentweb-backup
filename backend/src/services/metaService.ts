@@ -338,6 +338,8 @@ export function isMetaAccountScopeRefusal(error: unknown): boolean {
 
 /** Per-request bound for raw Graph fetches (debug_token, /me/accounts, /me/permissions, Page reads). */
 const META_GRAPH_FETCH_TIMEOUT_MS = 5000;
+/** /me/permissions is slow under load; 5s produced false "permission not granted" at connect (PR #4321 review). */
+const META_PERMISSIONS_FETCH_TIMEOUT_MS = 15000;
 const META_GRANULAR_MAX_PAGES = 50;
 const META_GRANULAR_CONCURRENCY = 5;
 
@@ -1120,6 +1122,7 @@ export class MetaService {
    */
   public async getPageAccess(
     accessToken: string,
+    opts: { capGranularPages?: boolean } = {},
   ): Promise<{ pageIds: string[]; pagesError?: string; pagesIncomplete?: boolean }> {
     const apiVersion = process.env.META_API_VERSION || 'v25.0';
     const result: { pageIds: string[]; pagesIncomplete?: boolean } = { pageIds: [] };
@@ -1156,7 +1159,7 @@ export class MetaService {
         // opted-in Page IDs are in debug_token granular_scopes. Without this,
         // such users were persisted as "confirmed zero Pages" and blocked.
         // strict: total failure throws -> pagesError (never "confirmed zero"); a partial read is flagged pagesIncomplete.
-        const granular = await this.getPagesFromGranularScopes(accessToken, { strict: true });
+        const granular = await this.getPagesFromGranularScopes(accessToken, { strict: true, capGranularPages: opts.capGranularPages === true });
         for (const p of granular.pages) {
           if (typeof p?.id === 'string' && p.id.trim()) seen.add(p.id.trim());
         }
@@ -1192,7 +1195,8 @@ export class MetaService {
       declinedRequiredPermissions: [],
     };
 
-    const pages = await this.getPageAccess(accessToken);
+    // Connect only: the 50-Page cap. The sweep reads every granted Page.
+    const pages = await this.getPageAccess(accessToken, { capGranularPages: true });
     result.pageIds = pages.pageIds;
     result.pageCount = pages.pageIds.length;
     if (pages.pagesError) result.pagesError = pages.pagesError;
@@ -1201,7 +1205,7 @@ export class MetaService {
     try {
       const res = await fetch(
         `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`,
-        { signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS) },
+        { signal: AbortSignal.timeout(META_PERMISSIONS_FETCH_TIMEOUT_MS) },
       );
       const body: any = await res.json();
       if (body?.error) throw new Error(body.error.message || 'Meta returned an error reading permissions');
@@ -1327,7 +1331,7 @@ export class MetaService {
       const apiVersion = process.env.META_API_VERSION || 'v25.0';
       const res = await fetch(
         `https://graph.facebook.com/${apiVersion}/me/permissions?access_token=${encodeURIComponent(accessToken)}`,
-        { signal: AbortSignal.timeout(META_GRAPH_FETCH_TIMEOUT_MS) },
+        { signal: AbortSignal.timeout(META_PERMISSIONS_FETCH_TIMEOUT_MS) },
       );
       const body: any = await res.json();
 
@@ -1410,7 +1414,7 @@ export class MetaService {
    */
   private async getPagesFromGranularScopes(
     accessToken: string,
-    opts: { strict?: boolean } = {},
+    opts: { strict?: boolean; capGranularPages?: boolean } = {},
   ): Promise<{ pages: MetaPage[]; incomplete: boolean }> {
     const strict = opts.strict === true;
     try {
@@ -1432,7 +1436,7 @@ export class MetaService {
         .filter(x => (typeof x === 'string' || typeof x === 'number') && String(x).trim())
         .map(x => String(x).trim()))];
       if (pageIds.length === 0) return { pages: [], incomplete: false };
-      if (strict && pageIds.length > META_GRANULAR_MAX_PAGES) {
+      if (strict && opts.capGranularPages === true && pageIds.length > META_GRANULAR_MAX_PAGES) {
         // Connect-time only: never present a truncated list as complete.
         throw new Error(`granular Page list has ${pageIds.length} Pages (> ${META_GRANULAR_MAX_PAGES}); Page access not verified at connect`);
       }
