@@ -1740,9 +1740,6 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
 
     const [, owner, repo] = repoMatch;
     const repoName = repo.replace('.git', '');
-    const { getGitHubOrgToken } = await import("../utils/secretsManager");
-    const { token } = await getGitHubOrgToken();
-
     const branch = (req.query.branch as string) || "main";
     if (!validateBranchName(branch)) {
       return res.status(400).json({ error: "Invalid branch name" });
@@ -1757,6 +1754,9 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
       }
       params.path = filePath;
     }
+
+    const { getGitHubOrgToken } = await import("../utils/secretsManager");
+    const { token } = await getGitHubOrgToken();
 
     let commitsRes;
     try {
