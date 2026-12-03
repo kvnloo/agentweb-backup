@@ -88,6 +88,34 @@ export async function resolveListLinkedInAccountId(
   return null;
 }
 
+/** What a caller is told when a send is refused because the list's account has lapsed. */
+export const LIST_ACCOUNT_UNAVAILABLE = {
+  message: 'The LinkedIn account assigned to this list is no longer available, so nothing was sent. Choose another account in the list settings.',
+  code: 'list_linkedin_account_unavailable',
+};
+
+/**
+ * Whether a send on a CRM list is refused because the account assigned to it has lapsed. Reads
+ * and drafts may use another account; a send may not quietly do so.
+ *
+ * A send that names the lapsed account took it from the list. An invitation also takes its
+ * sender from the list when none is named, and the sender's own account (which the portal fills
+ * in by default) is no stand-in, so both are refused as well. An account somebody else shares
+ * with the org has to be named on purpose, and still sends. A list with no account assigned is
+ * never refused.
+ */
+export async function isSendRefusedOnLapsedList(
+  list: { userId?: string; listId?: string; linkedInAccountId?: unknown },
+  send: { kind: 'invite' | 'message'; userId: string; accountId?: unknown },
+): Promise<boolean> {
+  const assigned = list.linkedInAccountId;
+  if (typeof assigned !== 'string' || !assigned) return false;
+  const named = typeof send.accountId === 'string' && send.accountId ? send.accountId : null;
+  if (send.kind === 'message' && named !== assigned) return false;
+  if (await resolveListLinkedInAccountId(list)) return false;
+  return !named || named === assigned || !!(await findOwnUnipileAccount(send.userId, named));
+}
+
 /** Whether the id is one of the platform's site-wide accounts, which belong to no customer. */
 export async function isSiteWideUnipileAccountId(accountId: string, opts: { enabledOnly?: boolean } = {}): Promise<boolean> {
   const { settingsService } = await import('./settingsService');

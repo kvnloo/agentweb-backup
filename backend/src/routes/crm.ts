@@ -11,7 +11,7 @@ import {
   CRM_SHARING_DISABLED_MESSAGE,
   getReadableOrgMemberIds,
 } from '../services/crmAccessControl';
-import { resolveListLinkedInAccountId } from '../services/unipileAccountOwnership';
+import { isSendRefusedOnLapsedList, LIST_ACCOUNT_UNAVAILABLE, resolveListLinkedInAccountId } from '../services/unipileAccountOwnership';
 import { settingsService } from '../services/settingsService';
 import { resendService } from '../services/resendService';
 import { leadListAlertService } from '../services/leadListAlertService';
@@ -5323,6 +5323,11 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-2840: a message that names the list's lapsed account took it from the list.
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', userId, accountId: requestedAccountId })) {
+      return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
+    }
+
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
     // Use the caller-specified account (user's configured default) if provided, otherwise auto-resolve
     const accountId = (requestedAccountId && typeof requestedAccountId === 'string')
@@ -5453,6 +5458,11 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     const leadLinkedIn = (lead.linkedin as string | undefined)?.trim();
     if (!leadLinkedIn) {
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
+    }
+
+    // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'invite', userId, accountId: requestedAccountId })) {
+      return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
     }
 
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');

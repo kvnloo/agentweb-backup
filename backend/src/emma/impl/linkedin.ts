@@ -234,7 +234,7 @@
  * sibling-method-spy reason documented in the FOLLOW-UP section above.
  */
 import { linkedInOutreachService, isProvenDisconnectError } from '../../services/linkedInOutreachService';
-import { isSiteWideUnipileAccountId } from '../../services/unipileAccountOwnership';
+import { isSendRefusedOnLapsedList, isSiteWideUnipileAccountId, LIST_ACCOUNT_UNAVAILABLE } from '../../services/unipileAccountOwnership';
 import {
   isAnonymizedIdentifier,
   usablePublicIdentifier,
@@ -1270,6 +1270,32 @@ export async function shadowCheckUnlinkedLinkedInDuplicate(params: {
 const accountNotConnectedError = (accountId: unknown) =>
   `Account ${accountId} is not connected to your profile. Connect a LinkedIn Outreach account in Settings to use this action.`;
 
+const LIST_SEND_KINDS: Record<string, 'invite' | 'message'> = {
+  'send-invite': 'invite',
+  'send-message': 'message',
+  'send-inmail': 'message',
+};
+
+/**
+ * ENG-2840: the refusal for a send on a CRM list whose assigned account has lapsed, or null.
+ * `list_id` is supplied by the model, so only a caller who may change that list hears about it.
+ */
+async function lapsedListSendRefusal(userId: string, action: string, listId: unknown, accountId: unknown) {
+  const kind = LIST_SEND_KINDS[action];
+  if (!kind || typeof listId !== 'string' || !listId) return null;
+  const { crmDb } = await import('../../services/db');
+  const list: any = await crmDb.getLeadListById(listId);
+  if (!list?.linkedInAccountId) return null;
+  const { canDestructiveCrmList } = await import('../../services/crmAccessControl');
+  if (!(await canDestructiveCrmList(userId, list))) return null;
+  if (!(await isSendRefusedOnLapsedList(list, { kind, userId, accountId }))) return null;
+  return {
+    success: false,
+    code: LIST_ACCOUNT_UNAVAILABLE.code,
+    error: `${LIST_ACCOUNT_UNAVAILABLE.message} Ask the user to do that; do not retry without list_id.`,
+  };
+}
+
 export async function linkedinOutreach(
   callLLM: Pick<AgentModeService, 'callLLM'>['callLLM'],
   userId: string,
@@ -1279,6 +1305,10 @@ export async function linkedinOutreach(
   const action = (args.action as string)?.replace(/_/g, '-');
   const { profile_url, provider_id, message, on_note_quota } = args;
   console.log(`[AgentMode] linkedinOutreach called: action=${action}, account_id=${account_id}`);
+
+  // ENG-2840: asked before the account checks, so naming the lapsed account gets this answer too.
+  const lapsedList = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
+  if (lapsedList) return lapsedList;
 
   // Write actions must use an account that is either owned by the calling user or
   // explicitly shared with the org (sharedWithOrg: true). This prevents an LLM from
@@ -1360,6 +1390,11 @@ export async function linkedinOutreach(
     }
   }
   const withRouting = (data: any) => withAccountRoutingDisclosure(accountRouting, data);
+  // ENG-2840: an account routed to in place of the named one is judged like any other.
+  if (accountRouting) {
+    const refused = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
+    if (refused) return withRouting(refused);
+  }
 
   // For read-only actions (get-profile, search-people, get-company), fall back to
   // site-wide Unipile accounts when the user has no personally-connected account.
