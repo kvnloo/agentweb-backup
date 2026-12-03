@@ -5,6 +5,7 @@ import fs from "fs";
 import path from "path";
 import { getV0ApiKey, getGitHubOrgToken, getVercelToken, getLandingPagesConfig } from "../utils/secretsManager";
 import { resolveLandingPageGa4 } from "../utils/landingPageGa4";
+import { encodeRepoFilePath } from "../utils/repoFilePath";
 import { injectGtmIntoLayoutFiles } from "../utils/gtmInjection";
 import { injectUtmDecorationIntoLayoutFiles, type LanderUtmLayers } from "../utils/landerUtmDecoration";
 import { getCustomerUtmDefault, getLanderUtmOverride } from "./landerUtmStore";
@@ -3355,7 +3356,8 @@ export async function repairPoisonedSubPagesInRepo(
   const files = await Promise.all(
     scanned.map(async (p) => {
       const res = await axios.get<any>(
-        `https://api.github.com/repos/${repoFullName}/contents/${p}`,
+        // A file name in the repository is whatever its owner committed, so it is encoded like a caller's path.
+        `https://api.github.com/repos/${repoFullName}/contents/${encodeRepoFilePath(p)}`,
         { headers: ghHeaders, timeout: GITHUB_API_TIMEOUT_MS },
       );
       return { path: p, content: Buffer.from(res.data.content, "base64").toString("utf-8") };
@@ -7755,7 +7757,7 @@ async function readRepoFile(
 ): Promise<string | null> {
   try {
     const res = await axios.get<any>(
-      `https://api.github.com/repos/${repoFullName}/contents/${path}?ref=main`,
+      `https://api.github.com/repos/${repoFullName}/contents/${encodeRepoFilePath(path)}?ref=main`,
       { headers: ghHeaders, timeout: GITHUB_API_TIMEOUT_MS }
     );
     const data = res.data;
