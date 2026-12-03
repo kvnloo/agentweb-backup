@@ -11,7 +11,13 @@ import {
   CRM_SHARING_DISABLED_MESSAGE,
   getReadableOrgMemberIds,
 } from '../services/crmAccessControl';
-import { isSendRefusedOnLapsedList, LIST_ACCOUNT_UNAVAILABLE, resolveListLinkedInAccountId } from '../services/unipileAccountOwnership';
+import {
+  findOwnUnipileAccount,
+  isSendRefusedOnLapsedList,
+  LIST_ACCOUNT_UNAVAILABLE,
+  resolveListLinkedInAccountId,
+} from '../services/unipileAccountOwnership';
+import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
 import { settingsService } from '../services/settingsService';
 import { resendService } from '../services/resendService';
 import { leadListAlertService } from '../services/leadListAlertService';
@@ -1614,17 +1620,15 @@ router.put('/lists/:listId', async (req: Request, res: Response) => {
         return res.status(400).json({ message: 'linkedInAccountId must be a string or null' });
       }
       if (linkedInAccountId) {
-        const { getAccountsByUserId } = await import('../services/connectedAccountsDb');
-        const accounts = await getAccountsByUserId(userId);
-        const ownedIds = accounts
-          .filter((a: any) => a.platform === 'unipile')
-          .map((a: any) => a.config?.unipile_account_id || a.account_id)
-          .filter(Boolean);
-        if (!ownedIds.includes(linkedInAccountId)) {
+        const own = await findOwnUnipileAccount(userId, linkedInAccountId);
+        if (!own) {
           return res.status(400).json({ message: 'linkedInAccountId must reference one of your connected LinkedIn accounts' });
         }
+        // ENG-2840: the portal names a legacy row by its stored id; sends need the provider's.
+        updates.linkedInAccountId = probeIdForAccount(own as any);
+      } else {
+        updates.linkedInAccountId = linkedInAccountId;
       }
-      updates.linkedInAccountId = linkedInAccountId;
     }
 
     if (icpsOnly !== undefined) {
