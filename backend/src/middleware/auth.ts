@@ -219,6 +219,14 @@ export async function getUserFromToken(req: Request): Promise<{
 }
 
 /**
+ * Whether a delegate token still stands: the account checks HTTP makes on every request (the delegator is still an admin, or a contractor
+ * assigned to the target; neither a revoke nor the target's password change has happened since it was issued). Sockets use it too.
+ */
+export async function delegateTokenStillStands(token: string): Promise<boolean> {
+  return !!(await getUserFromToken({ headers: { authorization: `Bearer ${token}` } } as unknown as Request)).user;
+}
+
+/**
  * ENG-2816 (step 3): the restriction profile a verified token carries, or undefined.
  *
  * Trusted ONLY on a self-call token (`_svc`), which only mcpFetch mints and signs with the server secret: an ordinary login, a

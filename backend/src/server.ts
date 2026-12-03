@@ -14,6 +14,7 @@ import bcrypt from 'bcryptjs';
 import http from 'http';
 import { Server, Socket } from 'socket.io';
 import { verifyLoginToken } from './utils/loginToken';
+import { delegateTokenStillStands } from './middleware/auth';
 import { chatbotDb } from './services/chatbotService';
 import { userDb } from './services/db';
 import { registerIo } from './services/sessionSockets';
@@ -144,9 +145,14 @@ io.use(async (socket, next) => {
         return next();
       }
 
+      // A delegate token gets the same account checks as over HTTP.
+      if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
+        return next(new Error('Authentication error'));
+      }
+
       // Enforce session versioning for normal user tokens so a password change
-      // disconnects other devices' sockets too. Delegate/service tokens are
-      // exempt (same policy as the HTTP auth middleware).
+      // disconnects other devices' sockets too. Delegate tokens are checked
+      // above; service tokens are exempt (same policy as the HTTP auth middleware).
       //
       // Use `<` (token behind server), NOT `!==`: getUserById reads an
       // eventually-consistent GSI, so a freshly-issued token (higher `sv`) must

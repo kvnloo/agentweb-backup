@@ -1,4 +1,5 @@
 import { verifyLoginToken } from '../utils/loginToken';
+import { delegateTokenStillStands } from '../middleware/auth';
 import { generateChatResponse, chatbotDb } from './chatbotService';
 import { checkTokenUsage, TURN_ADMISSION, toCustomerTokenUsage } from './tokenUsageService';
 import { userDb } from './db';
@@ -36,6 +37,10 @@ export async function handleSocketChatMessage(
     }
 
     const decoded = verifyLoginToken<{ userId: string; isAdmin?: boolean; delegateAccess?: { adminUserId: string; adminEmail: string; targetUserId: string; targetEmail: string } }>(token);
+    // The handshake checked this once; support access can be withdrawn while the socket stays open.
+    if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
+      throw new Error('delegated access has ended');
+    }
     const userId = decoded.delegateAccess?.targetUserId || decoded.userId;
     const isDelegatedAdmin = !!decoded.delegateAccess || decoded.isAdmin === true;
 
