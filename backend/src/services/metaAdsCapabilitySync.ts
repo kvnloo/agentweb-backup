@@ -100,15 +100,27 @@ export const syncMetaAdsCapability = async (
     // twice-daily sweep, best-effort and independent of the ads-scope outcome
     // below: a failure here must not affect that outcome.
     try {
-      const pages = await metaService.getPages(config.access_token);
+      // getPageAccess, not getPages: getPages is best-effort and returns [] when
+      // the lookup fails, which this sweep used to persist as has_meta_pages:false
+      // (PR #4320 follow-up). A failed or timed-out lookup is unknown and writes
+      // nothing; a partial read keeps the readable Pages but no verdict.
+      const access = await metaService.getPageAccess(config.access_token);
+      if (access.pagesError) {
+        throw new Error(`Page lookup failed, leaving Page access as recorded: ${access.pagesError}`);
+      }
       // The moment THIS probe's answer was learned — same reason as the
       // ads-scope probe's own `probedAt` below (Greptile P1 follow-up): every
       // retry of the write guards against a concurrent writer's NEWER Page
       // probe, not against itself.
       const pageProbedAt = new Date().toISOString();
-      let newHasPages = pages.length > 0;
+      const newAccessiblePageIds: string[] = access.pageIds;
+      const newIncomplete = access.pagesIncomplete === true;
+      const newPageCount = newAccessiblePageIds.length;
+      let newHasPages = newPageCount > 0;
       let newExistingAdsPageId: string | undefined;
-      if (newHasPages) {
+      // Skipped on an incomplete list: the unreadable Page could be the one the
+      // existing ads use, so a miss would be a false wrong-Page verdict.
+      if (newHasPages && !newIncomplete) {
         // ENG-2232: "has at least one Page" isn't the same as "has the Page
         // this account's own ads actually run under" — an account can hold
         // access to some unrelated Page while its real ads keep failing.
@@ -119,7 +131,7 @@ export const syncMetaAdsCapability = async (
           config.ad_account_id || account.account_id,
           config.access_token
         );
-        const accessiblePageIds = new Set(pages.map((p: any) => p.id));
+        const accessiblePageIds = new Set(newAccessiblePageIds);
         const uncovered = existingPageIds.filter(id => !accessiblePageIds.has(id));
         // Only a verdict when EVERY Page this account's existing ads use is
         // uncovered — a multi-Page account with partial coverage still has a
@@ -129,11 +141,19 @@ export const syncMetaAdsCapability = async (
           newExistingAdsPageId = existingPageIds[0];
         }
       }
-      const newAccessiblePageIds: string[] = pages.map((p: any) => p.id);
 
       // Order-independent — Graph API doesn't guarantee stable ordering across calls.
       const pageIdSetChanged = (a: string[], b: string[]) =>
         a.length !== b.length || new Set(a).size !== new Set([...a, ...b]).size;
+
+      // Everything besides has_meta_pages / accessible_page_ids / existing_ads_page_id
+      // that a successful probe settles: a stale connect-time health error (it
+      // kept can_create_ads false until reconnect), a stale count (it steers
+      // classifyMetaPageBlocker), and the incomplete-list flag.
+      const derivedChanged = (cfg: Record<string, any>) =>
+        !!cfg.meta_page_health_error ||
+        cfg.meta_page_count !== newPageCount ||
+        (cfg.meta_pages_incomplete === true) !== newIncomplete;
 
       const currentExistingAdsPageId =
         typeof config.existing_ads_page_id === 'string' ? config.existing_ads_page_id : undefined;
@@ -148,7 +168,8 @@ export const syncMetaAdsCapability = async (
       const likelyChanged =
         config.has_meta_pages !== newHasPages ||
         currentExistingAdsPageId !== newExistingAdsPageId ||
-        pageIdSetChanged(newAccessiblePageIds, currentAccessiblePageIds);
+        pageIdSetChanged(newAccessiblePageIds, currentAccessiblePageIds) ||
+        derivedChanged(config);
 
       if (likelyChanged) {
         const { updateAccountConfig: persistPageAccess } = await import('./connectedAccountsDb');
@@ -176,9 +197,18 @@ export const syncMetaAdsCapability = async (
           const existingAdsPageIdChanged = freshExistingAdsPageId !== newExistingAdsPageId;
           const accessiblePageIdsChanged = pageIdSetChanged(newAccessiblePageIds, freshAccessiblePageIds);
 
-          if (freshConfig.has_meta_pages === newHasPages && !existingAdsPageIdChanged && !accessiblePageIdsChanged) {
+          if (
+            freshConfig.has_meta_pages === newHasPages &&
+            !existingAdsPageIdChanged &&
+            !accessiblePageIdsChanged &&
+            !derivedChanged(freshConfig)
+          ) {
             return { updates: {}, skip: true };
           }
+
+          const unset: string[] = [];
+          if (freshConfig.meta_page_health_error) unset.push('meta_page_health_error');
+          if (!newIncomplete && freshConfig.meta_pages_incomplete !== undefined) unset.push('meta_pages_incomplete');
 
           return {
             updates: {
@@ -196,16 +226,23 @@ export const syncMetaAdsCapability = async (
               // (ENG-2232). Same only-when-changed discipline as the fields
               // above.
               ...(accessiblePageIdsChanged ? { accessible_page_ids: newAccessiblePageIds } : {}),
+              ...(freshConfig.meta_page_count !== newPageCount ? { meta_page_count: newPageCount } : {}),
+              ...(newIncomplete ? { meta_pages_incomplete: true } : {}),
             },
+            ...(unset.length ? { unset } : {}),
           };
         });
         config.has_meta_pages = newHasPages;
         config.existing_ads_page_id = newExistingAdsPageId;
         config.accessible_page_ids = newAccessiblePageIds;
         config.page_access_probed_at = pageProbedAt;
+        config.meta_page_count = newPageCount;
+        delete config.meta_page_health_error;
+        if (newIncomplete) config.meta_pages_incomplete = true;
+        else delete config.meta_pages_incomplete;
         console.log(
           `[MetaAdsCapabilitySync] Page access ${newHasPages ? 'confirmed' : 'missing'} for user ${userId} account ${account.account_id} ` +
-          `(${pages.length} Page(s)${newExistingAdsPageId ? `, existing ads use Page ${newExistingAdsPageId}` : ''})`
+          `(${newPageCount} Page(s)${newIncomplete ? ', list incomplete' : ''}${newExistingAdsPageId ? `, existing ads use Page ${newExistingAdsPageId}` : ''})`
         );
       }
     } catch (pageError: any) {
