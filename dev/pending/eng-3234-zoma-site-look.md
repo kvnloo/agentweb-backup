@@ -5,7 +5,7 @@
 - Browser pages: connect steps, account pickers, checkout result, unsubscribe, X Ads result and the measurement report page. The pages' Content-Security-Policy is unchanged (no external requests), so they use system fonts.
 - The email logo is `public/zoma-email-logo.png` on the customer portal (`CUSTOMER_FRONTEND_URL`). Ship the portal change first, or emails show the alt text "ZOMA" until it lands.
 - AgentWeb and Emma emails are untouched; a test pins the AgentWeb reset email byte for byte.
-- Measurement report email: laid out for a person (figure tiles, one block per finding) in `mcp/zomaMeasurementEmail.ts`. The agent-facing `summary` and the full report page are unchanged; tool names and agent instructions no longer reach the email.
+- Measurement report email: laid out for a person (figure tiles, one block per finding) in `mcp/zomaMeasurementEmail.ts`. The agent-facing `summary` and report data are unchanged; tool names and agent instructions no longer reach the email or the full report page a person opens, and that page's tables fit narrower screens.
 - Weekly report email: charts and up/down tones use the Zoma palette instead of Meta blue and Google green.
 - Finish pages: politer wording, with "go back to your agent" set apart as the next step. X Ads no longer prints "zoma" in lower case in two of its messages.
 - LinkedIn connect page: the Zoma account stands on its own, then the warning, then the account list; the "only reads your accounts" line sits under the button. Nothing about who can connect what has changed.
