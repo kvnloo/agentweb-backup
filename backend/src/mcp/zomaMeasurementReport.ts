@@ -694,7 +694,10 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
   section { margin: 28px 0; }
   section h2 { font-family: ${ZOMA_DISPLAY_FONT}; font-size: 18px; font-weight: 600; margin-bottom: 12px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #E6E1D8; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #E6E1D8; font-size: 12.5px; }
+  .scroll { overflow-x: auto; }
+  li { margin-bottom: 6px; }
+  @media (max-width: 820px) { body { padding: 12px; } .report { padding: 20px; } .brandbar { margin: -20px -20px 22px; padding: 18px 20px; } }
   th { color: ${ZOMA_COLORS.inkSoft}; font-weight: 600; }
   a { color: ${ZOMA_COLORS.sandDark}; }
   .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #F8F1E9; color: #6E4F34; margin-left: 6px; }
@@ -724,9 +727,22 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
 </body>
 </html>`;
 
+/** What a person reads about the industry comparison, or undefined when the report's own line is fit to show. */
+export function industryNoteForPeople(ib: MeasurementIndustryBenchmark | undefined): string | undefined {
+  if (ib?.line !== INDUSTRY_BENCHMARK_NA_LINE) return undefined;
+  return ib.industry
+    ? `There is no published benchmark for the ${ib.industry.replace(/_/g, ' ')} industry and this kind of conversion yet. If that is not your industry, tell your agent.`
+    : 'Not set up yet. Tell your agent which industry you are in, and Zoma will compare your cost per conversion with it.';
+}
+
+/** Meta's objective codes, in words. */
+export const plainReason = (reason: string) =>
+  reason.replace(/\b(?:OUTCOME_([A-Z_]+)|LINK_CLICKS)\b/g, (code, outcome) => (outcome ?? code).toLowerCase().replace(/_/g, ' ')).replace(/^[a-z]/, (c) => c.toUpperCase());
+
 function industrySection(ib: MeasurementIndustryBenchmark): string {
   const link = ib.benchmark !== BENCHMARK_NA ? ` <a href="${esc(ib.benchmark.url)}">${esc(ib.benchmark.source_name)}, ${esc(ib.benchmark.year)}</a>` : '';
-  const note = ib.note && ib.line === INDUSTRY_BENCHMARK_NA_LINE ? `<p>${esc(ib.note)}</p>` : '';
+  const people = industryNoteForPeople(ib);
+  const note = people ? `<p>${esc(people)}</p>` : '';
   return `  <section><h2>vs. Industry</h2><p>${esc(ib.line)}</p>${link ? `<p>Source:${link}</p>` : ''}${note}</section>`;
 }
 
@@ -746,7 +762,7 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
   const showLeads = r.campaigns.some((c) => c.crm_leads !== null);
   const campaignRows = r.campaigns.map((c) => `<tr><td>${esc(c.campaign_name)}${c.new_delivery ? '<span class="tag">new</span>' : ''}</td><td>${esc(money(c.spend))}</td><td>${esc(n(c.impressions))}</td><td>${esc(n(c.clicks))}</td><td>${esc(pct(c.ctr))}</td><td>${esc(money(c.cpc))}</td><td>${esc(n(c.conversions))}</td><td>${esc(c.roas === null ? '—' : `${c.roas}x`)}</td>${showLeads ? `<td>${esc(n(c.crm_leads))}</td><td>${esc(money(c.cost_per_lead))}</td>` : ''}</tr>`).join('');
   const table = (title: string, rows: BreakdownRow[]) =>
-    `  <section><h2>${esc(title)}</h2><table><thead><tr><th></th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th></tr></thead><tbody>${rows.map((x) => `<tr><td>${esc(x.label)}</td><td>${esc(money(x.spend))}</td><td>${esc(n(x.impressions))}</td><td>${esc(n(x.clicks))}</td><td>${esc(pct(x.ctr))}</td></tr>`).join('')}</tbody></table></section>`;
+    `  <section><h2>${esc(title)}</h2><div class="scroll"><table><thead><tr><th></th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th></tr></thead><tbody>${rows.map((x) => `<tr><td>${esc(x.label)}</td><td>${esc(money(x.spend))}</td><td>${esc(n(x.impressions))}</td><td>${esc(n(x.clicks))}</td><td>${esc(pct(x.ctr))}</td></tr>`).join('')}</tbody></table></div></section>`;
   const caveatText = r.new_account
     ? NEW_DELIVERY_CAVEAT
     : r.caveats.length ? `${NEW_DELIVERY_CAVEAT} Applies to: ${r.caveats.map((c) => c.campaign_name).join(', ')}.` : '';
@@ -759,10 +775,10 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
     summary_tiles: tiles,
     findings_section: r.findings.length ? `  <section><h2>Findings</h2><ul>${r.findings.map((f) => `<li>${esc(f.text)}</li>`).join('')}</ul></section>` : '',
     campaign_section: r.campaigns.length
-      ? `  <section><h2>Campaign Breakdown</h2><table><thead><tr><th>Campaign</th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Conversions</th><th>ROAS</th>${showLeads ? '<th>CRM Leads</th><th>Cost / Lead</th>' : ''}</tr></thead><tbody>${campaignRows}</tbody></table></section>`
+      ? `  <section><h2>Campaign Breakdown</h2><div class="scroll"><table><thead><tr><th>Campaign</th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Conversions</th><th>ROAS</th>${showLeads ? '<th>CRM Leads</th><th>Cost / Lead</th>' : ''}</tr></thead><tbody>${campaignRows}</tbody></table></div></section>`
       : '  <section><p>No campaign spent in this window.</p></section>',
     excluded_section: r.excluded_from_conversion_findings.length
-      ? `  <section><h2>Not judged on conversions</h2><ul>${r.excluded_from_conversion_findings.map((e) => `<li>${esc(e.campaign_name)}: ${esc(e.reason)}</li>`).join('')}</ul></section>`
+      ? `  <section><h2>Not judged on conversions</h2><ul>${r.excluded_from_conversion_findings.map((e) => `<li>${esc(e.campaign_name)}: ${esc(plainReason(e.reason))}</li>`).join('')}</ul></section>`
       : '',
     ads_section: b.top_ads?.length ? table('Top Ads by Spend', b.top_ads) : '',
     demographics_section: b.demographics?.length ? table('Demographics', b.demographics) : '',

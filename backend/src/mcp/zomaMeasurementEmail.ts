@@ -8,8 +8,9 @@ import {
   INDUSTRY_BENCHMARK_NA_LINE,
   NEW_DELIVERY_CAVEAT,
   NEW_DELIVERY_DAYS,
+  industryNoteForPeople,
+  plainReason,
   type FindingType,
-  type MeasurementIndustryBenchmark,
   type MeasurementReport,
 } from './zomaMeasurementReport';
 
@@ -28,14 +29,6 @@ const FINDING_STYLE: Record<FindingType, { label: string; color: string }> = {
   lowest_cost_per_conversion: { label: 'Doing best', color: C.good },
   highest_cost_per_conversion: { label: 'Needs a look', color: C.sandDark },
 };
-
-/** What the email says about the industry comparison, or undefined when the report's own line is fit to show. */
-export function industryNoteForPeople(ib: MeasurementIndustryBenchmark | undefined): string | undefined {
-  if (ib?.line !== INDUSTRY_BENCHMARK_NA_LINE) return undefined;
-  return ib.industry
-    ? `There is no published benchmark for the ${ib.industry.replace(/_/g, ' ')} industry and this kind of conversion yet. If that is not your industry, tell your agent.`
-    : 'Not set up yet. Tell your agent which industry you are in, and Zoma will compare your cost per conversion with it.';
-}
 
 /** The plain-text part: the report summary, with the agent's instructions about the industry put in people's words. */
 export function measurementTextForPeople(report: MeasurementReport): string {
@@ -69,10 +62,6 @@ function totalsHtml(report: MeasurementReport): string {
   ];
   return zomaStatGrid(stats, 3);
 }
-
-/** Meta's objective codes, in words. */
-const plainReason = (reason: string) =>
-  reason.replace(/\b(?:OUTCOME_([A-Z_]+)|LINK_CLICKS)\b/g, (code, outcome) => (outcome ?? code).toLowerCase().replace(/_/g, ' ')).replace(/^[a-z]/, (c) => c.toUpperCase());
 
 function industryHtml(report: MeasurementReport): string {
   // A new account has no comparison, and the early-numbers note above already says why.
