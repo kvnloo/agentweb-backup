@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { getWebflowConfig, getWordPressConfig } from '../controllers/blog';
+import { getWebflowConfig, getWordPressConfig, type CmsConfigOptions } from '../controllers/blog';
 import { getSecret } from '../utils/secretsManager';
 import { PublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
 
@@ -29,7 +29,14 @@ export type BlogPublishContext = {
    * where threading it stops.
    */
   assertStillAuthorized?: () => Promise<{ error: string } | null>;
+  /** ENG-2840: publish only to the account's own connected CMS, never to AgentWeb's. Set for an outside agent's publish. */
+  ownCmsOnly?: boolean;
 };
+
+/** The CMS lookup for this publish: an outside agent's publish asks for the account's own connection only. */
+function cmsLookup(ctx: BlogPublishContext): [string, CmsConfigOptions?] {
+  return ctx.ownCmsOnly ? [ctx.userId, { ownOnly: true }] : [ctx.userId];
+}
 
 /** Throws if consent was withdrawn while the layers above were doing their work. */
 async function assertConsentAtCmsWrite(ctx: BlogPublishContext | undefined, publisherId: string): Promise<void> {
@@ -157,7 +164,7 @@ export class WebflowBlogPublisher implements BlogPublisher {
   }
 
   async publish(input: BlogPublishInput, ctx: BlogPublishContext): Promise<any> {
-    const { apiToken, siteId, collectionId, fieldMappings, categories: categoryMapping } = await getWebflowConfig(ctx.userId);
+    const { apiToken, siteId, collectionId, fieldMappings, categories: categoryMapping } = await getWebflowConfig(...cmsLookup(ctx));
 
     const cmsItemData: any = {
       fieldData: {
@@ -395,7 +402,7 @@ export class WordPressBlogPublisher implements BlogPublisher {
   }
 
   async publish(input: BlogPublishInput, ctx: BlogPublishContext): Promise<any> {
-    const wpConfig = await getWordPressConfig(ctx.userId);
+    const wpConfig = await getWordPressConfig(...cmsLookup(ctx));
     const authHeader = 'Basic ' + Buffer.from(`${wpConfig.username}:${wpConfig.applicationPassword}`).toString('base64');
 
     let featuredMediaId: number | undefined;
@@ -544,8 +551,9 @@ export async function publishWithResolvedBlogPublisher(
   input: BlogPublishInput,
   ctx: BlogPublishContext
 ): Promise<any> {
+  // The Payload publisher is AgentWeb's own blog and takes every post when configured. An outside agent publishes only to the account's own CMS.
   const payloadPublisher = new PayloadBlogPublisher();
-  if (await payloadPublisher.canPublish()) {
+  if (!ctx.ownCmsOnly && await payloadPublisher.canPublish()) {
     return payloadPublisher.publish(input, ctx);
   }
 
