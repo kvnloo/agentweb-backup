@@ -19,6 +19,7 @@ jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.f
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
 import { ZOMA_UNAVAILABLE_TOOLS, zomaUnavailableToolMessage } from '../mcp/zomaUnavailableTools';
+import { zomaNextStep } from '../mcp/zomaNextStep';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { toolkitManifest, zomaMcpInstructions } = require('../routes/metaToolkit');
@@ -111,5 +112,16 @@ describe('ENG-3226 a direct call is refused with the reason, before any Meta cal
     const { deps, raw } = makeDeps();
     await expect(handleMetaToolkitCall({ authorization: 'Bearer oauth_fixture', toolName: 'zoma_status', args: {} }, deps)).resolves.toEqual({ ok: true });
     expect(raw.runZomaTool).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ENG-3226 the next step after the refusal is a dead end for retries, not a setup fix', () => {
+  it.each(['meta_list_catalogs', 'meta_catalog_create', 'ads_get_pages_for_business', 'ads_library_search'])('%s, normal and read-only', (toolName) => {
+    const refused = { success: false, message: zomaUnavailableToolMessage(toolName) };
+    for (const readOnly of [false, true]) {
+      const step = zomaNextStep(toolName, {}, refused, { readOnly }) ?? '';
+      expect(step).toMatch(/^Tell the user this is not available in Zoma yet\. Do not retry it, do not call zoma_status and do not suggest reconnecting/);
+      expect(step).not.toMatch(/then retry|Call zoma_status/);
+    }
   });
 });
