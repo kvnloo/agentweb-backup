@@ -492,7 +492,7 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
     const normalizedMain = mainDomain.toLowerCase().trim();
     const ownedDomains = await listDomains(userId, page.vercelProjectId);
     if (!ownedDomains.some((d) => d.domain?.toLowerCase() === normalizedMain)) {
-      return res.status(403).json({ error: "mainDomain is not attached to this project" });
+      return res.status(403).json({ error: "mainDomain is not attached to this project. Attach the domain to this page's project, then remove the subdomain." });
     }
 
     const fullDomain = `${String(page.subdomainPrefix).toLowerCase().trim()}.${normalizedMain}`;

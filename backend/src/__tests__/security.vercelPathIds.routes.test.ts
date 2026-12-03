@@ -102,6 +102,7 @@ describe('DELETE /page-subdomain/:landingPageId', () => {
   ])('refuses a main domain that is %s, before anything is removed or rewritten', async (_label, mainDomain) => {
     const res = await request(app).delete('/domains/page-subdomain/lp-1').send({ mainDomain });
     expect(res.status).toBe(403);
+    expect(res.body.error).toContain('Attach the domain to this page\'s project');
     expect(http.delete).not.toHaveBeenCalled();
     expect(mockUpdateMiddleware).not.toHaveBeenCalled();
     expect(mockDynamo.update).not.toHaveBeenCalled();
