@@ -39,6 +39,8 @@ export const provider = {
   lookupFailures: new Map<string, { status: number; type: string; title: string }>(),
   /** The one conversation the stand-in holds, whoever asks. */
   messages: [] as Row[],
+  /** Report every looked-up profile as a connection of whoever asks, so a message may go to it. */
+  firstDegree: false,
 };
 
 const clone = <T>(value: T): T => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
@@ -152,7 +154,11 @@ function installProvider(): void {
         provider_id: `ACo-${slug}`,
         public_identifier: slug,
         public_profile_url: `https://www.linkedin.com/in/${slug}`,
+        ...(provider.firstDegree ? { network_distance: 'FIRST_DEGREE' } : {}),
       });
+    }
+    if (path === '/api/v1/chats' && method === 'POST') {
+      return reply(201, { object: 'ChatStarted', chat_id: 'chat-new', message_id: 'message-new' });
     }
     if (/^\/api\/v1\/chat_attendees\/[^/]+\/chats$/.test(path)) {
       return reply(200, { object: 'ChatList', items: provider.messages.length ? [{ id: 'chat-1' }] : [], cursor: null });
@@ -182,6 +188,7 @@ export function resetWorld(): void {
   provider.accounts.clear();
   provider.accountFailures.clear();
   provider.lookupFailures.clear();
+  provider.firstDegree = false;
   installProvider();
 }
 

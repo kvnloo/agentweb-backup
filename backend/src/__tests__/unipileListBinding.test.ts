@@ -1,8 +1,9 @@
 /**
  * ENG-2840: the LinkedIn account assigned to a CRM list is judged each time it is used. The list
- * can change hands (member removal) with the assignment still stored on it. The real routers,
- * Emma lead tools, connection cron and Unipile SDK run unchanged; only storage and outgoing HTTP
- * are replaced (see fixtures/unipileHarness).
+ * can change hands (member removal) with the assignment still stored on it. Reads and drafts may then
+ * use another account; a send may not quietly do so. The real routers, Emma tools, connection
+ * cron and Unipile SDK run unchanged; only storage and outgoing HTTP are replaced (see
+ * fixtures/unipileHarness).
  */
 import express from 'express';
 import request from 'supertest';
@@ -36,6 +37,7 @@ import crmRouter from '../routes/crm';
 import orgMemberRemovalRouter from '../routes/orgMemberRemoval';
 import { authenticateToken } from '../middleware/auth';
 import { getLeadConversationStatuses, getLeadDetails, getLeadsNeedingFollowup } from '../emma/impl/leads';
+import { linkedinOutreach } from '../emma/impl/linkedin';
 import { notifyNewConnections } from '../cron/linkedInConnectionSyncCron';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { OWNED_FEATURES } from '../services/orgShareService';
@@ -71,16 +73,32 @@ const syncMessages = (userId: string, listId: string) =>
   as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/sync-linkedin-messages`);
 const syncConnection = (userId: string, listId: string) =>
   as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/sync-linkedin-connection`);
-const assign = (userId: string, listId: string, linkedInAccountId: string) =>
+const assign = (userId: string, listId: string, linkedInAccountId: string | null) =>
   as(userId).put(`/api/crm/lists/${listId}`, { linkedInAccountId });
 const listCheck = (userId: string, listId: string) =>
   as(userId).post(`/api/crm/lists/${listId}/check-linkedin-connections`, { urls: [PROSPECT] });
 const crossListCheck = (userId: string, listId?: string) =>
   as(userId).post('/api/crm/check-linkedin-connections', { urls: [PROSPECT], ...(listId ? { listId } : {}) });
-const invite = (userId: string, listId: string) =>
-  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/send-linkedin-invite`);
+const invite = (userId: string, listId: string, body: object = {}) =>
+  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/send-linkedin-invite`, body);
+const message = (userId: string, listId: string, body: object = {}) =>
+  as(userId).post(`/api/crm/lists/${listId}/leads/lead-1/send-linkedin-message`, { message: 'hello', ...body });
+const noLLM = (async () => { throw new Error('no model call expected'); }) as any;
+const emma = (userId: string, args: Record<string, unknown>) =>
+  linkedinOutreach(noLLM, userId, { profile_url: PROSPECT, message: 'hello', subject: 'hi', ...args })
+    .catch((err: any) => ({ success: false, error: String(err?.message ?? err) }));
 const invitesSent = () => provider.requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/users/invite');
 const senderOf = (r: { body: any }) => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body));
+const chatsStarted = () => provider.requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/chats');
+const chatSenders = () => chatsStarted().map((r) => (r.body as FormData).get('account_id'));
+const sentAnything = () => [...invitesSent(), ...chatsStarted()];
+const UNAVAILABLE = /no longer available, so nothing was sent\. Choose another account in the list settings\./;
+const UNAVAILABLE_CODE = 'list_linkedin_account_unavailable';
+const expectRefused = (res: request.Response) => {
+  expect(res.status).toBe(400);
+  expect(res.body).toEqual({ message: expect.stringMatching(UNAVAILABLE), code: UNAVAILABLE_CODE });
+  expect(sentAnything()).toEqual([]);
+};
 const readsBy = (accountId: string) => provider.requests.filter((r) => r.query.get('account_id') === accountId);
 
 /** The removal an org owner or admin performs in the portal, handing the member's lists to themselves. */
@@ -174,14 +192,6 @@ describe("a list handed on when its owner is removed from the org", () => {
     expect(res.body.leads).toEqual([]);
   });
 
-  it("an invitation goes out from the sender's own account", async () => {
-    const res = await invite('ada', 'dave-list');
-
-    expect(res.body.success).toBe(true);
-    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('ada-acc')]);
-    expect(requestsNaming('dave-private')).toEqual([]);
-  });
-
   it("Emma's lead details do not report the departed account's connection", async () => {
     const result = await getLeadDetails('dave-list', 'lead-1', 'ada');
 
@@ -230,6 +240,14 @@ describe('assignments that nobody may stand behind any more', () => {
 
     expect(sync.status).toBe(400);
     expect(check.body.connected).toEqual([]);
+    expect(requestsNaming(accountId)).toEqual([]);
+  });
+
+  it.each(lapsed)('does not send from another account in place of %s', async (_label, accountId, arrange) => {
+    arrange();
+    addList('olivia-list', 'olivia', accountId);
+
+    expectRefused(await invite('olivia', 'olivia-list'));
     expect(requestsNaming(accountId)).toEqual([]);
   });
 });
@@ -328,5 +346,140 @@ describe('assignments that still hold', () => {
     await notifyNewConnections([{ accountId: 'dave-private', publicProfileUrl: `${PROSPECT}/` } as any]);
 
     expect(alerts).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('sending on a list whose assigned account has lapsed', () => {
+  beforeEach(async () => {
+    expect((await removeMember('ada', 'dave')).status).toBe(200);
+  });
+
+  it.each([
+    ['that names no account', {}],
+    ["naming the sender's own account, as the portal does with a default", { accountId: 'ada-acc' }],
+    ['naming the lapsed account', { accountId: 'dave-private' }],
+    ['naming something that is not an id', { accountId: 7 }],
+  ])('an invitation %s is refused', async (_label, body) => {
+    expectRefused(await invite('ada', 'dave-list', body));
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it('a message naming the lapsed account is refused with the same explanation', async () => {
+    expectRefused(await message('ada', 'dave-list', { accountId: 'dave-private' }));
+  });
+
+  it('an invitation naming an account a teammate shares is sent from it', async () => {
+    const res = await invite('ada', 'dave-list', { accountId: 'bob-shared' });
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('bob-shared')]);
+  });
+
+  it.each([['no account', {}], ["the sender's own account", { accountId: 'ada-acc' }]])(
+    'a message naming %s never took one from the list, and is sent', async (_label, body) => {
+      provider.firstDegree = true; // a message only goes to a connection
+      const res = await message('ada', 'dave-list', body);
+
+      expect(res.body.success).toBe(true);
+      expect(chatSenders()).toEqual(['ada-acc']);
+    });
+
+  it.each([
+    ['send-invite', 'naming no account', undefined],
+    ['send-invite', "naming the sender's own account", 'ada-acc'],
+    ['send-invite', 'naming the lapsed account', 'dave-private'],
+    ['send-message', 'naming the lapsed account', 'dave-private'],
+    ['send-inmail', 'naming the lapsed account', 'dave-private'],
+  ])("Emma's %s %s on the list is refused", async (action, _label, account_id) => {
+    const res = await emma('ada', { action, account_id, list_id: 'dave-list' });
+
+    expect(res).toEqual(expect.objectContaining({
+      success: false, code: UNAVAILABLE_CODE, error: expect.stringMatching(UNAVAILABLE),
+    }));
+    expect(sentAnything()).toEqual([]);
+    expect(requestsNaming('dave-private')).toEqual([]);
+  });
+
+  it("Emma's invitation naming a teammate's shared account is sent from it", async () => {
+    const res = await emma('ada', { action: 'send-invite', account_id: 'bob-shared', list_id: 'dave-list' });
+
+    expect(res.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('bob-shared')]);
+  });
+
+  it.each(['send-message', 'send-inmail'])("Emma's %s from the sender's own account is unchanged", async (action) => {
+    provider.firstDegree = true;
+    const res = await emma('ada', { action, account_id: 'ada-acc', list_id: 'dave-list' });
+
+    expect(res.success).toBe(true);
+    expect(chatSenders()).toEqual(['ada-acc']);
+  });
+
+  it("an invitation moved to the sender's own account because the named one is at its cap is refused", async () => {
+    process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
+    try {
+      accountsOf('bob')[0].config.daily_invite_cap = 0;
+
+      const res = await emma('ada', { action: 'send-invite', account_id: 'bob-shared', list_id: 'dave-list' });
+
+      expect(res).toEqual(expect.objectContaining({
+        success: false,
+        code: UNAVAILABLE_CODE,
+        accountRouting: expect.objectContaining({ fromAccountId: 'bob-shared', toAccountId: 'ada-acc' }),
+      }));
+      expect(invitesSent()).toEqual([]);
+    } finally {
+      delete process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX;
+    }
+  });
+
+  it('somebody who may not change the list learns nothing about its account', async () => {
+    const res = await emma('carol', { action: 'send-invite', account_id: 'carol-acc', list_id: 'dave-list' });
+
+    expect(res.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('carol-acc')]);
+  });
+});
+
+describe('a lapsed list given another account, or none', () => {
+  beforeEach(() => addList('carol-stale', 'carol', 'pool-acc'));
+
+  const editors = [
+    ['carol', 'carol-acc', 'its owner'],
+    ['olivia', 'olivia-acc', 'the org owner'],
+    ['ada', 'ada-acc', 'an org admin'],
+    ['erin', 'erin-acc', 'a listed editor'],
+  ];
+
+  it.each(editors)('%s can choose their own account (%s, %s) and send again', async (userId, accountId) => {
+    expectRefused(await invite(userId, 'carol-stale'));
+
+    expect((await assign(userId, 'carol-stale', accountId)).status).toBe(200);
+    const res = await invite(userId, 'carol-stale');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining(accountId)]);
+  });
+
+  it.each(editors)('%s can clear it, and then sends from %s as on a list never assigned (%s)', async (userId, accountId) => {
+    expect((await assign(userId, 'carol-stale', null)).status).toBe(200);
+    expect(store.lists.get('carol-stale')!.linkedInAccountId).toBeNull();
+
+    const res = await invite(userId, 'carol-stale');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining(accountId)]);
+  });
+
+  it("an account that is not on the chooser's own record is still turned down", async () => {
+    expect((await assign('erin', 'carol-stale', 'carol-acc')).status).toBe(400);
+    expect(store.lists.get('carol-stale')!.linkedInAccountId).toBe('pool-acc');
+  });
+
+  it("a list that never had an account sends from the sender's own, as before", async () => {
+    const res = await invite('carol', 'carol-list');
+
+    expect(res.body.success).toBe(true);
+    expect(invitesSent().map(senderOf)).toEqual([expect.stringContaining('carol-acc')]);
   });
 });
