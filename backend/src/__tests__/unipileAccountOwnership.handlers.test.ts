@@ -42,7 +42,8 @@ const noLLM = (async () => { throw new Error('no model call expected'); }) as an
 const outreach = (userId: string, args: Record<string, unknown>) =>
   linkedinOutreach(noLLM, userId, args).catch((err: any) => ({ success: false, error: String(err?.message ?? err) }));
 
-const writers = ['writer-1', 'writer-2', 'writer-3', 'writer-4', 'writer-5', 'writer-6'];
+// One account per write test: the send pacer keeps state per account.
+const writers = ['writer-1', 'writer-2', 'writer-3', 'writer-4', 'writer-5', 'writer-6', 'writer-7', 'writer-8'];
 
 beforeAll(() => initUnipileCompanyService());
 
@@ -140,6 +141,99 @@ describe('Emma linkedin_outreach: which account a caller may name', () => {
     const result = await outreach('legacy', { action: 'list-connections', account_id: 'provider-id' });
 
     expect(result.success).toBe(true);
+  });
+});
+
+describe('Emma linkedin_outreach: which lead a send or a history sync may write to', () => {
+  const lead = (listId: string, ownerId: string) => {
+    store.lists.set(listId, { listId, userId: ownerId });
+    store.leads.set(`${listId}/lead-1`, { listId, leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/prospect/' });
+  };
+  const olivia = () => {
+    addUser('olivia', [unipileRow('olivia-acc')], { orgId: 'org-1', orgRole: 'owner' });
+    provider.accounts.set('olivia-acc', providerAccount('olivia-acc', OLD));
+  };
+  const inmail = (userId: string, listId: string) =>
+    outreach(userId, {
+      action: 'send-inmail', account_id: `${userId}-acc`, provider_id: 'ACo-prospect',
+      subject: 'Hello', message: 'A note', list_id: listId, lead_id: 'lead-1',
+    });
+  const syncHistory = (userId: string, listId: string) =>
+    outreach(userId, {
+      action: 'update-conversation-history', account_id: `${userId}-acc`, provider_id: 'ACo-prospect',
+      list_id: listId, lead_id: 'lead-1',
+    });
+  const written = () => ({
+    events: store.emailEvents.map((e) => [e.eventType, e.emailDomain]),
+    stamps: store.syncStamps.map((s) => s.listId),
+  });
+  const nothing = { events: [], stamps: [] };
+
+  beforeEach(() => {
+    lead('victim-list', 'victim');
+    lead('bob-list', 'bob');
+    lead('writer-8-list', 'writer-8');
+    provider.messages.push({ id: 'm1', provider_id: 'pm1', text: 'private words', is_sender: 1, is_event: 0, sender_id: 'me', timestamp: '2026-12-01T00:00:00.000Z' });
+  });
+
+  it("sends an InMail but writes nothing to another customer's lead", async () => {
+    const result = await inmail('writer-7', 'victim-list');
+
+    expect(result.success).toBe(true);
+    expect(requestLines()).toContain('POST /api/v1/chats');
+    expect(written()).toEqual(nothing);
+  });
+
+  it("records an InMail on the caller's own lead", async () => {
+    const result = await inmail('writer-8', 'writer-8-list');
+
+    expect(result.success).toBe(true);
+    expect(written()).toEqual({ events: [['linkedin.inmail.sent', 'linkedin-writer-8-list']], stamps: ['writer-8-list'] });
+  });
+
+  it("writes no InMail to a teammate's lead the caller may only read", async () => {
+    const result = await inmail('carol', 'bob-list');
+
+    expect(result.success).toBe(true);
+    expect(written()).toEqual(nothing);
+  });
+
+  it("records an InMail on a teammate's lead the org owner may change", async () => {
+    olivia();
+
+    const result = await inmail('olivia', 'bob-list');
+
+    expect(result.success).toBe(true);
+    expect(written().stamps).toEqual(['bob-list']);
+  });
+
+  it.each([
+    ["another customer's list", 'mallory', 'victim-list'],
+    ["a teammate's list the caller may only read", 'carol', 'bob-list'],
+    ['a list that does not exist', 'mallory', 'no-such-list'],
+  ])('refuses to sync history onto %s', async (_label, userId, listId) => {
+    const result = await syncHistory(userId, listId);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/permission to change/);
+    expect(written()).toEqual(nothing);
+    expect(requestLines().filter((line) => line.includes('/chat'))).toEqual([]);
+  });
+
+  it("syncs history onto the caller's own lead", async () => {
+    const result = await syncHistory('writer-8', 'writer-8-list');
+
+    expect(result.success).toBe(true);
+    expect(written()).toEqual({ events: [['linkedin.message.sent', 'linkedin-writer-8-list']], stamps: ['writer-8-list'] });
+  });
+
+  it("syncs history onto a teammate's lead the org owner may change", async () => {
+    olivia();
+
+    const result = await syncHistory('olivia', 'bob-list');
+
+    expect(result.success).toBe(true);
+    expect(written().stamps).toEqual(['bob-list']);
   });
 });
 

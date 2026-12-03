@@ -20,6 +20,8 @@ jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
 import connectedAccountsRouter from '../routes/connectedAccounts';
 import linkedInOutreachAuthRouter from '../routes/linkedInOutreachAuth';
 import adminRouter from '../routes/admin';
+import { emmaToolRegistry } from '../emma/registry';
+import '../emma/linkedInAccountRevokeTools';
 import {
   MINUTE, accountIdsOf, accountsOf, addUser, provider, providerAccount, requestLines, resetWorld,
   setSitePool, skipRetryDelays, store, unipileRow,
@@ -152,6 +154,115 @@ describe('DELETE /api/oauth/connected-accounts/unipile/:accountId', () => {
 
     expect(res.status).toBe(403);
     expect(provider.requests).toEqual([]);
+  });
+});
+
+// A reconnect of a legacy row adds a current row, so two rows can name one Unipile account.
+const legacyRow = (over: Record<string, unknown> = {}) =>
+  unipileRow('stored-id', { ...over, config: { unipile_account_id: 'provider-id' } });
+const currentRow = (over: Record<string, unknown> = {}) => unipileRow('provider-id', over);
+const asMember = (userId: string, rows: Array<Record<string, any>>) => addUser(userId, rows, { orgId: 'org-1', orgRole: 'member' });
+
+describe('disconnecting one of several rows that name the same Unipile account', () => {
+  it('does not let a member revoke an account a shared legacy row names, through the unshared current row', async () => {
+    asMember('bob', [legacyRow({ sharedWithOrg: true }), currentRow()]);
+
+    const res = await disconnect('bob', 'provider-id');
+
+    expect(res.status).toBe(403);
+    expect(provider.requests).toEqual([]);
+    expect(accountIdsOf('bob')).toEqual(['stored-id', 'provider-id']);
+  });
+
+  it('does not let a member revoke it through another unshared legacy row either', async () => {
+    asMember('bob', [legacyRow({ sharedWithOrg: true }), unipileRow('other-stored-id', { config: { unipile_account_id: 'provider-id' } })]);
+
+    const res = await disconnect('bob', 'other-stored-id');
+
+    expect(res.status).toBe(403);
+    expect(provider.requests).toEqual([]);
+  });
+
+  it('lets the org owner do the same', async () => {
+    addUser('olivia', [legacyRow({ sharedWithOrg: true }), currentRow()], { orgId: 'org-1', orgRole: 'owner' });
+
+    const res = await disconnect('olivia', 'provider-id');
+
+    expect(res.status).toBe(200);
+    expect(requestLines()).toEqual(['DELETE /api/v1/accounts/provider-id']);
+  });
+
+  it('lets a member remove an unshared legacy row beside a shared current one, revoking nothing', async () => {
+    asMember('bob', [legacyRow(), currentRow({ sharedWithOrg: true })]);
+
+    const res = await disconnect('bob', 'stored-id');
+
+    expect(res.status).toBe(200);
+    expect(provider.requests).toEqual([]);
+    expect(accountIdsOf('bob')).toEqual(['provider-id']);
+  });
+});
+
+describe("Emma's revoke_linkedin_account", () => {
+  const revoke = (userId: string, accountId: string) =>
+    emmaToolRegistry.execute('revoke_linkedin_account', { account_id: accountId, confirm: true }, { userId });
+  const queue = (userId: string, ...accountIds: string[]) => {
+    for (const accountId of accountIds) {
+      store.schedules.push({
+        userId, scheduleId: `queued-${accountId}`, type: 'social_engagement_action', status: 'active',
+        variableValues: { engagingAccountId: accountId, ownerAccountId: accountId },
+      });
+    }
+  };
+  const paused = () => store.schedules.filter((s) => s.status === 'paused').map((s) => s.scheduleId);
+
+  it("disconnects the caller's own account and pauses what it had queued", async () => {
+    queue('mallory', 'mallory-acc');
+
+    const result = await revoke('mallory', 'mallory-acc');
+
+    expect(result.revoked).toBe(true);
+    expect(requestLines()).toEqual(['DELETE /api/v1/accounts/mallory-acc']);
+    expect(paused()).toEqual(['queued-mallory-acc']);
+    expect(accountIdsOf('mallory')).toEqual([]);
+  });
+
+  it("revokes Unipile's id for a legacy row and pauses what is queued under either id", async () => {
+    addUser('mallory', [legacyRow()]);
+    queue('mallory', 'stored-id', 'provider-id', 'unrelated');
+
+    const result = await revoke('mallory', 'stored-id');
+
+    expect(result.revoked).toBe(true);
+    expect(requestLines()).toEqual(['DELETE /api/v1/accounts/provider-id']);
+    expect(paused()).toEqual(['queued-stored-id', 'queued-provider-id']);
+    expect(accountIdsOf('mallory')).toEqual([]);
+  });
+
+  it('removes a replaced legacy row without revoking what the current row uses', async () => {
+    addUser('mallory', [legacyRow(), currentRow()]);
+    queue('mallory', 'stored-id', 'provider-id');
+
+    const result = await revoke('mallory', 'stored-id');
+
+    expect(result).toEqual(expect.objectContaining({ revoked: false, providerRevoked: false, removedFromAgentWeb: true }));
+    expect(result.providerKept).toMatch(/still uses/);
+    expect(provider.requests).toEqual([]);
+    expect(paused()).toEqual(['queued-stored-id']);
+    expect(accountIdsOf('mallory')).toEqual(['provider-id']);
+  });
+
+  it('refuses a member an account that a shared legacy row also names', async () => {
+    asMember('bob', [legacyRow({ sharedWithOrg: true }), currentRow()]);
+    queue('bob', 'provider-id');
+
+    const result = await revoke('bob', 'provider-id');
+
+    expect(result.revoked).toBe(false);
+    expect(result.error).toMatch(/org owner/);
+    expect(provider.requests).toEqual([]);
+    expect(paused()).toEqual([]);
+    expect(accountIdsOf('bob')).toEqual(['stored-id', 'provider-id']);
   });
 });
 

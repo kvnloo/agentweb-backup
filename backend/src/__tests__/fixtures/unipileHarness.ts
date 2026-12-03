@@ -16,6 +16,8 @@ export const store = {
   connections: [] as Array<{ accountId: string; publicProfileUrl: string; connectedAt: number }>,
   cache: new Map<string, Row>(),
   emailEvents: [] as Row[],
+  syncStamps: [] as Array<{ listId: string; leadId: string }>,
+  schedules: [] as Row[],
 };
 
 export interface ProviderRequest {
@@ -31,6 +33,8 @@ export const provider = {
   accounts: new Map<string, Row>(),
   /** Force a status for GET /accounts/:id. */
   accountFailures: new Map<string, number>(),
+  /** The one conversation the stand-in holds, whoever asks. */
+  messages: [] as Row[],
 };
 
 const clone = <T>(value: T): T => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
@@ -131,6 +135,12 @@ function installProvider(): void {
         public_profile_url: `https://www.linkedin.com/in/${slug}`,
       });
     }
+    if (/^\/api\/v1\/chat_attendees\/[^/]+\/chats$/.test(path)) {
+      return reply(200, { object: 'ChatList', items: provider.messages.length ? [{ id: 'chat-1' }] : [], cursor: null });
+    }
+    if (/^\/api\/v1\/chats\/[^/]+\/messages$/.test(path)) {
+      return reply(200, { object: 'MessageList', items: provider.messages, cursor: null });
+    }
     return reply(200, { object: 'List', items: [], cursor: null });
   }) as typeof fetch;
 }
@@ -144,6 +154,9 @@ export function resetWorld(): void {
   store.cache.clear();
   store.connections.length = 0;
   store.emailEvents.length = 0;
+  store.syncStamps.length = 0;
+  store.schedules.length = 0;
+  provider.messages.length = 0;
   provider.requests.length = 0;
   provider.accounts.clear();
   provider.accountFailures.clear();
@@ -183,13 +196,18 @@ export function dbModule() {
       getLeadListById: async (listId: string) => clone(store.lists.get(listId)) ?? null,
       getLeadListsByUserId: async (userId: string) => clone([...store.lists.values()].filter((l) => l.userId === userId)),
       getLeadById: async (listId: string, leadId: string) => clone(store.leads.get(`${listId}/${leadId}`)) ?? null,
-      updateLeadLinkedInSyncAt: async () => undefined,
+      updateLeadLinkedInSyncAt: async (listId: string, leadId: string) => { store.syncStamps.push({ listId, leadId }); },
       getEnrichmentCacheItem: async (id: string, sk: string) => clone(store.cache.get(`${id}/${sk}`)) ?? null,
       putEnrichmentCacheItem: async (row: Row) => { store.cache.set(`${row.canonicalId}/${row.fieldGroup}`, clone(row)); },
     },
     taskDb: {},
     subscriberDb: {},
-    scheduleDb: {},
+    scheduleDb: {
+      getSchedulesByUserId: async (userId: string) => clone(store.schedules.filter((s) => s.userId === userId)),
+      updateSchedule: async (scheduleId: string, updates: Row) => {
+        Object.assign(store.schedules.find((s) => s.scheduleId === scheduleId) ?? {}, updates);
+      },
+    },
   };
 }
 
