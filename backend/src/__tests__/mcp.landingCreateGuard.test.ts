@@ -7,7 +7,7 @@ let mockPageReads: Array<Array<Record<string, unknown>>> = [];
 
 jest.mock('aws-sdk', () => {
   const pages = () => (mockPageReads.length > 1 ? mockPageReads.shift()! : mockPageReads[0]) ?? [];
-  const answer = (value: () => unknown) => jest.fn((params: any) => ({ promise: async () => value.call(null, params) as any }));
+  const answer = (value: () => unknown) => jest.fn(() => ({ promise: async () => value() }));
   const op = answer(() => ({}));
   const query = jest.fn((params: any) => ({ promise: async () => (/GeneratedLandingPages|LandingPage/i.test(params.TableName) ? { Items: pages() } : {}) }));
   const get = jest.fn((params: any) => ({ promise: async () => ({ Item: (mockPageReads[0] ?? []).find((p) => p.id === params.Key?.id) }) }));
