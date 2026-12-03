@@ -1,5 +1,12 @@
 import { isUnipilePathRejection } from './unipileIds';
 
+/** Wording, in a message or a provider error type, that points at the account making the lookup. */
+const ACCOUNT_FAULT =
+  /disconnected|session (?:expired|invalid)|not connected|please reconnect|credentials|checkpoint|restricted|account[ _]not[ _]found|too[ _]many[ _]requests|rate[ _]limit/i;
+
+/** 401 and 403, 429, and our own lookup timeout. */
+const TRANSIENT_OR_ACCOUNT = new Set(['AUTH_ERROR', 'RATE_LIMIT_ERROR', 'TIMEOUT_ERROR']);
+
 /**
  * Whether a failed profile or company lookup may be stored in the shared lookup caches. A row
  * there answers every customer, so only a failure that is about what was asked for gets the
@@ -7,13 +14,13 @@ import { isUnipilePathRejection } from './unipileIds';
  *   - a request refused here, which was never sent (ENG-2840);
  *   - a timeout (ENG-144): the same lookup usually succeeds minutes later;
  *   - a failure of the account that made the lookup (disconnected or expired session,
- *     credentials, restriction). A dead session would otherwise fail every target looked up
- *     through it, for every customer, even after the account reconnects.
+ *     credentials, checkpoint, restriction, rate limit, removed account). It would otherwise
+ *     fail every target looked up through it, for every customer, even after it recovers.
+ * When in doubt the answer is no: that costs one more live lookup.
  */
 export function isCacheableUnipileLookupFailure(error: any): boolean {
   if (isUnipilePathRejection(error) || error?.isTimeout === true) return false;
-  const classification = error?.classification || error?.structuredError?.classification;
-  if (classification === 'TIMEOUT_ERROR' || classification === 'AUTH_ERROR') return false;
+  if (TRANSIENT_OR_ACCOUNT.has(error?.classification || error?.structuredError?.classification)) return false;
   const message: string = error?.message ?? String(error);
-  return !/disconnected|session (?:expired|invalid)|not connected|please reconnect/i.test(message);
+  return !ACCOUNT_FAULT.test(`${message} ${error?.structuredError?.code ?? ''}`);
 }
