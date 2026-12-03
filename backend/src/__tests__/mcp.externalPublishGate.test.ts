@@ -213,8 +213,8 @@ describe('limits', () => {
   const deps = () => ({ limiter, keyStillHoldsScope: async () => true });
   const apiError = (status: number) => new Error(`API error (${status}): no`);
   const timeout = () => new SelfCallTimeoutError('MCP self-call timed out');
-  const admit = (userId: string, args: any, over: Record<string, unknown> = {}) =>
-    admitOutsidePublish('publish_landing_page_changes', args, outside(userId, over), { page_id: {}, branch: {} }, deps());
+  const admit = (userId: string, args: any, over: Record<string, unknown> = {}, tool = 'emma_publish_social_post') =>
+    admitOutsidePublish(tool, args, outside(userId, over), { page_id: {}, branch: {} }, deps());
 
   it(`an account gets ${OUTSIDE_PUBLISH_HOURLY_LIMIT} an hour across all its keys; other accounts keep their own`, () => {
     for (let i = 0; i < OUTSIDE_PUBLISH_HOURLY_LIMIT; i += 1) admit('acc', { page_id: `p${i}` }, { apiKeyId: `key-${i % 3}` });
@@ -233,6 +233,39 @@ describe('limits', () => {
     expect(() => admit('acc', { branch: 'b', page_id: 'p' })).toThrow('identical publish');
     now += 1;
     expect(() => admit('acc', { page_id: 'p', branch: 'b' })).not.toThrow();
+  });
+
+  describe.each(['publish_landing_page_changes', 'enable_session_tracking', 'delete_landing_page'])('%s, which writes nothing twice', (tool) => {
+    const start = () => admit('acc', { page_id: 'p' }, {}, tool);
+    const finish = (work: () => Promise<unknown>) => async (admitted: ReturnType<typeof start>) => {
+      await admitted.run(async () => {
+        await admitted.context.assertPublishStillAuthorized();
+        return work();
+      }).catch(() => {});
+    };
+
+    it('is refused while it runs, and may be made again as soon as it has answered, each time counted', async () => {
+      const first = start();
+      expect(() => start()).toThrow(/identical publish .* still running/);
+      await finish(async () => ({ success: true }))(first);
+      await finish(async () => { throw apiError(500); })(start());
+      expect(() => start()).not.toThrow();
+      expect(limiter.used('acc')).toBe(3);
+    });
+
+    it('stays refused for an hour when we stopped waiting during the write', async () => {
+      await finish(async () => { throw timeout(); })(start());
+      now += OUTSIDE_PUBLISH_WINDOW_MS - 1;
+      expect(() => start()).toThrow('identical publish');
+    });
+
+    it('is held for the cooldown when we stopped waiting before the write', async () => {
+      await start().run(async () => { throw timeout(); }).catch(() => {});
+      now += OUTSIDE_PUBLISH_COOLDOWN_MS - 1;
+      expect(() => start()).toThrow('identical publish');
+      now += 1;
+      expect(() => start()).not.toThrow();
+    });
   });
 
   it('refuses a repeat for as long as the first is still running, however long that is', async () => {
@@ -322,12 +355,15 @@ describe('the audit line', () => {
 
 describe('every outside tool that calls a route which changes something live', () => {
   const LIVE_WRITE_ROUTE = /\/(publish|revert-publish|session-tracking|github-edit|post-on-account|publish-blog-article)(?![-\w])/;
+  /** Deleting a generated page takes its files off the live site. */
+  const PAGE_REMOVAL = /'DELETE'[^;]*landing-pages\/v0\/generated\//;
 
   it('is listed here with how an outside caller is held back: a new one fails this until it is decided', () => {
     const callers = mcpToolRegistry.getAllTools()
-      .filter((t) => !t.internalOnly && t.readOnly !== true && LIVE_WRITE_ROUTE.test(t.execute.toString()))
+      .filter((t) => !t.internalOnly && t.readOnly !== true && (LIVE_WRITE_ROUTE.test(t.execute.toString()) || PAGE_REMOVAL.test(t.execute.toString())))
       .map((t) => t.name);
     expect(callers.sort()).toEqual([
+      'delete_landing_page', // gate
       'edit_landing_page_file', // draft branch only
       'emma_edit_landing_page', // gate
       'emma_publish_blog_post', // gate
@@ -336,6 +372,41 @@ describe('every outside tool that calls a route which changes something live', (
       'publish_landing_page_changes', // gate
       'revert_landing_page_publish', // gate
     ]);
+  });
+});
+
+describe('removing a landing page from outside', () => {
+  const removals = () => events.filter((e) => e.startsWith('DELETE '));
+  const remove = (context: any) => mcpToolRegistry.execute('delete_landing_page', { page_id: 'page-1' }, context);
+
+  it.each([
+    ['a default key', { apiKeyScopes: DEFAULT_SCOPES }, `does not hold the '${SCOPE}' scope`],
+    ['a signed-in connection', { authMethod: 'oauth', apiKeyId: undefined }, 'A signed-in (OAuth) connection cannot do that'],
+  ])('is refused for %s, and nothing is called', async (_label, over, message) => {
+    const call = remove(outside(nextUser(), over));
+    await expect(call).rejects.toThrow(message);
+    await expect(call).rejects.toThrow('Nothing was changed');
+    expect(events).toEqual([]);
+  });
+
+  it('runs for a scoped key after a last re-read, and is logged as a removal', async () => {
+    const context = outside(nextUser());
+    expect(parse(await remove(context)).success).toBe(true);
+    expect(events).toEqual(['key-check', 'DELETE /api/landing-pages/v0/generated/page-1']);
+    expect(auditLines(log).pop()).toMatchObject({ tool: 'delete_landing_page', outcome: 'removed', page_id: 'page-1', usedThisHour: 1 });
+  });
+
+  it('removes nothing when the key stopped holding the scope', async () => {
+    mockKeyHolds.mockResolvedValue(false);
+    expect(parse(await remove(outside(nextUser()))).success).toBe(false);
+    expect(removals()).toEqual([]);
+  });
+
+  it("is unchanged for Emma's own calls", async () => {
+    await mcpToolRegistry.execute('delete_landing_page', { page_id: 'page-1' }, { userId: nextUser() });
+    expect(removals()).toHaveLength(1);
+    expect(mockKeyHolds).not.toHaveBeenCalled();
+    expect(auditLines(log)).toEqual([]);
   });
 });
 

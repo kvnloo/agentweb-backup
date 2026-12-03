@@ -7,6 +7,7 @@
  */
 const state = { revoked: false, revokeAt: '' as string, keyReads: [] as boolean[] };
 const mockEnableTracking = jest.fn();
+const mockDeletePage = jest.fn();
 
 jest.mock('aws-sdk', () => {
   const op = jest.fn().mockReturnValue({ promise: () => Promise.resolve({}) });
@@ -35,7 +36,8 @@ const mockPage = {
 };
 jest.mock('../services/v0Service', () => ({
   getLandingPage: jest.fn(async () => mockPage),
-  getLandingPageById: jest.fn(async () => mockPage),
+  getLandingPageById: jest.fn(async () => { if (state.revokeAt === 'lookup') state.revoked = true; return mockPage; }),
+  deleteLandingPageByRecord: (...a: any[]) => mockDeletePage(...a),
   listLandingPages: jest.fn(async () => []),
   recordLandingPagePublish: jest.fn(async () => {}),
   markLandingPagePublishReverted: jest.fn(async () => {}),
@@ -101,6 +103,7 @@ beforeEach(() => {
   github.post.mockReset().mockImplementation(async () => { main = 'merge-sha'; return answer({ sha: 'merge-sha' }); });
   github.patch.mockReset().mockResolvedValue(answer({}));
   github.delete.mockReset().mockResolvedValue(answer({}));
+  mockDeletePage.mockReset().mockResolvedValue({});
   mockEnableTracking.mockReset().mockImplementation(async (_page: any, opts: any) => {
     if (state.revokeAt === 'tracking') state.revoked = true;
     await opts.beforeCommit?.();
@@ -177,6 +180,22 @@ describe('turning on session tracking', () => {
     await mcpToolRegistry.execute('enable_session_tracking', { page_id: 'page-123' }, { userId: mockPage.userId });
     expect(mockEnableTracking.mock.calls[0][1].beforeCommit).toBeUndefined();
     expect(state.keyReads).toEqual([]);
+  });
+});
+
+describe('removing a page', () => {
+  const remove = () => run('delete_landing_page', { page_id: 'page-123' });
+
+  it('with the key still good: the page is removed', async () => {
+    expect(await remove()).toContain('"success": true');
+    expect(mockDeletePage).toHaveBeenCalledTimes(1);
+  });
+
+  it('with the key revoked while the route is looking the page up: nothing is removed', async () => {
+    state.revokeAt = 'lookup';
+    expect(await remove()).toContain('API error (403)');
+    expect(state.keyReads.slice(-1)).toEqual([false]);
+    expect(mockDeletePage).not.toHaveBeenCalled();
   });
 });
 
