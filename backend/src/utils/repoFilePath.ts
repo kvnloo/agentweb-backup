@@ -4,7 +4,7 @@
  * drops tabs and newlines. So a path is accepted segment by segment, and every segment is encoded before it goes into a URL.
  */
 export const REPO_FILE_PATH_RULE =
-  'Pass a plain relative path inside the repository, such as app/page.tsx: no "." or ".." parts, no "%" or backslashes, and nothing under .github/.';
+  'Pass a plain relative path inside the repository, such as app/page.tsx: no "." or ".." parts, no "%" or backslashes, no space at either end, and nothing under .github/.';
 
 const MAX_REPO_FILE_PATH = 1024;
 
@@ -12,6 +12,8 @@ export function isSafeRepoFilePath(path: unknown): path is string {
   if (typeof path !== 'string' || path.length === 0 || path.length > MAX_REPO_FILE_PATH) return false;
   // A "%" is refused as well as encoded: an already-encoded path would otherwise silently name a different file.
   if (path.includes('%') || path.includes('\\')) return false;
+  // The URL parser drops spaces at the end of a URL, so such a path would not name the file it appears to name.
+  if (path !== path.trim()) return false;
   if (Array.from(path).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) return false;
   const segments = path.split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
