@@ -11,6 +11,7 @@ import { canEditItem } from '../services/orgShareService';
 import { getJwtSecret } from '../config/jwt';
 import { canInOrg } from '../services/orgAuthz';
 import { buildClickUpAccessInventory } from '../services/integrationAccessService';
+import { ownFrontendOrigin } from '../utils/ownFrontendOrigin';
 
 const router = express.Router();
 
@@ -34,25 +35,28 @@ const generateState = (userId: string, frontendUrl?: string): string => {
   return jwt.sign(payload, getJwtSecret(), { expiresIn: STATE_EXPIRATION });
 };
 
-const verifyState = (state: string, userId: string): StatePayload | null => {
+/** The claims of a state this server signed and that has not expired, otherwise null. */
+const readState = (state: string): StatePayload | null => {
   try {
-    const decoded = jwt.verify(state, getJwtSecret()) as StatePayload;
-    if (decoded.userId !== userId) return null;
-    return decoded;
+    return jwt.verify(state, getJwtSecret()) as StatePayload;
   } catch {
     return null;
   }
 };
 
-// Decode state without verifying signature — used only to extract frontendUrl for redirect
-const decodeStateFrontendUrl = (state: string): string | null => {
-  try {
-    const decoded = jwt.decode(state) as StatePayload | null;
-    return decoded?.frontendUrl || null;
-  } catch {
-    return null;
-  }
+const verifyState = (state: string, userId: string): StatePayload | null => {
+  const decoded = readState(state);
+  return decoded?.userId === userId ? decoded : null;
 };
+
+/**
+ * Where /callback sends the provider's code. It has no session, so only a state we signed may name a frontend, and only one of ours
+ * (/init takes the name from the browser). Anything else goes to the configured portal.
+ */
+const callbackFrontendUrl = (state: unknown): string =>
+  (typeof state === 'string' && ownFrontendOrigin(readState(state)?.frontendUrl)) ||
+  process.env.CUSTOMER_FRONTEND_URL ||
+  'http://localhost:5174';
 
 interface TokenSession { access_token: string; userId: string; expires: number; }
 
@@ -118,7 +122,11 @@ router.get('/init', authenticateToken, async (req: any, res) => {
   try {
     const config = await getClickUpConfig();
     // Frontend may pass its own origin so the callback redirect goes to the right host
-    const frontendUrl = (req.query.frontend_url as string) || process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174';
+    const requested = req.query.frontend_url;
+    const frontendUrl = ownFrontendOrigin(requested) ?? undefined;
+    if (requested && !frontendUrl) {
+      console.warn('[ClickUp OAuth /init] frontend_url is not one of our frontends, so the configured portal is used:', String(requested).slice(0, 200));
+    }
     const state = generateState(req.user.userId, frontendUrl);
 
     const params = new URLSearchParams({
@@ -141,11 +149,7 @@ router.get('/init', authenticateToken, async (req: any, res) => {
 // ============================================
 router.get('/callback', (req, res) => {
   const { code, state, error } = req.query;
-  // Prefer the frontendUrl encoded in the state JWT (set by /init), fall back to env var
-  const frontendUrl =
-    (typeof state === 'string' && decodeStateFrontendUrl(state)) ||
-    process.env.CUSTOMER_FRONTEND_URL ||
-    'http://localhost:5174';
+  const frontendUrl = callbackFrontendUrl(state);
 
   if (error) {
     return res.redirect(`${frontendUrl}/oauth/clickup/callback?error=clickup_access_denied&details=${error}`);
