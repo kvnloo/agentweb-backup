@@ -559,6 +559,11 @@ describe('the shared lookup caches and a failing lookup', () => {
     ['disconnected', 401, 'errors/disconnected_account', 'Disconnected account'],
     ['bad credentials', 401, 'errors/invalid_credentials', 'Invalid credentials'],
     ['restricted', 403, 'errors/account_restricted', 'Account restricted'],
+    ['rate limited', 429, 'errors/too_many_requests', 'Too many requests'],
+    ['restricted without an auth status', 422, 'errors/account_restricted', 'Account restricted'],
+    ['expired credentials', 422, 'errors/expired_credentials', 'Action required'],
+    ['checkpoint', 422, 'errors/checkpoint_error', 'Verification required'],
+    ['removed', 404, 'errors/resource_not_found', 'Account not found'],
   ]))('a $kind lookup through a $label account does not fail it for another customer', async (scenario) => {
     const { first, second } = await twoLookups(scenario);
 
