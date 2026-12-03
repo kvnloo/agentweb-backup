@@ -52,7 +52,7 @@ import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../
 import { omitBranchedFrom } from '../../utils/adminOnlyMessageFilter';
 import { branchOwnMessages } from '../../services/agentMode/chatBranching';
 import { omitActiveRun } from '../../services/agentMode/sessionActiveRunGuard';
-import { ctx, jsonResult, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
+import { ctx, jsonResult, pageBuildCtx, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
@@ -2500,8 +2500,9 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // The route names a page without a name after the start of its prompt.
     const data = await mcpFetch({
-      method: 'POST', path: '/api/landing-pages/v0/generate', context: ctx(context),
+      method: 'POST', path: '/api/landing-pages/v0/generate', context: pageBuildCtx(context),
       body: { prompt: args.prompt, name: args.name, lead_list_id: args.lead_list_id, template_id: args.template_id, site_id: args.site_id, mode: args.mode, originating_session_id: context?.sessionId },
       timeoutMs: 25 * 60 * 1000, // 25 minutes — v0 generation + GitHub + Vercel deploy (extra headroom vs 15 min default)
     });
@@ -2598,7 +2599,7 @@ mcpToolRegistry.register({
   name: 'delete_landing_page',
   definition: {
     name: 'delete_landing_page',
-    description: 'Delete a generated landing page record.',
+    description: 'Delete a generated landing page record. A page that is a path under a live site is also removed from that site. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2608,6 +2609,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({ method: 'DELETE', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}`, context: ctx(context) });
     return jsonResult(data);
   }
@@ -2699,7 +2702,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: ctx(context),
+      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: pageBuildCtx(context),
       body: { name: args.name }
     });
     return jsonResult(data);
@@ -2733,7 +2736,7 @@ mcpToolRegistry.register({
   name: 'enable_session_tracking',
   definition: {
     name: 'enable_session_tracking',
-    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying.',
+    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2792,12 +2795,17 @@ mcpToolRegistry.register({
         file_path: { type: 'string', description: 'Path to the file in the repo (e.g., "src/app/page.tsx")' },
         content: { type: 'string', description: 'The new file content' },
         commit_message: { type: 'string', description: 'Git commit message (optional)' },
-        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility.' }
+        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility. An outside agent must pass the draft branch; it cannot write "main".' }
       },
       required: ['page_id', 'file_path', 'content']
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-2840: a direct commit to "main" (also the route's default) goes live at once, past the publish checks, and no rollback records it.
+    // An outside caller stages on the draft branch and publishes, which needs the content:publish scope.
+    if (context?.externalMcp === true && args.branch !== LANDING_PAGE_DRAFT_BRANCH) {
+      throw new Error(`edit_landing_page_file was not run: an outside agent cannot write to the live branch. Pass branch "${LANDING_PAGE_DRAFT_BRANCH}", then publish with publish_landing_page_changes. Nothing was changed.`);
+    }
     const data = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/github-edit`, context: ctx(context),
       body: { file_path: args.file_path, content: args.content, commit_message: args.commit_message, branch: args.branch }
@@ -2964,7 +2972,7 @@ mcpToolRegistry.register({
   name: 'publish_landing_page_changes',
   definition: {
     name: 'publish_landing_page_changes',
-    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch.',
+    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2992,7 +3000,7 @@ mcpToolRegistry.register({
   name: 'revert_landing_page_publish',
   definition: {
     name: 'revert_landing_page_publish',
-    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation.',
+    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3002,6 +3010,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({
       method: 'POST',
       path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/revert-publish`,
