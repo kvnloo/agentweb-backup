@@ -52,7 +52,6 @@ import {
   commitFilesToRepoMain,
   buildPageSlug,
   findReusablePageForRoute,
-  LivePageUnderEditError,
 } from "../services/v0Service";
 import { injectGtmIntoLayout, verifyGtmInjection } from "../utils/gtmInjection";
 import { injectGoogleAdsIntoLayout, verifyGoogleAdsInjection } from "../utils/googleAdsInjection";
@@ -745,12 +744,12 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
       bridgeOutUrl: typeof bridge_out_url === "string" ? bridge_out_url : undefined,
       metaPixelOverride,
       googleAds,
-      refuseOverLivePage: isOutsideAgentCall,
+      outsideCaller: isOutsideAgentCall,
     });
     void emitLanderLifecycle("created", { pageId: (result as any)?.id || "unknown", userId, channel: landerChannelFromRequest(req), mode: "cold_start", outcome: (result as any)?.status === "failed" ? "failed" : "ok" });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
-    if (error instanceof LivePageUnderEditError) return res.status(409).json({ error: error.message });
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
     console.error("[LP GENERATION] Error generating landing page:", {
       userId: (req as unknown as AuthenticatedRequest).user?.userId,
       errorName: error?.name,
@@ -1177,10 +1176,10 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
     // permits.
     const leadListWarning = await ensureLeadListAcceptsPublicSubmissions(leadListId);
 
-    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId, undefined, { refuseOverLivePage: isOutsideAgentCall });
+    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId, undefined, { outsideCaller: isOutsideAgentCall });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
-    if (error instanceof LivePageUnderEditError) return res.status(409).json({ error: error.message });
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
     console.error("[LP GENERATION] Error duplicating:", error);
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }

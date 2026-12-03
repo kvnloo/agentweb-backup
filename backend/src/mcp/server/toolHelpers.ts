@@ -26,9 +26,15 @@ export function ctx(context: any) {
     restrictionProfile: context?.restrictionProfile,
     // ENG-2840: an outside publish names its API key to the route, which reads it again before the live write.
     outsidePublishKeyId: context?.outsidePublishKeyId,
-    // ENG-2840: a route can tell an outside agent's self-call from an in-product one.
-    externalMcp: context?.externalMcp,
   };
+}
+
+/**
+ * ENG-2840: `ctx()` for a tool that builds a landing page. It also says whether the caller is an outside agent, which the create routes
+ * read so such a caller cannot build over a live page. Every tool that calls a route that builds a page must use it.
+ */
+export function pageBuildCtx(context: any) {
+  return { ...ctx(context), externalMcp: context?.externalMcp };
 }
 
 /** Wrap a value as an MCP text content result. */

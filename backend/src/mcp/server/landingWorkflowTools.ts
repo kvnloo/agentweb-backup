@@ -23,7 +23,7 @@
 
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
-import { ctx, jsonResult } from './toolHelpers';
+import { ctx, jsonResult, pageBuildCtx } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 
 /** The reusable staging branch preview deployments build from. */
@@ -61,7 +61,7 @@ mcpToolRegistry.register({
     const generated: any = await mcpFetch({
       method: 'POST',
       path: '/api/landing-pages/v0/generate',
-      context: ctx(context),
+      context: pageBuildCtx(context),
       body: {
         prompt: args?.description,
         name: args?.name,
