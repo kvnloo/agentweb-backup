@@ -865,6 +865,51 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       expect(describeMetaAdsCapability(account).can_create_ads).not.toBe(false);
     });
 
+    /** A reconnect saves `reconnected` while the sweep's Page lookup is still pending. */
+    const reconnectDuringLookup = (reconnected: Record<string, any>) => {
+      const db: { saved: Record<string, any> } = { saved: {} };
+      mockGetPageAccess.mockImplementationOnce(async () => {
+        db.saved = reconnected;
+        return { pageIds: ['1499619153225877'], pagesIncomplete: true };
+      });
+      mockUpdateAccountConfig.mockImplementationOnce(async (_u: any, _p: any, _a: any, mutate: any) => {
+        const { updates, unset } = mutate(db.saved);
+        db.saved = { ...db.saved, ...updates };
+        for (const key of unset ?? []) delete db.saved[key];
+      });
+      return db;
+    };
+
+    it('incomplete list keeps a wrong-Page verdict a reconnect recorded during the lookup (ENG-3237)', async () => {
+      const account = metaAccount({ granted_scopes: ['ads_read'] });
+      const db = reconnectDuringLookup({ ...account.config, has_meta_pages: false, existing_ads_page_id: '357155994139096' });
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(db.saved.has_meta_pages).toBe(false);
+      expect(db.saved.existing_ads_page_id).toBe('357155994139096');
+      expect(account.config.has_meta_pages).toBe(false);
+      expect(account.config.existing_ads_page_id).toBe('357155994139096');
+      const cap = describeMetaAdsCapability({ ...account, config: db.saved });
+      expect(cap.can_create_ads).toBe(false);
+      expect(cap.capability_warning).toContain('357155994139096');
+    });
+
+    it('incomplete list does not restore a wrong-Page verdict a reconnect cleared during the lookup (ENG-3237)', async () => {
+      const account = metaAccount({ granted_scopes: ['ads_read'], has_meta_pages: false, existing_ads_page_id: '357155994139096' });
+      const reconnected: Record<string, any> = { ...account.config, has_meta_pages: true };
+      delete reconnected.existing_ads_page_id;
+      const db = reconnectDuringLookup(reconnected);
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(db.saved.has_meta_pages).toBe(true);
+      expect(db.saved.existing_ads_page_id ?? undefined).toBeUndefined();
+      expect(account.config.has_meta_pages).toBe(true);
+      expect(account.config.existing_ads_page_id).toBeUndefined();
+      expect(describeMetaAdsCapability({ ...account, config: db.saved }).can_create_ads).not.toBe(false);
+    });
+
     it('sweep reads all 51 granted Pages (no connect-only cap) and recovers a stale zero record', async () => {
       const ids = Array.from({ length: 51 }, (_, n) => String(1000 + n));
       mockGetPageAccess.mockResolvedValueOnce({ pageIds: ids });

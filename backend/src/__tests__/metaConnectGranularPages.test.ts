@@ -209,6 +209,28 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
             expect(res.accountsMissingPages).toEqual(['TeroAI']);
         });
 
+        it('no Page readable -> keeps has_meta_pages:false and the Page ID (ENG-3237)', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['222'], readable: [] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_page_health_error).toMatch(/no granted Page could be read/);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe('357155994139096');
+            expect(cap.can_create_ads).toBe(false);
+            // Once a later check clears the lookup error, the warning still names the Page.
+            const { meta_page_health_error: _cleared, ...later } = acc.config;
+            expect(describeMetaAdsCapability({ ...acc, config: later }).capability_warning).toContain('357155994139096');
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('confirmed zero Pages -> drops the stored Page ID, the plain "no Page" blocker applies', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: [], readable: [] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+
         it('stored Page readable -> lifts the block', async () => {
             existing = blocked();
             fetchSpy = graph({ targetIds: ['357155994139096', '999'], readable: ['357155994139096'], timeout: ['999'] });
