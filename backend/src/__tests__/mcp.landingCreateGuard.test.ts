@@ -9,10 +9,14 @@ const mockPuts: any[] = [];
 /** Route folders the live branch of the site's repository already holds. */
 const mockLiveFolders = new Set<string>();
 let mockRepoUnreadable = false;
+let mockNoGitHubToken = false;
 jest.mock('../services/codingAgentSubpageService', () => ({ addPageViaCodingAgent: (...a: any[]) => mockEngine(...a) }));
 jest.mock('../utils/secretsManager', () => ({
   ...jest.requireActual('../utils/secretsManager'),
-  getGitHubOrgToken: async () => ({ token: 'unit-test-placeholder' }),
+  getGitHubOrgToken: async () => {
+    if (mockNoGitHubToken) throw new Error('no token to be had');
+    return { token: 'unit-test-placeholder' };
+  },
 }));
 
 jest.mock('aws-sdk', () => {
@@ -96,6 +100,7 @@ beforeEach(() => {
   mockPuts.length = 0;
   mockLiveFolders.clear();
   mockRepoUnreadable = false;
+  mockNoGitHubToken = false;
   // No request leaves this suite: the one repository read it answers is the look for a route's folder.
   axios.defaults.adapter = async () => { throw new Error('no network in this suite'); };
   jest.spyOn(axios, 'get').mockImplementation(async (url: string) => {
@@ -281,6 +286,13 @@ describe('files on the live site that no page record knows of', () => {
       mockRepoUnreadable = true;
       await expect(mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: 'Summer sale' }, CALLERS[0][1]))
         .rejects.toThrow(/could not be checked/);
+      expect(built()).toEqual([]);
+    });
+
+    it('answers the same way when the platform cannot read its GitHub token', async () => {
+      mockNoGitHubToken = true;
+      await expect(mcpToolRegistry.execute('generate_landing_page', { prompt: 'a page', name: 'Summer sale' }, CALLERS[0][1]))
+        .rejects.toThrow(/502.*could not be checked/s);
       expect(built()).toEqual([]);
     });
 
