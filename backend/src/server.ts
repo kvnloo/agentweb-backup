@@ -141,14 +141,15 @@ io.use(async (socket, next) => {
       const evaluationDecision = await evaluationSocketDecision(decoded, requireActiveEvaluation,
         async claims => (typeof claims.email === 'string' ? userDb.getUserByEmailConsistent(claims.email) : null));
       if (evaluationDecision === 'deny') return next(new Error('Authentication error'));
+
+      // A delegate token gets the same account checks as over HTTP, a sandbox one included: the policy above does not read its delegator.
+      if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
+        return next(new Error('Authentication error'));
+      }
+
       if (evaluationDecision === 'allow') {
         socket.data.user = decoded;
         return next();
-      }
-
-      // A delegate token gets the same account checks as over HTTP.
-      if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
-        return next(new Error('Authentication error'));
       }
 
       // Enforce session versioning for normal user tokens so a password change
