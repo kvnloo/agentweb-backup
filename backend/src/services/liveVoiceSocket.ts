@@ -6,6 +6,7 @@ import {
   type LiveToolProfile,
 } from './liveVoiceService';
 import { isSessionOwnerRequest } from './shareViewerIdentity';
+import { confirmDelegateVoiceEvent } from './delegateSocketGuard';
 import type { RestrictionProfileId } from './toolRestrictionProfiles';
 
 interface LiveSocketPrincipal {
@@ -142,6 +143,8 @@ export function registerLiveStartHandler(socket: Socket): void {
       if (socket.data.conversableSessionId && socket.data.conversableSessionId !== sessionId) {
         throw new Error('Session ID mismatch for conversable socket');
       }
+      // ENG-2840: support access can be withdrawn while the socket stays open.
+      if (!(await confirmDelegateVoiceEvent(socket, sessionId))) return;
 
       const userId = getEffectiveLiveUserId(socket);
       console.log(`[liveVoice] live:start received for session ${sessionId} on socket ${socket.id}`);

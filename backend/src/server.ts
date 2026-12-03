@@ -33,6 +33,7 @@ import {
   registerLiveStartHandler,
   authenticateConversableSocket,
 } from './services/liveVoiceSocket';
+import { confirmDelegateVoiceEvent, watchDelegateSocket } from './services/delegateSocketGuard';
 import {
   ONBOARDING_TELEMETRY_EVENTS,
   recordOnboardingEvent,
@@ -186,6 +187,9 @@ io.use(async (socket, next) => {
 io.on('connection', (socket: Socket) => {
   console.log('Client connected:', socket.id);
 
+  // ENG-2840: a delegate socket is re-checked for as long as it stays open.
+  watchDelegateSocket(socket);
+
   // Auto-join user-specific room for targeted broadcasts
   try {
     const token = socket.handshake.auth.token;
@@ -241,6 +245,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('live:text', async ({ sessionId, text }: { sessionId: string; text: string }) => {
     try {
       console.log(`[liveVoice] live:text received for session ${sessionId}, hasSession=${hasLiveSession(sessionId)}`);
+      if (!(await confirmDelegateVoiceEvent(socket, sessionId))) return;
       await sendTextTurn(sessionId, text, socket.id);
     } catch (err: any) {
       console.error(`[liveVoice] live:text error for session ${sessionId}:`, err?.message);

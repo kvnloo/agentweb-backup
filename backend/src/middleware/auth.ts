@@ -1,4 +1,4 @@
-import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
+import { EvaluationDenied, isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { Request, Response, NextFunction } from 'express';
 import { userDb } from '../services/db';
 import { verifyLoginToken } from '../utils/loginToken';
@@ -65,7 +65,8 @@ export interface UserPayload {
 
 // Common function to extract user from request token (returns null if no token or invalid)
 // Also returns the decoded payload for delegate info if needed
-export async function getUserFromToken(req: Request): Promise<{
+// `rethrowErrors` is for a caller that must tell a refusal from a failure: whatever threw reaches it instead of reading as "no user".
+export async function getUserFromToken(req: Request, { rethrowErrors = false }: { rethrowErrors?: boolean } = {}): Promise<{
   user: { userId: string; email: string; isAdmin: boolean; roles?: ('partner' | 'customer' | 'free')[] } | null;
   decoded?: UserPayload;
   adminUser?: { userId: string; email: string; isContractor?: boolean };
@@ -214,16 +215,43 @@ export async function getUserFromToken(req: Request): Promise<{
       };
     }
   } catch (error) {
+    if (rethrowErrors) throw error;
     return { user: null };
   }
 }
 
 /**
- * Whether a delegate token still stands: the account checks HTTP makes on every request (the delegator is still an admin, or a contractor
+ * `refused` is a definite no: the token is not a good login (expired included), or the accounts were read and say no. `unchecked` means they
+ * could not be read: nothing may be done on the token's authority then, but nothing has refused it either.
+ */
+export type DelegateStanding = 'stands' | 'refused' | 'unchecked';
+
+/**
+ * Where a delegate token stands by the account checks HTTP makes on every request (the delegator is still an admin, or a contractor
  * assigned to the target; neither a revoke nor the target's password change has happened since it was issued). Sockets use it too.
  */
+export async function delegateTokenStanding(token: string): Promise<DelegateStanding> {
+  try {
+    const req = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
+    return (await getUserFromToken(req, { rethrowErrors: true })).user ? 'stands' : 'refused';
+  } catch (error) {
+    if (error instanceof EvaluationDenied || !isLoginToken(token)) return 'refused';
+    console.warn('[auth] a delegate token could not be checked:', (error as Error)?.message);
+    return 'unchecked';
+  }
+}
+
+function isLoginToken(token: string): boolean {
+  try {
+    verifyLoginToken(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function delegateTokenStillStands(token: string): Promise<boolean> {
-  return !!(await getUserFromToken({ headers: { authorization: `Bearer ${token}` } } as unknown as Request)).user;
+  return (await delegateTokenStanding(token)) === 'stands';
 }
 
 /**
