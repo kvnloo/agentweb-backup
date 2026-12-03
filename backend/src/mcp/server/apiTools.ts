@@ -2783,6 +2783,10 @@ mcpToolRegistry.register({
   }
 });
 
+/** The file routes accept only plain repository paths. "./x", "/x" and "a\\b" are other spellings of one; the routes judge the result. */
+const plainFilePath = (filePath: unknown) =>
+  (typeof filePath === 'string' ? filePath.replace(/\\/g, '/').replace(/^(?:\.?\/)+/, '') : filePath) as string;
+
 mcpToolRegistry.register({
   name: 'edit_landing_page_file',
   definition: {
@@ -2808,7 +2812,7 @@ mcpToolRegistry.register({
     }
     const data = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/github-edit`, context: ctx(context),
-      body: { file_path: args.file_path, content: args.content, commit_message: args.commit_message, branch: args.branch }
+      body: { file_path: plainFilePath(args.file_path), content: args.content, commit_message: args.commit_message, branch: args.branch }
     });
     return jsonResult(data);
   }
@@ -2866,7 +2870,7 @@ mcpToolRegistry.register({
     const data: any = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/update-files`, context: ctx(context),
       body: {
-        files: files.map((f: any) => ({ file_path: f.path, content: f.content })),
+        files: files.map((f: any) => ({ file_path: plainFilePath(f.path), content: f.content })),
         commit_message: args.commit_message || `Update ${files.length} file(s) via update_landing_page_files`,
         branch,
         ...(args.expected_base_sha ? { expected_base_sha: args.expected_base_sha } : {})
@@ -2916,7 +2920,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(args.file_path)}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
+      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(plainFilePath(args.file_path))}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
     });
     return jsonResult(data);
   }
