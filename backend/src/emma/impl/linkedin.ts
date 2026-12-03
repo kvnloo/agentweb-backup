@@ -2266,36 +2266,47 @@ export async function linkedinOutreach(
         const { subject } = args;
         if (!subject) throw new Error('subject is required for send-inmail action');
 
+        // ENG-2840: list_id/lead_id are LLM-supplied, so a lead is written only when the
+        // caller may change its list. As in send-message, the send itself still goes.
+        const { list_id: inmailListId, lead_id: inmailLeadId } = args;
+        let inmailLead: any = null;
+        if (inmailListId && inmailLeadId) {
+          const { crmDb } = await import('../../services/db');
+          const inmailList = await crmDb.getLeadListById(inmailListId).catch(() => null);
+          const { canDestructiveCrmList } = await import('../../services/crmAccessControl');
+          const hasInmailAccess = inmailList ? await canDestructiveCrmList(userId, inmailList) : false;
+          if (!hasInmailAccess) {
+            console.warn(`[AgentMode] send-inmail: not recording on the lead — list ${inmailListId} not accessible to user ${userId}`);
+          }
+          inmailLead = hasInmailAccess ? await crmDb.getLeadById(inmailListId, inmailLeadId) : null;
+        }
+
         const inmailPaced = await paceWrite();
         if (inmailPaced) return inmailPaced.refusal;
         const inmailResponse = await linkedInOutreachService.sendInMail(account_id, target, isUrl, subject, message);
 
         // Persist the sent InMail to the CRM so it shows up in engagement history.
-        const { list_id: inmailListId, lead_id: inmailLeadId } = args;
-        if (inmailListId && inmailLeadId) {
-          const { crmDb } = await import('../../services/db');
-          const inmailLead = await crmDb.getLeadById(inmailListId, inmailLeadId);
-          if (inmailLead) {
-            const leadLinkedIn = ((inmailLead as any).linkedin as string | undefined)?.toLowerCase();
-            if (leadLinkedIn) {
-              const { emailEventsDb } = await import('../../services/emailEventsDb');
-              const msgId = inmailResponse?.id ?? inmailResponse?.message_id ?? `sent_${Date.now()}`;
-              const sentAt = new Date().toISOString();
-              await Promise.all([
-                emailEventsDb.addLinkedInMessageEvent({
-                  eventId: `linkedin_inmail_${msgId}`,
-                  emailDomain: `linkedin-${inmailListId}`,
-                  leadEmail: leadLinkedIn,
-                  eventType: 'linkedin.inmail.sent',
-                  text: message,
-                  timestamp: sentAt,
-                  senderId: account_id,
-                  messageProviderId: msgId,
-                }),
-                crmDb.updateLeadLinkedInSyncAt(inmailListId, inmailLeadId, sentAt),
-              ]);
-              console.log(`[AgentMode] send-inmail: persisted sent InMail for lead ${inmailLeadId} in list ${inmailListId}`);
-            }
+        if (inmailLead) {
+          const leadLinkedIn = (inmailLead.linkedin as string | undefined)?.toLowerCase();
+          if (leadLinkedIn) {
+            const { emailEventsDb } = await import('../../services/emailEventsDb');
+            const { crmDb } = await import('../../services/db');
+            const msgId = inmailResponse?.id ?? inmailResponse?.message_id ?? `sent_${Date.now()}`;
+            const sentAt = new Date().toISOString();
+            await Promise.all([
+              emailEventsDb.addLinkedInMessageEvent({
+                eventId: `linkedin_inmail_${msgId}`,
+                emailDomain: `linkedin-${inmailListId}`,
+                leadEmail: leadLinkedIn,
+                eventType: 'linkedin.inmail.sent',
+                text: message,
+                timestamp: sentAt,
+                senderId: account_id,
+                messageProviderId: msgId,
+              }),
+              crmDb.updateLeadLinkedInSyncAt(inmailListId, inmailLeadId, sentAt),
+            ]);
+            console.log(`[AgentMode] send-inmail: persisted sent InMail for lead ${inmailLeadId} in list ${inmailListId}`);
           }
         }
 
@@ -2306,6 +2317,15 @@ export async function linkedinOutreach(
         if (!target) throw new Error('Either profile_url or provider_id is required for update-conversation-history');
         const { list_id, lead_id } = args;
         if (!list_id || !lead_id) throw new Error('list_id and lead_id are required for update-conversation-history');
+
+        // ENG-2840: the sync writes onto the lead and list_id is LLM-supplied, so the caller
+        // must be allowed to change that list. Checked before anything is fetched.
+        const { crmDb } = await import('../../services/db');
+        const historyList = await crmDb.getLeadListById(list_id);
+        const { canDestructiveCrmList } = await import('../../services/crmAccessControl');
+        if (!historyList || !(await canDestructiveCrmList(userId, historyList))) {
+          return { success: false, error: `Lead list ${list_id} was not found, or you do not have permission to change it.` };
+        }
 
         // Resolve the Unipile attendee/provider ID for this contact. When a raw
         // provider_id is supplied directly (not a profile_url), it has not been
@@ -2320,7 +2340,6 @@ export async function linkedinOutreach(
           : await linkedInOutreachService.getProfile(target, account_id).then(() => target);
 
         // Load the lead to get the normalized LinkedIn URL used as the storage key
-        const { crmDb } = await import('../../services/db');
         const lead = await crmDb.getLeadById(list_id, lead_id);
         if (!lead) throw new Error(`Lead ${lead_id} not found in list ${list_id}`);
         const leadLinkedIn = ((lead as any).linkedin as string | undefined)?.toLowerCase();
