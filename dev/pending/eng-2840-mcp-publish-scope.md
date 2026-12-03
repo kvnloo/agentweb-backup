@@ -9,7 +9,8 @@ publish routes) looks that id up as a chat session, finds none and refuses. It f
 `mcp/server/externalPublishGate.ts` instead (`liveAction`): an `aw_` key holding `content:publish` only (OAuth refused), a `[mcp_publish]`
 log line (ids only), and a last-moment strongly consistent re-read of the key. Publishes and removals are limited to 10 per account per
 rolling hour. The same call is refused while it runs, and for an hour when we stopped waiting for it during the write. A social or blog post
-is also refused for 10 minutes after; a landing publish, session tracking and a removal are not, because repeating them writes nothing twice.
+(and `emma_edit_landing_page` with `publish`) is also refused for 10 minutes after; a landing publish, session tracking and a removal are
+not, because repeating them writes nothing twice. A route that answers `success: false` after the key was re-read still costs its slot.
 Rollbacks are not counted. The handler gets no `sessionId`, so no `X-AgentWeb-Session` header travels. Emma, scheduled runs, the Claude
 plan route and the internal token are unchanged.
 
@@ -20,9 +21,12 @@ publish, rollback, session tracking and delete routes and the posting adapters r
 **Blog destination.** Emma's in-product blog publish sends a post to AgentWeb's own CMS when that credential is configured, and falls back
 to shared Webflow or WordPress credentials. An outside agent's publish uses only the account's own Webflow or WordPress connection.
 
-**Creating over a live page.** A page with unpublished changes does not count as taken when a page of the same name is created, so creation
-wrote over the live version. Outside callers are refused (`mcp/server/landingCreateGuard.ts`). Files in a repository that have no page
-record are not detected.
+**Creating over a live page.** A page that is not `deployed` and not mid-build does not count as taken when a page of the same name is
+created or duplicated, so the new build wrote over the live version (a page with unpublished changes sits in `draft`, or `failed`). Outside
+callers are refused. `mcpFetch` marks their self-calls in the signed token (`_ext`, trusted only on `_svc`), and the generate and duplicate
+routes refuse before writing anything; `findReusablePageForRoute` refuses again on the read it decides from. Any non-reused page at that
+address that has a URL counts, so a new page whose first build failed or was abandoned also refuses a retry under the same name. Files in
+a repository that have no page record are not detected.
 
 **Direct writes to a live page.** `edit_landing_page_file` committed any content straight to `main` (also the default) for any key or
 sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
@@ -34,8 +38,8 @@ instance) is still rehydrated or deleted by user: neither lends scopes, since re
 
 **Behaviour changes for outside callers.** `revert_landing_page_publish`, the `emma_edit_landing_page` rollback and `delete_landing_page`
 were open to default keys and sign-ins; they now need the scope. `edit_landing_page_file` without the draft branch is now refused. No
-outside call to any of these was recorded between 2026-09-01 and 2026-12-03. A page cannot be created over a live page that has
-unpublished changes.
+outside call to any of these was recorded between 2026-09-01 and 2026-12-03. A page cannot be created or duplicated over one that may be
+live (see above).
 
 **Not covered.** A `tools:execute` key or a sign-in can still cause posts without this scope or cap through Emma turns (`emma_send_message` and the other
 agent-execution tools), through schedules that require a publish tool (a new schedule counts as authorized) and through browser tasks. That
@@ -53,4 +57,6 @@ offer opt-in scopes. The counters are in memory: exact on one instance, per inst
 **Adding a publish tool.** If an outside agent can call it, `liveAction` (or `isPublishCall`) must classify it, or the gate never sees it.
 It must call `publishWithdrawnMidFlight(context)` immediately before the write:
 that is where the key is re-read, and the limiter's settle rules depend on it. Its route should do the same with
-`publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls a live-write route is listed there.
+`publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls one of the publish, rollback or
+delete routes it knows is listed there; it does not see a new route or a tool that publishes in process. A new route that builds a page must
+check `isOutsideAgentCall` and pass `refuseOverLivePage`.

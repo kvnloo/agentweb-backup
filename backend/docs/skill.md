@@ -165,7 +165,7 @@ Content-Type: application/json
 - Undoing a publish needs the scope but does not count towards the hourly limit.
 - If an answer says a publish may still be going out, check the account or page before sending anything again.
 - `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
-- The scope does not cover creating a new page: `generate_landing_page` and `emma_create_landing_page` put a new page online (by default under your existing site's address) with any key that may call them. They refuse to create over a live page that has unpublished changes.
+- The scope does not cover creating a new page: `generate_landing_page`, `emma_create_landing_page` and `duplicate_landing_page` put a new page online (by default under your existing site's address) with any key that may call them. Over MCP they refuse to build over a page at that address that may be live and is not up to date: one with unpublished changes, or whose build failed or was abandoned. Choose another name.
 
 ---
 
