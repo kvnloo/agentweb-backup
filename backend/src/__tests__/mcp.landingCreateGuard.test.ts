@@ -13,7 +13,10 @@ jest.mock('aws-sdk', () => {
   const answer = (value: () => unknown) => jest.fn(() => ({ promise: async () => value() }));
   const op = answer(() => ({}));
   const query = jest.fn((params: any) => ({ promise: async () => (/GeneratedLandingPages|LandingPage/i.test(params.TableName) ? { Items: pages() } : {}) }));
-  const get = jest.fn((params: any) => ({ promise: async () => ({ Item: (mockPageReads[0] ?? []).find((p) => p.id === params.Key?.id) }) }));
+  const get = jest.fn((params: any) => ({ promise: async () => {
+    if (params.Key?.id === '') throw new Error('ValidationException: an empty key value'); // as DynamoDB answers
+    return { Item: (mockPageReads[0] ?? []).find((p) => p.id === params.Key?.id) };
+  } }));
   const put = jest.fn((params: any) => ({ promise: async () => { mockPuts.push(params.Item); return {}; } }));
   const client = jest.fn(() => ({ put, update: op, get, query, delete: op, scan: op, batchWrite: op }));
   const secrets = jest.fn(() => ({ getSecretValue: answer(() => { throw new Error('no secret expected'); }) }));
@@ -151,6 +154,11 @@ describe('records that name no site', () => {
     const result: any = await build(siteId);
     expect(result.content[0].text).toContain('live-1');
     expect(mockPuts.some((item) => item?.name === 'Summer sale')).toBe(false); // nothing new was built
+  });
+
+  it('an empty site_id means no site, and no record is looked up for it', async () => {
+    mockPageReads = [[root, underEdit()]];
+    await expect(build('')).rejects.toThrow(REFUSED);
   });
 
   it('a page of another repository does not stand in the way', async () => {
