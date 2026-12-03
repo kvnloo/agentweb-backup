@@ -58,6 +58,9 @@ export const ZOMA_UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set<string>([...C
 
 const CATALOG_SET: ReadonlySet<string> = new Set<string>(CATALOG_TOOLS);
 
+/** Matches every refusal below, so the next step can tell the agent not to retry (zomaNextStep.ts). */
+export const ZOMA_UNAVAILABLE_PATTERN = /not available in Zoma yet/;
+
 /** The refusal for a call to an unavailable tool (null when the tool is available). */
 export function zomaUnavailableToolMessage(toolName: string): string | null {
   if (CATALOG_SET.has(toolName)) {
