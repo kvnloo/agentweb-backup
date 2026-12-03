@@ -31,6 +31,7 @@ jest.mock('../utils/secretsManager', () => ({
 import { authenticateToken, getUserFromToken } from '../middleware/auth';
 import { verifyLoginToken } from '../utils/loginToken';
 import { getJwtSecret } from '../config/jwt';
+import { encryptPassword } from '../utils/crypto';
 import { handleSocketChatMessage } from '../services/chatSocketHandler';
 import { buildMetaConnectUrl } from '../services/metaConnectUrl';
 import { buildGoogleAdsConnectUrl } from '../services/googleAdsConnectUrl';
@@ -52,6 +53,15 @@ afterEach(() => jest.restoreAllMocks());
 const sign = (claims: object) => jwt.sign(claims, getJwtSecret(), { expiresIn: '10m' });
 const param = (url: string, name: string) => new URL(url).searchParams.get(name)!;
 
+/** What encryptPassword signs before it encrypts, taken from the real function so that a renamed claim fails here. */
+function storedPasswordToken(): string {
+  const sign = jest.spyOn(jwt, 'sign');
+  encryptPassword('placeholder', ADMIN.userId);
+  const token = sign.mock.results[0].value as unknown as string;
+  sign.mockRestore();
+  return token;
+}
+
 async function overHttp(token: string) {
   const req: any = { headers: { authorization: `Bearer ${token}` }, cookies: {} };
   const res: any = { status: jest.fn(() => res), json: jest.fn(() => res) };
@@ -68,7 +78,7 @@ const NOT_LOGINS: Array<[string, () => string | Promise<string>]> = [
   ['a plain integration state', () => sign({ userId: ADMIN.userId, nonce: 'n' })],
   ['a state with extra claims', () => sign({ userId: ADMIN.userId, nonce: 'n', codeVerifier: 'v', accountType: 'a' })],
   ['a one-purpose token naming a user', () => sign({ userId: ADMIN.userId, purpose: 'anything' })],
-  ['the token that wraps a stored password, without its wrapper or an expiry', () => jwt.sign({ userId: ADMIN.userId, password: 'placeholder' }, getJwtSecret())],
+  ['the token that wraps a stored password, without its wrapper or an expiry', () => storedPasswordToken()],
   ['a token naming nobody', () => sign({ sub: ADMIN.userId })],
 ];
 
