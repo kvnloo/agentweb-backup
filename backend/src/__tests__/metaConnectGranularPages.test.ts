@@ -193,4 +193,31 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         expect(acc.config.meta_oauth_health_error).toMatch(/timeout/);
         expect(cap.ads_capable).toBe(false);
     });
+
+    describe('reconnect over a recorded wrong-Page block, incomplete list', () => {
+        const blocked = () => ({ config: { has_meta_pages: false, existing_ads_page_id: '357155994139096', accessible_page_ids: [] } });
+
+        it('stored Page unreadable -> keeps has_meta_pages:false and the Page ID (same as main)', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['1499619153225877', '999'], readable: ['1499619153225877'], timeout: ['999'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBe(true);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe('357155994139096');
+            expect(cap.can_create_ads).toBe(false);
+            expect(cap.capability_warning).toContain('357155994139096');
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('stored Page readable -> lifts the block', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['357155994139096', '999'], readable: ['357155994139096'], timeout: ['999'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBe(true);
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+            expect(cap.can_create_ads).not.toBe(false);
+            expect(res.accountsMissingPages).toEqual([]);
+        });
+    });
 });

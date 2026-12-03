@@ -360,6 +360,20 @@ export async function connectMetaAdAccounts(params: {
                 existing_ads_page_id = existingPageIds[0];
             }
         }
+        // Same preserve rule as the sweep (metaAdsCapabilitySync): an incomplete
+        // list can't overturn a recorded wrong-Page verdict unless the stored
+        // existing-ads Page is among the Pages this login could read.
+        const storedExistingAdsPageId =
+            typeof existingConfig?.existing_ads_page_id === 'string' ? existingConfig.existing_ads_page_id : undefined;
+        if (
+            meta_pages_incomplete &&
+            existingConfig?.has_meta_pages === false &&
+            storedExistingAdsPageId &&
+            !(accessible_page_ids ?? []).includes(storedExistingAdsPageId)
+        ) {
+            has_meta_pages = false;
+            existing_ads_page_id = storedExistingAdsPageId;
+        }
 
         const account = await createAccount(userId, 'meta', {
             account_id: adAccount.account_id,
