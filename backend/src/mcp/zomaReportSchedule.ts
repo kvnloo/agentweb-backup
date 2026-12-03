@@ -23,6 +23,7 @@
  * + `industryClassifiedAt`. Classification is best-effort and runs after the ship response; a failure stores
  * nothing. A stored industry (user-set or classified) is never overwritten by classification.
  */
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from '../services/zomaBrandKit';
 import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
@@ -560,15 +561,15 @@ export function measurementReportEmail(report: MeasurementReport, unsubscribeUrl
     'Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.',
     `Stop these measurement report emails: ${unsubscribeUrl}`,
   ];
-  const html = [
-    `<div style="max-width:600px;margin:0 auto;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#202124">`,
-    `<h2 style="margin:0 0 6px">Your Zoma measurement report</h2>`,
-    ...report.summary.split('\n').map((l) => `<p style="margin:6px 0">${escapeHtml(l)}</p>`),
-    `<p style="margin:16px 0"><a href="${escapeHtml(link)}" style="background:#2563eb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open the full report</a></p>`,
-    `<p style="color:#5f6368;font-size:13px">Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.</p>`,
-    `<p style="color:#80868b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#80868b">Stop these measurement report emails</a></p>`,
-    `</div>`,
-  ].join('');
+  const html = zomaEmail(
+    [
+      `<h2 style="${Z.heading}">Your Zoma measurement report</h2>`,
+      ...report.summary.split('\n').map((l) => `<p style="${Z.paragraph}">${escapeHtml(l)}</p>`),
+      zomaEmailButton(escapeHtml(link), 'Open the full report'),
+      `<p style="${Z.small}">Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.</p>`,
+      `<p style="${Z.small}"><a href="${escapeHtml(unsubscribeUrl)}" style="${Z.link}">Stop these measurement report emails</a></p>`,
+    ].join(''),
+  );
   return { subject, text: lines.join('\n'), html };
 }
 

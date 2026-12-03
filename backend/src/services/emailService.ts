@@ -1,3 +1,4 @@
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from './zomaBrandKit';
 import dotenv from 'dotenv';
 import { isSuppressedSendResult } from '../utils/nonProdEmailGuard';
 
@@ -383,23 +384,15 @@ export const emailService = {
   async sendZomaInvitation(email: string) {
     const setupUrl = 'https://docs.agentweb.pro/zoma';
     const subject = "You're in - your Zoma invitation";
-    const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-          <h2>Welcome to Zoma!</h2>
-          <p>Your spot on the Zoma waitlist has been approved.</p>
-          <p>To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${setupUrl}"
-               style="background-color: #1976d2; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px;">
-              Set Up Zoma
-            </a>
-          </div>
-          <p>If the button doesn't work, you can copy and paste this link into your browser:</p>
-          <p>${setupUrl}</p>
-          <p>If you have any questions, reply to this email or contact us at support@agentweb.pro.</p>
-          <p>Best regards,<br>The Zoma Team</p>
-        </div>
-      `;
+    const html = zomaEmail(
+      `<h2 style="${Z.heading}">Welcome to Zoma!</h2>` +
+        `<p style="${Z.paragraph}">Your spot on the Zoma waitlist has been approved.</p>` +
+        `<p style="${Z.paragraph}">To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.</p>` +
+        zomaEmailButton(setupUrl, 'Set Up Zoma') +
+        `<p style="${Z.small}">If the button doesn't work, you can copy and paste this link into your browser:<br><a href="${setupUrl}" style="${Z.longLink}">${setupUrl}</a></p>` +
+        `<p style="${Z.small}">If you have any questions, reply to this email or contact us at support@agentweb.pro.</p>` +
+        `<p style="${Z.paragraph};margin-top:18px">Best regards,<br>The Zoma Team</p>`,
+    );
     const text = [
       'Welcome to Zoma!',
       '',

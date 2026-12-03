@@ -20,6 +20,7 @@
  * is signed; GET shows a confirm button and changes nothing (mail scanners that open links cannot
  * unsubscribe anyone), POST records it.
  */
+import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_EMAIL_STYLE, zomaEmail } from '../services/zomaBrandKit';
 import crypto from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { accountFlag } from '../services/journeyProductBackfill';
@@ -418,7 +419,7 @@ function chipsHtml(chips: Chip[]): string {
           const delta = c.deltaText
             ? `<div style="font-size:12px;color:${TONE_COLOR[c.tone]}">${c.arrow ? `${c.arrow} ` : ''}${escapeHtml(c.deltaText)}</div>`
             : '';
-          return `<td valign="top" width="25%" style="padding:10px 10px;background:#f6f8fa"><div style="font-size:11px;color:#5f6368">${escapeHtml(c.label)}</div><div style="font-size:17px;font-weight:600;color:#111">${escapeHtml(c.value)}</div>${delta}</td><td width="6"></td>`;
+          return `<td valign="top" width="25%" style="padding:7px 7px;background:#f5f2ed;border:3px solid #ffffff;border-radius:9px"><div style="font-size:11px;color:#5f6368">${escapeHtml(c.label)}</div><div style="font-size:17px;font-weight:600;color:#111">${escapeHtml(c.value)}</div>${delta}</td><td width="6"></td>`;
         })
         .join('');
       // A short last row is padded to four columns so its boxes line up with the row above.
@@ -461,7 +462,7 @@ function campaignBarsHtml(top: TopCampaign[], color: string, currency?: string):
       const px = max > 0 ? Math.max(4, Math.round((c.spend / max) * CAMPAIGN_BAR_MAX_PX)) : 0;
       const cost = campaignCost(c);
       const each = cost === undefined ? '' : ` &middot; ${escapeHtml(money(cost, currency))} each`;
-      return `<tr><td valign="bottom" style="padding:8px 10px 2px 0;font-size:13px;color:#202124">${escapeHtml(cleanName(c.name))}</td><td valign="bottom" align="right" style="padding:8px 0 2px;font-size:12px;color:#202124">${escapeHtml(money(c.spend, currency))} &middot; ${escapeHtml(count(c.conversions))} conv.${each}</td></tr><tr><td colspan="2" style="padding:0 0 4px"><table cellpadding="0" cellspacing="0"><tr>${barCell(px, 10, color)}</tr></table></td></tr>`;
+      return `<tr><td valign="bottom" style="padding:8px 10px 2px 0;font-size:13px;color:${ZOMA_COLORS.ink}">${escapeHtml(cleanName(c.name))}</td><td valign="bottom" align="right" style="padding:8px 0 2px;font-size:12px;color:${ZOMA_COLORS.ink}">${escapeHtml(money(c.spend, currency))} &middot; ${escapeHtml(count(c.conversions))} conv.${each}</td></tr><tr><td colspan="2" style="padding:0 0 4px"><table cellpadding="0" cellspacing="0"><tr>${barCell(px, 10, color)}</tr></table></td></tr>`;
     })
     .join('');
   return `<div style="font-size:12px;color:#5f6368;margin:14px 0 2px">Top campaigns by spend</div><table width="100%" cellpadding="0" cellspacing="0">${rows}</table>`;
@@ -476,19 +477,19 @@ const topShareSentence = (ads: ZomaAdsWeek): string =>
 function platformHtml(week: PlatformWeek): string {
   const label = escapeHtml(PLATFORM_LABEL[week.platform]);
   const color = PLATFORM_COLOR[week.platform];
-  const head = `<h3 style="margin:22px 0 2px;color:#111;border-left:4px solid ${color};padding-left:8px">${label}</h3>`;
-  if (week.status === 'no_delivery') return `${head}<p style="margin:6px 0;color:#202124">No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${escapeHtml(notCheckedLine(week.platform, week.notIncluded))}` : ''}</p>`;
-  if (week.status === 'unreadable') return `${head}<p style="margin:6px 0;color:#202124">We could not read your ${label} account this week. ${escapeHtml(reconnectAdvice(week.platform))}</p>`;
-  if (week.status === 'not_reported') return `${head}<p style="margin:6px 0;color:#202124">${escapeHtml(notReportedLine(week.platform))}</p>`;
+  const head = `<h3 style="margin:22px 0 2px;font-family:${ZOMA_DISPLAY_FONT};font-weight:600;color:${ZOMA_COLORS.ink};border-left:4px solid ${color};padding-left:8px">${label}</h3>`;
+  if (week.status === 'no_delivery') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${escapeHtml(notCheckedLine(week.platform, week.notIncluded))}` : ''}</p>`;
+  if (week.status === 'unreadable') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">We could not read your ${label} account this week. ${escapeHtml(reconnectAdvice(week.platform))}</p>`;
+  if (week.status === 'not_reported') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">${escapeHtml(notReportedLine(week.platform))}</p>`;
   const { ads } = week;
   const insight = weekInsight(ads);
   const flags = watchFlags(ads, week.platform);
   const dayLine = dayInsight(ads);
   const costLine = campaignCostLine(ads);
   const topShare = topShareSentence(ads);
-  const intro = insight || topShare ? `<p style="margin:6px 0;color:#202124"><b>${escapeHtml(insight ?? '')}</b>${topShare ? ` ${escapeHtml(topShare)}` : ''}</p>` : '';
+  const intro = insight || topShare ? `<p style="margin:6px 0;color:${ZOMA_COLORS.ink}"><b>${escapeHtml(insight ?? '')}</b>${topShare ? ` ${escapeHtml(topShare)}` : ''}</p>` : '';
   const flagsHtml = flags.length
-    ? `<div style="margin:8px 0;padding:8px 12px;background:#fff8e1;border-left:3px solid #f9ab00"><div style="font-size:12px;font-weight:600;color:#5b4a00;margin-bottom:2px">Worth a look</div><ul style="margin:0;padding-left:18px;font-size:13px;color:#202124">${flags.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`
+    ? `<div style="margin:8px 0;padding:8px 12px;background:#f8f1e9;border-left:3px solid #c99b72"><div style="font-size:12px;font-weight:600;color:#6e4f34;margin-bottom:2px">Worth a look</div><ul style="margin:0;padding-left:18px;font-size:13px;color:${ZOMA_COLORS.ink}">${flags.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`
     : '';
   const top = ads.topCampaigns.length ? campaignBarsHtml(ads.topCampaigns, color, ads.currency) : '';
   return [
@@ -575,21 +576,21 @@ export function weeklyReportEmail(input: WeeklyReportEmailInput): { subject: str
     `Stop this weekly email: ${unsubscribeUrl}`,
   ].join('\n');
 
-  const perfHtml = platforms.length ? platforms.map(platformHtml).join('') : `<p style="color:#202124">${escapeHtml(NO_ACCOUNT_LINE)}</p>`;
-  const html = [
-    `<div style="max-width:600px;margin:0 auto;background:#ffffff;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#202124">`,
-    `<h2 style="margin:0 0 2px;color:#111">Your Zoma week in ads</h2>`,
+  const perfHtml = platforms.length ? platforms.map(platformHtml).join('') : `<p style="color:${ZOMA_COLORS.ink}">${escapeHtml(NO_ACCOUNT_LINE)}</p>`;
+  const html = zomaEmail([
+    `<div style="max-width:600px;margin:0 auto;background:#ffffff;font-family:${ZOMA_BODY_FONT};color:${ZOMA_COLORS.ink}">`,
+    `<h2 style="${ZOMA_EMAIL_STYLE.heading};margin-bottom:2px">Your Zoma week in ads</h2>`,
     `<div style="color:#5f6368;font-size:13px">${escapeHtml(period)}</div>`,
     anyDelivered ? smallNote(LAG_NOTE, '4px 0 0') : '',
     perfHtml,
-    `<h3 style="margin:26px 0 4px;color:#111">What happened in Zoma</h3>`,
+    `<h3 style="margin:26px 0 4px;font-family:${ZOMA_DISPLAY_FONT};font-weight:600;color:${ZOMA_COLORS.ink}">What happened in Zoma</h3>`,
     `<p style="margin:6px 0">${escapeHtml(changes)}</p>`,
     recent.length ? `<div style="font-size:12px;color:#5f6368;margin-top:8px">Latest changes</div><ul style="margin:4px 0;padding-left:18px">${recent.map((w) => `<li>${escapeHtml(recentLine(w))}</li>`).join('')}</ul>` : '',
     `<p style="margin:6px 0">${escapeHtml(callLine)}</p>`,
-    `<p style="margin:20px 0 6px;color:#5f6368;font-size:13px">Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>. <a href="${DOCS_URL}">Zoma docs</a></p>`,
+    `<p style="margin:20px 0 6px;color:#5f6368;font-size:13px">Questions? Reply to this email or write to <a href="mailto:${SUPPORT_EMAIL}" style="${ZOMA_EMAIL_STYLE.link}">${SUPPORT_EMAIL}</a>. <a href="${DOCS_URL}" style="${ZOMA_EMAIL_STYLE.link}">Zoma docs</a></p>`,
     `<p style="color:#80868b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#80868b">Stop this weekly email</a></p>`,
     `</div>`,
-  ].join('');
+  ].join(''));
 
   return { subject, text, html };
 }

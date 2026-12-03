@@ -8,6 +8,7 @@
  */
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { zomaPageDocument } from '../services/zomaBrandKit';
 import { completeXAdsConnect, defaultZomaXAdsConnectDeps, startXAdsConnect, type XConnectStep, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
 
 export const X_ADS_AUTH_MAX_PER_MINUTE = 20;
@@ -20,8 +21,7 @@ function send(res: Response, step: XConnectStep) {
   return res
     .status(step.status)
     .type('html')
-    .send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(step.title)}</title></head>` +
-      `<body style="font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 16px"><h1>${escapeHtml(step.title)}</h1><p>${escapeHtml(step.body)}</p></body></html>`);
+    .send(zomaPageDocument(step.title, `<p>${escapeHtml(step.body)}</p>`));
 }
 
 export function createXAdsAuthRouter(deps: () => ZomaXAdsConnectDeps = defaultZomaXAdsConnectDeps) {

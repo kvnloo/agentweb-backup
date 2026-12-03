@@ -3,7 +3,19 @@
  * or Emma; everyone else gets the AgentWeb email, unchanged. The Zoma link also tells the reset
  * page to show the Zoma brand.
  */
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton, zomaEmailLogoUrl } from './zomaBrandKit';
+
 export type PasswordResetBrand = 'agentweb' | 'zoma';
+
+const zomaResetHtml = (resetUrl: string, portalUrl: string) =>
+  zomaEmail(
+    `<h2 style="${Z.heading}">Password Reset Request</h2>` +
+      `<p style="${Z.paragraph}">You requested a password reset for your Zoma account. Click the button below to reset your password:</p>` +
+      zomaEmailButton(resetUrl, 'Reset Password') +
+      `<p style="${Z.small}">If the button doesn't work, copy and paste this link into your browser:<br><a href="${resetUrl}" style="${Z.longLink}">${resetUrl}</a></p>` +
+      `<p style="${Z.small}">This link will expire in 1 hour for security reasons.<br>If you didn't request this password reset, please ignore this email.</p>`,
+    { logoUrl: zomaEmailLogoUrl(portalUrl) },
+  );
 
 const BRANDS = {
   agentweb: {
@@ -30,7 +42,7 @@ export function buildPasswordResetEmail(opts: {
   const brand = BRANDS[opts.brand];
   const resetUrl = `${opts.frontendUrl}/reset-password?token=${opts.resetToken}${brand.pageQuery}`;
 
-  const html = `
+  const html = opts.brand === 'zoma' ? zomaResetHtml(resetUrl, opts.frontendUrl) : `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
         <div style="text-align: center; margin-bottom: 30px;">
           <h1 style="color: #1B2549; margin: 0;">${brand.name}</h1>
