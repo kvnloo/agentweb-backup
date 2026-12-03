@@ -21,7 +21,7 @@ import {
   unipileCompanyCacheKey,
   type UnipileCompanyCacheKey,
 } from './unipileCompanyCacheKeys';
-import { isUnipilePathRejection } from '../utils/unipileIds';
+import { isCacheableUnipileLookupFailure } from '../utils/unipileLookupFailure';
 
 // ─── TTLs ────────────────────────────────────────────────────────────────────
 
@@ -180,9 +180,9 @@ export class UnipileCompanyService {
     try {
       apiData = await this.deps.http.fetchCompany(identifier, accountId);
     } catch (err: any) {
-      // Refused before anything was sent (ENG-2840): a company URL keys on its slug, so an
-      // error row here would answer for the real company.
-      if (isUnipilePathRejection(err)) throw err;
+      // The same rule as the profile cache. It matters for a refused request too: a company
+      // URL keys on its slug, so an error row would answer for the real company.
+      if (!isCacheableUnipileLookupFailure(err)) throw err;
       const errorRow: UnipileCompanyCacheRow = {
         canonicalId: key.canonicalId,
         fieldGroup: key.sk,
