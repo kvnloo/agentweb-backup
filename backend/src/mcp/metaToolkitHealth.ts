@@ -11,6 +11,10 @@
  *   meta_optimization_event_check   (ENG-2917) per ad set: is the event it optimizes for
  *                         arriving, and often enough to exit learning (7-day ad-set insights)
  *
+ * ENG-3030 (slice 2) adds one Meta-parity read on the same account node:
+ *
+ *   ads_get_opportunity_score   Meta's 0-100 opportunity score and its recommendations
+ *
  * Reads only: no preview, no write gate, no new storage. The ad account is resolved by the
  * gateway with the same ownership rule as every other toolkit call, and Graph reads go
  * through the account's own `act_<id>` node/edge, so a caller cannot read a foreign account.
@@ -22,7 +26,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { INSIGHTS_FAMILY_BY_OPTIMISATION, resolveOptimisationEvent } from '../services/metaOptimisationCoverage';
 import { collapseActions, type ConversionFamily } from '../utils/metaActionFamilies';
 
-export const META_HEALTH_TOOL_NAMES = ['meta_account_health', 'meta_learning_phase', 'meta_optimization_event_check'] as const;
+export const META_HEALTH_TOOL_NAMES = ['meta_account_health', 'meta_learning_phase', 'meta_optimization_event_check', 'ads_get_opportunity_score'] as const;
 export type MetaHealthToolName = (typeof META_HEALTH_TOOL_NAMES)[number];
 
 export function isMetaHealthTool(name: string): name is MetaHealthToolName {
@@ -70,6 +74,22 @@ export const META_HEALTH_TOOL_DEFINITIONS = [
         account_id: { type: 'string', description: 'Optional Meta ad account id; defaults to the only connected account.' },
         campaign_id: { type: 'string', description: 'Optional: only ad sets of this campaign.' },
         include_inactive: { type: 'boolean', description: 'Include paused/archived ad sets (default false: delivering ad sets only).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ads_get_opportunity_score',
+    description:
+      "Read-only: Meta's opportunity score for the ad account (0-100, how closely the account follows Meta's own performance recommendations) " +
+      'and the recommendations behind it. Each recommendation has its type, the campaigns / ad sets / ads it applies to (object_ids), ' +
+      "Meta's estimated score gain (opportunity_score_lift), Meta's explanation when it gives one, and an Ads Manager link. " +
+      'These are Meta suggestions, not instructions: this tool applies nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        account_id: { type: 'string', description: 'Optional Meta ad account id; defaults to the only connected account.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum recommendations to return (default 50).' },
       },
       additionalProperties: false,
     },
@@ -282,9 +302,79 @@ export function summarizeOptimizationEvents(adSets: any[]) {
   };
 }
 
+/**
+ * ENG-3030. Meta "Opportunity Score and Recommendations":
+ * https://developers.facebook.com/documentation/ads-commerce/marketing-api/overview/performance-recommendations
+ *   act_<id>?fields=opportunity_score   "provided as a field of an ad account", 0-100
+ *   act_<id>/recommendations            documented with no fields / limit parameter; answers
+ *                                       { data: [{ recommendations: [...] }] }
+ * The edge is called exactly as documented (no parameters) and `limit` is applied here.
+ * recommendation_signature (the perishable handle for Meta's apply call) comes back in that
+ * response and is deliberately not passed on: Zoma has no apply path, so it would be an
+ * unusable write handle in a read result.
+ */
+export const OPPORTUNITY_SCORE_FIELDS = 'opportunity_score';
+export const DEFAULT_RECOMMENDATIONS = 50;
+export const MAX_RECOMMENDATIONS = 100;
+const OPPORTUNITY_SCORE_ARGS = new Set(['account_id', 'limit']);
+
+function finiteOrNull(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Throws before any Graph read when an argument is unknown or malformed; returns the limit. */
+export function parseOpportunityScoreArgs(args: any): number {
+  if (args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) {
+    throw new MetaToolkitRefusal('Arguments must be an object.');
+  }
+  const unknown = Object.keys(args ?? {}).filter((k) => !OPPORTUNITY_SCORE_ARGS.has(k));
+  if (unknown.length) throw new MetaToolkitRefusal(`Unknown argument(s): ${unknown.join(', ')}. Allowed: account_id, limit.`);
+  if (args?.limit === undefined) return DEFAULT_RECOMMENDATIONS;
+  if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > MAX_RECOMMENDATIONS) {
+    throw new MetaToolkitRefusal(`limit must be an integer from 1 to ${MAX_RECOMMENDATIONS}.`);
+  }
+  return args.limit;
+}
+
+export function summarizeOpportunityScore(accountId: string, account: any, edge: any, limit: number) {
+  const data: any[] = Array.isArray(edge?.data) ? edge.data : [];
+  // Documented shape is grouped ({ recommendations: [...] } per row; the business-level edge adds
+  // opportunity_score to the row). A flat list is accepted too rather than silently dropped.
+  const flat = data.flatMap((row) => (Array.isArray(row?.recommendations) ? row.recommendations : [row]))
+    .filter((row) => row && typeof row === 'object' && !Array.isArray(row));
+  const all = flat.map((r) => {
+    const content = r.recommendation_content && typeof r.recommendation_content === 'object' ? r.recommendation_content : {};
+    const lift = finiteOrNull(r.opportunity_score_lift ?? content.opportunity_score_lift);
+    return {
+      type: typeof r.type === 'string' ? r.type : 'UNKNOWN',
+      object_ids: Array.isArray(r.object_ids) ? r.object_ids.map((id: unknown) => String(id)) : [],
+      opportunity_score_lift: lift,
+      ...(content.lift_estimate !== undefined && content.lift_estimate !== null ? { lift_estimate: String(content.lift_estimate) } : {}),
+      ...(typeof content.body === 'string' && content.body ? { body: content.body } : {}),
+      ...(typeof r.url === 'string' && r.url ? { url: r.url } : {}),
+    };
+  });
+  const recommendations = all.slice(0, limit);
+  const groupedScore = data.find((row) => row && typeof row === 'object' && row.opportunity_score !== undefined)?.opportunity_score;
+  const score = finiteOrNull(account?.opportunity_score ?? groupedScore);
+  const truncated = all.length > limit || Boolean(edge?.paging?.next);
+  return {
+    account_id: accountId,
+    opportunity_score: score,
+    recommendations,
+    summary: { returned: recommendations.length },
+    ...(score === null ? { note: 'Meta returned no opportunity score for this ad account (it is not available on every account).' } : {}),
+    ...(truncated ? { truncated: true, truncated_note: `Only the first ${recommendations.length} recommendations are returned; Meta has more.` } : {}),
+  };
+}
+
+export type MetaHealthEdge = '' | 'adsets' | 'recommendations';
+
 export interface MetaHealthDeps {
   /** GET act_<accountId> (path '') or an act_<accountId>/<edge>, ownership-scoped by the account node. */
-  readAccountGraph: (userId: string, accountId: string, edge: '' | 'adsets', params: Record<string, string>) => Promise<any>;
+  readAccountGraph: (userId: string, accountId: string, edge: MetaHealthEdge, params: Record<string, string>) => Promise<any>;
 }
 
 const defaultDeps: MetaHealthDeps = {
@@ -304,13 +394,20 @@ export async function runMetaHealthTool(
   deps: MetaHealthDeps = defaultDeps,
 ) {
   // Graph errors are re-thrown as a refusal with Meta's own message only (never the request).
-  const read = async (edge: '' | 'adsets', params: Record<string, string>) => {
+  const read = async (edge: MetaHealthEdge, params: Record<string, string>) => {
     try {
       return await deps.readAccountGraph(userId, accountId, edge, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read ${edge ? 'ad sets' : 'the ad account'} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      const what = edge === 'adsets' ? 'ad sets' : edge === 'recommendations' ? 'recommendations' : 'the ad account';
+      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
     }
   };
+  if (name === 'ads_get_opportunity_score') {
+    const limit = parseOpportunityScoreArgs(args);
+    const account = await read('', { fields: OPPORTUNITY_SCORE_FIELDS });
+    const edge = await read('recommendations', {});
+    return summarizeOpportunityScore(accountId, account, edge, limit);
+  }
   if (name === 'meta_account_health') {
     return summarizeAccountHealth(await read('', { fields: ACCOUNT_FIELDS }));
   }

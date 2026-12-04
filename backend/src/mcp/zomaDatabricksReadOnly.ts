@@ -16,8 +16,10 @@
  *   - the legacy call_meta_marketing_api (still callable, no longer listed) with a read action
  *     (LIST, GET, PREVIEW, SEARCH, GET_MATCH_QUALITY) and no confirm / preview_token.
  * Everything else, including tools added later, is refused and hidden from tools/list.
+ * Tools that cannot work for any customer (ZOMA_UNAVAILABLE_TOOLS, zomaUnavailableTools.ts) are left off every list.
  */
 import { READ_ONLY_TOOLKIT_TOOLS } from './toolkitToolAnnotations';
+import { ZOMA_UNAVAILABLE_TOOLS } from './zomaUnavailableTools';
 
 /** Hosts Databricks serves workspaces from (AWS, Azure, GCP). Matched as a dot-boundary suffix. */
 const DATABRICKS_HOST_SUFFIXES = [
@@ -62,9 +64,11 @@ export const DATABRICKS_READ_ONLY_MESSAGE =
   'Reads work here. To make changes, connect Zoma directly from Claude, ChatGPT, Codex or Cursor (https://api.agentweb.pro/api/meta-toolkit/skill.md).';
 
 /**
- * The tools a Databricks-origin caller sees: allowed tools only. Meta and Google reads are their own
- * read-only tools (meta_ads_read, google_ads_read — ENG-3193), so nothing needs narrowing here.
+ * The tools a Databricks-origin caller sees: allowed tools that can work today. Meta and Google reads are
+ * their own read-only tools (meta_ads_read, google_ads_read — ENG-3193), so nothing needs narrowing here.
  */
 export function databricksToolView<T extends { name: string }>(tools: T[]): T[] {
-  return tools.filter((tool) => READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name));
+  return tools.filter(
+    (tool) => (READ_ONLY_TOOLKIT_TOOLS.has(tool.name) || DATABRICKS_EXTRA_ALLOWED.has(tool.name)) && !ZOMA_UNAVAILABLE_TOOLS.has(tool.name),
+  );
 }

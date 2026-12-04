@@ -8,12 +8,13 @@ import { DRAIN_CEILING_MS } from './utils/shutdownConstants';
 import { agentModeService } from './services/agentModeService';
 import { generateMarketingResponseWorkerService } from './services/generateMarketingResponseWorkerService';
 import dotenv from 'dotenv';
-import { getJwtSecret, assertJwtSecretAtBoot } from './config/jwt';
+import { assertJwtSecretAtBoot } from './config/jwt';
 import { logServiceSecretResolutionAtBoot } from './middleware/serviceAuth';
 import bcrypt from 'bcryptjs';
 import http from 'http';
 import { Server, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
+import { verifyLoginToken } from './utils/loginToken';
+import { delegateTokenStillStands } from './middleware/auth';
 import { chatbotDb } from './services/chatbotService';
 import { userDb } from './services/db';
 import { registerIo } from './services/sessionSockets';
@@ -22,7 +23,7 @@ import {
   sendAudioChunk,
   sendAudioStreamEnd,
   sendTextTurn,
-  closeLiveSession,
+  closeLiveSessionsOfSocket,
   hasLiveSession,
   drainLiveVoiceToolExecutions,
 } from './services/liveVoiceService';
@@ -32,6 +33,7 @@ import {
   registerLiveStartHandler,
   authenticateConversableSocket,
 } from './services/liveVoiceSocket';
+import { confirmDelegateVoiceEvent, watchDelegateSocket } from './services/delegateSocketGuard';
 import {
   ONBOARDING_TELEMETRY_EVENTS,
   recordOnboardingEvent,
@@ -123,7 +125,7 @@ io.use(async (socket, next) => {
 
   if (token) {
     try {
-      const decoded = jwt.verify(token, getJwtSecret()) as {
+      const decoded = verifyLoginToken<{
         userId?: string;
         email?: string;
         sv?: number;
@@ -131,7 +133,7 @@ io.use(async (socket, next) => {
         delegateAccess?: unknown;
         _svc?: boolean;
         isAdmin?: boolean;
-      };
+      }>(token);
 
       // Sandbox principals stream Emma over this socket like any customer, on the
       // same policy check as the HTTP layer; the primary record is read by email
@@ -139,14 +141,20 @@ io.use(async (socket, next) => {
       const evaluationDecision = await evaluationSocketDecision(decoded, requireActiveEvaluation,
         async claims => (typeof claims.email === 'string' ? userDb.getUserByEmailConsistent(claims.email) : null));
       if (evaluationDecision === 'deny') return next(new Error('Authentication error'));
+
+      // A delegate token gets the same account checks as over HTTP, a sandbox one included: the policy above does not read its delegator.
+      if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
+        return next(new Error('Authentication error'));
+      }
+
       if (evaluationDecision === 'allow') {
         socket.data.user = decoded;
         return next();
       }
 
       // Enforce session versioning for normal user tokens so a password change
-      // disconnects other devices' sockets too. Delegate/service tokens are
-      // exempt (same policy as the HTTP auth middleware).
+      // disconnects other devices' sockets too. Delegate tokens are checked
+      // above; service tokens are exempt (same policy as the HTTP auth middleware).
       //
       // Use `<` (token behind server), NOT `!==`: getUserById reads an
       // eventually-consistent GSI, so a freshly-issued token (higher `sv`) must
@@ -180,11 +188,14 @@ io.use(async (socket, next) => {
 io.on('connection', (socket: Socket) => {
   console.log('Client connected:', socket.id);
 
+  // ENG-2840: a delegate socket is re-checked for as long as it stays open.
+  watchDelegateSocket(socket);
+
   // Auto-join user-specific room for targeted broadcasts
   try {
     const token = socket.handshake.auth.token;
     if (token) {
-      const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
+      const decoded = verifyLoginToken(token);
       if (decoded.userId) {
         socket.join(`user:${decoded.userId}`);
       }
@@ -200,11 +211,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('disconnect', (reason: string) => {
     console.log('Client disconnected:', socket.id, 'Reason:', reason);
     // Clean up any live voice sessions owned by this socket
-    socket.data.liveSessions?.forEach((sessionId: string) => {
-      if (hasLiveSession(sessionId)) {
-        closeLiveSession(sessionId, socket.id);
-      }
-    });
+    closeLiveSessionsOfSocket(socket.id);
   });
 
   // ---------------------------------------------------------------------------
@@ -235,6 +242,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('live:text', async ({ sessionId, text }: { sessionId: string; text: string }) => {
     try {
       console.log(`[liveVoice] live:text received for session ${sessionId}, hasSession=${hasLiveSession(sessionId)}`);
+      if (!(await confirmDelegateVoiceEvent(socket, sessionId))) return;
       await sendTextTurn(sessionId, text, socket.id);
     } catch (err: any) {
       console.error(`[liveVoice] live:text error for session ${sessionId}:`, err?.message);
