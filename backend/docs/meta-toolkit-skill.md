@@ -1,4 +1,4 @@
-# Zoma — Meta ads tools for your agent (AgentWeb)
+# Zoma — Meta ads tools for your agent
 
 Zoma lets your agent read and change Meta ads safely. Route Meta ad work through these tools; do not call the Marketing API directly.
 
@@ -9,7 +9,7 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 1. `curl -s -X POST https://api.agentweb.pro/api/zoma/setup`
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
-   Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) with AgentWeb and approve.
+   Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
    `curl -s -X POST https://api.agentweb.pro/api/zoma/setup/poll -H 'Content-Type: application/json' -d '{"device_code":"<device_code>"}'`
    - `authorization_pending` (with `next_step: sign_in`): the user has not approved yet; keep polling.
@@ -28,7 +28,7 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 To revoke a token: `curl -s -X POST https://api.agentweb.pro/api/zoma/token/revoke -H "Authorization: Bearer <access_token>"`.
 
 Alternative (no token): `claude mcp add --transport http zoma https://api.agentweb.pro/api/meta-toolkit/mcp` or
-`codex mcp add zoma --url https://api.agentweb.pro/api/meta-toolkit/mcp`; the first connection opens the AgentWeb login in the browser.
+`codex mcp add zoma --url https://api.agentweb.pro/api/meta-toolkit/mcp`; the first connection opens the Zoma login in the browser.
 
 ## Setup status (each step is verified by a tool — never assume)
 1. Call `zoma_status`. The first time, it returns "Hey, welcome to Zoma." and one question: "How familiar are you with ads?". Say the welcome, ask the question, and call `zoma_status` again with `ads_experience` set to the answer (`runs_ads`, `new_to_ads` or `not_interested`).
@@ -93,7 +93,7 @@ Rules:
 - CAMPAIGN CREATE needs an explicit `objective` (e.g. OUTCOME_LEADS, OUTCOME_SALES); it cannot be changed later, so ask the user.
 - Budgets are in MAJOR units of the ad account currency (50 = $50.00; for TWD/JPY, 500 = NT$500 / ¥500). The preview echoes the converted amount — read it back to the user.
 - A write is done only when the result says `verification: CONFIRMED`. `UNCONFIRMED` or `MISMATCH` is not success: tell the user and check the entity before retrying.
-- If a write is refused for a missing payment method or Meta connection, call `zoma_status` and relay its link.
+- If a write is refused for the Zoma plan, relay the refusal and its link exactly as given (it states the price). If it is refused for the Meta connection, call `zoma_status` and relay its link.
 
 ### Archive, delete, copy
 Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and approval flow as above.
@@ -153,4 +153,4 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 
 <!-- zoma-x:end -->
 ## Usage
-Call `zoma_usage` when the user asks what they have used this month. Billing is not enabled yet; usage is only recorded.
+Call `zoma_usage` when the user asks what they have used this month. Making ads live needs the Zoma plan: `zoma_status` shows a "Zoma plan" line, with a link when one is needed. Reads, drafts and paused creates are free until the plan starts; after that every successful call counts, reads included.
