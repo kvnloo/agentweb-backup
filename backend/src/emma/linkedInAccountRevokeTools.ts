@@ -13,6 +13,7 @@ import { emmaToolRegistry } from './registry';
 import { scheduleDb } from '../services/db';
 import { getAccountsByUserId, deleteAccountById } from '../services/connectedAccountsDb';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import { planUnipileDisconnect } from '../services/unipileAccountOwnership';
 
 const PLATFORM = 'unipile';
 const ACTION_TYPE = 'social_engagement_action';
@@ -28,13 +29,13 @@ async function linkedInAccounts(userId: string) {
   return accounts.filter((a: any) => a?.platform === PLATFORM);
 }
 
-/** Pending engagement actions (active, not yet run) where this account engages or owns the post. */
-async function queuedActionsFor(userId: string, accountId: string): Promise<any[]> {
+/** Pending engagement actions (active, not yet run) where one of these ids engages or owns the post. */
+async function queuedActionsFor(userId: string, accountIds: string[]): Promise<any[]> {
   const schedules = (await scheduleDb.getSchedulesByUserId(userId)) || [];
   return schedules.filter((s: any) => {
     if (s?.type !== ACTION_TYPE || s?.status !== 'active') return false;
     const v = s.variableValues || {};
-    return v.engagingAccountId === accountId || v.ownerAccountId === accountId;
+    return accountIds.includes(v.engagingAccountId) || accountIds.includes(v.ownerAccountId);
   });
 }
 
@@ -78,7 +79,7 @@ emmaToolRegistry.register({
     if (!accounts.some((a: any) => a.account_id === args.account_id)) {
       return { accounts: listed, error: `No LinkedIn Outreach account ${args.account_id} is connected to this user.` };
     }
-    const queued = await queuedActionsFor(userId, args.account_id);
+    const queued = await queuedActionsFor(userId, planUnipileDisconnect(accounts, args.account_id).retiredIds);
     return { accounts: listed, accountId: args.account_id, queuedActions: queued.map(summarizeAction) };
   },
 });
@@ -115,8 +116,12 @@ emmaToolRegistry.register({
     const guard = await canCallerDisconnectAccount(userId, PLATFORM, accountId);
     if (!guard.allowed) return { revoked: false, error: guard.error };
 
+    // ENG-2840: a legacy row's stored id is not Unipile's, and one that a later row replaced
+    // revokes nothing at the provider.
+    const { providerAccountId, retiredIds } = planUnipileDisconnect(before, accountId);
+
     // Neutralize queued actions first so nothing fires between revoke and cleanup.
-    const queued = await queuedActionsFor(userId, accountId);
+    const queued = await queuedActionsFor(userId, retiredIds);
     const cancelled: string[] = [];
     const notCancelled: Array<{ scheduleId: string; error: string }> = [];
     for (const s of queued) {
@@ -128,17 +133,22 @@ emmaToolRegistry.register({
       }
     }
 
-    let providerRevoked = true;
+    let providerRevoked = false;
     let providerError: string | undefined;
-    try {
-      await linkedInOutreachService.deleteAccount(accountId);
-    } catch (err: any) {
-      providerRevoked = false;
-      providerError = err?.message || String(err);
+    if (providerAccountId) {
+      try {
+        await linkedInOutreachService.deleteAccount(providerAccountId);
+        providerRevoked = true;
+      } catch (err: any) {
+        providerError = err?.message || String(err);
+      }
     }
+    const providerKept = providerAccountId
+      ? undefined
+      : 'Another connection on this user still uses the same LinkedIn account, so it stays connected at the provider.';
     // Keep the local record when provider revocation fails so a retry can find it.
     let localError: string | undefined;
-    if (providerRevoked) {
+    if (!providerError) {
       try {
         await deleteAccountById(userId, PLATFORM as any, accountId);
       } catch (err: any) {
@@ -148,7 +158,7 @@ emmaToolRegistry.register({
 
     const after = await linkedInAccounts(userId);
     const stillConnected = after.some((a: any) => a.account_id === accountId);
-    const remaining = await queuedActionsFor(userId, accountId);
+    const remaining = await queuedActionsFor(userId, retiredIds);
     for (const s of remaining) {
       if (!notCancelled.some((n) => n.scheduleId === s.scheduleId)) {
         notCancelled.push({ scheduleId: s.scheduleId, error: 'still active after cancel' });
@@ -156,12 +166,13 @@ emmaToolRegistry.register({
     }
     console.log(
       `[Audit][ENG-1153] revoke_linkedin_account user=${userId} account=${accountId} ` +
-        `provider=${providerRevoked ? 'revoked' : 'failed'} cancelled=${cancelled.length} notCancelled=${notCancelled.length}`,
+        `provider=${providerRevoked ? 'revoked' : providerKept ? 'kept' : 'failed'} cancelled=${cancelled.length} notCancelled=${notCancelled.length}`,
     );
     return {
       revoked: providerRevoked && !stillConnected,
       accountId,
       providerRevoked,
+      ...(providerKept && { providerKept }),
       ...(providerError && { providerError }),
       ...(localError && { localError }),
       removedFromAgentWeb: !stillConnected,

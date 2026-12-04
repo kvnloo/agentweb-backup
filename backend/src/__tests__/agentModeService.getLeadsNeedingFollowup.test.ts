@@ -109,7 +109,10 @@ describe('AgentModeService.getLeadsNeedingFollowup', () => {
     service = new AgentModeService();
     (mockCrmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
     mockCrmDb.getLeadListById.mockResolvedValue(list as any);
-    mockUserDb.getUserById.mockResolvedValue({ userId, emailDomain } as any);
+    // ENG-2840: the list owner holds the account assigned to the list.
+    mockUserDb.getUserById.mockResolvedValue(
+      { userId, emailDomain, connected_accounts: [{ platform: 'unipile', account_id: linkedInAccountId, config: {} }] } as any,
+    );
     mockGetAllConnections.mockResolvedValue([]);
     mockGetEventsByDomain.mockResolvedValue([]);
     mockCrmDb.getLeadsByListId.mockResolvedValue({ items: [], lastEvaluatedKey: undefined } as any);
@@ -130,6 +133,7 @@ describe('AgentModeService.getLeadsNeedingFollowup', () => {
   });
 
   it('errors clearly when the list has no LinkedIn account assigned', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId, emailDomain } as any); // and the caller holds none
     mockCrmDb.getLeadListById.mockResolvedValue({ ...list, linkedInAccountId: null } as any);
     const result = await service.getLeadsNeedingFollowup(listId, userId, {});
     expect(result.success).toBe(false);
