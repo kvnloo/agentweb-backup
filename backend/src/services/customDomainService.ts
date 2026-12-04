@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from "uuid";
 import AWS from "aws-sdk";
 import axios from "axios";
 import { getVercelToken } from "../utils/secretsManager";
+import { urlPathSegment } from "../utils/urlPathSegment";
 
 const dynamodb = new AWS.DynamoDB.DocumentClient({
   region: process.env.AWS_REGION || "us-west-2",
@@ -689,12 +690,10 @@ export async function removePageSubdomainFromVercel(
   vercelProjectId: string,
   fullDomain: string
 ): Promise<void> {
+  const url = `${VERCEL_API_BASE}/v9/projects/${urlPathSegment(vercelProjectId)}/domains/${urlPathSegment(fullDomain)}`;
   const headers = await getVercelHeaders();
   try {
-    await axios.delete(
-      `${VERCEL_API_BASE}/v9/projects/${vercelProjectId}/domains/${fullDomain}`,
-      { headers }
-    );
+    await axios.delete(url, { headers });
   } catch (err: any) {
     if (err.response?.status !== 404) throw err;
   }
