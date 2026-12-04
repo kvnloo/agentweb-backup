@@ -561,6 +561,33 @@ describe('clickupService', () => {
       }
     });
 
+    it('follows the order index, not the position in the option list, and falls back to position without one', async () => {
+      const content = await read([
+        { name: 'Moved', type: 'drop_down', value: 0, type_config: { options: [{ id: 'x', name: 'Second', orderindex: 1 }, { id: 'y', name: 'First', orderindex: 0 }] } },
+        { name: 'Plain', type: 'drop_down', value: 1, type_config: { options: [{ id: 'x', name: 'Alpha' }, { id: 'y', name: 'Beta' }] } },
+      ]);
+      expect(content).toContain('- Moved: First');
+      expect(content).toContain('- Plain: Beta');
+    });
+
+    it('does not call a calculated field empty when ClickUp returns no value for it', async () => {
+      const content = await read([{ name: 'Score', type: 'formula' }, { name: 'Total', type: 'rollup' }]);
+      expect(content).toContain('- Score: (calculated by ClickUp; value not returned)');
+      expect(content).toContain('- Total: (calculated by ClickUp; value not returned)');
+      expect(content).not.toContain('(not set)');
+    });
+
+    it('handles a very long run of spaces at once and never cuts a character in half', async () => {
+      const started = Date.now();
+      const content = await read([
+        { name: 'Spaces', type: 'text', value: `a${' '.repeat(100_000)}b` },
+        { name: 'Emoji', type: 'text', value: `${'x'.repeat(1999)}\u{1F600}tail` },
+      ]);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(content).toContain('- Spaces: a');
+      expect(content).toContain(`- Emoji: ${'x'.repeat(1999)}… [truncated]`);
+    });
+
     it('adds no section to a task without custom fields', async () => {
       expect(await read([])).not.toContain('## Custom Fields');
     });
