@@ -11,6 +11,13 @@ import {
   CRM_SHARING_DISABLED_MESSAGE,
   getReadableOrgMemberIds,
 } from '../services/crmAccessControl';
+import {
+  findOwnUnipileAccount,
+  isSendRefusedOnLapsedList,
+  LIST_ACCOUNT_UNAVAILABLE,
+  resolveListLinkedInAccountId,
+} from '../services/unipileAccountOwnership';
+import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
 import { settingsService } from '../services/settingsService';
 import { resendService } from '../services/resendService';
 import { leadListAlertService } from '../services/leadListAlertService';
@@ -1613,17 +1620,15 @@ router.put('/lists/:listId', async (req: Request, res: Response) => {
         return res.status(400).json({ message: 'linkedInAccountId must be a string or null' });
       }
       if (linkedInAccountId) {
-        const { getAccountsByUserId } = await import('../services/connectedAccountsDb');
-        const accounts = await getAccountsByUserId(userId);
-        const ownedIds = accounts
-          .filter((a: any) => a.platform === 'unipile')
-          .map((a: any) => a.config?.unipile_account_id || a.account_id)
-          .filter(Boolean);
-        if (!ownedIds.includes(linkedInAccountId)) {
+        const own = await findOwnUnipileAccount(userId, linkedInAccountId);
+        if (!own) {
           return res.status(400).json({ message: 'linkedInAccountId must reference one of your connected LinkedIn accounts' });
         }
+        // ENG-2840: the portal names a legacy row by its stored id; sends need the provider's.
+        updates.linkedInAccountId = probeIdForAccount(own as any);
+      } else {
+        updates.linkedInAccountId = linkedInAccountId;
       }
-      updates.linkedInAccountId = linkedInAccountId;
     }
 
     if (icpsOnly !== undefined) {
@@ -2100,7 +2105,7 @@ router.get('/lists/:listId/leads', async (req: Request, res: Response) => {
       // Build a set of connected LinkedIn URLs if the filter is active
       let connectedLinkedInUrlSet: Set<string> | null = null;
       if (linkedInConnectedFilter) {
-        const accountId: string | null = (list as any).linkedInAccountId ?? null;
+        const accountId = await resolveListLinkedInAccountId(list as any);
         if (!accountId) {
           // No account assigned — filter returns nothing
           return res.json({ leads: [], page: validPage, limit: validLimit, totalPages: 0, hasMore: false, totalFilteredCount: 0 });
@@ -4772,7 +4777,7 @@ router.post('/lists/:listId/leads/:leadId/sync-linkedin-messages', async (req: R
     // live there); fall back to the user's OWN connected account. Do NOT fall back to
     // the site-wide shared pool — syncing must run from a LinkedIn sender the user
     // actually configured, otherwise it would read messages from an unrelated account.
-    const accountId = (list as any).linkedInAccountId || await linkedInOutreachService.resolveUserOwnedAccountId(userId);
+    const accountId = (await resolveListLinkedInAccountId(list as any)) || await linkedInOutreachService.resolveUserOwnedAccountId(userId);
     if (!accountId) {
       return res.status(400).json({ message: 'No LinkedIn account connected. Connect a LinkedIn account in Settings first.' });
     }
@@ -4849,9 +4854,13 @@ router.post('/lists/:listId/leads/:leadId/sync-linkedin-connection', async (req:
       return res.status(400).json({ message: 'Lead has no LinkedIn URL' });
     }
 
-    const accountId: string | null = (list as any).linkedInAccountId ?? null;
+    const accountId = await resolveListLinkedInAccountId(list as any);
     if (!accountId) {
-      return res.status(400).json({ message: 'No LinkedIn account assigned to this list' });
+      return res.status(400).json({
+        message: (list as any).linkedInAccountId
+          ? 'The LinkedIn account assigned to this list is no longer available. Assign another one in the list settings.'
+          : 'No LinkedIn account assigned to this list',
+      });
     }
 
     const { syncConnectionsForAccount } = await import('../cron/linkedInConnectionSyncCron');
@@ -4892,12 +4901,20 @@ router.post('/check-linkedin-connections', async (req: Request, res: Response) =
     let accountId: string | null = null;
     if (inboxListId) {
       const inboxList = await crmDb.getLeadListById(inboxListId);
-      accountId = (inboxList as any)?.linkedInAccountId ?? null;
+      // ENG-2840: only a list the caller can read may choose whose connections are reported.
+      if (inboxList && (await canAccessCrmList(userId, inboxList as any))) {
+        accountId = await resolveListLinkedInAccountId(inboxList as any);
+      }
     }
     if (!accountId) {
       const userLists = await crmDb.getLeadListsByUserId(userId);
+      // All of them are the caller's, so one answer per assigned account is enough.
+      const judged = new Set<string>();
       for (const l of userLists as any[]) {
-        if (l.linkedInAccountId) { accountId = l.linkedInAccountId; break; }
+        if (!l.linkedInAccountId || judged.has(l.linkedInAccountId)) continue;
+        judged.add(l.linkedInAccountId);
+        accountId = await resolveListLinkedInAccountId(l);
+        if (accountId) break;
       }
     }
     if (!accountId) return res.json({ connected: [], invited: [] });
@@ -4952,7 +4969,7 @@ router.post('/lists/:listId/check-linkedin-connections', async (req: Request, re
     // the caller's own connected account (same fallback POST /check-linkedin-connections
     // already uses for the cross-list Inbox view) so a list without one still shows real
     // connection/invite state instead of silently rendering as "not invited".
-    let accountId: string | null = (list as any).linkedInAccountId ?? null;
+    let accountId = await resolveListLinkedInAccountId(list as any);
     let accountSource: 'list' | 'user' | null = accountId ? 'list' : null;
     if (!accountId) {
       const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
@@ -5006,8 +5023,8 @@ router.get('/linkedin/sent-invitations', async (req: Request, res: Response) => 
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
     const requestedAccountId = typeof req.query.accountId === 'string' ? req.query.accountId : null;
 
-    // Only ever list invitations for an account this user actually owns (their own
-    // connected account, or an org-shared one) — never an arbitrary accountId string.
+    // Only ever list invitations for an account on this user's own record — never an
+    // arbitrary accountId string.
     const ownedAccountIds = await linkedInOutreachService.listUserOwnedUnipileAccountIds(userId);
     let accountId: string | null = requestedAccountId;
     if (accountId && !ownedAccountIds.includes(accountId)) {
@@ -5226,7 +5243,8 @@ router.get('/linkedin/daily-quota', async (req: Request, res: Response) => {
         remaining: messageCap > 0 ? Math.max(0, messageCap - messageUsed) : null,
         windowResetsAt: messageWindowExpired ? null : new Date(messageWindow!.windowStartedAt + DAY_MS).toISOString(),
       },
-      cooldown: peekWriteCooldown(accountId, now),
+      // Sends are paced under the stored id, which a legacy row's provider id differs from.
+      cooldown: peekWriteCooldown(resolvedAccount.storedAccountId || accountId, now),
     });
   } catch (error: any) {
     console.error('Error fetching LinkedIn daily quota:', error);
@@ -5309,11 +5327,17 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-2840: a message that names the list's lapsed account took it from the list.
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', accountId: requestedAccountId })) {
+      return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
+    }
+
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
-    // Use the caller-specified account (user's configured default) if provided, otherwise auto-resolve
+    // Use the caller-specified account (user's configured default) if provided, otherwise the user's OWN
+    // account. As for invitations, a message somebody types never borrows the site-wide shared pool.
     const accountId = (requestedAccountId && typeof requestedAccountId === 'string')
       ? requestedAccountId
-      : await linkedInOutreachService.resolveAccountId(userId);
+      : await linkedInOutreachService.resolveUserOwnedAccountId(userId);
     if (!accountId) {
       return res.status(400).json({ message: 'No LinkedIn account connected. Connect LinkedIn outreach in Settings first.' });
     }
@@ -5441,6 +5465,11 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
+    if (await isSendRefusedOnLapsedList(list as any, { kind: 'invite', accountId: requestedAccountId })) {
+      return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
+    }
+
     const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
     // Use the caller-specified account if provided, then the list-assigned account,
     // then the user's OWN connected account. Do NOT fall back to the site-wide shared
@@ -5448,7 +5477,7 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     // never silently from a shared account they never connected.
     const accountId = (requestedAccountId && typeof requestedAccountId === 'string')
       ? requestedAccountId
-      : ((list as any).linkedInAccountId || await linkedInOutreachService.resolveUserOwnedAccountId(userId));
+      : ((await resolveListLinkedInAccountId(list as any)) || await linkedInOutreachService.resolveUserOwnedAccountId(userId));
     if (!accountId) {
       return res.status(400).json({ message: 'No LinkedIn account connected. Connect LinkedIn outreach in Settings first.' });
     }
@@ -5632,7 +5661,7 @@ router.post('/lists/:listId/leads/:leadId/draft-invite-note', async (req: Reques
     const { accountId: requestedAccountId } = req.body || {};
     const inviteAccountId = (requestedAccountId && typeof requestedAccountId === 'string')
       ? requestedAccountId
-      : ((list as any).linkedInAccountId || await linkedInOutreachService.resolveUserOwnedAccountId(userId));
+      : ((await resolveListLinkedInAccountId(list as any).catch(() => null)) || await linkedInOutreachService.resolveUserOwnedAccountId(userId));
     const inviteCharLimit = inviteAccountId
       ? await linkedInOutreachService.getInviteCharLimitForAccount(userId, inviteAccountId)
       : 200;

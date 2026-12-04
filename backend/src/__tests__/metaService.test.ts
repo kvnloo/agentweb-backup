@@ -393,6 +393,14 @@ describe('MetaService', () => {
             expect(ids).toEqual(['page_9']);
         });
 
+        it('getExistingAdPageIds tells a failed lookup (undefined) apart from an account with no ads ([])', async () => {
+            const mockGetCreatives = jest.fn().mockRejectedValueOnce(new Error('rate limited')).mockResolvedValueOnce([]);
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({ getAdCreatives: mockGetCreatives }));
+
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toBeUndefined();
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toEqual([]);
+        });
+
         it('should create an ad creative', async () => {
             const mockCreativeData = { id: 'creative_new', name: 'New Creative' };
             const mockCreateCreative = jest.fn().mockResolvedValue({ _data: mockCreativeData });

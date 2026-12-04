@@ -2068,17 +2068,16 @@ export class MetaService {
 
   /**
    * Facebook Page IDs this account's existing ad creatives were built against,
-   * sampled from the most recent page of creatives. Best-effort: returns []
-   * on any failure rather than throwing, same discipline as `getPages`'
-   * granular-scopes fallback — a failed sample must read as "couldn't tell",
-   * never as "no existing ads".
+   * sampled from the most recent page of creatives. Best-effort: never throws.
+   * Returns undefined when the lookup fails ("unverified"), which callers must
+   * keep apart from [] (Meta answered, no creative names a Page).
    *
    * Lets a caller distinguish "this connection has zero accessible Pages"
    * from the subtler "it has Pages, but not the one this account's ads
    * actually run under" (ENG-2232) — a token can hold access to an unrelated
    * Page while the account's real ads keep failing.
    */
-  public async getExistingAdPageIds(adAccountId: string, accessToken: string): Promise<string[]> {
+  public async getExistingAdPageIds(adAccountId: string, accessToken: string): Promise<string[] | undefined> {
     try {
       // listAdCreatives adds the act_ prefix; stored ids sometimes already carry it (act_act_… in prod logs).
       const bareId = String(adAccountId).replace(/^act_/, '');
@@ -2091,7 +2090,7 @@ export class MetaService {
       return [...pageIds];
     } catch (error: any) {
       console.warn(`[MetaService] getExistingAdPageIds failed for account ${adAccountId}: ${error?.message || error}`);
-      return [];
+      return undefined;
     }
   }
 
