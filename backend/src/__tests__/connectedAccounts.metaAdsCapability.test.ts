@@ -39,6 +39,7 @@ import request from 'supertest';
 import express from 'express';
 import connectedAccountsRouter from '../routes/connectedAccounts';
 import * as connectedAccountsDb from '../services/connectedAccountsDb';
+import { getTokenStatus } from '../utils/tokenUtils';
 import { META_ADS_RECONSENT_MESSAGE } from '../utils/metaAdsScope';
 
 jest.mock('axios');
@@ -122,6 +123,77 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     expect(account.status).toBe('disconnected');
     expect(account.expiry_message).toMatch(/reconnect/i);
     expect(account.expiry_message).toMatch(/ads/i);
+  });
+
+  it('ENG-3241: an ad-account access refusal does not tell the owner that reconnecting fixes it', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ granted_scopes: [], ads_scope_revoked_at: '2026-08-14T20:13:02.400Z', ads_scope_tier: 'asset' }),
+    ]);
+
+    const account = await listAccounts();
+
+    // Still disconnected, so the row keeps its action (a login that has access can be connected).
+    expect(account.status).toBe('disconnected');
+    expect(account.expiry_message).toBe('Ad account access needed — ask an admin to add you in Meta Business Settings');
+    expect(account.capability_warning).toContain('Reconnecting will not fix this');
+    expect(account.ad_account_access_needed).toBe(true);
+  });
+
+  it('ENG-3241: an app-permission refusal still asks for a reconnect', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ granted_scopes: [], ads_scope_revoked_at: '2026-08-14T20:13:02.400Z', ads_scope_tier: 'oauth' }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
+  });
+
+  it('ENG-3241: declined permissions outrank a recorded asset tier', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({ ads_scope_tier: 'asset', declined_required_permissions: ['ads_read'] }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
+  });
+
+  it('ENG-3241: an expired token on an asset-tier refusal still says to reconnect', async () => {
+    (getTokenStatus as jest.Mock).mockImplementationOnce(jest.requireActual('../utils/tokenUtils').getTokenStatus);
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({
+        granted_scopes: [],
+        ads_scope_revoked_at: '2026-08-14T20:13:02.400Z',
+        ads_scope_tier: 'asset',
+        token_expires_at: Date.now() - 1000,
+      }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.status).toBe('disconnected');
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
+  });
+
+  it('ENG-3241: a failed permissions check outranks a recorded asset tier', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({
+        granted_scopes: [],
+        ads_scope_revoked_at: '2026-08-14T20:13:02.400Z',
+        ads_scope_tier: 'asset',
+        meta_oauth_health_error: 'permissions unavailable',
+      }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account.capability_warning).toContain('permissions unavailable');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
   });
 
   it('carries the actionable reason so the UI can explain what to approve', async () => {

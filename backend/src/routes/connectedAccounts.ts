@@ -7,7 +7,7 @@ import { refreshCalendlyAccessToken } from './calendlyAuth';
 import { registerProcessor, updateJobPayload } from '../services/asyncJobQueue';
 import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCalendlyWebhookCleanup, getOrphanedCalendlyWebhook, recordOrphanedCalendlyWebhook } from '../services/calendlyWebhookCleanupQueue';
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
-import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+import { describeMetaAdsCapability, META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { findOwnUnipileAccount, planUnipileDisconnect } from '../services/unipileAccountOwnership';
 import { FathomApiService } from '../services/fathomApiService';
@@ -310,6 +310,7 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
     const accountsWithStatus = accounts.map(acc => {
       let status: string;
       let expiryMessage: string;
+      let adAccountAccessNeeded = false;
 
       // Meta ad accounts only, and only when we can prove the answer — the same
       // annotation the agent's list_connected_accounts tool reports, so the model
@@ -361,7 +362,15 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // multi-day zero-data reporting outage go unnoticed (ENG-1158) — surface it
         // as needing reconnection so the row shows the Reconnect action.
         status = 'disconnected';
-        expiryMessage = 'Reconnect required — Meta Ads permission not granted';
+        // ENG-3241: when the ad account itself refuses this person, reconnecting the
+        // same login changes nothing, so the row must not tell them it will. Keyed on
+        // the warning so the label can never disagree with the reason shown with it.
+        // An expired token does need a reconnect, whatever else is also wrong.
+        adAccountAccessNeeded = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE &&
+          getTokenStatus(acc.config.token_expires_at) !== 'expired';
+        expiryMessage = adAccountAccessNeeded
+          ? 'Ad account access needed — ask an admin to add you in Meta Business Settings'
+          : 'Reconnect required — Meta Ads permission not granted';
       } else if (
         adsCapability.can_create_ads === false &&
         ((acc.config as any).refresh_token || getTokenStatus(acc.config.token_expires_at) !== 'expired')
@@ -414,6 +423,9 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // data, plus the actionable reason when it cannot. Absent entirely for
         // every other account, and for Meta records whose grant we cannot prove.
         ...adsCapability,
+        // ENG-3241: present only on a row labelled "Ad account access needed", so the
+        // portal can word its badge and hints to match without comparing sentences.
+        ...(adAccountAccessNeeded ? { ad_account_access_needed: true } : {}),
         /*
          * Google Ads only (ENG-1362). Whether this account can spend real money.
          *
