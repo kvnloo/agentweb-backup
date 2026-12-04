@@ -548,13 +548,14 @@ describe('clickupService', () => {
         { name: 'Owner', type: 'users', value: [{ id: 1, username: 'alice' }] },
         { name: 'Deck', type: 'attachment', value: [{ title: 'deck.pdf', url: 'https://att.url/deck.pdf' }] },
         { name: 'Done', type: 'manual_progress', value: { percent_complete: 40 } },
+        { name: 'Scale unknown', type: 'manual_progress', value: { current: '100', percent_completed: 1 } },
         { name: 'Multi', type: 'text', value: 'line one\nline two' },
         { name: 'Odd', type: 'something_new', value: { a: 1 } },
         { name: 'Gone', type: 'drop_down', value: 9, type_config: { options } },
       ]);
       for (const line of [
         `- Deadline: ${new Date(1812240000000).toISOString()}`, '- Fee: 2500 USD', '- Venue: Denver, CO, USA', '- Owner: alice',
-        '- Deck: deck.pdf (https://att.url/deck.pdf)', '- Done: 40%', '- Multi: line one line two', '- Odd: {"a":1}',
+        '- Deck: deck.pdf (https://att.url/deck.pdf)', '- Done: 40%', '- Scale unknown: {"current":"100","percent_completed":1}', '- Multi: line one line two', '- Odd: {"a":1}',
         '- Gone: unrecognised option 9',
       ]) {
         expect(content).toContain(line);
