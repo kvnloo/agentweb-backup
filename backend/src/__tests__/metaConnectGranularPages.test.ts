@@ -38,6 +38,7 @@ jest.mock('axios', () => ({ get: jest.fn(async () => ({ data: { access_token: 't
 import { finalizeMetaOAuth, connectMetaAdAccounts } from '../services/metaOAuthFinalize';
 import { metaService } from '../services/metaService';
 import { describeMetaAdsCapability, getAccessiblePageIds } from '../utils/metaAdsScope';
+import { assertMetaPageAccessForCreate } from '../mcp/metaToolkitWrites';
 
 const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
 
@@ -223,12 +224,24 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
             expect(res.accountsMissingPages).toEqual(['TeroAI']);
         });
 
+        it('no Page readable -> the carried-over list keeps its count, so a named Page still reaches Meta (ENG-3237)', async () => {
+            existing = { config: { ...blocked().config, accessible_page_ids: ['1499619153225877'], meta_page_count: 1, meta_pages_incomplete: true } };
+            fetchSpy = graph({ targetIds: ['222'], readable: [] });
+            const { acc } = await connect();
+            expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
+            expect(acc.config.meta_page_count).toBe(1);
+            await expect(assertMetaPageAccessForCreate(
+                [{ ...acc, account_id: '1', config: { ...acc.config, ad_account_id: '1' } } as any], '1', { pageId: '357155994139096' },
+            )).resolves.toBeUndefined();
+        });
+
         it('confirmed zero Pages -> drops the stored Page ID, the plain "no Page" blocker applies', async () => {
             existing = blocked();
             fetchSpy = graph({ targetIds: [], readable: [] });
             const { acc } = await connect();
             expect(acc.config.has_meta_pages).toBe(false);
             expect(acc.config.existing_ads_page_id).toBeUndefined();
+            expect(acc.config.meta_page_count).toBe(0);
         });
 
         it('stored Page readable -> lifts the block', async () => {

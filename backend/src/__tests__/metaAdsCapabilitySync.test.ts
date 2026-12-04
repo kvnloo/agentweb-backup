@@ -910,6 +910,27 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       expect(describeMetaAdsCapability({ ...account, config: db.saved }).can_create_ads).not.toBe(false);
     });
 
+    it('writes no Page answer when a reconnect replaced the token during the lookup (ENG-3237)', async () => {
+      const account = metaAccount({ granted_scopes: ['ads_read'], has_meta_pages: true, accessible_page_ids: ['1499619153225877'] });
+      const reconnected = {
+        ...account.config,
+        access_token: 'EAA-reconnected',
+        has_meta_pages: false,
+        existing_ads_page_id: '357155994139096',
+      };
+      const db = reconnectDuringLookup(reconnected);
+      const log = jest.spyOn(console, 'log');
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(db.saved).toEqual(reconnected);
+      expect(account.config.has_meta_pages).toBe(true);
+      expect(account.config.page_access_probed_at).toBeUndefined();
+      expect(account.config.meta_pages_incomplete).toBeUndefined();
+      expect(log).not.toHaveBeenCalledWith(expect.stringMatching(/\[MetaAdsCapabilitySync\] Page access (confirmed|missing)/));
+      log.mockRestore();
+    });
+
     it('sweep reads all 51 granted Pages (no connect-only cap) and recovers a stale zero record', async () => {
       const ids = Array.from({ length: 51 }, (_, n) => String(1000 + n));
       mockGetPageAccess.mockResolvedValueOnce({ pageIds: ids });
