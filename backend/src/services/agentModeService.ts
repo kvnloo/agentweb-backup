@@ -2825,7 +2825,8 @@ export class AgentModeService {
       // to that instead of hard-failing to the generic fallback — this asks
       // for no additional spend, it just stops over-asking against what's
       // already there.
-      adjustParamsForRetry: (error, retryParams) => {
+      // A single-send caller gets no second attempt, so it gets no "retrying" correction either.
+      adjustParamsForRetry: singleAttempt ? undefined : (error, retryParams) => {
         const affordableTokens = extractAffordableTokens(error);
         if (affordableTokens === null) return false;
         // A key with truly zero balance left would still get rejected at
@@ -4650,7 +4651,7 @@ export class AgentModeService {
             truncatedByTimeBudget
             && !plainSynthesisTried
             && !turnHadUsableText
-            && !(requireWorkPlanDisposition && workPlanTurnBefore.hasWorkPlan)
+            && !(requireWorkPlanDisposition && workPlanTurnBefore.pendingStepCount !== undefined)
             && !isCancelled?.()
             && !sessionLimit?.reached()
             && plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun)
