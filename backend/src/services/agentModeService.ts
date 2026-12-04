@@ -75,6 +75,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
+import { toPlainSynthesisMessages, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -4505,7 +4506,7 @@ export class AgentModeService {
         // non-empty for the rest of the run. So it cannot answer "did the turn we are
         // about to terminate on actually answer?", and gating the ENG-1054 remedies on
         // it would silently disarm both. They gate on this per-turn flag instead.
-        const turnHadUsableText = responseContent.trim().length > 0;
+        let turnHadUsableText = responseContent.trim().length > 0;
 
         // Update content with LLM's response
         if (responseContent) {
@@ -4554,8 +4555,8 @@ export class AgentModeService {
         (messages as any[]).push(responseMessage);
 
         // Check stop reason to determine next action
-        const finishReason = response.choices[0]?.finish_reason;
-        const stopReason = response.choices[0]?.stop_reason;
+        let finishReason = response.choices[0]?.finish_reason;
+        let stopReason = response.choices[0]?.stop_reason;
 
         // Provider-agnostic truncated-tool-call guard (ENG-403).
         // When a turn is cut off by the output-token limit mid-tool-call, the
@@ -4633,6 +4634,83 @@ export class AgentModeService {
           }
 
           delete responseMessage.tool_calls;
+
+          // ENG-3229: the model called a tool anyway and wrote nothing, so the user would get the canned
+          // time limit message with all the gathered work unused. Ask once more over a plain-text history
+          // with no tools (see core/plainSynthesis for why nothing lighter works), if a call still fits.
+          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854).
+          const plainBudgetMs = turnHardCapMs === undefined
+            ? undefined
+            : turnHardCapMs - Date.now() - PLAIN_SYNTHESIS_MARGIN_MS;
+          if (
+            truncatedByTimeBudget
+            && !turnHadUsableText
+            && !isCancelled?.()
+            && !sessionLimit?.reached()
+            && (plainBudgetMs === undefined || plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun))
+          ) {
+            const plainStart = Date.now();
+            try {
+              const plain: any = await this.callLLM(llmModel, toPlainSynthesisMessages(trimmedMessages), {
+                max_completion_tokens: AGENT_MODE_MAX_OUTPUT_TOKENS,
+                temperature: 0.1,
+                usageContext: { userId, billingUserId, sessionId, feature: meteringFeature('agent_task', currentSession?.sessionType, extractScheduleId(currentSession?.pageIdentifier)) },
+                humanPaced: humanPacedTurn,
+                taskClass: chatTaskClass,
+                customerRoutable: true,
+                timeoutMs: plainBudgetMs,
+              });
+              iterationTimings.push({ iteration, llmDurationMs: Date.now() - plainStart, toolNames: [] });
+
+              const usage = plain?.usage;
+              if (usage) {
+                const tokens = normalizeCallUsageTokens(usage, 'openrouter');
+                const costUsd = shadowTurnCostUsd(usage, this.estimateCost(
+                  llmModel, tokens.inputTokens, tokens.outputTokens, tokens.cacheReadTokens, tokens.cacheWriteTokens, usage.cache_creation_by_ttl,
+                ));
+                if (sessionLimit) await sessionLimit.recordTurn(costUsd);
+                recordSessionBreakerShadowTurn({ sessionId, userId, billingUserId, isScheduled: isScheduledSession, costUsd: () => costUsd });
+                // The message carries both calls, so the chat's totals include this one.
+                const before: any = responseMessage.usage ?? {};
+                responseMessage.usage = {
+                  ...before,
+                  prompt_tokens: (before.prompt_tokens || 0) + (usage.prompt_tokens || 0),
+                  completion_tokens: (before.completion_tokens || 0) + (usage.completion_tokens || 0),
+                  total_tokens: (before.total_tokens || 0) + (usage.total_tokens || 0),
+                  cache_read_input_tokens: (before.cache_read_input_tokens || 0) + (usage.cache_read_input_tokens || 0),
+                  cache_creation_input_tokens: (before.cache_creation_input_tokens || 0) + (usage.cache_creation_input_tokens || 0),
+                  estimated_cost: (before.estimated_cost || 0) + this.estimateCost(
+                    llmModel,
+                    usage.prompt_tokens || 0,
+                    usage.completion_tokens || 0,
+                    usage.cache_read_input_tokens || 0,
+                    usage.cache_creation_input_tokens || 0,
+                    usage.cache_creation_by_ttl,
+                  ),
+                };
+              }
+
+              const plainContent = plain?.choices?.[0]?.message?.content;
+              const plainText = typeof plainContent === 'string'
+                ? plainContent
+                : Array.isArray(plainContent) ? plainContent.map((item: any) => item?.text || '').filter(Boolean).join('\n') : '';
+              if (plainText.trim() && !(synthesisResidueGuardEnabled && isUnusableSynthesis(plainText))) {
+                responseMessage.content = plainText;
+                content = plainText;
+                turnHadUsableText = true;
+                finishReason = plain.choices[0].finish_reason;
+                stopReason = plain.choices[0].stop_reason;
+                console.warn(`AgentMode: Plain-text wrap-up delivered the answer in session ${sessionId}`);
+              } else {
+                console.warn(`AgentMode: Plain-text wrap-up returned no usable text in session ${sessionId}`);
+              }
+            } catch (plainError) {
+              console.warn(
+                `AgentMode: Plain-text wrap-up failed in session ${sessionId}:`,
+                plainError instanceof Error ? plainError.message : plainError,
+              );
+            }
+          }
         }
 
         if (!responseMessage.tool_calls || responseMessage.tool_calls.length === 0) {
