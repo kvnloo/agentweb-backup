@@ -305,6 +305,7 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
     const accountsWithStatus = accounts.map(acc => {
       let status: string;
       let expiryMessage: string;
+      let adAccountAccessNeeded = false;
 
       // Meta ad accounts only, and only when we can prove the answer — the same
       // annotation the agent's list_connected_accounts tool reports, so the model
@@ -360,8 +361,9 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // same login changes nothing, so the row must not tell them it will. Keyed on
         // the warning so the label can never disagree with the reason shown with it.
         // An expired token does need a reconnect, whatever else is also wrong.
-        expiryMessage = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE &&
-          getTokenStatus(acc.config.token_expires_at) !== 'expired'
+        adAccountAccessNeeded = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE &&
+          getTokenStatus(acc.config.token_expires_at) !== 'expired';
+        expiryMessage = adAccountAccessNeeded
           ? 'Ad account access needed — ask an admin to add you in Meta Business Settings'
           : 'Reconnect required — Meta Ads permission not granted';
       } else if (
@@ -416,6 +418,9 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // data, plus the actionable reason when it cannot. Absent entirely for
         // every other account, and for Meta records whose grant we cannot prove.
         ...adsCapability,
+        // ENG-3241: present only on a row labelled "Ad account access needed", so the
+        // portal can word its badge and hints to match without comparing sentences.
+        ...(adAccountAccessNeeded ? { ad_account_access_needed: true } : {}),
         /*
          * Google Ads only (ENG-1362). Whether this account can spend real money.
          *
