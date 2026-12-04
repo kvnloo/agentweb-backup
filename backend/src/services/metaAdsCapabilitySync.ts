@@ -121,36 +121,38 @@ export const syncMetaAdsCapability = async (
       const newPageCount = newAccessiblePageIds.length;
       let newHasPages = newPageCount > 0;
       let newExistingAdsPageId: string | undefined;
+      let adPagesLookupFailed = false;
       // Skipped on an incomplete list: the unreadable Page could be the one the
       // existing ads use, so a miss would be a false wrong-Page verdict.
       if (newHasPages && !newIncomplete) {
         // ENG-2232: "has at least one Page" isn't the same as "has the Page
         // this account's own ads actually run under" — an account can hold
         // access to some unrelated Page while its real ads keep failing.
-        // `getExistingAdPageIds` is itself best-effort (never throws, returns
-        // [] on failure), so this only ever tightens newHasPages, never
-        // loosens it.
+        // `getExistingAdPageIds` never throws and returns undefined on failure,
+        // which leaves a recorded wrong-Page verdict unverified (see below).
         const existingPageIds = await metaService.getExistingAdPageIds(
           config.ad_account_id || account.account_id,
           config.access_token
         );
+        adPagesLookupFailed = existingPageIds === undefined;
         const accessiblePageIds = new Set(newAccessiblePageIds);
-        const uncovered = existingPageIds.filter(id => !accessiblePageIds.has(id));
+        const uncovered = existingPageIds?.filter(id => !accessiblePageIds.has(id)) ?? [];
         // Only a verdict when EVERY Page this account's existing ads use is
         // uncovered — a multi-Page account with partial coverage still has a
         // valid Page to build new campaigns under.
-        if (existingPageIds.length > 0 && uncovered.length === existingPageIds.length) {
+        if (uncovered.length > 0 && uncovered.length === existingPageIds?.length) {
           newHasPages = false;
-          newExistingAdsPageId = existingPageIds[0];
+          newExistingAdsPageId = uncovered[0];
         }
       }
-      // Incomplete list: an unreadable Page could be any of the granted ones,
-      // so it can't overturn a recorded wrong-Page verdict. Keep the recorded
-      // verdict unless its existing-ads Page is among the readable IDs. Takes the
+      // An incomplete list (an unreadable Page could be any of the granted ones)
+      // or a failed ad-Page lookup can't overturn a recorded wrong-Page verdict.
+      // Keep it unless its existing-ads Page is among the readable IDs. Takes the
       // config to judge against: the write below must use its own fresh read.
       const verdictAgainst = (cfg: Record<string, any>) => {
         const stored = typeof cfg.existing_ads_page_id === 'string' ? cfg.existing_ads_page_id : undefined;
-        if (newIncomplete && cfg.has_meta_pages === false && stored && !newAccessiblePageIds.includes(stored)) {
+        const unverified = newIncomplete || adPagesLookupFailed;
+        if (unverified && cfg.has_meta_pages === false && stored && !newAccessiblePageIds.includes(stored)) {
           return { hasPages: false, existingAdsPageId: stored };
         }
         return { hasPages: newHasPages, existingAdsPageId: newExistingAdsPageId };

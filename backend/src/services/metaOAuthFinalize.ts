@@ -347,35 +347,38 @@ export async function connectMetaAdAccounts(params: {
         // ENG-2232: "this login can see at least one Page" isn't the same as
         // "this specific ad account's existing ads run under one of them" —
         // cross-check against what the account's own creatives actually use.
-        // `getExistingAdPageIds` is itself best-effort (never throws, returns
-        // [] on failure), so this only ever tightens a positive answer, never
-        // loosens a negative one.
+        // `getExistingAdPageIds` never throws and returns undefined on failure,
+        // which leaves a recorded wrong-Page verdict unverified (see below).
         // Skipped when the list is incomplete: the unreadable Page could be the
         // one existing ads use, so a miss proves nothing (PR #4320 follow-up).
         let existing_ads_page_id: string | undefined;
+        let adPagesLookupFailed = false;
         if (has_meta_pages === true && session.meta_page_ids && !meta_pages_incomplete) {
             const existingPageIds = await metaService.getExistingAdPageIds(
                 adAccount.account_id,
                 session.access_token
             );
+            adPagesLookupFailed = existingPageIds === undefined;
             const accessiblePageIds = new Set(session.meta_page_ids);
-            const uncovered = existingPageIds.filter(id => !accessiblePageIds.has(id));
-            if (existingPageIds.length > 0 && uncovered.length === existingPageIds.length) {
+            const uncovered = existingPageIds?.filter(id => !accessiblePageIds.has(id)) ?? [];
+            if (uncovered.length > 0 && uncovered.length === existingPageIds?.length) {
                 has_meta_pages = false;
-                existing_ads_page_id = existingPageIds[0];
+                existing_ads_page_id = uncovered[0];
             }
         }
         // Same preserve rule as the sweep (metaAdsCapabilitySync): an incomplete
-        // list can't overturn a recorded wrong-Page verdict unless the stored
-        // existing-ads Page is among the Pages this login could read. A probe that
-        // answered nothing carries the verdict over above, so its Page ID goes with it.
+        // list or a failed ad-Page lookup can't overturn a recorded wrong-Page
+        // verdict unless the stored existing-ads Page is among the Pages this login
+        // could read. A probe that answered nothing carries the verdict over above,
+        // so its Page ID goes with it.
         const storedExistingAdsPageId =
             typeof existingConfig?.existing_ads_page_id === 'string' ? existingConfig.existing_ads_page_id : undefined;
         const probeUnanswered = session.has_meta_pages === undefined;
         if (
             existingConfig?.has_meta_pages === false &&
             storedExistingAdsPageId &&
-            (probeUnanswered || (meta_pages_incomplete && !(accessible_page_ids ?? []).includes(storedExistingAdsPageId)))
+            (probeUnanswered ||
+                ((meta_pages_incomplete || adPagesLookupFailed) && !(accessible_page_ids ?? []).includes(storedExistingAdsPageId)))
         ) {
             has_meta_pages = false;
             existing_ads_page_id = storedExistingAdsPageId;
