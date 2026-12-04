@@ -36,7 +36,7 @@ jest.mock('../services/clickupService', () => ({
   getWorkspaces: (...args: any[]) => mockGetWorkspaces(...args),
   listDocs: (...args: any[]) => mockListDocs(...args),
   readDocContent: (...args: any[]) => mockReadDocContent(...args),
-  listTasks: (...args: any[]) => mockListTasks(...args),
+  listTaskSummaries: (...args: any[]) => mockListTasks(...args),
   readTaskContent: (...args: any[]) => mockReadTaskContent(...args),
   createDoc: (...args: any[]) => mockCreateDoc(...args),
   createPageInDoc: (...args: any[]) => mockCreatePageInDoc(...args),
@@ -440,6 +440,8 @@ describe('AgentModeService - ClickUp Knowledge Base', () => {
       expect(taskResults).toHaveLength(1);
       expect(taskResults[0].source).toBe('clickup-tasks/My Workspace/Fix Login Bug');
       expect(taskResults[0].content).toContain('Fix Login Bug');
+      // ENG-3229: a search hit carries no custom fields; it must not read as a full task.
+      expect(taskResults[0].content).toContain('Custom fields and attachments are not shown here; read the task to see them.');
     });
 
     it('should include ClickUp tasks matching by description', async () => {
@@ -752,6 +754,55 @@ describe('AgentModeService - ClickUp Knowledge Base', () => {
       expectAuthConfig(
         await (agentModeService as any).writeClickUpDoc('ws-1', 'New Doc', 'content', 'user-123')
       );
+    });
+  });
+
+  // ENG-3229: every task read used to download the whole workspace again, one request per
+  // task included, so reading a handful of tasks used up the turn.
+  describe('ENG-3229: ClickUp task reads and listings', () => {
+    const task = (n: number) => ({ id: `task-${n}`, name: `Task ${n}`, description: '', status: 'open', assignees: [], dueDate: null, tags: [], priority: null, attachments: [], dateCreated: '1000', dateUpdated: '2000' });
+    const files = [1, 2, 3].map((n) => ({ kb_identifier: 'clickup-tasks:ws-1', file_name: `Task ${n}` }));
+
+    beforeEach(() => {
+      mockGetAccessToken.mockResolvedValue('ck_token');
+      mockGetWorkspaces.mockResolvedValue([{ id: 'ws-1', name: 'Test Workspace' }]);
+      mockReadTaskContent.mockImplementation(async (_token: string, id: string) => `# ${id}`);
+    });
+
+    it('lists the workspace once for all the tasks of one read call, and again on the next call', async () => {
+      mockListTasks.mockResolvedValue([task(1), task(2), task(3)]);
+
+      const result = await (agentModeService as any).readKnowledgeBaseFiles(files, 'user-123');
+      expect(result.files.map((f: any) => f.content)).toEqual(['# task-1', '# task-2', '# task-3']);
+      expect(mockListTasks).toHaveBeenCalledTimes(1);
+
+      await (agentModeService as any).readKnowledgeBaseFiles(files.slice(0, 1), 'user-123');
+      expect(mockListTasks).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not keep a failed task list for the next file of the call', async () => {
+      mockListTasks.mockRejectedValueOnce(makeAxiosError(429)).mockResolvedValue([task(1), task(2), task(3)]);
+
+      const result = await (agentModeService as any).readKnowledgeBaseFiles(files, 'user-123');
+      expect(result.files.map((f: any) => f.success)).toEqual([false, true, true]);
+      expect(mockListTasks).toHaveBeenCalledTimes(2);
+    });
+
+    it('still checks workspace access for every file', async () => {
+      mockListTasks.mockResolvedValue([task(1)]);
+      mockGetWorkspaces.mockResolvedValueOnce([{ id: 'ws-1', name: 'Test Workspace' }]).mockResolvedValue([]);
+
+      const result = await (agentModeService as any).readKnowledgeBaseFiles([files[0], files[0]], 'user-123');
+      expect(result.files.map((f: any) => f.success)).toEqual([true, false]);
+    });
+
+    it('lists tasks without claiming an attachment count it did not fetch', async () => {
+      mockListTasks.mockResolvedValue([task(1)]);
+
+      const result = await (agentModeService as any).listKnowledgeBaseFiles('user-123', { kb_type: 'clickup-tasks' });
+      const kb = result.knowledge_bases.find((k: any) => k.type === 'clickup-tasks');
+      expect(kb.files[0]).not.toHaveProperty('attachmentCount');
+      expect(result.message).toContain('do not include custom field values or attachments');
     });
   });
 });
