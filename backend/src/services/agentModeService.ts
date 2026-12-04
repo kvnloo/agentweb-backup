@@ -75,7 +75,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
-import { toPlainSynthesisMessages, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -1099,6 +1099,8 @@ interface LLMCallOptions {
   providerIgnore?: string[];
   /** Treat a 200 with no answer as a failed, retryable attempt. For callers that need text back. */
   requireContent?: boolean;
+  /** Send once and never retry: for a caller whose `timeoutMs` is all the time there is. */
+  singleAttempt?: boolean;
 }
 
 function nonNegativeTokenCount(value: unknown): number {
@@ -2594,6 +2596,7 @@ export class AgentModeService {
       providerIgnore,
       requireContent,
       priorityToolNames,
+      singleAttempt,
     } = options || {};
 
     // ENG-2108: the funding for THIS call. A run starts AgentWeb-funded; this call moves
@@ -2790,7 +2793,7 @@ export class AgentModeService {
     // context where trading latency for a better shot at recovery is a clear
     // win rather than a regression.
     const isScheduledLlmCall = taskClass === 'scheduled_background';
-    const maxAttempts = isScheduledLlmCall ? 3 : 2;
+    const maxAttempts = singleAttempt ? 1 : isScheduledLlmCall ? 3 : 2;
     // ENG-1816 F1: send/validate/retry mechanics live in OpenRouterPlatformTransport
     // now (relocated unchanged, not rewritten — see transport/openRouterPlatformTransport.ts).
     // pickTransport always resolves this same transport today; A2 adds ApiKeyTransport.
@@ -3872,6 +3875,8 @@ export class AgentModeService {
       // at an honest answer from the model itself instead of an immediate hard failure.
       const MIN_LLM_CALL_TIMEOUT_MS = 30_000;
       let timeBudgetWrapUpWarned = false;
+      // ENG-3229: the plain-text wrap-up runs at most once a turn.
+      let plainSynthesisTried = false;
       // Sticky: once the loop switches to synthesis it never offers tools again this turn.
       let forceFinalSynthesis = false;
       let truncatedByTimeBudget = false;
@@ -4638,31 +4643,54 @@ export class AgentModeService {
           // ENG-3229: the model called a tool anyway and wrote nothing, so the user would get the canned
           // time limit message with all the gathered work unused. Ask once more over a plain-text history
           // with no tools (see core/plainSynthesis for why nothing lighter works), if a call still fits.
-          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854).
-          const plainBudgetMs = turnHardCapMs === undefined
-            ? undefined
-            : turnHardCapMs - Date.now() - PLAIN_SYNTHESIS_MARGIN_MS;
+          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854). A
+          // work-plan answer turn is left alone: its disposition check replaces any text anyway.
+          const plainBudgetMs = (turnHardCapMs ?? 0) - Date.now() - PLAIN_SYNTHESIS_MARGIN_MS;
           if (
             truncatedByTimeBudget
+            && !plainSynthesisTried
             && !turnHadUsableText
+            && !requireWorkPlanDisposition
             && !isCancelled?.()
             && !sessionLimit?.reached()
-            && (plainBudgetMs === undefined || plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun))
+            && plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun)
           ) {
+            plainSynthesisTried = true;
             const plainStart = Date.now();
+            const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
+              [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
+              [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
+              [ATTR_GEN_AI_PROVIDER_NAME]: 'openrouter',
+              [ATTR_SESSION_ID]: sessionId,
+            });
+            let plain: any;
             try {
-              const plain: any = await this.callLLM(llmModel, toPlainSynthesisMessages(trimmedMessages), {
+              // One send inside one wall-clock deadline: a retry, each with the full timeout, could run
+              // past the hard cap and lose the whole turn.
+              plain = await withinDeadline<any>(this.callLLM(llmModel, plainMessages, {
                 max_completion_tokens: AGENT_MODE_MAX_OUTPUT_TOKENS,
                 temperature: 0.1,
                 usageContext: { userId, billingUserId, sessionId, feature: meteringFeature('agent_task', currentSession?.sessionType, extractScheduleId(currentSession?.pageIdentifier)) },
-                humanPaced: humanPacedTurn,
+                // Nothing re-reads this rewritten history, so no long-lived cache write.
+                humanPaced: false,
                 taskClass: chatTaskClass,
                 customerRoutable: true,
                 timeoutMs: plainBudgetMs,
-              });
-              iterationTimings.push({ iteration, llmDurationMs: Date.now() - plainStart, toolNames: [] });
+                singleAttempt: true,
+              }), plainBudgetMs);
+            } catch (plainError) {
+              console.warn(
+                `AgentMode: Plain-text wrap-up failed in session ${sessionId}:`,
+                plainError instanceof Error ? plainError.message : plainError,
+              );
+            } finally {
+              endChatSpan(plainSpan, { model: llmModel, provider: 'openrouter', response: plain, inputMessages: plainMessages });
+            }
 
-              const usage = plain?.usage;
+            if (plain) {
+              iterationTimings.push({ iteration, llmDurationMs: Date.now() - plainStart, toolNames: [] });
+              const usage = plain.usage;
               if (usage) {
                 const tokens = normalizeCallUsageTokens(usage, 'openrouter');
                 const costUsd = shadowTurnCostUsd(usage, this.estimateCost(
@@ -4689,26 +4717,29 @@ export class AgentModeService {
                   ),
                 };
               }
+            }
 
-              const plainContent = plain?.choices?.[0]?.message?.content;
-              const plainText = typeof plainContent === 'string'
-                ? plainContent
-                : Array.isArray(plainContent) ? plainContent.map((item: any) => item?.text || '').filter(Boolean).join('\n') : '';
-              if (plainText.trim() && !(synthesisResidueGuardEnabled && isUnusableSynthesis(plainText))) {
-                responseMessage.content = plainText;
-                content = plainText;
-                turnHadUsableText = true;
-                finishReason = plain.choices[0].finish_reason;
-                stopReason = plain.choices[0].stop_reason;
-                console.warn(`AgentMode: Plain-text wrap-up delivered the answer in session ${sessionId}`);
-              } else {
-                console.warn(`AgentMode: Plain-text wrap-up returned no usable text in session ${sessionId}`);
-              }
-            } catch (plainError) {
-              console.warn(
-                `AgentMode: Plain-text wrap-up failed in session ${sessionId}:`,
-                plainError instanceof Error ? plainError.message : plainError,
-              );
+            // A Stop that arrived during the call ends the turn the way it does after any model call.
+            if (isCancelled?.()) {
+              console.log(`AgentMode: Generation cancelled for session ${sessionId} after the plain-text wrap-up`);
+              wasCancelled = true;
+              if (!content) content = 'Generation was stopped.';
+              break;
+            }
+
+            const plainContent = plain?.choices?.[0]?.message?.content;
+            const plainText = typeof plainContent === 'string'
+              ? plainContent
+              : Array.isArray(plainContent) ? plainContent.map((item: any) => item?.text || '').filter(Boolean).join('\n') : '';
+            if (isPlainAnswer(plainText) && !(synthesisResidueGuardEnabled && isUnusableSynthesis(plainText))) {
+              responseMessage.content = plainText;
+              content = plainText;
+              turnHadUsableText = true;
+              finishReason = plain.choices[0].finish_reason;
+              stopReason = plain.choices[0].stop_reason;
+              console.warn(`AgentMode: Plain-text wrap-up delivered the answer in session ${sessionId}`);
+            } else if (plain) {
+              console.warn(`AgentMode: Plain-text wrap-up returned no usable text in session ${sessionId}`);
             }
           }
         }
