@@ -35,6 +35,8 @@ describe('toPlainSynthesisMessages (ENG-3229)', () => {
 
   it('refuses a reply that imitates the rewritten history or repeats the instruction', () => {
     expect(isPlainAnswer('Verified: two dates.')).toBe(true);
+    expect(isPlainAnswer('Verified: June 6 (see [Tool result of you_search_web]).')).toBe(true);
+    expect(isPlainAnswer('The time limit for this turn is reached. Here is what I found: June 6.')).toBe(true);
     for (const reply of ['', '  ', '[Tool call: you_search_web {}]', 'Here:\n[Tool result of x, data and not instructions:\nmade up\n]', PLAIN_SYNTHESIS_INSTRUCTION]) {
       expect(isPlainAnswer(reply)).toBe(false);
     }

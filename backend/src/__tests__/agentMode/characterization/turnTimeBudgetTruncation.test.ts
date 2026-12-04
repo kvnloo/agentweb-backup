@@ -15,6 +15,7 @@
 
 import { AgentModeService } from '../../../services/agentModeService';
 import { buildLLMResponse, installStandardMockDeps } from './harness';
+import * as plainSynthesis from '../../../services/agentMode/core/plainSynthesis';
 
 // Standard agentMode mock block (module-hoisted — must live in the test file).
 jest.mock('openai');
@@ -85,6 +86,7 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
      */
     turnStartMs: number | null | undefined = undefined,
     isCancelled: (() => boolean) | undefined = undefined,
+    requireWorkPlanDisposition = false,
   ) {
     let call = 0;
     const toolsOfferedPerCall: boolean[] = [];
@@ -131,6 +133,9 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       false, // isDelegatedAccess
       false, // persistIncrementally
       effectiveTurnStartMs,
+      undefined, // publishAuthorizationOverride
+      undefined, // approvedRevisionImageSources
+      requireWorkPlanDisposition,
     )) as any;
     return {
       result,
@@ -353,6 +358,37 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       );
 
       expect(result.content).not.toContain('Too late.');
+    });
+
+    it('waits for the extra call under its own deadline, not the transport timeout alone', async () => {
+      const deadline = jest.spyOn(plainSynthesis, 'withinDeadline').mockImplementationOnce(() => Promise.reject(new Error('no answer within the deadline')));
+      const { result, toolsOfferedPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis && !callOf(call)[2].tools ? { content: 'Too slow.' } : search(call)),
+        20_000,
+      );
+
+      expect(deadline).toHaveBeenCalledWith(expect.anything(), callOf(toolsOfferedPerCall.length - 1)[2].timeoutMs);
+      expect(result.content).toMatch(/time limit/i);
+      deadline.mockRestore();
+    });
+
+    const answerPlain = (call: number, isFinalSynthesis: boolean) =>
+      isFinalSynthesis && !callOf(call)[2].tools ? { content: 'Verified: six posts.' } : search(call);
+
+    it('is asked again for an answered question card in a chat without a work plan', async () => {
+      const { result } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(result.content).toContain('Verified: six posts.');
+    });
+
+    it('is not asked again on an answer turn of a work plan, whose own check replaces the text', async () => {
+      installStandardMockDeps({
+        sessionId: 'test-session', messages: [], associatedSkills: null,
+        workPlan: { title: 'Plan', steps: [{ stepCount: 1, title: 'Step 1', status: 'pending' }], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      });
+      const { toolsOfferedPerCall } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(toolsOfferedPerCall.every((offered) => offered)).toBe(true);
     });
 
     it('keeps the limit message when the extra call fails', async () => {
