@@ -338,6 +338,11 @@ export async function connectMetaAdAccounts(params: {
         const meta_pages_incomplete = session.meta_page_ids !== undefined
             ? session.meta_pages_incomplete === true
             : existingConfig?.meta_pages_incomplete === true;
+        // So does the count: assertMetaPageAccessForCreate needs it to tell a wrong-Page
+        // block with an unusable list (let a named Page through) from having no Page.
+        const meta_page_count: number | undefined = session.meta_page_ids !== undefined
+            ? session.meta_page_count
+            : existingConfig?.meta_page_count;
 
         // ENG-2232: "this login can see at least one Page" isn't the same as
         // "this specific ad account's existing ads run under one of them" —
@@ -398,7 +403,7 @@ export async function connectMetaAdAccounts(params: {
                 // probe so a transient failure can't revert a confirmed value
                 // back to unknown (ENG-2232).
                 ...(has_meta_pages !== undefined ? { has_meta_pages } : {}),
-                ...(session.meta_page_count !== undefined ? { meta_page_count: session.meta_page_count } : {}),
+                ...(meta_page_count !== undefined ? { meta_page_count } : {}),
                 ...(session.meta_page_health_error ? { meta_page_health_error: session.meta_page_health_error } : {}),
                 // Names the specific Page this account's existing ads use, when the
                 // reason has_meta_pages is false is a wrong-Page mismatch rather than

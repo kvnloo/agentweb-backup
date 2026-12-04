@@ -104,7 +104,10 @@ export const syncMetaAdsCapability = async (
       // the lookup fails, which this sweep used to persist as has_meta_pages:false
       // (PR #4320 follow-up). A failed or timed-out lookup is unknown and writes
       // nothing; a partial read keeps the readable Pages but no verdict.
-      const access = await metaService.getPageAccess(config.access_token);
+      // The login this lookup answers for; the write below is dropped if a reconnect
+      // has replaced it by then.
+      const lookupToken = config.access_token;
+      const access = await metaService.getPageAccess(lookupToken);
       if (access.pagesError) {
         throw new Error(`Page lookup failed, leaving Page access as recorded: ${access.pagesError}`);
       }
@@ -192,7 +195,14 @@ export const syncMetaAdsCapability = async (
         // silently clobber a concurrent writer's newer state (e.g. a user's
         // own reconnect landing between this sweep's probe and its write
         // finally committing).
+        let superseded = false;
         await persistPageAccess(userId, platform as any, account.account_id, freshConfig => {
+          // A reconnect saves a new token with its own Page answer but no probe
+          // time, so the token is what shows that this answer is about the old
+          // login. Reset per attempt: only the last CAS invocation counts.
+          superseded = freshConfig.access_token !== lookupToken;
+          if (superseded) return { updates: {}, skip: true };
+
           // A fresher Page probe already landed (another sweep run, or a
           // connect/reconnect) — that answer is newer than this one; defer to
           // it instead of overwriting with stale data.
@@ -245,6 +255,9 @@ export const syncMetaAdsCapability = async (
             ...(unset.length ? { unset } : {}),
           };
         });
+        // Thrown into the best-effort catch below: nothing was saved, so neither the
+        // in-memory config nor the log may claim this verdict.
+        if (superseded) throw new Error('the account was reconnected during the Page lookup');
         config.has_meta_pages = verdict.hasPages;
         config.existing_ads_page_id = verdict.existingAdsPageId;
         config.accessible_page_ids = newAccessiblePageIds;
