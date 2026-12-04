@@ -255,4 +255,50 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
             expect(res.accountsMissingPages).toEqual([]);
         });
     });
+
+    describe('reconnect when the ad-Page lookup fails on a complete list (ENG-3237)', () => {
+        const E = '357155994139096';
+        const blocked = () => ({ config: { has_meta_pages: false, existing_ads_page_id: E, accessible_page_ids: [] } });
+        const lookup = (answer: string[] | undefined) =>
+            jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(answer);
+
+        it('recorded Page not readable -> keeps has_meta_pages:false and the Page ID', async () => {
+            existing = blocked();
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBeUndefined();
+            expect(acc.config.accessible_page_ids).toEqual(['111']);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe(E);
+            expect(cap.can_create_ads).toBe(false);
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('recorded Page now readable -> lifts the block', async () => {
+            existing = blocked();
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: [E], readable: [E] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+
+        it('successful empty answer -> lifts the block', async () => {
+            existing = blocked();
+            lookup([]);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+
+        it('no recorded verdict -> a failed lookup creates none', async () => {
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+    });
 });

@@ -34,9 +34,9 @@ const mockClassifyAdsRefusalTier = jest.fn().mockResolvedValue('unknown');
 // existing ads-scope tests (and their `mock.calls[0]` assumptions) are
 // unaffected.
 const mockGetPageAccess = jest.fn().mockRejectedValue(new Error('getPageAccess not stubbed for this test'));
-// ENG-2232: defaults to [] (never throws), matching the real method's own
-// best-effort contract — the wrong-Page cross-check is a no-op unless a test
-// explicitly opts in, so pre-existing Page-lookup-only assertions are unaffected.
+// ENG-2232: defaults to [] (a successful "no existing ads" answer) — the
+// wrong-Page cross-check is a no-op unless a test explicitly opts in, so
+// pre-existing Page-lookup-only assertions are unaffected.
 const mockGetExistingAdPageIds = jest.fn().mockResolvedValue([]);
 jest.mock('../services/metaService', () => ({
   metaService: {
@@ -1028,6 +1028,83 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       });
       expect(account.config.has_meta_pages).toBe(true);
       expect(account.config.existing_ads_page_id).toBeUndefined();
+    });
+
+    describe('failed ad-Page lookup is unverified, not "no ads" (ENG-3237)', () => {
+      const E = '357155994139096';
+      const blocked = () => metaAccount({
+        granted_scopes: ['ads_read'],
+        has_meta_pages: false,
+        existing_ads_page_id: E,
+        accessible_page_ids: [],
+      });
+
+      /** Runs the sweep with a complete Page list; `saved` is the DB row the write lands on. */
+      const sweep = async (account: any, pageIds: string[], adPages: string[] | undefined, duringLookup?: Record<string, any>) => {
+        const db: { saved: Record<string, any> } = { saved: { ...account.config } };
+        mockGetPageAccess.mockResolvedValueOnce({ pageIds });
+        mockGetExistingAdPageIds.mockImplementationOnce(async () => {
+          if (duringLookup) db.saved = duringLookup;
+          return adPages;
+        });
+        mockUpdateAccountConfig.mockImplementationOnce(async (_u: any, _p: any, _a: any, mutate: any) => {
+          const { updates, unset } = mutate(db.saved);
+          db.saved = { ...db.saved, ...updates };
+          for (const key of unset ?? []) delete db.saved[key];
+        });
+        await syncMetaAdsCapability(account, 'user1');
+        return db;
+      };
+
+      it('keeps the wrong-Page verdict when the recorded Page is not readable', async () => {
+        const account = blocked();
+        const db = await sweep(account, ['page_unrelated'], undefined);
+
+        expect(db.saved.has_meta_pages).toBe(false);
+        expect(db.saved.existing_ads_page_id).toBe(E);
+        expect(db.saved.accessible_page_ids).toEqual(['page_unrelated']);
+        expect(account.config.has_meta_pages).toBe(false);
+        expect(account.config.existing_ads_page_id).toBe(E);
+        expect(describeMetaAdsCapability({ ...account, config: db.saved }).can_create_ads).toBe(false);
+      });
+
+      it('lifts the verdict when the recorded Page is now readable', async () => {
+        const db = await sweep(blocked(), [E], undefined);
+
+        expect(db.saved.has_meta_pages).toBe(true);
+        expect(db.saved.existing_ads_page_id ?? undefined).toBeUndefined();
+      });
+
+      it('a successful empty answer still lifts the verdict', async () => {
+        const db = await sweep(blocked(), ['page_unrelated'], []);
+
+        expect(db.saved.has_meta_pages).toBe(true);
+        expect(db.saved.existing_ads_page_id ?? undefined).toBeUndefined();
+      });
+
+      it('keeps a verdict a reconnect recorded during the lookup', async () => {
+        const account = metaAccount({ granted_scopes: ['ads_read'] });
+        // Same token: the replaced-token guard does not apply, only the fresh read does.
+        const db = await sweep(account, ['page_unrelated'], undefined, {
+          ...account.config, has_meta_pages: false, existing_ads_page_id: E,
+        });
+
+        expect(db.saved.has_meta_pages).toBe(false);
+        expect(db.saved.existing_ads_page_id).toBe(E);
+        expect(account.config.has_meta_pages).toBe(false);
+        expect(account.config.existing_ads_page_id).toBe(E);
+      });
+
+      it('does not restore a verdict a reconnect cleared during the lookup', async () => {
+        const account = blocked();
+        const reconnected: Record<string, any> = { ...account.config, has_meta_pages: true };
+        delete reconnected.existing_ads_page_id;
+        const db = await sweep(account, ['page_unrelated'], undefined, reconnected);
+
+        expect(db.saved.has_meta_pages).toBe(true);
+        expect(db.saved.existing_ads_page_id ?? undefined).toBeUndefined();
+        expect(account.config.has_meta_pages).toBe(true);
+      });
     });
   });
 });
