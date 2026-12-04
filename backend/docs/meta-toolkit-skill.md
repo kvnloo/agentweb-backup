@@ -93,7 +93,7 @@ Rules:
 - CAMPAIGN CREATE needs an explicit `objective` (e.g. OUTCOME_LEADS, OUTCOME_SALES); it cannot be changed later, so ask the user.
 - Budgets are in MAJOR units of the ad account currency (50 = $50.00; for TWD/JPY, 500 = NT$500 / ¥500). The preview echoes the converted amount — read it back to the user.
 - A write is done only when the result says `verification: CONFIRMED`. `UNCONFIRMED` or `MISMATCH` is not success: tell the user and check the entity before retrying.
-- If a write is refused for a missing payment method or Meta connection, call `zoma_status` and relay its link.
+- If a write is refused for the Zoma plan, relay the refusal and its link exactly as given (it states the price). If it is refused for the Meta connection, call `zoma_status` and relay its link.
 
 ### Archive, delete, copy
 Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and approval flow as above.
@@ -153,4 +153,4 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 
 <!-- zoma-x:end -->
 ## Usage
-Call `zoma_usage` when the user asks what they have used this month. Billing is not enabled yet; usage is only recorded.
+Call `zoma_usage` when the user asks what they have used this month. Making ads live needs the Zoma plan: `zoma_status` shows a "Zoma plan" line, with a link when one is needed. Reads, drafts and paused creates are free until the plan starts; after that every successful call counts, reads included.
