@@ -10,3 +10,5 @@ With the Databricks listing public, 16 of the 47 tools a Databricks connection l
 To bring a tool back: confirm it works with a customer's token, remove its name from the set.
 
 Rollback: revert the merge commit.
+
+Superseded 2026-12-04: `ZOMA_UNAVAILABLE_TOOLS` (`mcp/zomaUnavailableTools.ts`) replaces this set, hides 32 tools from every client and refuses direct calls (see the ENG-3226 "No Zoma client lists" note).
