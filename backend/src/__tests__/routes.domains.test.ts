@@ -664,6 +664,7 @@ describe("Domain API Routes", () => {
         .send({ mainDomain: "mysite.com" });
 
       expect(res.status).toBe(200);
+      expect(mockListDomains).toHaveBeenCalledWith("test-user-123", "proj-1");
       expect(mockRemovePageSubdomainFromVercel).toHaveBeenCalledWith(
         "proj-1",
         "pricing.mysite.com"

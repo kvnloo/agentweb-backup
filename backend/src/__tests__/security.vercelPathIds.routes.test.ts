@@ -129,6 +129,8 @@ describe('the Vercel removals themselves', () => {
     ['a bare parent as the id', () => deleteEnvVar('prj_own', '..')],
     ['a domain', () => removePageSubdomainFromVercel('prj_own', 'a.com/../../prj_other')],
     ['a project id', () => removePageSubdomainFromVercel('prj_own/../prj_other', 'a.com')],
+    ['a project id on a variable removal', () => deleteEnvVar('prj_own/../prj_other', 'env_own')],
+    ['a project id on a replaced variable record', () => upsertEnvVar('prj_own/../prj_other', 'KEY', 'v', ['production'], ['env_own'])],
   ])('send nothing for %s that is more than one path segment', async (_label, call) => {
     await expect(call()).rejects.toThrow();
     expect(http.delete).not.toHaveBeenCalled();
