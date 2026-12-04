@@ -16264,13 +16264,13 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
 
   /**
    * ENG-2916: read-only Graph GET of the caller's own ad account node (edge '') or one of its
-   * edges ('adsets'; ENG-3032 adds 'adimages' and 'advideos'). Ownership comes from the
-   * act_<id> path plus getMetaCredentials.
+   * edges ('adsets'; ENG-3030 adds 'recommendations'; ENG-3032 adds 'adimages' and 'advideos').
+   * Ownership comes from the act_<id> path plus getMetaCredentials.
    */
   public async readToolkitMetaAccountGraph(
-    userId: string, account_id: string, edge: '' | 'adsets' | 'adimages' | 'advideos', params: Record<string, string>,
+    userId: string, account_id: string, edge: '' | 'adsets' | 'recommendations' | 'adimages' | 'advideos', params: Record<string, string>,
   ): Promise<any> {
-    if (!['', 'adsets', 'adimages', 'advideos'].includes(edge)) throw new Error(`Unsupported account edge: ${edge}`);
+    if (!['', 'adsets', 'recommendations', 'adimages', 'advideos'].includes(edge)) throw new Error(`Unsupported account edge: ${edge}`);
     const { accountId, accessToken } = await this.getMetaCredentials(userId, account_id);
     const apiVersion = process.env.META_API_VERSION || 'v25.0';
     const path = `act_${accountId.replace(/^act_/, '')}${edge ? `/${edge}` : ''}`;
@@ -19008,9 +19008,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // irreversible one, exactly like the YouTube upload did. Callers that publish on a
     // schedule pass the hook so the decision is re-made against live consent at the
     // last reachable point instead.
-    assertStillAuthorized?: () => Promise<{ error: string } | null>
+    assertStillAuthorized?: () => Promise<{ error: string } | null>,
+    ownCmsOnly?: boolean
   ): Promise<any> {
-    return blogImpl.publishBlogArticle(title, description, heroImageUrl, blogHtmlUrl, userId, sessionId, status, author, categories, assertStillAuthorized);
+    return blogImpl.publishBlogArticle(title, description, heroImageUrl, blogHtmlUrl, userId, sessionId, status, author, categories, assertStillAuthorized, ownCmsOnly);
   }
 
   // ENG-2103 (F2): blog tool cluster. Body moved verbatim to emma/impl/blog.ts;

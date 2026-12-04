@@ -63,6 +63,12 @@ jest.mock('../utils/secretsManager', () => ({
   getSecret: jest.fn().mockResolvedValue('fake-gemini-api-key'),
 }));
 
+// ENG-2840: live:start now checks a delegate socket's token against the accounts (security.socketDelegateServer.test.ts covers that).
+jest.mock('../middleware/auth', () => ({
+  ...jest.requireActual('../middleware/auth'),
+  delegateTokenStanding: jest.fn(async () => 'stands'),
+}));
+
 jest.mock('../services/agentModeService', () => ({
   agentModeService: {
     getFilteredTools: jest.fn().mockResolvedValue([]),

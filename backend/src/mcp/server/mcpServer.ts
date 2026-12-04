@@ -321,10 +321,16 @@ export function setupMcpServer(
 
   // Local transports retain their original execution identity. Bind every reuse
   // to that identity before dispatch, just as the durable rehydration path does.
+  // The identity includes the credential: a tool's context (auth method, key id,
+  // key scopes) is the one of the request that OPENED the session, so another key
+  // or sign-in of the same user must open its own (ENG-2840: it would otherwise
+  // act with the opener's scopes). A refused caller gets 404 and reinitializes.
   const ownsLocalSession = (req: Request, owner: SessionEntry): boolean => {
     if (owner.isInternal) return (req as any)._mcpIsInternal === true;
     if (owner.agentUserId?.startsWith('anon_')) return (req as any)._mcpAuthMethod === 'anonymous';
-    return !!owner.agentUserId && owner.agentUserId === (req as any)._agentApiUserId;
+    if (!owner.agentUserId || owner.agentUserId !== (req as any)._agentApiUserId) return false;
+    if (owner.authMethod !== (req as any)._mcpAuthMethod) return false;
+    return owner.authMethod !== 'api_key' || owner.apiKeyId === (req as any)._mcpApiKeyId;
   };
 
   // POST handler - handles all JSON-RPC messages including initialization
@@ -670,8 +676,9 @@ export function setupMcpServer(
       return;
     }
 
-    // Live on this instance — only the owner may terminate it.
-    if (!ownsSession(local)) {
+    // Live on this instance — only the owner may terminate it, and with the credential that opened it (ENG-2840: another key of the
+    // same account could otherwise end it). Both checks: ownsLocalSession alone would let any anonymous caller end an anonymous session.
+    if (!ownsSession(local) || !ownsLocalSession(req, local)) {
       res.status(204).send();
       return;
     }
