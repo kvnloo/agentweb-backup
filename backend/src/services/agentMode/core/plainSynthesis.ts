@@ -25,12 +25,15 @@ export const PLAIN_SYNTHESIS_MARGIN_MS = 15_000;
 const MAX_ARGUMENT_CHARS = 500;
 const TOOL_CALL_MARK = '[Tool call:';
 const TOOL_RESULT_MARK = '[Tool result of';
+/** A sentence of the instruction an answer has no reason to contain. */
+const INSTRUCTION_ECHO = 'Do not ask for or describe further tool calls';
 
 /** A reply that imitates the rewritten history, or repeats the instruction, is not an answer. */
 export function isPlainAnswer(text: string): boolean {
   const reply = text.trim();
-  return reply.length > 0
-    && ![TOOL_CALL_MARK, TOOL_RESULT_MARK, PLAIN_SYNTHESIS_INSTRUCTION.slice(0, 60)].some((mark) => reply.includes(mark));
+  if (!reply || reply.includes(INSTRUCTION_ECHO)) return false;
+  // Only a line that opens with a mark imitates the history; an answer may cite a result mid-sentence.
+  return !reply.split('\n').some((line) => [TOOL_CALL_MARK, TOOL_RESULT_MARK].some((mark) => line.trimStart().startsWith(mark)));
 }
 
 /** Give up after `ms`, whatever the call is still doing: the transport's own timeout stops at the response headers. */
