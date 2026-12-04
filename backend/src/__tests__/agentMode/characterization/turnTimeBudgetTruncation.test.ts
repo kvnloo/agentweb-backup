@@ -276,6 +276,7 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
     const callOf = (call: number) => (service as any).callLLM.mock.calls[call];
 
     it('is asked once more over a plain-text history with no tools, and that answer is delivered', async () => {
+      const warn = jest.spyOn(console, 'warn');
       const { result, elapsedMs, finalSynthesisPerCall, toolsOfferedPerCall, executedTools } = await runRealLoop(
         (call, isFinalSynthesis) => {
           if (isFinalSynthesis && !callOf(call)[2].tools) return { content: 'Verified: six posts. Reply continue for the rest.' };
@@ -285,6 +286,8 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       );
 
       expect(result.content).toContain('Verified: six posts.');
+      // The rest of the loop sees the turn as answered, not as an empty one it must not retry.
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('suppressing empty_synthesis_retry'))).toBe(false);
       expect(result.truncatedByTimeBudget).toBe(true);
       expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
       // One send, bounded to what is left before the hard cap.
