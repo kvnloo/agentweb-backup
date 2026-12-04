@@ -712,6 +712,21 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
       expect(updates).toEqual({});
     });
 
+    it('does not mirror or report its own verdict when a newer Page probe rejects the write', async () => {
+      mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
+      const account = metaAccount({ granted_scopes: ['ads_read'] });
+      const newer = { ...account.config, has_meta_pages: false, page_access_probed_at: '3000-01-01T00:00:00.000Z' };
+      mockUpdateAccountConfig.mockImplementationOnce(async (_u: any, _p: any, _a: any, mutate: any) => mutate(newer));
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      expect(account.config.has_meta_pages).toBeUndefined();
+      expect(account.config.accessible_page_ids).toBeUndefined();
+      expect(log.mock.calls.flat().join(' ')).not.toContain('Page access confirmed');
+      log.mockRestore();
+    });
+
     it('does not write when the newly-probed answer matches what is already recorded', async () => {
       mockGetPageAccess.mockResolvedValueOnce({ pageIds: ['1010991085424542'] });
       const account = metaAccount({
