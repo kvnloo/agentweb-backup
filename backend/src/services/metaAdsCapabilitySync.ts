@@ -197,12 +197,14 @@ export const syncMetaAdsCapability = async (
         // silently clobber a concurrent writer's newer state (e.g. a user's
         // own reconnect landing between this sweep's probe and its write
         // finally committing).
-        let superseded = false;
+        let superseded: string | undefined;
         await persistPageAccess(userId, platform as any, account.account_id, freshConfig => {
           // A reconnect saves a new token with its own Page answer but no probe
           // time, so the token is what shows that this answer is about the old
           // login. Reset per attempt: only the last CAS invocation counts.
-          superseded = freshConfig.access_token !== lookupToken;
+          superseded = freshConfig.access_token !== lookupToken
+            ? 'the account was reconnected during the Page lookup'
+            : undefined;
           if (superseded) return { updates: {}, skip: true };
 
           // A fresher Page probe already landed (another sweep run, or a
@@ -210,6 +212,7 @@ export const syncMetaAdsCapability = async (
           // it instead of overwriting with stale data.
           const storedProbedAt = freshConfig.page_access_probed_at;
           if (typeof storedProbedAt === 'string' && storedProbedAt > pageProbedAt) {
+            superseded = 'a newer Page check was saved during the lookup';
             return { updates: {}, skip: true };
           }
 
@@ -259,7 +262,7 @@ export const syncMetaAdsCapability = async (
         });
         // Thrown into the best-effort catch below: nothing was saved, so neither the
         // in-memory config nor the log may claim this verdict.
-        if (superseded) throw new Error('the account was reconnected during the Page lookup');
+        if (superseded) throw new Error(superseded);
         config.has_meta_pages = verdict.hasPages;
         config.existing_ads_page_id = verdict.existingAdsPageId;
         config.accessible_page_ids = newAccessiblePageIds;
