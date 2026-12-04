@@ -12,7 +12,14 @@ jest.mock('../services/db', () => ({
     getLeadEngagementCount: jest.fn(),
     getLeadEngagements: jest.fn(),
     canOrgMemberAccessList: jest.fn(),
-  }
+  },
+  // ENG-2840: the list owner holds the account assigned to the list.
+  userDb: {
+    getUserById: jest.fn().mockResolvedValue({
+      userId: 'user-111',
+      connected_accounts: [{ platform: 'unipile', account_id: 'unipile-acc-1', config: {} }],
+    }),
+  },
 }));
 
 jest.mock('../services/unipileConnectionsDb', () => ({
