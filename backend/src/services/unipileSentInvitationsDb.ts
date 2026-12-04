@@ -52,6 +52,17 @@ export function profileUrlFromPublicId(publicId: string): string {
   return normalizeLinkedInUrl(`https://www.linkedin.com/in/${publicId}/`);
 }
 
+/** Whether any pending invitation is cached under this account. */
+export async function hasSentInvitationCache(accountId: string): Promise<boolean> {
+  const result = await dynamodb.query({
+    TableName: TABLE,
+    KeyConditionExpression: 'accountId = :aid',
+    ExpressionAttributeValues: { ':aid': accountId },
+    Limit: 1,
+  }).promise();
+  return (result.Items?.length ?? 0) > 0;
+}
+
 /** Upsert a single pending-invitation record. Idempotent. */
 export async function upsertSentInvitation(inv: UnipileSentInvitation): Promise<void> {
   await dynamodb.put({ TableName: TABLE, Item: inv }).promise();

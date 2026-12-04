@@ -159,6 +159,10 @@ describe('POST /api/crm/lists/:listId/leads/:leadId/send-linkedin-invite', () =>
   beforeEach(() => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue({ ownerUserId: 'test-user-id' });
     jest.clearAllMocks();
+    // ENG-2840: the list owner holds the account assigned to the list.
+    mockGetUserById.mockImplementation(async (userId: string) => (
+      { userId, connected_accounts: [{ platform: 'unipile', account_id: 'list-acct-9', config: {} }] }
+    ));
     mockGetLeadListById.mockResolvedValue(OWNED_LIST);
     mockGetLeadById.mockResolvedValue(LEAD_WITH_LINKEDIN);
     mockResolveUserOwnedAccountId.mockResolvedValue('user-own-acct');
