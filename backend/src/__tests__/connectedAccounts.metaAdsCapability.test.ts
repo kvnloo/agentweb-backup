@@ -39,6 +39,7 @@ import request from 'supertest';
 import express from 'express';
 import connectedAccountsRouter from '../routes/connectedAccounts';
 import * as connectedAccountsDb from '../services/connectedAccountsDb';
+import { getTokenStatus } from '../utils/tokenUtils';
 import { META_ADS_RECONSENT_MESSAGE } from '../utils/metaAdsScope';
 
 jest.mock('axios');
@@ -155,6 +156,39 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     const account = await listAccounts();
 
     expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+  });
+
+  it('ENG-3241: an expired token on an asset-tier refusal still says to reconnect', async () => {
+    (getTokenStatus as jest.Mock).mockImplementationOnce(jest.requireActual('../utils/tokenUtils').getTokenStatus);
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({
+        granted_scopes: [],
+        ads_scope_revoked_at: '2026-08-14T20:13:02.400Z',
+        ads_scope_tier: 'asset',
+        token_expires_at: Date.now() - 1000,
+      }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.status).toBe('disconnected');
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+  });
+
+  it('ENG-3241: a failed permissions check outranks a recorded asset tier', async () => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      metaAdAccount({
+        granted_scopes: [],
+        ads_scope_revoked_at: '2026-08-14T20:13:02.400Z',
+        ads_scope_tier: 'asset',
+        meta_oauth_health_error: 'permissions unavailable',
+      }),
+    ]);
+
+    const account = await listAccounts();
+
+    expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account.capability_warning).toContain('permissions unavailable');
   });
 
   it('carries the actionable reason so the UI can explain what to approve', async () => {
