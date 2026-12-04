@@ -440,6 +440,8 @@ describe('AgentModeService - ClickUp Knowledge Base', () => {
       expect(taskResults).toHaveLength(1);
       expect(taskResults[0].source).toBe('clickup-tasks/My Workspace/Fix Login Bug');
       expect(taskResults[0].content).toContain('Fix Login Bug');
+      // ENG-3229: a search hit carries no custom fields; it must not read as a full task.
+      expect(taskResults[0].content).toContain('Custom fields and attachments are not shown here; read the task to see them.');
     });
 
     it('should include ClickUp tasks matching by description', async () => {
