@@ -70,6 +70,8 @@ describe('AgentModeService.linkedinOutreach get-profile — fresh-read + fail-cl
     jest.clearAllMocks();
     service = new AgentModeService();
     mockGetConnection.mockResolvedValue(null);
+    // ENG-2840: a named account must be one the caller may use; here it is their own.
+    (linkedInOutreachService.listUserOwnedUnipileAccountIds as jest.Mock).mockResolvedValue([accountId]);
   });
 
   it('passes forceRefresh:true through to getProfile when force_refresh is requested', async () => {
