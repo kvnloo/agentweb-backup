@@ -967,6 +967,16 @@ export function closeLiveSession(sessionId: string, socketId?: string): void {
 }
 
 /**
+ * Close every Gemini Live session a socket still owns. Goes by the sessions themselves, not by what the socket recorded: a start that was
+ * superseded or a restart that failed can leave a call open that the socket no longer lists (ENG-2840).
+ */
+export function closeLiveSessionsOfSocket(socketId: string): void {
+  for (const [sessionId, entry] of activeSessions) {
+    if (entry.socketId === socketId) closeLiveSession(sessionId, socketId);
+  }
+}
+
+/**
  * Whether a live session is currently open for the given sessionId.
  */
 export function hasLiveSession(sessionId: string): boolean {

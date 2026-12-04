@@ -29,6 +29,10 @@ import {
   isDatabricksClient,
   isDatabricksRedirectUri,
 } from '../mcp/zomaDatabricksReadOnly';
+import { ZOMA_UNAVAILABLE_TOOLS } from '../mcp/zomaUnavailableTools';
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { zomaMcpInstructions } = require('../routes/metaToolkit');
 
 const DATABRICKS_REDIRECT = 'https://dbc-519ea225-682e.cloud.databricks.com/login/oauth/http.html';
 const CLAUDE_REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
@@ -266,6 +270,23 @@ describe('ENG-2747 Databricks tools/list view', () => {
       expect(names).not.toContain(hidden);
     }
     expect(names).toContain('list_meta_ads_campaigns');
+  });
+
+  it('does not list reads that fail for every customer today, and keeps pixel health (ENG-3226)', () => {
+    const names = view.map((t) => t.name);
+    const known = all.map((t) => t.name);
+    // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+    for (const name of ZOMA_UNAVAILABLE_TOOLS) {
+      expect(known).toContain(name); // a renamed tool must not silently come back
+      expect(names).not.toContain(name);
+    }
+    expect(names).toContain('meta_event_source_get_health');
+    // No listed tool may send the agent to a tool this connection does not list.
+    for (const t of view) {
+      for (const gone of ZOMA_UNAVAILABLE_TOOLS) expect(JSON.stringify(t)).not.toMatch(new RegExp(`\\b${gone}\\b`));
+    }
+    expect(zomaMcpInstructions(true, true, true)).not.toMatch(/competitor/i);
   });
 
   it('shows the LinkedIn Ads read tool and hides its write tool (and refuses it as a call)', () => {

@@ -100,40 +100,77 @@ export const syncMetaAdsCapability = async (
     // twice-daily sweep, best-effort and independent of the ads-scope outcome
     // below: a failure here must not affect that outcome.
     try {
-      const pages = await metaService.getPages(config.access_token);
+      // getPageAccess, not getPages: getPages is best-effort and returns [] when
+      // the lookup fails, which this sweep used to persist as has_meta_pages:false
+      // (PR #4320 follow-up). A failed or timed-out lookup is unknown and writes
+      // nothing; a partial read keeps the readable Pages but no verdict.
+      // The login this lookup answers for; the write below is dropped if a reconnect
+      // has replaced it by then.
+      const lookupToken = config.access_token;
+      const access = await metaService.getPageAccess(lookupToken);
+      if (access.pagesError) {
+        throw new Error(`Page lookup failed, leaving Page access as recorded: ${access.pagesError}`);
+      }
       // The moment THIS probe's answer was learned — same reason as the
       // ads-scope probe's own `probedAt` below (Greptile P1 follow-up): every
       // retry of the write guards against a concurrent writer's NEWER Page
       // probe, not against itself.
       const pageProbedAt = new Date().toISOString();
-      let newHasPages = pages.length > 0;
+      const newAccessiblePageIds: string[] = access.pageIds;
+      const newIncomplete = access.pagesIncomplete === true;
+      const newPageCount = newAccessiblePageIds.length;
+      let newHasPages = newPageCount > 0;
       let newExistingAdsPageId: string | undefined;
-      if (newHasPages) {
+      let adPagesLookupFailed = false;
+      // Skipped on an incomplete list: the unreadable Page could be the one the
+      // existing ads use, so a miss would be a false wrong-Page verdict.
+      if (newHasPages && !newIncomplete) {
         // ENG-2232: "has at least one Page" isn't the same as "has the Page
         // this account's own ads actually run under" — an account can hold
         // access to some unrelated Page while its real ads keep failing.
-        // `getExistingAdPageIds` is itself best-effort (never throws, returns
-        // [] on failure), so this only ever tightens newHasPages, never
-        // loosens it.
+        // `getExistingAdPageIds` never throws and returns undefined on failure,
+        // which leaves a recorded wrong-Page verdict unverified (see below).
         const existingPageIds = await metaService.getExistingAdPageIds(
           config.ad_account_id || account.account_id,
           config.access_token
         );
-        const accessiblePageIds = new Set(pages.map((p: any) => p.id));
-        const uncovered = existingPageIds.filter(id => !accessiblePageIds.has(id));
+        adPagesLookupFailed = existingPageIds === undefined;
+        const accessiblePageIds = new Set(newAccessiblePageIds);
+        const uncovered = existingPageIds?.filter(id => !accessiblePageIds.has(id)) ?? [];
         // Only a verdict when EVERY Page this account's existing ads use is
         // uncovered — a multi-Page account with partial coverage still has a
         // valid Page to build new campaigns under.
-        if (existingPageIds.length > 0 && uncovered.length === existingPageIds.length) {
+        if (uncovered.length > 0 && uncovered.length === existingPageIds?.length) {
           newHasPages = false;
-          newExistingAdsPageId = existingPageIds[0];
+          newExistingAdsPageId = uncovered[0];
         }
       }
-      const newAccessiblePageIds: string[] = pages.map((p: any) => p.id);
+      // An incomplete list (an unreadable Page could be any of the granted ones)
+      // or a failed ad-Page lookup can't overturn a recorded wrong-Page verdict.
+      // Keep it unless its existing-ads Page is among the readable IDs. Takes the
+      // config to judge against: the write below must use its own fresh read.
+      const verdictAgainst = (cfg: Record<string, any>) => {
+        const stored = typeof cfg.existing_ads_page_id === 'string' ? cfg.existing_ads_page_id : undefined;
+        const unverified = newIncomplete || adPagesLookupFailed;
+        if (unverified && cfg.has_meta_pages === false && stored && !newAccessiblePageIds.includes(stored)) {
+          return { hasPages: false, existingAdsPageId: stored };
+        }
+        return { hasPages: newHasPages, existingAdsPageId: newExistingAdsPageId };
+      };
+      let verdict = verdictAgainst(config);
 
       // Order-independent — Graph API doesn't guarantee stable ordering across calls.
       const pageIdSetChanged = (a: string[], b: string[]) =>
         a.length !== b.length || new Set(a).size !== new Set([...a, ...b]).size;
+
+      // Everything besides has_meta_pages / accessible_page_ids / existing_ads_page_id
+      // that a successful probe settles: a stale connect-time health error (it
+      // kept can_create_ads false until reconnect), a stale count (it steers
+      // classifyMetaPageBlocker), and the incomplete-list flag.
+      const derivedChanged = (cfg: Record<string, any>) =>
+        !!cfg.meta_page_health_error ||
+        cfg.meta_page_count !== newPageCount ||
+        (cfg.meta_pages_incomplete === true) !== newIncomplete;
 
       const currentExistingAdsPageId =
         typeof config.existing_ads_page_id === 'string' ? config.existing_ads_page_id : undefined;
@@ -146,9 +183,10 @@ export const syncMetaAdsCapability = async (
       // before ever calling updateAccountConfig. The actual write decision is
       // made fresh inside the function form below, never from this snapshot.
       const likelyChanged =
-        config.has_meta_pages !== newHasPages ||
-        currentExistingAdsPageId !== newExistingAdsPageId ||
-        pageIdSetChanged(newAccessiblePageIds, currentAccessiblePageIds);
+        config.has_meta_pages !== verdict.hasPages ||
+        currentExistingAdsPageId !== verdict.existingAdsPageId ||
+        pageIdSetChanged(newAccessiblePageIds, currentAccessiblePageIds) ||
+        derivedChanged(config);
 
       if (likelyChanged) {
         const { updateAccountConfig: persistPageAccess } = await import('./connectedAccountsDb');
@@ -159,12 +197,22 @@ export const syncMetaAdsCapability = async (
         // silently clobber a concurrent writer's newer state (e.g. a user's
         // own reconnect landing between this sweep's probe and its write
         // finally committing).
+        let superseded: string | undefined;
         await persistPageAccess(userId, platform as any, account.account_id, freshConfig => {
+          // A reconnect saves a new token with its own Page answer but no probe
+          // time, so the token is what shows that this answer is about the old
+          // login. Reset per attempt: only the last CAS invocation counts.
+          superseded = freshConfig.access_token !== lookupToken
+            ? 'the account was reconnected during the Page lookup'
+            : undefined;
+          if (superseded) return { updates: {}, skip: true };
+
           // A fresher Page probe already landed (another sweep run, or a
           // connect/reconnect) — that answer is newer than this one; defer to
           // it instead of overwriting with stale data.
           const storedProbedAt = freshConfig.page_access_probed_at;
           if (typeof storedProbedAt === 'string' && storedProbedAt > pageProbedAt) {
+            superseded = 'a newer Page check was saved during the lookup';
             return { updates: {}, skip: true };
           }
 
@@ -173,16 +221,26 @@ export const syncMetaAdsCapability = async (
           const freshAccessiblePageIds: string[] = Array.isArray(freshConfig.accessible_page_ids)
             ? freshConfig.accessible_page_ids
             : [];
-          const existingAdsPageIdChanged = freshExistingAdsPageId !== newExistingAdsPageId;
+          verdict = verdictAgainst(freshConfig);
+          const existingAdsPageIdChanged = freshExistingAdsPageId !== verdict.existingAdsPageId;
           const accessiblePageIdsChanged = pageIdSetChanged(newAccessiblePageIds, freshAccessiblePageIds);
 
-          if (freshConfig.has_meta_pages === newHasPages && !existingAdsPageIdChanged && !accessiblePageIdsChanged) {
+          if (
+            freshConfig.has_meta_pages === verdict.hasPages &&
+            !existingAdsPageIdChanged &&
+            !accessiblePageIdsChanged &&
+            !derivedChanged(freshConfig)
+          ) {
             return { updates: {}, skip: true };
           }
 
+          const unset: string[] = [];
+          if (freshConfig.meta_page_health_error) unset.push('meta_page_health_error');
+          if (!newIncomplete && freshConfig.meta_pages_incomplete !== undefined) unset.push('meta_pages_incomplete');
+
           return {
             updates: {
-              has_meta_pages: newHasPages,
+              has_meta_pages: verdict.hasPages,
               page_access_probed_at: pageProbedAt,
               // Only written when it's actually changing — explicit null (not
               // omitted) so a stale Page id from a PRIOR wrong-page verdict is
@@ -190,22 +248,32 @@ export const syncMetaAdsCapability = async (
               // to zero Pages entirely, or was fixed). Omitted entirely when
               // nothing about it changed, so an unrelated has_meta_pages flip
               // doesn't rewrite a field that was never set to begin with.
-              ...(existingAdsPageIdChanged ? { existing_ads_page_id: newExistingAdsPageId ?? null } : {}),
+              ...(existingAdsPageIdChanged ? { existing_ads_page_id: verdict.existingAdsPageId ?? null } : {}),
               // The actual accessible Page ids, read back by
               // getAccessiblePageIds for the AD_CREATIVE CREATE page_id gate
               // (ENG-2232). Same only-when-changed discipline as the fields
               // above.
               ...(accessiblePageIdsChanged ? { accessible_page_ids: newAccessiblePageIds } : {}),
+              ...(freshConfig.meta_page_count !== newPageCount ? { meta_page_count: newPageCount } : {}),
+              ...(newIncomplete ? { meta_pages_incomplete: true } : {}),
             },
+            ...(unset.length ? { unset } : {}),
           };
         });
-        config.has_meta_pages = newHasPages;
-        config.existing_ads_page_id = newExistingAdsPageId;
+        // Thrown into the best-effort catch below: nothing was saved, so neither the
+        // in-memory config nor the log may claim this verdict.
+        if (superseded) throw new Error(superseded);
+        config.has_meta_pages = verdict.hasPages;
+        config.existing_ads_page_id = verdict.existingAdsPageId;
         config.accessible_page_ids = newAccessiblePageIds;
         config.page_access_probed_at = pageProbedAt;
+        config.meta_page_count = newPageCount;
+        delete config.meta_page_health_error;
+        if (newIncomplete) config.meta_pages_incomplete = true;
+        else delete config.meta_pages_incomplete;
         console.log(
-          `[MetaAdsCapabilitySync] Page access ${newHasPages ? 'confirmed' : 'missing'} for user ${userId} account ${account.account_id} ` +
-          `(${pages.length} Page(s)${newExistingAdsPageId ? `, existing ads use Page ${newExistingAdsPageId}` : ''})`
+          `[MetaAdsCapabilitySync] Page access ${verdict.hasPages ? 'confirmed' : 'missing'} for user ${userId} account ${account.account_id} ` +
+          `(${newPageCount} Page(s)${newIncomplete ? ', list incomplete' : ''}${verdict.existingAdsPageId ? `, existing ads use Page ${verdict.existingAdsPageId}` : ''})`
         );
       }
     } catch (pageError: any) {
@@ -300,48 +368,49 @@ export const syncMetaAdsCapability = async (
     }
 
     // Denied, and already recorded as such. The revocation itself needs no
-    // rewrite — but an account already latched BEFORE tier classification
-    // shipped has no ads_scope_tier, and would otherwise carry the generic
-    // OAuth-tier message forever: this branch is the only place tier gets
-    // computed, and an account that's already 'missing' never reaches it
-    // through the normal suspect-then-confirm path again while it stays
-    // denied. Backfill once, guarded so it only ever runs until a tier is
-    // recorded.
+    // rewrite, but which grant is missing can change while the refusal stays: the
+    // app permission can be removed after an ad-account refusal, or granted again
+    // while the ad account still refuses. A tier recorded once would then label
+    // Settings wrongly in either direction (ENG-3241), and an account latched
+    // before tier classification shipped has none at all. So ask again on every
+    // denied sweep, and write only a definitive answer that differs.
     if (recordedState === 'missing') {
-      if (!config.ads_scope_tier) {
-        const backfillTier = await metaService.classifyAdsRefusalTier(config.access_token);
-        if (backfillTier !== 'unknown') {
-          // Report back whether the write actually applied (Greptile P1):
-          // a guard inside can no-op this on a concurrent tier already being
-          // recorded, or a newer probe having landed — the local mutation and
-          // the log line below must not claim a backfill that didn't happen.
-          let applied = false;
-          await updateAccountConfig(userId, platform as any, account.account_id, freshConfig => {
-            // Reset on every invocation, not just set-once: a CAS conflict
-            // re-invokes this closure on each retry attempt, and only the
-            // LAST invocation's outcome corresponds to what actually gets
-            // persisted (updateAccountConfig returns as soon as one attempt's
-            // write succeeds). Without the reset, an earlier attempt setting
-            // this true would survive even if that attempt's write then lost
-            // its own conflict and a later, guard-rejecting attempt is the
-            // one that actually lands (Greptile P1).
-            applied = false;
-            if (getMetaAdsScopeState(freshConfig) !== 'missing' || freshConfig.ads_scope_tier) {
-              return { updates: {}, unset: [] };
-            }
-            const storedProbedAt = freshConfig.ads_capability_probed_at;
-            if (typeof storedProbedAt === 'string' && storedProbedAt > probedAt) {
-              return { updates: {}, unset: [] };
-            }
-            applied = true;
-            return { updates: { ads_scope_tier: backfillTier, ads_capability_probed_at: probedAt } };
-          });
-          if (applied) {
-            config.ads_scope_tier = backfillTier;
-            console.log(
-              `[MetaAdsCapabilitySync] Backfilled ads-refusal tier for user ${userId} account ${account.account_id} — was already latched before tier classification shipped`
-            );
+      const tier = await metaService.classifyAdsRefusalTier(config.access_token);
+      if (tier !== 'unknown' && tier !== config.ads_scope_tier) {
+        // Report back whether the write actually applied (Greptile P1): a guard
+        // inside can no-op this, and the local mutation and the log line below
+        // must not claim a change that didn't happen.
+        let applied = false;
+        await updateAccountConfig(userId, platform as any, account.account_id, freshConfig => {
+          // Reset on every invocation, not just set-once: a CAS conflict
+          // re-invokes this closure on each retry attempt, and only the
+          // LAST invocation's outcome corresponds to what actually gets
+          // persisted (updateAccountConfig returns as soon as one attempt's
+          // write succeeds). Without the reset, an earlier attempt setting
+          // this true would survive even if that attempt's write then lost
+          // its own conflict and a later, guard-rejecting attempt is the
+          // one that actually lands (Greptile P1).
+          applied = false;
+          if (getMetaAdsScopeState(freshConfig) !== 'missing' || freshConfig.ads_scope_tier === tier) {
+            return { updates: {}, unset: [] };
           }
+          // A reconnect replaces the token without stamping a probe time; this
+          // answer describes the old login.
+          if (freshConfig.access_token !== config.access_token) {
+            return { updates: {}, unset: [] };
+          }
+          const storedProbedAt = freshConfig.ads_capability_probed_at;
+          if (typeof storedProbedAt === 'string' && storedProbedAt > probedAt) {
+            return { updates: {}, unset: [] };
+          }
+          applied = true;
+          return { updates: { ads_scope_tier: tier, ads_capability_probed_at: probedAt } };
+        });
+        if (applied) {
+          config.ads_scope_tier = tier;
+          console.log(
+            `[MetaAdsCapabilitySync] Ads-refusal tier for user ${userId} account ${account.account_id} recorded as ${tier}`
+          );
         }
       }
       return { outcome: 'unchanged' };

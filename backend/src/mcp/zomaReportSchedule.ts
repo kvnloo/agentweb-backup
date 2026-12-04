@@ -23,6 +23,8 @@
  * + `industryClassifiedAt`. Classification is best-effort and runs after the ship response; a failure stores
  * nothing. A stored industry (user-set or classified) is never overwritten by classification.
  */
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from '../services/zomaBrandKit';
+import { measurementEmailBody, measurementTextForPeople } from './zomaMeasurementEmail';
 import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
@@ -434,7 +436,7 @@ export const ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION = {
   inputSchema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS] },
+      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS], description: 'What to change. The tool description says what each action does.' },
       cadence: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.cadence,
       industry: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.industry,
       account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },
@@ -552,23 +554,24 @@ const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 export function measurementReportEmail(report: MeasurementReport, unsubscribeUrl: string): { subject: string; text: string; html: string } {
   const subject = `Your Zoma measurement report (${report.date_range.since} to ${report.date_range.until})`;
   const link = report.report_url ?? '';
+  const howOften = 'To change how often this report comes, or to stop it, just ask your agent.';
   const lines = [
-    report.summary,
+    measurementTextForPeople(report),
     '',
     `Full report: ${link}`,
     '',
-    'Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.',
+    howOften,
     `Stop these measurement report emails: ${unsubscribeUrl}`,
   ];
-  const html = [
-    `<div style="max-width:600px;margin:0 auto;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#202124">`,
-    `<h2 style="margin:0 0 6px">Your Zoma measurement report</h2>`,
-    ...report.summary.split('\n').map((l) => `<p style="margin:6px 0">${escapeHtml(l)}</p>`),
-    `<p style="margin:16px 0"><a href="${escapeHtml(link)}" style="background:#2563eb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open the full report</a></p>`,
-    `<p style="color:#5f6368;font-size:13px">Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.</p>`,
-    `<p style="color:#80868b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#80868b">Stop these measurement report emails</a></p>`,
-    `</div>`,
-  ].join('');
+  const html = zomaEmail(
+    [
+      `<h2 style="${Z.heading};margin-bottom:4px">Your Zoma measurement report</h2>`,
+      measurementEmailBody(report),
+      zomaEmailButton(escapeHtml(link), 'Open the full report'),
+      `<p style="${Z.small}">${howOften}</p>`,
+      `<p style="${Z.small}"><a href="${escapeHtml(unsubscribeUrl)}" style="${Z.link}">Stop these measurement report emails</a></p>`,
+    ].join(''),
+  );
   return { subject, text: lines.join('\n'), html };
 }
 
@@ -684,7 +687,7 @@ export const defaultMeasurementRunnerDeps: MeasurementRunnerDeps = {
   },
   async sendEmail(to, subject, text, html, headers) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html, undefined, headers);
+    return emailService.sendZomaEmail(to, subject, text, html, headers);
   },
   backendUrl: getBackendUrl,
   secret: () => getJwtSecret(),

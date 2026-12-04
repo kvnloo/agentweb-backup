@@ -16,6 +16,7 @@
  * Overage is billed by Stripe: every successful call is one meter event, and the overage
  * price is a graduated metered price whose first tier (0–5,000 units) is $0.
  */
+import { ZOMA_EMAIL_STYLE, zomaEmail } from '../services/zomaBrandKit';
 import crypto from 'crypto';
 import type Stripe from 'stripe';
 import { getJwtSecret } from '../config/jwt';
@@ -30,6 +31,7 @@ import {
 } from '../services/mcpUsageEventsService';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZomaNotReadyError } from './zomaErrors';
+import { zomaOpenTesterWindowActive } from '../services/zomaOpenWindow';
 import { formatEarlySignupFreeUntil, userHasEarlySignupFree } from './zomaEarlySignup';
 
 export const ZOMA_PLAN_PRODUCT_TAG = 'zoma_plan';
@@ -329,7 +331,7 @@ export const defaultZomaBillingDeps: ZomaBillingDeps = {
   },
   async sendEmail(to, subject, text, html) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html);
+    return emailService.sendZomaEmail(to, subject, text, html);
   },
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   async getAdsSummary(userId, range) {
@@ -368,7 +370,7 @@ export async function createZomaTrialCheckoutLink(userId: string, deps: ZomaBill
   const missing = missingZomaBillingConfig(cfg);
   if (missing.length) throw new Error(`Zoma billing is enabled but not configured: ${missing.join(', ')}`);
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const customerId = (await deps.findCustomerId(userId)) ?? (await deps.createCustomer(userId));
   // A second open session would let one user buy two plans (two $1 charges, two metered subscriptions).
   const reusable = await deps.findOpenCheckoutSession(customerId, 60 * 60 * 1000);
@@ -470,6 +472,8 @@ export async function assertZomaPublishAllowed(
 ): Promise<void> {
   const cfg = deps.config();
   if (!cfg.enabled) return;
+  // ENG-2781 option (a): no billing during the flagged open tester window.
+  if (zomaOpenTesterWindowActive(deps.now())) return;
   // Early-signup free period (dark unless ZOMA_EARLY_SIGNUP_FREE_ENABLED=true).
   if (await userHasEarlySignupFree(userId, deps.getUser, deps.now())) return;
   let state: ZomaPlanState;
@@ -521,6 +525,8 @@ export interface ZomaPlanSummary {
 export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaPlanSummary | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
+  // ENG-2781 option (a): nothing is billed during the flagged open window, so no trial checkout either.
+  if (zomaOpenTesterWindowActive(deps.now())) return { status: 'none', publish_enabled: true };
   const early = await userHasEarlySignupFree(userId, deps.getUser, deps.now());
   const freeSummary = (): ZomaPlanSummary => ({ status: 'none', publish_enabled: true, free_until: formatEarlySignupFreeUntil(early!) });
   try {
@@ -648,6 +654,8 @@ export async function reportZomaBillableCall(
   const cfg = deps.config();
   if (!cfg.enabled) return false;
   const now = deps.now();
+  // ENG-2781 option (a): no usage is metered to Stripe during the flagged open window.
+  if (zomaOpenTesterWindowActive(now)) return false;
   let cached = customerCache.get(userId);
   if (!cached || (cached.id === null && now - cached.checkedAt > NO_CUSTOMER_TTL_MS)) {
     cached = { id: await deps.findCustomerId(userId), checkedAt: now };
@@ -791,7 +799,11 @@ export function trialReminderEmail(input: { usage: McpUserUsage; adsSummary?: st
       : 'To keep going, do nothing. To cancel before you are charged, reply to this email.',
   ].join('\n');
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
-  const html = text.split('\n\n').map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+  const linked = (s: string) => esc(s).replace(/https:\/\/[^\s<]+/g, (url) => `<a href="${url}" style="${ZOMA_EMAIL_STYLE.longLink}">${url}</a>`);
+  const html = zomaEmail(
+    `<h2 style="${ZOMA_EMAIL_STYLE.heading}">${esc(subject)}</h2>` +
+      text.split('\n\n').map((p) => `<p style="${ZOMA_EMAIL_STYLE.paragraph}">${linked(p).replace(/\n/g, '<br>')}</p>`).join(''),
+  );
   return { subject, text, html };
 }
 

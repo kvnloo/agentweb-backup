@@ -46,6 +46,7 @@ import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
 import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
@@ -148,6 +149,8 @@ export interface MetaToolkitGatewayDeps {
   getOAuthClientRedirectUris?: (clientId: string) => Promise<string[] | null>;
   /** ENG-3130: audit row for a call that failed in-band (never metered); defaults to recordMcpToolFailed. */
   recordFailure?: typeof recordMcpToolFailed;
+  /** ENG-3226: refusal for a tool no customer can use today (null = available); defaults to zomaUnavailableToolMessage. */
+  unavailableToolMessage?: (toolName: string) => string | null;
   /** ENG-3130: one Stripe meter event per successful call; defaults to reportZomaBillableCall (no-op while billing is off). */
   reportBillableCall?: (userId: string, identifier: string) => Promise<unknown>;
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
@@ -395,7 +398,16 @@ export function stripCredentials<T>(value: T, depth = 0): T {
   return out as T;
 }
 
-type MetaToolkitCallRequest = { authorization?: string | null; toolName: string; args?: any; sessionId?: string; userAgent?: string; ref?: string };
+type MetaToolkitCallRequest = {
+  authorization?: string | null;
+  toolName: string;
+  args?: any;
+  sessionId?: string;
+  userAgent?: string;
+  ref?: string;
+  /** Told who the authenticated caller is (once, before the call runs), so the transport can shape its reply. */
+  onCaller?: (caller: MetaToolkitCaller) => void;
+};
 
 /**
  * A failure whose reason the caller must be able to read: a refusal, or a 403 about the caller's own
@@ -412,6 +424,7 @@ function isReadableFailure(error: unknown): error is Error {
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  request.onCaller?.(caller);
   try {
     return await runAuthenticatedMetaToolkitCall(caller, request, deps);
   } catch (error) {
@@ -433,6 +446,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
   const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
   const toolName = advertised.toolName;
+  // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
+  // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
+  const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName);
+  if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // ENG-2747 (option B): refused before any upstream call or metering.
   if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
@@ -555,7 +572,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, false);
     let result;
     try {
-      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, { userId: caller.userId });
+      // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).
+      result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
+        userId: caller.userId,
+        ...(caller.databricksOrigin ? { readOnly: true } : {}),
+      });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;

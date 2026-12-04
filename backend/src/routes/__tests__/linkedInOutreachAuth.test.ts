@@ -15,6 +15,8 @@ jest.mock('../../middleware/auth', () => ({
 
 jest.mock('../../services/connectedAccountsDb', () => ({
   createAccount: jest.fn(),
+  // ENG-2840: the route reads the caller's own rows; these users hold none yet.
+  getAccountsByUserId: jest.fn(async () => []),
 }));
 
 jest.mock('../../services/linkedInOutreachService', () => ({
@@ -85,7 +87,8 @@ describe('LinkedIn Outreach Auth Router', () => {
 
     it('should save with fallback name when getAccount returns non-LINKEDIN type on all retries', async () => {
       jest.spyOn(global, 'setTimeout').mockImplementation((fn: any) => { fn(); return 0 as any; });
-      const invalidAccount = { type: 'TWITTER' };
+      // ENG-2840: only a record the provider created just now may be added.
+      const invalidAccount = { type: 'TWITTER', created_at: new Date().toISOString() };
       (linkedInOutreachService.getAccount as jest.Mock).mockResolvedValue(invalidAccount);
       const mockCreatedAccount = { id: 'db-acc-1', account_name: 'LinkedIn Account' };
       (createAccount as jest.Mock).mockResolvedValue(mockCreatedAccount);
@@ -107,6 +110,7 @@ describe('LinkedIn Outreach Auth Router', () => {
     it('should successfully save a valid LinkedIn account', async () => {
       const mockUnipileAccount = {
         type: 'LINKEDIN',
+        created_at: new Date().toISOString(),
         name: 'John Doe',
         connection_params: {
           im: { username: 'johndoe123' },
@@ -142,8 +146,11 @@ describe('LinkedIn Outreach Auth Router', () => {
     it('should return 500 when createAccount throws after getAccount retries are exhausted', async () => {
       jest.spyOn(global, 'setTimeout').mockImplementation((fn: any) => { fn(); return 0 as any; });
       const errorMessage = 'Database error';
-      // getAccount always fails — falls through to fallback name; createAccount then throws
-      (linkedInOutreachService.getAccount as jest.Mock).mockRejectedValue(new Error('Unipile unavailable'));
+      // getAccount never finds the account yet — falls through to fallback name; createAccount then throws.
+      // ENG-2840: the fallback is for "not found" only; any other failure is refused before saving.
+      (linkedInOutreachService.getAccount as jest.Mock).mockRejectedValue(
+        Object.assign(new Error('Resource not found'), { structuredError: { status: 404 } }),
+      );
       (createAccount as jest.Mock).mockRejectedValue(new Error(errorMessage));
 
       const response = await request(app).post('/save-account').send({ unipileAccountId: 'acc-123' });

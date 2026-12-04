@@ -13,6 +13,10 @@ import { registerGoogleCalendarRoutes } from './emmaGoogleCalendarRoutes';
 import { registerAssetAndOutreachAccountRoutes } from './emmaAssetRoutes';
 import { registerLeadDraftRoutes } from './emmaLeadDraftRoutes';
 import { registerKbFileReadRoutes } from './emmaKbFileReadRoutes';
+import { registerAskCrmRoutes } from './emmaAskCrmRoutes';
+import { registerCrmAnalysisRoutes } from './emmaCrmAnalysisRoutes';
+import { registerResearchReportRoutes } from './emmaResearchReportRoutes';
+import { registerHtmlTemplateRoutes } from './emmaHtmlTemplateRoutes';
 import { requireEmmaTokenBudget } from '../middleware/emmaTokenBudget';
 import { MCP_ENGAGEMENTS_PER_LEAD, MCP_ENGAGEMENT_MAX_LEAD_BYTES } from '../utils/agentEngagementLimits';
 import { chatbotDb } from '../services/chatbotService';
@@ -65,6 +69,11 @@ registerGoogleCalendarRoutes(router);
 registerAssetAndOutreachAccountRoutes(router);
 registerLeadDraftRoutes(router);
 registerKbFileReadRoutes(router);
+// ENG-2840 (W2-11a): CRM questions and analysis, bounded deep research, new HTML templates.
+registerAskCrmRoutes(router);
+registerCrmAnalysisRoutes(router);
+registerResearchReportRoutes(router);
+registerHtmlTemplateRoutes(router);
 
 // ─── Lazy service imports ───────────────────────────────────────────────────
 
@@ -286,6 +295,8 @@ router.post('/describe-media', async (req: Request, res: Response) => {
   try {
     const svc = await getAgentModeService();
     const { type, url, prompt, llm_model, return_transcript, return_scenes, start_time, end_time, session_id } = req.body;
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, session_id, false))) return;
     if (type !== 'video' && !(await modelInCallerPlan(req, res, llm_model))) return;
     let result;
     if (type === 'video') {
@@ -441,7 +452,7 @@ router.post('/post-on-account', async (req: Request, res: Response) => {
     // YouTube's transfer — happens here, minutes later. Rebuild the run's re-check
     // hook from the session it forwarded so the adapters bind the write to consent
     // as it stands at the write. No session header means an ordinary interactive
-    // call, which is not gated and gets no hook.
+    // call, which is not gated and gets no hook. An outside agent's call carries the id of its key instead, and the hook reads that key again.
     const toolContext = buildScheduledPublishContext(req);
     const result = await svc.postOnConnectedAccount(
       userId(req), req.body.account_id, req.body.content, req.body.media_urls || [],
@@ -488,11 +499,14 @@ router.post('/publish-blog-article', async (req: Request, res: Response) => {
     const publishContext = status === 'published' ? publishRevalidationForForwardedRun(req, 'publish_blog_article') : undefined;
     const withdrawn = await publishWithdrawnMidFlight(publishContext);
     if (withdrawn) return res.json(withdrawn);
+    // ENG-2840: an outside agent's post goes only to the account's own CMS connection.
+    const outsideOnly: [ownCmsOnly?: boolean] = (req as AuthenticatedRequest).outsidePublishKeyId ? [true] : [];
     const svc = await getAgentModeService();
     return res.json(await svc.publishBlogArticle(
       args.title, args.description, args.hero_image_url, args.blog_html_url,
       userId(req), req.header(SCHEDULED_SESSION_HEADER) || '',
-      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized
+      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized,
+      ...outsideOnly
     ));
   } catch (err: any) {
     return res.status(500).json({ message: err.message });
@@ -745,6 +759,9 @@ router.get('/html-templates', async (req: Request, res: Response) => {
 
 router.post('/create-html-from-template', async (req: Request, res: Response) => {
   try {
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    // Checked first, so another account's session answers 404 whatever the model, as on describe-media.
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     if (!(await modelInCallerPlan(req, res, req.body.llm_model))) return;
     const svc = await getAgentModeService();
     const result = await svc.createHtmlFromTemplate(
@@ -777,6 +794,8 @@ router.post('/create-html-template', async (req: Request, res: Response) => {
 // Supports CSS-selector, full, and legacy part modes
 router.post('/update-html-file', async (req: Request, res: Response) => {
   try {
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     const svc = await getAgentModeService();
     const result = await svc.updateHtmlFile(
       req.body.file_url, req.body.update_type,
