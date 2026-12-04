@@ -359,7 +359,9 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // ENG-3241: when the ad account itself refuses this person, reconnecting the
         // same login changes nothing, so the row must not tell them it will. Keyed on
         // the warning so the label can never disagree with the reason shown with it.
-        expiryMessage = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE
+        // An expired token does need a reconnect, whatever else is also wrong.
+        expiryMessage = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE &&
+          getTokenStatus(acc.config.token_expires_at) !== 'expired'
           ? 'Ad account access needed — ask an admin to add you in Meta Business Settings'
           : 'Reconnect required — Meta Ads permission not granted';
       } else if (
