@@ -1324,7 +1324,7 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
                 const nameMatch = task.name.toLowerCase().includes(queryLower);
                 const descMatch = (task.description || '').toLowerCase().includes(queryLower);
                 if (nameMatch || descMatch) {
-                  const summary = `# ${task.name}\n\n**Status:** ${task.status}${task.priority ? `\n**Priority:** ${task.priority}` : ''}${task.assignees.length > 0 ? `\n**Assignees:** ${task.assignees.join(', ')}` : ''}${task.description ? `\n\n${task.description}` : ''}`;
+                  const summary = `# ${task.name}\n\n**Status:** ${task.status}${task.priority ? `\n**Priority:** ${task.priority}` : ''}${task.assignees.length > 0 ? `\n**Assignees:** ${task.assignees.join(', ')}` : ''}\n_Custom fields and attachments are not shown here; read the task to see them._${task.description ? `\n\n${task.description}` : ''}`;
                   results.push({
                     content: truncateToolContent(summary),
                     source: `clickup-tasks/${workspace.name}/${task.name}`
