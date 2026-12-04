@@ -4643,14 +4643,14 @@ export class AgentModeService {
           // ENG-3229: the model called a tool anyway and wrote nothing, so the user would get the canned
           // time limit message with all the gathered work unused. Ask once more over a plain-text history
           // with no tools (see core/plainSynthesis for why nothing lighter works), if a call still fits.
-          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854). A
-          // work-plan answer turn is left alone: its disposition check replaces any text anyway.
+          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854). An
+          // answer turn of a work plan is left alone: its disposition check replaces any text anyway.
           const plainBudgetMs = (turnHardCapMs ?? 0) - Date.now() - PLAIN_SYNTHESIS_MARGIN_MS;
           if (
             truncatedByTimeBudget
             && !plainSynthesisTried
             && !turnHadUsableText
-            && !requireWorkPlanDisposition
+            && !(requireWorkPlanDisposition && workPlanTurnBefore.hasWorkPlan)
             && !isCancelled?.()
             && !sessionLimit?.reached()
             && plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun)
