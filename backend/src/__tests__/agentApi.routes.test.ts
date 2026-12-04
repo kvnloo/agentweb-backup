@@ -253,6 +253,34 @@ describe('Agent API Routes', () => {
     });
   });
 
+  describe('POST /api/v1/agent/api-keys content:publish scope (ENG-2840, publishing directly over MCP)', () => {
+    beforeEach(() => {
+      mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });
+    });
+
+    it('grants content:publish on a regular session, next to the default scopes', async () => {
+      const res = await request(app)
+        .post('/api/v1/agent/api-keys')
+        .send({ keyName: 'Publisher', scopes: ['tools:read', 'tools:execute', 'content:publish'] });
+      expect(res.status).toBe(201);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Publisher', ['tools:read', 'tools:execute', 'content:publish'], undefined, undefined);
+    });
+
+    it('refuses content:publish from a delegated (admin-as-customer) session with 403 and creates no key', async () => {
+      const delegated = express();
+      delegated.use(express.json());
+      delegated.use((req: any, _res, next) => {
+        req.delegateInfo = { adminUserId: 'admin-1', adminEmail: 'a@x.com', isDelegated: true };
+        next();
+      });
+      delegated.use('/api/v1/agent', agentApiRoutes);
+      const res = await request(delegated).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read', 'content:publish'] });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe("The 'content:publish' scope cannot be granted from a delegated session.");
+      expect(mockGenerateKey).not.toHaveBeenCalled();
+    });
+  });
+
   describe('POST /api/v1/agent/api-keys rateLimitPerMin validation (ENG-2840 W2-2)', () => {
     beforeEach(() => {
       mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });

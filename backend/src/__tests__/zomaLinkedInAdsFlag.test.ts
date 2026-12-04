@@ -38,6 +38,7 @@ import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { adsExperienceQuestionText, zomaAdsExperienceOptions, zomaNewToAdsSteps } from '../mcp/zomaAdsExperience';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
 import { linkedInAdsMode, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, zomaToolDefinitions } from '../mcp/zomaToolDefinitions';
@@ -144,7 +145,8 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
 
   it('the advertised tool list equals the Meta + Google + X list, and names LinkedIn nowhere', () => {
     const advertised = toolkitManifest(false);
-    const expected = annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]);
+    // ENG-3226: every list leaves out the tools no customer can use today.
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
     expect(JSON.stringify(advertised)).toBe(JSON.stringify(expected));
     expect(JSON.stringify(advertised)).not.toMatch(LINKEDIN);
     expect(advertised.map((t: any) => t.name)).not.toEqual(expect.arrayContaining(['linkedin_ads_read']));
