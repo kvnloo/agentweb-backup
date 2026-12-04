@@ -78,18 +78,18 @@ export type XConnectStep =
   | { kind: 'redirect'; url: string }
   | { kind: 'page'; status: number; title: string; body: string };
 
-const BACK = 'Go back to your agent and ask it to check Zoma status again.';
+const BACK = 'You can now go back to your agent and ask it to check your Zoma status.';
 const page = (status: number, title: string, body: string): XConnectStep => ({ kind: 'page', status, title, body });
 
 export async function startXAdsConnect(t: unknown, deps: ZomaXAdsConnectDeps): Promise<XConnectStep> {
   if (!deps.enabled()) return page(404, 'Not found', 'Not found.');
   const userId = verifyXAdsConnectLink(t);
-  if (!userId) return page(400, 'Link expired', `This X Ads connect link is invalid or expired. ${BACK}`);
+  if (!userId) return page(400, 'Link expired', `This X Ads connect link is invalid or expired.\n\n${BACK}`);
   const app = await deps.getAppCredentials();
   const callback = `${deps.backendUrl().replace(/\/+$/, '')}${X_ADS_CALLBACK_PATH}`;
   const requestToken = await xRequestToken(app, callback, deps.fetchImpl);
   if (!deps.pending.add(requestToken.token, userId, requestToken.tokenSecret, deps.now())) {
-    return page(429, 'Too many attempts', `Too many pending X Ads connects. Wait 15 minutes, then ${BACK.toLowerCase()}`);
+    return page(429, 'Too many attempts', `Too many pending X Ads connects. Please wait 15 minutes.\n\n${BACK}`);
   }
   return { kind: 'redirect', url: xAuthorizeUrl(requestToken.token) };
 }
@@ -98,13 +98,13 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
   if (!deps.enabled()) return page(404, 'Not found', 'Not found.');
   if (typeof query.denied === 'string') {
     deps.pending.take(query.denied, deps.now());
-    return page(200, 'X Ads not connected', `You declined access on X, so nothing was connected. ${BACK}`);
+    return page(200, 'X Ads not connected', `You declined access on X, so nothing was connected.\n\n${BACK}`);
   }
   if (typeof query.oauth_token !== 'string' || typeof query.oauth_verifier !== 'string') {
-    return page(400, 'Missing parameters', `X did not return the expected parameters. ${BACK}`);
+    return page(400, 'Missing parameters', `X did not return the expected parameters.\n\n${BACK}`);
   }
   const pending = deps.pending.take(query.oauth_token, deps.now());
-  if (!pending) return page(400, 'Link expired', `This X Ads connect attempt expired or was already used. ${BACK}`);
+  if (!pending) return page(400, 'Link expired', `This X Ads connect attempt expired or was already used.\n\n${BACK}`);
 
   const app = await deps.getAppCredentials();
   const access = await xAccessToken(app, { token: query.oauth_token, tokenSecret: pending.tokenSecret }, query.oauth_verifier, deps.fetchImpl);
@@ -115,7 +115,7 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
   });
   const usable = accounts.filter((a) => a && a.id && !a.deleted);
   if (!usable.length) {
-    return page(200, 'No X Ads account', `This X login (@${access.screenName ?? 'unknown'}) cannot manage any X Ads account. Create one at https://ads.x.com (or ask its owner to add you), then ${BACK.toLowerCase()}`);
+    return page(200, 'No X Ads account', `This X login (@${access.screenName ?? 'unknown'}) cannot manage any X Ads account. Create one at https://ads.x.com (or ask its owner to add you).\n\n${BACK}`);
   }
   for (const a of usable) {
     await deps.saveAccount(pending.userId, 'x_ads', {
@@ -134,7 +134,7 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
       },
     });
   }
-  return page(200, 'X Ads connected', `Connected ${usable.length} X Ads account(s): ${usable.map((a) => a.name ?? a.id).join(', ')}. ${BACK}`);
+  return page(200, 'X Ads connected', `Thank you. Your X Ads ${usable.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${usable.map((a) => a.name ?? a.id).join(', ')}.\n\n${BACK}`);
 }
 
 export function defaultZomaXAdsConnectDeps(): ZomaXAdsConnectDeps {

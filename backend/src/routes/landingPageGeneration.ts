@@ -50,6 +50,9 @@ import {
   updateLandingPageMetaTrackingInstalled,
   buildCaptureRoute,
   commitFilesToRepoMain,
+  buildPageSlug,
+  findReusablePageForRoute,
+  findSiteById,
 } from "../services/v0Service";
 import { injectGtmIntoLayout, verifyGtmInjection } from "../utils/gtmInjection";
 import { injectGoogleAdsIntoLayout, verifyGoogleAdsInjection } from "../utils/googleAdsInjection";
@@ -669,6 +672,15 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
 
     const pageName = name || prompt.slice(0, 60);
 
+    // ENG-2840: creating a page needs no publish right, so an outside agent may not use it to build over a live page. Checked here
+    // before anything is written, and again by generateLandingPage where it decides what to build over.
+    const { isOutsideAgentCall } = req as unknown as AuthenticatedRequest;
+    if (isOutsideAgentCall) {
+      // Look where generateLandingPage will: it takes any page of a site to mean that site.
+      const site = typeof site_id === "string" && site_id ? await findSiteById(site_id, userId) : null;
+      await findReusablePageForRoute(userId, buildPageSlug(pageName), site?.githubRepoUrl ? site.siteId ?? site.id : undefined, { refuseOverLive: true });
+    }
+
     // Brand guidelines + market strategy for maximum context. The shared
     // projection resolves the persisted brand logo attachments-first and
     // org-aware — an org member's brand (incl. the uploaded logo) lives on
@@ -736,10 +748,13 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
       bridgeOutUrl: typeof bridge_out_url === "string" ? bridge_out_url : undefined,
       metaPixelOverride,
       googleAds,
+      outsideCaller: isOutsideAgentCall,
     });
     void emitLanderLifecycle("created", { pageId: (result as any)?.id || "unknown", userId, channel: landerChannelFromRequest(req), mode: "cold_start", outcome: (result as any)?.status === "failed" ? "failed" : "ok" });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error generating landing page:", {
       userId: (req as unknown as AuthenticatedRequest).user?.userId,
       errorName: error?.name,
@@ -1074,6 +1089,12 @@ router.delete("/generated/:id", async (req, res: Response) => {
       }
     }
 
+    // ENG-2840: an outside agent's key is read again right before the page is taken off the site.
+    if ((req as unknown as AuthenticatedRequest).outsidePublishKeyId) {
+      const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "delete_landing_page"));
+      if (withdrawn) return res.status(403).json({ error: withdrawn.error });
+    }
+
     const { githubCleanupWarning } = await deleteLandingPageByRecord(page);
     res.json({ success: true, ...(githubCleanupWarning ? { warning: githubCleanupWarning } : {}) });
   } catch (error: any) {
@@ -1111,6 +1132,9 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
 
     const { name } = req.body;
     const newName = name || `${original.name} (copy)`;
+    // ENG-2840: as for /generate.
+    const { isOutsideAgentCall } = req as AuthenticatedRequest;
+    if (isOutsideAgentCall) await findReusablePageForRoute(userId, buildPageSlug(newName), undefined, { refuseOverLive: true });
 
     // Re-generate using the original prompt + full brand context (shared
     // ENG-326 projection — org-aware, persisted logo attachments-first).
@@ -1157,9 +1181,11 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
     // permits.
     const leadListWarning = await ensureLeadListAcceptsPublicSubmissions(leadListId);
 
-    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId);
+    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId, undefined, { outsideCaller: isOutsideAgentCall });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error duplicating:", error);
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }
@@ -1716,9 +1742,6 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
 
     const [, owner, repo] = repoMatch;
     const repoName = repo.replace('.git', '');
-    const { getGitHubOrgToken } = await import("../utils/secretsManager");
-    const { token } = await getGitHubOrgToken();
-
     const branch = (req.query.branch as string) || "main";
     if (!validateBranchName(branch)) {
       return res.status(400).json({ error: "Invalid branch name" });
@@ -1733,6 +1756,9 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
       }
       params.path = filePath;
     }
+
+    const { getGitHubOrgToken } = await import("../utils/secretsManager");
+    const { token } = await getGitHubOrgToken();
 
     let commitsRes;
     try {
@@ -1896,7 +1922,8 @@ router.post("/generated/:id/publish", async (req, res: Response) => {
     // revokes in that window would otherwise still get a public deployment. Rebuild
     // the run's re-check from the session the tool forwarded and run it now, after all
     // the reads and immediately before the write, so no window is left after this
-    // point. No session header means an interactive publish, which is not gated.
+    // point. No session header means an interactive publish, which is not gated; an outside agent's
+    // publish carries the id of its key instead, and that key is read again here.
     // There are TWO writes that can advance main — the standard merge and the 409
     // fallback's force-update — and the fallback reaches its one through a failed
     // merge and another 30s branch read, so a single check up front would let that
@@ -2232,6 +2259,10 @@ router.post("/generated/:id/revert-publish", async (req, res: Response) => {
           "Reverting would discard those changes.",
       });
     }
+
+    // ENG-2840: an outside agent's rollback re-reads its API key here, immediately before the live write.
+    const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req, "revert_landing_page_publish"));
+    if (withdrawn) return res.status(403).json({ error: withdrawn.error });
 
     // Force-reset main back to the pre-merge SHA. Safe for these system-managed
     // repos (no external contributors) — same primitive publish uses to advance main.
@@ -3116,9 +3147,19 @@ router.post("/generated/:id/session-tracking", editRateLimiter, async (req, res:
       return res.status(400).json({ error: "htmlPath must be a string" });
     }
 
+    // ENG-2840: an outside agent's call re-reads its API key immediately before the commit to the live branch.
+    const outsideRecheck = (req as unknown as AuthenticatedRequest).outsidePublishKeyId
+      ? publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "enable_session_tracking")
+      : undefined;
     const result = await enableSessionTrackingForPage(auth.page, {
       overrideExistingTracker: overrideExistingTracker === true,
       ...(htmlPath !== undefined ? { htmlPath } : {}),
+      ...(outsideRecheck ? {
+        beforeCommit: async () => {
+          const withdrawn = await publishWithdrawnMidFlight(outsideRecheck);
+          if (withdrawn) throw new SessionTrackingError("publish_withdrawn", withdrawn.error, 403);
+        },
+      } : {}),
     });
     res.json({
       success: true,
