@@ -5,3 +5,6 @@ config it read before the Page lookup, so a reconnect landing mid-lookup could b
 lost, or a cleared one restored); the rule now runs on the fresh read inside the persist callback. A
 reconnect whose Page lookup failed carried `has_meta_pages: false` over but dropped
 `existing_ads_page_id`; the Page ID is now carried with it.
+
+A reconnect also carries `meta_page_count` with a carried-over Page list, which the Zoma ad CREATE gate
+reads. The sweep writes no Page answer when the stored access token is no longer the one its lookup used.
