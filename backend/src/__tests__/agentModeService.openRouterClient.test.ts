@@ -738,6 +738,12 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
       expect(create).toHaveBeenCalledTimes(2);
     });
 
+    it('sends once for a caller that has no time for a retry (ENG-3229)', async () => {
+      const create = jest.fn().mockResolvedValue(empty);
+      await expect(callWith(create, { requireContent: true, singleAttempt: true })).rejects.toThrow(/MALFORMED_OPENROUTER_RESPONSE/);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves other callers unchanged', async () => {
       const create = jest.fn().mockResolvedValue(empty);
       await callWith(create, {});

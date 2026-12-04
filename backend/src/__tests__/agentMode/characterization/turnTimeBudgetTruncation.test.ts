@@ -84,6 +84,7 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
      * "stamped at the moment the loop starts", the capped-caller case.
      */
     turnStartMs: number | null | undefined = undefined,
+    isCancelled: (() => boolean) | undefined = undefined,
   ) {
     let call = 0;
     const toolsOfferedPerCall: boolean[] = [];
@@ -124,7 +125,7 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       undefined, // onProgress
       undefined, // socketEmit
       false, // isInteractiveShare
-      undefined, // isCancelled
+      isCancelled,
       undefined, // excludeTools
       undefined, // screenshotUrl
       false, // isDelegatedAccess
@@ -286,6 +287,12 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       expect(result.content).toContain('Verified: six posts.');
       expect(result.truncatedByTimeBudget).toBe(true);
       expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
+      // One send, bounded to what is left before the hard cap.
+      const options = callOf(toolsOfferedPerCall.length - 1)[2];
+      expect(options.singleAttempt).toBe(true);
+      expect(options.timeoutMs).toBeLessThanOrEqual(CAP_MS - (elapsedMs - 20_000));
+      // The delivered message carries the usage of both wrap-up calls (15 tokens each).
+      expect(result.responseMessages.filter((m: any) => m.role === 'assistant').at(-1).usage.total_tokens).toBe(30);
       expect(toolsOfferedPerCall[toolsOfferedPerCall.length - 1]).toBe(false);
       const sent = callOf(toolsOfferedPerCall.length - 1)[1];
       expect(sent.some((m: any) => m.role === 'tool' || m.tool_calls)).toBe(false);
@@ -301,6 +308,48 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
       expect(result.content).toMatch(/time limit/i);
       expect(elapsedMs).toBeLessThanOrEqual(CAP_MS);
+    });
+
+    it('is not asked again when the time left is too short for a call', async () => {
+      const { result, finalSynthesisPerCall } = await runRealLoop((call) => search(call), 28_000);
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
+      expect(result.content).toMatch(/time limit/i);
+    });
+
+    it('is not asked again when it wrote text next to the tool call', async () => {
+      const { result, finalSynthesisPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis ? { ...search(call), content: 'Partial results so far.' } : search(call)),
+        20_000,
+      );
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
+      expect(result.content).toContain('Partial results so far.');
+    });
+
+    it.each(['[Tool call: twitter_outreach {"cursor":99}]', '}]'])('does not deliver %s as the answer', async (reply) => {
+      const { result, finalSynthesisPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis && !callOf(call)[2].tools ? { content: reply } : search(call)),
+        20_000,
+      );
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
+      expect(result.content).not.toContain(reply);
+    });
+
+    it('drops the extra answer when the user pressed Stop during the call', async () => {
+      let stopped = false;
+      const { result } = await runRealLoop(
+        (call, isFinalSynthesis) => {
+          if (isFinalSynthesis && !callOf(call)[2].tools) { stopped = true; return { content: 'Too late.' }; }
+          return search(call);
+        },
+        20_000,
+        undefined,
+        () => stopped,
+      );
+
+      expect(result.content).not.toContain('Too late.');
     });
 
     it('keeps the limit message when the extra call fails', async () => {

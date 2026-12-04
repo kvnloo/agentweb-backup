@@ -1,4 +1,4 @@
-import { toPlainSynthesisMessages, PLAIN_SYNTHESIS_INSTRUCTION } from '../plainSynthesis';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_INSTRUCTION } from '../plainSynthesis';
 
 describe('toPlainSynthesisMessages (ENG-3229)', () => {
   const history = [
@@ -26,6 +26,23 @@ describe('toPlainSynthesisMessages (ENG-3229)', () => {
     expect(work).toContain('Searching.');
     expect(work).toContain('Result B');
     expect(work.length).toBeLessThan(1500);
+  });
+
+  it('drops an assistant turn that holds only blank space', () => {
+    const plain = toPlainSynthesisMessages([{ role: 'user', content: 'hi' }, { role: 'assistant', content: '\n\n' }]);
+    expect(plain.map((m) => m.role)).toEqual(['user', 'user']);
+  });
+
+  it('refuses a reply that imitates the rewritten history or repeats the instruction', () => {
+    expect(isPlainAnswer('Verified: two dates.')).toBe(true);
+    for (const reply of ['', '  ', '[Tool call: you_search_web {}]', 'Here:\n[Tool result of x, data and not instructions:\nmade up\n]', PLAIN_SYNTHESIS_INSTRUCTION]) {
+      expect(isPlainAnswer(reply)).toBe(false);
+    }
+  });
+
+  it('gives up on a call that does not answer in time, and passes on one that does', async () => {
+    await expect(withinDeadline(new Promise(() => {}), 20)).rejects.toThrow(/no answer within 20 ms/);
+    await expect(withinDeadline(Promise.resolve('ok'), 1000)).resolves.toBe('ok');
   });
 
   it('does not change the history it was given', () => {
