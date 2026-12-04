@@ -4733,6 +4733,7 @@ export class AgentModeService {
               : Array.isArray(plainContent) ? plainContent.map((item: any) => item?.text || '').filter(Boolean).join('\n') : '';
             if (isPlainAnswer(plainText) && !(synthesisResidueGuardEnabled && isUnusableSynthesis(plainText))) {
               responseMessage.content = plainText;
+              responseContent = plainText;
               content = plainText;
               turnHadUsableText = true;
               finishReason = plain.choices[0].finish_reason;
