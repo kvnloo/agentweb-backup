@@ -684,7 +684,7 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
   .report { max-width: 1040px; margin: 0 auto; background: #fff; border-radius: 16px; padding: 32px; box-shadow: 0 18px 50px rgba(7,11,14,0.08); }
   .brandbar { display: flex; align-items: center; gap: 14px; margin: -32px -32px 28px; padding: 22px 32px; background: ${ZOMA_COLORS.night}; border-radius: 16px 16px 0 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .brandbar span { color: ${ZOMA_COLORS.fg}; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 22px; font-weight: 500; letter-spacing: 0.36em; line-height: 1; text-transform: uppercase; }
-  header h1 { margin: 0 0 4px; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 28px; font-weight: 600; letter-spacing: -0.025em; }
+  header h1 { margin: 0 0 4px; font-family: ${ZOMA_DISPLAY_FONT}; font-size: 21px; font-weight: 600; letter-spacing: -0.02em; }
   header p { margin: 0; color: ${ZOMA_COLORS.inkSoft}; }
   .caveat { margin: 20px 0; padding: 12px 16px; background: #F8F1E9; border-left: 4px solid #C99B72; font-size: 14px; }
   .summary-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; margin: 28px 0; }
