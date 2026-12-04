@@ -87,8 +87,7 @@ function describeValue(field: RawClickUpCustomField): string {
     case 'manual_progress':
     case 'automatic_progress': {
       const progress = value as Record<string, unknown>;
-      const percent = progress.percent_complete ?? progress.percent_completed;
-      return percent !== undefined ? `${percent}%` : asText(value);
+      return progress.percent_complete !== undefined ? `${progress.percent_complete}%` : asText(value);
     }
     default:
       return Array.isArray(value) ? value.map(describeItem).join(', ') : asText(value);
