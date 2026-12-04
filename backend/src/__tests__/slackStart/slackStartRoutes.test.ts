@@ -273,6 +273,27 @@ describe('POST / — start', () => {
     expect(brandBuilds).toHaveLength(1);
   });
 
+  it('treats an expired domain lock as absent: a refused existing-account retry does not re-lock the domain', async () => {
+    const a = app();
+    expect((await start(a)).status).toBe(202);
+    store.locks.get('acme.co')!.expiresAt = 1; // past the 30-day window, TTL not yet swept
+    const retry = await start(a, startBody(), KEY2);
+    expect(retry.status).toBe(409);
+    expect(retry.body.code).toBe('account_exists');
+    expect(store.locks.get('acme.co')!.expiresAt).toBe(1);
+    const colleague = await start(a, startBody({ email: 'kim@acme.co' }), 'key-colleague-000000003', '7.7.7.7');
+    expect(colleague.status).toBe(202);
+  });
+
+  it('a same-key retry does not spend the per-IP budget', async () => {
+    const a = app(makeDeps({ rateLimits: { ipPerHour: 1, domainPerDay: 50 } }));
+    const first = await start(a);
+    expect(first.status).toBe(202);
+    const retry = await start(a);
+    expect(retry.status).toBe(202);
+    expect(retry.body).toEqual(first.body);
+  });
+
   it('never claims an existing account: same email → 409 account_exists and nothing is created', async () => {
     users.set('existing-user', { userId: 'existing-user', email: 'sam@acme.co', patches: [] });
     const res = await start();

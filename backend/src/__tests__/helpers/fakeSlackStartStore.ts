@@ -25,7 +25,10 @@ export function createFakeSlackStartStore(): FakeSlackStartStore {
     counters,
     async createIntake(intake, lock) {
       await tick();
-      if (intakes.has(intake.intakeId) || locks.has(lock.domain)) {
+      const held = locks.get(lock.domain);
+      // Mirrors the DynamoDB condition: an expired lock (TTL not yet swept) is overwritable.
+      const live = held && !(typeof held.expiresAt === 'number' && held.expiresAt * 1000 < Date.now());
+      if (intakes.has(intake.intakeId) || live) {
         return { created: false, lock: locks.has(lock.domain) ? clone(locks.get(lock.domain)!) : null };
       }
       intakes.set(intake.intakeId, clone(intake));

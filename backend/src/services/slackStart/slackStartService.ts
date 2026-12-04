@@ -205,7 +205,8 @@ export function createSlackStartService(deps: SlackStartDeps): SlackStartService
 
   async function replayIfSameRequest(domain: string, keyHash: string, email: string): Promise<ServiceResult | 'no-lock' | 'other'> {
     const lock = await deps.store.getDomainLock(domain);
-    if (!lock) return 'no-lock';
+    // TTL deletion is lazy: an expired lock is no lock (createIntake's condition overwrites it).
+    if (!lock || (typeof lock.expiresAt === 'number' && lock.expiresAt * 1000 <= deps.now().getTime())) return 'no-lock';
     if (lock.idempotencyKeyHash !== keyHash) return 'other';
     const intake = await deps.store.getIntake(lock.intakeId);
     if (!intake || intake.email !== email) return 'other';
@@ -231,12 +232,14 @@ export function createSlackStartService(deps: SlackStartDeps): SlackStartService
       if (utm === 'invalid') return fail(400, 'invalid_utm', errors().generic);
       const keyHash = sha256(idempotencyKey);
 
+      // Same-key retries of an accepted start are free: they return the original intake
+      // and never spend the per-IP budget.
+      const replay = await replayIfSameRequest(email.domain, keyHash, email.email);
+      if (typeof replay === 'object') return replay;
+
       if (!(await deps.store.consumeRate('ip', sha256(ip || 'unknown'), deps.rateLimits.ipPerHour, HOUR_MS, deps.now()))) {
         return fail(429, 'rate_limited', errors().rateLimited);
       }
-
-      const replay = await replayIfSameRequest(email.domain, keyHash, email.email);
-      if (typeof replay === 'object') return replay;
 
       const captcha = await deps.verifyCaptcha(body?.captchaToken, ip);
       if (!captcha.ok) {
@@ -252,7 +255,8 @@ export function createSlackStartService(deps: SlackStartDeps): SlackStartService
         return fail(429, 'rate_limited', errors().rateLimited);
       }
 
-      if (replay === 'no-lock' && (await deps.findUserByEmail(email.email))) {
+      // Check before writing any intake/lock so a refused start never (re)locks the domain.
+      if (await deps.findUserByEmail(email.email)) {
         return fail(409, 'account_exists', errors().accountExists);
       }
 

@@ -75,6 +75,8 @@ export interface DomainLock {
   intakeId: string;
   idempotencyKeyHash: string;
   createdAt: string;
+  /** Epoch seconds (DynamoDB TTL). TTL deletes lazily, so readers must treat a past value as absent. */
+  expiresAt?: number;
 }
 
 export interface UpdateCondition {
