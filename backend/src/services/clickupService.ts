@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { userDb, orgDb } from './db';
 import { decryptPassword } from '../utils/crypto';
+import { formatClickUpCustomFields } from '../utils/clickUpCustomFields';
 
 const CLICKUP_API_V2 = 'https://api.clickup.com/api/v2';
 const CLICKUP_API_V3 = 'https://api.clickup.com/api/v3';
@@ -199,16 +200,20 @@ function mapTask(task: any): ClickUpTask {
   };
 }
 
-/**
- * Fetch a single task by ID (returns full details including attachments).
- */
-export async function getTask(accessToken: string, taskId: string): Promise<ClickUpTask> {
+async function fetchRawTask(accessToken: string, taskId: string): Promise<any> {
   const headers = { Authorization: accessToken };
   const response = await axios.get<any>(
     `${CLICKUP_API_V2}/task/${taskId}`,
     { headers }
   );
-  return mapTask(response.data);
+  return response.data;
+}
+
+/**
+ * Fetch a single task by ID (returns full details including attachments).
+ */
+export async function getTask(accessToken: string, taskId: string): Promise<ClickUpTask> {
+  return mapTask(await fetchRawTask(accessToken, taskId));
 }
 
 /**
@@ -360,7 +365,8 @@ export async function editPage(
  * Read a single task and format it as markdown.
  */
 export async function readTaskContent(accessToken: string, taskId: string): Promise<string> {
-  const task = await getTask(accessToken, taskId);
+  const raw = await fetchRawTask(accessToken, taskId);
+  const task = mapTask(raw);
 
   const parts: string[] = [];
   parts.push(`# ${task.name}`);
@@ -382,6 +388,14 @@ export async function readTaskContent(accessToken: string, taskId: string): Prom
   }
   if (task.tags.length > 0) {
     parts.push(`**Tags:** ${task.tags.join(', ')}`);
+  }
+
+  const customFields = formatClickUpCustomFields(raw.custom_fields);
+  if (customFields.length > 0) {
+    parts.push('');
+    parts.push('## Custom Fields');
+    parts.push('');
+    parts.push(...customFields);
   }
 
   // Description
