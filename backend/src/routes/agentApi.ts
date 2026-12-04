@@ -6,6 +6,7 @@ import {
   API_KEY_SCOPE_EXECUTE,
   API_KEY_SCOPE_GTM_EMAIL,
   API_KEY_SCOPE_MEMORY_ORG,
+  API_KEY_SCOPE_CONTENT_PUBLISH,
   API_KEY_SCOPE_READ,
   API_KEY_SCOPE_SMARTLEAD_CONTROL,
   API_KEY_SCOPE_SMARTLEAD_READ,
@@ -19,6 +20,7 @@ const GRANTABLE_API_KEY_SCOPES: readonly string[] = [
   API_KEY_SCOPE_SMARTLEAD_CONTROL,
   API_KEY_SCOPE_MEMORY_ORG,
   API_KEY_SCOPE_GTM_EMAIL,
+  API_KEY_SCOPE_CONTENT_PUBLISH,
 ];
 
 /** Highest per-minute rate a key may be minted with: ten times the default of 60, far above what any agent has used (prod: 60 and 10). */
@@ -84,6 +86,12 @@ router.post(
         if (scopes.includes(API_KEY_SCOPE_GTM_EMAIL) && authReq.delegateInfo?.isDelegated) {
           return res.status(403).json({
             error: `The '${API_KEY_SCOPE_GTM_EMAIL}' scope cannot be granted from a delegated session.`,
+          });
+        }
+        // A live post under the customer's name cannot be taken back: the account owner grants that, not someone acting for them.
+        if (scopes.includes(API_KEY_SCOPE_CONTENT_PUBLISH) && authReq.delegateInfo?.isDelegated) {
+          return res.status(403).json({
+            error: `The '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope cannot be granted from a delegated session.`,
           });
         }
         // Same for the customer's own Smartlead account: the customer grants it, not someone acting for them.
