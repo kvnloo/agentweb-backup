@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { getAccessToken, getWorkspaces, listDocs, readDocContent, listTasks, readTaskContent, createDoc, editPage } from '../services/clickupService';
+import { getAccessToken, getWorkspaces, listDocs, readDocContent, listTasks, listTaskSummaries, readTaskContent, createDoc, editPage } from '../services/clickupService';
 
 jest.mock('axios');
 const mockAxiosGet = axios.get as jest.Mock;
@@ -485,6 +485,84 @@ describe('clickupService', () => {
         { id: 'att-1', title: 'file.pdf', url: 'https://att.url/file.pdf', size: undefined },
         { id: 'att-2', title: '', url: 'https://att.url/noname', size: undefined },
       ]);
+    });
+  });
+
+  // ENG-3229
+  describe('listTaskSummaries', () => {
+    it('asks for the list pages only, one request per page, never one per task', async () => {
+      const page = (from: number, count: number, last: boolean) => ({
+        data: { tasks: Array.from({ length: count }, (_, i) => ({ id: `t${from + i}`, name: `Task ${from + i}` })), last_page: last },
+      });
+      mockAxiosGet.mockResolvedValueOnce(page(0, 100, false)).mockResolvedValueOnce(page(100, 18, true));
+
+      const tasks = await listTaskSummaries('ck_token', 'ws-1');
+
+      expect(tasks).toHaveLength(118);
+      expect(mockAxiosGet.mock.calls.map((c) => c[0])).toEqual([
+        'https://api.clickup.com/api/v2/team/ws-1/task?page=0',
+        'https://api.clickup.com/api/v2/team/ws-1/task?page=1',
+      ]);
+    });
+  });
+
+  describe('readTaskContent custom fields (ENG-3229)', () => {
+    const options = [{ id: 'opt-a', name: 'Interoperability', orderindex: 0 }, { id: 'opt-b', name: 'Opportunistic', orderindex: 1 }];
+    const read = async (customFields: unknown[]) => {
+      mockAxiosGet.mockResolvedValueOnce({ data: { id: 'task-1', name: 'Event', custom_fields: customFields } });
+      return readTaskContent('ck_token', 'task-1');
+    };
+
+    it('names the chosen option whether ClickUp returns its order index or its id', async () => {
+      const content = await read([
+        { name: 'Conference Type', type: 'drop_down', value: 1, type_config: { options } },
+        { name: 'Second Type', type: 'drop_down', value: 'opt-a', type_config: { options } },
+        { name: 'First Type', type: 'drop_down', value: 0, type_config: { options } },
+        { name: 'Tracks', type: 'labels', value: ['l2', 'l1'], type_config: { options: [{ id: 'l1', label: 'Payer' }, { id: 'l2', label: 'Provider' }] } },
+      ]);
+      expect(content).toContain('## Custom Fields');
+      expect(content).toContain('- Conference Type: Opportunistic');
+      expect(content).toContain('- Second Type: Interoperability');
+      expect(content).toContain('- First Type: Interoperability');
+      expect(content).toContain('- Tracks: Provider, Payer');
+    });
+
+    it('shows a field with no value as not set, and keeps false and zero', async () => {
+      const content = await read([
+        { name: 'Booth', type: 'drop_down', type_config: { options } },
+        { name: 'Notes', type: 'text', value: '' },
+        { name: 'Guests', type: 'users', value: [] },
+        { name: 'Confirmed', type: 'checkbox', value: false },
+        { name: 'Cost', type: 'number', value: 0 },
+      ]);
+      for (const line of ['- Booth: (not set)', '- Notes: (not set)', '- Guests: (not set)', '- Confirmed: false', '- Cost: 0']) {
+        expect(content).toContain(line);
+      }
+    });
+
+    it('renders dates, money, places, people, files and progress readably', async () => {
+      const content = await read([
+        { name: 'Deadline', type: 'date', value: '1812240000000' },
+        { name: 'Fee', type: 'currency', value: '2500', type_config: { currency_type: 'USD' } },
+        { name: 'Venue', type: 'location', value: { formatted_address: 'Denver, CO, USA', location: { lat: 1, lng: 2 } } },
+        { name: 'Owner', type: 'users', value: [{ id: 1, username: 'alice' }] },
+        { name: 'Deck', type: 'attachment', value: [{ title: 'deck.pdf', url: 'https://att.url/deck.pdf' }] },
+        { name: 'Done', type: 'manual_progress', value: { percent_complete: 40 } },
+        { name: 'Multi', type: 'text', value: 'line one\nline two' },
+        { name: 'Odd', type: 'something_new', value: { a: 1 } },
+        { name: 'Gone', type: 'drop_down', value: 9, type_config: { options } },
+      ]);
+      for (const line of [
+        `- Deadline: ${new Date(1812240000000).toISOString()}`, '- Fee: 2500 USD', '- Venue: Denver, CO, USA', '- Owner: alice',
+        '- Deck: deck.pdf (https://att.url/deck.pdf)', '- Done: 40%', '- Multi: line one line two', '- Odd: {"a":1}',
+        '- Gone: unrecognised option 9',
+      ]) {
+        expect(content).toContain(line);
+      }
+    });
+
+    it('adds no section to a task without custom fields', async () => {
+      expect(await read([])).not.toContain('## Custom Fields');
     });
   });
 

@@ -60,7 +60,10 @@ describe('identity: req.user.userId only', () => {
     mockRead.mockResolvedValue(taskOk('hello'));
     const res = await post({ files: [{ kb_identifier: TASK_UUID, file_name: 'a.md' }, { kb_identifier: TASK_NUMERIC, file_name: 'knowledge-base.txt' }] });
     expect(res.status).toBe(200);
-    expect(mockRead.mock.calls).toStrictEqual([[TASK_UUID, 'a.md', 'caller-1'], [TASK_NUMERIC, 'knowledge-base.txt', 'caller-1']]);
+    const shared = { clickUpTaskLists: new Map() };
+    expect(mockRead.mock.calls).toStrictEqual([[TASK_UUID, 'a.md', 'caller-1', shared], [TASK_NUMERIC, 'knowledge-base.txt', 'caller-1', shared]]);
+    // ENG-3229: one read context per call, so a ClickUp task list is fetched once for all of its files.
+    expect(mockRead.mock.calls[1][3]).toBe(mockRead.mock.calls[0][3]);
   });
 
   it('refuses identity fields in the body or in an entry by name (400), reading nothing', async () => {
