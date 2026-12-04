@@ -381,6 +381,16 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       expect(result.content).toContain('Verified: six posts.');
     });
 
+    it('is asked again for an answered card in a work plan with no pending step', async () => {
+      installStandardMockDeps({
+        sessionId: 'test-session', messages: [], associatedSkills: null,
+        workPlan: { title: 'Plan', steps: [{ stepCount: 1, title: 'Step 1', status: 'completed' }], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      });
+      const { result } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(result.content).toContain('Verified: six posts.');
+    });
+
     it('is not asked again on an answer turn of a work plan, whose own check replaces the text', async () => {
       installStandardMockDeps({
         sessionId: 'test-session', messages: [], associatedSkills: null,
