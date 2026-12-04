@@ -139,7 +139,8 @@ import {
   getWorkspaces as getClickUpWorkspaces,
   listDocs as listClickUpDocs,
   readDocContent as readClickUpDocContent,
-  listTasks as listClickUpTasks,
+  listTaskSummaries as listClickUpTaskSummaries,
+  type ClickUpTask,
   readTaskContent as readClickUpTaskContent,
   createDoc as createClickUpDoc,
   createPageInDoc as createClickUpPageInDoc,
@@ -1316,7 +1317,7 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
           const queryLower = query.toLowerCase();
           for (const workspace of workspaces) {
             try {
-              const tasks = await listClickUpTasks(clickUpToken, workspace.id);
+              const tasks = await listClickUpTaskSummaries(clickUpToken, workspace.id);
               let clickUpTaskResultCount = 0;
               for (const task of tasks) {
                 if (clickUpTaskResultCount >= limitedMaxResults) break;
@@ -2005,7 +2006,7 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
         const workspaces = await getClickUpWorkspaces(clickUpToken);
         for (const workspace of workspaces) {
           try {
-            const tasks = await listClickUpTasks(clickUpToken, workspace.id);
+            const tasks = await listClickUpTaskSummaries(clickUpToken, workspace.id);
             const clickUpTaskFiles = tasks.map(task => ({
               fileName: task.name,
               fileSize: 0,
@@ -2014,7 +2015,6 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
               priority: task.priority,
               dueDate: task.dueDate,
               assignees: task.assignees,
-              attachmentCount: task.attachments.length,
               dateCreated: task.dateCreated,
               dateUpdated: task.dateUpdated,
             }));
@@ -2215,7 +2215,7 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
 
     return {
       success: true,
-      message: `Found ${knowledgeBases.length} knowledge base(s) with ${totalFiles} file(s)${appliedFilters.length ? ` (filters: ${appliedFilters.join(', ')})` : ''}${hasMorePages ? '. Some sources have more files — use limit/offset to paginate.' : ''}${hasThrottledFolderScan ? ' Google Drive rate-limited the scan of some folders — a temporary quota answer, not a size or permissions problem; wait a minute and retry rather than narrowing.' : ''}${hasIncompleteFolderScanBeyondThrottle ? ' Some Google Drive folders were too large to fully scan or could not be accessed — their file listings may be incomplete.' : ''}${hasLowerBoundTotals ? ' Some Google Drive totalFiles counts are a lower bound, not exact — the query hit its per-page cap before counting everything.' : ''}${failedDriveCount > 0 ? ` ${failedDriveCount} Google Drive source(s) could not be fully listed (see listingFailed) — their file lists may be empty OR partial, so treat any file missing from them as unknown, not absent.` : ''}${driveEnumerationFailed ? ' Google Drive sources could not be fully enumerated — some may be missing from this listing entirely.' : ''}${hasNestedRoots ? ' Some Google Drive sources are nested inside another registered source (see nestedUnder) — their files are the same files already counted under the parent, not additional ones.' : ''}. For Google Drive files, use kb_identifier starting with "gdrive:" and the file name to read them. For ClickUp docs, use kb_identifier starting with "clickup:" and the doc name to read them — each doc file entry has a docId you can pass as parent_doc_id to write_clickup_doc to create content inside that doc. For ClickUp tasks, use kb_identifier starting with "clickup-tasks:" and the task name to read them. For ClickUp task-hierarchy folders (clickup-folder:), these are for reference only and cannot be used as doc write targets. For Foreplay ads, use kb_identifier "foreplay-swipefile" or "foreplay-board:BOARD_ID" and the ad name to read them.`,
+      message: `Found ${knowledgeBases.length} knowledge base(s) with ${totalFiles} file(s)${appliedFilters.length ? ` (filters: ${appliedFilters.join(', ')})` : ''}${hasMorePages ? '. Some sources have more files — use limit/offset to paginate.' : ''}${hasThrottledFolderScan ? ' Google Drive rate-limited the scan of some folders — a temporary quota answer, not a size or permissions problem; wait a minute and retry rather than narrowing.' : ''}${hasIncompleteFolderScanBeyondThrottle ? ' Some Google Drive folders were too large to fully scan or could not be accessed — their file listings may be incomplete.' : ''}${hasLowerBoundTotals ? ' Some Google Drive totalFiles counts are a lower bound, not exact — the query hit its per-page cap before counting everything.' : ''}${failedDriveCount > 0 ? ` ${failedDriveCount} Google Drive source(s) could not be fully listed (see listingFailed) — their file lists may be empty OR partial, so treat any file missing from them as unknown, not absent.` : ''}${driveEnumerationFailed ? ' Google Drive sources could not be fully enumerated — some may be missing from this listing entirely.' : ''}${hasNestedRoots ? ' Some Google Drive sources are nested inside another registered source (see nestedUnder) — their files are the same files already counted under the parent, not additional ones.' : ''}. For Google Drive files, use kb_identifier starting with "gdrive:" and the file name to read them. For ClickUp docs, use kb_identifier starting with "clickup:" and the doc name to read them — each doc file entry has a docId you can pass as parent_doc_id to write_clickup_doc to create content inside that doc. For ClickUp tasks, use kb_identifier starting with "clickup-tasks:" and the task name to read them; task entries here do not include custom field values or attachments, so read a task before saying it lacks either. For ClickUp task-hierarchy folders (clickup-folder:), these are for reference only and cannot be used as doc write targets. For Foreplay ads, use kb_identifier "foreplay-swipefile" or "foreplay-board:BOARD_ID" and the ad name to read them.`,
       // Same rule as the per-source objects: every completeness flag ahead of the payload,
       // because `knowledge_bases` is what pushes this result past the offload threshold and
       // anything after it falls outside the sealed prefix the model actually reads.
@@ -2240,6 +2240,15 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
   }
 }
 
+/**
+ * What the files of ONE read call share. A ClickUp task is found by name in its workspace's
+ * task list, which is fetched once per call and not once per file (ENG-3229). Never keep it
+ * beyond the call: it holds one caller's view of their workspace.
+ */
+export interface KnowledgeBaseReadContext {
+  clickUpTaskLists: Map<string, ClickUpTask[]>;
+}
+
 // Read multiple knowledge base files; each entry must include kb_identifier (taskId) and file_name
 export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: string; file_name: string }>, userId: string): Promise<any> {
   try {
@@ -2251,6 +2260,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
     }
 
     const results: any[] = [];
+    const context: KnowledgeBaseReadContext = { clickUpTaskLists: new Map() };
 
     for (const entry of files) {
       const kbIdentifier = entry?.kb_identifier;
@@ -2265,7 +2275,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
       }
 
       try {
-        const result = await readSingleKnowledgeBaseFile(kbIdentifier, fileName, userId);
+        const result = await readSingleKnowledgeBaseFile(kbIdentifier, fileName, userId, context);
         results.push(result);
       } catch (err: any) {
         results.push({
@@ -2291,7 +2301,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
 }
 
 // Helper: read a single knowledge base file
-export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName: string, userId: string): Promise<any> {
+export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName: string, userId: string, context?: KnowledgeBaseReadContext): Promise<any> {
   // Handle Google Drive shared folder files (identifier starts with "gdrive:")
   if (kbIdentifier.startsWith('gdrive:')) {
     return await readGoogleDriveSharedFile(kbIdentifier, fileName, userId);
@@ -2305,7 +2315,7 @@ export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName
 
   // Handle ClickUp tasks (identifier starts with "clickup-tasks:")
   if (kbIdentifier.startsWith('clickup-tasks:')) {
-    return await readClickUpTask(kbIdentifier, fileName, userId);
+    return await readClickUpTask(kbIdentifier, fileName, userId, context);
   }
 
   // Handle ClickUp docs (identifier starts with "clickup:")
@@ -2968,7 +2978,7 @@ export async function readClickUpSharedDoc(kbIdentifier: string, fileName: strin
 }
 
 // Helper: read a task from a ClickUp workspace
-export async function readClickUpTask(kbIdentifier: string, fileName: string, userId: string): Promise<any> {
+export async function readClickUpTask(kbIdentifier: string, fileName: string, userId: string, context?: KnowledgeBaseReadContext): Promise<any> {
   const workspaceId = kbIdentifier.replace('clickup-tasks:', '');
 
   try {
@@ -2985,7 +2995,11 @@ export async function readClickUpTask(kbIdentifier: string, fileName: string, us
     }
 
     // Find the task by name in the workspace
-    const tasks = await listClickUpTasks(clickUpToken, workspaceId);
+    let tasks = context?.clickUpTaskLists.get(workspaceId);
+    if (!tasks) {
+      tasks = await listClickUpTaskSummaries(clickUpToken, workspaceId);
+      context?.clickUpTaskLists.set(workspaceId, tasks);
+    }
     const task = tasks.find(t => t.name === fileName);
     if (!task) {
       return { success: false, message: `Task "${fileName}" not found in ClickUp workspace "${workspace.name}"` };

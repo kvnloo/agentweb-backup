@@ -212,11 +212,11 @@ export async function getTask(accessToken: string, taskId: string): Promise<Clic
 }
 
 /**
- * List all tasks in a workspace (paginated via v2 API).
- * Enriches each task with attachment data from individual task fetches,
- * since the list endpoint may not include attachments.
+ * List all tasks in a workspace from the list pages alone (paginated via v2 API, one
+ * request per 100 tasks). Do not rely on `attachments` here: the list pages may not carry
+ * them. Use this to find or enumerate tasks, and fetch the ones you need by id (ENG-3229).
  */
-export async function listTasks(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
+export async function listTaskSummaries(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
   const allTasks: any[] = [];
   let page = 0;
   const headers = { Authorization: accessToken };
@@ -232,7 +232,17 @@ export async function listTasks(accessToken: string, teamId: string): Promise<Cl
     page++;
   } while (!lastPage);
 
-  const mapped = allTasks.map(mapTask);
+  return allTasks.map(mapTask);
+}
+
+/**
+ * List all tasks in a workspace WITH their attachments, for the Knowledge Bases page.
+ * Costs one extra request per task whose list entry has no attachments, so in a large
+ * workspace this is hundreds of requests and more than a minute. Never call it to look up
+ * a single task or from an agent turn (ENG-3229).
+ */
+export async function listTasks(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
+  const mapped = await listTaskSummaries(accessToken, teamId);
 
   // Enrich tasks that have no attachments from the list response
   // by fetching individual task details (the single-task endpoint returns attachments).
