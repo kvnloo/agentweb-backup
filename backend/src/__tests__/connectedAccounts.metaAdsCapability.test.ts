@@ -136,6 +136,7 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     expect(account.status).toBe('disconnected');
     expect(account.expiry_message).toBe('Ad account access needed — ask an admin to add you in Meta Business Settings');
     expect(account.capability_warning).toContain('Reconnecting will not fix this');
+    expect(account.ad_account_access_needed).toBe(true);
   });
 
   it('ENG-3241: an app-permission refusal still asks for a reconnect', async () => {
@@ -146,6 +147,7 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     const account = await listAccounts();
 
     expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
   });
 
   it('ENG-3241: declined permissions outrank a recorded asset tier', async () => {
@@ -156,6 +158,7 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
     const account = await listAccounts();
 
     expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
   });
 
   it('ENG-3241: an expired token on an asset-tier refusal still says to reconnect', async () => {
@@ -173,6 +176,7 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
 
     expect(account.status).toBe('disconnected');
     expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
   });
 
   it('ENG-3241: a failed permissions check outranks a recorded asset tier', async () => {
@@ -189,6 +193,7 @@ describe('GET /connected-accounts — Meta Ads capability (ENG-1158)', () => {
 
     expect(account.expiry_message).toBe('Reconnect required — Meta Ads permission not granted');
     expect(account.capability_warning).toContain('permissions unavailable');
+    expect(account).not.toHaveProperty('ad_account_access_needed');
   });
 
   it('carries the actionable reason so the UI can explain what to approve', async () => {
