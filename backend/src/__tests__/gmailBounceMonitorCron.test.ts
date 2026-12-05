@@ -11,7 +11,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ updateAccountConfig: jest.
 jest.mock('../services/gmailService', () => ({ gmailService: { listRawMessages: jest.fn(), hasMessages: jest.fn() } }));
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { addEmailEvent: jest.fn() } }));
 
-import { runGmailBounceMonitor, parseHardBounces, originalMessageId } from '../cron/gmailBounceMonitorCron';
+import { runGmailBounceMonitor, parseHardBounces, originalMessageId, FIRST_RUN_LOOKBACK_MS } from '../cron/gmailBounceMonitorCron';
 import { userDb, crmDb } from '../services/db';
 import { updateAccountConfig } from '../services/connectedAccountsDb';
 import { gmailService } from '../services/gmailService';
@@ -105,12 +105,28 @@ describe('runGmailBounceMonitor', () => {
     connected_accounts: [{ platform: 'gmail', account_id: SENDER, config: { email: SENDER, ...(cursor && { lastBounceCheckAt: cursor }) } }],
   });
 
-  it('seeds the cursor on first run without scanning history', async () => {
+  it('on first run scans a bounded 7-day backlog and flags a correlated bounce that predates the monitor', async () => {
+    const now = Date.now();
     (userDb.getAllUsers as jest.Mock).mockResolvedValue([user()]);
+    const received = new Date(now - 60_000).toISOString();
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm0', receivedAt: received, raw: hardDsn('gone@example.com') }]);
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1' });
     const s = await runGmailBounceMonitor();
-    expect(gmailService.listRawMessages).not.toHaveBeenCalled();
-    expect(updateAccountConfig).toHaveBeenCalledWith('u1', 'gmail', SENDER, { lastBounceCheckAt: expect.any(String) });
+    const query = (gmailService.listRawMessages as jest.Mock).mock.calls[0][2] as string;
+    const afterSec = Number(query.match(/after:(\d+)/)![1]);
+    expect(afterSec).toBeLessThanOrEqual(Math.floor((now - FIRST_RUN_LOOKBACK_MS) / 1000) + 5);
+    expect(afterSec).toBeGreaterThanOrEqual(Math.floor((now - FIRST_RUN_LOOKBACK_MS) / 1000) - 5);
+    expect(crmDb.updateLead).toHaveBeenCalledWith('L1', 'lead1', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }));
+    expect(updateAccountConfig).toHaveBeenCalledWith('u1', 'gmail', SENDER, { lastBounceCheckAt: received });
     expect(s.gmailAccounts).toBe(1);
+  });
+
+  it('on first run with no bounces still persists the lookback cursor', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user()]);
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([]);
+    await runGmailBounceMonitor();
+    expect(updateAccountConfig).toHaveBeenCalledWith('u1', 'gmail', SENDER, { lastBounceCheckAt: expect.any(String) });
   });
 
   it('flags the lead in every list, records email.bounced, advances the cursor', async () => {

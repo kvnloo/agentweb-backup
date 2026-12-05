@@ -21,6 +21,8 @@ import { emailEventsDb } from '../services/emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
 
 const TAG = '[gmailBounceMonitorCron]';
+// Backlog window scanned the first time an account is seen (ENG-2981 Opslane P1).
+export const FIRST_RUN_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 const DSN_QUERY = 'from:(mailer-daemon OR postmaster)';
 const MAX_MESSAGES_PER_RUN = 100;
 
@@ -246,17 +248,11 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
       summary.gmailAccounts++;
       const config = account.config as GmailConfig;
       const senderEmail = (config?.email || account.account_id || '').toLowerCase();
-      const storedCursor = config?.lastBounceCheckAt;
-      // First run: seed the watermark to now rather than scanning history.
-      if (!storedCursor) {
-        try {
-          await updateAccountConfig(user.userId, 'gmail', account.account_id, { lastBounceCheckAt: new Date().toISOString() });
-        } catch (error) {
-          summary.failed++;
-          console.error(`${TAG} Failed to seed cursor for user ${user.userId} (gmail account):`, error);
-        }
-        continue;
-      }
+      // First run: start from a bounded lookback instead of "now", so a bounce that landed
+      // before the monitor first saw this account (e.g. right after connect) is still handled.
+      // The outbound-correlation guard below keeps the backlog scan from flagging strangers.
+      const storedCursor =
+        config?.lastBounceCheckAt || new Date(Date.now() - FIRST_RUN_LOOKBACK_MS).toISOString();
 
       // Only the tenant's own domain partitions email.bounced events. Never fall back to the
       // sender mail domain: a public domain (gmail.com) would be shared across tenants.
@@ -271,6 +267,7 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
           MAX_MESSAGES_PER_RUN,
         );
         let newCursor = storedCursor;
+        const firstRun = !config?.lastBounceCheckAt;
         // Process oldest first so the watermark only ever covers handled mail.
         const ordered = [...messages].sort((a, b) => (a.receivedAt || '').localeCompare(b.receivedAt || ''));
         for (const message of ordered) {
@@ -291,7 +288,7 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
             }
           }
         }
-        if (newCursor !== storedCursor) {
+        if (newCursor !== storedCursor || firstRun) {
           await updateAccountConfig(user.userId, 'gmail', account.account_id, { lastBounceCheckAt: newCursor });
         }
       } catch (error) {
