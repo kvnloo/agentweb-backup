@@ -31,7 +31,7 @@ export function applySsmParameters(
   const skipped: string[] = [];
   for (const p of params) {
     const name = (p.Name || '').split('/').pop() || '';
-    if (!NAME_RE.test(name) || p.Value === undefined || p.Type === 'SecureString') {
+    if (!NAME_RE.test(name) || p.Value === undefined || p.Type !== 'String') {
       if (name) skipped.push(name);
       continue;
     }
