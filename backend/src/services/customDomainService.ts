@@ -189,7 +189,7 @@ export function domainFamily(host: string): string {
  * AgentWeb's one Vercel team, so Vercel is not relied on to ask a second account for proof of a name under a domain the team holds.
  * A record of any status counts, with two exceptions: one on the very project being added to (the caller may already manage what it
  * serves, so a domain a colleague connected before leaving can be added again), and one the registration job claimed but never confirmed.
- * A lookup that fails throws, so nothing is added.
+ * Adding again a host the caller already has on that project is never refused. A lookup that fails throws, so nothing is added.
  * The table has no index by domain, so all of it is read: it is small, and a custom domain is added rarely.
  */
 export async function isDomainHeldByAnotherAccount(userId: string, host: string, vercelProjectId: string): Promise<boolean> {
@@ -206,7 +206,11 @@ export async function isDomainHeldByAnotherAccount(userId: string, host: string,
       })
       .promise();
     for (const item of page.Items ?? []) {
-      if (item.vercelProjectId === vercelProjectId || item.unconfirmed) continue;
+      if (item.unconfirmed) continue;
+      if (item.vercelProjectId === vercelProjectId) {
+        if (item.userId === userId && item.domain === host) return false;
+        continue;
+      }
       if (item.userId && item.userId !== userId && item.domain && domainFamily(item.domain) === family) holders.add(item.userId);
     }
     ExclusiveStartKey = page.LastEvaluatedKey;
@@ -648,8 +652,8 @@ export async function verifyDomain(
         TableName: TABLE_NAME,
         Key: { id: domainId },
         UpdateExpression:
-          "SET #status = :status, updatedAt = :updatedAt REMOVE verificationRecords",
-        ExpressionAttributeNames: { "#status": "status" },
+          "SET #status = :status, updatedAt = :updatedAt REMOVE verificationRecords, #unconfirmed",
+        ExpressionAttributeNames: { "#status": "status", "#unconfirmed": "unconfirmed" },
         ExpressionAttributeValues: {
           ":status": "active",
           ":updatedAt": new Date().toISOString(),
