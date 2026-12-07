@@ -424,7 +424,7 @@ export async function readTaskContent(accessToken: string, taskId: string): Prom
 // ENG-755: create tasks in a ClickUp List with custom-field values.
 // ---------------------------------------------------------------------------
 
-export type ClickUpTaskErrorCode = 'AUTH_FAILED' | 'UNKNOWN_FIELD' | 'INVALID_VALUE' | 'LIST_NOT_FOUND' | 'API_ERROR';
+export type ClickUpTaskErrorCode = 'AUTH_FAILED' | 'UNKNOWN_FIELD' | 'INVALID_VALUE' | 'LIST_NOT_FOUND' | 'TASK_NOT_FOUND' | 'API_ERROR';
 
 export class ClickUpTaskError extends Error {
   constructor(public readonly code: ClickUpTaskErrorCode, message: string) {
@@ -572,4 +572,85 @@ export async function createTaskInList(
   } catch (error) {
     throw toTaskError(error);
   }
+}
+
+export interface UpdateClickUpTaskInput {
+  name?: string;
+  description?: string;
+  status?: string;
+  priority?: number;
+  dueDate?: number;
+  /** Keyed by custom field name (case-insensitive) or id; validated against the task's List schema. */
+  customFields?: Record<string, unknown>;
+}
+
+function toTaskNotFound(error: any): ClickUpTaskError {
+  const mapped = toTaskError(error);
+  if (mapped.code === 'LIST_NOT_FOUND' && error?.response?.status === 404) {
+    return new ClickUpTaskError('TASK_NOT_FOUND', mapped.message.replace('ClickUp list not found', 'ClickUp task not found'));
+  }
+  return mapped;
+}
+
+/**
+ * Update an existing task (ENG-3230): standard fields via PUT /task/{id}, then each custom
+ * field via POST /task/{id}/field/{field_id}. Custom-field values are validated against the
+ * task's List schema before any write, so an invalid value changes nothing.
+ */
+export async function updateTask(
+  accessToken: string,
+  taskId: string,
+  input: UpdateClickUpTaskInput
+): Promise<{ id: string; name: string; url?: string; updatedFields: string[] }> {
+  if (input.name !== undefined && !input.name.trim()) throw new ClickUpTaskError('INVALID_VALUE', 'Task name cannot be empty');
+  const body: Record<string, unknown> = {};
+  if (input.name !== undefined) body.name = input.name;
+  if (input.description !== undefined) body.markdown_content = input.description;
+  if (input.status !== undefined) body.status = input.status;
+  if (input.priority !== undefined) body.priority = input.priority;
+  if (input.dueDate !== undefined) body.due_date = input.dueDate;
+  const hasCustom = !!input.customFields && Object.keys(input.customFields).length > 0;
+  if (Object.keys(body).length === 0 && !hasCustom) {
+    throw new ClickUpTaskError('INVALID_VALUE', 'Nothing to update: pass at least one field or custom field');
+  }
+
+  const id = encodeURIComponent(taskId);
+  let customFields: Array<{ id: string; value: unknown }> = [];
+  let task: any;
+  try {
+    if (hasCustom) {
+      task = (await axios.get<any>(`${CLICKUP_API_V2}/task/${id}`, { headers: clickupHeaders(accessToken) })).data;
+    }
+  } catch (error) {
+    throw toTaskNotFound(error);
+  }
+  if (hasCustom) {
+    const listId = task?.list?.id;
+    if (!listId) throw new ClickUpTaskError('API_ERROR', `ClickUp task ${taskId} has no List; cannot resolve custom fields`);
+    customFields = mapCustomFieldValues(await getListCustomFields(accessToken, String(listId)), input.customFields!);
+  }
+
+  const updatedFields: string[] = [];
+  try {
+    if (Object.keys(body).length > 0) {
+      const response = await axios.put<any>(`${CLICKUP_API_V2}/task/${id}`, body, { headers: clickupHeaders(accessToken) });
+      task = response.data;
+      updatedFields.push(...Object.keys(body));
+    }
+    for (const field of customFields) {
+      await axios.post<any>(
+        `${CLICKUP_API_V2}/task/${id}/field/${encodeURIComponent(field.id)}`,
+        { value: field.value },
+        { headers: clickupHeaders(accessToken) }
+      );
+      updatedFields.push(`custom_field:${field.id}`);
+    }
+  } catch (error) {
+    const mapped = toTaskNotFound(error);
+    if (updatedFields.length > 0) {
+      throw new ClickUpTaskError(mapped.code, `${mapped.message} (partially applied: ${updatedFields.join(', ')})`);
+    }
+    throw mapped;
+  }
+  return { id: task?.id ?? taskId, name: task?.name, url: task?.url, updatedFields };
 }
