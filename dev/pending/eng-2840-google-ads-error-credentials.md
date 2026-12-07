@@ -1,9 +1,11 @@
-## ENG-2840: a failed Google Ads call no longer carries its request (2026-12-07)
+## ENG-2840: failed Google and ClickUp sign-in and Ads calls no longer carry their request (2026-12-07)
 
-An HTTP client error holds the request it made, headers and body included, and callers log or pass on that error.
+An HTTP client error holds the request it made, headers, body and query string included, and callers log or pass on that error.
 
-- `utils/scrubHttpError` takes the request off the error where the call is made: Google Ads API calls, the account list,
-  location search, the token refresh and the sign-in code exchange. Message, code, status and the provider's answer stay.
+- `utils/scrubHttpError` takes the request off the error where the call is made: Google Ads (API calls, account list,
+  location search, token refresh, code exchange), the Gmail, Drive and YouTube sign-in exchanges and profile reads, the
+  YouTube adapter (every call and its token refresh), and the ClickUp code exchange and token check.
 - The same error object is rethrown, so code that reads `err.response.data` is unaffected. `err.config` now holds only
-  method and URL.
+  method and the address before any query string.
+- Gmail calls made through `google-auth-library` are left to the library, which redacts its own errors.
 - Calls to other providers are not changed.
