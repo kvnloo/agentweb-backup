@@ -12,6 +12,7 @@ import { getJwtSecret } from '../config/jwt';
 import { canInOrg } from '../services/orgAuthz';
 import { buildClickUpAccessInventory } from '../services/integrationAccessService';
 import { ownFrontendOrigin } from '../utils/ownFrontendOrigin';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const router = express.Router();
 
@@ -188,7 +189,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
     // ClickUp expects params as query string on a POST
     const tokenResponse = await axios.post<{ access_token: string }>(
       `${config.tokenUrl}?client_id=${encodeURIComponent(config.clientId)}&client_secret=${encodeURIComponent(config.clientSecret)}&code=${encodeURIComponent(code)}`
-    );
+    ).catch(rethrowWithoutRequest);
 
     const { access_token } = tokenResponse.data;
     if (!access_token) {
@@ -274,7 +275,7 @@ router.post('/save-token', authenticateToken, async (req: any, res) => {
     try {
       const teamsResponse = await axios.get<{ teams: any[] }>(CLICKUP_TEAM_URL, {
         headers: { Authorization: clickupToken.trim() },
-      });
+      }).catch(rethrowWithoutRequest);
       workspaces = (teamsResponse.data.teams || []).map((team: any) => ({
         id: team.id,
         name: team.name,

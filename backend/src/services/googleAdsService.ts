@@ -25,6 +25,7 @@ import {
 } from '../utils/googleAdsOfflineConversions';
 import { googleAdsErrorCodes } from './googleAdsOAuthErrors';
 import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
+import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
 const GOOGLE_ADS_API_BASE = 'https://googleads.googleapis.com/v24';
 
@@ -366,6 +367,8 @@ export class GoogleAdsService {
       }
       return response.data;
     } catch (err: any) {
+      // Callers log and pass this error on, so the request (bearer and developer tokens) comes off it first.
+      scrubRequestSecrets(err);
       // Log ONLY the response body — never the error object at large, which carries the
       // full request config including its headers. The body is the part with diagnostic
       // value; the rest is noise at best.
@@ -512,7 +515,7 @@ export class GoogleAdsService {
       }).toString(), {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         timeout: GOOGLE_ADS_HTTP_TIMEOUT_MS,
-      });
+      }).catch(rethrowWithoutRequest);
       const { access_token, expires_in } = response.data as { access_token: string; expires_in: number };
       await updateAccountTokens(userId, 'google_ads', {
         access_token,
@@ -581,7 +584,7 @@ export class GoogleAdsService {
         Authorization: `Bearer ${accessToken}`,
         'developer-token': secrets.developerToken,
       },
-    });
+    }).catch(rethrowWithoutRequest);
 
     const resourceNames: string[] = (response.data as { resourceNames?: string[] }).resourceNames || [];
     if (resourceNames.length === 0) return [];
@@ -1778,6 +1781,7 @@ export class GoogleAdsService {
         },
       });
     } catch (err: any) {
+      scrubRequestSecrets(err);
       console.error('[GoogleAds] searchLocations error:', JSON.stringify(err?.response?.data ?? err?.message));
       throw err;
     }
