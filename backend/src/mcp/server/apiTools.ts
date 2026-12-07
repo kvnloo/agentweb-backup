@@ -4659,6 +4659,119 @@ Typical prompts this answers:
   },
 });
 
+/**
+ * ENG-3189: accept the shapes models actually send for `emails` — an array,
+ * a JSON-encoded array string, or a comma/semicolon/whitespace-separated
+ * string — and return trimmed, non-empty strings.
+ */
+// Unicode letters/digits allowed so internationalized addresses (e.g. a
+// non-ASCII domain) are looked up rather than skipped.
+const REGISTRATION_EMAIL_PATTERN = /[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}.-]+\.(?:xn--[A-Za-z0-9-]+|\p{L}{2,})/gu;
+const REGISTRATION_EMAIL_PIECE_MAX = 512;
+// Bound total extractor work: the route accepts at most 1000 emails, so pieces
+// beyond this are reported (truncated) instead of scanned.
+const REGISTRATION_EMAIL_MAX_PIECES = 2000;
+
+/**
+ * ENG-3189: models pass `emails` as an array, a comma/space-separated string,
+ * a JSON-encoded array, display-name contacts ("Jane <jane@acme.com>"), or
+ * objects with an `email` field. Pull every address out of whatever shape
+ * arrived, and report entries that held no address instead of dropping them.
+ */
+export function extractRegistrationStatusEmails(raw: unknown): { emails: string[]; skipped: unknown[] } {
+  const emails: string[] = [];
+  const skipped: unknown[] = [];
+  let pieceCount = 0;
+  let truncated = false;
+  const visit = (value: unknown, depth: number): void => {
+    if (Array.isArray(value) && depth < 3) {
+      value.forEach((v) => visit(v, depth + 1));
+      return;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('[') && depth < 3) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            visit(parsed, depth + 1);
+            return;
+          }
+        } catch {
+          // fall through to address extraction
+        }
+      }
+      // Split list separators first so a piece with no address
+      // ("a@x.com, not-an-email") is reported in `skipped`, not dropped.
+      const pieces: string[] = [];
+      // Quote-aware: separators inside a quoted display name ("Doe, Jane"
+      // <jane@acme.com>) belong to that contact, not the list.
+      const rawPieces: string[] = [];
+      let buf = '';
+      let inQuote = false;
+      for (const ch of trimmed) {
+        if (ch === '"') inQuote = !inQuote;
+        if (!inQuote && (ch === ',' || ch === ';' || ch === '\n')) {
+          rawPieces.push(buf);
+          buf = '';
+        } else {
+          buf += ch;
+        }
+      }
+      rawPieces.push(buf);
+      // An unbalanced quote would swallow the rest of the list; split plainly.
+      if (inQuote) rawPieces.splice(0, rawPieces.length, ...trimmed.split(/[,;\n]+/));
+      // "Last, First <addr>": a bare name before a display-name contact is part
+      // of that contact, not a separate entry with no address.
+      for (let i = 0; i < rawPieces.length - 1; i++) {
+        const cur = rawPieces[i].trim();
+        if (cur && !cur.includes('@') && /^[\p{L}][\p{L}\s.'-]{0,80}$/u.test(cur) && /^\s*[^<@,]{0,80}<[^>]*@/.test(rawPieces[i + 1])) {
+          rawPieces[i + 1] = `${cur} ${rawPieces[i + 1].trim()}`;
+          rawPieces[i] = '';
+        }
+      }
+      for (const piece of rawPieces) {
+        const part = piece.trim();
+        if (!part) continue;
+        // A long whitespace-separated list ("a@x.com b@y.com ...") arrives as one
+        // piece; split it on whitespace instead of rejecting it as oversized.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) pieces.push(...part.split(/\s+/));
+        else pieces.push(part);
+      }
+      for (const part of pieces) {
+        if (!part) continue;
+        if (pieceCount >= REGISTRATION_EMAIL_MAX_PIECES) {
+          if (!truncated) skipped.push('[truncated: too many entries]');
+          truncated = true;
+          return;
+        }
+        pieceCount += 1;
+        // Bound regex input: an address is <=254 chars; a display-name
+        // contact fits well under this. Oversized pieces are reported, not scanned.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) {
+          skipped.push(part.slice(0, 80));
+          continue;
+        }
+        const found = part.match(REGISTRATION_EMAIL_PATTERN);
+        if (found && found.length > 0) emails.push(...found);
+        else skipped.push(part);
+      }
+      return;
+    }
+    if (value && typeof value === 'object' && typeof (value as any).email === 'string') {
+      visit((value as any).email, depth + 1);
+      return;
+    }
+    if (value !== undefined && value !== null) skipped.push(value);
+  };
+  visit(raw, 0);
+  return { emails, skipped };
+}
+
+export function normalizeRegistrationStatusEmails(raw: unknown): string[] {
+  return extractRegistrationStatusEmails(raw).emails;
+}
+
 mcpToolRegistry.register({
   name: 'get_registration_status',
   definition: {
@@ -4695,19 +4808,34 @@ Example:
     },
   },
   execute: async (args: any, context: any) => {
-    const emails = Array.isArray(args?.emails)
-      ? args.emails
-          .filter((e: unknown) => typeof e === 'string')
-          .map((e: string) => e.trim())
-          .filter((e: string) => e.length > 0)
-      : [];
+    // ENG-3189: 44% of calls failed with the route's 400 "emails (non-empty
+    // array of strings)" because the model passed a comma-separated string, a
+    // JSON-encoded array, or an empty list. Coerce the recoverable shapes and
+    // answer the unrecoverable one locally with an actionable message instead
+    // of a round-trip that throws.
+    const { emails, skipped } = extractRegistrationStatusEmails(args?.emails ?? args?.email);
+    const emptyMessage =
+      'get_registration_status needs at least one email. Pass `emails` as an array of email strings, e.g. { "emails": ["lead1@acme.com", "lead2@acme.com"] }. If you have no lead emails yet, fetch them first (e.g. from the CRM leads list) instead of calling this tool.';
 
-    const data = await mcpFetch({
-      method: 'POST',
-      path: '/api/crm/registration-status',
-      context: ctx(context),
-      body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
-    });
+    let data: any;
+    try {
+      // The empty case still goes to the route so its admin check answers first
+      // (non-admins get the 403, not an add-emails hint).
+      data = await mcpFetch({
+        method: 'POST',
+        path: '/api/crm/registration-status',
+        context: ctx(context),
+        body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
+      });
+    } catch (err: any) {
+      if (emails.length === 0 && /\(400\)/.test(String(err?.message ?? ''))) {
+        return { ...jsonResult({ error: emptyMessage, ...(skipped.length ? { skipped } : {}) }), isError: true };
+      }
+      throw err;
+    }
+    if (skipped.length > 0 && data && typeof data === 'object' && !Array.isArray(data)) {
+      data = { ...data, skipped, skippedNote: 'These entries held no email address and were not checked.' };
+    }
     return jsonResult(data);
   },
 });
