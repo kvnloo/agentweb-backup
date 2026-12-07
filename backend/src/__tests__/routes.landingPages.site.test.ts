@@ -511,7 +511,7 @@ describe('PUT /api/landing-pages/v0/site/integrations — what a save writes', (
   it('logs neither the token nor the value when Vercel refuses a write', async () => {
     const failure = Object.assign(new Error('Request failed with status code 400'), {
       config: { headers: { Authorization: 'Bearer team-token-marker' }, data: '{"value":"value-marker"}' },
-      response: { status: 400, data: { error: { code: 'ENV_CONFLICT' } } },
+      response: { status: 400, data: { error: { code: 'ENV_CONFLICT', message: 'that name is already taken' } } },
     });
     mockUpsertEnvVar.mockRejectedValue(failure);
     const log = jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -523,6 +523,7 @@ describe('PUT /api/landing-pages/v0/site/integrations — what a save writes', (
     log.mockRestore();
     expect(written).toContain('status code 400');
     expect(written).toContain('(ENV_CONFLICT)');
+    expect(written).toContain('that name is already taken');
     expect(written).not.toContain('team-token-marker');
     expect(written).not.toContain('value-marker');
   });

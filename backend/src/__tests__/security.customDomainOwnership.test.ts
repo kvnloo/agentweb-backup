@@ -5,6 +5,8 @@
 const mockPut = jest.fn();
 const mockQuery = jest.fn();
 const mockScan = jest.fn();
+const mockGet = jest.fn();
+const mockUpdate = jest.fn();
 jest.mock("aws-sdk", () => ({
   __esModule: true,
   default: {
@@ -13,6 +15,8 @@ jest.mock("aws-sdk", () => ({
         put: (...a: unknown[]) => mockPut(...a),
         query: (...a: unknown[]) => mockQuery(...a),
         scan: (...a: unknown[]) => mockScan(...a),
+        get: (...a: unknown[]) => mockGet(...a),
+        update: (...a: unknown[]) => mockUpdate(...a),
       })),
     },
   },
@@ -35,7 +39,7 @@ jest.mock("../services/db", () => ({
   orgDb: { getOrgMembers: (...a: unknown[]) => mockGetOrgMembers(...a) },
 }));
 
-import { addCustomDomain, domainFamily } from "../services/customDomainService";
+import { addCustomDomain, domainFamily, verifyDomain } from "../services/customDomainService";
 
 const answers = (value: unknown) => ({ promise: () => Promise.resolve(value) });
 const held = (...rows: Array<[string, string]>) =>
@@ -158,6 +162,48 @@ describe("addCustomDomain and a domain another account uses", () => {
     await expect(addCustomDomain("user-me", "proj-1", suffix)).rejects.toThrow(/^Invalid domain: .* shared suffix/);
 
     expectNothingAdded();
+  });
+
+  describe("when another account already shares the domain", () => {
+    const rows = (mine: Record<string, unknown> = {}) =>
+      mockScan.mockReturnValue(answers({ Items: [
+        { userId: "user-me", domain: "acme.com", vercelProjectId: "proj-1", ...mine },
+        { userId: "user-other", domain: "promo.acme.com", vercelProjectId: "proj-9" },
+      ] }));
+
+    it("still lets the caller add again the very host it has on that project", async () => {
+      rows();
+
+      await addCustomDomain("user-me", "proj-1", "acme.com");
+
+      expect(mockPut).toHaveBeenCalled();
+    });
+
+    it("refuses a further name on that project", async () => {
+      rows();
+
+      await expect(addCustomDomain("user-me", "proj-1", "www.acme.com")).rejects.toThrow(refused);
+
+      expectNothingAdded();
+    });
+
+    it("does not treat an unconfirmed row as already having it", async () => {
+      rows({ unconfirmed: true });
+
+      await expect(addCustomDomain("user-me", "proj-1", "acme.com")).rejects.toThrow(refused);
+
+      expectNothingAdded();
+    });
+  });
+
+  it("drops the unconfirmed mark when the domain is verified", async () => {
+    mockGet.mockReturnValue(answers({ Item: { id: "d1", userId: "user-me", domain: "acme.com", vercelProjectId: "proj-1", status: "pending_verification" } }));
+    mockUpdate.mockReturnValue(answers({}));
+    mockAxiosGet.mockResolvedValue({ data: { verified: true, misconfigured: false } });
+
+    await verifyDomain("d1", "user-me");
+
+    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toContain("REMOVE verificationRecords, #unconfirmed");
   });
 
   it("reads every page of the table", async () => {
