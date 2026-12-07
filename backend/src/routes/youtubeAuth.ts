@@ -8,6 +8,7 @@ import { redactAccountSecrets } from '../utils/accountSecretRedaction';
 import { authenticateToken } from '../middleware/auth';
 import { getJwtSecret } from '../config/jwt';
 import { storeOAuthFlowSession, consumeOAuthFlowSession, OAUTH_FLOW_SESSION_TTL_MS, LocalOAuthFlowSession } from '../services/oauthFlowSessions';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const router = express.Router();
 
@@ -131,7 +132,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
       redirect_uri: config.redirectUri,
     }).toString(), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    });
+    }).catch(rethrowWithoutRequest);
 
     const { access_token, refresh_token, expires_in, scope } = tokenResponse.data as {
       access_token: string;
@@ -160,7 +161,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
     // Fetch user's Google profile
     const profileResponse = await axios.get(config.profileUrl, {
       headers: { Authorization: `Bearer ${access_token}` },
-    });
+    }).catch(rethrowWithoutRequest);
     const { email, name, picture } = profileResponse.data as {
       email: string;
       name: string;
@@ -171,7 +172,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
     const channelsResponse = await axios.get(config.channelsUrl, {
       params: { part: 'snippet,statistics', mine: true },
       headers: { Authorization: `Bearer ${access_token}` },
-    });
+    }).catch(rethrowWithoutRequest);
     const channels = (channelsResponse.data as any).items || [];
     if (channels.length === 0) {
       return res.status(422).json({

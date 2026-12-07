@@ -14,6 +14,7 @@ import { googleAdsService } from './googleAdsService';
 import { GoogleAdsInsufficientScopesError } from './googleAdsOAuthErrors';
 import type { GoogleAdsAccountNode, GoogleAdLeaf } from './googleAdsService';
 import { storeOAuthFlowSession, consumeOAuthFlowSession, OAUTH_FLOW_SESSION_TTL_MS, LocalOAuthFlowSession } from './oauthFlowSessions';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 // Token sessions live in the shared AW-OAuthSessions row (one-time use) so /finalize and
 // /connect may land on different backend instances (ENG-3042).
@@ -57,7 +58,7 @@ export async function finalizeGoogleAdsOAuth(params: { userId: string; code: str
       redirect_uri: config.redirectUri,
     }).toString(),
     { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
-  );
+  ).catch(rethrowWithoutRequest);
 
   const { access_token, refresh_token, expires_in, scope } = tokenResponse.data as {
     access_token: string;

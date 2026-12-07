@@ -1,3 +1,4 @@
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from './zomaBrandKit';
 import dotenv from 'dotenv';
 import { isSuppressedSendResult } from '../utils/nonProdEmailGuard';
 
@@ -70,6 +71,8 @@ dotenv.config();
 // through resendService; this is the default system sender for emails that
 // don't carry a customer-configured sender.
 const SYSTEM_FROM = `${RESEND_SYSTEM_NAME} <${RESEND_SYSTEM_EMAIL}>`;
+// ENG-3234: Zoma emails come from "Zoma", never "AgentWeb". Same address, so delivery is unchanged.
+export const ZOMA_FROM = `Zoma <${RESEND_SYSTEM_EMAIL}>`;
 const SUPPORT_REPLY_TO = 'support@agentweb.pro';
 
 /**
@@ -240,10 +243,10 @@ export const emailService = {
    * that records delivery (ENG-1552) can tell a real send from a swallowed failure or
    * a non-prod suppression. `void` only ever comes from a test stub; treat it as unknown.
    */
-  async sendEmail(to: string | string[], subject: string, text: string, html: string, cc?: string | string[], headers?: Record<string, string>): Promise<EmailSendOutcome | void> {
+  async sendEmail(to: string | string[], subject: string, text: string, html: string, cc?: string | string[], headers?: Record<string, string>, from: string = SYSTEM_FROM): Promise<EmailSendOutcome | void> {
     try {
       const result = await resendService.sendEmail({
-        from: SYSTEM_FROM,
+        from,
         to,
         cc,
         subject,
@@ -282,6 +285,11 @@ export const emailService = {
    * is on purpose: the old shape for best-effort UX notifications, this one
    * for audited, compliance-adjacent sends.
    */
+  /** ENG-3234: `sendEmail` with Zoma as the sender name, for every email a Zoma user receives. */
+  async sendZomaEmail(to: string | string[], subject: string, text: string, html: string, headers?: Record<string, string>): Promise<EmailSendOutcome | void> {
+    return emailService.sendEmail(to, subject, text, html, undefined, headers, ZOMA_FROM);
+  },
+
   async sendEmailStrict(
     to: string | string[],
     subject: string,
@@ -364,6 +372,45 @@ export const emailService = {
       console.log('Invitation email sent successfully to:', email);
     } catch (error) {
       console.error('Error sending invitation email:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * ENG-3234: invitation for an applicant from the Zoma waitlist. Zoma signups start in the
+   * user's AI assistant, so the approved applicant goes back there and connects Zoma again;
+   * the link is Zoma's own site. The AgentWeb sendInvitation above is unchanged.
+   */
+  async sendZomaInvitation(email: string) {
+    const setupUrl = 'https://zomamcp.com';
+    const subject = "You're in - your Zoma invitation";
+    const html = zomaEmail(
+      `<h2 style="${Z.heading}">Welcome to Zoma!</h2>` +
+        `<p style="${Z.paragraph}">Your spot on the Zoma waitlist has been approved.</p>` +
+        `<p style="${Z.paragraph}">To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.</p>` +
+        zomaEmailButton(setupUrl, 'Set Up Zoma') +
+        `<p style="${Z.small}">If the button doesn't work, you can copy and paste this link into your browser:<br><a href="${setupUrl}" style="${Z.longLink}">${setupUrl}</a></p>` +
+        `<p style="${Z.small}">If you have any questions, reply to this email or contact us at support@agentweb.pro.</p>` +
+        `<p style="${Z.paragraph};margin-top:18px">Best regards,<br>The Zoma Team</p>`,
+    );
+    const text = [
+      'Welcome to Zoma!',
+      '',
+      'Your spot on the Zoma waitlist has been approved.',
+      'To get started, open the AI assistant you signed up from and connect Zoma again. Your account will be created as you sign in.',
+      '',
+      `Set up Zoma: ${setupUrl}`,
+      '',
+      'If you have any questions, reply to this email or contact us at support@agentweb.pro.',
+      '',
+      'The Zoma Team',
+    ].join('\n');
+
+    try {
+      await resendService.sendEmail({ from: ZOMA_FROM, replyTo: SUPPORT_REPLY_TO, to: email, subject, text, html });
+      console.log('Zoma invitation email sent successfully to:', email);
+    } catch (error) {
+      console.error('Error sending Zoma invitation email:', error);
       throw error;
     }
   },

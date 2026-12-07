@@ -394,3 +394,15 @@ describe('expired OAuth grant → config (ENG-3191)', () => {
     expect(classifyToolFailureType('Error', 'Meta insights returned an unexpected payload')).toBe('bug');
   });
 });
+
+describe('load_browser_cookies unavailable results → config (ENG-3216)', () => {
+  it.each([
+    'Browser tools are not available in this session, so the saved cookies cannot be loaded. Do not tell the user their saved session is active; explain that browsing is unavailable here.',
+    "This session's browser cannot receive saved cookies, so the 12 saved cookies were not loaded. Do not tell the user their saved session is active; if a site asks for login, tell the user they need to sign in.",
+  ])('classifies %j as config', (m) => {
+    expect(classifyToolFailureType('Error', m)).toBe('config');
+  });
+  it('keeps a real cookie-injection failure as bug', () => {
+    expect(classifyToolFailureType('Error', 'page.context().addCookies: Invalid cookie fields')).toBe('bug');
+  });
+});

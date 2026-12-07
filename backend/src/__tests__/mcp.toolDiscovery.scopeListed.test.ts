@@ -153,3 +153,18 @@ describe('gtm:email (ENG-2840, emailing GTM reports over MCP)', () => {
     }
   });
 });
+
+describe('content:publish (ENG-2840, publishing directly over MCP)', () => {
+  const PUBLISHER = ['tools:read', 'tools:execute', 'content:publish'];
+
+  it('lists publish_landing_page_changes for a key holding content:publish, next to the two draft publishers everyone sees', () => {
+    const listed = names(PUBLISHER);
+    for (const name of ['publish_landing_page_changes', 'emma_publish_social_post', 'emma_publish_blog_post']) expect(listed).toContain(name);
+  });
+
+  it('keeps it out of the default list for every other key and caller', () => {
+    for (const scopes of [undefined, ['tools:read', 'tools:execute'], ['tools:read', 'tools:execute', 'gtm:email', 'memory:org', 'email:read']]) {
+      expect(names(scopes)).not.toContain('publish_landing_page_changes');
+    }
+  });
+});

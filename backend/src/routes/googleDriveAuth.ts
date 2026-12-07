@@ -12,6 +12,7 @@ import { userDb, orgDb } from '../services/db';
 import { canInOrg } from '../services/orgAuthz';
 import { getAccountByPlatform } from '../services/connectedAccountsDb';
 import { buildDriveAccessInventory, browseDrive, clampDrivePageSize, isValidDriveId, DriveListClient } from '../services/integrationAccessService';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const router = express.Router();
 
@@ -119,7 +120,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
       redirect_uri: config.redirectUri,
     }).toString(), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    });
+    }).catch(rethrowWithoutRequest);
 
     const { access_token, refresh_token, expires_in, scope } = tokenResponse.data as {
       access_token: string;
@@ -140,7 +141,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
 
     const profileResponse = await axios.get(config.profileUrl, {
       headers: { Authorization: `Bearer ${access_token}` },
-    });
+    }).catch(rethrowWithoutRequest);
     const { email, name, picture } = profileResponse.data as {
       email: string;
       name: string;
