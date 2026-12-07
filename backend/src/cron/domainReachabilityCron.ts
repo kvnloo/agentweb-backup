@@ -16,7 +16,7 @@
  */
 import AWS from "aws-sdk";
 import { probeDomain, decideFromVerdict } from "../services/domainReachabilityService";
-import { addCustomDomain, isReservedPlatformDomain, SUBDOMAIN_BASE } from "../services/customDomainService";
+import { addCustomDomain, isDomainHeldByAnotherAccount, isReservedPlatformDomain, SUBDOMAIN_BASE } from "../services/customDomainService";
 import { isEvaluationUser } from "../services/evaluationPolicy";
 
 const dynamodb = new AWS.DynamoDB.DocumentClient({
@@ -227,6 +227,17 @@ export async function reconcileUnregisteredDomains(
     if (host === SUBDOMAIN_BASE || host.endsWith(managedSuffix)) continue;
     // AgentWeb's own domains are refused by addCustomDomain: skip before the claim row, or a refused host leaves a phantom pending record.
     if (isReservedPlatformDomain(host)) continue;
+    // So is a domain another account holds: ask before the claim row, which would stay behind and count as this account's own hold.
+    try {
+      if (await isDomainHeldByAnotherAccount(p.userId, host, p.vercelProjectId)) {
+        console.warn(`[DomainReachability] Not registering "${host}" (page ${p.id}): another account already uses that domain`);
+        continue;
+      }
+    } catch (lookupErr: any) {
+      summary.errors++;
+      console.warn(`[DomainReachability] Failed to check who uses "${host}" (page ${p.id}): ${lookupErr?.message}`);
+      continue;
+    }
 
     // Claim first, atomically, before any Vercel call — see the doc comment above. The claim
     // id is deterministic (not uuidv4()) specifically so two racing instances compute the SAME
@@ -242,6 +253,8 @@ export async function reconcileUnregisteredDomains(
             type: "custom",
             status: "pending_verification",
             vercelProjectId: p.vercelProjectId,
+            // addCustomDomain rewrites the row without this once the host really is registered. Until then it holds nothing.
+            unconfirmed: true,
             createdAt: new Date().toISOString(),
           },
           ConditionExpression: "attribute_not_exists(id)",

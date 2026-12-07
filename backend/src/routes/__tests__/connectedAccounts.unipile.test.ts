@@ -36,6 +36,10 @@ describe('Connected Accounts Router - Unipile Deletion', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // ENG-2840: only a row on the caller's own record may be disconnected at Unipile.
+    (getAccountsByUserId as jest.Mock).mockResolvedValue([
+      { platform: 'unipile', account_id: '123-abc', config: {} },
+    ]);
     app = express();
     app.use(express.json());
     app.use('/', connectedAccountsRouter);
