@@ -38,6 +38,7 @@ jest.mock('axios', () => ({ get: jest.fn(async () => ({ data: { access_token: 't
 import { finalizeMetaOAuth, connectMetaAdAccounts } from '../services/metaOAuthFinalize';
 import { metaService } from '../services/metaService';
 import { describeMetaAdsCapability, getAccessiblePageIds } from '../utils/metaAdsScope';
+import { assertMetaPageAccessForCreate } from '../mcp/metaToolkitWrites';
 
 const ADS_SCOPES = ['ads_read', 'ads_management', 'pages_show_list', 'business_management'];
 
@@ -209,6 +210,40 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
             expect(res.accountsMissingPages).toEqual(['TeroAI']);
         });
 
+        it('no Page readable -> keeps has_meta_pages:false and the Page ID (ENG-3237)', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: ['222'], readable: [] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_page_health_error).toMatch(/no granted Page could be read/);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe('357155994139096');
+            expect(cap.can_create_ads).toBe(false);
+            // Once a later check clears the lookup error, the warning still names the Page.
+            const { meta_page_health_error: _cleared, ...later } = acc.config;
+            expect(describeMetaAdsCapability({ ...acc, config: later }).capability_warning).toContain('357155994139096');
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('no Page readable -> the carried-over list keeps its count, so a named Page still reaches Meta (ENG-3237)', async () => {
+            existing = { config: { ...blocked().config, accessible_page_ids: ['1499619153225877'], meta_page_count: 1, meta_pages_incomplete: true } };
+            fetchSpy = graph({ targetIds: ['222'], readable: [] });
+            const { acc } = await connect();
+            expect(acc.config.accessible_page_ids).toEqual(['1499619153225877']);
+            expect(acc.config.meta_page_count).toBe(1);
+            await expect(assertMetaPageAccessForCreate(
+                [{ ...acc, account_id: '1', config: { ...acc.config, ad_account_id: '1' } } as any], '1', { pageId: '357155994139096' },
+            )).resolves.toBeUndefined();
+        });
+
+        it('confirmed zero Pages -> drops the stored Page ID, the plain "no Page" blocker applies', async () => {
+            existing = blocked();
+            fetchSpy = graph({ targetIds: [], readable: [] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+            expect(acc.config.meta_page_count).toBe(0);
+        });
+
         it('stored Page readable -> lifts the block', async () => {
             existing = blocked();
             fetchSpy = graph({ targetIds: ['357155994139096', '999'], readable: ['357155994139096'], timeout: ['999'] });
@@ -218,6 +253,52 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
             expect(acc.config.existing_ads_page_id).toBeUndefined();
             expect(cap.can_create_ads).not.toBe(false);
             expect(res.accountsMissingPages).toEqual([]);
+        });
+    });
+
+    describe('reconnect when the ad-Page lookup fails on a complete list (ENG-3237)', () => {
+        const E = '357155994139096';
+        const blocked = () => ({ config: { has_meta_pages: false, existing_ads_page_id: E, accessible_page_ids: [] } });
+        const lookup = (answer: string[] | undefined) =>
+            jest.spyOn(metaService, 'getExistingAdPageIds').mockResolvedValue(answer);
+
+        it('recorded Page not readable -> keeps has_meta_pages:false and the Page ID', async () => {
+            existing = blocked();
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc, cap, res } = await connect();
+            expect(acc.config.meta_pages_incomplete).toBeUndefined();
+            expect(acc.config.accessible_page_ids).toEqual(['111']);
+            expect(acc.config.has_meta_pages).toBe(false);
+            expect(acc.config.existing_ads_page_id).toBe(E);
+            expect(cap.can_create_ads).toBe(false);
+            expect(res.accountsMissingPages).toEqual(['TeroAI']);
+        });
+
+        it('recorded Page now readable -> lifts the block', async () => {
+            existing = blocked();
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: [E], readable: [E] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+
+        it('successful empty answer -> lifts the block', async () => {
+            existing = blocked();
+            lookup([]);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
+        });
+
+        it('no recorded verdict -> a failed lookup creates none', async () => {
+            lookup(undefined);
+            fetchSpy = graph({ targetIds: ['111'], readable: ['111'] });
+            const { acc } = await connect();
+            expect(acc.config.has_meta_pages).toBe(true);
+            expect(acc.config.existing_ads_page_id).toBeUndefined();
         });
     });
 });
