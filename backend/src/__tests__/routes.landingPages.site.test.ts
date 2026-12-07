@@ -483,6 +483,16 @@ describe('PUT /api/landing-pages/v0/site/integrations — what a save writes', (
     expectNothingWritten();
   });
 
+  it('does not block a save over a stored value that is already wrong and comes back unchanged', async () => {
+    mockGetProjectEnvVars.mockResolvedValue({ NEXT_PUBLIC_RECAPTCHA_SITE_KEY: entry('someone@example.com', 'plain', ['env_site']) });
+
+    const res = await save({ recaptcha: { siteKey: 'someone@example.com' }, custom: [{ key: 'NEW', value: 'n' }] });
+
+    expect(res.status).toBe(200);
+    expect(mockUpsertEnvVar.mock.calls.map((c) => c[1])).toEqual(['NEW']);
+    expect(mockDeleteEnvVar).not.toHaveBeenCalled();
+  });
+
   it('stores a typed key without the spaces around it, and "" still removes', async () => {
     await save({ recaptcha: { siteKey: '', secretKey: '  6LeSecret_key-1  ' } });
 
