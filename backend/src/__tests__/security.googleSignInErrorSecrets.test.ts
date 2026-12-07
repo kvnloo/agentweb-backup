@@ -20,6 +20,7 @@ jest.mock('../services/integrationAccessService', () => ({ buildDriveAccessInven
 
 import driveRouter from '../routes/googleDriveAuth';
 import { YouTubeAdapter } from '../services/adapters/youtubeAdapter';
+import { getWorkspaces } from '../services/clickupService';
 
 const SECRETS = ['zz-client-secret', 'zz-refresh-token', 'zz-bearer'];
 function failedCall(status: number) {
@@ -73,4 +74,13 @@ describe('the YouTube adapter', () => {
     expect(caught.response.status).toBe(500);
     for (const secret of SECRETS) expect(printed(caught)).not.toContain(secret);
   });
+});
+
+it('a refused ClickUp read hands on an error without the access token', async () => {
+  mockAxiosGet.mockImplementation(() => Promise.reject(failedCall(429)));
+
+  const caught = await rejection(getWorkspaces('zz-bearer'));
+
+  expect(caught.response.status).toBe(429);
+  for (const secret of SECRETS) expect(printed(caught)).not.toContain(secret);
 });
