@@ -75,6 +75,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -1098,6 +1099,8 @@ interface LLMCallOptions {
   providerIgnore?: string[];
   /** Treat a 200 with no answer as a failed, retryable attempt. For callers that need text back. */
   requireContent?: boolean;
+  /** Send once and never retry: for a caller whose `timeoutMs` is all the time there is. */
+  singleAttempt?: boolean;
 }
 
 function nonNegativeTokenCount(value: unknown): number {
@@ -2593,6 +2596,7 @@ export class AgentModeService {
       providerIgnore,
       requireContent,
       priorityToolNames,
+      singleAttempt,
     } = options || {};
 
     // ENG-2108: the funding for THIS call. A run starts AgentWeb-funded; this call moves
@@ -2789,7 +2793,7 @@ export class AgentModeService {
     // context where trading latency for a better shot at recovery is a clear
     // win rather than a regression.
     const isScheduledLlmCall = taskClass === 'scheduled_background';
-    const maxAttempts = isScheduledLlmCall ? 3 : 2;
+    const maxAttempts = singleAttempt ? 1 : isScheduledLlmCall ? 3 : 2;
     // ENG-1816 F1: send/validate/retry mechanics live in OpenRouterPlatformTransport
     // now (relocated unchanged, not rewritten — see transport/openRouterPlatformTransport.ts).
     // pickTransport always resolves this same transport today; A2 adds ApiKeyTransport.
@@ -2821,7 +2825,8 @@ export class AgentModeService {
       // to that instead of hard-failing to the generic fallback — this asks
       // for no additional spend, it just stops over-asking against what's
       // already there.
-      adjustParamsForRetry: (error, retryParams) => {
+      // A single-send caller gets no second attempt, so it gets no "retrying" correction either.
+      adjustParamsForRetry: singleAttempt ? undefined : (error, retryParams) => {
         const affordableTokens = extractAffordableTokens(error);
         if (affordableTokens === null) return false;
         // A key with truly zero balance left would still get rejected at
@@ -3871,6 +3876,8 @@ export class AgentModeService {
       // at an honest answer from the model itself instead of an immediate hard failure.
       const MIN_LLM_CALL_TIMEOUT_MS = 30_000;
       let timeBudgetWrapUpWarned = false;
+      // ENG-3229: the plain-text wrap-up runs at most once a turn.
+      let plainSynthesisTried = false;
       // Sticky: once the loop switches to synthesis it never offers tools again this turn.
       let forceFinalSynthesis = false;
       let truncatedByTimeBudget = false;
@@ -4505,7 +4512,7 @@ export class AgentModeService {
         // non-empty for the rest of the run. So it cannot answer "did the turn we are
         // about to terminate on actually answer?", and gating the ENG-1054 remedies on
         // it would silently disarm both. They gate on this per-turn flag instead.
-        const turnHadUsableText = responseContent.trim().length > 0;
+        let turnHadUsableText = responseContent.trim().length > 0;
 
         // Update content with LLM's response
         if (responseContent) {
@@ -4554,8 +4561,8 @@ export class AgentModeService {
         (messages as any[]).push(responseMessage);
 
         // Check stop reason to determine next action
-        const finishReason = response.choices[0]?.finish_reason;
-        const stopReason = response.choices[0]?.stop_reason;
+        let finishReason = response.choices[0]?.finish_reason;
+        let stopReason = response.choices[0]?.stop_reason;
 
         // Provider-agnostic truncated-tool-call guard (ENG-403).
         // When a turn is cut off by the output-token limit mid-tool-call, the
@@ -4633,6 +4640,110 @@ export class AgentModeService {
           }
 
           delete responseMessage.tool_calls;
+
+          // ENG-3229: the model called a tool anyway and wrote nothing, so the user would get the canned
+          // time limit message with all the gathered work unused. Ask once more over a plain-text history
+          // with no tools (see core/plainSynthesis for why nothing lighter works), if a call still fits.
+          // Time budget only: the step budget has its own report of what ran (ENG-2778, ENG-2854). An
+          // answer turn of a work plan is left alone: its disposition check replaces any text anyway.
+          const plainBudgetMs = (turnHardCapMs ?? 0) - Date.now() - PLAIN_SYNTHESIS_MARGIN_MS;
+          if (
+            truncatedByTimeBudget
+            && !plainSynthesisTried
+            && !turnHadUsableText
+            && !(requireWorkPlanDisposition && workPlanTurnBefore.pendingStepCount !== undefined)
+            && !isCancelled?.()
+            && !sessionLimit?.reached()
+            && plainBudgetMs >= Math.max(MIN_LLM_CALL_TIMEOUT_MS, longestLlmCallMsThisRun)
+          ) {
+            plainSynthesisTried = true;
+            const plainStart = Date.now();
+            const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
+              [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
+              [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
+              [ATTR_GEN_AI_PROVIDER_NAME]: 'openrouter',
+              [ATTR_SESSION_ID]: sessionId,
+            });
+            let plain: any;
+            try {
+              // One send inside one wall-clock deadline: a retry, each with the full timeout, could run
+              // past the hard cap and lose the whole turn.
+              plain = await withinDeadline<any>(this.callLLM(llmModel, plainMessages, {
+                max_completion_tokens: AGENT_MODE_MAX_OUTPUT_TOKENS,
+                temperature: 0.1,
+                usageContext: { userId, billingUserId, sessionId, feature: meteringFeature('agent_task', currentSession?.sessionType, extractScheduleId(currentSession?.pageIdentifier)) },
+                // Nothing re-reads this rewritten history, so no long-lived cache write.
+                humanPaced: false,
+                taskClass: chatTaskClass,
+                customerRoutable: true,
+                timeoutMs: plainBudgetMs,
+                singleAttempt: true,
+              }), plainBudgetMs);
+            } catch (plainError) {
+              console.warn(
+                `AgentMode: Plain-text wrap-up failed in session ${sessionId}:`,
+                plainError instanceof Error ? plainError.message : plainError,
+              );
+            } finally {
+              endChatSpan(plainSpan, { model: llmModel, provider: 'openrouter', response: plain, inputMessages: plainMessages });
+            }
+
+            if (plain) {
+              iterationTimings.push({ iteration, llmDurationMs: Date.now() - plainStart, toolNames: [] });
+              const usage = plain.usage;
+              if (usage) {
+                const tokens = normalizeCallUsageTokens(usage, 'openrouter');
+                const costUsd = shadowTurnCostUsd(usage, this.estimateCost(
+                  llmModel, tokens.inputTokens, tokens.outputTokens, tokens.cacheReadTokens, tokens.cacheWriteTokens, usage.cache_creation_by_ttl,
+                ));
+                if (sessionLimit) await sessionLimit.recordTurn(costUsd);
+                recordSessionBreakerShadowTurn({ sessionId, userId, billingUserId, isScheduled: isScheduledSession, costUsd: () => costUsd });
+                // The message carries both calls, so the chat's totals include this one.
+                const before: any = responseMessage.usage ?? {};
+                responseMessage.usage = {
+                  ...before,
+                  prompt_tokens: (before.prompt_tokens || 0) + (usage.prompt_tokens || 0),
+                  completion_tokens: (before.completion_tokens || 0) + (usage.completion_tokens || 0),
+                  total_tokens: (before.total_tokens || 0) + (usage.total_tokens || 0),
+                  cache_read_input_tokens: (before.cache_read_input_tokens || 0) + (usage.cache_read_input_tokens || 0),
+                  cache_creation_input_tokens: (before.cache_creation_input_tokens || 0) + (usage.cache_creation_input_tokens || 0),
+                  estimated_cost: (before.estimated_cost || 0) + this.estimateCost(
+                    llmModel,
+                    usage.prompt_tokens || 0,
+                    usage.completion_tokens || 0,
+                    usage.cache_read_input_tokens || 0,
+                    usage.cache_creation_input_tokens || 0,
+                    usage.cache_creation_by_ttl,
+                  ),
+                };
+              }
+            }
+
+            // A Stop that arrived during the call ends the turn the way it does after any model call.
+            if (isCancelled?.()) {
+              console.log(`AgentMode: Generation cancelled for session ${sessionId} after the plain-text wrap-up`);
+              wasCancelled = true;
+              if (!content) content = 'Generation was stopped.';
+              break;
+            }
+
+            const plainContent = plain?.choices?.[0]?.message?.content;
+            const plainText = typeof plainContent === 'string'
+              ? plainContent
+              : Array.isArray(plainContent) ? plainContent.map((item: any) => item?.text || '').filter(Boolean).join('\n') : '';
+            if (isPlainAnswer(plainText) && !(synthesisResidueGuardEnabled && isUnusableSynthesis(plainText))) {
+              responseMessage.content = plainText;
+              responseContent = plainText;
+              content = plainText;
+              turnHadUsableText = true;
+              finishReason = plain.choices[0].finish_reason;
+              stopReason = plain.choices[0].stop_reason;
+              console.warn(`AgentMode: Plain-text wrap-up delivered the answer in session ${sessionId}`);
+            } else if (plain) {
+              console.warn(`AgentMode: Plain-text wrap-up returned no usable text in session ${sessionId}`);
+            }
+          }
         }
 
         if (!responseMessage.tool_calls || responseMessage.tool_calls.length === 0) {

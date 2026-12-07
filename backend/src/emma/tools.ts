@@ -4,7 +4,7 @@ import { MODIFY_WORK_PLAN_INPUT_SCHEMA, validateModifyWorkPlanArgs } from './imp
 import { agentModeService } from '../services/agentModeService';
 import { APPROVAL_KIND_RESERVED_PREFIX } from '../services/voice/hotLeadCallApprovalGate';
 import { SMARTLEAD_APPROVAL_KIND_PREFIX } from '../services/smartleadPushApprovalGate';
-import { getAccessToken as getClickUpAccessToken, createTaskInList as createClickUpTaskInList, getListCustomFields as getClickUpListCustomFields, ClickUpTaskError } from '../services/clickupService';
+import { getAccessToken as getClickUpAccessToken, createTaskInList as createClickUpTaskInList, getListCustomFields as getClickUpListCustomFields, updateTask as updateClickUpTask, ClickUpTaskError } from '../services/clickupService';
 import { emmaToolRegistry } from './registry';
 import { auditCampaigns } from '../services/adUtmAuditService';
 import type { AdPlatform } from '../utils/adUtm';
@@ -6069,6 +6069,60 @@ emmaToolRegistry.register({
         customFields: args.custom_fields,
       });
       return { success: true, taskId: task.id, url: task.url, message: `Created ClickUp task "${task.name}"` };
+    } catch (error) {
+      if (error instanceof ClickUpTaskError) return { success: false, code: error.code, message: error.message };
+      throw error;
+    }
+  }
+});
+
+emmaToolRegistry.register({
+  name: 'update_clickup_task',
+  requiresUserAccount: true,
+  definition: {
+    name: 'update_clickup_task',
+    description: 'Update an EXISTING ClickUp task by id: rename it, replace its description, move it to another status (e.g. "Possible"), change priority or due date, and set custom-field values (dates, URL, location, dropdowns...). Only the fields you pass change. Custom fields are given by field name (or id) and validated against the task\'s List schema before anything is written. Use get_clickup_list_fields to see field names/options. Errors return a typed code: AUTH_FAILED, UNKNOWN_FIELD, INVALID_VALUE, TASK_NOT_FOUND, LIST_NOT_FOUND, API_ERROR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'ClickUp task id (e.g. from the task URL https://app.clickup.com/t/<task_id>)' },
+        name: { type: 'string', description: 'New task name' },
+        description: { type: 'string', description: 'New task description (markdown); replaces the existing one' },
+        status: { type: 'string', description: 'Status name in the task\'s List, e.g. "Possible"' },
+        priority: { type: 'number', description: '1=urgent, 2=high, 3=normal, 4=low' },
+        due_date: { type: 'string', description: 'Due date (ISO 8601)' },
+        custom_fields: { type: 'object', description: 'Map of custom field name (or id) to new value, e.g. {"Event URL": "https://...", "Start Date": "2027-03-01", "Location": "Boston"}' }
+      },
+      required: ['task_id']
+    }
+  },
+  execute: async (args: any, context?: any) => {
+    if (!context?.userId) throw new Error("Missing user context");
+    if (!args?.task_id || !String(args.task_id).trim()) return { success: false, code: 'INVALID_VALUE', message: 'task_id is required' };
+    if (args.custom_fields != null && (typeof args.custom_fields !== 'object' || Array.isArray(args.custom_fields))) {
+      return { success: false, code: 'INVALID_VALUE', message: 'custom_fields must be an object keyed by field name or id' };
+    }
+    let dueDate: number | undefined;
+    if (args.due_date) {
+      const dueStr = String(args.due_date).trim();
+      if (/T\d{2}:\d{2}/.test(dueStr) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(dueStr)) {
+        return { success: false, code: 'INVALID_VALUE', message: `due_date "${args.due_date}" needs an explicit timezone (Z or ±HH:MM)` };
+      }
+      dueDate = Date.parse(dueStr);
+      if (!Number.isFinite(dueDate)) return { success: false, code: 'INVALID_VALUE', message: `Invalid due_date "${args.due_date}"` };
+    }
+    const token = await getClickUpAccessToken(context.userId);
+    if (!token) return { success: false, code: 'AUTH_FAILED', message: 'ClickUp not connected' };
+    try {
+      const task = await updateClickUpTask(token, String(args.task_id).trim(), {
+        name: args.name,
+        description: args.description,
+        status: args.status,
+        priority: args.priority,
+        dueDate,
+        customFields: args.custom_fields ?? undefined,
+      });
+      return { success: true, taskId: task.id, url: task.url, updatedFields: task.updatedFields, message: `Updated ClickUp task ${task.name ? `"${task.name}"` : task.id}` };
     } catch (error) {
       if (error instanceof ClickUpTaskError) return { success: false, code: error.code, message: error.message };
       throw error;

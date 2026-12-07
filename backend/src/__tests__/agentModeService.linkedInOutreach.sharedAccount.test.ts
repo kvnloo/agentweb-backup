@@ -59,6 +59,8 @@ import { AgentModeService } from '../services/agentModeService';
 import * as unipileProfileServiceFactory from '../services/unipileProfileServiceFactory';
 import * as unipileCompanyServiceFactory from '../services/unipileCompanyServiceFactory';
 import * as unipileSearchParamServiceFactory from '../services/unipileSearchParamServiceFactory';
+import * as connectedAccountsDb from '../services/connectedAccountsDb';
+import { settingsService } from '../services/settingsService';
 
 const mockGetService = unipileProfileServiceFactory.getUnipileProfileService as jest.Mock;
 const mockGetCompanyService = unipileCompanyServiceFactory.getUnipileCompanyService as jest.Mock;
@@ -242,6 +244,11 @@ describe('AgentModeService.linkedinOutreach — shared-account fallback disclosu
     it('flags usedSharedAccount:true when the explicit account_id is not one of the user\'s own accounts (e.g. an echoed-back sharedAccountId)', async () => {
       mockSearchPeople.mockResolvedValue({ items: [], cursor: null });
       mockListUserOwnedUnipileAccountIds.mockResolvedValue(['own-acct-1']);
+      // ENG-2840: a named account that is not the caller's must really be an enabled site-wide one.
+      jest.spyOn(connectedAccountsDb, 'getAccountsWithOwnerIncludingOrgShared').mockResolvedValue([]);
+      jest.spyOn(settingsService, 'getSetting').mockResolvedValue(
+        { settingValue: JSON.stringify([{ account_id: 'shared-acct-1', enabled: true }]) } as any,
+      );
 
       const result = await service.linkedinOutreach(userId, {
         action: 'search-people',
