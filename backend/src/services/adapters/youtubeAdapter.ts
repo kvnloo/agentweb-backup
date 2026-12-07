@@ -3,6 +3,7 @@ import { ConnectedAccount, YouTubeConfig, updateAccountTokens } from '../connect
 import { SocialPlatformAdapter, PostResult, PostMetric, AccountMetrics, PostAnalytics, AssertStillAuthorized } from './socialPlatformTypes';
 import { getYouTubeConfig } from '../../config/integrations';
 import { PublishConsentWithdrawn, isPublishConsentWithdrawn } from '../../utils/publishConsentWithdrawn';
+import { rethrowWithoutRequest, scrubRequestSecrets } from '../../utils/scrubHttpError';
 
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const YOUTUBE_UPLOAD_URL = 'https://www.googleapis.com/upload/youtube/v3/videos';
@@ -23,7 +24,7 @@ async function refreshAccessToken(refreshToken: string): Promise<{ access_token:
     client_secret: config.clientSecret,
   }).toString(), {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-  });
+  }).catch(rethrowWithoutRequest);
   const data = response.data as any;
   return { access_token: data.access_token, expires_in: data.expires_in };
 }
@@ -40,6 +41,8 @@ async function withTokenRefresh<T>(
   try {
     return await apiCall(config.access_token);
   } catch (error: any) {
+    // The request carries the bearer token, and callers log this error.
+    scrubRequestSecrets(error);
     const status = error.response?.status;
     if (status === 401 && config.refresh_token) {
       console.log(`[YouTubeAdapter] Token expired for ${account.account_id}. Refreshing...`);
@@ -55,7 +58,7 @@ async function withTokenRefresh<T>(
       config.access_token = refreshed.access_token;
       config.token_expires_at = expiresAt;
 
-      return await apiCall(refreshed.access_token);
+      return await apiCall(refreshed.access_token).catch(rethrowWithoutRequest);
     }
     throw error;
   }
