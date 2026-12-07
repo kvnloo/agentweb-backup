@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import AWS from "aws-sdk";
 import axios from "axios";
+import { getDomain as registrableDomain } from "tldts";
 import { getVercelToken } from "../utils/secretsManager";
 import { urlPathSegment } from "../utils/urlPathSegment";
 
@@ -177,6 +178,45 @@ export function isReservedPlatformDomain(host: string): boolean {
   return RESERVED_PLATFORM_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
 }
 
+/** The part of a host that its owner registered: www.acme.co.uk and promo.acme.co.uk are both acme.co.uk. */
+export function domainFamily(host: string): string {
+  const h = String(host ?? '').toLowerCase().trim().replace(/\.+$/, '');
+  return registrableDomain(h, { allowPrivateDomains: true }) ?? h;
+}
+
+/**
+ * True when an account outside the caller's organization already has a domain record in the same family. Every customer project is in
+ * AgentWeb's one Vercel team, so Vercel is not relied on to ask a second account for proof of a name under a domain the team holds.
+ * A record of any status counts. A lookup that fails throws, so nothing is added.
+ * The table has no index by domain, so all of it is read: it is small, and a custom domain is added rarely.
+ */
+export async function isDomainHeldByAnotherAccount(userId: string, host: string): Promise<boolean> {
+  const family = domainFamily(host);
+  const holders = new Set<string>();
+  let ExclusiveStartKey: AWS.DynamoDB.DocumentClient.Key | undefined;
+  do {
+    const page = await dynamodb
+      .scan({
+        TableName: TABLE_NAME,
+        ProjectionExpression: "userId, #domain",
+        ExpressionAttributeNames: { "#domain": "domain" },
+        ExclusiveStartKey,
+      })
+      .promise();
+    for (const item of page.Items ?? []) {
+      if (item.userId && item.userId !== userId && item.domain && domainFamily(item.domain) === family) holders.add(item.userId);
+    }
+    ExclusiveStartKey = page.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  if (holders.size === 0) return false;
+
+  const { userDb, orgDb } = await import("./db");
+  const orgId = (await userDb.getUserById(userId))?.orgId;
+  if (!orgId) return true;
+  const colleagues = new Set((await orgDb.getOrgMembers(orgId)).map((member) => member.userId));
+  return [...holders].some((holder) => !colleagues.has(holder));
+}
+
 function validateDomain(domain: string): void {
   // Basic domain validation: must have at least one dot, no spaces
   const domainRegex = /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/;
@@ -338,6 +378,9 @@ export async function addCustomDomain(
   // Refused before anything reaches Vercel. "Invalid" makes the route answer 400.
   if (isReservedPlatformDomain(cleanDomain)) {
     throw new Error(`Invalid domain: ${cleanDomain} is an AgentWeb domain and cannot be used as a custom domain. Use a domain you own.`);
+  }
+  if (await isDomainHeldByAnotherAccount(userId, cleanDomain)) {
+    throw new Error(`Invalid domain: ${cleanDomain} is part of a domain that another AgentWeb account already uses. If the domain is yours, ask AgentWeb support.`);
   }
 
   const headers = await getVercelHeaders();
