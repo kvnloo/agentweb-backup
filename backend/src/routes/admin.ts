@@ -12,10 +12,11 @@ import { userDb, taskDb, subscriberDb, crmDb, orgDb } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
 import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
+import { isValidUnipileAccountId } from "../utils/unipileIds";
 import { deleteAccountById, createAccount } from "../services/connectedAccountsDb";
 import { sanitizeUserForResponse } from "../utils/accountSecretRedaction";
 import { waitlistDb, WaitlistCapacityCounterError } from "../services/waitlistDb";
-import { applyZomaWaitlistDecision } from "../services/zomaAdmission";
+import { applyZomaWaitlistDecision, isZomaWaitlistApplicant } from "../services/zomaAdmission";
 import { emailService } from "../services/emailService";
 import { resendService } from "../services/resendService";
 import { sendGTMPlanUpdateNotifications, sendPhaseStatusReport, sendPlanStatusReport } from "../services/gtmPlanNotificationService";
@@ -479,6 +480,10 @@ router.post("/unipile-accounts/:accountId/assign", async (req, res) => {
 
   if (!email || typeof email !== 'string') {
     return res.status(400).json({ message: 'email is required' });
+  }
+  // ENG-2840: a bound id is later used with the platform key, so only a well-formed one is stored.
+  if (!isValidUnipileAccountId(accountId)) {
+    return res.status(400).json({ message: 'Invalid Unipile account id' });
   }
 
   const normalizedEmail = email.trim().toLowerCase();
@@ -2179,8 +2184,9 @@ router.put("/waitlist/:email/status", async (req, res) => {
     }
 
     // ENG-2881: under the Zoma gate, Invite/Reject is the admission decision (seat reserved first).
+    const priorEntry = await waitlistDb.getByEmail(email);
     const refusal = await applyZomaWaitlistDecision(
-      await waitlistDb.getByEmail(email), email, status, (req as any).user?.userId,
+      priorEntry, email, status, (req as any).user?.userId,
     );
     if (refusal) return res.status(refusal.statusCode).json(refusal.body);
 
@@ -2205,6 +2211,8 @@ router.put("/waitlist/:email/status", async (req, res) => {
             syncUserUpdateToLeadList(existingUser.email, { roles: updatedRoles });
           }
           await emailService.sendWelcomeEmail(email); // No password = upgrade email
+        } else if (isZomaWaitlistApplicant(priorEntry)) {
+          await emailService.sendZomaInvitation(email); // ENG-3234: Zoma applicant
         } else {
           await emailService.sendInvitation(email);
         }
@@ -2371,6 +2379,8 @@ router.post("/waitlist/resend-invitation", async (req, res) => {
           await userDb.updateUser(existingUser.userId, { roles: updatedRoles });
         }
         await emailService.sendWelcomeEmail(email); // No password = upgrade email
+      } else if (isZomaWaitlistApplicant(entry)) {
+        await emailService.sendZomaInvitation(email); // ENG-3234: Zoma applicant
       } else {
         await emailService.sendInvitation(email);
       }

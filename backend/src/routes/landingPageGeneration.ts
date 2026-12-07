@@ -50,6 +50,9 @@ import {
   updateLandingPageMetaTrackingInstalled,
   buildCaptureRoute,
   commitFilesToRepoMain,
+  buildPageSlug,
+  findReusablePageForRoute,
+  findSiteById,
 } from "../services/v0Service";
 import { injectGtmIntoLayout, verifyGtmInjection } from "../utils/gtmInjection";
 import { injectGoogleAdsIntoLayout, verifyGoogleAdsInjection } from "../utils/googleAdsInjection";
@@ -63,6 +66,7 @@ import { isExternalLandingPageRecord } from "../services/externalLandingPageCata
 import { verifyLanderLiveMapping } from "../services/landerLiveMappingCheck";
 import { assertOwnedMetaPixel } from "../services/metaAccountCredentials";
 import { evaluateRequiredTestsGate } from "../services/publishGateVerifier";
+import { encodeRepoFilePath, isSafeRepoFilePath, REPO_FILE_PATH_RULE } from "../utils/repoFilePath";
 
 const router = Router();
 
@@ -668,6 +672,15 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
 
     const pageName = name || prompt.slice(0, 60);
 
+    // ENG-2840: creating a page needs no publish right, so an outside agent may not use it to build over a live page. Checked here
+    // before anything is written, and again by generateLandingPage where it decides what to build over.
+    const { isOutsideAgentCall } = req as unknown as AuthenticatedRequest;
+    if (isOutsideAgentCall) {
+      // Look where generateLandingPage will: it takes any page of a site to mean that site.
+      const site = typeof site_id === "string" && site_id ? await findSiteById(site_id, userId) : null;
+      await findReusablePageForRoute(userId, buildPageSlug(pageName), site?.githubRepoUrl ? site.siteId ?? site.id : undefined, { refuseOverLive: true });
+    }
+
     // Brand guidelines + market strategy for maximum context. The shared
     // projection resolves the persisted brand logo attachments-first and
     // org-aware — an org member's brand (incl. the uploaded logo) lives on
@@ -735,10 +748,13 @@ router.post("/generate", rateLimiter, async (req, res: Response) => {
       bridgeOutUrl: typeof bridge_out_url === "string" ? bridge_out_url : undefined,
       metaPixelOverride,
       googleAds,
+      outsideCaller: isOutsideAgentCall,
     });
     void emitLanderLifecycle("created", { pageId: (result as any)?.id || "unknown", userId, channel: landerChannelFromRequest(req), mode: "cold_start", outcome: (result as any)?.status === "failed" ? "failed" : "ok" });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error generating landing page:", {
       userId: (req as unknown as AuthenticatedRequest).user?.userId,
       errorName: error?.name,
@@ -1073,6 +1089,12 @@ router.delete("/generated/:id", async (req, res: Response) => {
       }
     }
 
+    // ENG-2840: an outside agent's key is read again right before the page is taken off the site.
+    if ((req as unknown as AuthenticatedRequest).outsidePublishKeyId) {
+      const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "delete_landing_page"));
+      if (withdrawn) return res.status(403).json({ error: withdrawn.error });
+    }
+
     const { githubCleanupWarning } = await deleteLandingPageByRecord(page);
     res.json({ success: true, ...(githubCleanupWarning ? { warning: githubCleanupWarning } : {}) });
   } catch (error: any) {
@@ -1110,6 +1132,9 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
 
     const { name } = req.body;
     const newName = name || `${original.name} (copy)`;
+    // ENG-2840: as for /generate.
+    const { isOutsideAgentCall } = req as AuthenticatedRequest;
+    if (isOutsideAgentCall) await findReusablePageForRoute(userId, buildPageSlug(newName), undefined, { refuseOverLive: true });
 
     // Re-generate using the original prompt + full brand context (shared
     // ENG-326 projection — org-aware, persisted logo attachments-first).
@@ -1156,9 +1181,11 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
     // permits.
     const leadListWarning = await ensureLeadListAcceptsPublicSubmissions(leadListId);
 
-    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId);
+    const result = await generateLandingPage(userId, original.prompt, newName, brandContext, leadListId, undefined, { outsideCaller: isOutsideAgentCall });
     res.status(201).json(leadListWarning ? { ...result, warnings: [leadListWarning] } : result);
   } catch (error: any) {
+    if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
+    if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
     console.error("[LP GENERATION] Error duplicating:", error);
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }
@@ -1206,10 +1233,10 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       return res.status(400).json({ error: "Invalid branch name. Must be 'main' or 'draft/agentweb-preview'." });
     }
 
-    // Prevent path traversal attacks
-    if (file_path.includes('..') || file_path.startsWith('.github/') || file_path.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(file_path)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
+    const urlPath = encodeRepoFilePath(file_path);
 
     const repoName = repo.replace('.git', '');
     const { getGitHubOrgToken } = await import("../utils/secretsManager");
@@ -1233,7 +1260,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       try {
         const refParam = branch !== "main" ? `?ref=${branch}` : "";
         const fileRes = await axios.get<any>(
-          `${repoBase}/contents/${file_path}${refParam}`,
+          `${repoBase}/contents/${urlPath}${refParam}`,
           { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
         );
         return fileRes.data.sha;
@@ -1246,7 +1273,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
             await new Promise(r => setTimeout(r, 1000));
             try {
               const retryRes = await axios.get<any>(
-                `${repoBase}/contents/${file_path}?ref=${branch}`,
+                `${repoBase}/contents/${urlPath}?ref=${branch}`,
                 { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
               );
               return retryRes.data.sha;
@@ -1271,7 +1298,7 @@ router.put("/generated/:id/github-edit", editRateLimiter, async (req, res: Respo
       if (branch !== "main") putBody.branch = branch;
 
       return axios.put<any>(
-        `${repoBase}/contents/${file_path}`,
+        `${repoBase}/contents/${urlPath}`,
         putBody,
         { headers: ghHeaders, timeout: GITHUB_TIMEOUT_MS }
       );
@@ -1448,8 +1475,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
       if (!filePath || typeof filePath !== "string") {
         return res.status(400).json({ error: "Each file requires a file_path" });
       }
-      if (filePath.includes("..") || filePath.startsWith(".github/") || filePath.startsWith(".github\\")) {
-        return res.status(400).json({ error: `Invalid file path: ${filePath}` });
+      if (!isSafeRepoFilePath(filePath)) {
+        return res.status(400).json({ error: `Invalid file path: ${filePath}. ${REPO_FILE_PATH_RULE}` });
       }
       if (!f.deleted && (f.content === undefined || f.content === null)) {
         return res.status(400).json({ error: `File ${filePath} requires content (or deleted: true)` });
@@ -1642,10 +1669,10 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
       return res.status(400).json({ error: "Invalid branch name" });
     }
 
-    // Prevent path traversal attacks
-    if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(filePath)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
+    const urlPath = encodeRepoFilePath(filePath);
 
     const repoMatch = page.githubRepoUrl.match(/github\.com\/([^\/]+)\/([^\/]+)/);
     if (!repoMatch) return res.status(400).json({ error: "Invalid GitHub repo URL" });
@@ -1659,7 +1686,7 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
     let fileRes;
     try {
       fileRes = await axios.get<any>(
-        `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}${refParam}`,
+        `https://api.github.com/repos/${owner}/${repoName}/contents/${urlPath}${refParam}`,
         { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" } }
       );
     } catch (refErr: any) {
@@ -1668,7 +1695,7 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
         if (branch !== "main") {
           try {
             fileRes = await axios.get<any>(
-              `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}`,
+              `https://api.github.com/repos/${owner}/${repoName}/contents/${urlPath}`,
               { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" } }
             );
           } catch (mainErr: any) {
@@ -1715,9 +1742,6 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
 
     const [, owner, repo] = repoMatch;
     const repoName = repo.replace('.git', '');
-    const { getGitHubOrgToken } = await import("../utils/secretsManager");
-    const { token } = await getGitHubOrgToken();
-
     const branch = (req.query.branch as string) || "main";
     if (!validateBranchName(branch)) {
       return res.status(400).json({ error: "Invalid branch name" });
@@ -1726,11 +1750,15 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
     const params: Record<string, string> = { per_page: "20", sha: branch };
     const filePath = req.query.path as string | undefined;
     if (filePath) {
-      if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
+      // Sent as a query parameter, not as part of the URL path: a ".." part or the workflow folder is refused, "[...slug]" is a folder name.
+      if (typeof filePath !== 'string' || filePath.split(/[\\/]/).includes('..') || /^\.github[\\/]/i.test(filePath)) {
         return res.status(400).json({ error: "Invalid file path" });
       }
       params.path = filePath;
     }
+
+    const { getGitHubOrgToken } = await import("../utils/secretsManager");
+    const { token } = await getGitHubOrgToken();
 
     let commitsRes;
     try {
@@ -1793,8 +1821,8 @@ router.get("/generated/:id/file-at-commit", async (req, res: Response) => {
     if (!filePath) return res.status(400).json({ error: "path query parameter is required" });
     if (!ref) return res.status(400).json({ error: "ref query parameter is required" });
 
-    if (filePath.includes('..') || filePath.startsWith('.github/') || filePath.startsWith('.github\\')) {
-      return res.status(400).json({ error: "Invalid file path" });
+    if (!isSafeRepoFilePath(filePath)) {
+      return res.status(400).json({ error: `Invalid file path. ${REPO_FILE_PATH_RULE}` });
     }
 
     // Validate ref is a hex SHA prefix (7-40 chars) to prevent injection
@@ -1811,7 +1839,7 @@ router.get("/generated/:id/file-at-commit", async (req, res: Response) => {
     const { token } = await getGitHubOrgToken();
 
     const fileRes = await axios.get<any>(
-      `https://api.github.com/repos/${owner}/${repoName}/contents/${filePath}?ref=${ref}`,
+      `https://api.github.com/repos/${owner}/${repoName}/contents/${encodeRepoFilePath(filePath)}?ref=${ref}`,
       { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" }, timeout: 30_000 }
     );
 
@@ -1894,7 +1922,8 @@ router.post("/generated/:id/publish", async (req, res: Response) => {
     // revokes in that window would otherwise still get a public deployment. Rebuild
     // the run's re-check from the session the tool forwarded and run it now, after all
     // the reads and immediately before the write, so no window is left after this
-    // point. No session header means an interactive publish, which is not gated.
+    // point. No session header means an interactive publish, which is not gated; an outside agent's
+    // publish carries the id of its key instead, and that key is read again here.
     // There are TWO writes that can advance main — the standard merge and the 409
     // fallback's force-update — and the fallback reaches its one through a failed
     // merge and another 30s branch read, so a single check up front would let that
@@ -2231,6 +2260,10 @@ router.post("/generated/:id/revert-publish", async (req, res: Response) => {
       });
     }
 
+    // ENG-2840: an outside agent's rollback re-reads its API key here, immediately before the live write.
+    const withdrawn = await publishWithdrawnMidFlight(publishRevalidationForForwardedRun(req, "revert_landing_page_publish"));
+    if (withdrawn) return res.status(403).json({ error: withdrawn.error });
+
     // Force-reset main back to the pre-merge SHA. Safe for these system-managed
     // repos (no external contributors) — same primitive publish uses to advance main.
     await axios.patch<any>(
@@ -2396,6 +2429,8 @@ async function loadIntegrationsForPage(page: GeneratedLandingPage): Promise<{
   };
 }
 
+const UNKNOWN_ENV_VAR_ID = "This project has no environment variable with that id. Reload and try again.";
+
 // ---------------------------------------------------------------------------
 // Helper: save integrations for a given page (no auth check).
 // Upserts/deletes env vars on the Vercel project and triggers a redeployment.
@@ -2417,6 +2452,12 @@ async function saveIntegrationsForPage(
   const { recaptcha, custom } = body;
 
   const envMap = await getProjectEnvVars(vercelProjectId);
+  // An id to remove is the caller's text and goes into a Vercel URL signed with the team token: only an id this project lists is used.
+  // Checked before anything is written.
+  const listedIds = new Set<unknown>(Object.values(envMap).flatMap((entry) => entry.ids));
+  if (Array.isArray(custom) && custom.some((entry) => entry?.key && entry._delete && entry.id && !listedIds.has(entry.id))) {
+    throw new Error(UNKNOWN_ENV_VAR_ID);
+  }
   const updated: string[] = [];
   const allTargets = ["production", "preview", "development"];
 
@@ -2518,7 +2559,7 @@ router.put("/generated/:id/integrations", editRateLimiter, async (req: Request, 
       const { updated } = await saveIntegrationsForPage(page, req.body);
       res.json({ success: true, updated });
     } catch (saveErr: any) {
-      if (saveErr.message?.includes("no Vercel project")) {
+      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID) {
         return res.status(400).json({ error: saveErr.message });
       }
       throw saveErr;
@@ -3106,9 +3147,19 @@ router.post("/generated/:id/session-tracking", editRateLimiter, async (req, res:
       return res.status(400).json({ error: "htmlPath must be a string" });
     }
 
+    // ENG-2840: an outside agent's call re-reads its API key immediately before the commit to the live branch.
+    const outsideRecheck = (req as unknown as AuthenticatedRequest).outsidePublishKeyId
+      ? publishRevalidationForForwardedRun(req as unknown as AuthenticatedRequest, "enable_session_tracking")
+      : undefined;
     const result = await enableSessionTrackingForPage(auth.page, {
       overrideExistingTracker: overrideExistingTracker === true,
       ...(htmlPath !== undefined ? { htmlPath } : {}),
+      ...(outsideRecheck ? {
+        beforeCommit: async () => {
+          const withdrawn = await publishWithdrawnMidFlight(outsideRecheck);
+          if (withdrawn) throw new SessionTrackingError("publish_withdrawn", withdrawn.error, 403);
+        },
+      } : {}),
     });
     res.json({
       success: true,
@@ -3204,6 +3255,7 @@ router.put("/site/integrations", async (req: Request, res: Response) => {
     return res.json(payload);
   } catch (err) {
     console.error("PUT /site/integrations failed:", err);
+    if ((err as Error)?.message === UNKNOWN_ENV_VAR_ID) return res.status(400).json({ error: UNKNOWN_ENV_VAR_ID });
     return res.status(500).json({ error: "Failed to save integrations" });
   }
 });

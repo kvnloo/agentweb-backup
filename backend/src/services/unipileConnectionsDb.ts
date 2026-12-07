@@ -141,6 +141,17 @@ export async function getAllConnectionsByAccount(accountId: string): Promise<Uni
   return items;
 }
 
+/** Whether anything at all is cached under this account, the sync markers included. */
+export async function hasConnectionCache(accountId: string): Promise<boolean> {
+  const result = await dynamodb.query({
+    TableName: TABLE,
+    KeyConditionExpression: 'accountId = :aid',
+    ExpressionAttributeValues: { ':aid': accountId },
+    Limit: 1,
+  }).promise();
+  return (result.Items?.length ?? 0) > 0;
+}
+
 /**
  * One-time full-backfill marker. A partial cache (populated by incremental polls
  * before the empty-cache full-sync fix landed) has a __latest__ watermark set, so it

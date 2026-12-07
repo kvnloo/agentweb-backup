@@ -370,6 +370,11 @@ describe('POST /api/crm/lists/:listId/leads/:leadId/sync-linkedin-messages', () 
   });
 
   it('checks connection against the list-assigned LinkedIn account when present', async () => {
+    // ENG-2840: the list owner holds the account assigned to the list.
+    mockGetUserById.mockResolvedValue({
+      userId: 'test-user-id',
+      connected_accounts: [{ platform: 'unipile', account_id: 'list-acct-9', config: {} }],
+    });
     mockGetLeadListById.mockResolvedValue({
       listId: 'list-123',
       userId: 'test-user-id',

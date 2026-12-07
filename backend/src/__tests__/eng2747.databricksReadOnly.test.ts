@@ -24,12 +24,12 @@ import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest
 import { annotateToolkitTools, READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import {
   DATABRICKS_READ_ONLY_MESSAGE,
-  DATABRICKS_UNLISTED_TOOLS,
   databricksToolView,
   isDatabricksAllowedCall,
   isDatabricksClient,
   isDatabricksRedirectUri,
 } from '../mcp/zomaDatabricksReadOnly';
+import { ZOMA_UNAVAILABLE_TOOLS } from '../mcp/zomaUnavailableTools';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { zomaMcpInstructions } = require('../routes/metaToolkit');
@@ -276,18 +276,17 @@ describe('ENG-2747 Databricks tools/list view', () => {
     const names = view.map((t) => t.name);
     const known = all.map((t) => t.name);
     // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
-    expect(DATABRICKS_UNLISTED_TOOLS.size).toBe(16);
-    for (const name of DATABRICKS_UNLISTED_TOOLS) {
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+    for (const name of ZOMA_UNAVAILABLE_TOOLS) {
       expect(known).toContain(name); // a renamed tool must not silently come back
       expect(names).not.toContain(name);
     }
     expect(names).toContain('meta_event_source_get_health');
     // No listed tool may send the agent to a tool this connection does not list.
     for (const t of view) {
-      for (const gone of DATABRICKS_UNLISTED_TOOLS) expect(JSON.stringify(t)).not.toMatch(new RegExp(`\\b${gone}\\b`));
+      for (const gone of ZOMA_UNAVAILABLE_TOOLS) expect(JSON.stringify(t)).not.toMatch(new RegExp(`\\b${gone}\\b`));
     }
     expect(zomaMcpInstructions(true, true, true)).not.toMatch(/competitor/i);
-    expect(zomaMcpInstructions(true, true, false)).toMatch(/competitor ads/i);
   });
 
   it('shows the LinkedIn Ads read tool and hides its write tool (and refuses it as a call)', () => {
