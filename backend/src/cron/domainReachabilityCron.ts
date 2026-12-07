@@ -229,7 +229,7 @@ export async function reconcileUnregisteredDomains(
     if (isReservedPlatformDomain(host)) continue;
     // So is a domain another account holds: ask before the claim row, which would stay behind and count as this account's own hold.
     try {
-      if (await isDomainHeldByAnotherAccount(p.userId, host)) {
+      if (await isDomainHeldByAnotherAccount(p.userId, host, p.vercelProjectId)) {
         console.warn(`[DomainReachability] Not registering "${host}" (page ${p.id}): another account already uses that domain`);
         continue;
       }
@@ -253,6 +253,8 @@ export async function reconcileUnregisteredDomains(
             type: "custom",
             status: "pending_verification",
             vercelProjectId: p.vercelProjectId,
+            // addCustomDomain rewrites the row without this once the host really is registered. Until then it holds nothing.
+            unconfirmed: true,
             createdAt: new Date().toISOString(),
           },
           ConditionExpression: "attribute_not_exists(id)",

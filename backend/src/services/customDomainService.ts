@@ -187,10 +187,12 @@ export function domainFamily(host: string): string {
 /**
  * True when an account outside the caller's organization already has a domain record in the same family. Every customer project is in
  * AgentWeb's one Vercel team, so Vercel is not relied on to ask a second account for proof of a name under a domain the team holds.
- * A record of any status counts. A lookup that fails throws, so nothing is added.
+ * A record of any status counts, with two exceptions: one on the very project being added to (the caller may already manage what it
+ * serves, so a domain a colleague connected before leaving can be added again), and one the registration job claimed but never confirmed.
+ * A lookup that fails throws, so nothing is added.
  * The table has no index by domain, so all of it is read: it is small, and a custom domain is added rarely.
  */
-export async function isDomainHeldByAnotherAccount(userId: string, host: string): Promise<boolean> {
+export async function isDomainHeldByAnotherAccount(userId: string, host: string, vercelProjectId: string): Promise<boolean> {
   const family = domainFamily(host);
   const holders = new Set<string>();
   let ExclusiveStartKey: AWS.DynamoDB.DocumentClient.Key | undefined;
@@ -198,12 +200,13 @@ export async function isDomainHeldByAnotherAccount(userId: string, host: string)
     const page = await dynamodb
       .scan({
         TableName: TABLE_NAME,
-        ProjectionExpression: "userId, #domain",
-        ExpressionAttributeNames: { "#domain": "domain" },
+        ProjectionExpression: "userId, vercelProjectId, #domain, #unconfirmed",
+        ExpressionAttributeNames: { "#domain": "domain", "#unconfirmed": "unconfirmed" },
         ExclusiveStartKey,
       })
       .promise();
     for (const item of page.Items ?? []) {
+      if (item.vercelProjectId === vercelProjectId || item.unconfirmed) continue;
       if (item.userId && item.userId !== userId && item.domain && domainFamily(item.domain) === family) holders.add(item.userId);
     }
     ExclusiveStartKey = page.LastEvaluatedKey;
@@ -379,7 +382,11 @@ export async function addCustomDomain(
   if (isReservedPlatformDomain(cleanDomain)) {
     throw new Error(`Invalid domain: ${cleanDomain} is an AgentWeb domain and cannot be used as a custom domain. Use a domain you own.`);
   }
-  if (await isDomainHeldByAnotherAccount(userId, cleanDomain)) {
+  // A bare suffix (co.uk, github.io) is nobody's domain, and holding one would reach every name under it.
+  if (!registrableDomain(cleanDomain, { allowPrivateDomains: true })) {
+    throw new Error(`Invalid domain: ${cleanDomain} is a shared suffix, not a domain of your own.`);
+  }
+  if (await isDomainHeldByAnotherAccount(userId, cleanDomain, vercelProjectId)) {
     throw new Error(`Invalid domain: ${cleanDomain} is part of a domain that another AgentWeb account already uses. If the domain is yours, ask AgentWeb support.`);
   }
 
