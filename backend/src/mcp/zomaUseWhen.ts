@@ -35,6 +35,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   ads_get_errors: 'asks what a Meta ads error code or error message means and how to fix it',
   meta_account_health: 'asks why their Facebook or Instagram ads aren\'t spending or delivering, whether the ad account is disabled, or about the account spending limit',
   meta_learning_phase: 'asks whether their Facebook ad sets are still in the learning phase or "learning limited", or before editing a live ad set',
+  ads_get_opportunity_score: 'asks for their Meta opportunity score, or what Meta recommends changing on their Facebook or Instagram ads',
   // Catalogs, products and Advantage+ catalog (dynamic product) ads
   meta_list_catalogs: 'asks which product catalogs (shop or inventory feeds) their Meta ad account can use',
   meta_list_products: 'asks which products are in their Meta catalog, or why products are rejected',
