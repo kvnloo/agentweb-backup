@@ -284,10 +284,16 @@ describe("reconcileUnregisteredDomains — a domain another account uses (ENG-28
 
     const result = await reconcileUnregisteredDomains([], [page()]);
 
-    expect(mockIsDomainHeldByAnotherAccount).toHaveBeenCalledWith("user-1", "campaign.acme.com");
+    expect(mockIsDomainHeldByAnotherAccount).toHaveBeenCalledWith("user-1", "campaign.acme.com", "proj-1");
     expect(mockPut).not.toHaveBeenCalled();
     expect(mockAddCustomDomain).not.toHaveBeenCalled();
     expect(result.reconciled).toBe(0);
+  });
+
+  it("marks its claim row as unconfirmed, so a registration that fails holds nothing", async () => {
+    await reconcileUnregisteredDomains([], [page()]);
+
+    expect(mockPut.mock.calls[0][0].Item.unconfirmed).toBe(true);
   });
 
   it("claims nothing when the check fails, and still handles the next page", async () => {

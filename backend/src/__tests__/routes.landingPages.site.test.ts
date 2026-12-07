@@ -441,10 +441,18 @@ describe('PUT /api/landing-pages/v0/site/integrations — what a save writes', (
     mockTriggerDeploy.mockResolvedValue(undefined);
   });
 
-  it('writes and redeploys nothing when every value comes back as listed', async () => {
+  it('writes nothing when every value comes back as listed, and still redeploys so a failed one can be retried', async () => {
     const res = await save({ recaptcha: { siteKey: 'stored-site-key' }, custom: listed });
 
     expect(res.status).toBe(200);
+    expect(mockUpsertEnvVar).not.toHaveBeenCalled();
+    expect(mockDeleteEnvVar).not.toHaveBeenCalled();
+    expect(mockTriggerDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not redeploy for a save that names nothing', async () => {
+    await save({ custom: [] });
+
     expectNothingWritten();
   });
 

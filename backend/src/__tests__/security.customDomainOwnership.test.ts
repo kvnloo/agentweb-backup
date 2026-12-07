@@ -130,6 +130,36 @@ describe("addCustomDomain and a domain another account uses", () => {
     expectNothingAdded();
   });
 
+  it("lets the domain be added again on the project it is already on, whoever connected it", async () => {
+    mockScan.mockReturnValue(answers({ Items: [{ userId: "user-gone", domain: "acme.com", vercelProjectId: "proj-1" }] }));
+
+    await addCustomDomain("user-me", "proj-1", "www.acme.com");
+
+    expect(mockPut).toHaveBeenCalled();
+  });
+
+  it("still refuses it on any other project", async () => {
+    mockScan.mockReturnValue(answers({ Items: [{ userId: "user-gone", domain: "acme.com", vercelProjectId: "proj-1" }] }));
+
+    await expect(addCustomDomain("user-me", "proj-2", "www.acme.com")).rejects.toThrow(refused);
+
+    expectNothingAdded();
+  });
+
+  it("does not count a row the registration job claimed but never confirmed", async () => {
+    mockScan.mockReturnValue(answers({ Items: [{ userId: "user-other", domain: "x.acme.com", vercelProjectId: "proj-9", unconfirmed: true }] }));
+
+    await addCustomDomain("user-me", "proj-1", "www.acme.com");
+
+    expect(mockPut).toHaveBeenCalled();
+  });
+
+  it.each(["co.uk", "github.io", "com.au"])("refuses the bare suffix %s", async (suffix) => {
+    await expect(addCustomDomain("user-me", "proj-1", suffix)).rejects.toThrow(/^Invalid domain: .* shared suffix/);
+
+    expectNothingAdded();
+  });
+
   it("reads every page of the table", async () => {
     mockScan
       .mockReturnValueOnce(answers({ Items: [], LastEvaluatedKey: { id: "next" } }))
