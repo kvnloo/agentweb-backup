@@ -67,6 +67,7 @@ import { verifyLanderLiveMapping } from "../services/landerLiveMappingCheck";
 import { assertOwnedMetaPixel } from "../services/metaAccountCredentials";
 import { evaluateRequiredTestsGate } from "../services/publishGateVerifier";
 import { encodeRepoFilePath, isSafeRepoFilePath, REPO_FILE_PATH_RULE } from "../utils/repoFilePath";
+import { errorForLog } from "../utils/errorForLog";
 
 const router = Router();
 
@@ -2541,7 +2542,7 @@ router.get("/generated/:id/integrations", editRateLimiter, async (req: Request, 
     const payload = await loadIntegrationsForPage(page);
     res.json(payload);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error getting integrations:", error);
+    console.error("[LP GENERATION] Error getting integrations:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to get integrations" });
   }
 });
@@ -2574,7 +2575,7 @@ router.put("/generated/:id/integrations", editRateLimiter, async (req: Request, 
       throw saveErr;
     }
   } catch (error: any) {
-    console.error("[LP GENERATION] Error updating integrations:", error);
+    console.error("[LP GENERATION] Error updating integrations:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to update integrations" });
   }
 });
@@ -3242,7 +3243,7 @@ router.get("/site/integrations", async (req: Request, res: Response) => {
     const payload = await loadIntegrationsForPage(site);
     return res.json(payload);
   } catch (err) {
-    console.error("GET /site/integrations failed:", err);
+    console.error("GET /site/integrations failed:", errorForLog(err));
     return res.status(500).json({ error: "Failed to load integrations" });
   }
 });
@@ -3263,7 +3264,7 @@ router.put("/site/integrations", async (req: Request, res: Response) => {
     const payload = await loadIntegrationsForPage(site);
     return res.json(payload);
   } catch (err) {
-    console.error("PUT /site/integrations failed:", err);
+    console.error("PUT /site/integrations failed:", errorForLog(err));
     const message = (err as Error)?.message;
     if (message === UNKNOWN_ENV_VAR_ID || message === INVALID_RECAPTCHA_KEY) return res.status(400).json({ error: message });
     return res.status(500).json({ error: "Failed to save integrations" });
