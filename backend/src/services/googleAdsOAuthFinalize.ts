@@ -14,6 +14,7 @@ import { zomaMilestone } from './journeyMilestones';
 import { googleAdsService } from './googleAdsService';
 import { GoogleAdsInsufficientScopesError } from './googleAdsOAuthErrors';
 import type { GoogleAdsAccountNode, GoogleAdLeaf } from './googleAdsService';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const TOKEN_SESSION_TTL_MS = 10 * 60 * 1000;
 const SESSION_CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -74,7 +75,7 @@ export async function finalizeGoogleAdsOAuth(params: { userId: string; code: str
       redirect_uri: config.redirectUri,
     }).toString(),
     { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
-  );
+  ).catch(rethrowWithoutRequest);
 
   const { access_token, refresh_token, expires_in, scope } = tokenResponse.data as {
     access_token: string;

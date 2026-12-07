@@ -306,6 +306,22 @@ describe('the numbers: week-over-week, chips, one insight sentence', () => {
     expect(e.text).toContain('Top campaign: Big (100% of spend).');
   });
 
+  it('sends the weekly docs link to zomamcp.com, never into the AgentWeb docs site', () => {
+    const e = weeklyReportEmail({ usage: usage(), platforms: [{ platform: 'meta', status: 'delivered', ads: META_ADS }], range: USAGE_RANGE, unsubscribeUrl: 'x' });
+    expect(e.html).toContain('href="https://zomamcp.com"');
+    expect(e.text).toContain('Docs: https://zomamcp.com');
+    expect(e.html + e.text).not.toContain('docs.agentweb.pro');
+  });
+
+  it('figures sit four across, and two across once an amount is too long for a phone', () => {
+    const email = (spend: number) =>
+      weeklyReportEmail({ usage: usage(), platforms: [{ platform: 'meta', status: 'delivered', ads: { ...META_ADS, spend } }], range: USAGE_RANGE, unsubscribeUrl: 'x' }).html;
+    expect(email(9999.99)).toContain('width="25%"');
+    expect(email(9999.99)).not.toContain('width="50%"');
+    expect(email(12345.67)).toContain('width="50%"');
+    expect(email(12345.67)).not.toContain('width="25%"');
+  });
+
   it('no clicks or impressions means "none yet" for the click numbers, never a division by zero', () => {
     const c = weekChips({ ...META_ADS, impressions: 0, clicks: 0, previous: undefined });
     expect(c.find((x) => x.label === 'Click rate')).toMatchObject({ value: 'none yet', tone: 'neutral' });
@@ -570,15 +586,18 @@ describe('the email', () => {
 
   it('the HTML draws the charts with table cells (no images, no scripts), one colour per platform', () => {
     const e = email();
-    expect(e.html).not.toMatch(/<img|<script|<svg|<canvas/i);
+    // ENG-3234: the one image is the Zoma logo in the header; the charts still need none.
+    expect(e.html.match(/<img[^>]*>/gi)).toHaveLength(1);
+    expect(e.html.match(/<img[^>]*>/i)![0]).toContain('/zoma-email-logo.png');
+    expect(e.html).not.toMatch(/<script|<svg|<canvas/i);
     // Bars must survive desktop Outlook (the Word renderer ignores font-size:0): 1px type and an exact line height.
     expect(e.html).not.toContain('font-size:0');
     expect(e.html).toContain('font-size:1px;line-height:1px;mso-line-height-rule:exactly');
     expect(e.html).toContain('background:#ffffff');
-    expect(e.html).toContain('border-left:4px solid #1877f2');
-    expect(e.html).toContain('border-left:4px solid #34a853');
-    expect(e.html).toContain('bgcolor="#1877f2"');
-    expect(e.html).toContain('bgcolor="#34a853"');
+    expect(e.html).toContain('border-left:4px solid #8b6748');
+    expect(e.html).toContain('border-left:4px solid #3a505c');
+    expect(e.html).toContain('bgcolor="#8b6748"');
+    expect(e.html).toContain('bgcolor="#3a505c"');
     expect(e.html).toContain('Spend per day (USD)');
     expect(e.html).toContain('Spend per day (INR)');
     expect(e.html).toContain('Top campaigns by spend');
@@ -598,7 +617,7 @@ describe('the email', () => {
     expect(seven).toHaveLength(1);
     expect(seven[0]!.match(/width="25%"/g)).toHaveLength(8);
     expect(seven[0]!.match(/<tr>/g)).toHaveLength(3); // two rows and the spacer between them
-    expect(seven[0]).toContain('colspan="8" height="6"'); // desktop Outlook ignores margins
+    expect(seven[0]).toContain('colspan="7" height="6"'); // desktop Outlook ignores margins; no spare gap after the last tile
     const six = chipTables(email({ platforms: [GOOGLE_WEEK], usage: quiet }).html); // four and two
     expect(six[0]!.match(/width="25%"/g)).toHaveLength(8);
   });
@@ -607,7 +626,7 @@ describe('the email', () => {
     const html = email({ platforms: [META_WEEK, GOOGLE_WEEK], usage: quiet }).html;
     // Simulate the client: remove every width attribute. Each bar cell must still define its own width.
     const stripped = html.replace(/ width="[^"]*"/g, '');
-    const bars = stripped.match(/<td height="\d+" bgcolor="#(?:1877f2|34a853|dadce0)" style="[^"]*">.*?<\/td>/g)!;
+    const bars = stripped.match(/<td height="\d+" bgcolor="#(?:8b6748|3a505c|ddd5c9)" style="[^"]*">.*?<\/td>/g)!;
     expect(bars).toHaveLength(17); // 7 days x 2 platforms + 3 campaigns
     for (const b of bars) {
       expect(b).toMatch(/style="width:\d+px;height:\d+px;/);
@@ -630,13 +649,13 @@ describe('the email', () => {
     expect(block.match(/<td colspan="2" style="padding:0 0 4px">/g)).toHaveLength(2); // one bar row per campaign
     expect(block).not.toContain('white-space:nowrap');
     expect(block).toContain('80.00 USD &middot; 15 conv. &middot; 5.33 USD each');
-    expect(block.match(/height="10" bgcolor="#1877f2"/g)).toHaveLength(2);
+    expect(block.match(/height="10" bgcolor="#8b6748"/g)).toHaveLength(2);
   });
 
   it('a day with no spend is drawn as a flat line, not a bar, and the tallest day gets the full height', () => {
     const html = email({ platforms: [META_WEEK] }).html;
-    expect(html.match(/height="110" bgcolor="#1877f2"/g)).toHaveLength(1); // Wed, the 30.00 day
-    expect(html).toContain('height="1" bgcolor="#dadce0"'); // Thu, no spend
+    expect(html.match(/height="110" bgcolor="#8b6748"/g)).toHaveLength(1); // Wed, the 30.00 day
+    expect(html).toContain('height="1" bgcolor="#ddd5c9"'); // Thu, no spend
   });
 
   it('never adds the platforms together: currencies differ and a combined number would be wrong', () => {

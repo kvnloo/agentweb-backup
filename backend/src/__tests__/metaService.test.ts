@@ -380,6 +380,27 @@ describe('MetaService', () => {
             expect(result.truncated).toBe(false);
         });
 
+        it('getExistingAdPageIds does not double the act_ prefix on an id stored with it', async () => {
+            const mockGetCreatives = jest.fn().mockResolvedValue([
+                { _data: { id: 'c1', object_story_spec: { page_id: 'page_9' } } },
+            ]);
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({ getAdCreatives: mockGetCreatives }));
+
+            const ids = await service.getExistingAdPageIds(`act_${mockAdAccountId}`, mockAccessToken);
+
+            expect(AdAccount).toHaveBeenCalledWith(`act_${mockAdAccountId}`);
+            expect(AdAccount).not.toHaveBeenCalledWith(`act_act_${mockAdAccountId}`);
+            expect(ids).toEqual(['page_9']);
+        });
+
+        it('getExistingAdPageIds tells a failed lookup (undefined) apart from an account with no ads ([])', async () => {
+            const mockGetCreatives = jest.fn().mockRejectedValueOnce(new Error('rate limited')).mockResolvedValueOnce([]);
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({ getAdCreatives: mockGetCreatives }));
+
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toBeUndefined();
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toEqual([]);
+        });
+
         it('should create an ad creative', async () => {
             const mockCreativeData = { id: 'creative_new', name: 'New Creative' };
             const mockCreateCreative = jest.fn().mockResolvedValue({ _data: mockCreativeData });
@@ -1695,6 +1716,222 @@ describe('MetaService', () => {
             expect(result.grantedPermissions).toEqual(['ads_read']);
             expect(result.declinedRequiredPermissions).toEqual(['pages_read_engagement']);
             expect(result.pagesError).toBeUndefined();
+        });
+
+        it('falls back to granular-scope Pages when /me/accounts is empty (Business Manager Pages)', async () => {
+            const fallback = jest.spyOn(service as any, 'getPagesFromGranularScopes')
+                .mockResolvedValue({ pages: [{ id: '1499619153225877', name: 'TeroAI' }], incomplete: false });
+            mockFetch
+                .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                .mockResolvedValueOnce({
+                    json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] })
+                } as any);
+
+            const result = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+
+            expect(fallback).toHaveBeenCalledWith(mockAccessToken, { strict: true, capGranularPages: true });
+            expect(result.pageCount).toBe(1);
+            expect(result.pageIds).toEqual(['1499619153225877']);
+            expect(result.pagesError).toBeUndefined();
+            fallback.mockRestore();
+        });
+
+        describe('real granular fallback (strict)', () => {
+            beforeEach(() => {
+                // eslint-disable-next-line @typescript-eslint/no-var-requires
+                (require('../utils/secretsManager').getMetaCredentials as jest.Mock)
+                    .mockResolvedValue({ clientId: 'app', clientSecret: 'secret' });
+            });
+            it('returns the Page from debug_token target_ids', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['1499619153225877'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '1499619153225877', name: 'TeroAI' }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pageIds).toEqual(['1499619153225877']);
+                expect(r.pagesError).toBeUndefined();
+            });
+
+            it('sets pagesError when debug_token errors (not confirmed zero)', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'Invalid OAuth access token' } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toMatch(/debug_token failed/);
+                expect(r.pageCount).toBe(0);
+            });
+
+            it('keeps readable Pages when one of two Page reads fails (no pagesError)', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['111', '222'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '111', name: 'A' }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'no access' } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toBeUndefined();
+                expect(r.pageIds).toEqual(['111']);
+                expect(r.pagesIncomplete).toBe(true);
+            });
+
+            it('one Page read + one Page timeout -> keeps the read Page, flags the list incomplete', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['111', '222'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '111', name: 'A' }) } as any)
+                    .mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toBeUndefined();
+                expect(r.pageIds).toEqual(['111']);
+                expect(r.pageCount).toBe(1);
+                expect(r.pagesIncomplete).toBe(true);
+            });
+
+            it('every granted Page read -> list is not flagged incomplete', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['111'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '111', name: 'A' }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesIncomplete).toBeUndefined();
+            });
+
+            it('sets pagesError when every granted Page read fails', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['222'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'no access' } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toMatch(/no granted Page could be read/);
+                expect(r.pageIds).toEqual([]);
+            });
+
+            it('accepts numeric target_ids (Meta docs type them as integers)', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: [1499619153225877] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '1499619153225877', name: 'TeroAI' }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pageIds).toEqual(['1499619153225877']);
+                expect(String(mockFetch.mock.calls[2][0])).toContain('/1499619153225877?');
+            });
+
+            it('connect check refuses to treat a >50 Page list as complete', async () => {
+                const ids = Array.from({ length: 51 }, (_, n) => String(n + 1));
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toMatch(/> 50/);
+            });
+
+            it('getPageAccess without the connect cap returns all 51 granted Pages (sweep path)', async () => {
+                const ids = Array.from({ length: 51 }, (_, n) => String(n + 1));
+                mockFetch.mockImplementation(async (url: any) => {
+                    const u = String(url);
+                    if (u.includes('/me/accounts')) return { json: async () => ({ data: [] }) } as any;
+                    if (u.includes('/debug_token')) return { json: async () => ({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any;
+                    const id = u.split('graph.facebook.com/v25.0/')[1].split('?')[0];
+                    return { json: async () => ({ id, name: 'P' + id }) } as any;
+                });
+                const sweep = await service.getPageAccess(mockAccessToken);
+                expect(sweep.pagesError).toBeUndefined();
+                expect(sweep.pageIds).toHaveLength(51);
+                const connect = await service.getPageAccess(mockAccessToken, { capGranularPages: true });
+                expect(connect.pagesError).toMatch(/> 50/);
+            });
+
+            it('getPages (sweep) never truncates the granular list', async () => {
+                const ids = Array.from({ length: 51 }, (_, n) => String(n + 1));
+                mockFetch.mockImplementation(async (url: any) => {
+                    const u = String(url);
+                    if (u.includes('/debug_token')) return { json: async () => ({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any;
+                    const id = u.split('graph.facebook.com/v25.0/')[1].split('?')[0];
+                    return { json: async () => ({ id, name: 'P' + id }) } as any;
+                });
+                const { pages } = await (service as any).getPagesFromGranularScopes(mockAccessToken);
+                expect(pages).toHaveLength(51);
+            });
+
+            it('sets pagesError when a fetch throws (e.g. timeout)', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockRejectedValueOnce(new Error('The operation was aborted due to timeout'))
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toMatch(/timeout/);
+            });
+
+            it('missing target_ids keeps prior behaviour: confirmed zero, no pagesError', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list' }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toBeUndefined();
+                expect(r.pageCount).toBe(0);
+            });
+
+            it('passes an abort signal (timeout) to fallback fetches', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ['1'] }] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ id: '1', name: 'P' }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(mockFetch.mock.calls[1][1]?.signal).toBeDefined();
+                expect(mockFetch.mock.calls[2][1]?.signal).toBeDefined();
+            });
+
+            it('passes an abort signal to /me/accounts and /me/permissions (PR #4320 follow-up)', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ id: 'p1' }] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any);
+                await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(String(mockFetch.mock.calls[0][0])).toContain('/me/accounts');
+                expect(mockFetch.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+                expect(String(mockFetch.mock.calls[1][0])).toContain('/me/permissions');
+                expect(mockFetch.mock.calls[1][1]?.signal).toBeInstanceOf(AbortSignal);
+            });
+
+            it('getGrantedScopes bounds debug_token with an abort signal and returns undefined on timeout', async () => {
+                mockFetch.mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+                await expect(service.getGrantedScopes(mockAccessToken)).resolves.toBeUndefined();
+                expect(String(mockFetch.mock.calls[0][0])).toContain('/debug_token');
+                expect(mockFetch.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+            });
+
+            it('classifyAdsRefusalTier bounds /me/permissions with an abort signal', async () => {
+                mockFetch.mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+                await expect(service.classifyAdsRefusalTier(mockAccessToken)).resolves.toBe('unknown');
+                expect(mockFetch.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+            });
+
+            it('getPageAccess reports a failed lookup as pagesError, never a confirmed zero', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'Invalid OAuth access token' } }) } as any);
+                const r = await service.getPageAccess(mockAccessToken);
+                expect(r.pageIds).toEqual([]);
+                expect(r.pagesError).toMatch(/debug_token failed/);
+            });
+
+            it('confirms zero only when no pages_show_list grant exists', async () => {
+                mockFetch
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [] }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: { granular_scopes: [] } }) } as any)
+                    .mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ data: [{ permission: 'pages_show_list', status: 'granted' }] }) } as any);
+                const r = await service.checkOAuthConnectionHealth(mockAccessToken, ['pages_show_list']);
+                expect(r.pagesError).toBeUndefined();
+                expect(r.pageCount).toBe(0);
+            });
         });
 
         it('keeps /me/accounts pagination errors distinct from confirmed zero Pages', async () => {

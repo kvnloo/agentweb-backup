@@ -5,6 +5,7 @@
  */
 const mockPut = jest.fn();
 const mockQuery = jest.fn();
+const mockScan = jest.fn();
 jest.mock("aws-sdk", () => ({
   __esModule: true,
   default: {
@@ -15,7 +16,7 @@ jest.mock("aws-sdk", () => ({
         get: jest.fn().mockReturnValue({ promise: () => Promise.resolve({}) }),
         update: jest.fn().mockReturnValue({ promise: () => Promise.resolve() }),
         delete: jest.fn().mockReturnValue({ promise: () => Promise.resolve() }),
-        scan: jest.fn().mockReturnValue({ promise: () => Promise.resolve({ Items: [] }) }),
+        scan: (...a: unknown[]) => mockScan(...a),
       })),
     },
   },
@@ -59,6 +60,8 @@ beforeEach(() => {
   mockGetVercelToken.mockResolvedValue("test-vercel-token");
   mockPut.mockReturnValue({ promise: () => Promise.resolve() });
   mockQuery.mockReturnValue({ promise: () => Promise.resolve({ Items: [] }) });
+  // No other account holds anything: addCustomDomain asks before it calls Vercel.
+  mockScan.mockReturnValue({ promise: () => Promise.resolve({ Items: [] }) });
 });
 
 describe("RESERVED_PLATFORM_DOMAINS", () => {
