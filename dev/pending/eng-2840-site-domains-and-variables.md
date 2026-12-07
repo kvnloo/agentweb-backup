@@ -19,6 +19,6 @@ account outside the caller's organization (the portal route and the reachability
 - A variable sent back as listed is left alone, so a save no longer deletes and recreates every variable or widens its
   targets. It still redeploys, so saving again retries a redeployment that failed.
 - A reCAPTCHA key to be written must be letters, numbers, `-`, `_`; otherwise 400 and nothing is written.
-- The landing page router and service, and the domain routes that call Vercel, log an error's stack and code
-  (`utils/errorForLog`): a request error object carries its headers and body.
+- The landing page router and service, and the domain routes that call Vercel, log an error's stack, code and the
+  provider's explanation (`utils/errorForLog`): a request error object carries its headers and body.
 - Not changed: renaming a variable's key in the screen still leaves the old key in place.
