@@ -2430,6 +2430,8 @@ async function loadIntegrationsForPage(page: GeneratedLandingPage): Promise<{
 }
 
 const UNKNOWN_ENV_VAR_ID = "This project has no environment variable with that id. Reload and try again.";
+const INVALID_RECAPTCHA_KEY = 'reCAPTCHA keys use only letters, numbers, "-" and "_". Nothing was saved.';
+const RECAPTCHA_KEY = /^[A-Za-z0-9_-]+$/;
 
 // ---------------------------------------------------------------------------
 // Helper: save integrations for a given page (no auth check).
@@ -2461,28 +2463,32 @@ async function saveIntegrationsForPage(
   const updated: string[] = [];
   const allTargets = ["production", "preview", "development"];
 
-  if (recaptcha) {
-    const cfg = INTEGRATIONS.recaptcha;
-
-    if (recaptcha.siteKey !== undefined) {
-      const existing = envMap[cfg.siteKey.envKey];
-      if (recaptcha.siteKey === "") {
-        if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
-      } else {
-        await upsertEnvVar(vercelProjectId, cfg.siteKey.envKey, recaptcha.siteKey, cfg.siteKey.target as string[], existing?.ids, cfg.siteKey.type);
-      }
-      updated.push(cfg.siteKey.envKey);
+  // A save writes only what differs from what the project holds. A reCAPTCHA value that cannot be a key (a sign-in filled by a
+  // browser, say: the site key is public in the page's code) is refused here, before anything is written. "" removes a key.
+  const recaptchaWrites: Array<{ field: "siteKey" | "secretKey"; value: string }> = [];
+  for (const field of ["siteKey", "secretKey"] as const) {
+    const sent = recaptcha?.[field];
+    if (sent === undefined) continue;
+    const stored = envMap[INTEGRATIONS.recaptcha[field].envKey];
+    if (sent === "") {
+      if (stored) recaptchaWrites.push({ field, value: "" });
+      continue;
     }
+    if (stored && sent === stored.value) continue;
+    const value = typeof sent === "string" ? sent.trim() : "";
+    if (!RECAPTCHA_KEY.test(value)) throw new Error(INVALID_RECAPTCHA_KEY);
+    if (value !== stored?.value) recaptchaWrites.push({ field, value });
+  }
 
-    if (recaptcha.secretKey !== undefined) {
-      const existing = envMap[cfg.secretKey.envKey];
-      if (recaptcha.secretKey === "") {
-        if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
-      } else {
-        await upsertEnvVar(vercelProjectId, cfg.secretKey.envKey, recaptcha.secretKey, cfg.secretKey.target as string[], existing?.ids, cfg.secretKey.type);
-      }
-      updated.push(cfg.secretKey.envKey);
+  for (const { field, value } of recaptchaWrites) {
+    const cfg = INTEGRATIONS.recaptcha[field];
+    const existing = envMap[cfg.envKey];
+    if (value === "") {
+      if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
+    } else {
+      await upsertEnvVar(vercelProjectId, cfg.envKey, value, cfg.target as string[], existing?.ids, cfg.type);
     }
+    updated.push(cfg.envKey);
   }
 
   if (Array.isArray(custom)) {
@@ -2493,6 +2499,9 @@ async function saveIntegrationsForPage(
         if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
       } else {
         const existing = envMap[entry.key];
+        // The screen sends every variable back with each save. One that is as it was listed is left alone: rewriting it deletes it
+        // first, gives it every target, and would store whatever text was listed for a secret one as its new value.
+        if (existing && entry.value === existing.value && (entry.secret === true) === (existing.type === "encrypted")) continue;
         await upsertEnvVar(vercelProjectId, entry.key, entry.value, allTargets, existing?.ids, entry.secret ? "encrypted" : "plain");
       }
       updated.push(entry.key);
@@ -2559,7 +2568,7 @@ router.put("/generated/:id/integrations", editRateLimiter, async (req: Request, 
       const { updated } = await saveIntegrationsForPage(page, req.body);
       res.json({ success: true, updated });
     } catch (saveErr: any) {
-      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID) {
+      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID || saveErr.message === INVALID_RECAPTCHA_KEY) {
         return res.status(400).json({ error: saveErr.message });
       }
       throw saveErr;
@@ -3255,7 +3264,8 @@ router.put("/site/integrations", async (req: Request, res: Response) => {
     return res.json(payload);
   } catch (err) {
     console.error("PUT /site/integrations failed:", err);
-    if ((err as Error)?.message === UNKNOWN_ENV_VAR_ID) return res.status(400).json({ error: UNKNOWN_ENV_VAR_ID });
+    const message = (err as Error)?.message;
+    if (message === UNKNOWN_ENV_VAR_ID || message === INVALID_RECAPTCHA_KEY) return res.status(400).json({ error: message });
     return res.status(500).json({ error: "Failed to save integrations" });
   }
 });
