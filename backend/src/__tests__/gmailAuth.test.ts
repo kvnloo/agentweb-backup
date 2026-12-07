@@ -162,6 +162,22 @@ describe('Gmail OAuth Routes', () => {
 
   // ── POST /finalize ───────────────────────────────────────────────────────
   describe('POST /finalize', () => {
+
+    it('does not log the client secret when the code exchange is refused', async () => {
+      const config = { method: 'post', url: 'https://provider.example/token?client_secret=zz-leak', headers: { Authorization: 'Bearer zz-leak' }, data: 'client_secret=zz-leak' };
+      axios.post.mockRejectedValueOnce(Object.assign(new Error('Request failed'), { isAxiosError: true, config, request: { _header: 'zz-leak' } }));
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      const res = await request(app)
+        .post('/api/oauth/gmail/finalize')
+        .send({ code: 'used-code', state: generateValidState('user-123') });
+
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      const written = log.mock.calls.map((c) => c.map((v) => require('util').inspect(v, { depth: 10 })).join(' ')).join('\n');
+      log.mockRestore();
+      expect(written).toContain('Request failed');
+      expect(written).not.toContain('zz-leak');
+    });
     const mockTokenResponse = {
       data: {
         access_token: 'google-access-token',
