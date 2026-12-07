@@ -2509,8 +2509,11 @@ async function saveIntegrationsForPage(
     }
   }
 
-  // Trigger a redeployment so the new env vars take effect
-  if (updated.length > 0 && page.githubRepoUrl) {
+  // Trigger a redeployment so the new env vars take effect. A save that named anything redeploys even when nothing differed:
+  // saving again is how a redeployment that failed is tried again.
+  const named = recaptcha?.siteKey !== undefined || recaptcha?.secretKey !== undefined ||
+    (Array.isArray(custom) && custom.some((entry) => entry?.key));
+  if (named && page.githubRepoUrl) {
     try {
       const repoMatch = page.githubRepoUrl.match(/github\.com\/([^\/]+)\/([^\/]+)/);
       if (repoMatch) {
