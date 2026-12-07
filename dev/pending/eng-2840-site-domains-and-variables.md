@@ -10,7 +10,9 @@ account outside the caller's organization (the portal route and the reachability
   reachability job claimed but never confirmed (`unconfirmed`).
 - A bare suffix (`co.uk`, `github.io`) is refused. Two adds at the same instant can both pass.
 - The lookup reads the whole table (no index by domain). Move it to an index if the table grows large.
-- Not covered: a domain attached in Vercel with no record, and page records with no domain record.
+- Adding again a host the caller already has on that project is always allowed.
+- Not covered: a domain attached in Vercel with no record, and page records with no domain record. A record stays with the
+  account that added it when its page is transferred or that person leaves, so it can still add names under that domain.
 
 **Site integrations save** (`saveIntegrationsForPage`).
 
