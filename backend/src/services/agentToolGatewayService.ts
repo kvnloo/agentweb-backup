@@ -991,6 +991,15 @@ export function validateAndRepairToolArgs(
     : [];
   const allowAdditional = schema.additionalProperties !== false;
   let repairedArgs: Record<string, unknown> = { ...(input.args as Record<string, unknown>) };
+  // ENG-3189: get_registration_status reads `emails ?? email`; map the singular
+  // key before unknown-key/required checks reject it.
+  if (input.toolName === 'get_registration_status') {
+    if ((repairedArgs.emails === undefined || repairedArgs.emails === null) && repairedArgs.email !== undefined && repairedArgs.email !== null) {
+      repairedArgs.emails = repairedArgs.email;
+      delete repairedArgs.email;
+      repairs.push('email->emails');
+    }
+  }
   if (input.toolName === 'call_hubspot_api') {
     const normalized = normalizeHubSpotArgs(repairedArgs);
     if (JSON.stringify(normalized) !== JSON.stringify(repairedArgs)) {
@@ -1227,6 +1236,28 @@ export function validateAndRepairToolArgs(
     if (typed) {
       repairedArgs.fields = fields;
       repairs.push('fill_form:field.type');
+    }
+  }
+
+  // ENG-3189: get_registration_status declares `emails: array`, but models send a
+  // comma-separated or quoted-list string ("a@x.com, b@y.com" / "\"a@x.com\", \"b@y.com\"").
+  // The type check below rejected those before the tool's own coercion ran.
+  // Hand the raw value to the tool's own parser (extractRegistrationStatusEmails
+  // in apiTools.ts) as a string array instead of re-parsing it here, so address
+  // extraction (IDN/punycode domains, display names, {email} objects) and the
+  // `skipped` report for entries with no address live in one place.
+  if (input.toolName === 'get_registration_status') {
+    const raw = repairedArgs.emails;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      repairedArgs.emails = [raw];
+      repairs.push('emails:string_wrap');
+    } else if (Array.isArray(raw) && raw.some((entry) => typeof entry !== 'string')) {
+      repairedArgs.emails = raw.map((entry) => {
+        if (typeof entry === 'string') return entry;
+        if (entry && typeof entry === 'object' && typeof (entry as any).email === 'string') return (entry as any).email;
+        return JSON.stringify(entry) ?? String(entry);
+      });
+      repairs.push('emails:entry_stringify');
     }
   }
 

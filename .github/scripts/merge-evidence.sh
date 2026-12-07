@@ -577,7 +577,9 @@ fi
 # commit (a daily limit, the plan, or a setup change). ... This check doesn't
 # block the merge.") — no run happened at all, a fourth wording (ENG-3102). The
 # rerequest endpoint 404s for it, so nothing but a push could clear it.
-OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit"]'
+# #4343/#4141/#4344 got "Opslane couldn't verify this commit" ("This check
+# doesn't block the merge.") — a fifth wording (ENG-3251).
+OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
 # shellcheck disable=SC2016 # $t is a jq variable, not a shell expansion
 opslane_filter='select((.app.slug // "") == "opslane" and .name == "Opslane"
   and .conclusion == "neutral" and ((.output.title // "") as $x | $t | index($x) != null))'

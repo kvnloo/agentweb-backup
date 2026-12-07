@@ -136,6 +136,7 @@ export const SHARE_VISITOR_SENSITIVE_TOOLS: ReadonlySet<string> = new Set<string
   'report_product_issues', // a feature request becomes a PUBLIC Featurebase post authored as the owner (a duplicate votes and comments as the owner); also emails AgentWeb's founders
   'write_clickup_doc', // a doc or page in the owner's ClickUp workspace, as the owner
   'create_clickup_task', // a task in any list of the owner's ClickUp, with assignees
+  'update_clickup_task', // edits/moves any existing task in the owner's ClickUp (ENG-3230)
   'coding_agent', // pushes code to the owner's PUBLIC preview branch, which the owner's next publish ships
   'generate_landing_page', // deploys a LIVE page (onto the owner's existing site by default), can open a lead list to public submissions and locks the owner's site mode
   'duplicate_landing_page', // regenerates and deploys a live copy
