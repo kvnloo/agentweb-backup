@@ -3991,4 +3991,67 @@ describe('ENG-2572 — evaluate wrap runs even without a resolved input schema',
     });
     expect(result.status).toBe('valid');
   });
+
+  // ENG-3189: Opslane run 2488 — string emails were rejected as type_mismatch
+  // before the tool's own coercion could run.
+  describe('get_registration_status string emails', () => {
+    const schema = {
+      type: 'object',
+      properties: { emails: { type: 'array', items: { type: 'string' } }, include_chat_session_count: { type: 'boolean' } },
+      required: ['emails'],
+    };
+    it.each([
+      ['comma-separated', 'lead1@acme.com, lead2@acme.com'],
+      ['quoted list', '"lead1@acme.com", "lead2@acme.com"'],
+      ['no-address', 'none'],
+    ])('passes a %s string through to the tool parser as one entry', (_label, emails) => {
+      const result = validateAndRepairToolArgs({ toolName: 'get_registration_status', args: { emails }, inputSchema: schema, effect: 'read' } as any);
+      expect(result.status).not.toBe('invalid');
+      expect(result.repairs).toContain('emails:string_wrap');
+      expect((result.args as any).emails).toEqual([emails]);
+    });
+    it('chat path: wrapped comma list still yields one status entry per address', () => {
+      const { extractRegistrationStatusEmails } = require('../mcp/server/apiTools');
+      const result = validateAndRepairToolArgs({ toolName: 'get_registration_status', args: { emails: 'lead1@acme.com, lead2@acme.com' }, inputSchema: schema, effect: 'read' } as any);
+      expect(extractRegistrationStatusEmails((result.args as any).emails).emails).toEqual(['lead1@acme.com', 'lead2@acme.com']);
+    });
+    it('accepts the singular email key', () => {
+      const result = validateAndRepairToolArgs({ toolName: 'get_registration_status', args: { email: 'a@x.com' }, inputSchema: { ...schema, additionalProperties: false }, effect: 'read' } as any);
+      expect(result.status).not.toBe('invalid');
+      expect((result.args as any).emails).toEqual(['a@x.com']);
+      expect((result.args as any).email).toBeUndefined();
+    });
+    it('turns {email} objects (direct or JSON-array string) into strings', () => {
+      for (const emails of [[{ email: 'a@x.com' }, 'b@y.com', 7], '[{"email":"a@x.com"},"b@y.com",7]']) {
+        const result = validateAndRepairToolArgs({ toolName: 'get_registration_status', args: { emails }, inputSchema: schema, effect: 'read' } as any);
+        expect(result.status).not.toBe('invalid');
+        expect((result.args as any).emails).toEqual(['a@x.com', 'b@y.com', '7']);
+      }
+    });
+  });
+});
+
+describe('a tool refusing its own arguments before writing (refusedBeforeWrite)', () => {
+  beforeEach(() => {
+    _resetAgentToolFailureBreaker();
+  });
+
+  const refusal = () => Promise.resolve({
+    success: false,
+    refusedBeforeWrite: true,
+    errorType: 'invalid_update',
+    error: 'invalid_update: This tool does not take headline. Nothing was sent.',
+  });
+
+  it('does not count toward the breaker, so the corrected call still runs', async () => {
+    const runId = 'run-refused-before-write';
+    const args = { entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '1', params: { campaign_id: '7' } };
+    for (let i = 0; i < 6; i += 1) {
+      await executeAgentToolThroughGateway({ toolName: 'call_linkedin_marketing_api', args, runId, execute: refusal });
+    }
+    const corrected = await executeAgentToolThroughGateway({
+      toolName: 'call_linkedin_marketing_api', args, runId, execute: () => Promise.resolve({ success: true }),
+    });
+    expect(corrected.status).toBe('success');
+  });
 });

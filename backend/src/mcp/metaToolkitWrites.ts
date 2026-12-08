@@ -130,7 +130,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages.
   connectLink: async (userId) =>
-    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', { zoma: (await import('./zomaSetupLinks')).ZOMA_MCP_SETUP }),
+    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
   spendCeilingPolicy: () => spendCeilingPolicyFromEnv(),
   secret: () => getJwtSecret(),
   now: () => Date.now(),

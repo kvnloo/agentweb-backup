@@ -134,6 +134,12 @@ export interface MetaAdsScopeConfigLike {
    */
   existing_ads_page_id?: unknown;
   /**
+   * True when some granted Pages could not be read at probe time, so
+   * `accessible_page_ids` is a lower bound rather than the full set
+   * (PR #4320 follow-up). Exact-membership checks must treat the list as unknown.
+   */
+  meta_pages_incomplete?: unknown;
+  /**
    * The actual accessible Facebook Page ids, probed alongside `has_meta_pages`
    * (ENG-2232) — lets a gate check a SPECIFIC page_id (e.g. the one an
    * AD_CREATIVE CREATE call is about to use) against the real set, rather
@@ -213,6 +219,14 @@ export const buildMetaOAuthHealthUnknownMessage = (reason: string): string =>
   `Meta Ads access could not be fully verified for this connection (${reason}). Reconnect Meta under Settings -> ` +
   `Connected accounts if this keeps happening, and make sure Edit access includes all current and future Pages and all requested permissions.`;
 
+export const buildMetaPageAccessUnknownMessage = (reason: string, adsReadConfirmed = true): string =>
+  `Meta could not confirm which Facebook Pages this connection can use (${reason}). ` +
+  (adsReadConfirmed
+    ? 'Reading ads still works; '
+    : 'Ads read access is not confirmed either; ') +
+  `creating ads needs a Page. Reconnect Meta under Settings -> Connected accounts and, when Meta opens, choose ` +
+  `Edit access and select all current and future Pages. No ads were created.`;
+
 /**
  * ENG-2232: the subtler sibling of `META_ADS_NO_PAGES_MESSAGE` — this
  * connection DOES have access to some Page, just not the one this account's
@@ -242,14 +256,14 @@ export const buildMetaAdsPageNotAccessibleMessage = (requestedPageId: string): s
 
 /**
  * The accessible Facebook Page ids themselves, when probed. `undefined`
- * (not `[]`) when never probed, so a gate can tell "we don't know" apart
- * from "we checked and it's empty" (ENG-2232).
+ * (not `[]`) when never probed or when the probe only read some granted Pages,
+ * so a gate can tell "we don't know" apart from "we checked" (ENG-2232).
  */
 export const getAccessiblePageIds = (
   config: MetaAdsScopeConfigLike | null | undefined
 ): string[] | undefined => {
   const ids = config?.accessible_page_ids;
-  if (!Array.isArray(ids)) return undefined;
+  if (!Array.isArray(ids) || config?.meta_pages_incomplete === true) return undefined;
   return ids.filter((id): id is string => typeof id === 'string');
 };
 
@@ -369,11 +383,11 @@ export const describeMetaAdsCapability = (
     };
   }
 
-  const healthError =
-    (typeof account?.config?.meta_oauth_health_error === 'string' && account.config.meta_oauth_health_error) ||
-    (typeof account?.config?.meta_page_health_error === 'string' && account.config.meta_page_health_error);
-  if (healthError) {
-    return { ads_capable: false, capability_warning: buildMetaOAuthHealthUnknownMessage(healthError) };
+  // Only a permissions-probe failure says anything about the ads grant itself.
+  const oauthHealthError =
+    typeof account?.config?.meta_oauth_health_error === 'string' && account.config.meta_oauth_health_error;
+  if (oauthHealthError) {
+    return { ads_capable: false, capability_warning: buildMetaOAuthHealthUnknownMessage(oauthHealthError) };
   }
 
   const state = getMetaAdsScopeState(account?.config);
@@ -393,6 +407,19 @@ export const describeMetaAdsCapability = (
   // ENG-2822: Page access gates CREATE only. Reads (campaign lists, insights)
   // work without it, so ads_capable keeps reflecting the ads scope and the
   // missing Page is reported as can_create_ads:false plus the warning.
+  // A Page-lookup failure (/me/accounts or granular fallback) only makes Page
+  // access unknown: it gates ad CREATION, not the ads grant (same split as
+  // ENG-2822 below), so reads stay available when the ads scope is granted.
+  const pageHealthError =
+    typeof account?.config?.meta_page_health_error === 'string' && account.config.meta_page_health_error;
+  if (pageHealthError) {
+    return {
+      ads_capable: state === 'granted',
+      can_create_ads: false,
+      capability_warning: buildMetaPageAccessUnknownMessage(pageHealthError, state === 'granted'),
+    };
+  }
+
   if (getMetaPagesAccessState(account?.config) === 'missing') {
     return {
       // Unknown ads scope stays fail-closed (pre-ENG-2822 reading): without a
