@@ -11,6 +11,7 @@ import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
+import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -64,6 +65,11 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  // A catalog tool on a connection that did not grant the catalog permissions (zomaCatalogAccess.ts): the fix is
+  // the reconnect link in the message, not zoma_status or Meta Business settings.
+  if (isMetaCatalogReconnectRefusal(message)) {
+    return 'Give the user the reconnect link from this message. After they approve product catalog access on Meta\'s screen, retry once.';
+  }
   // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
   // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
   // the read-only step.
