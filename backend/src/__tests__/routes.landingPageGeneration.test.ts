@@ -3399,8 +3399,23 @@ describe("PUT /generated/:id/update-files (ENG-497)", () => {
       "Preview a 2-file change",
       4,
       "draft/agentweb-preview",
-      undefined
+      undefined,
+      false
     );
+  });
+
+  it("tells the commit when it had to create the draft, so a branch GitHub does not show yet is retried", async () => {
+    mockAxios.get
+      .mockRejectedValueOnce({ response: { status: 404 } }) // no draft ref
+      .mockResolvedValueOnce({ data: { object: { sha: "main-sha" } } });
+    mockAxios.post.mockResolvedValueOnce({ data: {} }); // create the draft ref
+
+    const res = await request(app)
+      .put("/api/landing-pages/v0/generated/page-1/update-files")
+      .send({ commit_message: "msg", branch: "draft/agentweb-preview", files: [{ file_path: "ok.txt", content: "x" }] });
+
+    expect(res.status).toBe(200);
+    expect(mockCommitFilesToRepoMain.mock.calls[0][7]).toBe(true);
   });
 
   it("ENG-2896: forwards expected_base_sha to the commit", async () => {
