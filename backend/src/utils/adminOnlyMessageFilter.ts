@@ -83,6 +83,15 @@ export function computeAdminTaintedTurns(messages: any[], viewerIsAdmin: boolean
 }
 
 /**
+ * The stored history a model may read in a turn WITHOUT admin access: whole turns in which an admin tool ran are
+ * left out, so what support looked up in a chat cannot be asked for again by the customer or a share-link visitor.
+ */
+export function omitAdminTurns<T>(messages: T[], adminToolNames: Iterable<string>): T[] {
+  const tainted = computeAdminTaintedTurns(messages as any[], false, new Set(adminToolNames));
+  return messages.filter((_, index) => !tainted[index]);
+}
+
+/**
  * AGENT-MODE serve filter. Base behavior: strip tool messages and intermediate
  * assistant-with-tool_calls messages (unchanged, pre-existing). ENG-2163 addition: for a
  * non-admin viewer, also drop assistant messages inside an admin-tainted turn.

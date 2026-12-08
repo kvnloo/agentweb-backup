@@ -112,6 +112,7 @@ import { reconcileModelMentionAck, buildModelMentionIndex, type ModelMentionInde
 import { resolveTurnModelCorrection } from '../utils/modelCorrectionStamp';
 import type { MessageModelRouting } from './agentMode/agentWebModelRouter';
 import { taskDb, taskTemplateDb, accountMemoryDb, userDb, scheduleDb } from './db';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import { boundToolsForModel } from '../utils/boundToolsForModel';
 // ENG-2103 (F2, Pattern A): resolveOrgProfileField's only 5 callers
 // (readBrandGuidelines/readMarketStrategy and friends) moved to
@@ -3131,7 +3132,7 @@ export class AgentModeService {
     humanPacedTurn: boolean;
     loopBreakerActive: boolean;
   }> {
-    const { messageContent, sessionHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
+    const { messageContent, sessionHistory: storedHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
     // 1. Initial Data Fetching (Pre-Loop) - Parallel fetch for performance
     const { userDb: userDbForAdmin } = await import('./db');
     // Lazy-imported for the same reason usageRecorderService lazy-requires it:
@@ -3211,6 +3212,7 @@ export class AgentModeService {
     // Admin tools are available to real admins OR to messages arriving via admin delegated access.
     // iShare sessions always block admin tools even if somehow isDelegatedAccess is set.
     const hasAdminAccess = (isAdmin || isDelegatedAccess) && !isInteractiveShare;
+    const sessionHistory = hasAdminAccess ? storedHistory : omitAdminTurns(storedHistory, ADMIN_SKILL_TOOL_NAMES);
 
     const workPlan = currentSession?.workPlan;
     const openResearchRequests = currentSession?.openResearchRequests;

@@ -5015,6 +5015,8 @@ async function runVerifiedChatInner(
     maxAttempts?: number;
     attachments?: any[];
     llmModel?: string;
+    /** Whether whoever started this run has support access (see generateSessionResponse). */
+    isDelegatedAccess?: boolean;
     // Opt-in deterministic completion gate (scheduled runs only). When true and
     // the latest turn admits unfinished work (scheduledRunSignalsIncompleteWork),
     // issue up to `completionGateMaxContinuations` extra continuation turns
@@ -5684,7 +5686,7 @@ async function runVerifiedChatInner(
           userId,
           defaultModel,
           [],
-          undefined, undefined, undefined, undefined, undefined, undefined,
+          undefined, undefined, params.isDelegatedAccess, undefined, undefined, undefined,
           undefined, // ENG-907 turnStartMs — this path runs without a whole-turn cap
           livePublishAuthorization,
           approvedRevisionImageSources,
@@ -5836,7 +5838,7 @@ async function runVerifiedChatInner(
         userId,
         defaultModel,
         attachmentsForThisAttempt,
-        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, params.isDelegatedAccess, undefined, undefined, undefined,
         undefined, // ENG-907 turnStartMs — this path runs without a whole-turn cap
         livePublishAuthorization,
         approvedRevisionImageSources,
@@ -12005,7 +12007,9 @@ export const agentModeController = {
 
       // Check if this request is from admin delegated access (per-request, from JWT)
       const authReqForGenerate = req as any;
-      const isDelegatedAccessForMessage = authReqForGenerate.delegateInfo?.isDelegated === true;
+      // A real admin writing with their own login in a customer's support-opened chat is support too.
+      const isDelegatedAccessForMessage = authReqForGenerate.delegateInfo?.isDelegated === true
+        || (user.isAdmin === true && session.userId !== user.userId && session.delegateInfo?.isDelegated === true);
 
       // Generate AI response using common function (wrapped in wall-clock timeout
       // so the activeSessionGenerations lock always releases even if generation hangs).
@@ -18726,6 +18730,7 @@ export const agentModeController = {
         maxAttempts: maxAttemptsParam || 5,
         attachments: attachmentsArray,
         llmModel: selectedModel,
+        isDelegatedAccess: (req as any).delegateInfo?.isDelegated === true,
         ...(selectedModelDecision && { modelPolicyDecisionForAudit: selectedModelDecision }),
         // ENG-636: interactive endpoint — the user's live session renders the
         // deck-of-one card, so a park reaches a human who can answer.
