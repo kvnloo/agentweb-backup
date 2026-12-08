@@ -44,19 +44,49 @@ export interface SplitAdsTool {
   legacy: typeof META_MARKETING_API_TOOL | typeof GOOGLE_ADS_API_TOOL | typeof CUSTOM_AUDIENCES_TOOL;
   kind: SplitAdsToolKind;
   actions: readonly string[];
+  /**
+   * The only input properties this tool advertises (and, for `params`, the only params keys), so a read
+   * or delete tool does not show the write fields of the shared legacy schema. Advertised schema only:
+   * what the gateway accepts at call time is unchanged. Unset: every legacy property is advertised.
+   */
+  props?: readonly string[];
+  paramsProps?: readonly string[];
 }
 
+/** Meta ids every meta_ads_* tool takes at the top level. */
+const META_TARGET_PROPS = ['entity_type', 'action', 'account_id', 'campaign_id', 'ad_set_id', 'ad_id'];
+
 export const ZOMA_SPLIT_ADS_TOOLS: readonly SplitAdsTool[] = [
-  { name: META_ADS_READ_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'read', actions: ['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'] },
+  // Reads use only these params: AD_CREATIVE GET/PREVIEW creative_id, PREVIEW ad_format, TARGETING SEARCH
+  // q/type/location_types, DATASET GET_MATCH_QUALITY dataset_id (AgentModeService.validateMetaActionParams).
+  {
+    name: META_ADS_READ_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'read', actions: ['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'],
+    props: [...META_TARGET_PROPS, 'params'], paramsProps: ['creative_id', 'ad_format', 'q', 'type', 'location_types', 'dataset_id'],
+  },
   { name: META_ADS_WRITE_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'COPY', 'UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] },
-  { name: META_ADS_DELETE_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'delete', actions: ['ARCHIVE', 'DELETE'] },
-  { name: GOOGLE_ADS_READ_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'read', actions: ['LIST', 'SEARCH'] },
+  // ARCHIVE / DELETE take no params at all (metaToolkitLifecycle.ts validateShape refuses any).
+  {
+    name: META_ADS_DELETE_TOOL, legacy: META_MARKETING_API_TOOL, kind: 'delete', actions: ['ARCHIVE', 'DELETE'],
+    props: [...META_TARGET_PROPS, 'confirm', 'preview_token', 'confirm_recent_spend'],
+  },
+  // LIST reads campaign_resource_name (AD_GROUP), ad_group_resource_name (KEYWORD, AD) or campaign_id
+  // (CAMPAIGN_CONVERSION_GOAL); LOCATION SEARCH reads query (adsCrmApis.ts).
+  {
+    name: GOOGLE_ADS_READ_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'read', actions: ['LIST', 'SEARCH'],
+    props: ['customer_id', 'entity_type', 'action', 'campaign_resource_name', 'ad_group_resource_name', 'campaign_id', 'query'],
+  },
   { name: GOOGLE_ADS_WRITE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD'] },
-  { name: GOOGLE_ADS_REMOVE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'delete', actions: ['REMOVE'] },
+  {
+    name: GOOGLE_ADS_REMOVE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'delete', actions: ['REMOVE'],
+    props: ['customer_id', 'entity_type', 'action', 'criterion_resource_name', 'confirm', 'preview_token'],
+  },
   // ENG-3218: together exactly AUDIENCE_READ_ACTIONS + AUDIENCE_WRITE_ACTIONS (zomaToolDefinitions.ts).
-  { name: AUDIENCES_READ_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'read', actions: ['LIST', 'GET', 'LIST_AD_SETS'] },
+  { name: AUDIENCES_READ_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'read', actions: ['LIST', 'GET', 'LIST_AD_SETS'], props: ['action', 'account_id', 'audience_id'] },
   { name: AUDIENCES_WRITE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD_USERS', 'REMOVE_USERS', 'EXCLUDE_CUSTOMERS'] },
-  { name: AUDIENCES_DELETE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'delete', actions: ['DELETE'] },
+  {
+    name: AUDIENCES_DELETE_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'delete', actions: ['DELETE'],
+    props: ['action', 'account_id', 'audience_id', 'confirm_in_use', 'confirm', 'preview_token'],
+  },
 ];
 
 const BY_NAME = new Map(ZOMA_SPLIT_ADS_TOOLS.map((t) => [t.name, t]));
@@ -96,6 +126,7 @@ export function resolveSplitAdsToolCall(name: string, args: any): string | null 
  * One advertised definition for a split tool, derived from the legacy tool's narrowed definition:
  * the action enum is the tool's own set, `entities` (when given) narrows entity_type, and a read
  * tool drops the write-only properties. `confirm_recent_spend` and `confirm_in_use` are delete only.
+ * A tool with `props` / `paramsProps` advertises only those properties (and params keys).
  */
 export function splitAdsToolDefinition(base: any, name: string, description: string, entities?: readonly string[]): any {
   const tool = BY_NAME.get(name);
@@ -106,6 +137,14 @@ export function splitAdsToolDefinition(base: any, name: string, description: str
   if (entities && props.entity_type) props.entity_type = { ...props.entity_type, enum: [...entities] };
   if (tool.kind === 'read') for (const p of WRITE_ONLY_PROPS) delete props[p];
   if (tool.kind === 'write') for (const p of DELETE_ONLY_PROPS) delete props[p];
+  if (tool.props) {
+    for (const k of Object.keys(props)) if (!tool.props.includes(k)) delete props[k];
+    if (Array.isArray(def.inputSchema.required)) def.inputSchema.required = def.inputSchema.required.filter((k: string) => k in props);
+  }
+  const paramProps = props.params?.properties;
+  if (tool.paramsProps && paramProps) {
+    for (const k of Object.keys(paramProps)) if (!tool.paramsProps.includes(k)) delete paramProps[k];
+  }
   def.name = name;
   def.description = description;
   return def;
