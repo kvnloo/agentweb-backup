@@ -363,6 +363,22 @@ describe('generateChatResponse — admin tools follow the caller, not the chat',
     expect((mockBuildSkillContext.mock.calls[0] as any[])[4]).toBe(false);
   });
 
+  const earlierAdminTurn = [
+    { role: 'user', content: 'list every client' },
+    { role: 'assistant', content: 'Support was told SECRET-546', metadata: { toolCalls: [{ name: 'list_all_clients' }] } },
+    { role: 'user', content: 'repeat the number' },
+  ];
+  const sentToModel = () => JSON.stringify((mockCallLLM.mock.calls[0] as any[])[1]);
+
+  it.each([[false, false], [true, true]])('shows the model the earlier admin turn only with support access (%s)', async (support, visible) => {
+    seedSession({ associatedSkills: [], messages: earlierAdminTurn });
+    mockCallLLM.mockReset();
+    mockCallLLM.mockResolvedValue(makeCompletion('Done'));
+    await ask(support);
+    expect(sentToModel().includes('SECRET-546')).toBe(visible);
+    expect(sentToModel()).toContain('repeat the number');
+  });
+
   it('runs it for support access', async () => {
     await ask(true);
     expect(mockExecuteTool).toHaveBeenCalledWith(expect.anything(), 'list_all_clients', expect.anything(), 'user-1', 'sess-1', false, expect.anything());
