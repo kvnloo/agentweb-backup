@@ -46,6 +46,7 @@ import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
 import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
@@ -101,6 +102,12 @@ export interface MetaToolkitCaller {
   zomaTokenId?: string;
   /** ENG-2747: OAuth client registered from a Databricks workspace; Zoma is read-only for it. */
   databricksOrigin?: boolean;
+  /**
+   * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
+   * (zomaDirectoryClients.ts). Billing text for it carries no price, trial, checkout link or upgrade
+   * prompt. Undefined for every other caller, which keeps today's text.
+   */
+  directoryClient?: ZomaDirectoryClient;
 }
 
 export interface MetaToolkitGatewayDeps {
@@ -233,33 +240,52 @@ export async function authenticateMetaToolkitCaller(
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
   // ENG-2747 (option B): a client registered from a Databricks workspace gets read-only Zoma.
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
-  let databricksOrigin: boolean;
+  let origin: OAuthClientOrigin;
   try {
-    databricksOrigin = await isDatabricksOAuthClient(oauth.clientId, deps);
+    origin = await oauthClientOrigin(oauth.clientId, deps);
   } catch (error) {
     console.error('[meta-toolkit] OAuth client lookup failed:', error instanceof Error ? error.message : error);
     throw new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
   }
-  return { userId: oauth.userId, authMethod: 'oauth', clientId: oauth.clientId, databricksOrigin };
+  return {
+    userId: oauth.userId,
+    authMethod: 'oauth',
+    clientId: oauth.clientId,
+    databricksOrigin: origin.databricks,
+    ...(origin.directoryClient ? { directoryClient: origin.directoryClient } : {}),
+  };
+}
+
+/** Where an OAuth client was registered from, read from its redirect URIs. */
+interface OAuthClientOrigin {
+  /** ENG-2747: a Databricks workspace (read-only Zoma). */
+  databricks: boolean;
+  /** The Claude or ChatGPT app directory (neutral billing text). */
+  directoryClient?: ZomaDirectoryClient;
+}
+
+function classifyOAuthClient(redirectUris: string[] | null): OAuthClientOrigin {
+  const directoryClient = directoryClientOf(redirectUris);
+  return { databricks: isDatabricksClient(redirectUris), ...(directoryClient ? { directoryClient } : {}) };
 }
 
 /**
- * ENG-2747: whether an OAuth client was registered from a Databricks workspace. Redirect URIs are
- * only ever appended, so a positive answer is cached for the process lifetime; a negative one for
- * a few minutes. Not cached when a test injects its own lookup.
+ * ENG-2747: an OAuth client's origin. Redirect URIs are only ever appended, so a Databricks answer
+ * is cached for the process lifetime; any other answer for a few minutes. Not cached when a test
+ * injects its own lookup.
  */
 const DATABRICKS_NEGATIVE_TTL_MS = 5 * 60 * 1000;
-const databricksClientCache = new Map<string, { databricks: boolean; until: number }>();
+const oauthClientOriginCache = new Map<string, { origin: OAuthClientOrigin; until: number }>();
 
-async function isDatabricksOAuthClient(clientId: string, deps: MetaToolkitGatewayDeps): Promise<boolean> {
-  if (deps.getOAuthClientRedirectUris) return isDatabricksClient(await deps.getOAuthClientRedirectUris(clientId));
+async function oauthClientOrigin(clientId: string, deps: MetaToolkitGatewayDeps): Promise<OAuthClientOrigin> {
+  if (deps.getOAuthClientRedirectUris) return classifyOAuthClient(await deps.getOAuthClientRedirectUris(clientId));
   const now = Date.now();
-  const hit = databricksClientCache.get(clientId);
-  if (hit && hit.until > now) return hit.databricks;
-  const databricks = isDatabricksClient((await mcpOAuthService.getClient(clientId))?.redirectUris ?? null);
-  if (databricksClientCache.size > 10_000) databricksClientCache.clear();
-  databricksClientCache.set(clientId, { databricks, until: databricks ? Number.POSITIVE_INFINITY : now + DATABRICKS_NEGATIVE_TTL_MS });
-  return databricks;
+  const hit = oauthClientOriginCache.get(clientId);
+  if (hit && hit.until > now) return hit.origin;
+  const origin = classifyOAuthClient((await mcpOAuthService.getClient(clientId))?.redirectUris ?? null);
+  if (oauthClientOriginCache.size > 10_000) oauthClientOriginCache.clear();
+  oauthClientOriginCache.set(clientId, { origin, until: origin.databricks ? Number.POSITIVE_INFINITY : now + DATABRICKS_NEGATIVE_TTL_MS });
+  return origin;
 }
 
 /**
