@@ -13,8 +13,8 @@
  *   - `requiresUserAccount: true` on both — these generate/deploy/publish
  *     billable, customer-visible pages.
  *   - generation cost: `generate_landing_page` is the single most expensive
- *     tool on the surface (v0 generation + Vercel deploy). The quota check
- *     fires inside the REST layer before generation starts, so an over-quota
+ *     tool on the surface (v0 generation + Vercel deploy). The usage check
+ *     (`requireUsageAdmission`) is on the generate route, so an over-limit
  *     caller is refused before we pay v0 — this layer adds no bypass.
  *
  * Additive only: this file registers new tools and removes nothing. Unlisting
