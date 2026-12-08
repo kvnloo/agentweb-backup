@@ -1,3 +1,39 @@
+## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
+
+A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.
+
+## ENG-3226: Zoma Meta catalogs on for AgentWeb admins until Meta App Review (2026-12-08)
+
+- **Why the tools were hidden:** Zoma's Meta catalog tools need `business_management` (catalogs belong to the Business portfolio; even `act_X?fields=business` fails without it: "(#100) Requires business_management permission to access the field.") and `catalog_management` for writes. On the AgentWeb Meta app (1842366079956363) both are at Standard access. Only people with a role on the app can grant them, until App Review grants Advanced access. `business_management` alone was rejected in App Review on 2025-10-17 (Developer Policy 1.6, "not needed to support its core functionality"). Apply with `catalog_management` as the main permission and `business_management` as its dependency.
+- **Who gets them now:** `backend/src/mcp/zomaCatalogAccess.ts` turns the catalog tools on for AgentWeb admins (AW-Users `isAdmin`) or for everyone when `ZOMA_META_CATALOGS=on`. Set that only after Meta grants Advanced access. Before that, also add the payment write gate (`assertZomaWriteReady`) to catalog writes; they skip it today.
+- **Scopes on connect:** only Zoma's own connect links (state carries the `zoma` claim) ask for the two scopes. The portal link never does. They are not in `flowCfg.scopes`, so declining them does not mark the connection unhealthy.
+- **Deleting a catalog on Meta:** `DELETE /{catalog_id}` is blocked by Meta while the catalog has live product sets, unless `allow_delete_catalog_with_live_product_set=true`. Error 3970 means the caller must be an admin of the catalog. Zoma sends the override only with `confirm_in_use`.
+- **Testing:** env1 runs the separate dev Meta app (1281816352875498). Calls made through it do not count toward App Review on the prod app. Record the screencast on prod.
+
+## ENG-2840: emma_edit_landing_page no longer offers plain-language revising (2026-12-08)
+
+Every revise call failed: the tool sent `instructions` where the generator's iterate route requires `message`. Sending
+`message` would not have fixed it. Iterate edits the page in the generator, not on `draft/agentweb-preview`, so the
+preview would not show the change and `publish: true` would ship whatever else the draft held.
+
+The tool now previews, publishes or reverts only. An edit is written with `list_landing_page_files`,
+`read_landing_page_file` and `update_landing_page_files`. A call that still passes `instructions` changes and publishes
+nothing, and says so. A preview answer now carries `build_status` (and `build_error`), and takes the `commit_sha` of the
+staged change so an older build is not shown as the preview.
+
+Found in review and fixed with it:
+- With `instructions` gone every publish of a page looked identical, so a second one was refused for 10 minutes. The tool
+  now counts as safe to repeat, like `publish_landing_page_changes`.
+- A key with `content:publish` and `tools:execute` is now offered the page list, file and publish tools in `tools/list`
+  (many clients can only call listed tools). A key without `tools:execute` could not call them and is no longer offered
+  the publisher.
+- A call carrying both `instructions` and `revert_last_publish` is refused rather than rolling the live page back.
+- `update_landing_page_files` could fail with "Not Found" right after a publish: the draft it had just recreated was not
+  visible to GitHub yet. That 404 is now retried, only when the branch was created by the same request.
+
+**Found, not fixed.** When publish answers `draft_behind_main`, it says to re-run the edit, but
+`update_landing_page_files` does not rebuild the draft on `main`.
+
 ## ENG-3256: classify LinkedIn "Unable to obtain activity for urn" as config (2026-12-07)
 
 All five post-#4222 `tool-failure:linkedin_manage_post:bug` samples (Dev-AW-LoopEvents, 12-03..12-07) are one daily scheduled `list_comments` on `urn:li:share:7527955882241044480`, which LinkedIn can no longer resolve. None carry the ENG-3176 "Syntax exception in path variables" signature. A deleted/inaccessible post is a missing resource, so `classifyToolFailureType` now returns `config` for it (`backend/src/utils/toolFailureType.ts`). Historical rows are not backfilled.
