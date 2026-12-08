@@ -3361,7 +3361,7 @@
   {
     "name": "list_landing_page_files",
     "listed": false,
-    "description": "List all files in a deployed landing page's GitHub repository. Use this to see what files exist. Note: for code edits, prefer using coding_agent which handles file listing internally.",
+    "description": "List all files in a deployed landing page's GitHub repository. Use this to see what files exist. Note: if you have the coding_agent tool, prefer it for code edits; it handles file listing internally.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5413,7 +5413,7 @@
   {
     "name": "read_landing_page_file",
     "listed": false,
-    "description": "Read the contents of a specific file in a deployed landing page's GitHub repository. Note: for code edits, prefer using coding_agent which handles file reading and editing internally.",
+    "description": "Read the contents of a specific file in a deployed landing page's GitHub repository. Note: if you have the coding_agent tool, prefer it for code edits; it handles file reading and editing internally.",
     "inputSchema": {
       "type": "object",
       "properties": {
