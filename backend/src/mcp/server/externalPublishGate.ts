@@ -45,7 +45,7 @@ const REFUSED_BEFORE_WRITING = new Set([400, 401, 403, 409, 422, 429]);
  * installed is not committed again, a removed page has no files left). New content is a new publish, so these are only held off while one
  * runs or while its outcome is unknown.
  */
-const SAFE_TO_REPEAT = new Set(['publish_landing_page_changes', 'enable_session_tracking', 'delete_landing_page']);
+const SAFE_TO_REPEAT = new Set(['publish_landing_page_changes', 'emma_edit_landing_page', 'enable_session_tracking', 'delete_landing_page']);
 
 export type LiveAction = 'publish' | 'rollback' | 'removal';
 

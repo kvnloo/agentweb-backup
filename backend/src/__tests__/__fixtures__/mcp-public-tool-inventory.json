@@ -1402,7 +1402,7 @@
   {
     "name": "emma_create_landing_page",
     "listed": true,
-    "description": "Generate and deploy a live landing page from a description, using this account's brand guidelines. Returns the live URL. One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. Do NOT use this to tweak an existing page — use emma_edit_landing_page for revisions. A failed deploy is reported as failed with the reason, not as a URL.",
+    "description": "Generate and deploy a live landing page from a description, using this account's brand guidelines. Returns the live URL. One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. A failed deploy is reported as failed with the reason, not as a URL.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1453,7 +1453,7 @@
   {
     "name": "emma_edit_landing_page",
     "listed": true,
-    "description": "Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. Do NOT use this to create a new page — use emma_create_landing_page for that. Pass revert_last_publish true (and nothing else) to undo the most recent publish. An outside agent needs an API key with the content:publish scope to publish or to undo a publish.",
+    "description": "Preview a landing page's staged changes, publish them, or undo the last publish. It does not write edits and takes no instructions. Write the change with list_landing_page_files and read_landing_page_file (pass branch \"draft/agentweb-preview\" to both, so you start from what is already staged), then update_landing_page_files, then call emma_edit_landing_page with the page_id and the commit_sha it returned to preview it. If your client does not list those tools, find them (and list_landing_pages for the page_id) with emma_search_tools. Nothing goes live unless publish is explicitly true, and publishing puts live everything staged on the branch. build_status \"building\" means call again shortly; \"not_found\" usually means nothing is staged. Do NOT use this to create a new page — use emma_create_landing_page for that. Pass revert_last_publish true (and nothing else) to undo the most recent publish. An outside agent needs an API key with the content:publish scope to publish or to undo a publish.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1461,13 +1461,13 @@
           "type": "string",
           "description": "The landing page id."
         },
-        "instructions": {
-          "type": "string",
-          "description": "What to change, in plain language."
-        },
         "branch": {
           "type": "string",
-          "description": "Draft branch to revise on. Defaults to the shared preview branch."
+          "description": "Draft branch to preview or publish. Defaults to the shared preview branch."
+        },
+        "commit_sha": {
+          "type": "string",
+          "description": "The commit_sha returned by update_landing_page_files, so the preview is of that change and not an older build."
         },
         "publish": {
           "type": "boolean",
@@ -1475,7 +1475,7 @@
         },
         "revert_last_publish": {
           "type": "boolean",
-          "description": "Undo the most recent publish instead of revising. Ignores instructions/publish."
+          "description": "Undo the most recent publish. Ignores the other options."
         }
       },
       "required": [
@@ -3361,7 +3361,7 @@
   {
     "name": "list_landing_page_files",
     "listed": false,
-    "description": "List all files in a deployed landing page's GitHub repository. Use this to see what files exist. Note: for code edits, prefer using coding_agent which handles file listing internally.",
+    "description": "List all files in a deployed landing page's GitHub repository. Use this to see what files exist. Note: if you have the coding_agent tool, prefer it for code edits; it handles file listing internally.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5413,7 +5413,7 @@
   {
     "name": "read_landing_page_file",
     "listed": false,
-    "description": "Read the contents of a specific file in a deployed landing page's GitHub repository. Note: for code edits, prefer using coding_agent which handles file reading and editing internally.",
+    "description": "Read the contents of a specific file in a deployed landing page's GitHub repository. Note: if you have the coding_agent tool, prefer it for code edits; it handles file reading and editing internally.",
     "inputSchema": {
       "type": "object",
       "properties": {
