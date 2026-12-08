@@ -360,6 +360,8 @@ export interface ZomaPickerAccount {
   account_id: string;
   name: string;
   currency: string;
+  /** Meta's numeric ad account status (1 = active). Only the Meta picker carries it; absent = not shown. */
+  account_status?: number;
 }
 
 export type BrowserStep =
@@ -568,7 +570,12 @@ export async function resumeInBrowser(token: unknown, deps: ZomaDeviceFlowDeps =
 }
 
 const toPickerAccounts = (accounts: MetaAdAccountSelection[]): ZomaPickerAccount[] =>
-  accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency }));
+  accounts.map((a) => ({
+    account_id: a.account_id,
+    name: a.name,
+    currency: a.currency,
+    ...(typeof a.account_status === 'number' ? { account_status: a.account_status } : {}),
+  }));
 
 /**
  * Zoma's Meta callback. The signed OAuth state names the user AND the setup (`zoma` = deviceId);
