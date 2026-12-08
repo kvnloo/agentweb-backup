@@ -25,7 +25,8 @@ import {
 } from '@google/genai';
 import { chatbotDb, ChatMessage } from './chatbotService';
 import { getSecret } from '../utils/secretsManager';
-import { agentModeService } from './agentModeService';
+import { agentModeService, ADMIN_SKILL_TOOL_NAMES } from './agentModeService';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import type { RestrictionProfileId } from './toolRestrictionProfiles';
 import { meterUserUsage } from './usageRecorderService';
 import { computeLiveModalityCostUsd, LLM_PRICE_BOOK_PROVENANCE } from '../utils/llmPricing';
@@ -486,8 +487,10 @@ async function openGeminiSession(
  */
 async function loadHistoryForSystemPrompt(sessionId: string): Promise<string> {
   try {
-    const allMessages = await chatbotDb.getMessagesFromMessagesTable(sessionId);
-    if (!allMessages || allMessages.length === 0) return '';
+    const storedMessages = await chatbotDb.getMessagesFromMessagesTable(sessionId);
+    if (!storedMessages || storedMessages.length === 0) return '';
+    // Voice has no support access, so it never reads back a turn in which an admin tool ran.
+    const allMessages = omitAdminTurns(storedMessages, ADMIN_SKILL_TOOL_NAMES);
 
     // Slice to the 10th-most-recent user message (same window as agentModeService:2280-2292)
     let userCount = 0;
