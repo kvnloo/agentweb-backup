@@ -11,3 +11,6 @@ from `session.delegateInfo` alone.
 A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
 share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
 so it checks admin access there too.
+
+Limit: only the turns that ran an admin tool are left out. A later turn in which support repeats or summarises the
+result stays readable.
