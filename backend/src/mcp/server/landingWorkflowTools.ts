@@ -39,7 +39,7 @@ mcpToolRegistry.register({
     description:
       'Generate and deploy a live landing page from a description, using this account\'s brand guidelines. Returns the live URL. ' +
       'One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. ' +
-      'Do NOT use this to tweak an existing page — use emma_edit_landing_page for revisions. ' +
+      'Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. ' +
       'A failed deploy is reported as failed with the reason, not as a URL.',
     inputSchema: {
       type: 'object',
@@ -91,7 +91,12 @@ mcpToolRegistry.register({
   },
 });
 
-// ─── 2. Revise a live page: preview in one call, publish only when asked ────
+// ─── 2. A page's staged draft: preview it, publish it, or undo a publish ────
+
+/** How a change gets written: emma_edit_landing_page never writes one. */
+const HOW_TO_EDIT =
+  'Write the change with list_landing_page_files, read_landing_page_file and update_landing_page_files ' +
+  '(which stages it on the draft branch), then call emma_edit_landing_page with just the page_id to preview it.';
 
 mcpToolRegistry.register({
   name: 'emma_edit_landing_page',
@@ -99,8 +104,9 @@ mcpToolRegistry.register({
   definition: {
     name: 'emma_edit_landing_page',
     description:
-      'Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. ' +
-      'One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. ' +
+      'Preview a landing page\'s staged changes, publish them, or undo the last publish. It does not write edits and takes no instructions. ' +
+      `${HOW_TO_EDIT} ` +
+      'Nothing goes live unless publish is explicitly true. ' +
       'Do NOT use this to create a new page — use emma_create_landing_page for that. ' +
       'Pass revert_last_publish true (and nothing else) to undo the most recent publish. ' +
       'An outside agent needs an API key with the content:publish scope to publish or to undo a publish.',
@@ -108,10 +114,9 @@ mcpToolRegistry.register({
       type: 'object',
       properties: {
         page_id: { type: 'string', description: 'The landing page id.' },
-        instructions: { type: 'string', description: 'What to change, in plain language.' },
         branch: {
           type: 'string',
-          description: 'Draft branch to revise on. Defaults to the shared preview branch.',
+          description: 'Draft branch to preview or publish. Defaults to the shared preview branch.',
         },
         publish: {
           type: 'boolean',
@@ -119,7 +124,7 @@ mcpToolRegistry.register({
         },
         revert_last_publish: {
           type: 'boolean',
-          description: 'Undo the most recent publish instead of revising. Ignores instructions/publish.',
+          description: 'Undo the most recent publish. Ignores the other options.',
         },
       },
       required: ['page_id'],
@@ -138,21 +143,16 @@ mcpToolRegistry.register({
       });
       return jsonResult({ reverted: true, page_id: pageId, message: reverted?.message ?? null });
     }
-    if (typeof args?.instructions !== 'string' || args.instructions.trim() === '') {
+    // Passing the text to the page generator's revise route is not a fix: that route does not write to the
+    // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
+    if (String(args?.instructions ?? '').trim() !== '') {
       return jsonResult({
         status: 'failed',
         published: false,
-        url: null,
         page_id: pageId ?? null,
-        error: 'instructions is required unless revert_last_publish is true — nothing was revised.',
+        error: `This tool cannot write edits, so nothing was changed or published. ${HOW_TO_EDIT}`,
       });
     }
-    await mcpFetch({
-      method: 'POST',
-      path: `/api/landing-pages/v0/generated/${encodedPageId}/iterate`,
-      context: ctx(context),
-      body: { instructions: args?.instructions, branch: args?.branch ?? PREVIEW_BRANCH },
-    });
     const branch = args?.branch ?? PREVIEW_BRANCH;
     const preview: any = await mcpFetch({
       method: 'GET',
@@ -176,7 +176,13 @@ mcpToolRegistry.register({
         url: published?.deployed_url ?? published?.deployedUrl ?? null,
       });
     }
-    return jsonResult({ published: false, page_id: pageId, preview_url: previewUrl });
+    return jsonResult({
+      published: false,
+      page_id: pageId,
+      preview_url: previewUrl,
+      build_status: preview?.buildStatus ?? null,
+      ...(preview?.buildError ? { build_error: preview.buildError } : {}),
+    });
   },
 });
 
