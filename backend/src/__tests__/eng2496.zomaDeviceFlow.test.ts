@@ -361,6 +361,60 @@ describe('ENG-2496 Zoma Meta connect — session-independent, bound to the setup
     expect(res.headers['referrer-policy']).toBe('same-origin');
   });
 
+  it('HTTP: the picker shows each Meta ad account status and pre-checks the first active one', async () => {
+    // Owner request: like Emma's MetaAdAccountModal, so a disabled or closed account is not picked by accident.
+    const disabled = { ...ACCT('111'), name: 'Old Shop', account_status: 2 };
+    const closed = { ...ACCT('222'), name: 'Gone Shop', account_status: 101 };
+    const active = { ...ACCT('333'), name: 'Live Shop', account_status: 1 };
+    const pending = { ...ACCT('444'), name: 'New <Shop>', account_status: 7 };
+    const { h, deviceId } = await approvedSetup({
+      finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', adAccounts: [disabled, closed, active, pending], tokenSessionId: 'tsid', preconnectInstructions: '' }),
+    });
+    const app = express();
+    app.use(express.urlencoded({ extended: false }));
+    app.use('/api/zoma', createZomaRouter(h.deps));
+
+    const res = await request(app).get(ZOMA_META_CALLBACK_PATH).query({ code: 'meta-code', state: metaState('user-1', { zoma: deviceId }) });
+    expect(res.status).toBe(200);
+    const rows = res.text.match(/<label>.*?<\/label>/g) ?? [];
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toContain('Old Shop <small>(111, USD) · <span class="status status-bad">Disabled</span></small>');
+    expect(rows[1]).toContain('Gone Shop <small>(222, USD) · <span class="status status-bad">Closed</span></small>');
+    expect(rows[2]).toContain('Live Shop <small>(333, USD) · <span class="status status-good">Active</span></small>');
+    expect(rows[3]).toContain('New &lt;Shop&gt; <small>(444, USD) · <span class="status status-other">Pending Review</span></small>');
+    // Only the active account is pre-checked, though it is third; the others stay selectable.
+    expect(rows.map((r) => r.includes(' checked>'))).toEqual([false, false, true, false]);
+    expect(rows.every((r) => r.includes('type="checkbox" name="account_id"') && !r.includes('disabled'))).toBe(true);
+    expect(res.text).toContain('.status-good{');
+
+    // The "choose at least one" re-render keeps the statuses (they ride in the signed picker link).
+    const token = /name="t" value="([^"]+)"/.exec(res.text)![1];
+    const again = await request(app).post('/api/zoma/meta/select').type('form').send({ t: token });
+    expect(again.text).toContain('Choose at least one ad account.');
+    expect(again.text).toContain('<span class="status status-good">Active</span>');
+    expect(h.deps.connectAdAccounts).not.toHaveBeenCalled();
+  });
+
+  it('HTTP: with no active account the first is pre-checked; an account without a status shows none', async () => {
+    const noStatus = { ...ACCT('111'), name: 'Mystery Shop', account_status: undefined as unknown as number };
+    const unsettled = { ...ACCT('222'), name: 'Owing Shop', account_status: 3 };
+    const unknown = { ...ACCT('333'), name: 'Odd Shop', account_status: 42 };
+    const { h, deviceId } = await approvedSetup({
+      finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', adAccounts: [noStatus, unsettled, unknown], tokenSessionId: 'tsid', preconnectInstructions: '' }),
+    });
+    const app = express();
+    app.use('/api/zoma', createZomaRouter(h.deps));
+
+    const res = await request(app).get(ZOMA_META_CALLBACK_PATH).query({ code: 'meta-code', state: metaState('user-1', { zoma: deviceId }) });
+    const rows = res.text.match(/<label>.*?<\/label>/g) ?? [];
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toContain('Mystery Shop <small>(111, USD)</small>');
+    expect(rows[0]).not.toContain('status');
+    expect(rows[1]).toContain('<span class="status status-other">Unsettled</span>');
+    expect(rows[2]).toContain('<span class="status status-other">Unknown</span>');
+    expect(rows.map((r) => r.includes(' checked>'))).toEqual([true, false, false]);
+  });
+
   it('HTTP: the callback finalizes for the state\'s user even when the browser is signed in as someone else', async () => {
     const { live, readiness } = liveReadiness();
     const { h, deviceId } = await approvedSetup({ readiness });
