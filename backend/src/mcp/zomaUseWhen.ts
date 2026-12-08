@@ -60,6 +60,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   meta_event_source_disconnect: 'wants to disconnect a Meta pixel from a catalog',
   meta_catalog_create: 'wants to create a new product catalog in Meta',
   meta_catalog_update: 'wants to rename a Meta product catalog',
+  meta_catalog_delete: 'wants to delete a Meta product catalog',
   meta_product_feed_create: 'wants to add a product feed to a Meta catalog, such as a spreadsheet or feed URL that updates on a schedule',
   meta_product_feed_update: 'wants to rename a Meta product feed or change how often it updates',
   meta_product_feed_delete: 'wants to delete a product feed from a Meta catalog',
