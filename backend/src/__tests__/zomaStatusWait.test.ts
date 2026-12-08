@@ -97,11 +97,34 @@ describe('zoma_status wait=true', () => {
     expect(result.waited.changed).toBe(false);
   });
 
-  it('rejects a non-boolean wait before saving anything', async () => {
+  it('lenient inputs: wait null / false / "false" is a plain status call, "true" waits, a bad since is ignored (Opslane P2)', async () => {
+    for (const w of [null, false, 'false', 'yes', 1]) {
+      const d = deps(null);
+      const r: any = await runZomaTool('zoma_status', { wait: w }, { userId: 'u1' }, d);
+      expect(d.sleep).not.toHaveBeenCalled();
+      expect(r.waited).toBeUndefined();
+      expect(r.setup_state).toMatch(/^[0-9a-f]{12}$/);
+    }
     const d = deps(null);
-    await expect(runZomaTool('zoma_status', { wait: 'yes', ads_experience: 'runs_ads' }, { userId: 'u1' }, d)).rejects.toThrow(/wait must be true or false/);
+    const r: any = await runZomaTool('zoma_status', { wait: 'true', since: 'not-a-state' }, { userId: 'u1' }, d);
+    expect(r.waited.changed).toBe(false); // waited the full time; the bad since was ignored, not an error
+  });
+
+  it('a NEW ads-experience answer with wait does not wait (the user has not seen the link yet) and says so (Opslane P2)', async () => {
+    const d = deps(null);
+    (d.getUser as jest.Mock).mockResolvedValue({ userId: 'u1', zomaAdsExperience: null, email: 'a@b.co' });
+    const r: any = await runZomaTool('zoma_status', { ads_experience: 'runs_ads', wait: true }, { userId: 'u1' }, d);
+    expect(d.saveAdsExperience).toHaveBeenCalledWith('u1', 'runs_ads');
+    expect(d.sleep).not.toHaveBeenCalled();
+    expect(r.summary).toMatch(/^Answer recorded, so no wait this time/);
+  });
+
+  it('the SAME answer carried along on a wait call is not new: it waits as usual and saves nothing', async () => {
+    const d = deps(null); // stored answer is runs_ads
+    const r: any = await runZomaTool('zoma_status', { ads_experience: 'runs_ads', wait: true }, { userId: 'u1' }, d);
     expect(d.saveAdsExperience).not.toHaveBeenCalled();
-    await expect(runZomaTool('zoma_status', { wait: true, since: 'nope' }, { userId: 'u1' }, d)).rejects.toThrow(/since must be the setup_state/);
+    expect(d.sleep).toHaveBeenCalled();
+    expect(r.waited.changed).toBe(false);
   });
 
   it('a step finished between two calls is caught at once: since = the setup_state the agent last saw', async () => {

@@ -1,6 +1,7 @@
 /**
  * zoma_status wait=true is the agent waiting on the user in the browser, repeated every ~45 seconds: a wait
- * that ends with no change is recorded but not billed; the call that sees the change is metered as usual.
+ * that ends with no change is neither billed nor counted (a log line keeps the trace); the call that sees the
+ * change is metered as usual.
  */
 jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 jest.mock('../mcp/oauth/oauthService', () => ({
@@ -40,13 +41,15 @@ const call = (deps: MetaToolkitGatewayDeps) =>
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 describe('zoma_status wait=true metering', () => {
-  it('an idle wait (no change) is recorded for the audit trail but not billed', async () => {
+  it('an idle wait (no change) is neither billed nor counted in the user\'s usage; a log line keeps the trace (Opslane P2)', async () => {
     const { deps, raw } = makeDeps({ summary: 'No change yet', waited: { changed: false, seconds: 45 } });
+    const log = jest.spyOn(console, 'info').mockImplementation(() => undefined);
     await call(deps);
     await settle();
     expect(raw.reportBillableCall).not.toHaveBeenCalled();
-    expect(raw.recordUsage).toHaveBeenCalledTimes(1);
-    expect(raw.recordUsage.mock.calls[0][0]).toMatchObject({ toolName: 'zoma_status', userId: 'u1' });
+    expect(raw.recordUsage).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith('[zoma] idle setup wait', expect.objectContaining({ userId: 'u1', seconds: 45 }));
+    log.mockRestore();
   });
 
   it('the wait that sees the change is metered like any zoma_status call', async () => {
