@@ -193,7 +193,10 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     // X Ads section is flag-gated (off unless ZOMA_X_ADS_ENABLED is exactly 'true'): its markers are not served.
-    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n').replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
+    // Its MEDIA UPLOAD / AD_POST block (ENG-3231) has its own flag, unset here, so it is not served at all.
+    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n')
+      .replace(/<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g, '')
+      .replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');
     const keepGoogle = (text: string) => text.replace(/<!-- zoma-google:(start|end) -->\n?/g, '');
     expect(zomaSkillDoc(doc, false, false, false)).toBe(stripGoogle(withoutBlock));
