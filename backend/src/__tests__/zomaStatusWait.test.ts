@@ -20,7 +20,7 @@ import {
   runZomaTool,
   ZOMA_STATUS_WAIT_MS,
   ZOMA_STATUS_WAIT_POLL_MS,
-  ZOMA_WAIT_HINT,
+  zomaWaitHint,
   type ZomaOnboardingDeps,
 } from '../mcp/zomaOnboarding';
 import { ZOMA_AGENT_CONTINUES } from '../mcp/zomaDeviceFlow';
@@ -58,8 +58,9 @@ function deps(connectAfter: number | null) {
     pagesUrl: () => 'https://api.agentweb.pro',
     now: () => NOW,
     getUsage: jest.fn(),
+    saveAdsExperience: jest.fn().mockResolvedValue(undefined),
     sleep,
-  } as unknown as ZomaOnboardingDeps & { sleep: jest.Mock; buildMetaConnectUrl: jest.Mock; listAccounts: jest.Mock };
+  } as unknown as ZomaOnboardingDeps & { sleep: jest.Mock; buildMetaConnectUrl: jest.Mock; listAccounts: jest.Mock; saveAdsExperience: jest.Mock };
   return d;
 }
 
@@ -85,7 +86,7 @@ describe('zoma_status wait=true', () => {
     expect(d.sleep).toHaveBeenCalledTimes(Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS));
     expect(result.waited).toEqual({ changed: false, seconds: ZOMA_STATUS_WAIT_MS / 1000 });
     expect(result.summary).toMatch(/^No change yet/);
-    expect(result.summary).toMatch(/call zoma_status with wait=true again/);
+    expect(result.summary).toMatch(/call zoma_status with wait=true and since=[0-9a-f]{12} again/);
     expect(result.meta.link).toBe(CONNECT); // the link is still there to give again
   });
 
@@ -96,16 +97,48 @@ describe('zoma_status wait=true', () => {
     expect(result.waited.changed).toBe(false);
   });
 
-  it('rejects a non-boolean wait', async () => {
-    await expect(runZomaTool('zoma_status', { wait: 'yes' }, { userId: 'u1' }, deps(null))).rejects.toThrow(/wait must be true or false/);
+  it('rejects a non-boolean wait before saving anything', async () => {
+    const d = deps(null);
+    await expect(runZomaTool('zoma_status', { wait: 'yes', ads_experience: 'runs_ads' }, { userId: 'u1' }, d)).rejects.toThrow(/wait must be true or false/);
+    expect(d.saveAdsExperience).not.toHaveBeenCalled();
+    await expect(runZomaTool('zoma_status', { wait: true, since: 'nope' }, { userId: 'u1' }, d)).rejects.toThrow(/since must be the setup_state/);
+  });
+
+  it('a step finished between two calls is caught at once: since = the setup_state the agent last saw', async () => {
+    const first: any = await runZomaTool('zoma_status', {}, { userId: 'u1' }, deps(null)); // gives the link
+    expect(first.setup_state).toMatch(/^[0-9a-f]{12}$/);
+    expect(first.summary).toContain(`since=${first.setup_state}`);
+    // The user connects Meta before the agent's wait call starts.
+    const d = deps(0);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: first.setup_state }, { userId: 'u1' }, d);
+    expect(result.waited).toEqual({ changed: true, seconds: 0 });
+    expect(d.sleep).not.toHaveBeenCalled();
+    expect(result.summary).toMatch(/^The user just finished a setup step/);
+    expect(result.setup_state).not.toBe(first.setup_state);
+  });
+
+  it('with since unchanged, it waits as usual', async () => {
+    const first: any = await runZomaTool('zoma_status', {}, { userId: 'u1' }, deps(null));
+    const d = deps(null);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: first.setup_state }, { userId: 'u1' }, d);
+    expect(result.waited.changed).toBe(false);
+    expect(result.summary).toContain(`since=${first.setup_state}`);
+  });
+
+  it('a change between the last poll and the final read still counts', async () => {
+    const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
+    const d = deps(1 + polls); // unchanged for the first read and every poll; connected only on the final read
+    const result: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    expect(result.waited.changed).toBe(true);
+    expect(result.meta.ready).toBe(true);
   });
 
   it('a status that hands out a link tells the agent to wait; one with nothing to do does not', async () => {
     const needsMeta: any = await runZomaTool('zoma_status', {}, { userId: 'u1' }, deps(null));
-    expect(needsMeta.summary).toContain(ZOMA_WAIT_HINT);
+    expect(needsMeta.summary).toContain(zomaWaitHint(needsMeta.setup_state));
     const allSet: any = await runZomaTool('zoma_status', {}, { userId: 'u1' }, deps(0));
     expect(allSet.meta.ready).toBe(true);
-    expect(allSet.summary).not.toContain(ZOMA_WAIT_HINT);
+    expect(allSet.summary).not.toContain('wait=true');
   });
 
   it('a plain status call does not wait', async () => {
