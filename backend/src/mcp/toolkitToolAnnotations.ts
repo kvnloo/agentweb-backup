@@ -251,6 +251,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   meta_feed_rule_get: 'List Meta Feed Rules',
   meta_catalog_create: 'Create a Meta Catalog',
   meta_catalog_update: 'Rename a Meta Catalog',
+  meta_catalog_delete: 'Delete a Meta Catalog',
   meta_product_create: 'Add a Meta Catalog Product',
   meta_update_product: 'Update a Meta Catalog Product',
   meta_delete_product: 'Delete a Meta Catalog Product',
