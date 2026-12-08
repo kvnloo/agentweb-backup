@@ -607,7 +607,15 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
     }
-    await meter(undefined, result);
+    // zoma_status wait=true that ended with no change is the agent waiting on the user in the browser: it is
+    // repeated every ~45 seconds, so it is neither billed nor counted in the user's usage (a log line keeps the
+    // trace). The call that sees the change is metered as usual.
+    const idleWait = request.toolName === 'zoma_status' && (result as any)?.waited?.changed === false;
+    if (idleWait) {
+      console.info('[zoma] idle setup wait', { userId: caller.userId, seconds: (result as any)?.waited?.seconds, clientId: caller.clientId });
+    } else {
+      await meter(undefined, result);
+    }
     return result;
   }
 
