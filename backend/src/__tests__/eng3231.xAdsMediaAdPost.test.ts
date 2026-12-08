@@ -17,6 +17,8 @@ import { isZomaPublishWrite } from '../mcp/zomaBilling';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { XAdsApiError } from '../services/xAdsClient';
 import { xUploadMedia, XMediaUploadError, type XMediaSource } from '../services/xMediaUpload';
+import { zomaNextStep } from '../mcp/zomaNextStep';
+import { defaultPinnedStreamRequest } from '../utils/ssrfGuard';
 
 // ENG-3231: MEDIA UPLOAD / AD_POST CREATE are behind their own flag; on for this file except where a test turns it off.
 const savedMediaFlag = process.env.ZOMA_X_ADS_MEDIA_ENABLED;
@@ -748,5 +750,112 @@ describe('ENG-3231 review: PROMOTED_TWEET CREATE on an ACTIVE line item needs th
     expect(r).toMatchObject({ status: 'PREVIEW' });
     expect(executeWrite).toHaveBeenCalledTimes(1);
     expect(assertPublishAllowed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ENG-3231 review 2: AD_POST failures carry their own next_step (no PREVIEW / retry heuristic)', () => {
+  const args = { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'] };
+  /** The next_step the user's agent finally sees, exactly as the MCP route computes it. */
+  const finalNextStep = (r: any) => zomaNextStep('x_ads_write', { ...args, confirm: true }, r) ?? r.next_step;
+  const noRetryOrConfirm = (text: string) => {
+    expect(text).not.toMatch(/retry|confirm|call again/i);
+    expect(text).toMatch(/ads\.x\.com/);
+  };
+
+  it('503 creating the post: do not send it again; check the promoted-only posts on X first', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/tweet') throw new XAdsApiError('X Ads API 503: OVER_CAPACITY', 503);
+      return real(o);
+    });
+    const r: any = await previewThenConfirm(args, deps(x).d);
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    expect(zomaNextStep('x_ads_write', { ...args, confirm: true }, r)).toBeNull(); // the result's own step wins
+    noRetryOrConfirm(r.next_step);
+    expect(r.next_step).toMatch(/Do not send this create again/);
+    noRetryOrConfirm(finalNextStep(r));
+  });
+
+  it('read-back MISMATCH with a post id: do not create it again; check it on X, then promote that id', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      const r = await real(o);
+      if (o.path === '/accounts/acc1/tweets') r.data[0].full_text = 'Something else';
+      return r;
+    });
+    const r: any = await previewThenConfirm(args, deps(x).d);
+    expect(r).toMatchObject({ success: false, verification: 'MISMATCH' });
+    noRetryOrConfirm(finalNextStep(r));
+    expect(r.next_step).toMatch(new RegExp(`Do not create this post again.*tweet_ids \\["${r.post_id}"\\]`));
+  });
+
+  it('read-back failing (X error) is UNCONFIRMED with the same no-re-create next_step', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/tweets') throw new XAdsApiError('X Ads API 500: INTERNAL', 500);
+      return real(o);
+    });
+    const r: any = await previewThenConfirm(args, deps(x).d);
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    noRetryOrConfirm(finalNextStep(r));
+    expect(r.next_step).toMatch(/Do not create this post again/);
+  });
+});
+
+describe('ENG-3231 review 2: a media library read error after the file reached X is resumable', () => {
+  const failLibraryGet = (x: ReturnType<typeof fakeX>, status = 500) => {
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if ((o.method ?? 'GET') === 'GET' && /media_library\//.test(o.path)) throw new XAdsApiError(`X Ads API ${status}: INTERNAL_ERROR`, status);
+      return real(o);
+    });
+  };
+
+  it('GET 500 right after the upload → NEEDS_RECHECK with media_key and a re-check next_step; nothing registered', async () => {
+    const x = fakeX();
+    failLibraryGet(x);
+    const r: any = await executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', deps(x).d);
+    expect(r).toMatchObject({ success: false, status: 'NEEDS_RECHECK', media_key: '13_300' });
+    expect(r.message).toMatch(/error reading the media library \(X Ads API 500/);
+    expect(r.next_step).toMatch(/media_key "13_300"/);
+    expect(x.writes).toHaveLength(0);
+  });
+
+  it('GET 500 on a re-check by media_key → NEEDS_RECHECK (not a thrown error); a non-X error still throws', async () => {
+    const recheck = { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_key: '3_150' };
+    const x = fakeX();
+    failLibraryGet(x, 503);
+    const { d } = deps(x);
+    const r: any = await executeXAdsWrite('u1', recheck, session, 'USD', d);
+    expect(r).toMatchObject({ success: false, status: 'NEEDS_RECHECK', media_key: '3_150' });
+    expect(r.next_step).toMatch(/media_key "3_150"/);
+    expect(d.pollMedia).not.toHaveBeenCalled();
+
+    const y = fakeX();
+    const realY = y.request.getMockImplementation()!;
+    y.request.mockImplementation(async (o: any) => {
+      if (/media_library\//.test(o.path)) throw new TypeError('boom');
+      return realY(o);
+    });
+    await expect(executeXAdsWrite('u1', recheck, session, 'USD', deps(y).d)).rejects.toThrow('boom');
+  });
+});
+
+describe('ENG-3231 review 2: the streaming download asks for the file uncompressed', () => {
+  it('sends Accept-Encoding: identity and does not decompress', async () => {
+    const axios = (await import('axios')).default;
+    const get = jest.spyOn(axios, 'get').mockResolvedValue({ status: 200, headers: {}, data: null } as any);
+    try {
+      await defaultPinnedStreamRequest('https://cdn.example/v.mp4', { address: '93.184.216.34', family: 4 }, 1000, new AbortController().signal);
+      const opts: any = get.mock.calls[0][1];
+      expect(opts.headers).toMatchObject({ 'Accept-Encoding': 'identity' });
+      expect(opts.decompress).toBe(false);
+      expect(opts.responseType).toBe('stream');
+    } finally {
+      get.mockRestore();
+    }
   });
 });
