@@ -99,6 +99,10 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
             type: 'boolean',
             description: 'After handing the user a setup link: true waits (up to about 45 seconds) and returns as soon as they finish that step in the browser, so you can carry on without them coming back to say so. Call again while they are still on the link.',
           },
+          since: {
+            type: 'string',
+            description: 'With wait=true: the setup_state from the zoma_status result that gave the link, so a step finished in between is not missed.',
+          },
         },
         additionalProperties: false,
       },

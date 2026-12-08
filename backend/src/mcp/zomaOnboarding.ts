@@ -17,6 +17,7 @@
  * link finishes on Zoma's own pages (state `zoma: ZOMA_MCP_SETUP`), the card link returns to
  * Zoma's own page, and the first answer is "Hey, welcome to Zoma." plus one question.
  */
+import crypto from 'crypto';
 import { userDb } from '../services/db';
 import { stripeService, type UserPaymentMethod } from '../services/stripeService';
 import { buildMetaConnectUrl } from '../services/metaConnectUrl';
@@ -775,12 +776,26 @@ function setupSignature(r: ZomaReadiness): string {
   ]);
 }
 
-async function waitForSetupChange(userId: string, deps: ZomaOnboardingDeps, readOnly: boolean): Promise<{ changed: boolean; seconds: number }> {
+/** Short, stable token for a setup signature: returned as setup_state, passed back as wait's `since`. */
+function setupStateToken(signature: string): string {
+  return crypto.createHash('sha256').update(signature).digest('hex').slice(0, 12);
+}
+
+/**
+ * `since` is the setup_state the agent last saw: a step finished between two calls (a client approval
+ * prompt, a slow model) differs from it and returns at once, instead of becoming the new baseline.
+ */
+async function waitForSetupChange(
+  userId: string, deps: ZomaOnboardingDeps, readOnly: boolean, since?: string,
+): Promise<{ changed: boolean; seconds: number; baseline: string }> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const read = async () => setupSignature(await getZomaReadiness(userId, deps, { mintLinks: false, ...(readOnly ? { readOnly: true } : {}) }));
   const before = await read();
+  const baseline = since ?? setupStateToken(before);
+  if (since !== undefined && setupStateToken(before) !== since) return { changed: true, seconds: 0, baseline };
+  const start = deps.now();
   const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
-  for (let i = 1; i <= polls; i++) {
+  for (let i = 1; i <= polls && deps.now() - start < ZOMA_STATUS_WAIT_MS; i++) {
     await sleep(ZOMA_STATUS_WAIT_POLL_MS);
     let now: string;
     try {
@@ -788,21 +803,23 @@ async function waitForSetupChange(userId: string, deps: ZomaOnboardingDeps, read
     } catch {
       continue; // a transient read failure is not a change; the final zoma_status read reports any real error
     }
-    if (now !== before) return { changed: true, seconds: Math.round((i * ZOMA_STATUS_WAIT_POLL_MS) / 1000) };
+    if (now !== before) return { changed: true, seconds: Math.round((i * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline };
   }
-  return { changed: false, seconds: Math.round((polls * ZOMA_STATUS_WAIT_POLL_MS) / 1000) };
+  return { changed: false, seconds: Math.round((polls * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline };
 }
 
 /** True when this status hands the user a setup link to open in a browser. */
 function hasSetupLink(r: ZomaReadiness): boolean {
-  return Boolean(r.payment.link || r.meta.link || r.google_ads.link || r.x_ads?.link || r.linkedin_ads?.link);
+  return Boolean(r.payment.link || r.meta.link || r.blocker?.link || r.google_ads.link || r.x_ads?.link || r.linkedin_ads?.link);
 }
 
-export const ZOMA_WAIT_HINT =
-  'After giving the user the link, call zoma_status with wait=true: it returns as soon as they finish in the browser (or after about 45 seconds with no change; then call it again while they are still on the link).';
+/** The instruction appended to a status that hands out a link; `since` is this status's setup_state. */
+export function zomaWaitHint(setupState: string): string {
+  return `After giving the user the link, call zoma_status with wait=true and since=${setupState}: it returns as soon as they finish in the browser (or after about 45 seconds with no change; then call it again the same way while they are still on the link).`;
+}
 
-function withWaitHint(summary: string, r: ZomaReadiness): string {
-  return hasSetupLink(r) ? `${summary}\n\n${ZOMA_WAIT_HINT}` : summary;
+function withWaitHint(summary: string, r: ZomaReadiness, setupState: string): string {
+  return hasSetupLink(r) ? `${summary}\n\n${zomaWaitHint(setupState)}` : summary;
 }
 
 /** Tool entry point for the toolkit gateway. Returns the text plus the structured state. */
@@ -813,6 +830,12 @@ export async function runZomaTool(
   deps: ZomaOnboardingDeps = defaultDeps,
 ) {
   if (name === 'zoma_status') {
+    const wait = (args as { wait?: unknown } | null | undefined)?.wait;
+    if (wait !== undefined && typeof wait !== 'boolean') throw new ZomaNotReadyError('wait must be true or false.');
+    const since = (args as { since?: unknown } | null | undefined)?.since;
+    if (since !== undefined && (typeof since !== 'string' || !/^[0-9a-f]{12}$/.test(since))) {
+      throw new ZomaNotReadyError('since must be the setup_state value from an earlier zoma_status result.');
+    }
     // ENG-3128: an agent that asked "How familiar are you with ads?" in chat records the answer here.
     const raw = (args as { ads_experience?: unknown } | null | undefined)?.ads_experience;
     if (raw !== undefined) {
@@ -820,20 +843,21 @@ export async function runZomaTool(
       if (!answer) throw new ZomaNotReadyError(`ads_experience must be one of: ${ZOMA_ADS_EXPERIENCE_VALUES.join(', ')}.`);
       await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
     }
-    const wait = (args as { wait?: unknown } | null | undefined)?.wait;
-    if (wait !== undefined && typeof wait !== 'boolean') throw new ZomaNotReadyError('wait must be true or false.');
-    const waited = wait === true && raw === undefined ? await waitForSetupChange(context.userId, deps, context.readOnly === true) : undefined;
+    const waiting = wait === true && raw === undefined ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since as string | undefined) : undefined;
     const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
+    const setupState = setupStateToken(setupSignature(readiness));
+    // A change between the last poll and this final read still counts.
+    const waited = waiting ? { changed: waiting.changed || setupState !== waiting.baseline, seconds: waiting.seconds } : undefined;
     // ENG-3134: a friend's whole answer is the thank-you — no checklist, links or setup state.
     if (readiness.ads_experience === 'not_interested') {
-      return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null };
+      return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null, ...(waited ? { waited } : {}) };
     }
     const summary = formatZomaStatus(readiness);
-    if (!waited) return { summary: withWaitHint(summary, readiness), ...readiness };
+    if (!waited) return { summary: withWaitHint(summary, readiness, setupState), ...readiness, setup_state: setupState };
     const lead = waited.changed
       ? 'The user just finished a setup step. Here is where setup stands now:'
-      : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
-    return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness) : summary}`, ...readiness, waited };
+      : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
+    return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
   }
   if (name === 'zoma_usage') {
     const usage = await deps.getUsage(context.userId, currentUsageMonth(deps.now()));

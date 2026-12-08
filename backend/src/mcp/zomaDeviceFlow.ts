@@ -74,6 +74,7 @@ import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/met
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
+import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 
 export const ZOMA_DEVICE_CLIENT_ID = ZOMA_DEVICE_OAUTH_CLIENT_ID;
 export const ZOMA_DEVICE_CLIENT_NAME = 'Zoma (agent setup)';
@@ -105,7 +106,7 @@ export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: numb
 /** ENG-3134: what to say to the agent once a browser step is finished. */
 export const ZOMA_BACK_TO_AGENT = 'You can now go back to your agent and say: "Check my Zoma setup".';
 /** A finished step: the agent that sent the link is waiting on it (zoma_status wait=true) and carries on. */
-export const ZOMA_AGENT_CONTINUES = 'You can close this tab. Your agent carries on by itself. If it does not, go back and say: "Check my Zoma setup".';
+export { ZOMA_AGENT_CONTINUES };
 
 export interface ZomaDeviceFlowDeps {
   store: ZomaDeviceStore;

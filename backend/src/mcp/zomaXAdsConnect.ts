@@ -20,6 +20,7 @@ import type { CreateAccountInput, PlatformType } from '../services/connectedAcco
 import { xAccessToken, xAdsListAll, xAuthorizeUrl, xRequestToken, type XFetch } from '../services/xAdsClient';
 import type { XAdsCredentials } from '../utils/secretsManager';
 import { xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 
 export const X_ADS_START_PATH = '/api/oauth/x-ads/start';
 export const X_ADS_CALLBACK_PATH = '/api/oauth/x-ads/callback';
@@ -79,8 +80,6 @@ export type XConnectStep =
   | { kind: 'page'; status: number; title: string; body: string };
 
 const BACK = 'You can now go back to your agent and ask it to check your Zoma status.';
-/** Same text as ZOMA_AGENT_CONTINUES (zomaDeviceFlow.ts), kept here so this module stays free of the device flow's imports. */
-const ZOMA_AGENT_CONTINUES = 'You can close this tab. Your agent carries on by itself. If it does not, go back and say: "Check my Zoma setup".';
 const page = (status: number, title: string, body: string): XConnectStep => ({ kind: 'page', status, title, body });
 
 export async function startXAdsConnect(t: unknown, deps: ZomaXAdsConnectDeps): Promise<XConnectStep> {

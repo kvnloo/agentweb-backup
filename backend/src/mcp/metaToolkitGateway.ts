@@ -489,7 +489,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
   // metered either. Each metered call is one Stripe meter event (no-op while billing is off);
   // a billing failure is logged and never fails the call.
-  const meter = async (platform?: string, result?: unknown) => {
+  const meter = async (platform?: string, result?: unknown, opts: { billable?: boolean } = {}) => {
     if (result !== undefined && !isBillableResult(result)) {
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
@@ -510,10 +510,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
         .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
       return false;
     }
-    void noteProductUse(caller.userId, TOOLKIT_PRODUCT);
-    void Promise.resolve()
-      .then(() => (deps.reportBillableCall ?? reportZomaBillableCall)(caller.userId, `zoma-${crypto.randomUUID()}`))
-      .catch((error) => console.error('[meta-toolkit] billing meter failed:', error instanceof Error ? error.message : error));
+    if (opts.billable !== false) {
+      void noteProductUse(caller.userId, TOOLKIT_PRODUCT);
+      void Promise.resolve()
+        .then(() => (deps.reportBillableCall ?? reportZomaBillableCall)(caller.userId, `zoma-${crypto.randomUUID()}`))
+        .catch((error) => console.error('[meta-toolkit] billing meter failed:', error instanceof Error ? error.message : error));
+    }
     return deps.recordUsage({
       product: TOOLKIT_PRODUCT,
       userId: caller.userId,
@@ -608,9 +610,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       throw error;
     }
     // zoma_status wait=true that ended with no change is the agent waiting on the user in the browser: it is
-    // repeated every ~45 seconds and is not billed. The call that sees the change is metered as usual.
+    // repeated every ~45 seconds, so it is recorded (usage row) but not billed. The call that sees the change
+    // is metered as usual.
     const idleWait = request.toolName === 'zoma_status' && (result as any)?.waited?.changed === false;
-    if (!idleWait) await meter(undefined, result);
+    await meter(undefined, result, { billable: !idleWait });
     return result;
   }
 
