@@ -59,8 +59,8 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
-  // The two draft publishers are listed for everyone (previews need no scope); a key that may publish is also offered the landing page one.
-  // Its page_id comes from list_landing_pages, found with emma_search_tools.
+  // The two draft publishers are listed for everyone (previews need no scope); a key that may publish is also offered the landing page one,
+  // and (below) what it takes to find a page and stage a change on it.
   'content:publish': ['publish_landing_page_changes'],
 };
 
@@ -74,6 +74,13 @@ export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
   // it is offered only to a key that can call it (tools:read or tools:execute): a memory:org-only key would be offered it and then refused.
   if ((grantedScopes ?? []).includes('memory:org') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_memories');
+  }
+  // Publishing a landing page change needs the page and the staged files. Offered only to a key that can call them, as above.
+  if ((grantedScopes ?? []).includes('content:publish')) {
+    if ((grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
+      for (const name of ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file']) listed.add(name);
+    }
+    if ((grantedScopes ?? []).includes('tools:execute')) listed.add('update_landing_page_files');
   }
   // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
   if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {

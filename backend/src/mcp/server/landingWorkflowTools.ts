@@ -94,9 +94,13 @@ mcpToolRegistry.register({
 // ─── 2. A page's staged draft: preview it, publish it, or undo a publish ────
 
 /** How a change gets written: emma_edit_landing_page never writes one. */
+// List and read default to the live branch, and the update writes whole files: without the branch, an agent
+// would overwrite what is already staged with the live copy plus its own change.
 const HOW_TO_EDIT =
-  'Write the change with list_landing_page_files, read_landing_page_file and update_landing_page_files ' +
-  '(which stages it on the draft branch), then call emma_edit_landing_page with just the page_id to preview it.';
+  `Write the change with list_landing_page_files and read_landing_page_file (pass branch "${PREVIEW_BRANCH}" to both, ` +
+  'so you start from what is already staged), then update_landing_page_files, then call emma_edit_landing_page with the ' +
+  'page_id and the commit_sha it returned to preview it. If your client does not list those tools, find them ' +
+  '(and list_landing_pages for the page_id) with emma_search_tools.';
 
 mcpToolRegistry.register({
   name: 'emma_edit_landing_page',
@@ -106,7 +110,8 @@ mcpToolRegistry.register({
     description:
       'Preview a landing page\'s staged changes, publish them, or undo the last publish. It does not write edits and takes no instructions. ' +
       `${HOW_TO_EDIT} ` +
-      'Nothing goes live unless publish is explicitly true. ' +
+      'Nothing goes live unless publish is explicitly true, and publishing puts live everything staged on the branch. ' +
+      'build_status "building" means call again shortly; "not_found" usually means nothing is staged. ' +
       'Do NOT use this to create a new page — use emma_create_landing_page for that. ' +
       'Pass revert_last_publish true (and nothing else) to undo the most recent publish. ' +
       'An outside agent needs an API key with the content:publish scope to publish or to undo a publish.',
@@ -117,6 +122,10 @@ mcpToolRegistry.register({
         branch: {
           type: 'string',
           description: 'Draft branch to preview or publish. Defaults to the shared preview branch.',
+        },
+        commit_sha: {
+          type: 'string',
+          description: 'The commit_sha returned by update_landing_page_files, so the preview is of that change and not an older build.',
         },
         publish: {
           type: 'boolean',
@@ -156,7 +165,8 @@ mcpToolRegistry.register({
     const branch = args?.branch ?? PREVIEW_BRANCH;
     const preview: any = await mcpFetch({
       method: 'GET',
-      path: `/api/landing-pages/v0/generated/${encodedPageId}/preview-url?branch=${encodeURIComponent(branch)}`,
+      path: `/api/landing-pages/v0/generated/${encodedPageId}/preview-url?branch=${encodeURIComponent(branch)}` +
+        (args?.commit_sha ? `&commitSha=${encodeURIComponent(args.commit_sha)}` : ''),
       context: ctx(context),
     });
     const previewUrl = preview?.previewUrl ?? preview?.preview_url ?? null;
@@ -173,6 +183,7 @@ mcpToolRegistry.register({
         published: true,
         page_id: pageId,
         preview_url: previewUrl,
+        build_status: preview?.buildStatus ?? null,
         url: published?.deployed_url ?? published?.deployedUrl ?? null,
       });
     }
