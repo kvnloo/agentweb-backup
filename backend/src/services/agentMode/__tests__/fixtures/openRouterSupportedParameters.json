@@ -11,6 +11,15 @@
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
       ]
     },
+    "anthropic/claude-fable-5.2": {
+      "resolvedId": "anthropic/claude-fable-5.2",
+      "endpoints": [
+        {"provider":"Anthropic","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Anthropic","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Azure","supported_parameters":["include_reasoning","max_completion_tokens","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
+      ]
+    },
     "anthropic/claude-haiku-4.5": {
       "resolvedId": "anthropic/claude-haiku-4.5",
       "endpoints": [
@@ -332,6 +341,26 @@
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","tool_choice","tools"]},
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","tool_choice","tools"]},
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","tool_choice","tools"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]}
+      ]
+    },
+    "google/gemini-4-carbon": {
+      "resolvedId": "google/gemini-4-carbon",
+      "endpoints": [
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]}
+      ]
+    },
+    "google/gemini-4-neon": {
+      "resolvedId": "google/gemini-4-neon",
+      "endpoints": [
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","temperature","tool_choice","tools","top_p"]},
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","stop","structured_outputs","temperature","tool_choice","tools","top_p"]},
         {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
         {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]},
         {"provider":"Google AI Studio","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"]}

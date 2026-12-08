@@ -28,7 +28,7 @@ import { GEMINI_OMNI_VIDEO_MODEL, omniClipDurations } from '../services/videoMod
  * pins a fingerprint of the tables to this version, so a price change that
  * forgets the bump fails the build instead of silently sharing a version.
  */
-export const LLM_PRICE_BOOK_VERSION = "2026-11-15";
+export const LLM_PRICE_BOOK_VERSION = "2026-12-08";
 
 /** The rate provenance a spend event carries when this book priced it. */
 export const LLM_PRICE_BOOK_PROVENANCE = `llm-price-book:${LLM_PRICE_BOOK_VERSION}`;
@@ -146,6 +146,11 @@ const GEMINI_3_8_FLASH_PRICE: ModelPrice = { ...withDerivedCache(0.75, 3.75), ca
  *   price page is tagged with `// UNVERIFIED`.
  */
 export const MODEL_PRICING: Record<string, ModelPrice> = {
+  // Frontier scout 2026-12-08: OpenRouter list prices for the three admin-only additions (from #3399).
+  "openrouter/anthropic/claude-fable-5.2": {"inPerM":8,"outPerM":40,"cacheReadPerM":0.2,"cacheWritePerM":10},
+  "openrouter/google/gemini-4-carbon": {"inPerM":4,"outPerM":20,"cacheReadPerM":0.2,"cacheWritePerM":0.375},
+  "openrouter/google/gemini-4-neon": {"inPerM":3,"outPerM":15,"cacheReadPerM":0.15,"cacheWritePerM":0.0833333333333333},
+
   "openrouter/anthropic/claude-haiku-5.5": {"inPerM":0.1,"outPerM":0.5,"cacheReadPerM":0.01,"cacheWritePerM":0.125},
 
   // Cache read $0.10/1M per OpenRouter's record (input_cache_read 0.0000001), 5% of input like Opus 5.5 —

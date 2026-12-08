@@ -114,6 +114,14 @@ export interface LLMModelConfig extends GatewayReasoningConfig {
 }
 
 export const LLM_MODEL_REGISTRY: Readonly<Record<string, Readonly<LLMModelConfig>>> = {
+  // Frontier scout 2026-12-08: the three flagship additions from the stalled daily catalog PR (#3399),
+  // verbatim from its generated rows, after a live smoke test (tools + tool_choice + require_parameters)
+  // passed for each. Admin-only until a human sets description/tier and removes adminOnly. Scores are
+  // AA Intelligence Index v5; most rows below still carry v4.x, so do not compare across versions.
+  "openrouter/anthropic/claude-fable-5.2": {"client":null,"name":"Claude Fable 5.2","description":"Auto-added from OpenRouter; benchmark score shown when available.","adminOnly":true,"provider":"anthropic","family":"claude-fable","supportsTemperature":false,"supportsTools":true,"supportsToolChoice":true,"supportedReasoningEfforts":["max","xhigh","high","medium","low"],"qualityScore":65,"qualityScoreSource":"Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, claude-fable-5-2 (https://artificialanalysis.ai/)"},
+  "openrouter/google/gemini-4-carbon": {"client":null,"name":"Gemini 4 Carbon","description":"Auto-added from OpenRouter; benchmark score shown when available.","adminOnly":true,"provider":"google","family":"gemini-carbon","supportsTemperature":true,"supportsTools":true,"supportsToolChoice":true,"supportedReasoningEfforts":["high","medium","low"],"maxTools":128,"qualityScore":60,"qualityScoreSource":"Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, gemini-4-carbon (https://artificialanalysis.ai/)"},
+  "openrouter/google/gemini-4-neon": {"client":null,"name":"Gemini 4 Neon","description":"Auto-added from OpenRouter; benchmark score shown when available.","adminOnly":true,"provider":"google","family":"gemini-neon","supportsTemperature":true,"supportsTools":true,"supportsToolChoice":true,"supportedReasoningEfforts":["xhigh","high","medium","low"],"maxTools":128,"qualityScore":62,"qualityScoreSource":"Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, gemini-4-neon (https://artificialanalysis.ai/)"},
+
   "openrouter/anthropic/claude-haiku-5.5": {"client":null,"name":"Claude Haiku 5.5","description":"Auto-added from OpenRouter; benchmark score shown when available.","adminOnly":true,"provider":"anthropic","family":"claude-haiku","supportsTemperature":false,"supportsTools":true,"supportsToolChoice":true,"qualityScore":43.4,"qualityScoreSource":"Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-08, claude-haiku-5-5 (https://artificialanalysis.ai/)"},
 
   // Model-upgrade audit 2026-11-15: description + supportedReasoningEfforts from the OpenRouter record

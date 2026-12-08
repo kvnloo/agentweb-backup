@@ -512,7 +512,9 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
         ['gemini-flash', ['gemini-3.5-flash', 'gemini-3.7-flash']],
         ['claude-opus', ['anthropic.claude-opus-5']],
         ['claude-sonnet', ['anthropic.claude-sonnet-5']],
-        ['claude-fable', []],
+        // Admin-only Fable 5.2 (2026-12-08) is cheaper ($8/$40 vs $10/$50) and scores higher, so it
+        // supersedes Fable 5.1 in the admin view; the customer view is pinned separately below.
+        ['claude-fable', ['openrouter/anthropic/claude-fable-5.1']],
         // Refreshes now assign explicit product-line families. Admin-visible
         // Sonnet 5.5 and GPT-6.1 Sol supersede their older same-line models;
         // GPT-6 Luna's raw score now also exceeds GPT-5.6 Luna's.
@@ -526,6 +528,14 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
           registry[model.id].family === family && !registry[model.id].legacy && model.legacy,
         ).map((model) => model.id);
         expect(dominated.sort()).toEqual([...expected].sort());
+      });
+
+      it('admin-only Fable 5.2 never hides Fable 5.1 from customers', async () => {
+        const models = await agentModeService.getSupportedModelsWithMetadata(false);
+        expect(models.find((m) => m.id === 'openrouter/anthropic/claude-fable-5.2')).toBeUndefined();
+        const fable51 = models.find((m) => m.id === 'openrouter/anthropic/claude-fable-5.1');
+        expect(fable51).toBeDefined();
+        expect(fable51!.legacy).toBeFalsy();
       });
 
       it.each(SCORED_IDS)('%s has an in-range (0-100) qualityScore and costScore, each with a source note', async (id) => {
