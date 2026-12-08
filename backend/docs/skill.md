@@ -161,7 +161,7 @@ Content-Type: application/json
 ```
 
 - An account may publish or delete 10 times an hour this way, all of its keys together.
-- The same publish or removal (same tool and arguments) is refused while it runs. A social or blog post, and an `emma_edit_landing_page` publish, are also refused for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting, the refusal lasts an hour when the write had started and 10 minutes when it had not.
+- The same publish or removal (same tool and arguments) is refused while it runs. A social or blog post is also refused for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting, the refusal lasts an hour when the write had started and 10 minutes when it had not.
 - Undoing a publish needs the scope but does not count towards the hourly limit.
 - If an answer says a publish may still be going out, check the account or page before sending anything again.
 - `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
