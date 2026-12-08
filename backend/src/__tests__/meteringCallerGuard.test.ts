@@ -103,12 +103,20 @@ describe('which callLLM calls may use a customer key (ENG-2108)', () => {
     const source = read('services/agentModeService.ts');
     expect(source).toMatch(/customerRoutable\s*=\s*false/);
     const optIns = [...source.matchAll(/customerRoutable:\s*true/g)];
-    expect(optIns).toHaveLength(1);
-    // Same options object as the loop's metering feature, so it cannot drift to a helper.
-    const loopCall = source.indexOf("meteringFeature('agent_task'");
-    expect(loopCall).toBeGreaterThan(-1);
-    const distance = optIns[0].index! - loopCall;
-    expect(distance).toBeGreaterThan(0);
-    expect(distance).toBeLessThan(1500);
+    // Two calls of the loop's own turn opt in: the loop's model call, and the plain-text wrap-up
+    // that re-asks once over the same history when a time-limited turn ended with tool calls and no
+    // text (#4339). The wrap-up is part of the same turn, so it is funded the same way.
+    expect(optIns).toHaveLength(2);
+    const loopFeature = "meteringFeature('agent_task'";
+    for (const optIn of optIns) {
+      // Same options object as the loop's metering feature, so neither can drift to a helper.
+      const loopCall = source.lastIndexOf(loopFeature, optIn.index!);
+      expect(loopCall).toBeGreaterThan(-1);
+      expect(optIn.index! - loopCall).toBeLessThan(1500);
+    }
+    // The second opt-in is the wrap-up call and nothing else.
+    const wrapUp = source.lastIndexOf('toPlainSynthesisMessages(', optIns[1].index!);
+    expect(wrapUp).toBeGreaterThan(optIns[0].index!);
+    expect(optIns[1].index! - wrapUp).toBeLessThan(2500);
   });
 });
