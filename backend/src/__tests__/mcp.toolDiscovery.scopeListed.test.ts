@@ -170,7 +170,7 @@ describe('content:publish (ENG-2840, publishing directly over MCP)', () => {
   });
 
   it('lists what it takes to change a landing page, only for a key that can call it', () => {
-    const tools = ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files'];
+    const tools = ['publish_landing_page_changes', 'list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files'];
     for (const name of tools) {
       expect(names(PUBLISHER)).toContain(name);
       expect(names(['tools:read', 'content:publish'])).not.toContain(name);
