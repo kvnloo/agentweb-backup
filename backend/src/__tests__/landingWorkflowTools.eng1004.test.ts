@@ -162,6 +162,7 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
   it.each([
     ['preview only', {}],
     ['with publish', { publish: true }],
+    ['with a revert', { revert_last_publish: true }],
   ])('given instructions, calls nothing and says how to edit (%s)', async (_label, extra) => {
     const res: any = await tool('emma_edit_landing_page').execute(
       { page_id: 'page-9', instructions: 'make the CTA bigger', ...extra },
