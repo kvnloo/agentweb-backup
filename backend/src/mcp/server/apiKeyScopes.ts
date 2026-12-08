@@ -65,6 +65,41 @@ export const API_KEY_SCOPE_GTM_EMAIL = 'gtm:email';
  * schedule that requires a publish tool, publishes through Emma or the schedule with no scope and no cap (see agentExecutionTools.ts).
  */
 export const API_KEY_SCOPE_CONTENT_PUBLISH = 'content:publish';
+/**
+ * Knowledge-base writes over MCP for outside agents (ENG-3250). Opt-in like the others, and for `aw_` keys only: a file an outside agent
+ * writes lands in the account's knowledge base, which Emma reads for that user and (through org sharing) for the other members of the org.
+ * `knowledge:write` creates a file or replaces one (`create_knowledge_base_file`, `update_knowledge_base_file_content`); `knowledge:delete`
+ * removes one (`delete_knowledge_base_file`) and is never implied by `knowledge:write`. A signed-in OAuth client does not get either, and a
+ * delegated (admin-as-customer) session cannot grant them.
+ *
+ * Unlike the scopes above, a key that holds either one is also refused `tools:execute` and every other scope when it is minted
+ * (knowledgeScopeConflict, enforced in agentApiKeyService.generateKey): it may hold `tools:read` and nothing else. `tools:execute` reaches
+ * the agent-run tools (AGENT_EXECUTION_TOOLS), and an Emma run reaches Emma's own knowledge-base tools with no scope, no request_ref and no
+ * audit line, so a knowledge key that could start a run would not be bounded by any of this. Every call needs a `request_ref` and writes
+ * an audit line (mcp/server/kbWriteGate.ts).
+ */
+export const API_KEY_SCOPE_KNOWLEDGE_WRITE = 'knowledge:write';
+export const API_KEY_SCOPE_KNOWLEDGE_DELETE = 'knowledge:delete';
+export const KNOWLEDGE_API_KEY_SCOPES: readonly string[] = [API_KEY_SCOPE_KNOWLEDGE_WRITE, API_KEY_SCOPE_KNOWLEDGE_DELETE];
+/** The only scopes a knowledge key may hold besides the knowledge scopes themselves. */
+const KNOWLEDGE_KEY_COMPANION_SCOPES: readonly string[] = [API_KEY_SCOPE_READ];
+
+/**
+ * The scope a key that asks for `scopes` may not hold together with a knowledge scope, or null when the set is allowed. A set with no
+ * knowledge scope is always allowed here. An empty or missing set means the defaults, which hold no knowledge scope.
+ */
+export function knowledgeScopeConflict(scopes: readonly string[] | undefined): string | null {
+  if (!scopes || !scopes.some((s) => KNOWLEDGE_API_KEY_SCOPES.includes(s))) return null;
+  return scopes.find((s) => !KNOWLEDGE_API_KEY_SCOPES.includes(s) && !KNOWLEDGE_KEY_COMPANION_SCOPES.includes(s)) ?? null;
+}
+/** Thrown when a key is asked for with scopes that may not be held together (agentApiKeyService.generateKey). Nothing is stored. */
+export class ApiKeyScopeConflictError extends Error {
+  constructor(readonly scope: string) {
+    super(`A key that holds ${KNOWLEDGE_API_KEY_SCOPES.join(' or ')} may hold only ${KNOWLEDGE_KEY_COMPANION_SCOPES.join(', ')} besides; '${scope}' is not allowed with them.`);
+    this.name = 'ApiKeyScopeConflictError';
+  }
+}
+
 export const DEFAULT_API_KEY_SCOPES = [API_KEY_SCOPE_READ, API_KEY_SCOPE_EXECUTE];
 
 export function effectiveApiKeyScopes(scopes: unknown): string[] {
