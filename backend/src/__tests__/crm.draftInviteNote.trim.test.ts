@@ -19,6 +19,11 @@ jest.mock('../controllers/templates', () => ({
 
 const mockGetLeadListById = jest.fn();
 const mockGetLeadById = jest.fn();
+const mockGetAccountsByUserId = jest.fn();
+
+jest.mock('../services/connectedAccountsDb', () => ({
+  getAccountsByUserId: (...args: any[]) => mockGetAccountsByUserId(...args),
+}));
 
 jest.mock('../services/db', () => ({
   crmDb: {
@@ -144,6 +149,21 @@ describe('POST draft-invite-note — smart-trim to account limit', () => {
     const res = await callRoute();
     const body = res.json.mock.calls[0][0];
     expect(body.content).toBe(shortNote);
+  });
+
+  // ENG-2840: the account only picks the note's length, so a failed read of the list's account must not fail the draft.
+  it("still drafts when the list's assigned account cannot be checked", async () => {
+    mockGetLeadListById.mockResolvedValue({ id: 'list-1', userId: 'test-user-id', linkedInAccountId: 'acct-list' });
+    mockGetAccountsByUserId.mockRejectedValue(new Error('storage unavailable'));
+    mockGetInviteCharLimitForAccount.mockResolvedValue(200);
+    mockGeminiCreate.mockResolvedValue({ choices: [{ message: { content: JSON.stringify({ content: 'Fang, hello.' }) } }] });
+
+    const res = await callRoute();
+
+    expect(mockGetAccountsByUserId).toHaveBeenCalled();
+    expect(res.status).not.toHaveBeenCalled();
+    expect(res.json.mock.calls[0][0].content).toBe('Fang, hello.');
+    expect(mockGetInviteCharLimitForAccount).toHaveBeenCalledWith('test-user-id', 'acct-1');
   });
 
   it('re-generates a shorter note when the first draft is over the limit, then returns it', async () => {

@@ -101,7 +101,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   gap(CRE, 'ENG-2915', 'ads_get_ad_videos'),
 
   // ENG-2916
-  gap(REP, 'ENG-2916', 'ads_get_opportunity_score'),
+  same(REP, 'ENG-3030', 'ads_get_opportunity_score'),
   // ENG-3031: these three are computed inside Meta's own MCP server. No public Marketing API
   // endpoint or field was found for them, and a substitute score of our own is out of scope.
   notApplicable(REP, 'ENG-3031', 'ads_insights_advertiser_context', NO_PUBLIC_INSIGHTS_ENDPOINT),
@@ -112,7 +112,9 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   covered(REP, 'ENG-3031', 'ads_insights_auction_ranking_benchmarks', { tool: 'call_meta_ads_insights_api' }),
   notApplicable(REP, 'ENG-3031', 'ads_insights_industry_benchmark', NO_PUBLIC_INSIGHTS_ENDPOINT),
   covered(REP, 'ENG-2916', 'ads_insights_performance_trend', { tool: 'call_meta_ads_insights_api' }),
-  gap(REP, 'ENG-2916', 'ads_get_ad_entities'),
+  // ENG-3030: no new tool. LIST on CAMPAIGN / AD_SET / AD already returns each entity with
+  // status + effective_status (eng3030 test pins all three entity types to the manifest).
+  covered(REP, 'ENG-3030', 'ads_get_ad_entities', { tool: MREAD, action: 'LIST' }),
 
   // ENG-2917
   same(SIG, 'ENG-2917', 'ads_get_datasets'),
