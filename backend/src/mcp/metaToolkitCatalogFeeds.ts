@@ -89,10 +89,10 @@ export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
   { name: 'meta_catalog_update', description: 'Rename a catalog owned by this ad account\'s business. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'New catalog name.' } }, ['catalog_id', 'name']) },
   {
     name: 'meta_catalog_delete',
-    description: 'Delete a product catalog owned by this ad account\'s business, with its products, product sets and feeds. Two calls: PREVIEW + preview_token, then confirm=true with the token. Refused while ACTIVE campaigns or ad sets of this account advertise from it, unless confirm_in_use=true. Verified by read-back.',
+    description: 'Delete a product catalog owned by this ad account\'s business, with its products, product sets and feeds. Two calls: PREVIEW + preview_token, then confirm=true with the token. Refused while ACTIVE campaigns or ad sets of this account advertise from it, unless confirm_in_use=true; Meta also blocks deleting a catalog with live product sets in any ad account of the business, and confirm_in_use lifts that block too. Verified by read-back.',
     inputSchema: obj({
       ...ACCOUNT_PROP, ...CATALOG_PROP, ...CONFIRM_PROPS,
-      confirm_in_use: { type: 'boolean', description: 'Delete even though ACTIVE campaigns or ad sets advertise from this catalog (they stop delivering). Only after the user explicitly accepted that.' },
+      confirm_in_use: { type: 'boolean', description: 'Delete even though ads may be using this catalog: ACTIVE campaigns or ad sets of this account, and any ads in other ad accounts of this business (Zoma cannot check those; Meta\'s own block is lifted). They stop delivering. Only after the user explicitly accepted that.' },
     }, ['catalog_id']),
   },
   { name: 'meta_product_feed_create', description: 'Create a product feed on an owned catalog, optionally fetched on a schedule from an https URL. Verified by read-back. List feeds with meta_list_product_feeds.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Feed name.' }, ...SCHEDULE_PROPS }, ['catalog_id', 'name']) },
@@ -320,16 +320,16 @@ export async function runMetaCatalogFeedTool(
         ...list(campaigns).filter((c) => isActive(c) && String(c?.promoted_object?.product_catalog_id ?? '') === catalogId),
         ...list(adsets).filter((a) => isActive(a) && setIds.has(String(a?.promoted_object?.product_set_id ?? ''))),
       ];
-      const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next);
+      const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next || sets?.paging?.next);
       if ((users.length || scanIncomplete) && confirmInUse !== true) {
         throw new MetaToolkitRefusal(users.length
           ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
-          : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
+          : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, or the catalog has more than 100 product sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
       }
       const preview = [
         'PREVIEW — nothing has changed yet.',
         `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
-        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own live-product-set block is overridden.`] : []),
+        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
       ].join('\n');
       const params: Record<string, string> = confirmInUse === true ? { allow_delete_catalog_with_live_product_set: 'true' } : {};
       return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort() }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {

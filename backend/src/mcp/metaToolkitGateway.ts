@@ -433,15 +433,24 @@ const defaultCatalogReconnectLink = async (userId: string) =>
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
   request.onCaller?.(caller);
+  const reconnectRefusal = async () => {
+    const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
+    return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
+  };
   try {
-    return await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    const result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
+    // declined while business_management was granted: same reconnect message as a refused read.
+    if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
+      throw await reconnectRefusal();
+    }
+    return result;
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
     let error = raw;
     if (isCatalogGatedTool(request.toolName) && raw instanceof Error && isMissingCatalogPermission(raw.message)) {
-      const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
-      error = new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
+      error = await reconnectRefusal();
     }
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
     // failed" line, so the model and the user never see why a call was refused (read-only gate, Meta
