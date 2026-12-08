@@ -753,13 +753,13 @@
   {
     "name": "create_html_template",
     "listed": false,
-    "description": "Save a NEW reusable HTML template to your Templates library: a model turns your HTML into an email-safe template with {{variable}} placeholders (fill it later with create_html_from_template; see it with list_html_templates). Answers template_id, template_name, type, subject, variables and arrayVariables. html is the HTML itself (starting with a tag or a doctype), at most 90000 bytes; links are not fetched. template_name: 1 to 100 characters, one line. It never replaces a template: a name you already use (ignoring case) is refused. subject: optional email subject (at most 300 characters, may hold {{variables}}). additional_instructions: optional, at most 2000 characters. types: \"email\" and/or \"landing_page\" (default [\"email\"]). Your library can hold at most 25 templates and about 300 KB through this tool; past that the call is refused. Uses a model counted against your account's monthly usage and can take several minutes; if no answer comes within 9 minutes the call reports that and the template may still appear (check list_html_templates). One call of yours at a time, 20 an hour. Any other argument is refused by name.",
+    "description": "Save a NEW reusable HTML template to your Templates library: a model turns your HTML into an email-safe template with {{variable}} placeholders (fill it later with create_html_from_template; see it with list_html_templates). Answers template_id, template_name, type, subject, variables and arrayVariables. html is the HTML itself (starting with a tag or a doctype), at most 90000 bytes; links are not fetched. template_name: 1 to 100 characters, one line. It never replaces a template: a name you already use, or the name of a public template AgentWeb provides (ignoring case, extra spaces and invisible characters), is refused. subject: optional email subject (at most 300 characters, may hold {{variables}}). additional_instructions: optional, at most 2000 characters. types: \"email\" and/or \"landing_page\" (default [\"email\"]). Your library can hold at most 25 templates and about 300 KB through this tool; past that the call is refused. Uses a model counted against your account's monthly usage and can take several minutes; if no answer comes within 9 minutes the call reports that and the template may still appear (check list_html_templates). One call of yours at a time, 20 an hour. Any other argument is refused by name.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "template_name": {
           "type": "string",
-          "description": "A new name, not one you already use"
+          "description": "A new name: not one you already use, nor a public template's"
         },
         "html": {
           "type": "string",
@@ -1029,7 +1029,7 @@
   {
     "name": "delete_landing_page",
     "listed": false,
-    "description": "Delete a generated landing page record.",
+    "description": "Delete a generated landing page record. A page that is a path under a live site is also removed from that site. An outside agent needs an API key with the content:publish scope.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1213,7 +1213,7 @@
         },
         "branch": {
           "type": "string",
-          "description": "Target branch for staging. Use \"draft/agentweb-preview\". Defaults to \"main\" for backward compatibility."
+          "description": "Target branch for staging. Use \"draft/agentweb-preview\". Defaults to \"main\" for backward compatibility. An outside agent must pass the draft branch; it cannot write \"main\"."
         }
       },
       "required": [
@@ -1453,7 +1453,7 @@
   {
     "name": "emma_edit_landing_page",
     "listed": true,
-    "description": "Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. Do NOT use this to create a new page — use emma_create_landing_page for that. Pass revert_last_publish true (and nothing else) to undo the most recent publish.",
+    "description": "Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. Do NOT use this to create a new page — use emma_create_landing_page for that. Pass revert_last_publish true (and nothing else) to undo the most recent publish. An outside agent needs an API key with the content:publish scope to publish or to undo a publish.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1637,7 +1637,7 @@
   {
     "name": "emma_publish_blog_post",
     "listed": true,
-    "description": "Prepare a blog article from a title and Markdown draft. Defaults to a local content preview. With publish true, creates the complete article and publishes it to the connected CMS in one call, returning the live URL. Do NOT use for social posts — use emma_publish_social_post.",
+    "description": "Prepare a blog article from a title and Markdown draft. Defaults to a local content preview. With publish true, creates the complete article and publishes it to the connected CMS in one call, returning the live URL. An outside agent can publish only to the account's own Webflow or WordPress connection. Do NOT use for social posts — use emma_publish_social_post.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1693,7 +1693,7 @@
         "publish": {
           "type": "boolean",
           "default": false,
-          "description": "Set true only after approval to publish. Otherwise returns a draft preview without posting."
+          "description": "Set true only after approval to publish. Otherwise returns a draft preview without posting. Publishing needs an API key with the content:publish scope; a preview does not."
         }
       },
       "required": [
@@ -1732,7 +1732,7 @@
         "publish": {
           "type": "boolean",
           "default": false,
-          "description": "Set true only after approval to publish. Otherwise returns a draft preview without posting."
+          "description": "Set true only after approval to publish. Otherwise returns a draft preview without posting. Publishing needs an API key with the content:publish scope; a preview does not."
         }
       },
       "required": []
@@ -1980,7 +1980,7 @@
   {
     "name": "enable_session_tracking",
     "listed": false,
-    "description": "Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named \"LP Sessions - {page name}\" and adds the AgentWeb tracking tag to the page's own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying.",
+    "description": "Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named \"LP Sessions - {page name}\" and adds the AgentWeb tracking tag to the page's own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying. An outside agent needs an API key with the content:publish scope.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5194,7 +5194,7 @@
   {
     "name": "publish_landing_page_changes",
     "listed": false,
-    "description": "Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch.",
+    "description": "Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch. An outside agent needs an API key with the content:publish scope.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5261,7 +5261,7 @@
   {
     "name": "read_client_meta_budgets",
     "listed": false,
-    "description": "Read one managed client's Meta ad budgets and spend for an exact date window. Admin-only, read-only; never changes a budget.\n\nResolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window.\n\nRefuses instead of guessing, with a reason: ambiguous_client (several clients match; ask with the email), client_not_found, no_meta_connection, credential_pair_mismatch, invalid_window, and meta_read_failed (a Meta read failed; no numbers are reported, which is not the same as zero spend).",
+    "description": "Read one managed client's Meta ad budgets and spend for an exact date window. Admin-only, read-only; never changes a budget.\n\nResolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window. Omit since/until to read the last 7 days through today (UTC); the result echoes the window read and window_defaulted.\n\nRefuses instead of guessing, with a reason: ambiguous_client (several clients match; ask with the email), client_not_found, no_meta_connection, credential_pair_mismatch, invalid_window, and meta_read_failed (a Meta read failed; no numbers are reported, which is not the same as zero spend).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -5271,17 +5271,15 @@
         },
         "since": {
           "type": "string",
-          "description": "First day of the window, YYYY-MM-DD (inclusive)."
+          "description": "First day of the window, YYYY-MM-DD (inclusive). Optional: defaults to 7 days ending at until."
         },
         "until": {
           "type": "string",
-          "description": "Last day of the window, YYYY-MM-DD (inclusive)."
+          "description": "Last day of the window, YYYY-MM-DD (inclusive). Optional: defaults to today (UTC)."
         }
       },
       "required": [
-        "client_name_or_email",
-        "since",
-        "until"
+        "client_name_or_email"
       ]
     },
     "sideEffect": "write",
@@ -5494,7 +5492,7 @@
   {
     "name": "revert_landing_page_publish",
     "listed": false,
-    "description": "Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation.",
+    "description": "Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation. An outside agent needs an API key with the content:publish scope.",
     "inputSchema": {
       "type": "object",
       "properties": {

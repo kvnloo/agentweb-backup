@@ -52,7 +52,7 @@ import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../
 import { omitBranchedFrom } from '../../utils/adminOnlyMessageFilter';
 import { branchOwnMessages } from '../../services/agentMode/chatBranching';
 import { omitActiveRun } from '../../services/agentMode/sessionActiveRunGuard';
-import { ctx, jsonResult, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
+import { ctx, jsonResult, pageBuildCtx, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
@@ -2500,8 +2500,9 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // The route names a page without a name after the start of its prompt.
     const data = await mcpFetch({
-      method: 'POST', path: '/api/landing-pages/v0/generate', context: ctx(context),
+      method: 'POST', path: '/api/landing-pages/v0/generate', context: pageBuildCtx(context),
       body: { prompt: args.prompt, name: args.name, lead_list_id: args.lead_list_id, template_id: args.template_id, site_id: args.site_id, mode: args.mode, originating_session_id: context?.sessionId },
       timeoutMs: 25 * 60 * 1000, // 25 minutes — v0 generation + GitHub + Vercel deploy (extra headroom vs 15 min default)
     });
@@ -2598,7 +2599,7 @@ mcpToolRegistry.register({
   name: 'delete_landing_page',
   definition: {
     name: 'delete_landing_page',
-    description: 'Delete a generated landing page record.',
+    description: 'Delete a generated landing page record. A page that is a path under a live site is also removed from that site. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2608,6 +2609,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({ method: 'DELETE', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}`, context: ctx(context) });
     return jsonResult(data);
   }
@@ -2699,7 +2702,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: ctx(context),
+      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: pageBuildCtx(context),
       body: { name: args.name }
     });
     return jsonResult(data);
@@ -2733,7 +2736,7 @@ mcpToolRegistry.register({
   name: 'enable_session_tracking',
   definition: {
     name: 'enable_session_tracking',
-    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying.',
+    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2780,6 +2783,10 @@ mcpToolRegistry.register({
   }
 });
 
+/** The file routes accept only plain repository paths. "./x", "/x" and "a\\b" are other spellings of one; the routes judge the result. */
+const plainFilePath = (filePath: unknown) =>
+  (typeof filePath === 'string' ? filePath.replace(/\\/g, '/').replace(/^(?:\.?\/)+/, '') : filePath) as string;
+
 mcpToolRegistry.register({
   name: 'edit_landing_page_file',
   definition: {
@@ -2792,15 +2799,20 @@ mcpToolRegistry.register({
         file_path: { type: 'string', description: 'Path to the file in the repo (e.g., "src/app/page.tsx")' },
         content: { type: 'string', description: 'The new file content' },
         commit_message: { type: 'string', description: 'Git commit message (optional)' },
-        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility.' }
+        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility. An outside agent must pass the draft branch; it cannot write "main".' }
       },
       required: ['page_id', 'file_path', 'content']
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-2840: a direct commit to "main" (also the route's default) goes live at once, past the publish checks, and no rollback records it.
+    // An outside caller stages on the draft branch and publishes, which needs the content:publish scope.
+    if (context?.externalMcp === true && args.branch !== LANDING_PAGE_DRAFT_BRANCH) {
+      throw new Error(`edit_landing_page_file was not run: an outside agent cannot write to the live branch. Pass branch "${LANDING_PAGE_DRAFT_BRANCH}", then publish with publish_landing_page_changes. Nothing was changed.`);
+    }
     const data = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/github-edit`, context: ctx(context),
-      body: { file_path: args.file_path, content: args.content, commit_message: args.commit_message, branch: args.branch }
+      body: { file_path: plainFilePath(args.file_path), content: args.content, commit_message: args.commit_message, branch: args.branch }
     });
     return jsonResult(data);
   }
@@ -2858,7 +2870,7 @@ mcpToolRegistry.register({
     const data: any = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/update-files`, context: ctx(context),
       body: {
-        files: files.map((f: any) => ({ file_path: f.path, content: f.content })),
+        files: files.map((f: any) => ({ file_path: plainFilePath(f.path), content: f.content })),
         commit_message: args.commit_message || `Update ${files.length} file(s) via update_landing_page_files`,
         branch,
         ...(args.expected_base_sha ? { expected_base_sha: args.expected_base_sha } : {})
@@ -2908,7 +2920,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(args.file_path)}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
+      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(plainFilePath(args.file_path))}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
     });
     return jsonResult(data);
   }
@@ -2964,7 +2976,7 @@ mcpToolRegistry.register({
   name: 'publish_landing_page_changes',
   definition: {
     name: 'publish_landing_page_changes',
-    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch.',
+    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2992,7 +3004,7 @@ mcpToolRegistry.register({
   name: 'revert_landing_page_publish',
   definition: {
     name: 'revert_landing_page_publish',
-    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation.',
+    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3002,6 +3014,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({
       method: 'POST',
       path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/revert-publish`,
@@ -4258,7 +4272,7 @@ mcpToolRegistry.register({
     name: 'read_client_meta_budgets',
     description: `Read one managed client's Meta ad budgets and spend for an exact date window. Admin-only, read-only; never changes a budget.
 
-Resolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window.
+Resolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window. Omit since/until to read the last 7 days through today (UTC); the result echoes the window read and window_defaulted.
 
 Refuses instead of guessing, with a reason: ambiguous_client (several clients match; ask with the email), client_not_found, no_meta_connection, credential_pair_mismatch, invalid_window, and meta_read_failed (a Meta read failed; no numbers are reported, which is not the same as zero spend).`,
     inputSchema: {
@@ -4268,14 +4282,17 @@ Refuses instead of guessing, with a reason: ambiguous_client (several clients ma
           type: 'string',
           description: 'The client\'s email address, or a display name that matches exactly one client.'
         },
-        since: { type: 'string', description: 'First day of the window, YYYY-MM-DD (inclusive).' },
-        until: { type: 'string', description: 'Last day of the window, YYYY-MM-DD (inclusive).' }
+        since: { type: 'string', description: 'First day of the window, YYYY-MM-DD (inclusive). Optional: defaults to 7 days ending at until.' },
+        until: { type: 'string', description: 'Last day of the window, YYYY-MM-DD (inclusive). Optional: defaults to today (UTC).' }
       },
-      required: ['client_name_or_email', 'since', 'until']
+      required: ['client_name_or_email']
     }
   },
   execute: async (args: any, context: any) => {
-    const qs = new URLSearchParams({ since: String(args.since ?? ''), until: String(args.until ?? '') });
+    const qs = new URLSearchParams();
+    for (const key of ['since', 'until']) {
+      if (args[key] !== undefined && args[key] !== null && String(args[key]).trim() !== '') qs.set(key, String(args[key]));
+    }
     const data = await mcpFetch({
       method: 'GET',
       path: `/api/client-health/${encodeURIComponent(args.client_name_or_email)}/meta-budgets?${qs.toString()}`,
@@ -4642,6 +4659,119 @@ Typical prompts this answers:
   },
 });
 
+/**
+ * ENG-3189: accept the shapes models actually send for `emails` — an array,
+ * a JSON-encoded array string, or a comma/semicolon/whitespace-separated
+ * string — and return trimmed, non-empty strings.
+ */
+// Unicode letters/digits allowed so internationalized addresses (e.g. a
+// non-ASCII domain) are looked up rather than skipped.
+const REGISTRATION_EMAIL_PATTERN = /[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}.-]+\.(?:xn--[A-Za-z0-9-]+|\p{L}{2,})/gu;
+const REGISTRATION_EMAIL_PIECE_MAX = 512;
+// Bound total extractor work: the route accepts at most 1000 emails, so pieces
+// beyond this are reported (truncated) instead of scanned.
+const REGISTRATION_EMAIL_MAX_PIECES = 2000;
+
+/**
+ * ENG-3189: models pass `emails` as an array, a comma/space-separated string,
+ * a JSON-encoded array, display-name contacts ("Jane <jane@acme.com>"), or
+ * objects with an `email` field. Pull every address out of whatever shape
+ * arrived, and report entries that held no address instead of dropping them.
+ */
+export function extractRegistrationStatusEmails(raw: unknown): { emails: string[]; skipped: unknown[] } {
+  const emails: string[] = [];
+  const skipped: unknown[] = [];
+  let pieceCount = 0;
+  let truncated = false;
+  const visit = (value: unknown, depth: number): void => {
+    if (Array.isArray(value) && depth < 3) {
+      value.forEach((v) => visit(v, depth + 1));
+      return;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('[') && depth < 3) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            visit(parsed, depth + 1);
+            return;
+          }
+        } catch {
+          // fall through to address extraction
+        }
+      }
+      // Split list separators first so a piece with no address
+      // ("a@x.com, not-an-email") is reported in `skipped`, not dropped.
+      const pieces: string[] = [];
+      // Quote-aware: separators inside a quoted display name ("Doe, Jane"
+      // <jane@acme.com>) belong to that contact, not the list.
+      const rawPieces: string[] = [];
+      let buf = '';
+      let inQuote = false;
+      for (const ch of trimmed) {
+        if (ch === '"') inQuote = !inQuote;
+        if (!inQuote && (ch === ',' || ch === ';' || ch === '\n')) {
+          rawPieces.push(buf);
+          buf = '';
+        } else {
+          buf += ch;
+        }
+      }
+      rawPieces.push(buf);
+      // An unbalanced quote would swallow the rest of the list; split plainly.
+      if (inQuote) rawPieces.splice(0, rawPieces.length, ...trimmed.split(/[,;\n]+/));
+      // "Last, First <addr>": a bare name before a display-name contact is part
+      // of that contact, not a separate entry with no address.
+      for (let i = 0; i < rawPieces.length - 1; i++) {
+        const cur = rawPieces[i].trim();
+        if (cur && !cur.includes('@') && /^[\p{L}][\p{L}\s.'-]{0,80}$/u.test(cur) && /^\s*[^<@,]{0,80}<[^>]*@/.test(rawPieces[i + 1])) {
+          rawPieces[i + 1] = `${cur} ${rawPieces[i + 1].trim()}`;
+          rawPieces[i] = '';
+        }
+      }
+      for (const piece of rawPieces) {
+        const part = piece.trim();
+        if (!part) continue;
+        // A long whitespace-separated list ("a@x.com b@y.com ...") arrives as one
+        // piece; split it on whitespace instead of rejecting it as oversized.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) pieces.push(...part.split(/\s+/));
+        else pieces.push(part);
+      }
+      for (const part of pieces) {
+        if (!part) continue;
+        if (pieceCount >= REGISTRATION_EMAIL_MAX_PIECES) {
+          if (!truncated) skipped.push('[truncated: too many entries]');
+          truncated = true;
+          return;
+        }
+        pieceCount += 1;
+        // Bound regex input: an address is <=254 chars; a display-name
+        // contact fits well under this. Oversized pieces are reported, not scanned.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) {
+          skipped.push(part.slice(0, 80));
+          continue;
+        }
+        const found = part.match(REGISTRATION_EMAIL_PATTERN);
+        if (found && found.length > 0) emails.push(...found);
+        else skipped.push(part);
+      }
+      return;
+    }
+    if (value && typeof value === 'object' && typeof (value as any).email === 'string') {
+      visit((value as any).email, depth + 1);
+      return;
+    }
+    if (value !== undefined && value !== null) skipped.push(value);
+  };
+  visit(raw, 0);
+  return { emails, skipped };
+}
+
+export function normalizeRegistrationStatusEmails(raw: unknown): string[] {
+  return extractRegistrationStatusEmails(raw).emails;
+}
+
 mcpToolRegistry.register({
   name: 'get_registration_status',
   definition: {
@@ -4678,19 +4808,34 @@ Example:
     },
   },
   execute: async (args: any, context: any) => {
-    const emails = Array.isArray(args?.emails)
-      ? args.emails
-          .filter((e: unknown) => typeof e === 'string')
-          .map((e: string) => e.trim())
-          .filter((e: string) => e.length > 0)
-      : [];
+    // ENG-3189: 44% of calls failed with the route's 400 "emails (non-empty
+    // array of strings)" because the model passed a comma-separated string, a
+    // JSON-encoded array, or an empty list. Coerce the recoverable shapes and
+    // answer the unrecoverable one locally with an actionable message instead
+    // of a round-trip that throws.
+    const { emails, skipped } = extractRegistrationStatusEmails(args?.emails ?? args?.email);
+    const emptyMessage =
+      'get_registration_status needs at least one email. Pass `emails` as an array of email strings, e.g. { "emails": ["lead1@acme.com", "lead2@acme.com"] }. If you have no lead emails yet, fetch them first (e.g. from the CRM leads list) instead of calling this tool.';
 
-    const data = await mcpFetch({
-      method: 'POST',
-      path: '/api/crm/registration-status',
-      context: ctx(context),
-      body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
-    });
+    let data: any;
+    try {
+      // The empty case still goes to the route so its admin check answers first
+      // (non-admins get the 403, not an add-emails hint).
+      data = await mcpFetch({
+        method: 'POST',
+        path: '/api/crm/registration-status',
+        context: ctx(context),
+        body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
+      });
+    } catch (err: any) {
+      if (emails.length === 0 && /\(400\)/.test(String(err?.message ?? ''))) {
+        return { ...jsonResult({ error: emptyMessage, ...(skipped.length ? { skipped } : {}) }), isError: true };
+      }
+      throw err;
+    }
+    if (skipped.length > 0 && data && typeof data === 'object' && !Array.isArray(data)) {
+      data = { ...data, skipped, skippedNote: 'These entries held no email address and were not checked.' };
+    }
     return jsonResult(data);
   },
 });

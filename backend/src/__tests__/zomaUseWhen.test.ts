@@ -10,6 +10,7 @@ process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { toolkitManifest, zomaMcpInstructions } = require('../routes/metaToolkit');
 import { ZOMA_USE_WHEN, withUseWhen } from '../mcp/zomaUseWhen';
+import { ZOMA_UNAVAILABLE_TOOLS } from '../mcp/zomaUnavailableTools';
 
 // Claude Code cuts an MCP tool description at 4,096 characters by default (CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH).
 const MCP_CLIENT_DESCRIPTION_CUT = 4096;
@@ -20,7 +21,8 @@ describe('Zoma "Use when…" tool descriptions', () => {
   it('every advertised tool has a lead-in, and every lead-in belongs to an advertised tool', () => {
     const names = tools.map((t) => t.name);
     expect(names.filter((n) => !ZOMA_USE_WHEN[n])).toEqual([]);
-    expect(Object.keys(ZOMA_USE_WHEN).filter((n) => !names.includes(n))).toEqual([]);
+    // ENG-3226: tools hidden until Meta grants access keep their lead-in, ready for when they come back.
+    expect(Object.keys(ZOMA_USE_WHEN).filter((n) => !names.includes(n) && !ZOMA_UNAVAILABLE_TOOLS.has(n))).toEqual([]);
   });
 
   it('each description is the lead-in followed by the original text, under the client cut', () => {

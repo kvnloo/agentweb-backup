@@ -74,12 +74,17 @@ export async function getBaseHubConfig(userId?: string): Promise<{
   }
 }
 
+/** `ownOnly`: only this account's own connection, never the shared one. For publishing asked for by an outside agent. */
+export interface CmsConfigOptions {
+  ownOnly?: boolean;
+}
+
 // Function to get Webflow configuration from Secrets Manager
 // Supports per-user secrets when userId is provided:
 // - Per-user secret: dev/AgentWeb/Webflow/<userId> or prod/AgentWeb/Webflow/<userId>
 // If the per-user secret does not exist, falls back to the global secret:
 // - Global secret:   dev/AgentWeb/Webflow or prod/AgentWeb/Webflow
-export async function getWebflowConfig(userId?: string): Promise<{
+export async function getWebflowConfig(userId?: string, options: CmsConfigOptions = {}): Promise<{
   apiToken: string;
   siteId: string;
   collectionId: string;
@@ -102,6 +107,11 @@ export async function getWebflowConfig(userId?: string): Promise<{
 
     const { getSecret, secretExists } = await import("../utils/secretsManager");
     let configJson: string;
+    // The shared secret is AgentWeb's own Webflow account.
+    const sharedConfig = async (): Promise<string> => {
+      if (options.ownOnly) throw new Error("No Webflow connection of your own is set up for this account. Connect it in settings first.");
+      return getSecret(baseSecretName);
+    };
 
     // When a userId is provided, prefer a per-user secret; if it doesn't exist, fall back to global
     if (userId) {
@@ -121,21 +131,21 @@ export async function getWebflowConfig(userId?: string): Promise<{
               console.log(`Using Webflow config from AW-Settings for user ${userId}`);
               configJson = setting.settingValue;
             } else {
-              configJson = await getSecret(baseSecretName);
+              configJson = await sharedConfig();
             }
           } else {
-            configJson = await getSecret(baseSecretName);
+            configJson = await sharedConfig();
           }
         } catch (settingsError) {
           console.log(`AW-Settings lookup failed for user ${userId}, using global secret`);
-          configJson = await getSecret(baseSecretName);
+          configJson = await sharedConfig();
         }
       }
     } else {
       console.log(
         `No user ID provided, using global secret ${baseSecretName}`,
       );
-      configJson = await getSecret(baseSecretName);
+      configJson = await sharedConfig();
     }
 
     const config = JSON.parse(configJson);
@@ -195,7 +205,7 @@ export async function getWebflowConfig(userId?: string): Promise<{
 // - Per-user secret: dev/AgentWeb/WordPress/<userId> or prod/AgentWeb/WordPress/<userId>
 // If the per-user secret does not exist, falls back to the global secret:
 // - Global secret:   dev/AgentWeb/WordPress or prod/AgentWeb/WordPress
-export async function getWordPressConfig(userId?: string): Promise<{
+export async function getWordPressConfig(userId?: string, options: CmsConfigOptions = {}): Promise<{
   siteUrl: string;
   username: string;
   applicationPassword: string;
@@ -208,6 +218,11 @@ export async function getWordPressConfig(userId?: string): Promise<{
 
     const { getSecret, secretExists } = await import("../utils/secretsManager");
     let configJson: string;
+    // The shared secret is AgentWeb's own WordPress account.
+    const sharedConfig = async (): Promise<string> => {
+      if (options.ownOnly) throw new Error("No WordPress connection of your own is set up for this account. Connect it in settings first.");
+      return getSecret(baseSecretName);
+    };
 
     if (userId) {
       const userSecretName = `${baseSecretName}/${userId}`;
@@ -226,19 +241,19 @@ export async function getWordPressConfig(userId?: string): Promise<{
               console.log(`Using WordPress config from AW-Settings for user ${userId}`);
               configJson = setting.settingValue;
             } else {
-              configJson = await getSecret(baseSecretName);
+              configJson = await sharedConfig();
             }
           } else {
-            configJson = await getSecret(baseSecretName);
+            configJson = await sharedConfig();
           }
         } catch (settingsError) {
           console.log(`AW-Settings lookup failed for user ${userId}, using global secret`);
-          configJson = await getSecret(baseSecretName);
+          configJson = await sharedConfig();
         }
       }
     } else {
       console.log(`No user ID provided, using global secret ${baseSecretName}`);
-      configJson = await getSecret(baseSecretName);
+      configJson = await sharedConfig();
     }
 
     const config = JSON.parse(configJson);
