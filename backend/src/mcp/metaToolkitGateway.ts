@@ -46,7 +46,8 @@ import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
 import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
-import { zomaUnavailableToolMessage } from './zomaUnavailableTools';
+import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
+import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
@@ -150,7 +151,11 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3130: audit row for a call that failed in-band (never metered); defaults to recordMcpToolFailed. */
   recordFailure?: typeof recordMcpToolFailed;
   /** ENG-3226: refusal for a tool no customer can use today (null = available); defaults to zomaUnavailableToolMessage. */
-  unavailableToolMessage?: (toolName: string) => string | null;
+  unavailableToolMessage?: (toolName: string, catalogsEnabled?: boolean) => string | null;
+  /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsEnabledForUserId. */
+  metaCatalogsEnabledFor?: (userId: string) => Promise<boolean>;
+  /** Meta connect link offered when a catalog call lacks the catalog permissions. */
+  catalogReconnectLink?: (userId: string) => Promise<string>;
   /** ENG-3130: one Stripe meter event per successful call; defaults to reportZomaBillableCall (no-op while billing is off). */
   reportBillableCall?: (userId: string, identifier: string) => Promise<unknown>;
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
@@ -418,6 +423,9 @@ function isReadableFailure(error: unknown): error is Error {
   return error instanceof MetaToolkitRefusal || (error instanceof MetaToolkitAuthError && error.status === 403);
 }
 
+const defaultCatalogReconnectLink = async (userId: string) =>
+  (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta'));
+
 /**
  * Full external call: authenticate → resolve account → execute → meter once on success.
  * A refused or failed call is not metered.
@@ -425,9 +433,25 @@ function isReadableFailure(error: unknown): error is Error {
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
   request.onCaller?.(caller);
+  const reconnectRefusal = async () => {
+    const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
+    return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
+  };
   try {
-    return await runAuthenticatedMetaToolkitCall(caller, request, deps);
-  } catch (error) {
+    const result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
+    // declined while business_management was granted: same reconnect message as a refused read.
+    if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
+      throw await reconnectRefusal();
+    }
+    return result;
+  } catch (raw) {
+    // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
+    // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
+    let error = raw;
+    if (isCatalogGatedTool(request.toolName) && raw instanceof Error && isMissingCatalogPermission(raw.message)) {
+      error = await reconnectRefusal();
+    }
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
     // failed" line, so the model and the user never see why a call was refused (read-only gate, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
@@ -448,7 +472,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const toolName = advertised.toolName;
   // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
   // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
-  const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName);
+  // Catalog tools are on only where zomaCatalogAccess says so (AgentWeb admins until Meta App Review).
+  const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
+  const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // ENG-2747 (option B): refused before any upstream call or metering.
   if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {

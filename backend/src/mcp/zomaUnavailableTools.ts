@@ -1,19 +1,20 @@
 /**
- * ENG-3226: Zoma tools that cannot work for any customer today, on any client (Claude, ChatGPT, Codex,
- * Cursor, Databricks). They are left off every tools/list and refused before any Meta call or metering.
- * Temporary: remove a name once it works with a customer's token.
+ * ENG-3226: Zoma tools that cannot work for a customer today, on any client (Claude, ChatGPT, Codex,
+ * Cursor, Databricks). They are left off tools/list and refused before any Meta call or metering.
  *
  *   - Product catalogs, feeds, product sets, catalog event sources and business Pages: every one of
  *     these first reads the ad account's Business portfolio (readBusinessCatalogs, or the business's
- *     owned_pages), which Meta allows only with the business_management permission. Zoma's Meta
- *     connection does not request it (meta.marketingScopes; removed 2026-03-11), and AgentWeb has not
- *     applied for it in Meta App Review, so no customer can grant it. Product writes would also need
- *     catalog_management, likewise not requested.
- *   - ads_library_search: Meta refuses the app itself ("Application does not have permission for this
- *     action", code 10, subcode 2332004). Cause not confirmed; it needs a check by an admin of the Meta app.
+ *     owned_pages), which Meta allows only with the business_management permission; product and catalog
+ *     writes also need catalog_management. Both are at Standard access on the AgentWeb Meta app (only people
+ *     with a role on the app can grant them) until Meta App Review grants Advanced access. So these tools are
+ *     on only where zomaCatalogAccess.ts says so: AgentWeb admins (who record the App Review screencast), or
+ *     everyone once ZOMA_META_CATALOGS=on. For everyone else they stay hidden and refused.
+ *   - ads_library_search: Meta refuses it unless the person calling has a role on the Meta app
+ *     ("App role required", code 10, subcode 2332004), and the Ad Library API only covers political/issue ads
+ *     and ads delivered to the UK/EU. No customer can use it, so it is always unavailable.
  *
  * meta_event_source_get_health stays: it reports whether the pixel fires and says when catalogs could not
- * be read. Prod usage events (Jul 10 – Dec 3 2026) hold no successful call of any tool below.
+ * be read.
  */
 
 const CATALOG_TOOLS = [
@@ -36,6 +37,7 @@ const CATALOG_TOOLS = [
   // writes
   'meta_catalog_create',
   'meta_catalog_update',
+  'meta_catalog_delete',
   'meta_product_create',
   'meta_update_product',
   'meta_delete_product',
@@ -54,18 +56,27 @@ const CATALOG_TOOLS = [
 
 const AD_LIBRARY_TOOLS = ['ads_library_search'] as const;
 
+/** Every tool that is unavailable unless catalogs are on for the caller (ad library: always). */
 export const ZOMA_UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set<string>([...CATALOG_TOOLS, ...AD_LIBRARY_TOOLS]);
 
 const CATALOG_SET: ReadonlySet<string> = new Set<string>(CATALOG_TOOLS);
+
+/** A tool that is available only where zomaCatalogAccess turns catalogs on. */
+export function isCatalogGatedTool(toolName: string): boolean {
+  return CATALOG_SET.has(toolName);
+}
 
 const CATALOG_UNAVAILABLE =
   'Product catalogs, product feeds and business Pages are not available in Zoma yet: Meta has not given Zoma ' +
   'the permission they need. Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
 const AD_LIBRARY_UNAVAILABLE = 'Meta Ad Library search (competitor ads) is not available in Zoma yet. Nothing was searched.';
 
-/** The refusal for a call to an unavailable tool (null when the tool is available). */
-export function zomaUnavailableToolMessage(toolName: string): string | null {
-  if (CATALOG_SET.has(toolName)) return CATALOG_UNAVAILABLE;
+/**
+ * The refusal for a call to an unavailable tool (null when the tool is available). `catalogsEnabled` is
+ * metaCatalogsEnabledForUserId for the caller; without it the catalog tools are unavailable.
+ */
+export function zomaUnavailableToolMessage(toolName: string, catalogsEnabled = false): string | null {
+  if (CATALOG_SET.has(toolName)) return catalogsEnabled ? null : CATALOG_UNAVAILABLE;
   if ((AD_LIBRARY_TOOLS as readonly string[]).includes(toolName)) return AD_LIBRARY_UNAVAILABLE;
   return null;
 }
@@ -78,7 +89,7 @@ export function isZomaUnavailableRefusal(message: string): boolean {
   return message === CATALOG_UNAVAILABLE || message === AD_LIBRARY_UNAVAILABLE;
 }
 
-/** A tools/list without the unavailable tools. */
-export function withoutUnavailableTools<T extends { name: string }>(tools: T[]): T[] {
-  return tools.filter((tool) => !ZOMA_UNAVAILABLE_TOOLS.has(tool.name));
+/** A tools/list without the unavailable tools (the catalog tools stay when catalogs are on for the caller). */
+export function withoutUnavailableTools<T extends { name: string }>(tools: T[], catalogsEnabled = false): T[] {
+  return tools.filter((tool) => zomaUnavailableToolMessage(tool.name, catalogsEnabled) === null);
 }
