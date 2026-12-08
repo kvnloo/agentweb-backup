@@ -455,8 +455,8 @@ export async function openPublicStreamFollowingRedirects(
   throw new Error(`Too many redirects (>${maxRedirects})`);
 }
 
-/* istanbul ignore next — network boundary. */
-async function defaultPinnedStreamRequest(
+/** Exported for tests (the request options); the network call itself is the boundary. */
+export async function defaultPinnedStreamRequest(
   url: string,
   pinned: { address: string; family: number },
   timeoutMs: number,
@@ -469,6 +469,10 @@ async function defaultPinnedStreamRequest(
     signal,
     maxRedirects: 0,
     validateStatus: () => true,
+    // The bytes on the wire must be the file itself: a compressed response would not match its
+    // Content-Length once decoded, and the upload declares that length to X up front.
+    headers: { 'Accept-Encoding': 'identity' },
+    decompress: false,
     lookup: (_hostname: string, options: any, callback: any) => {
       if (typeof options === 'function') callback = options;
       callback(null, pinned.address, pinned.family);

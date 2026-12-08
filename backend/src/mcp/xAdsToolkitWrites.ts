@@ -676,6 +676,8 @@ export async function executeXAdsWrite(
         message: v.op === 'AD_POST CREATE'
           ? `X did not give a definite answer creating the post (${(error as Error).message}), so it may or may not exist. ${AD_POST_UNKNOWN_GUIDANCE}`
           : `X did not give a definite answer (${(error as Error).message}). The change may have applied: re-read with x_ads_read before retrying so nothing is duplicated.`,
+        // An explicit next step, so zomaNextStep's generic PREVIEW / "retry once" text is never appended.
+        ...(v.op === 'AD_POST CREATE' ? { next_step: AD_POST_UNKNOWN_NEXT } : {}),
       };
     }
     if (cardUri) {
@@ -774,6 +776,12 @@ export async function executeXAdsWrite(
           + `and, if it is right, promote it with PROMOTED_TWEET CREATE, tweet_ids ["${createdId}"].`
         : `X answered without a post id, so the post may or may not exist (${verification}). ${AD_POST_UNKNOWN_GUIDANCE}`)
       : `${v.op} was sent to X but the read-back did not confirm it (${verification}). Re-read with x_ads_read before retrying.`;
+  if (verification !== 'CONFIRMED' && v.op === 'AD_POST CREATE') {
+    result.next_step = createdId
+      ? `Do not create this post again: X already has it as ${createdId}. Tell the user to check it at ads.x.com (Creatives → Posts); `
+        + `if it is right, promote it with x_ads_write entity_type PROMOTED_TWEET, action CREATE, tweet_ids ["${createdId}"].`
+      : AD_POST_UNKNOWN_NEXT;
+  }
   return result;
 }
 
@@ -781,6 +789,11 @@ export async function executeXAdsWrite(
 const AD_POST_UNKNOWN_GUIDANCE = 'x_ads_read cannot list posts, so do not retry right away: a retry could create a second copy. '
   + 'Check the account\'s promoted-only posts at ads.x.com (Creatives → Posts) for this text. If it is there, promote that post id with PROMOTED_TWEET CREATE; '
   + 'if not, get a fresh PREVIEW and create it again. A promoted-only post shows nowhere and spends nothing until it is promoted.';
+
+/** next_step for an AD_POST whose outcome is unknown: no automatic re-create, the user checks X first. */
+const AD_POST_UNKNOWN_NEXT = 'Do not send this create again now: the post may already exist, and a second call could make a duplicate. '
+  + 'Tell the user to check the promoted-only posts at ads.x.com (Creatives → Posts) for this text. If it is there, promote that post id '
+  + '(x_ads_write entity_type PROMOTED_TWEET, action CREATE); only if it is not there, start a new AD_POST from a fresh preview.';
 
 /** A website card's image must be JPG, PNG or BMP, at most 3 MB, at least 800 px wide (checked on the library file). */
 async function assertCardImage(row: any, deps: XAdsWriteDeps): Promise<void> {
@@ -852,20 +865,31 @@ async function uploadXMedia(
   const noun = media.type === 'VIDEO' ? 'video' : 'image';
   const recheck = (key: string) => `x_ads_write entity_type MEDIA, action UPLOAD, media_type ${media.type}, media_key "${key}" (only media_key: do not send the file again)`;
   /** X failed after the file reached it: hand back the key and how to finish, not a bare error. */
-  const resumable = (key: string, what: string) => ({
+  const resumable = (key: string, what: string, where = 'it is not in the media library yet') => ({
     success: false,
     status: 'NEEDS_RECHECK',
     op,
     media_key: key,
-    message: `${what} The file reached X as media_key ${key}, but it is not in the media library yet.`,
+    message: `${what} The file reached X as media_key ${key}, but ${where}.`,
     next_step: `Wait about a minute, then re-check: ${recheck(key)}. If the re-check says X no longer has it, upload the file again with media_url.`,
   });
+  /** The library row, or a resumable result when X errors on the read (the file is on X either way). */
+  const readMediaOrResume = async (key: string): Promise<{ row: any } | { resume: ReturnType<typeof resumable> }> => {
+    try {
+      return { row: await readMedia(key) };
+    } catch (error) {
+      if (!(error instanceof XAdsApiError)) throw error;
+      return { resume: resumable(key, `X returned an error reading the media library (${error.message}).`, 'it is not yet known whether it is in the media library') };
+    }
+  };
   let mediaKey: string;
   let upload: { state: string; error?: string };
 
   if (media.key) {
     mediaKey = media.key;
-    const existing = await readMedia(mediaKey);
+    const lookup = await readMediaOrResume(mediaKey);
+    if ('resume' in lookup) return lookup.resume;
+    const existing = lookup.row;
     if (existing) {
       // Nothing changes on X, so this is not a write (no verification, not metered as one).
       return {
@@ -981,7 +1005,9 @@ async function uploadXMedia(
   }
 
   // Register once: a key that is already in the library is not posted again.
-  if (!(await readMedia(mediaKey))) {
+  const registered = await readMediaOrResume(mediaKey);
+  if ('resume' in registered) return registered.resume;
+  if (!registered.row) {
     try {
       await call({ method: 'POST', path: `/accounts/${acct}/media_library`, query: { media_key: mediaKey, ...(media.name ? { name: media.name } : {}) } });
     } catch (error) {
