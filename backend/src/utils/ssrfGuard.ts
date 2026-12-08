@@ -387,6 +387,95 @@ async function defaultPinnedRequest(
   } as any);
 }
 
+export interface PublicStream {
+  /** Declared Content-Length, when the server sent one. */
+  contentLength?: number;
+  contentType: string;
+  body: AsyncIterable<Uint8Array>;
+  /** Abort the transfer (refusals before the body is consumed). */
+  close: () => void;
+}
+
+/**
+ * ENG-3231: open a public URL as a byte STREAM (no buffering), with the same hop-by-hop pinned
+ * redirect rule as fetchBufferFollowingRedirects. A declared Content-Length above `maxBytes` is
+ * refused before the body is read; the body itself is cut off past `maxBytes`, so a server that
+ * lies about (or omits) its length still cannot push more. `timeoutMs` bounds the whole transfer.
+ */
+export async function openPublicStreamFollowingRedirects(
+  startUrl: string,
+  maxBytes: number,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  deps: { resolvePinned?: RedirectFetchDeps['resolvePinned'] } = {},
+  maxRedirects: number = DEFAULT_MAX_REDIRECTS,
+): Promise<PublicStream> {
+  const resolvePinned = deps.resolvePinned ?? resolvePinnedPublicAddress;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let url = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const pinned = await resolvePinned(url);
+    const res = await defaultPinnedStreamRequest(url, pinned, timeoutMs, signal);
+    const stream: any = res.data;
+    if (res.status >= 300 && res.status < 400) {
+      stream?.destroy?.();
+      const location = res.headers?.location ?? res.headers?.Location;
+      if (!location) throw new Error(`Redirect ${res.status} with no Location header`);
+      const next = new URL(String(location), url);
+      if (next.protocol !== 'http:' && next.protocol !== 'https:') throw new Error(`Refusing to follow non-http(s) redirect to ${next.protocol}`);
+      url = next.toString();
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      stream?.destroy?.();
+      throw new Error(`Request failed with status code ${res.status}`);
+    }
+    const declared = Number(res.headers?.['content-length'] ?? res.headers?.['Content-Length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      stream?.destroy?.();
+      throw new Error(`file too large: declared ${declared} bytes exceeds the ${maxBytes}-byte limit`);
+    }
+    async function* capped(): AsyncGenerator<Uint8Array> {
+      let seen = 0;
+      for await (const chunk of stream as AsyncIterable<Uint8Array>) {
+        seen += chunk.byteLength;
+        if (seen > maxBytes) {
+          stream.destroy?.();
+          throw new Error(`file too large: more than ${maxBytes} bytes`);
+        }
+        yield chunk;
+      }
+    }
+    return {
+      ...(Number.isFinite(declared) && declared >= 0 ? { contentLength: declared } : {}),
+      contentType: String(res.headers?.['content-type'] ?? res.headers?.['Content-Type'] ?? '').split(';')[0].trim().toLowerCase(),
+      body: capped(),
+      close: () => stream?.destroy?.(),
+    };
+  }
+  throw new Error(`Too many redirects (>${maxRedirects})`);
+}
+
+/* istanbul ignore next — network boundary. */
+async function defaultPinnedStreamRequest(
+  url: string,
+  pinned: { address: string; family: number },
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<HttpResponseLike> {
+  const axios = (await import('axios')).default;
+  return axios.get(url, {
+    responseType: 'stream',
+    timeout: timeoutMs,
+    signal,
+    maxRedirects: 0,
+    validateStatus: () => true,
+    lookup: (_hostname: string, options: any, callback: any) => {
+      if (typeof options === 'function') callback = options;
+      callback(null, pinned.address, pinned.family);
+    },
+  } as any);
+}
+
 /** Body cap for user-supplied HTML imports (load-from-url). Routes truncate the
  * extracted body to 200k chars anyway; 5MB bounds memory without false-blocking
  * real newsletter pages (ENG-2425). */

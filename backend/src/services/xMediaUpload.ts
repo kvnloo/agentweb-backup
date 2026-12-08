@@ -3,8 +3,11 @@
  * an image or video.
  *
  * Chunked upload on the v2 media endpoints (the v1.1 upload.twitter.com endpoints are retired):
- *   INIT     POST /2/media/upload/initialize   {media_type, total_bytes, media_category}
- *   APPEND   POST /2/media/upload/:id/append   multipart {segment_index, media}, <= 4 MB per segment
+ *   INIT     POST /2/media/upload/initialize   {media_type, total_bytes, media_category, additional_owners?}
+ *            additional_owners: the promotable user who will post it — X Ads can only use media its
+ *            owner can see, and the OAuth token's user is not always that promotable user.
+ *   APPEND   POST /2/media/upload/:id/append   multipart {segment_index, media}, <= 4 MB per segment.
+ *            The source is streamed: at most one segment is held in memory, never the whole file.
  *   FINALIZE POST /2/media/upload/:id/finalize
  *   STATUS   GET  /2/media/upload?command=STATUS&media_id=:id — polled while processing_info says
  *            pending / in_progress, bounded by `maxWaitMs`.
@@ -38,6 +41,63 @@ export interface XMediaUploadOptions {
   now?: () => number;
   maxWaitMs?: number;
   segmentBytes?: number;
+  /** X user ids added as owners at INIT (the promotable user the ad will post as). */
+  additionalOwners?: string[];
+}
+
+/** A file to upload, read once from start to end. `totalBytes` must be exact (X needs it at INIT). */
+export interface XMediaSource {
+  totalBytes: number;
+  chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+}
+
+export type XMediaUploadStage = 'init' | 'append' | 'finalize' | 'status';
+
+/**
+ * An X failure after INIT returned the media key, so the caller can say which upload it was and
+ * how to resume (re-check with the key) instead of starting over.
+ */
+export class XMediaUploadError extends XAdsApiError {
+  constructor(message: string, status: number, readonly stage: XMediaUploadStage, readonly mediaId?: string, readonly mediaKey?: string) {
+    super(message, status);
+    this.name = 'XMediaUploadError';
+  }
+}
+
+const atStage = async <T>(stage: XMediaUploadStage, mediaId: string | undefined, mediaKey: string | undefined, run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof XMediaUploadError) throw error;
+    const status = error instanceof XAdsApiError ? error.status : 0;
+    throw new XMediaUploadError(error instanceof Error ? error.message : String(error), status, stage, mediaId, mediaKey);
+  }
+};
+
+/** Re-cut a stream into segment-sized buffers; holds at most one segment plus one incoming chunk. */
+async function* segments(source: XMediaSource, size: number): AsyncGenerator<Buffer> {
+  let parts: Buffer[] = [];
+  let held = 0;
+  let seen = 0;
+  for await (const chunk of source.chunks) {
+    let buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    seen += buf.length;
+    if (seen > source.totalBytes) throw new XAdsApiError(`X media upload: the file is larger than the ${source.totalBytes} bytes it declared.`, 400);
+    while (held + buf.length >= size) {
+      const take = size - held;
+      parts.push(buf.subarray(0, take));
+      yield Buffer.concat(parts);
+      parts = [];
+      held = 0;
+      buf = buf.subarray(take);
+    }
+    if (buf.length) {
+      parts.push(buf);
+      held += buf.length;
+    }
+  }
+  if (held) yield Buffer.concat(parts);
+  if (seen !== source.totalBytes) throw new XAdsApiError(`X media upload: the file ended after ${seen} of ${source.totalBytes} bytes.`, 400);
 }
 
 export interface XMediaUploadResult {
@@ -106,28 +166,34 @@ export async function pollXMediaStatus(mediaId: string, opts: XMediaUploadOption
   }
 }
 
-/** INIT → APPEND (segments) → FINALIZE → STATUS (when X is still processing). */
-export async function xUploadMedia(bytes: Buffer, mimeType: string, category: XMediaCategory, opts: XMediaUploadOptions): Promise<XMediaUploadResult> {
-  if (!bytes.length) throw new XAdsApiError('X media upload: the file is empty.', 400);
-  const init = await call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/initialize`, {
-    json: { media_type: mimeType, total_bytes: bytes.length, media_category: category },
-  });
+/** INIT → APPEND (streamed segments) → FINALIZE → STATUS (when X is still processing). */
+export async function xUploadMedia(input: Buffer | XMediaSource, mimeType: string, category: XMediaCategory, opts: XMediaUploadOptions): Promise<XMediaUploadResult> {
+  const source: XMediaSource = Buffer.isBuffer(input) ? { totalBytes: input.length, chunks: [input] } : input;
+  if (!source.totalBytes) throw new XAdsApiError('X media upload: the file is empty.', 400);
+  const owners = (opts.additionalOwners ?? []).filter((id) => /^\d{1,25}$/.test(id));
+  const init = await atStage('init', undefined, undefined, () => call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/initialize`, {
+    json: { media_type: mimeType, total_bytes: source.totalBytes, media_category: category, ...(owners.length ? { additional_owners: owners } : {}) },
+  }));
   const mediaId = String(init?.data?.id ?? '');
-  if (!/^\d{1,25}$/.test(mediaId)) throw new XAdsApiError('X media upload: INIT returned no media id.', 502);
+  if (!/^\d{1,25}$/.test(mediaId)) throw new XMediaUploadError('X media upload: INIT returned no media id.', 502, 'init');
+  const initKey = /^\d+_\d{1,25}$/.test(String(init?.data?.media_key ?? '')) ? String(init.data.media_key) : undefined;
 
-  const segment = opts.segmentBytes ?? X_MEDIA_SEGMENT_BYTES;
-  for (let index = 0, offset = 0; offset < bytes.length; index += 1, offset += segment) {
-    const form = new FormData();
-    form.append('segment_index', String(index));
-    form.append('media', new Blob([bytes.subarray(offset, offset + segment)], { type: 'application/octet-stream' }));
-    await call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/${mediaId}/append`, { form });
-  }
+  await atStage('append', mediaId, initKey, async () => {
+    let index = 0;
+    for await (const segment of segments(source, opts.segmentBytes ?? X_MEDIA_SEGMENT_BYTES)) {
+      const form = new FormData();
+      form.append('segment_index', String(index));
+      form.append('media', new Blob([segment], { type: 'application/octet-stream' }));
+      await call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/${mediaId}/append`, { form });
+      index += 1;
+    }
+  });
 
-  const fin = await call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/${mediaId}/finalize`);
-  const mediaKey = String(fin?.data?.media_key ?? init?.data?.media_key ?? '');
-  if (!/^\d+_\d{1,25}$/.test(mediaKey)) throw new XAdsApiError('X media upload: FINALIZE returned no media_key.', 502);
+  const fin = await atStage('finalize', mediaId, initKey, () => call(opts, 'POST', `${X_MEDIA_UPLOAD_BASE}/${mediaId}/finalize`));
+  const mediaKey = String(fin?.data?.media_key ?? initKey ?? '');
+  if (!/^\d+_\d{1,25}$/.test(mediaKey)) throw new XMediaUploadError('X media upload: FINALIZE returned no media_key.', 502, 'finalize', mediaId);
   const state = stateOf(fin);
   if (!state || state === 'succeeded') return { mediaId, mediaKey, state: 'succeeded' };
   if (state === 'failed') return { mediaId, mediaKey, state: 'failed', error: String(fin?.data?.processing_info?.error?.message ?? 'X could not process this media.') };
-  return { mediaId, mediaKey, ...(await pollXMediaStatus(mediaId, opts, fin?.data?.processing_info?.check_after_secs)) };
+  return { mediaId, mediaKey, ...(await atStage('status', mediaId, mediaKey, () => pollXMediaStatus(mediaId, opts, fin?.data?.processing_info?.check_after_secs))) };
 }
