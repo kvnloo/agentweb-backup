@@ -121,10 +121,15 @@ describe('ENG-2747 Zoma toolkit tool annotations', () => {
     for (const t of tools) {
       if (CLOSED_WORLD_TOOLKIT_TOOLS.has(t.name)) expect([t.name, t.annotations.openWorldHint]).toEqual([t.name, false]);
     }
-    // Public data, a caller-supplied URL that is fetched, or third-party links: open world.
-    for (const n of ['ads_library_search', 'meta_ads_write', 'google_ads_write', 'zoma_status', 'zoma_measurement_report']) {
+    // Public data, a caller-supplied URL that is fetched, third-party links, or writes that can make ads
+    // live (OpenAI: "write tools that post to public platforms ... publish content"): open world.
+    for (const n of ['ads_library_search', 'meta_ads_write', 'google_ads_write', 'x_ads_write', 'linkedin_ads_write', 'zoma_status', 'zoma_measurement_report']) {
       expect([n, getToolkitToolAnnotations(n).openWorldHint]).toEqual([n, true]);
     }
+    // The measurement report saves an artifact to S3: not read-only (OpenAI: "persisting artifacts").
+    expect(getToolkitToolAnnotations('zoma_measurement_report')).toEqual(
+      expect.objectContaining({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }),
+    );
     // A tool nobody classified never claims a closed world.
     expect(getToolkitToolAnnotations('zoma_brand_new_write_tool').openWorldHint).toBe(true);
   });

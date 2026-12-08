@@ -101,6 +101,7 @@ function isV1Tool(name: string): name is MetaToolkitToolName {
 const ZOMA_DESCRIPTION_FIXES: ReadonlyArray<[RegExp, string]> = [
   // Zoma always runs against a connected ad account (the gateway refuses without one).
   [/\s*Works even without a Meta connected account \(falls back to legacy adAccount config\)\./g, ''],
+  [/\s*\(works even without a connected Meta account\)/g, ''],
   // Zoma returns the insights rows inline; Emma's S3 offload and its reader tools are not on this surface.
   [/\s*\(If the result set is very large it may be offloaded to an S3 key readable with read_tool_response\/search_tool_response\.\)/g, ''],
   // Zoma lists the connected ad accounts in zoma_status.

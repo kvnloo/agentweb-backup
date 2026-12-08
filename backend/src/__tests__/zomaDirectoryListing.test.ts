@@ -193,7 +193,7 @@ describe('descriptions name only advertised tools', () => {
 
   it('the Emma-only wording is gone from the Zoma copy', () => {
     const all = JSON.stringify(advertised());
-    for (const s of ['list_connected_accounts', 'list_meta_pages', 'read_tool_response', 'search_tool_response', 'legacy adAccount config']) {
+    for (const s of ['list_connected_accounts', 'list_meta_pages', 'read_tool_response', 'search_tool_response', 'legacy adAccount config', 'without a connected Meta account']) {
       expect([s, all.includes(s)]).toEqual([s, false]);
     }
   });

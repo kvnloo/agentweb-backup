@@ -125,7 +125,9 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
  * to a bounded private account, workspace, or catalog may use false, even when externally hosted."
  * Everything else keeps openWorldHint true, including tools that fetch a caller-supplied public URL
  * (meta_ads_write and google_ads_write creative/asset uploads), Ad Library search (public ads),
- * zoma_status (Stripe and connect links), and any tool nobody has classified.
+ * zoma_status (Stripe and connect links), and any tool nobody has classified. Writes that can make ads
+ * live (x_ads_write, linkedin_ads_write, like meta_ads_write) also stay true: OpenAI's review guide puts
+ * "write tools that post to public platforms ... publish content" in the open world.
  */
 export const CLOSED_WORLD_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   // Meta reads on the connected ad account
@@ -166,9 +168,7 @@ export const CLOSED_WORLD_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'google_ads_remove',
   'call_google_ads_reporting_api',
   'x_ads_read',
-  'x_ads_write',
   'linkedin_ads_read',
-  'linkedin_ads_write',
 ]);
 
 /** Tools that are not read-only but whose effect is narrower than the conservative default. */
