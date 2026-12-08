@@ -136,6 +136,116 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
   zoma_report_schedule_write: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 });
 
+/**
+ * Human-readable tool titles (MCP 2025-06-18 Tool.title, also sent as annotations.title). The Claude
+ * directory requires a title on every tool; ChatGPT shows it as the tool's name. At most 40 characters,
+ * Title Case, and never naming Claude, Anthropic, ChatGPT or MCP.
+ *
+ * Every tool the toolkit can advertise needs an entry, including the ones zomaUnavailableTools.ts hides
+ * today (they get their title back with them). The ENG-2747 annotation test fails on a missing entry.
+ */
+export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.freeze({
+  // Meta: campaigns, reporting, changes
+  list_meta_ads_campaigns: 'List Meta Ad Campaigns',
+  get_meta_ads_metrics: 'Get Meta Campaign Metrics',
+  call_meta_ads_insights_api: 'Run a Meta Ads Insights Report',
+  meta_ads_read: 'Read Meta Ads',
+  meta_ads_write: 'Change Meta Ads',
+  meta_ads_delete: 'Archive or Delete Meta Ads',
+  // Meta: datasets, pixels, conversions
+  ads_get_datasets: 'List Meta Pixels and Datasets',
+  ads_get_dataset_details: 'Get Meta Pixel Details',
+  ads_get_dataset_stats: 'Get Meta Pixel Event Stats',
+  ads_pixel_event_read: 'Read Meta Pixel Event Rules',
+  ads_get_customconversions: 'List Meta Custom Conversions',
+  // Meta: experiments, activity, diagnostics
+  ads_experiment_list_tests: 'List Meta Ad Experiments',
+  ads_experiment_abtest_get_test: 'Get a Meta A/B Test',
+  ads_experiment_lift_get_test: 'Get a Meta Lift Study',
+  ads_experiment_check_eligibility: 'Check Meta Experiment Eligibility',
+  ads_experiment_abtest_create_test: 'Create a Meta A/B Test',
+  ads_experiment_abtest_update_test: 'Update a Meta A/B Test',
+  ads_experiment_lift_create_test: 'Create a Meta Lift Study',
+  ads_get_help_article: 'Get a Meta Ads Help Article',
+  ads_account_get_activity_logs: 'Get Meta Ad Account Activity',
+  ads_get_errors: 'Explain a Meta Ads Error',
+  meta_account_health: 'Check Meta Ad Account Health',
+  meta_learning_phase: 'Check Meta Learning Phase',
+  ads_get_opportunity_score: 'Get Meta Opportunity Score',
+  // Meta: catalogs, feeds, event sources (hidden today, zomaUnavailableTools.ts)
+  meta_list_catalogs: 'List Meta Product Catalogs',
+  meta_list_products: 'List Meta Catalog Products',
+  meta_list_product_sets: 'List Meta Product Sets',
+  meta_list_product_feeds: 'List Meta Product Feeds',
+  meta_list_dpa_eligible_catalogs: 'List Catalogs Ready for Dynamic Ads',
+  meta_get_catalog_diagnostics: 'Get Meta Catalog Diagnostics',
+  meta_get_dynamic_ads_health: 'Check Meta Dynamic Ads Health',
+  meta_get_catalog_data_sources: 'Get Meta Catalog Data Sources',
+  meta_get_suggested_filter: 'Suggest a Product Set Filter',
+  meta_event_source_get: 'List Pixels Connected to a Catalog',
+  meta_event_source_get_catalogs: 'List Catalogs Connected to a Pixel',
+  meta_event_source_get_health: 'Check Meta Pixel Health',
+  meta_event_source_get_recommendations: 'Get Catalog Pixel Recommendations',
+  meta_event_source_connect: 'Connect a Pixel to a Catalog',
+  meta_event_source_disconnect: 'Disconnect a Pixel from a Catalog',
+  meta_feed_upload_get: 'Get Meta Feed Upload Status',
+  meta_feed_rule_get: 'List Meta Feed Rules',
+  meta_catalog_create: 'Create a Meta Catalog',
+  meta_catalog_update: 'Rename a Meta Catalog',
+  meta_product_create: 'Add a Meta Catalog Product',
+  meta_update_product: 'Update a Meta Catalog Product',
+  meta_delete_product: 'Delete a Meta Catalog Product',
+  meta_product_set_create: 'Create a Meta Product Set',
+  meta_product_set_update: 'Update a Meta Product Set',
+  meta_product_set_delete: 'Delete a Meta Product Set',
+  meta_product_feed_create: 'Create a Meta Product Feed',
+  meta_product_feed_update: 'Update a Meta Product Feed',
+  meta_product_feed_delete: 'Delete a Meta Product Feed',
+  meta_feed_upload_create: 'Refresh a Meta Product Feed',
+  meta_feed_rule_create: 'Create a Meta Feed Rule',
+  meta_feed_rule_delete: 'Delete a Meta Feed Rule',
+  // Meta: pages, Instagram, Ad Library, boosting
+  ads_get_ad_account_pages: 'List Ad Account Facebook Pages',
+  ads_get_pages_for_business: 'List Business Facebook Pages',
+  ads_get_user_pages: 'List Your Facebook Pages',
+  ads_get_ig_accounts: 'List Instagram Accounts',
+  ads_get_ig_media: 'List Instagram Posts',
+  ads_library_search: 'Search the Meta Ad Library',
+  ads_boost_ig_post: 'Boost an Instagram Post',
+  // Zoma account, uploads, audiences, reports
+  zoma_status: 'Zoma Setup Status',
+  zoma_usage: 'Zoma Usage',
+  zoma_prepare_upload: 'Prepare a File Upload',
+  zoma_audiences_read: 'Read Meta Audiences',
+  zoma_audiences_write: 'Change Meta Audiences',
+  zoma_audiences_delete: 'Delete a Meta Audience',
+  zoma_ads_report: 'Meta Ads Performance Report',
+  zoma_industry_benchmark: 'Compare to Industry Benchmarks',
+  zoma_measurement_report: 'Meta Ads Measurement Report',
+  zoma_report_schedule_read: 'Read Report Email Schedule',
+  zoma_report_schedule_write: 'Change Report Email Schedule',
+  // Google Ads
+  google_ads_read: 'Read Google Ads',
+  google_ads_write: 'Change Google Ads',
+  google_ads_remove: 'Remove Google Ads Keywords',
+  call_google_ads_reporting_api: 'Google Ads Performance Report',
+  // X Ads, LinkedIn Ads
+  x_ads_read: 'Read X Ads',
+  x_ads_write: 'Change X Ads',
+  linkedin_ads_read: 'Read LinkedIn Ads',
+  linkedin_ads_write: 'Change LinkedIn Ads',
+});
+
+/** The table's title for a tool, or undefined when it has none (own keys only). */
+export function getToolkitToolTitle(name: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(TOOLKIT_TOOL_TITLES, name) ? TOOLKIT_TOOL_TITLES[name] : undefined;
+}
+
+/** A title is never missing from tools/list: an unlisted tool gets one derived from its name (the test still fails). */
+function titleFor(name: string): string {
+  return getToolkitToolTitle(name) ?? name.split('_').filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
+}
+
 /** Annotations for one tool name. Always returns a fresh object; never throws. */
 export function getToolkitToolAnnotations(name: string): ToolkitToolAnnotations {
   if (Object.prototype.hasOwnProperty.call(EXPLICIT_ANNOTATIONS, name)) return { ...EXPLICIT_ANNOTATIONS[name] };
@@ -143,7 +253,15 @@ export function getToolkitToolAnnotations(name: string): ToolkitToolAnnotations 
   return { ...CONSERVATIVE_DEFAULT };
 }
 
-/** Attach annotations to every advertised tool definition (returns new objects). */
-export function annotateToolkitTools<T extends { name: string }>(defs: T[]): Array<T & { annotations: ToolkitToolAnnotations }> {
-  return defs.map((def) => ({ ...def, annotations: getToolkitToolAnnotations(def.name) }));
+/**
+ * Attach the title and annotations to every advertised tool definition (returns new objects). The title
+ * goes both on the tool (MCP 2025-06-18 Tool.title) and in annotations.title (older clients read it there).
+ */
+export function annotateToolkitTools<T extends { name: string }>(
+  defs: T[],
+): Array<T & { title: string; annotations: ToolkitToolAnnotations & { title: string } }> {
+  return defs.map((def) => {
+    const title = titleFor(def.name);
+    return { ...def, title, annotations: { title, ...getToolkitToolAnnotations(def.name) } };
+  });
 }
