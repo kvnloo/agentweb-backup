@@ -110,11 +110,14 @@ beforeEach(() => {
 const graphJson = (body: unknown, ok = true, status = 200) => ({ ok, status, json: async () => body });
 
 describe('ENG-3134 first connect: welcome -> one question -> Meta connect -> docs + next prompt', () => {
-  it('initialize tells the agent to open with the welcome and the one question', async () => {
+  // The welcome and the one question now come from zoma_status (below), not a scripted greeting in the
+  // server instructions (Claude / ChatGPT directory review). The display name carries no "MCP" (OpenAI §1.3).
+  it('initialize points the agent at zoma_status for setup, without a scripted greeting', async () => {
     const res = await rpc('initialize', { protocolVersion: '2025-06-18' }).expect(200);
-    expect(res.body.result.instructions.startsWith(WELCOME)).toBe(true);
-    expect(res.body.result.instructions).toContain('How familiar are you with ads?');
-    expect(res.body.result.serverInfo.title).toBe('ZomaMCP');
+    expect(res.body.result.instructions).not.toContain(WELCOME);
+    expect(res.body.result.instructions).toContain('zoma_status shows the connection and setup state');
+    expect(res.body.result.instructions).toContain('how familiar the user is with ads');
+    expect(res.body.result.serverInfo).toEqual({ name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' });
   });
 
   it('runs the whole journey on Zoma surfaces, never the Emma app', async () => {

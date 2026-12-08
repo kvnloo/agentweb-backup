@@ -386,6 +386,6 @@ describe('flag "true": both tools', () => {
     expect(served).toMatch(/safety limit \(USD accounts only for now\).*daily budget is at most \$50.*at most 2x.*lowering a budget is always allowed.*at most \$1,500/);
     expect(served).toContain('support@agentweb.pro');
     expect(served).not.toContain('zoma-linkedin');
-    expect(zomaMcpInstructions()).toContain('Meta (and LinkedIn)');
+    expect(zomaMcpInstructions()).toContain('Meta (Facebook and Instagram) and LinkedIn ads');
   });
 });

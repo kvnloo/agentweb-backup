@@ -87,7 +87,7 @@ describe('ZOMA_GOOGLE_ENABLED unset (default): Meta only', () => {
       'Ask the user which account to use, then retry with account_id set to it.',
     );
     expect(zomaMcpInstructions()).not.toMatch(GOOGLE);
-    expect(zomaMcpInstructions()).toContain("run the user's Meta ads safely");
+    expect(zomaMcpInstructions()).toContain("Zoma connects to the user's Meta (Facebook and Instagram) ads.");
     const served = zomaSkillDoc(doc);
     expect(served).not.toMatch(GOOGLE);
     expect(served).not.toContain('zoma-google');
@@ -128,7 +128,7 @@ describe('ZOMA_GOOGLE_ENABLED=true: the Google implementation is restored', () =
 
   it('error next step, MCP instructions, agent guide and usage lines include Google', () => {
     expect(zomaErrorNextStep('Multiple Google Ads accounts are connected; pass customer_id.')).toContain('customer_id (Google)');
-    expect(zomaMcpInstructions()).toContain('Meta (and Google)');
+    expect(zomaMcpInstructions()).toContain('Meta (Facebook and Instagram) and Google ads');
     const served = zomaSkillDoc(doc);
     expect(served).toContain('## Google Ads (when enabled for the account)');
     expect(served).toContain('Performance Max');
