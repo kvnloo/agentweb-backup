@@ -59,11 +59,16 @@ export async function buildMetaConnectUrl(userId: string, flow: MetaFlowType = '
   // Instagram Business Login uses its own app credentials; marketing/pages use the Facebook app.
   const creds = flow === 'instagram' ? await getInstagramCredentials() : await getMetaCredentials();
   const flowCfg = getMetaFlowConfig(flow);
+  // Zoma's own connect links (they carry the zoma state claim) ask for the catalog permissions where
+  // zomaCatalogAccess turns catalogs on; the portal's links never do.
+  const scopes = flow === 'marketing' && stateExtra.zoma !== undefined
+    ? await (await import('../mcp/zomaCatalogAccess')).metaMarketingScopesFor(userId, flowCfg.scopes)
+    : flowCfg.scopes;
   return buildOAuthUrl({
     authorizationUrl: flowCfg.authorizationUrl,
     clientId: flow === 'instagram' ? creds.instagramClientId : creds.clientId,
     redirectUri: flow === 'instagram' ? INTEGRATION_CONFIG.meta.instagramRedirectUri : INTEGRATION_CONFIG.meta.redirectUri,
-    scopes: flowCfg.scopes,
+    scopes,
     state: generateMetaOAuthState(userId, { ...stateExtra, flow }),
     // Meta does not re-prompt for declined permissions during an ordinary reconnect.
     // `rerequest` is the documented path that lets a customer approve previously
