@@ -104,6 +104,8 @@ export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: numb
 
 /** ENG-3134: what to say to the agent once a browser step is finished. */
 export const ZOMA_BACK_TO_AGENT = 'You can now go back to your agent and say: "Check my Zoma setup".';
+/** A finished step: the agent that sent the link is waiting on it (zoma_status wait=true) and carries on. */
+export const ZOMA_AGENT_CONTINUES = 'You can close this tab. Your agent carries on by itself. If it does not, go back and say: "Check my Zoma setup".';
 
 export interface ZomaDeviceFlowDeps {
   store: ZomaDeviceStore;
@@ -686,7 +688,7 @@ async function mcpMetaConnectedPage(userId: string, chainIat: number | undefined
       ...(link ? { retryUrl: link, retryLabel: 'Reconnect Meta' } : {}),
     };
   }
-  return { kind: 'page', status: 200, title: 'Meta connected', message: `Thank you. Your Meta ad account is connected to Zoma.\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
+  return { kind: 'page', status: 200, title: 'Meta connected', message: `Thank you. Your Meta ad account is connected to Zoma.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
 }
 
 /** ENG-3134: Meta callback for an MCP-connected user — finalized server-side for the signed state's user. */
@@ -821,7 +823,7 @@ export async function finishPayment(
   if (params.t === undefined && params.mcp !== undefined) {
     return params.canceled !== undefined
       ? { kind: 'page', status: 200, title: 'Payment method not added', message: `Nothing was saved or charged.\n\n${ZOMA_BACK_TO_AGENT}` }
-      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged.\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
+      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
   }
   const claims = deps.links.verify(params.t, 'continue');
   const raw = claims ? await deps.store.getDevice(claims.zoma) : null;
