@@ -50,9 +50,12 @@ const CONSERVATIVE_DEFAULT: ToolkitToolAnnotations = {
 
 /**
  * Tools verified read-only on 2026-11-12 (origin/main 5436fc962): the handler only issues reads.
+ * This set is also the Databricks read-only allowlist (zomaDatabricksReadOnly.ts): every tool in it
+ * leaves the ad account unchanged. EXPLICIT_ANNOTATIONS can still refine a member's hints.
  * Judgment calls:
  *  - call_meta_ads_insights_api creates Meta's transient async report run to fetch rows; it
- *    changes no ad, budget or status.
+ *    changes no ad, budget or status, so Databricks may call it. Its hints say readOnlyHint false
+ *    (EXPLICIT_ANNOTATIONS) because it starts a job on Meta.
  *  - call_google_ads_reporting_api is documented read-only in googleToolkitManifest.ts.
  */
 export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
@@ -116,8 +119,63 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'linkedin_ads_read',
 ]);
 
+/**
+ * openWorldHint false: tools confined to the user's own connected ad accounts (and the platform's own
+ * bounded catalogs, such as Meta targeting search or Google location search). OpenAI: "A tool confined
+ * to a bounded private account, workspace, or catalog may use false, even when externally hosted."
+ * Everything else keeps openWorldHint true, including tools that fetch a caller-supplied public URL
+ * (meta_ads_write and google_ads_write creative/asset uploads), Ad Library search (public ads),
+ * zoma_status (Stripe and connect links), and any tool nobody has classified.
+ */
+export const CLOSED_WORLD_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
+  // Meta reads on the connected ad account
+  'list_meta_ads_campaigns',
+  'get_meta_ads_metrics',
+  'meta_ads_read',
+  'zoma_audiences_read',
+  'ads_get_datasets',
+  'ads_get_dataset_details',
+  'ads_get_dataset_stats',
+  'ads_pixel_event_read',
+  'ads_get_customconversions',
+  'ads_experiment_list_tests',
+  'ads_experiment_abtest_get_test',
+  'ads_experiment_lift_get_test',
+  'ads_experiment_check_eligibility',
+  'ads_account_get_activity_logs',
+  'meta_account_health',
+  'meta_learning_phase',
+  'ads_get_opportunity_score',
+  'meta_event_source_get_health',
+  'ads_get_ad_account_pages',
+  'ads_get_user_pages',
+  'ads_get_ig_accounts',
+  'ads_get_ig_media',
+  'zoma_ads_report',
+  'zoma_industry_benchmark',
+  // Meta writes on the connected ad account (no caller-supplied URL is fetched)
+  'meta_ads_delete',
+  'zoma_audiences_write',
+  'zoma_audiences_delete',
+  'ads_experiment_abtest_create_test',
+  'ads_experiment_abtest_update_test',
+  'ads_experiment_lift_create_test',
+  'ads_boost_ig_post',
+  // Google, X, LinkedIn on the connected ad account
+  'google_ads_read',
+  'google_ads_remove',
+  'call_google_ads_reporting_api',
+  'x_ads_read',
+  'x_ads_write',
+  'linkedin_ads_read',
+  'linkedin_ads_write',
+]);
+
 /** Tools that are not read-only but whose effect is narrower than the conservative default. */
 const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = Object.freeze({
+  // Starts an async insights report run on Meta (POST /<node>/insights → report_run_id, adsApis.ts),
+  // then polls it. OpenAI: starting a stateful job is not read-only. It changes no ad, budget or status.
+  call_meta_ads_insights_api: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   // Explains an error code from a static table; makes no Meta call.
   ads_get_help_article: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   ads_get_errors: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -127,8 +185,9 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
   zoma_status: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   // Mints a one-time presigned upload URL under the caller's own prefix.
   zoma_prepare_upload: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  // ENG-3155: reads Meta insights and CRM data; its only write is the hosted copy of the report itself.
-  zoma_measurement_report: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  // ENG-3155: reads Meta insights and CRM data; its only write is the hosted copy of the report itself
+  // (an S3 upload), which is persisting an artifact, so not read-only. The hosted link is public.
+  zoma_measurement_report: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   // ENG-3155: changes only Zoma's own report-email schedule, never the ads.
   zoma_report_schedule: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   // ENG-3219: GET only (refused otherwise, assertReportScheduleToolCall); reads Zoma's own schedule table.
@@ -249,8 +308,8 @@ function titleFor(name: string): string {
 /** Annotations for one tool name. Always returns a fresh object; never throws. */
 export function getToolkitToolAnnotations(name: string): ToolkitToolAnnotations {
   if (Object.prototype.hasOwnProperty.call(EXPLICIT_ANNOTATIONS, name)) return { ...EXPLICIT_ANNOTATIONS[name] };
-  if (READ_ONLY_TOOLKIT_TOOLS.has(name)) return { ...READ_ONLY };
-  return { ...CONSERVATIVE_DEFAULT };
+  const base = READ_ONLY_TOOLKIT_TOOLS.has(name) ? READ_ONLY : CONSERVATIVE_DEFAULT;
+  return { ...base, openWorldHint: !CLOSED_WORLD_TOOLKIT_TOOLS.has(name) };
 }
 
 /**
