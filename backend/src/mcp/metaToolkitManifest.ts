@@ -94,8 +94,34 @@ function isV1Tool(name: string): name is MetaToolkitToolName {
   return (META_TOOLKIT_V1_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/**
+ * Emma's shared descriptions name tools and fallbacks that only exist in Emma. The Zoma copy says what
+ * Zoma offers instead (or drops the sentence); Emma's own definitions are unchanged.
+ */
+const ZOMA_DESCRIPTION_FIXES: ReadonlyArray<[RegExp, string]> = [
+  // Zoma always runs against a connected ad account (the gateway refuses without one).
+  [/\s*Works even without a Meta connected account \(falls back to legacy adAccount config\)\./g, ''],
+  // Zoma returns the insights rows inline; Emma's S3 offload and its reader tools are not on this surface.
+  [/\s*\(If the result set is very large it may be offloaded to an S3 key readable with read_tool_response\/search_tool_response\.\)/g, ''],
+  // Zoma lists the connected ad accounts in zoma_status.
+  [/list_connected_accounts\(platform='meta'\)/g, 'zoma_status'],
+  [/\blist_connected_accounts\b/g, 'zoma_status'],
+  [/from list_meta_pages or PAGE LIST/g, 'from PAGE LIST'],
+];
+
+function applyZomaDescriptionFixes(node: any): void {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.description === 'string') {
+    for (const [pattern, replacement] of ZOMA_DESCRIPTION_FIXES) node.description = node.description.replace(pattern, replacement);
+  }
+  for (const prop of Object.values(node.properties ?? {})) applyZomaDescriptionFixes(prop);
+  if (node.items) applyZomaDescriptionFixes(node.items);
+}
+
 function narrowDefinition(definition: any): any {
   const def = JSON.parse(JSON.stringify(definition));
+  applyZomaDescriptionFixes(def);
+  applyZomaDescriptionFixes(def.inputSchema);
   // ENG-2747: client_id is removed below, so no shared Emma text may advertise it either, at the
   // tool or the parameter level (the toolkit list is public: docs, skill.md, anonymous tools/list).
   const stripClientId = (holder: any) => {
