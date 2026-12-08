@@ -75,12 +75,10 @@ export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
   if ((grantedScopes ?? []).includes('memory:org') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_memories');
   }
-  // Publishing a landing page change needs the page and the staged files. Offered only to a key that can call them, as above.
-  if ((grantedScopes ?? []).includes('content:publish')) {
-    if ((grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
-      for (const name of ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file']) listed.add(name);
-    }
-    if ((grantedScopes ?? []).includes('tools:execute')) listed.add('update_landing_page_files');
+  // Publishing a landing page change needs the page and the staged files. None of these is registered read-only, so only a key
+  // with tools:execute can call them.
+  if ((grantedScopes ?? []).includes('content:publish') && (grantedScopes ?? []).includes('tools:execute')) {
+    for (const name of ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files']) listed.add(name);
   }
   // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
   if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
