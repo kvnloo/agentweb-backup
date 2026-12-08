@@ -107,16 +107,26 @@ describe('which callLLM calls may use a customer key (ENG-2108)', () => {
     // that re-asks once over the same history when a time-limited turn ended with tool calls and no
     // text (#4339). The wrap-up is part of the same turn, so it is funded the same way.
     expect(optIns).toHaveLength(2);
-    const loopFeature = "meteringFeature('agent_task'";
-    for (const optIn of optIns) {
-      // Same options object as the loop's metering feature, so neither can drift to a helper.
-      const loopCall = source.lastIndexOf(loopFeature, optIn.index!);
-      expect(loopCall).toBeGreaterThan(-1);
-      expect(optIn.index! - loopCall).toBeLessThan(1500);
+    // The text from the enclosing `this.callLLM(` up to the opt-in, or null if that call already closed
+    // (the opt-in then belongs to something else, however near it is).
+    const enclosingCall = (index: number) => {
+      const text = source.slice(source.lastIndexOf('this.callLLM(', index), index)
+        .replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+      let depth = 0;
+      for (const char of text) {
+        if (char === '(') depth += 1;
+        if (char === ')' && (depth -= 1) === 0) return null;
+      }
+      return text;
+    };
+    const [loop, wrapUp] = optIns.map((optIn) => enclosingCall(optIn.index!));
+    expect(loop).toMatch(/^this\.callLLM\(llmModel, trimmedMessages, \{/);
+    expect(wrapUp).toMatch(/^this\.callLLM\(llmModel, plainMessages, \{/);
+    expect(source).toContain('const plainMessages = toPlainSynthesisMessages(trimmedMessages);');
+    // Both carry the user and the loop's metering feature: without a userId a customer-key turn
+    // would be paid by AgentWeb.
+    for (const call of [loop, wrapUp]) {
+      expect(call).toContain("usageContext: { userId, billingUserId, sessionId, feature: meteringFeature('agent_task'");
     }
-    // The second opt-in is the wrap-up call and nothing else.
-    const wrapUp = source.lastIndexOf('toPlainSynthesisMessages(', optIns[1].index!);
-    expect(wrapUp).toBeGreaterThan(optIns[0].index!);
-    expect(optIns[1].index! - wrapUp).toBeLessThan(2500);
   });
 });
