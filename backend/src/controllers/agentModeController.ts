@@ -13,6 +13,7 @@ import { Request, Response } from 'express';
 import { AuthenticatedRequest, getUserFromToken, isRealAdmin } from '../middleware/auth';
 import { isSessionOwnerRequest } from '../services/shareViewerIdentity';
 import { agentModeService, AgentModeService, normalizeWorkPlanTitleForMatch, ADMIN_SKILL_TOOL_NAMES, ADMIN_SKILL_VIRTUAL_ID } from '../services/agentModeService';
+import { isScheduledRunDelivered } from '../utils/scheduledRunDelivered';
 import { filterMessagesForClient as filterMessagesForClientPure } from '../utils/adminOnlyMessageFilter';
 import {
   buildConversableShareSession,
@@ -8579,7 +8580,8 @@ export async function runScheduledChat(
     // ENG-635: a run that met its requirements but still deferred to an absent human
     // (deferredUnresolved) produced no real deliverable — record it as a failure so it
     // is surfaced (auto-issue + oncall) instead of scored as a clean run.
-    const runDelivered = result.success && !result.deferredUnresolved && !linkedInInviteSendRequirementMissed;
+    // ENG-3254: a step-capped run with no misses also counts as delivered.
+    const runDelivered = isScheduledRunDelivered(result, { linkedInInviteSendRequirementMissed });
 
     // ENG-1131: read off this run's tool ledger before it is trimmed for storage.
     const blockedBy = detectRunBlockedReason(result.toolCalls);

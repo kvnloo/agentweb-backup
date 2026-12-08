@@ -20,6 +20,7 @@ import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabl
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
+import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
@@ -66,7 +67,7 @@ export function metaToolkitFailureMessage(error: unknown): string {
  * ENG-2823: Meta tools + Zoma tools, plus the Google Ads provider's tools while it is enabled.
  * The Google manifest is loaded lazily so the Meta-only path never imports it.
  */
-export function toolkitManifest(measurementReports: boolean) {
+export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone()) {
   // ENG-2747: every advertised tool carries MCP annotations (deny-by-default; see toolkitToolAnnotations.ts).
   const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports })];
   if (googleToolkitEnabled()) {
@@ -86,8 +87,9 @@ export function toolkitManifest(measurementReports: boolean) {
     const { getLinkedInAdsToolkitManifest } = require('../mcp/linkedInAdsToolkitManifest') as typeof import('../mcp/linkedInAdsToolkitManifest');
     tools.push(...getLinkedInAdsToolkitManifest());
   }
-  // ENG-3226: tools that cannot work for any customer today are listed to no client.
-  return annotateToolkitTools(withoutUnavailableTools(tools));
+  // ENG-3226: tools that cannot work for any customer today are listed to no client; the catalog tools
+  // only where catalogs are on (zomaCatalogAccess.ts).
+  return annotateToolkitTools(withoutUnavailableTools(tools, metaCatalogs));
 }
 
 /**
@@ -95,7 +97,8 @@ export function toolkitManifest(measurementReports: boolean) {
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean }) {
-  const tools = toolkitManifest(await measurementReportsEnabledForUserId(caller.userId));
+  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
+  const tools = toolkitManifest(reports, catalogs);
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
 
