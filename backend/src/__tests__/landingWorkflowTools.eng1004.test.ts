@@ -130,6 +130,14 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
     expect(body).toMatchObject({ published: false, preview_url: 'https://preview-abc.vercel.app', build_status: 'ready' });
   });
 
+  it('asks for the preview of the commit it is given', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ buildStatus: 'building' });
+
+    await tool('emma_edit_landing_page').execute({ page_id: 'page-9', commit_sha: 'a'.repeat(40) }, CALLER);
+
+    expect(paths()).toEqual([`${PREVIEW}&commitSha=${'a'.repeat(40)}`]);
+  });
+
   it('says why when there is no preview to look at', async () => {
     mockMcpFetch.mockResolvedValueOnce({ buildStatus: 'error', buildError: 'type error in page.tsx' });
 

@@ -235,8 +235,13 @@ describe('limits', () => {
     expect(() => admit('acc', { page_id: 'p', branch: 'b' })).not.toThrow();
   });
 
-  describe.each(['publish_landing_page_changes', 'enable_session_tracking', 'delete_landing_page'])('%s, which writes nothing twice', (tool) => {
-    const start = () => admit('acc', { page_id: 'p' }, {}, tool);
+  describe.each([
+    ['publish_landing_page_changes', { page_id: 'p' }],
+    ['emma_edit_landing_page', { page_id: 'p', publish: true }],
+    ['enable_session_tracking', { page_id: 'p' }],
+    ['delete_landing_page', { page_id: 'p' }],
+  ])('%s, which writes nothing twice', (tool, args) => {
+    const start = () => admit('acc', args, {}, tool);
     const finish = (work: () => Promise<unknown>) => async (admitted: ReturnType<typeof start>) => {
       await admitted.run(async () => {
         await admitted.context.assertPublishStillAuthorized();
