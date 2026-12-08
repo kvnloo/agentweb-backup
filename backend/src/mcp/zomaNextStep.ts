@@ -59,6 +59,14 @@ const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
 
+/**
+ * After a write refused for want of a Zoma plan, worded for a Claude / ChatGPT directory caller
+ * (zomaBilling.ts DIRECTORY_PLAN_NEEDED_MESSAGE): the plan is handled outside the chat, so nothing here fixes it.
+ */
+const DIRECTORY_PLAN_NEEDED = /needs an active Zoma plan/i;
+const DIRECTORY_PLAN_NEXT =
+  'This change needs an active Zoma plan, which is managed outside this chat. Do not retry it until the user says the plan is active.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
@@ -89,6 +97,7 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
   if (/LinkedIn Ads account needs to be reconnected|connection has expired or was revoked/i.test(message)) {
     return 'Tell the user their LinkedIn Ads connection needs to be reconnected; call zoma_status to see the state of the connection.';
   }
+  if (DIRECTORY_PLAN_NEEDED.test(message)) return DIRECTORY_PLAN_NEXT;
   if (/preview_token|PREVIEW/i.test(message)) {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }

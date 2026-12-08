@@ -161,7 +161,7 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3130: one Stripe meter event per successful call; defaults to reportZomaBillableCall (no-op while billing is off). */
   reportBillableCall?: (userId: string, identifier: string) => Promise<unknown>;
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
-  assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string }) => Promise<void>;
+  assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string; directoryClient?: ZomaDirectoryClient }) => Promise<void>;
   /** ENG-3127: last-30-day spend of a connected Meta ad account; defaults to a Graph insights read. */
   accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
@@ -534,7 +534,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // user never approves a launch that cannot run). Reads, drafts and paused creates never reach it.
   const assertPublishAllowed = async (platform: 'meta' | 'google_ads' | 'x_ads' | 'linkedin_ads') => {
     try {
-      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, { platform, toolName });
+      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, {
+        platform,
+        toolName,
+        // Claude / ChatGPT directory callers get the refusal without a price or checkout link.
+        ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
+      });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
@@ -602,6 +607,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
         ...(caller.databricksOrigin ? { readOnly: true } : {}),
+        // Claude / ChatGPT directory callers get plan and usage text without prices or checkout links.
+        ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
       });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);

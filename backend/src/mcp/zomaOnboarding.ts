@@ -37,8 +37,8 @@ import {
   ZOMA_ADS_EXPERIENCE_VALUES, ZOMA_META_LOGIN_NOTE, ZOMA_NOT_INTERESTED_MESSAGE, type ZomaAdsExperience,
 } from './zomaAdsExperience';
 import {
-  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary,
-  type ZomaBillingUsage, type ZomaPlanSummary,
+  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary, ZOMA_SITE_URL, zomaBillingUsageFor,
+  type ZomaBillingAudience, type ZomaBillingUsage, type ZomaPlanSummary,
 } from './zomaBilling';
 
 import { ZomaNotReadyError } from './zomaErrors';
@@ -201,8 +201,8 @@ export interface ZomaOnboardingDeps {
   getUsage: (userId: string, range: { start: string; end: string }) => Promise<McpUserUsage>;
   /** ENG-3128: persist the ads-experience answer on the user row. */
   saveAdsExperience?: (userId: string, answer: ZomaAdsExperience) => Promise<void>;
-  /** ENG-3131 plan section of zoma_status; undefined while billing is off. */
-  getPlan?: (userId: string) => Promise<ZomaPlanSummary | undefined>;
+  /** ENG-3131 plan section of zoma_status; undefined while billing is off. A directory caller gets no checkout link. */
+  getPlan?: (userId: string, audience?: ZomaBillingAudience) => Promise<ZomaPlanSummary | undefined>;
   /** ENG-3130 included/used/overage block of zoma_usage; undefined while billing is off. */
   getBillingUsage?: (userId: string) => Promise<ZomaBillingUsage | undefined>;
 }
@@ -220,7 +220,7 @@ const defaultDeps: ZomaOnboardingDeps = {
   now: () => Date.now(),
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   saveAdsExperience: (userId, answer) => defaultAdsExperienceStore.save(userId, answer, new Date().toISOString()),
-  getPlan: (userId) => getZomaPlanSummary(userId),
+  getPlan: (userId, audience) => getZomaPlanSummary(userId, undefined, audience),
   getBillingUsage: (userId) => getZomaBillingUsage(userId),
 };
 
@@ -424,9 +424,11 @@ export async function createZomaPaymentSetupLink(
 export async function getZomaReadiness(
   userId: string,
   deps: ZomaOnboardingDeps = defaultDeps,
-  opts: { mintLinks?: boolean; readOnly?: boolean } = {},
+  opts: { mintLinks?: boolean; readOnly?: boolean } & ZomaBillingAudience = {},
 ): Promise<ZomaReadiness> {
   const readOnly = opts.readOnly === true;
+  // A Claude / ChatGPT directory caller is never sent a Stripe link (zomaBilling.ts ZomaBillingAudience).
+  const audience: ZomaBillingAudience = opts.directoryClient ? { directoryClient: opts.directoryClient } : {};
   const user = await deps.getUser(userId);
   if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const adsExperience = parseZomaAdsExperience(user.zomaAdsExperience);
@@ -436,7 +438,7 @@ export async function getZomaReadiness(
   const payment: ZomaReadiness['payment'] = zomaPaymentMethodRequired() ? { ready: false } : { ready: false, required: false };
   try {
     payment.ready = await hasPaymentMethod(user, userId, deps);
-    if (!payment.ready && mintLinks && !readOnly) payment.link = await paymentSetupLink(user, userId, deps);
+    if (!payment.ready && mintLinks && !readOnly && !audience.directoryClient) payment.link = await paymentSetupLink(user, userId, deps);
   } catch (error) {
     // Fail closed: an unreadable payment state never enables writes.
     payment.ready = false;
@@ -549,11 +551,11 @@ export async function getZomaReadiness(
     readiness.linkedin_ads = li;
   }
   if (mintLinks && deps.getPlan && !readOnly) {
-    const plan = await deps.getPlan(userId);
+    const plan = await deps.getPlan(userId, audience);
     if (plan) readiness.plan = plan;
   }
   // A read-only caller never needs a payment method: reads work without one.
-  readiness.next_step = nextStep(adsExperience, readOnly ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads)
+  readiness.next_step = nextStep(adsExperience, readOnly ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
     ?? (blocker ? formatMetaPageBlocker(blocker) : null)
     ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested'
       ? metaReconnectForChangesText(meta.link, meta.reconnect_account_ids, meta.accounts.length)
@@ -606,6 +608,7 @@ function nextStep(
   googleAds: ZomaReadiness['google_ads'],
   xAds?: ZomaReadiness['x_ads'],
   linkedInAds?: ZomaReadiness['linkedin_ads'],
+  audience: ZomaBillingAudience = {},
 ): string | null {
   if (adsExperience === null) return adsExperienceQuestionText('zoma_status { "ads_experience": "<value>" }');
   if (adsExperience === 'not_interested') return ZOMA_NOT_INTERESTED_MESSAGE;
@@ -639,6 +642,10 @@ function nextStep(
   }
   if (!payment.ready) {
     if (payment.error) return payment.error;
+    if (audience.directoryClient) {
+      // No Stripe link for a directory caller (zomaBilling.ts ZomaBillingAudience).
+      return `Changes to ads need a payment method on your Zoma account; reads work without one. Payment details are handled outside this chat (${ZOMA_SITE_URL}).`;
+    }
     return [
       `Add a payment method → ${payment.link}`,
       'Reads work without one; Zoma needs a payment method on file before it changes anything in an ad account. Nothing is charged by adding it.',
@@ -659,7 +666,7 @@ function linkedInAdsStatusNote(li: NonNullable<ZomaReadiness['linkedin_ads']>): 
   return 'Reading and reporting work. Creating or editing only works on ad accounts LinkedIn has enabled for the app; for any other it says so and changes nothing.';
 }
 
-export function formatZomaStatus(r: ZomaReadiness): string {
+export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience = {}): string {
   // ENG-3134: first contact is the welcome and one question — no checklist yet. A friend gets
   // exactly the thank-you, nothing else.
   if (r.ads_experience === null && r.next_step) return r.next_step;
@@ -706,7 +713,7 @@ export function formatZomaStatus(r: ZomaReadiness): string {
         ...(r.linkedin_ads.ready ? [`      ${r.read_only ? 'Reading and reporting work.' : linkedInAdsStatusNote(r.linkedin_ads)}`] : []),
       ]
       : []),
-    ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig())] : []),
+    ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig(), audience)] : []),
     ...(r.read_only ? ['', ZOMA_READ_ONLY_STATUS_NOTE] : []),
     '',
     r.next_step ?? zomaAllSetText(
@@ -727,14 +734,19 @@ export function currentUsageMonth(now: number): { start: string; end: string } {
   };
 }
 
-export function formatZomaUsage(u: McpUserUsage, billing?: ZomaBillingUsage, google: boolean = googleToolkitEnabled()): string {
+export function formatZomaUsage(
+  u: McpUserUsage,
+  billing?: ZomaBillingUsage,
+  google: boolean = googleToolkitEnabled(),
+  audience: ZomaBillingAudience = {},
+): string {
   const lines = [
     `Zoma usage ${u.start.slice(0, 7)} (UTC month):`,
     `  Tool calls: ${u.toolCalls}`,
     `  Writes sent to Meta: ${u.writes.total} (confirmed ${u.writes.confirmed}, mismatch ${u.writes.mismatch}, unconfirmed ${u.writes.unconfirmed})`,
     // Google writes are listed (and labelled) only while ZOMA_GOOGLE_ENABLED is on.
     ...u.recentWrites.filter((w) => (google || w.platform !== 'google_ads') && (xAdsToolkitEnabled() || w.platform !== 'x_ads') && (linkedInAdsToolkitEnabled() || w.platform !== 'linkedin_ads')).map((w) => `  • ${w.ts.slice(0, 16).replace('T', ' ')}  ${w.platform === 'google_ads' ? '[Google Ads] ' : w.platform === 'x_ads' ? '[X Ads] ' : w.platform === 'linkedin_ads' ? '[LinkedIn Ads] ' : ''}${w.action ?? ''} ${w.entityType ?? ''}${w.objectId ? ` ${w.objectId}` : ''} → ${w.verification ?? 'unknown'}`),
-    ...(billing ? formatZomaBillingUsage(billing) : ['Billing is not enabled yet; usage is only recorded.']),
+    ...(billing ? formatZomaBillingUsage(billing, audience) : ['Billing is not enabled yet; usage is only recorded.']),
   ];
   return lines.join('\n');
 }
@@ -747,9 +759,10 @@ export const ZOMA_READ_ONLY_STATUS_NOTE =
 export async function runZomaTool(
   name: ZomaToolName,
   args: unknown,
-  context: { userId: string; readOnly?: boolean },
+  context: { userId: string; readOnly?: boolean } & ZomaBillingAudience,
   deps: ZomaOnboardingDeps = defaultDeps,
 ) {
+  const audience: ZomaBillingAudience = context.directoryClient ? { directoryClient: context.directoryClient } : {};
   if (name === 'zoma_status') {
     // ENG-3128: an agent that asked "How familiar are you with ads?" in chat records the answer here.
     const raw = (args as { ads_experience?: unknown } | null | undefined)?.ads_experience;
@@ -758,17 +771,21 @@ export async function runZomaTool(
       if (!answer) throw new ZomaNotReadyError(`ads_experience must be one of: ${ZOMA_ADS_EXPERIENCE_VALUES.join(', ')}.`);
       await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
     }
-    const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
+    const readiness = await getZomaReadiness(context.userId, deps, { ...(context.readOnly ? { readOnly: true } : {}), ...audience });
     // ENG-3134: a friend's whole answer is the thank-you — no checklist, links or setup state.
     if (readiness.ads_experience === 'not_interested') {
       return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null };
     }
-    return { summary: formatZomaStatus(readiness), ...readiness };
+    return { summary: formatZomaStatus(readiness, audience), ...readiness };
   }
   if (name === 'zoma_usage') {
     const usage = await deps.getUsage(context.userId, currentUsageMonth(deps.now()));
     const billing = deps.getBillingUsage ? await deps.getBillingUsage(context.userId) : undefined;
-    return { summary: formatZomaUsage(usage, billing), ...usage, ...(billing ? { billing } : {}) };
+    return {
+      summary: formatZomaUsage(usage, billing, googleToolkitEnabled(), audience),
+      ...usage,
+      ...(billing ? { billing: zomaBillingUsageFor(billing, audience) } : {}),
+    };
   }
   throw new ZomaNotReadyError(`Unknown Zoma tool ${name}.`);
 }
