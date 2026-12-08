@@ -631,8 +631,9 @@ router.put('/:id/executions/:executionId/interactions/:interactionId', respondTo
 // Upload file directly to latest execution
 router.post('/:id/upload-file', upload.single('file'), uploadFileToExecution);
 
-// Create revision execution
-router.post('/:id/executions/revision', authenticateToken, requireUsageAdmission, createRevisionExecution);
+// Create revision execution. Not usage-gated: the agent engine posts here after a run to reformat its report for email, with a
+// token the backend cannot tell from the owner's own, and refusing it would mail subscribers the unformatted report.
+router.post('/:id/executions/revision', authenticateToken, createRevisionExecution);
 
 // Update existing report
 router.post('/executions/update-report', authenticateToken, updateReport);
