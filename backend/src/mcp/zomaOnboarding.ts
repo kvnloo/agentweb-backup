@@ -911,7 +911,9 @@ export async function runZomaTool(
     const wantsWait = rawWait === true || rawWait === 'true';
     const rawStep = (args as { waiting_for?: unknown } | null | undefined)?.waiting_for;
     const accountArg = (args as { account_id?: unknown } | null | undefined)?.account_id;
-    const rawAccount = typeof accountArg === 'string' || typeof accountArg === 'number' ? String(accountArg).replace(/^act_/, '') : '';
+    // A number above 2^53 was already rounded when the request was parsed: its digits name another account.
+    const rawAccount = typeof accountArg === 'string' ? accountArg.trim().replace(/^act_/, '')
+      : typeof accountArg === 'number' && Number.isSafeInteger(accountArg) && accountArg > 0 ? String(accountArg) : '';
     const metaSide = (ZOMA_META_SIDE_STEPS as readonly unknown[]).includes(rawStep) && /^\d+$/.test(rawAccount)
       ? { step: rawStep as ZomaMetaSideStep, accountId: rawAccount }
       : undefined;
@@ -951,11 +953,14 @@ export async function runZomaTool(
       const note = skippedWait
         ? 'Answer recorded, so no wait this time: give the user the link below first.\n\n'
         : metaReadFailed
-          ? `Could not read ad account act_${metaSide!.accountId} from Meta, so there is nothing to wait on. Check that account_id is one of the connected ad accounts below, then retry the action; if Meta refuses again, give the user the step from that refusal. Current setup state: ${setupState}.\n\n`
+          ? (readiness.meta.accounts.some((a) => a.account_id === metaSide!.accountId)
+            ? `Meta did not answer a read of ad account act_${metaSide!.accountId} (it is connected), so there is nothing to wait on. Retry the action; if Meta refuses again, give the user the step from that refusal. Current setup state: ${setupState}.\n\n`
+            : `Could not read ad account act_${metaSide!.accountId} from Meta, and it is not one of the connected ad accounts below, so there is nothing to wait on. Retry the action with a connected account_id; if Meta refuses again, give the user the step from that refusal. Current setup state: ${setupState}.\n\n`)
           : needsSince
           ? `Current setup state below (setup_state ${setupState}). To wait for the user, call zoma_status with wait=true and since=${setupState}.\n\n`
           : '';
-      return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState };
+      // A wait that could not start is an idle wait (waited.changed false): the gateway does not meter it.
+      return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState, ...(metaReadFailed ? { waited: { changed: false, seconds: 0 } } : {}) };
     }
     const lead = waiting?.already
       ? (metaSide!.step === 'meta_payment_method'

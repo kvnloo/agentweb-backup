@@ -200,10 +200,32 @@ describe("4. steps finished on Meta's side", () => {
     const readMetaAccount = jest.fn().mockRejectedValueOnce(new Error('graph down')).mockResolvedValue({ funding_source: '123' });
     const d = deps({ readMetaAccount });
     const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: '111' }, { userId: 'u1' }, d);
-    expect(r.waited).toBeUndefined();
-    expect(r.summary).toMatch(/^Could not read ad account act_111 from Meta/);
+    // An idle wait for metering (Opslane P2): a wait that could not start is not counted as a tool call.
+    expect(r.waited).toEqual({ changed: false, seconds: 0 });
+    // The account is connected, so the agent is not told its account_id is wrong (Opslane P2).
+    expect(r.summary).toMatch(/^Meta did not answer a read of ad account act_111 \(it is connected\)/);
+    expect(r.summary).not.toMatch(/connected account_id/);
     expect((d as any).sleep).not.toHaveBeenCalled();
     expect(readMetaAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failed Meta read of an account that is not connected says so, and asks for a connected account_id', async () => {
+    const readMetaAccount = jest.fn().mockRejectedValue(new Error('no access'));
+    const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: '999' }, { userId: 'u1' }, deps({ readMetaAccount }));
+    expect(r.waited).toEqual({ changed: false, seconds: 0 });
+    expect(r.summary).toMatch(/^Could not read ad account act_999 from Meta, and it is not one of the connected ad accounts/);
+  });
+
+  it('a numeric account_id is used only while it is a safe integer: a rounded one never names another account (Opslane P2)', async () => {
+    const readSafe = jest.fn().mockResolvedValue({ funding_source: '123' });
+    const ok: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: 111 }, { userId: 'u1' }, deps({ readMetaAccount: readSafe }));
+    expect(readSafe).toHaveBeenCalledWith('u1', '111', expect.any(String));
+    expect(ok.summary).toMatch(/act_111/);
+    const readBig = jest.fn().mockResolvedValue({ funding_source: '123' });
+    // eslint-disable-next-line @typescript-eslint/no-loss-of-precision
+    const big: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: 120000000000000001 }, { userId: 'u1' }, deps({ readMetaAccount: readBig }));
+    expect(readBig).not.toHaveBeenCalled();
+    expect(big.summary).not.toMatch(/act_12000000000000/);
   });
 
   it('with since, a failed first Meta read is not watched, so it cannot fake a change', async () => {
