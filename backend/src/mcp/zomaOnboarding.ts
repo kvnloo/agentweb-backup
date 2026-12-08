@@ -847,8 +847,13 @@ export async function runZomaTool(
       if (newAnswer) await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
     }
     // A new answer is what produces the first setup link, which the user has not seen yet: nothing to wait for.
-    const waiting = wantsWait && !newAnswer ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since) : undefined;
+    // Without since there is no state to compare against: a step the user finished before this call would become
+    // the starting point and be missed, so answer with the current status at once and ask for since next time.
+    const waiting = wantsWait && !newAnswer && since !== undefined
+      ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since)
+      : undefined;
     const skippedWait = wantsWait && newAnswer;
+    const needsSince = wantsWait && !newAnswer && since === undefined;
     const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
     const setupState = setupStateToken(setupSignature(readiness));
     // A change between the last poll and this final read still counts.
@@ -859,7 +864,11 @@ export async function runZomaTool(
     }
     const summary = formatZomaStatus(readiness);
     if (!waited) {
-      const note = skippedWait ? 'Answer recorded, so no wait this time: give the user the link below first.\n\n' : '';
+      const note = skippedWait
+        ? 'Answer recorded, so no wait this time: give the user the link below first.\n\n'
+        : needsSince
+          ? `Current setup state below (setup_state ${setupState}). To wait for the user, call zoma_status with wait=true and since=${setupState}.\n\n`
+          : '';
       return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState };
     }
     const lead = waited.changed
