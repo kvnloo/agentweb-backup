@@ -11,12 +11,21 @@ describe('skill.md X Ads section', () => {
     expect(out).toContain('x_ads_write');
     expect(out).not.toContain('zoma-x:');
   });
-  it('documents MEDIA UPLOAD and AD_POST CREATE feeding PROMOTED_TWEET CREATE (ENG-3231)', () => {
-    const out = zomaSkillDoc(doc, true, true, true, true);
+  it('documents MEDIA UPLOAD and AD_POST CREATE feeding PROMOTED_TWEET CREATE (ENG-3231, media flag on)', () => {
+    const out = zomaSkillDoc(doc, true, true, true, true, true);
+    expect(out).not.toContain('zoma-x-media:');
     expect(out).toContain('`MEDIA UPLOAD`');
     expect(out).toContain('`AD_POST CREATE`');
     expect(out).toMatch(/post_id. from .AD_POST CREATE/);
     expect(out).toContain('zoma_prepare_upload');
+  });
+  it('leaves MEDIA UPLOAD / AD_POST out while ZOMA_X_ADS_MEDIA_ENABLED is off (rest of X stays)', () => {
+    const out = zomaSkillDoc(doc, true, true, true, true, false);
+    expect(out).toContain('## X Ads (when enabled for the account)');
+    expect(out).toContain('`PROMOTED_TWEET CREATE`');
+    expect(out).not.toContain('`MEDIA UPLOAD`');
+    expect(out).not.toContain('AD_POST');
+    expect(out).not.toContain('zoma-x-media:');
   });
   it('is removed when X Ads is disabled', () => {
     const out = zomaSkillDoc(doc, true, true, true, false);

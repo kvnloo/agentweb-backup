@@ -10,21 +10,43 @@ jest.mock('../mcp/zomaOnboarding', () => ({
   ZomaNotReadyError: class ZomaNotReadyError extends Error {},
 }));
 
-import { executeXAdsWrite, sniffXMedia, type XAdsWriteDeps } from '../mcp/xAdsToolkitWrites';
+import { acquireXMediaUploadSlot, executeXAdsWrite, sniffXMedia, X_MEDIA_MAX_CONCURRENT_UPLOADS, type XAdsWriteDeps } from '../mcp/xAdsToolkitWrites';
 import { assertXAdsToolkitCall, getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
+import { handleXAdsToolkitCall } from '../mcp/xAdsToolkitGateway';
 import { isZomaPublishWrite } from '../mcp/zomaBilling';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { XAdsApiError } from '../services/xAdsClient';
-import { xUploadMedia } from '../services/xMediaUpload';
+import { xUploadMedia, XMediaUploadError, type XMediaSource } from '../services/xMediaUpload';
+
+// ENG-3231: MEDIA UPLOAD / AD_POST CREATE are behind their own flag; on for this file except where a test turns it off.
+const savedMediaFlag = process.env.ZOMA_X_ADS_MEDIA_ENABLED;
+beforeEach(() => { process.env.ZOMA_X_ADS_MEDIA_ENABLED = 'true'; });
+afterAll(() => {
+  if (savedMediaFlag === undefined) delete process.env.ZOMA_X_ADS_MEDIA_ENABLED; else process.env.ZOMA_X_ADS_MEDIA_ENABLED = savedMediaFlag;
+});
 
 const NOW = Date.parse('2026-11-20T00:00:00Z');
 const session = { accountId: 'acc1', credentials: { consumerKey: 'ck', consumerSecret: 'cs', token: 't', tokenSecret: 'ts' } };
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64)]);
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from('ftypisom'), Buffer.alloc(64)]);
 
+/** A download as the server sees it: streamed in small chunks, with or without a declared length. */
+function streamOf(buf: Buffer, opts: { declared?: boolean; chunk?: number } = {}) {
+  const size = opts.chunk ?? 5;
+  async function* body() {
+    for (let i = 0; i < buf.length; i += size) yield buf.subarray(i, i + size);
+  }
+  return { ...(opts.declared === false ? {} : { contentLength: buf.length }), body: body(), close: jest.fn() };
+}
+async function drain(source: XMediaSource): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  for await (const c of source.chunks) parts.push(Buffer.from(c));
+  return Buffer.concat(parts);
+}
+
 function fakeX() {
   const library: Record<string, any> = {
-    '3_111': { media_key: '3_111', media_type: 'IMAGE', media_status: 'TRANSCODE_COMPLETED', name: 'hero' },
+    '3_111': { media_key: '3_111', media_type: 'IMAGE', media_status: 'TRANSCODE_COMPLETED', name: 'hero', media_url: 'https://pbs.twimg.com/media/hero.jpg' },
     '3_112': { media_key: '3_112', media_type: 'IMAGE', media_status: 'TRANSCODE_COMPLETED' },
     '13_200': { media_key: '13_200', media_type: 'VIDEO', media_status: 'TRANSCODE_COMPLETED' },
   };
@@ -83,9 +105,14 @@ function deps(x = fakeX(), over: Partial<XAdsWriteDeps> = {}) {
     now: () => NOW,
     consumedTokens: new Map(),
     resolveMediaUrl: jest.fn(async (_u: string, raw: unknown) => `https://fetch.example/${String(raw).split('/').pop()}`),
-    download: jest.fn(async (url: string) => (url.endsWith('.mp4') ? MP4 : PNG)),
-    uploadMedia: jest.fn(async (_b: Buffer, mime: string) => ({ mediaId: mime.startsWith('video') ? '300' : '150', mediaKey: mime.startsWith('video') ? '13_300' : '3_150', state: 'succeeded' as const })),
+    openMedia: jest.fn(async (url: string) => streamOf(url.endsWith('.mp4') ? MP4 : PNG)),
+    uploadMedia: jest.fn(async (source: XMediaSource, mime: string) => {
+      await drain(source);
+      return { mediaId: mime.startsWith('video') ? '300' : '150', mediaKey: mime.startsWith('video') ? '13_300' : '3_150', state: 'succeeded' as const };
+    }),
     pollMedia: jest.fn(async () => ({ state: 'succeeded' as const })),
+    inspectImage: jest.fn(async () => ({ format: 'jpeg', bytes: 400_000, width: 1200 })),
+    assertPublishAllowed: jest.fn().mockResolvedValue(undefined),
     ...over,
   };
   return { d, x };
@@ -122,7 +149,8 @@ describe('ENG-3231 MEDIA UPLOAD', () => {
     const { d, x } = deps();
     const r: any = await executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png', name: 'Hero' }, session, 'USD', d);
     expect(d.assertReady).toHaveBeenCalledWith('u1');
-    expect(d.uploadMedia).toHaveBeenCalledWith(PNG, 'image/png', 'tweet_image', expect.objectContaining({ credentials: session.credentials }));
+    expect(d.uploadMedia).toHaveBeenCalledWith(expect.objectContaining({ totalBytes: PNG.length }), 'image/png', 'tweet_image',
+      expect.objectContaining({ credentials: session.credentials, additionalOwners: ['42'] }));
     expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', media_key: '3_150', id: '3_150', media_type: 'IMAGE' });
     expect(r.next_step).toMatch(/AD_POST/);
     expect(x.writes).toEqual([{ method: 'POST', path: '/accounts/acc1/media_library', query: { media_key: '3_150', name: 'Hero' }, json: undefined }]);
@@ -143,7 +171,7 @@ describe('ENG-3231 MEDIA UPLOAD', () => {
     const { d } = deps(undefined, { assertReady: jest.fn().mockRejectedValue(new ZomaNotReadyError('Add a payment method first.')) });
     await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png' }, session, 'USD', d))
       .rejects.toThrow(/payment method/);
-    expect(d.download).not.toHaveBeenCalled();
+    expect(d.openMedia).not.toHaveBeenCalled();
   });
 
   it('video still processing → PROCESSING with media_key (not registered); re-check with media_key registers it once', async () => {
@@ -151,8 +179,10 @@ describe('ENG-3231 MEDIA UPLOAD', () => {
       uploadMedia: jest.fn(async () => ({ mediaId: '300', mediaKey: '13_300', state: 'in_progress' as const })),
     });
     const first: any = await executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', d);
-    expect(d.uploadMedia).toHaveBeenCalledWith(MP4, 'video/mp4', 'amplify_video', expect.anything());
+    expect(d.uploadMedia).toHaveBeenCalledWith(expect.objectContaining({ totalBytes: MP4.length }), 'video/mp4', 'amplify_video', expect.anything());
     expect(first).toMatchObject({ success: false, status: 'PROCESSING', media_key: '13_300' });
+    // Its own next step: wait and re-check with the key, not "fix the error and retry".
+    expect(first.next_step).toMatch(/Wait about a minute, then re-check: .*media_key "13_300".*do not send the file again/);
     expect(first).not.toHaveProperty('verification'); // not metered as a write that reached the library
     expect(x.writes).toHaveLength(0);
 
@@ -162,14 +192,16 @@ describe('ENG-3231 MEDIA UPLOAD', () => {
     expect(done).toMatchObject({ success: true, verification: 'CONFIRMED', media_key: '13_300', media_type: 'VIDEO' });
     expect(x.writes).toHaveLength(1);
 
-    // Already in the library: confirmed again without a second registration or upload.
-    await expect(executeXAdsWrite('u1', recheck, session, 'USD', d)).resolves.toMatchObject({ verification: 'CONFIRMED' });
+    // Already in the library: READY without a second registration or upload, and not a write (no verification → not metered).
+    const again: any = await executeXAdsWrite('u1', recheck, session, 'USD', d);
+    expect(again).toMatchObject({ success: true, status: 'READY', media_key: '13_300' });
+    expect(again).not.toHaveProperty('verification');
     expect(x.writes).toHaveLength(1);
     expect(d.uploadMedia).toHaveBeenCalledTimes(1);
   });
 
   it('X failing to process the media is a refusal and nothing is registered', async () => {
-    const { d, x } = deps(undefined, { uploadMedia: jest.fn(async () => ({ mediaId: '300', mediaKey: '13_300', state: 'failed' as const, error: 'InvalidMedia' })) });
+    const { d, x } = deps(undefined, { uploadMedia: jest.fn(async () => ({ mediaId: '300', mediaKey: '13_300', state: 'failed' as const, error: 'InvalidMedia' })) as any });
     await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', d))
       .rejects.toThrow(/could not process this media \(InvalidMedia\)/);
     expect(x.writes).toHaveLength(0);
@@ -182,6 +214,8 @@ describe('ENG-3231 MEDIA UPLOAD', () => {
       { media_type: 'IMAGE', media_url: 'https://a/b.png', media_key: '3_1' },
       { media_type: 'GIF', media_url: 'https://a/b.gif' },
       { media_type: 'VIDEO', media_key: 'not-a-key' },
+      { media_type: 'IMAGE', media_url: 'https://a/b.png', name: 'n'.repeat(101) },
+      { media_type: 'IMAGE', media_url: 'https://a/b.png', as_user_id: 'abc' },
     ]) {
       await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', ...args }, session, 'USD', d)).rejects.toBeInstanceOf(MetaToolkitRefusal);
     }
@@ -295,7 +329,7 @@ describe('ENG-3231 xUploadMedia (HTTP boundary)', () => {
       .mockResolvedValueOnce(ok({ data: { processing_info: { state: 'succeeded' } } }));
     const sleep = jest.fn().mockResolvedValue(undefined);
     const bytes = Buffer.alloc(10);
-    const r = await xUploadMedia(bytes, 'video/mp4', 'amplify_video', { credentials: session.credentials, fetchImpl, sleep, now: () => NOW, segmentBytes: 6 });
+    const r = await xUploadMedia(bytes, 'video/mp4', 'amplify_video', { credentials: session.credentials, fetchImpl, sleep, now: () => NOW, segmentBytes: 6, additionalOwners: ['42'] });
     expect(r).toEqual({ mediaId: '300', mediaKey: '13_300', state: 'succeeded' });
     const calls = fetchImpl.mock.calls.map(([url, init]) => `${init.method} ${url}`);
     expect(calls).toEqual([
@@ -306,7 +340,7 @@ describe('ENG-3231 xUploadMedia (HTTP boundary)', () => {
       'GET https://api.x.com/2/media/upload?command=STATUS&media_id=300',
       'GET https://api.x.com/2/media/upload?command=STATUS&media_id=300',
     ]);
-    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ media_type: 'video/mp4', total_bytes: 10, media_category: 'amplify_video' });
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ media_type: 'video/mp4', total_bytes: 10, media_category: 'amplify_video', additional_owners: ['42'] });
     expect((fetchImpl.mock.calls[2][1].body as FormData).get('segment_index')).toBe('1');
     expect(fetchImpl.mock.calls.every(([, init]) => /^OAuth .*oauth_token="t"/.test(init.headers.Authorization))).toBe(true);
     expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([2000, 3000]);
@@ -362,10 +396,357 @@ describe('ENG-3231 zoma_prepare_upload readiness includes X Ads', () => {
     expect(check.mock.calls.map((c) => c[2])).toEqual([undefined, 'google_ads']);
   });
 
+  it('with the X media flag off, an X-only user is refused (X is never consulted)', async () => {
+    process.env.ZOMA_X_ADS_ENABLED = 'true';
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    delete process.env.ZOMA_X_ADS_MEDIA_ENABLED;
+    const check = readyOn('x_ads');
+    await expect(assertZomaUploadReady('u1', check)).rejects.toThrow(/google_ads/);
+    expect(check.mock.calls.map((c) => c[2])).toEqual([undefined, 'google_ads']);
+  });
+
+  it('next_step offers X for images and mp4/mov, never for .webm, and not while the media flag is off', async () => {
+    process.env.ZOMA_X_ADS_ENABLED = 'true';
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { prepareZomaUpload } = require('../mcp/metaToolkitCreatives');
+    const d: any = {
+      assertReady: jest.fn().mockResolvedValue(undefined),
+      bucket: () => 'b',
+      presignPut: (key: string) => `https://b.s3.amazonaws.com/${key}?sig`,
+      now: () => NOW,
+    };
+    const step = async (filename: string) => (await prepareZomaUpload('u1', { filename }, d)).next_step as string;
+    expect(await step('a.png')).toContain('x_ads_write entity_type MEDIA, action UPLOAD, media_type IMAGE');
+    expect(await step('a.mp4')).toContain('media_type VIDEO, media_url = file_url (X Ads)');
+    expect(await step('a.webm')).not.toContain('x_ads_write');
+    delete process.env.ZOMA_X_ADS_MEDIA_ENABLED;
+    expect(await step('a.png')).not.toContain('x_ads_write');
+  });
+
   it('a Meta-ready user is never checked further', async () => {
     process.env.ZOMA_X_ADS_ENABLED = 'true';
     const check = readyOn(undefined);
     await expect(assertZomaUploadReady('u1', check)).resolves.toBeUndefined();
     expect(check).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ENG-3231 review: ZOMA_X_ADS_MEDIA_ENABLED gates MEDIA UPLOAD and AD_POST CREATE', () => {
+  it('flag off: both are refused before any readiness check or X call, and are not advertised', async () => {
+    delete process.env.ZOMA_X_ADS_MEDIA_ENABLED;
+    const { d, x } = deps();
+    for (const args of [
+      { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png' },
+      { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'] },
+    ]) {
+      expect(() => assertXAdsToolkitCall('x_ads_write', args)).toThrow(/not enabled for X Ads yet/);
+      await expect(executeXAdsWrite('u1', args, session, 'USD', d)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+    }
+    expect(d.assertReady).not.toHaveBeenCalled();
+    expect(x.request).not.toHaveBeenCalled();
+    const write: any = getXAdsToolkitManifest()[1];
+    expect(write.inputSchema.properties.entity_type.enum).toEqual(['CAMPAIGN', 'LINE_ITEM', 'PROMOTED_TWEET']);
+    expect(write.inputSchema.properties.action.enum).not.toContain('UPLOAD');
+    for (const key of ['media_type', 'media_url', 'media_key', 'media_keys', 'text', 'website_url', 'headline', 'as_user_id']) {
+      expect(write.inputSchema.properties).not.toHaveProperty(key);
+    }
+    expect(write.description).not.toMatch(/MEDIA UPLOAD|AD_POST/);
+    // The rest of X Ads is untouched.
+    expect(() => assertXAdsToolkitCall('x_ads_write', { entity_type: 'PROMOTED_TWEET', action: 'CREATE' })).not.toThrow();
+  });
+
+  it('flag on: both are allowed and advertised (independent of ZOMA_X_ADS_ENABLED, which the gateway checks)', () => {
+    process.env.ZOMA_X_ADS_MEDIA_ENABLED = 'true';
+    expect(() => assertXAdsToolkitCall('x_ads_write', { entity_type: 'MEDIA', action: 'UPLOAD' })).not.toThrow();
+    const write: any = getXAdsToolkitManifest()[1];
+    expect(write.inputSchema.properties.entity_type.enum).toEqual(['CAMPAIGN', 'LINE_ITEM', 'PROMOTED_TWEET', 'MEDIA', 'AD_POST']);
+    expect(write.inputSchema.properties).toHaveProperty('as_user_id');
+    expect(getXAdsToolkitManifest(false)[1].inputSchema.properties).not.toHaveProperty('media_url');
+  });
+
+  it('only "true" turns it on', () => {
+    for (const v of ['1', 'TRUE', 'yes', '']) {
+      process.env.ZOMA_X_ADS_MEDIA_ENABLED = v;
+      expect(() => assertXAdsToolkitCall('x_ads_write', { entity_type: 'AD_POST', action: 'CREATE' })).toThrow(MetaToolkitRefusal);
+    }
+  });
+});
+
+describe('ENG-3231 review: media owner (INIT additional_owners)', () => {
+  it('defaults to the account FULL promotable user; as_user_id picks another FULL user; a non-FULL id is refused before any download', async () => {
+    const x = fakeX();
+    x.listAll.mockImplementation(async ({ path }: any) => (path.endsWith('promotable_users')
+      ? [{ user_id: '42', promotable_user_type: 'FULL' }, { user_id: '43', promotable_user_type: 'FULL' }, { user_id: '7', promotable_user_type: 'RETWEETS_ONLY' }]
+      : []));
+    const { d } = deps(x);
+    const base = { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png' };
+    await executeXAdsWrite('u1', { ...base, as_user_id: '43' }, session, 'USD', d);
+    expect((d.uploadMedia as jest.Mock).mock.calls[0][3].additionalOwners).toEqual(['43']);
+    await expect(executeXAdsWrite('u1', { ...base, as_user_id: '7' }, session, 'USD', d)).rejects.toThrow(/as_user_id 7 is not a full promotable user .*42, 43/);
+    expect(d.openMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('AD_POST CREATE posts as as_user_id when given', async () => {
+    const x = fakeX();
+    const { d } = deps(x);
+    const preview: any = await executeXAdsWrite('u1', { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'], as_user_id: '42' }, session, 'USD', d);
+    expect(preview.preview).toMatch(/as X user 42/);
+    await expect(executeXAdsWrite('u1', { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'], as_user_id: '7' }, session, 'USD', d))
+      .rejects.toThrow(/not a full promotable user/);
+  });
+});
+
+describe('ENG-3231 review: streaming and the upload concurrency limit', () => {
+  const ok = (body: unknown) => ({ status: 200, text: async () => JSON.stringify(body) });
+
+  it('xUploadMedia re-cuts a chunked stream into exact segments without reading it whole', async () => {
+    const appended: number[] = [];
+    let read = 0;
+    let maxAhead = 0;
+    const fetchImpl = jest.fn(async (url: string, init: any) => {
+      if (url.endsWith('/initialize')) return ok({ data: { id: '300', media_key: '13_300' } });
+      if (url.endsWith('/append')) {
+        const blob = (init.body as FormData).get('media') as Blob;
+        appended.push(blob.size);
+        maxAhead = Math.max(maxAhead, read - appended.reduce((a, b) => a + b, 0));
+        return ok({});
+      }
+      return ok({ data: { id: '300', media_key: '13_300' } });
+    });
+    async function* chunks() {
+      for (let i = 0; i < 25; i += 3) {
+        read += Math.min(3, 25 - i);
+        yield Buffer.alloc(Math.min(3, 25 - i));
+      }
+    }
+    const r = await xUploadMedia({ totalBytes: 25, chunks: chunks() }, 'video/mp4', 'amplify_video', { credentials: session.credentials, fetchImpl, segmentBytes: 10 });
+    expect(r).toMatchObject({ mediaKey: '13_300', state: 'succeeded' });
+    expect(appended).toEqual([10, 10, 5]);
+    expect(maxAhead).toBeLessThan(10 + 3); // never more than one segment plus one chunk buffered
+  });
+
+  it('a stream that is longer or shorter than declared fails the upload (and carries the media key)', async () => {
+    const fetchImpl = jest.fn(async (url: string) => (url.endsWith('/initialize') ? ok({ data: { id: '300', media_key: '13_300' } }) : ok({})));
+    await expect(xUploadMedia({ totalBytes: 4, chunks: [Buffer.alloc(6)] }, 'video/mp4', 'amplify_video', { credentials: session.credentials, fetchImpl }))
+      .rejects.toMatchObject({ stage: 'append', mediaKey: '13_300', message: expect.stringMatching(/larger than the 4 bytes/) });
+    await expect(xUploadMedia({ totalBytes: 9, chunks: [Buffer.alloc(6)] }, 'video/mp4', 'amplify_video', { credentials: session.credentials, fetchImpl }))
+      .rejects.toThrow(/ended after 6 of 9 bytes/);
+  });
+
+  it('MEDIA UPLOAD hands X the whole file as a stream, head bytes included, then closes the download', async () => {
+    const stream = streamOf(MP4, { chunk: 7 });
+    let received = Buffer.alloc(0);
+    const { d } = deps(undefined, {
+      openMedia: jest.fn(async () => stream),
+      uploadMedia: jest.fn(async (source: XMediaSource) => {
+        received = await drain(source);
+        return { mediaId: '300', mediaKey: '13_300', state: 'succeeded' as const };
+      }),
+    });
+    await executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', d);
+    expect(received.equals(MP4)).toBe(true);
+    expect(stream.close).toHaveBeenCalled();
+  });
+
+  it(`at most ${X_MEDIA_MAX_CONCURRENT_UPLOADS} uploads run at once; the next is refused before any download, and a slot frees when one ends`, async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => { finish = r; });
+    const { d } = deps(undefined, {
+      uploadMedia: jest.fn(async (source: XMediaSource) => {
+        await drain(source);
+        await gate;
+        return { mediaId: '150', mediaKey: '3_150', state: 'succeeded' as const };
+      }),
+    });
+    const args = { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png' };
+    const running = [executeXAdsWrite('u1', args, session, 'USD', d), executeXAdsWrite('u1', args, session, 'USD', d)];
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await expect(executeXAdsWrite('u1', args, session, 'USD', d)).rejects.toThrow(/already running.*Nothing was sent to X/);
+    expect(d.openMedia).toHaveBeenCalledTimes(2);
+    finish();
+    await Promise.all(running);
+    // Slots are released (also on failure paths).
+    const release = acquireXMediaUploadSlot();
+    expect(release).not.toBeNull();
+    release!();
+  });
+
+  it('a refused file still frees its slot', async () => {
+    const { d } = deps();
+    for (let i = 0; i < X_MEDIA_MAX_CONCURRENT_UPLOADS + 1; i += 1) {
+      await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/a.png' }, session, 'USD', d))
+        .rejects.toThrow(/not an MP4 or MOV video/);
+    }
+  });
+
+  it('oversized video: says video and the real limit; a video with no declared size is refused before X; an undeclared image is read and sent', async () => {
+    const tooBig: any = deps(undefined, { openMedia: jest.fn(async () => { throw new Error('file too large: declared 999999999 bytes exceeds the 536870912-byte limit'); }) });
+    await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', tooBig.d))
+      .rejects.toThrow(/That video is larger than 512 MB/);
+    const undeclared: any = deps(undefined, { openMedia: jest.fn(async (url: string) => streamOf(url.endsWith('.mp4') ? MP4 : PNG, { declared: false })) });
+    await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' }, session, 'USD', undeclared.d))
+      .rejects.toThrow(/did not say how big the file is.*zoma_prepare_upload/);
+    await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_url: 'https://cdn.example/a.png' }, session, 'USD', undeclared.d))
+      .resolves.toMatchObject({ verification: 'CONFIRMED' });
+    expect((undeclared.d.uploadMedia as jest.Mock).mock.calls[0][0].totalBytes).toBe(PNG.length);
+  });
+});
+
+describe('ENG-3231 review: X errors after the file reached X return media_key and how to resume', () => {
+  const upload = { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4' };
+
+  it('STATUS 503 while processing → NEEDS_RECHECK with media_key (not "nothing was added"); not metered as a write', async () => {
+    const { d, x } = deps(undefined, { uploadMedia: jest.fn(async () => { throw new XMediaUploadError('X media upload 503: Service Unavailable', 503, 'status', '300', '13_300'); }) });
+    const r: any = await executeXAdsWrite('u1', upload, session, 'USD', d);
+    expect(r).toMatchObject({ success: false, status: 'NEEDS_RECHECK', media_key: '13_300' });
+    expect(r.message).toMatch(/error while processing the video \(X media upload 503/);
+    expect(r.message).toMatch(/reached X as media_key 13_300/);
+    expect(r.next_step).toMatch(/media_key "13_300"/);
+    expect(r).not.toHaveProperty('verification');
+    expect(x.writes).toHaveLength(0);
+  });
+
+  it('FINALIZE with no definite answer → NEEDS_RECHECK; a definite APPEND/INIT rejection is a refusal', async () => {
+    const fin = deps(undefined, { uploadMedia: jest.fn(async () => { throw new XMediaUploadError('X media upload: no response was received (reset)', 0, 'finalize', '300', '13_300'); }) });
+    await expect(executeXAdsWrite('u1', upload, session, 'USD', fin.d)).resolves.toMatchObject({ status: 'NEEDS_RECHECK', media_key: '13_300' });
+    const app = deps(undefined, { uploadMedia: jest.fn(async () => { throw new XMediaUploadError('X media upload 400: bad segment', 400, 'append', '300', '13_300'); }) });
+    await expect(executeXAdsWrite('u1', upload, session, 'USD', app.d)).rejects.toThrow(/upload did not complete .*Nothing was added to the media library/);
+  });
+
+  it('re-check: a STATUS 5xx stays resumable; X no longer knowing the upload (4xx) says upload again', async () => {
+    const recheck = { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_key: '13_301' };
+    const busy = deps(undefined, { pollMedia: jest.fn(async () => { throw new XAdsApiError('X media upload 503: busy', 503); }) });
+    await expect(executeXAdsWrite('u1', recheck, session, 'USD', busy.d)).resolves.toMatchObject({ status: 'NEEDS_RECHECK', media_key: '13_301' });
+    const gone = deps(undefined, { pollMedia: jest.fn(async () => { throw new XAdsApiError('X media upload 400: invalid media id', 400); }) });
+    await expect(executeXAdsWrite('u1', recheck, session, 'USD', gone.d)).rejects.toThrow(/no longer has an upload for media_key 13_301.*again with media_url/);
+  });
+
+  it('media library refusal names the media_key and the re-check; an unknown answer gives a re-check next_step', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.method === 'POST' && o.path === '/accounts/acc1/media_library') throw new XAdsApiError('X Ads API 400: INVALID', 400);
+      return real(o);
+    });
+    await expect(executeXAdsWrite('u1', upload, session, 'USD', deps(x).d)).rejects.toThrow(/media_key 13_300 .*re-check later with .*media_key "13_300"/);
+
+    const y = fakeX();
+    const realY = y.request.getMockImplementation()!;
+    y.request.mockImplementation(async (o: any) => {
+      if (o.method === 'POST' && o.path === '/accounts/acc1/media_library') throw new XAdsApiError('X Ads API 503: OVER_CAPACITY', 503);
+      return realY(o);
+    });
+    const r: any = await executeXAdsWrite('u1', upload, session, 'USD', deps(y).d);
+    expect(r).toMatchObject({ verification: 'UNCONFIRMED', media_key: '13_300' });
+    expect(r.next_step).toMatch(/never adds the file twice.*media_key "13_300"/);
+  });
+});
+
+describe('ENG-3231 review: AD_POST outcome guidance and website card image rules', () => {
+  const args = { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'] };
+
+  it('an unknown post outcome does not send the user to x_ads_read (it cannot list posts) and warns against a blind retry', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/tweet') throw new XAdsApiError('X Ads API 503: OVER_CAPACITY', 503);
+      return real(o);
+    });
+    const r: any = await previewThenConfirm(args, deps(x).d);
+    expect(r.verification).toBe('UNCONFIRMED');
+    expect(r.message).toMatch(/x_ads_read cannot list posts/);
+    expect(r.message).toMatch(/ads\.x\.com/);
+    expect(r.message).not.toMatch(/re-read with x_ads_read/i);
+  });
+
+  it('a website card that fails (even with no definite answer) before the post is sent says no post was created; nothing is UNCONFIRMED', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/cards') throw new XAdsApiError('X Ads API 503: OVER_CAPACITY', 503);
+      return real(o);
+    });
+    const card = { ...args, media_keys: ['13_200'], website_url: 'https://zoma.example', headline: 'H' };
+    await expect(previewThenConfirm(card, deps(x).d)).rejects.toThrow(/post was not sent and no post was created/);
+    const posted = x.request.mock.calls.map(([o]: any) => o).filter((o: any) => o.method === 'POST').map((o: any) => o.path);
+    expect(posted).toEqual(['/accounts/acc1/cards']); // the post itself was never attempted
+  });
+
+  it('a card image must be JPG/PNG/BMP, <= 3 MB, >= 800 px wide — checked at preview, before any token', async () => {
+    const card = { ...args, website_url: 'https://zoma.example', headline: 'H' };
+    for (const [info, why] of [
+      [{ format: 'webp', bytes: 100_000, width: 1200 }, /WEBP, not JPG, PNG or BMP/],
+      [{ format: 'png', bytes: 3.5 * 1048576, width: 1200 }, /3\.5 MB \(max 3 MB\)/],
+      [{ format: 'unknown', bytes: Infinity, width: 0 }, /larger than 3 MB/],
+      [{ format: 'jpeg', bytes: 100_000, width: 640 }, /640 px wide \(min 800\)/],
+    ] as const) {
+      const { d, x } = deps(undefined, { inspectImage: jest.fn(async () => info) as any });
+      await expect(executeXAdsWrite('u1', card, session, 'USD', d)).rejects.toThrow(why);
+      expect(d.inspectImage).toHaveBeenCalledWith('https://pbs.twimg.com/media/hero.jpg');
+      expect(x.writes).toHaveLength(0);
+    }
+    const ok = deps(undefined, { inspectImage: jest.fn(async () => ({ format: 'bmp', bytes: 2_000_000, width: 800 })) });
+    await expect(executeXAdsWrite('u1', card, session, 'USD', ok.d)).resolves.toMatchObject({ status: 'PREVIEW' });
+    // An image without a file URL cannot be checked, so it is refused (fail closed).
+    const noUrl = deps();
+    await expect(executeXAdsWrite('u1', { ...card, media_keys: ['3_112'] }, session, 'USD', noUrl.d)).rejects.toThrow(/cannot be checked against the website card rules/);
+    // Video cards and cardless image posts are not image-checked.
+    await executeXAdsWrite('u1', args, session, 'USD', noUrl.d);
+    expect(noUrl.d.inspectImage).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-3231 review: PROMOTED_TWEET CREATE on an ACTIVE line item needs the Zoma plan', () => {
+  it('ACTIVE: the paywall runs at preview (and confirm); a refusal stops before any token or write', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      const r = await real(o);
+      if (o.path === '/accounts/acc1/line_items/l1') r.data.entity_status = 'ACTIVE';
+      return r;
+    });
+    const promote = { entity_type: 'PROMOTED_TWEET', action: 'CREATE', line_item_id: 'l1', tweet_ids: ['186000000000000001'] };
+    const { d } = deps(x);
+    await previewThenConfirm(promote, d);
+    expect(d.assertPublishAllowed).toHaveBeenCalledTimes(2);
+    expect(d.assertPublishAllowed).toHaveBeenCalledWith('u1');
+
+    const paywall = new Error('Start your Zoma plan to go live.');
+    const refused = deps(x, { assertPublishAllowed: jest.fn().mockRejectedValue(paywall) });
+    await expect(executeXAdsWrite('u1', promote, session, 'USD', refused.d)).rejects.toBe(paywall);
+    expect(x.writes.filter((w) => w.path.endsWith('promoted_tweets'))).toHaveLength(1);
+  });
+
+  it('PAUSED line item: no paywall (nothing can spend)', async () => {
+    const { d } = deps();
+    await previewThenConfirm({ entity_type: 'PROMOTED_TWEET', action: 'CREATE', line_item_id: 'l1', tweet_ids: ['186000000000000001'] }, d);
+    expect(d.assertPublishAllowed).not.toHaveBeenCalled();
+  });
+
+  it('the X gateway hands its paywall to the write', async () => {
+    const executeWrite = jest.fn(async (_u: string, _a: any, _s: any, _c: string, extra?: any) => {
+      await extra.assertPublishAllowed();
+      return { status: 'PREVIEW' };
+    });
+    const assertPublishAllowed = jest.fn().mockResolvedValue(undefined);
+    const account = {
+      platform: 'x_ads', account_id: 'acc1', account_name: 'Acme on X',
+      config: { account_type: 'x_ads', ad_account_id: 'acc1', currency: 'USD', token_expires_at: 0, access_token: 'enc-t', access_token_secret: 'enc-s' },
+    };
+    const r = await handleXAdsToolkitCall({ userId: 'u1', authMethod: 'api_key' as any }, { toolName: 'x_ads_write', args: { entity_type: 'PROMOTED_TWEET', action: 'CREATE' } }, {
+      listAccounts: async () => [account as any],
+      now: () => NOW,
+      meter: async () => undefined,
+      recordWrite: jest.fn() as any,
+      accessError: (m) => new Error(m),
+      decrypt: (c) => c.replace('enc-', ''),
+      getAppCredentials: async () => ({ consumerKey: 'ck', consumerSecret: 'cs' }) as any,
+      executeWrite,
+      assertPublishAllowed,
+    });
+    expect(r).toMatchObject({ status: 'PREVIEW' });
+    expect(executeWrite).toHaveBeenCalledTimes(1);
+    expect(assertPublishAllowed).toHaveBeenCalledTimes(1);
   });
 });
