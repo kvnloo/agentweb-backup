@@ -1,3 +1,15 @@
+## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
+
+A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.
+
+## ENG-3226: Zoma Meta catalogs on for AgentWeb admins until Meta App Review (2026-12-08)
+
+- **Why the tools were hidden:** Zoma's Meta catalog tools need `business_management` (catalogs belong to the Business portfolio; even `act_X?fields=business` fails without it: "(#100) Requires business_management permission to access the field.") and `catalog_management` for writes. On the AgentWeb Meta app (1842366079956363) both are at Standard access. Only people with a role on the app can grant them, until App Review grants Advanced access. `business_management` alone was rejected in App Review on 2025-10-17 (Developer Policy 1.6, "not needed to support its core functionality"). Apply with `catalog_management` as the main permission and `business_management` as its dependency.
+- **Who gets them now:** `backend/src/mcp/zomaCatalogAccess.ts` turns the catalog tools on for AgentWeb admins (AW-Users `isAdmin`) or for everyone when `ZOMA_META_CATALOGS=on`. Set that only after Meta grants Advanced access. Before that, also add the payment write gate (`assertZomaWriteReady`) to catalog writes; they skip it today.
+- **Scopes on connect:** only Zoma's own connect links (state carries the `zoma` claim) ask for the two scopes. The portal link never does. They are not in `flowCfg.scopes`, so declining them does not mark the connection unhealthy.
+- **Deleting a catalog on Meta:** `DELETE /{catalog_id}` is blocked by Meta while the catalog has live product sets, unless `allow_delete_catalog_with_live_product_set=true`. Error 3970 means the caller must be an admin of the catalog. Zoma sends the override only with `confirm_in_use`.
+- **Testing:** env1 runs the separate dev Meta app (1281816352875498). Calls made through it do not count toward App Review on the prod app. Record the screencast on prod.
+
 ## ENG-3256: classify LinkedIn "Unable to obtain activity for urn" as config (2026-12-07)
 
 All five post-#4222 `tool-failure:linkedin_manage_post:bug` samples (Dev-AW-LoopEvents, 12-03..12-07) are one daily scheduled `list_comments` on `urn:li:share:7527955882241044480`, which LinkedIn can no longer resolve. None carry the ENG-3176 "Syntax exception in path variables" signature. A deleted/inaccessible post is a missing resource, so `classifyToolFailureType` now returns `config` for it (`backend/src/utils/toolFailureType.ts`). Historical rows are not backfilled.
