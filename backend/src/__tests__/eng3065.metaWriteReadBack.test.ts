@@ -255,3 +255,25 @@ describe('ENG-3065 at the tool boundary (AgentModeService handlers)', () => {
     expect((await (service as any)[handler]('user123', 'x1')).success).toBe(true);
   });
 });
+
+// Opslane run 2789 (approval-deck path): the read_back_failed message must survive the deck
+// step's verify(), which is what the model sees after the user approves the write.
+describe('ENG-3065 approval-deck verify carries the read-back failure', () => {
+  const verify = (AgentModeService as any).verifyMetaWriteDispatchResult as (r: Record<string, unknown>) => Promise<any>;
+
+  it('campaign update with failing read-back is unverified and names the failure', async () => {
+    const failure = await checkMetaUpdate('campaign', 'c1', { status: 'PAUSED' },
+      () => Promise.reject(new Error('read failed')), { attempts: 1, backoffMs: 0, sleep: async () => undefined });
+    const v = await verify({ dispatchResult: failure as any });
+    expect(v.verified).toBe(false);
+    expect(v.error).toBe(failure!.message);
+  });
+
+  it('campaign delete with failing read-back is unverified and names the failure', async () => {
+    const failure = await checkMetaDelete('campaign', 'c1',
+      () => Promise.reject(new Error('read failed')), { attempts: 1, backoffMs: 0, sleep: async () => undefined });
+    const v = await verify({ dispatchResult: failure as any });
+    expect(v.verified).toBe(false);
+    expect(v.error).toBe(failure!.message);
+  });
+});
