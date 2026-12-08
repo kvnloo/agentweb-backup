@@ -662,6 +662,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           return recorded;
         },
         accessError: (message) => new MetaToolkitAuthError(message, 403),
+        assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
       return stripCredentials(xResult);
