@@ -148,6 +148,8 @@ export const ZOMA_PAGE_CSS =
   `.alert{margin:.6rem 0}` +
   `.group{margin:1.5rem 0 .1rem;color:${C.fgSoft};font-size:.72rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;text-align:left}.group+form{margin-top:0}` +
   `.fine{margin:1.1rem 0 0;font-size:.84rem}` +
+  // Ad account status on the picker rows: light tones that read on the dark card.
+  `.status{font-weight:600}.status-good{color:#7fd39a}.status-bad{color:#f39a86}.status-other{color:#e9c47c}` +
   `.next{margin:1.4rem 0 0;padding:.95rem 1.05rem;border:1px solid rgba(217,184,154,.35);border-radius:10px;background:rgba(217,184,154,.08);color:${C.fg}}` +
   `@media(max-width:30rem){main{padding:1.6rem 1.25rem}}`;
 

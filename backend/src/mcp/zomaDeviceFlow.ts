@@ -74,6 +74,7 @@ import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/met
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
+import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 
 export const ZOMA_DEVICE_CLIENT_ID = ZOMA_DEVICE_OAUTH_CLIENT_ID;
 export const ZOMA_DEVICE_CLIENT_NAME = 'Zoma (agent setup)';
@@ -104,6 +105,8 @@ export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: numb
 
 /** ENG-3134: what to say to the agent once a browser step is finished. */
 export const ZOMA_BACK_TO_AGENT = 'You can now go back to your agent and say: "Check my Zoma setup".';
+/** A finished step: the agent that sent the link is waiting on it (zoma_status wait=true) and carries on. */
+export { ZOMA_AGENT_CONTINUES };
 
 export interface ZomaDeviceFlowDeps {
   store: ZomaDeviceStore;
@@ -360,6 +363,8 @@ export interface ZomaPickerAccount {
   account_id: string;
   name: string;
   currency: string;
+  /** Meta's numeric ad account status (1 = active). Only the Meta picker carries it; absent = not shown. */
+  account_status?: number;
 }
 
 export type BrowserStep =
@@ -568,7 +573,12 @@ export async function resumeInBrowser(token: unknown, deps: ZomaDeviceFlowDeps =
 }
 
 const toPickerAccounts = (accounts: MetaAdAccountSelection[]): ZomaPickerAccount[] =>
-  accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency }));
+  accounts.map((a) => ({
+    account_id: a.account_id,
+    name: a.name,
+    currency: a.currency,
+    ...(typeof a.account_status === 'number' ? { account_status: a.account_status } : {}),
+  }));
 
 /**
  * Zoma's Meta callback. The signed OAuth state names the user AND the setup (`zoma` = deviceId);
@@ -686,7 +696,7 @@ async function mcpMetaConnectedPage(userId: string, chainIat: number | undefined
       ...(link ? { retryUrl: link, retryLabel: 'Reconnect Meta' } : {}),
     };
   }
-  return { kind: 'page', status: 200, title: 'Meta connected', message: `Thank you. Your Meta ad account is connected to Zoma.\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
+  return { kind: 'page', status: 200, title: 'Meta connected', message: `Thank you. Your Meta ad account is connected to Zoma.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
 }
 
 /** ENG-3134: Meta callback for an MCP-connected user — finalized server-side for the signed state's user. */
@@ -821,7 +831,7 @@ export async function finishPayment(
   if (params.t === undefined && params.mcp !== undefined) {
     return params.canceled !== undefined
       ? { kind: 'page', status: 200, title: 'Payment method not added', message: `Nothing was saved or charged.\n\n${ZOMA_BACK_TO_AGENT}` }
-      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged.\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
+      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
   }
   const claims = deps.links.verify(params.t, 'continue');
   const raw = claims ? await deps.store.getDevice(claims.zoma) : null;

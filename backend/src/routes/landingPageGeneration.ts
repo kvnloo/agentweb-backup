@@ -1492,9 +1492,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
     const { token } = await getGitHubOrgToken();
     const ghHeaders = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" };
 
-    if (branch !== "main") {
-      await ensureBranchExists(`https://api.github.com/repos/${owner}/${repoName}`, branch, ghHeaders, 30_000);
-    }
+    // False for "main"; true when the draft was just made (for example, right after a publish deleted it).
+    const branchJustCreated = await ensureBranchExists(`https://api.github.com/repos/${owner}/${repoName}`, branch, ghHeaders, 30_000);
 
     const { pushedCommitSha } = await commitFilesToRepoMain(
       repoFullName,
@@ -1503,7 +1502,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
       commit_message,
       4,
       branch,
-      expected_base_sha
+      expected_base_sha,
+      branchJustCreated
     );
 
     const isStaging = branch !== "main";
