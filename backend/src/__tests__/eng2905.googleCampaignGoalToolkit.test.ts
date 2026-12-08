@@ -17,11 +17,17 @@ function fixture() {
   return { deps, set: (s: any) => { state = s; } };
 }
 it('advertises only campaign goal LIST/UPDATE and narrowed goal arguments', () => {
-  const api = getGoogleToolkitManifest()[0];
-  expect(api.inputSchema.properties.entity_type.enum).toContain('CAMPAIGN_CONVERSION_GOAL');
-  expect(api.inputSchema.properties.entity_type.enum).not.toContain('CUSTOMER_CONVERSION_GOAL');
-  for (const key of ['resource_name', 'biddable', 'campaign_id']) expect(api.inputSchema.properties[key]).toBeDefined();
-  expect(api.description).toContain('CAMPAIGN_CONVERSION_GOAL');
+  // google_ads_read lists goals (campaign_id filter); google_ads_write updates them (resource_name, biddable).
+  const tools = getGoogleToolkitManifest();
+  const read = tools.find((t: any) => t.name === 'google_ads_read')!;
+  const api = tools.find((t: any) => t.name === 'google_ads_write')!;
+  for (const tool of [read, api]) {
+    expect(tool.inputSchema.properties.entity_type.enum).toContain('CAMPAIGN_CONVERSION_GOAL');
+    expect(tool.inputSchema.properties.entity_type.enum).not.toContain('CUSTOMER_CONVERSION_GOAL');
+    expect(tool.description).toContain('CAMPAIGN_CONVERSION_GOAL');
+  }
+  expect(read.inputSchema.properties.campaign_id).toBeDefined();
+  for (const key of ['resource_name', 'biddable']) expect(api.inputSchema.properties[key]).toBeDefined();
   expect(() => assertGoogleToolkitCall('call_google_ads_api', { ...args, action: 'LIST' })).not.toThrow();
   expect(isGoogleGuardedWrite('call_google_ads_api', args)).toBe(true);
   expect(() => assertGoogleToolkitCall('call_google_ads_api', { ...args, entity_type: 'CUSTOMER_CONVERSION_GOAL' })).toThrow();
