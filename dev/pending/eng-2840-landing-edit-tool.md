@@ -12,8 +12,12 @@ staged change so an older build is not shown as the preview.
 Found in review and fixed with it:
 - With `instructions` gone every publish of a page looked identical, so a second one was refused for 10 minutes. The tool
   now counts as safe to repeat, like `publish_landing_page_changes`.
-- A key with `content:publish` is now offered the page list and file tools in `tools/list` (many clients can only call
-  listed tools).
+- A key with `content:publish` and `tools:execute` is now offered the page list, file and publish tools in `tools/list`
+  (many clients can only call listed tools). A key without `tools:execute` could not call them and is no longer offered
+  the publisher.
+- A call carrying both `instructions` and `revert_last_publish` is refused rather than rolling the live page back.
+- `update_landing_page_files` could fail with "Not Found" right after a publish: the draft it had just recreated was not
+  visible to GitHub yet. That 404 is now retried, only when the branch was created by the same request.
 
 **Found, not fixed.** When publish answers `draft_behind_main`, it says to re-run the edit, but
 `update_landing_page_files` does not rebuild the draft on `main`.
