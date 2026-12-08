@@ -169,12 +169,12 @@ describe('content:publish (ENG-2840, publishing directly over MCP)', () => {
     }
   });
 
-  it('lists what it takes to change a landing page, and only what the key can call', () => {
-    const reads = ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file'];
-    for (const name of [...reads, 'update_landing_page_files']) expect(names(PUBLISHER)).toContain(name);
-    const readOnly = names(['tools:read', 'content:publish']);
-    for (const name of reads) expect(readOnly).toContain(name);
-    expect(readOnly).not.toContain('update_landing_page_files');
-    for (const name of [...reads, 'update_landing_page_files']) expect(names(['content:publish'])).not.toContain(name);
+  it('lists what it takes to change a landing page, only for a key that can call it', () => {
+    const tools = ['list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files'];
+    for (const name of tools) {
+      expect(names(PUBLISHER)).toContain(name);
+      expect(names(['tools:read', 'content:publish'])).not.toContain(name);
+      expect(names(['content:publish'])).not.toContain(name);
+    }
   });
 });
