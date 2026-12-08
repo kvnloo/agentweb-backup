@@ -344,6 +344,32 @@ describe('generateChatResponse — skill-session tool binding (ENG-1222)', () =>
   });
 });
 
+describe('generateChatResponse — admin tools follow the caller, not the chat', () => {
+  beforeEach(() => {
+    resetSharedMocks();
+    mockGetAdminToolNames.mockReturnValue(['list_all_clients']);
+    mockBuildSkillContext.mockReturnValue({ allowedToolNames: new Set(['send_notification']), installedSkillContextMsg: '' });
+    mockCallLLM.mockResolvedValueOnce(makeToolCallCompletion('list_all_clients')).mockResolvedValue(makeCompletion('Done'));
+    mockExecuteTool.mockResolvedValue({ clients: [] });
+    seedSession({ associatedSkills: [] });
+  });
+
+  const ask = (isDelegatedAdmin: boolean) =>
+    generateChatResponse('sess-1', 'list every client', { portalType: 'customer', userId: 'user-1', model: 'anthropic.claude-opus-5', isDelegatedAdmin });
+
+  it('does not run an admin tool for the customer', async () => {
+    await ask(false);
+    expect(mockExecuteTool).not.toHaveBeenCalled();
+    expect((mockBuildSkillContext.mock.calls[0] as any[])[4]).toBe(false);
+  });
+
+  it('runs it for support access', async () => {
+    await ask(true);
+    expect(mockExecuteTool).toHaveBeenCalledWith(expect.anything(), 'list_all_clients', expect.anything(), 'user-1', 'sess-1', false, expect.anything());
+    expect((mockBuildSkillContext.mock.calls[0] as any[])[4]).toBe(true);
+  });
+});
+
 describe('generateChatResponse — ENG-1222 attribution stamp + fabrication guard', () => {
   beforeEach(() => {
     resetSharedMocks();
