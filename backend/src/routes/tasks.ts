@@ -49,6 +49,7 @@ const upload = multer({
 
 // Initialize GCS with service account credentials
 import { getGCSPPrivateKey } from '../utils/secretsManager';
+import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
 
 // For Elastic Beanstalk deployment:
 // 1. Replace all newlines in the private key with [NEWLINE]
@@ -622,7 +623,8 @@ router.get('/:id/email-domain-status', authenticateToken, async (req: AuthReques
 });
 
 router.delete('/:id', deleteTask);
-router.post('/:id/execute', executeTask);
+// Starting a browser run spends on AgentWeb's account (a scheduled run does not come through here).
+router.post('/:id/execute', requireUsageAdmission, executeTask);
 router.put('/:id/executions/:executionId', updateTaskExecution);
 router.put('/:id/executions/:executionId/interactions/:interactionId', respondToInteraction);
 
@@ -630,7 +632,7 @@ router.put('/:id/executions/:executionId/interactions/:interactionId', respondTo
 router.post('/:id/upload-file', upload.single('file'), uploadFileToExecution);
 
 // Create revision execution
-router.post('/:id/executions/revision', authenticateToken, createRevisionExecution);
+router.post('/:id/executions/revision', authenticateToken, requireUsageAdmission, createRevisionExecution);
 
 // Update existing report
 router.post('/executions/update-report', authenticateToken, updateReport);
