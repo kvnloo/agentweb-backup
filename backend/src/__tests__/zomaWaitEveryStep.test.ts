@@ -71,6 +71,36 @@ describe('1. a plan started in Stripe Checkout', () => {
     // Every poll read the plan with mintLink false; only the final status read could mint.
     const pollCalls = getPlan.mock.calls.filter((c) => c[1]?.mintLink === false);
     expect(pollCalls.length).toBeGreaterThanOrEqual(3);
+    expect(getPlan.mock.calls.filter((c) => c[1]?.mintLink !== false)).toHaveLength(1);
+  });
+
+  it('a user who never answered the ads question: the wait reads no plan, so it does not report a change', async () => {
+    const getPlan = jest.fn(async () => ({ status: 'none', publish_enabled: false }));
+    const getUser = jest.fn().mockResolvedValue({ userId: 'u1', zomaAdsExperience: null, email: 'a@b.co' });
+    const since = await stateOf(deps({ getPlan, getUser }));
+    getPlan.mockClear();
+    const r: any = await runZomaTool('zoma_status', { wait: true, since }, { userId: 'u1' }, deps({ getPlan, getUser }));
+    expect(r.waited.changed).toBe(false);
+    expect(getPlan).not.toHaveBeenCalled();
+  });
+
+  it('a plan read that fails mid-wait is not a change', async () => {
+    const failed = { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now.', check_failed: true };
+    let reads = 0;
+    const getPlan = jest.fn(async (_u: string, opts?: { mintLink?: boolean }): Promise<Record<string, unknown>> =>
+      opts?.mintLink === false && ++reads > 1 ? failed : { status: 'canceled', publish_enabled: false });
+    const since = await stateOf(deps({ getPlan: jest.fn(async () => ({ status: 'canceled', publish_enabled: false })) }));
+    const r: any = await runZomaTool('zoma_status', { wait: true, since }, { userId: 'u1' }, deps({ getPlan }));
+    expect(r.waited.changed).toBe(false);
+  });
+
+  it('a since minted while the plan could not be read does not count as a change', async () => {
+    const failed = { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now.', check_failed: true };
+    const since = await stateOf(deps({ getPlan: jest.fn(async () => failed) }));
+    const d = deps({ getPlan: jest.fn(async () => ({ status: 'canceled', publish_enabled: false })) });
+    const r: any = await runZomaTool('zoma_status', { wait: true, since }, { userId: 'u1' }, d);
+    expect(r.waited.changed).toBe(false);
+    expect((d as any).sleep).toHaveBeenCalled();
   });
 
   it('with no open plan step, the plan is read once, not on every poll', async () => {
@@ -104,7 +134,14 @@ describe('3. links handed out by other tools tell the agent to wait', () => {
     ['Meta reconnect in a write refusal', `Reconnect Meta with this one-click link → ${CONNECT}`],
     ['a Zoma setup page', 'Connect Google Ads → https://api.agentweb.pro/api/zoma/google/start?t=abc'],
   ])('%s', (_label, message) => {
-    expect(zomaErrorNextStep(message)).toContain(ZOMA_WAIT_AFTER_LINK);
+    const step = zomaErrorNextStep(message);
+    expect(step).toContain('call zoma_status with wait=true');
+    // The wait comes before the retry: in the step's own words, or by the appended line's "Before any retry".
+    expect(step.indexOf('wait=true') < step.search(/retry/i) || step.includes(ZOMA_WAIT_AFTER_LINK)).toBe(true);
+  });
+
+  it('a step without its own wait gets the generic wait line appended', () => {
+    expect(zomaErrorNextStep('Connect Google Ads → https://api.agentweb.pro/api/zoma/google/start?t=abc')).toContain(ZOMA_WAIT_AFTER_LINK);
   });
 
   it('a message without a browser link gets no wait hint', () => {
@@ -114,6 +151,12 @@ describe('3. links handed out by other tools tell the agent to wait', () => {
 });
 
 describe("4. steps finished on Meta's side", () => {
+  it("Zoma's own write gate ('No payment method on file') still routes to zoma_status, not Meta billing", () => {
+    const step = zomaErrorNextStep('No payment method on file, so no change was made. Reads still work. Run zoma_status for the link to add one.');
+    expect(step).toMatch(/zoma_status for the link to add a payment method/);
+    expect(step).not.toContain('billing_hub');
+  });
+
   it("Meta's 'No Payment Method' points at Meta billing (not the Zoma plan) and the Meta-side wait", () => {
     const step = zomaErrorNextStep('Invalid parameter — No Payment Method: Update payment method: Visit the Billing and payment center to add a valid payment method.');
     expect(step).toMatch(/Meta's billing, not the Zoma plan/);
@@ -148,13 +191,32 @@ describe("4. steps finished on Meta's side", () => {
     const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: '111' }, { userId: 'u1' }, d);
     expect(r.waited).toEqual({ changed: true, seconds: 0 });
     expect((d as any).sleep).not.toHaveBeenCalled();
+    // Not "the user just finished": the card on the account may be the problem.
+    expect(r.summary).toMatch(/^Meta already shows a payment method on ad account act_111/);
+    expect(r.summary).toMatch(/expired or declined/);
   });
 
-  it('a Meta-side read that fails at the start is not watched, so it cannot fake a change', async () => {
+  it('a Meta-side read that fails at the start (no since): no silent wait, it says so at once', async () => {
     const readMetaAccount = jest.fn().mockRejectedValueOnce(new Error('graph down')).mockResolvedValue({ funding_source: '123' });
-    const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: '111' }, { userId: 'u1' }, deps({ readMetaAccount }));
+    const d = deps({ readMetaAccount });
+    const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: '111' }, { userId: 'u1' }, d);
+    expect(r.waited).toBeUndefined();
+    expect(r.summary).toMatch(/^Could not read ad account act_111 from Meta/);
+    expect((d as any).sleep).not.toHaveBeenCalled();
+    expect(readMetaAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it('with since, a failed first Meta read is not watched, so it cannot fake a change', async () => {
+    const readMetaAccount = jest.fn().mockRejectedValueOnce(new Error('graph down')).mockResolvedValue({ funding_source: '123' });
+    const since = await stateOf(deps());
+    const r: any = await runZomaTool('zoma_status', { wait: true, since, waiting_for: 'meta_payment_method', account_id: '111' }, { userId: 'u1' }, deps({ readMetaAccount }));
     expect(r.waited.changed).toBe(false);
     expect(readMetaAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it('an account_id that is not a string or number is ignored, never a crash', async () => {
+    const r: any = await runZomaTool('zoma_status', { wait: true, waiting_for: 'meta_payment_method', account_id: { toString: 1 } }, { userId: 'u1' }, deps());
+    expect(r.setup_state).toMatch(/^[0-9a-f]{12}$/);
   });
 
   it('an unknown waiting_for or a non-numeric account is ignored (plain wait)', async () => {

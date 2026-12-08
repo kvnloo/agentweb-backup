@@ -519,6 +519,8 @@ export interface ZomaPlanSummary {
   /** Early-signup free period: publishing is allowed without a plan until this date (display string). */
   free_until?: string;
   error?: string;
+  /** The plan could not be read (Stripe error): status is a placeholder, not the user's real state. */
+  check_failed?: true;
 }
 
 /** zoma_status plan section. Mints a pay link only when there is no plan that allows publishing. */
@@ -565,7 +567,7 @@ export async function getZomaPlanSummary(
     return summary;
   } catch (error) {
     console.error('[zoma-billing] plan summary failed:', error instanceof Error ? error.message : error);
-    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.' };
+    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.', check_failed: true };
   }
 }
 

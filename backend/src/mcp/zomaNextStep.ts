@@ -69,10 +69,12 @@ const BROWSER_STEP_LINK =
   /https:\/\/(www\.)?facebook\.com\/v[\d.]+\/dialog\/oauth|https:\/\/accounts\.google\.com\/|https:\/\/www\.linkedin\.com\/oauth\/|https:\/\/(api\.)?(x|twitter)\.com\/oauth|https:\/\/[^\s]+\/api\/(zoma|oauth)\//i;
 
 export const ZOMA_WAIT_AFTER_LINK =
-  'After giving the user the link, call zoma_status with wait=true: it returns as soon as they finish in the browser, so they do not need to come back and say so.';
+  'Before any retry: after giving the user the link, call zoma_status with wait=true. It returns as soon as they finish in the browser, so they do not need to come back and say so; retry after it returns.';
 
 /** Meta refused because the AD ACCOUNT has no payment method (Meta's billing, not the Zoma plan). */
-const META_NO_PAYMENT_METHOD = /No Payment Method|Billing and payment center/i;
+// Case-sensitive on Meta's own capitalisation: Zoma's write gate says "No payment method on file" (zomaOnboarding.ts),
+// which is the Zoma plan's card and must keep routing to zoma_status.
+const META_NO_PAYMENT_METHOD = /\bNo Payment Method\b(?! on file)|Billing and payment center/;
 const META_BILLING_NEXT =
   "Tell the user Meta needs a payment method on this ad account before it can run ads (this is Meta's billing, not the Zoma plan). " +
   'They add it at https://business.facebook.com/billing_hub/payment_settings for this ad account. Then call zoma_status with wait=true, ' +
@@ -91,7 +93,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   // A catalog tool on a connection that did not grant the catalog permissions (zomaCatalogAccess.ts): the fix is
   // the reconnect link in the message, not zoma_status or Meta Business settings.
   if (isMetaCatalogReconnectRefusal(message)) {
-    return 'Give the user the reconnect link from this message. After they approve product catalog access on Meta\'s screen, retry once.';
+    return 'Give the user the reconnect link from this message. Then call zoma_status with wait=true: it returns when they approve product catalog access on Meta\'s screen. Then retry once.';
   }
   // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
   // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
