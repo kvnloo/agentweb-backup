@@ -97,6 +97,27 @@ function page(res: Response, status: number, title: string, body: string, formAc
     .send(zomaPageDocument(title, body));
 }
 
+// Meta ad account status, labelled and coloured as Emma's portal picker does (MetaAdAccountModal):
+// active is good, disabled and closed are bad, everything else (including unknown codes) is a caution.
+const META_ACCOUNT_STATUS_LABELS: Record<number, string> = {
+  1: 'Active',
+  2: 'Disabled',
+  3: 'Unsettled',
+  7: 'Pending Review',
+  8: 'Pending Settlement',
+  9: 'In Grace Period',
+  100: 'Pending Closure',
+  101: 'Closed',
+};
+const META_ACCOUNT_ACTIVE = 1;
+
+function accountStatusHtml(status: number | undefined): string {
+  if (typeof status !== 'number') return '';
+  const label = META_ACCOUNT_STATUS_LABELS[status] ?? 'Unknown';
+  const tone = status === META_ACCOUNT_ACTIVE ? 'good' : status === 2 || status === 101 ? 'bad' : 'other';
+  return ` · <span class="status status-${tone}">${escapeHtml(label)}</span>`;
+}
+
 function codeForm(message?: string) {
   return (
     (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your account.</p>') +
@@ -122,11 +143,14 @@ function renderStep(res: Response, step: BrowserStep, req?: Request) {
     );
   }
   if (step.kind === 'pick_account') {
+    // Pre-check the first active account so a disabled or closed one is never picked by default;
+    // with none active, the first account as before. Every account stays selectable.
+    const preChecked = Math.max(0, step.accounts.findIndex((a) => a.account_status === META_ACCOUNT_ACTIVE));
     const options = step.accounts
       .map(
         (a, i) =>
-          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === 0 ? ' checked' : ''}> ` +
-          `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})</small></span></label>`,
+          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === preChecked ? ' checked' : ''}> ` +
+          `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})${accountStatusHtml(a.account_status)}</small></span></label>`,
       )
       .join('');
     const lead = step.message ?? (step.confirm ? '' : 'Pick the Meta ad account(s) Zoma should manage.');
