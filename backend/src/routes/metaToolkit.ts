@@ -274,7 +274,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               ? params.protocolVersion
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP', version: '1.0.0' },
+          serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
           instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
         });
       }
