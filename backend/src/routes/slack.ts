@@ -252,6 +252,26 @@ async function handleSlackSessionResponse(params: {
   }
 }
 
+/** Whether this is an admin Slack channel (several via the slack_admin_channels JSON array). */
+async function isAdminSlackChannel(channel: string): Promise<boolean> {
+  const { settingsService } = await import('../services/settingsService');
+  const adminChannelsSetting = await settingsService.getSetting('slack_admin_channels');
+  let adminChannelIds: string[] = [];
+  if (adminChannelsSetting?.settingValue) {
+    try {
+      adminChannelIds = JSON.parse(adminChannelsSetting.settingValue);
+    } catch {
+      adminChannelIds = [];
+    }
+  }
+  // Legacy fallback: single-channel setting
+  if (adminChannelIds.length === 0) {
+    const legacySetting = await settingsService.getSetting('slack_admin_channel');
+    if (legacySetting?.settingValue) adminChannelIds = [legacySetting.settingValue];
+  }
+  return Array.isArray(adminChannelIds) && adminChannelIds.includes(channel);
+}
+
 async function handleMappedSlackThreadResponse(params: {
   channel: string;
   threadTs: string;
@@ -297,7 +317,10 @@ async function handleMappedSlackThreadResponse(params: {
   const llmModel = session.llmModel || await agentModeService.getDefaultModel();
   await claimSlackAssistantStatus(channel, threadTs);
   try {
-    const response = await cronJobRegistry.track('slackThreadAgentTurn', generateSessionResponse(sessionId, formattedMessage, userId, llmModel, attachments));
+    // Support access only for a message from the admin channel, in a chat opened for support.
+    const supportAccess: [] | [undefined, undefined, true] =
+      session.delegateInfo?.isDelegated === true && await isAdminSlackChannel(channel) ? [undefined, undefined, true] : [];
+    const response = await cronJobRegistry.track('slackThreadAgentTurn', generateSessionResponse(sessionId, formattedMessage, userId, llmModel, attachments, ...supportAccess));
     if (response.content) await postThreadResponse(channel, threadTs, citeForSlack(response));
     else await postThreadResponse(channel, threadTs, 'I completed the task but was unable to format a response. Please check the portal for results or try again.');
   } catch (genError) {
@@ -567,22 +590,7 @@ router.post("/events", express.raw({ type: 'application/json', limit: '1mb' }), 
             }
           }
 
-          // Check if this is an admin Slack channel (supports multiple channels via slack_admin_channels JSON array)
-          const adminChannelsSetting = await settingsService.getSetting('slack_admin_channels');
-          let adminChannelIds: string[] = [];
-          if (adminChannelsSetting?.settingValue) {
-            try {
-              adminChannelIds = JSON.parse(adminChannelsSetting.settingValue);
-            } catch {
-              adminChannelIds = [];
-            }
-          }
-          // Legacy fallback: single-channel setting
-          if (adminChannelIds.length === 0) {
-            const legacySetting = await settingsService.getSetting('slack_admin_channel');
-            if (legacySetting?.settingValue) adminChannelIds = [legacySetting.settingValue];
-          }
-          const isAdminChannel = adminChannelIds.includes(channel);
+          const isAdminChannel = await isAdminSlackChannel(channel);
 
           let user = null;
           let delegateInfo: { adminUserId: string; adminEmail: string; isDelegated: boolean } | undefined;

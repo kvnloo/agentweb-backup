@@ -2051,6 +2051,8 @@ async function scheduleAutoMediaContinuation(
   // ENG-2816: whether the request being continued came from a share-link visitor. Carried through every round like
   // isUnattendedRun: dropping it would run the follow-up with the owner's full tool set over a visitor's request.
   isInteractiveShare: boolean = false,
+  // Whether the turn being continued was started with support access. Carried through every round.
+  isDelegatedAccess: boolean = false,
 ): Promise<void> {
   if (round > AUTO_MEDIA_CONTINUATION_MAX_ROUNDS) {
     console.error(
@@ -2151,7 +2153,7 @@ async function scheduleAutoMediaContinuation(
       undefined, // attachments
       isInteractiveShare || undefined, // isInteractiveShare (ENG-2816: kept for a visitor's request, see the parameter)
       undefined, // pageContext
-      undefined, // isDelegatedAccess
+      isDelegatedAccess || undefined, // isDelegatedAccess (of the turn that started this chain)
       undefined, // ishareSenderInfo
       undefined, // answerAck
       undefined, // answeredQuestionMeta
@@ -2258,7 +2260,7 @@ async function scheduleAutoMediaContinuation(
         // (the try/catch above now guards its one known throw point), but every
         // fire-and-forget call site catches defensively anyway, so a future,
         // unanticipated throw logs instead of becoming an unhandled rejection.
-        scheduleAutoMediaContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isInteractiveShare).catch((chainErr) =>
+        scheduleAutoMediaContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isInteractiveShare, isDelegatedAccess).catch((chainErr) =>
           console.error(`AgentMode: media auto-continuation chain failed for session ${sessionId}:`, chainErr),
         );
       }
@@ -2694,6 +2696,8 @@ async function scheduleAutoWorkPlanContinuation(
   round: number,
   // ENG-669 (#3676 follow-up 2): see scheduleAutoMediaContinuation.
   isUnattendedRun: boolean,
+  // See scheduleAutoMediaContinuation.
+  isDelegatedAccess: boolean = false,
 ): Promise<void> {
   if (round > AUTO_WORK_PLAN_CONTINUATION_MAX_ROUNDS) {
     console.error(
@@ -2884,7 +2888,7 @@ async function scheduleAutoWorkPlanContinuation(
       undefined, // attachments
       undefined, // isInteractiveShare
       undefined, // pageContext
-      undefined, // isDelegatedAccess
+      isDelegatedAccess || undefined, // isDelegatedAccess (of the turn that started this chain)
       undefined, // ishareSenderInfo
       undefined, // answerAck
       undefined, // answeredQuestionMeta
@@ -2967,7 +2971,7 @@ async function scheduleAutoWorkPlanContinuation(
       autoContinuationSessions.delete(sessionId);
       releaseSessionGeneration(sessionId);
       if (stillStalled) {
-        scheduleAutoWorkPlanContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun).catch((chainErr) =>
+        scheduleAutoWorkPlanContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isDelegatedAccess).catch((chainErr) =>
           console.error(`AgentMode: work-plan auto-continuation chain failed for session ${sessionId}:`, chainErr),
         );
       }
@@ -10190,10 +10194,11 @@ async function runSessionTurn(
   } else {
     turnRouting = messageRoutingOf(turnModelDecision, llmModel);
   }
-  // Some server-side callers (notably Slack) resume a persisted delegated
-  // session without carrying the HTTP request's delegation flag. Preserve the
-  // session's authority when dispatching the turn to the worker.
-  const effectiveIsDelegatedAccess = isDelegatedAccess || session.delegateInfo?.isDelegated === true;
+  // Support (admin) access belongs to whoever started THIS turn, never to the chat: a chat support opened is also the
+  // customer's own chat, and later messages in it come from the customer, their email, their API key or a share link.
+  // A server-side caller acting for support says so itself (Slack admin channel, the support request that started a
+  // work item, the automatic follow-ups of such a turn). A share-link visitor never has it.
+  const effectiveIsDelegatedAccess = isDelegatedAccess === true && !isInteractiveShare;
 
   // Check message limit before starting a new turn so in-progress writes (e.g. tool
   // system messages) that pushed the count over the limit don't silently drop the
@@ -12196,7 +12201,7 @@ export const agentModeController = {
               timedOutSession?.workPlan?.autocomplete === true &&
               workPlanHasUnfinishedAutocompleteWork(timedOutSession.workPlan, timedOutSession.calledFunctions)
             ) {
-              setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+              setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false, isDelegatedAccessForMessage).catch((err) =>
                 console.error(`AgentMode: work-plan auto-continuation (whole-turn timeout) failed for session ${sessionId}:`, err),
               ));
             }
@@ -12228,7 +12233,7 @@ export const agentModeController = {
               // slow turn that merely made images along the way doesn't get an unwanted
               // extra continuation call.
               if (hasPersistedMediaBudgetDeferral(timedOutSession?.messages, turnStartMs)) {
-                setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+                setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false, false, isDelegatedAccessForMessage).catch((err) =>
                   console.error(`AgentMode: media auto-continuation (whole-turn timeout) failed for session ${sessionId}:`, err),
                 ));
               }
@@ -12279,7 +12284,7 @@ export const agentModeController = {
       // claims the generation lock only after THIS request has released it.
       // ENG-2113: automatic follow-up turns would run on AgentWeb's models; on the plan route the user is asked to continue instead.
       if (!planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasDeferredMediaBudgetToolCall(response.toolCalls)) {
-        setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+        setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false, false, isDelegatedAccessForMessage).catch((err) =>
           console.error(`AgentMode: media auto-continuation (soft deferral) failed for session ${sessionId}:`, err),
         ));
       }
@@ -12291,7 +12296,7 @@ export const agentModeController = {
       // contract, and the session then sat idle for 3+ hours. Auto-fire the continuation
       // ourselves, same setImmediate-after-release pattern as the media case above.
       if (!planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasStalledAutocompleteWorkPlan(response.workPlan, response.toolCalls, response.calledFunctions)) {
-        setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+        setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false, isDelegatedAccessForMessage).catch((err) =>
           console.error(`AgentMode: work-plan auto-continuation failed for session ${sessionId}:`, err),
         ));
       } else if (!planRoute && response.workPlan?.autocomplete && hasNonRetryableWorkPlanStatusBlock(response.toolCalls)) {
