@@ -423,4 +423,20 @@ describe('LinkedIn post no longer reachable → config (ENG-3256)', () => {
       classifyToolFailureType('Error', 'Failed to list comments: LinkedIn Error: Syntax exception in path variables'),
     ).toBe('bug');
   });
+  it('does not misfile our own post_urn refusal that quotes the phrase', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        'Invalid post_urn "unable to obtain activity for urn". post_urn must be a LinkedIn post URN such as urn:li:share:123',
+      ),
+    ).not.toBe('config');
+  });
+  it('does not misfile a 500 carrying the phrase', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        'LinkedIn Error: Unable to obtain activity for urn: urn:li:share:1 (status 500 Internal Server Error)',
+      ),
+    ).not.toBe('config');
+  });
 });
