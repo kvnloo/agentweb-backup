@@ -830,20 +830,25 @@ export async function runZomaTool(
   deps: ZomaOnboardingDeps = defaultDeps,
 ) {
   if (name === 'zoma_status') {
-    const wait = (args as { wait?: unknown } | null | undefined)?.wait;
-    if (wait !== undefined && typeof wait !== 'boolean') throw new ZomaNotReadyError('wait must be true or false.');
-    const since = (args as { since?: unknown } | null | undefined)?.since;
-    if (since !== undefined && (typeof since !== 'string' || !/^[0-9a-f]{12}$/.test(since))) {
-      throw new ZomaNotReadyError('since must be the setup_state value from an earlier zoma_status result.');
-    }
+    // Lenient on purpose: models send optional fields as null or "true". Only true / "true" waits; anything
+    // else is a plain status call, never an error. A since that is not a setup_state is ignored.
+    const rawWait = (args as { wait?: unknown } | null | undefined)?.wait;
+    const wantsWait = rawWait === true || rawWait === 'true';
+    const rawSince = (args as { since?: unknown } | null | undefined)?.since;
+    const since = typeof rawSince === 'string' && /^[0-9a-f]{12}$/.test(rawSince) ? rawSince : undefined;
     // ENG-3128: an agent that asked "How familiar are you with ads?" in chat records the answer here.
     const raw = (args as { ads_experience?: unknown } | null | undefined)?.ads_experience;
+    let newAnswer = false;
     if (raw !== undefined) {
       const answer = parseZomaAdsExperience(raw);
       if (!answer) throw new ZomaNotReadyError(`ads_experience must be one of: ${ZOMA_ADS_EXPERIENCE_VALUES.join(', ')}.`);
-      await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
+      // An agent may carry the answer it already recorded along on a wait call: that is not a new answer.
+      newAnswer = parseZomaAdsExperience((await deps.getUser(context.userId))?.zomaAdsExperience) !== answer;
+      if (newAnswer) await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
     }
-    const waiting = wait === true && raw === undefined ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since as string | undefined) : undefined;
+    // A new answer is what produces the first setup link, which the user has not seen yet: nothing to wait for.
+    const waiting = wantsWait && !newAnswer ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since) : undefined;
+    const skippedWait = wantsWait && newAnswer;
     const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
     const setupState = setupStateToken(setupSignature(readiness));
     // A change between the last poll and this final read still counts.
@@ -853,7 +858,10 @@ export async function runZomaTool(
       return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null, ...(waited ? { waited } : {}) };
     }
     const summary = formatZomaStatus(readiness);
-    if (!waited) return { summary: withWaitHint(summary, readiness, setupState), ...readiness, setup_state: setupState };
+    if (!waited) {
+      const note = skippedWait ? 'Answer recorded, so no wait this time: give the user the link below first.\n\n' : '';
+      return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState };
+    }
     const lead = waited.changed
       ? 'The user just finished a setup step. Here is where setup stands now:'
       : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
