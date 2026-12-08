@@ -231,6 +231,8 @@ export async function requireUsageAdmission(
       const blockCopy = buildUsageBlockCopy({ month: usageStatus.month, paygBlock: usageStatus.paygBlock });
       res.status(429).json({
         error: blockCopy.message,
+        // The portal's task pages show `message`; without it a refusal read as a generic failure.
+        message: blockCopy.message,
         usageBlock: blockCopy,
         tokenUsage: toCustomerTokenUsage(usageStatus),
       });
