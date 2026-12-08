@@ -2885,7 +2885,7 @@ mcpToolRegistry.register({
   name: 'list_landing_page_files',
   definition: {
     name: 'list_landing_page_files',
-    description: 'List all files in a deployed landing page\'s GitHub repository. Use this to see what files exist. Note: for code edits, prefer using coding_agent which handles file listing internally.',
+    description: 'List all files in a deployed landing page\'s GitHub repository. Use this to see what files exist. Note: if you have the coding_agent tool, prefer it for code edits; it handles file listing internally.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2907,7 +2907,7 @@ mcpToolRegistry.register({
   name: 'read_landing_page_file',
   definition: {
     name: 'read_landing_page_file',
-    description: 'Read the contents of a specific file in a deployed landing page\'s GitHub repository. Note: for code edits, prefer using coding_agent which handles file reading and editing internally.',
+    description: 'Read the contents of a specific file in a deployed landing page\'s GitHub repository. Note: if you have the coding_agent tool, prefer it for code edits; it handles file reading and editing internally.',
     inputSchema: {
       type: 'object',
       properties: {
