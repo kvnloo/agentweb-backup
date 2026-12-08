@@ -348,9 +348,11 @@ async function loadGeminiFunctionDeclarations(
     const profileTools = toolProfile === 'onboarding'
       ? rawTools.filter((tool) => ONBOARDING_LIVE_TOOLS.has(tool?.function?.name))
       : rawTools;
-    const closed = await Promise.all(profileTools.map((tool) => isClosedAdminTool(tool?.function?.name, userId)));
+    // One lookup answers for every admin tool in the list.
+    const adminTool = profileTools.find((tool) => isAdminToolName(tool?.function?.name));
+    const adminClosed = adminTool ? await isClosedAdminTool(adminTool.function.name, userId) : false;
     const declarations = profileTools
-      .filter((_, index) => !closed[index])
+      .filter((tool) => !(adminClosed && isAdminToolName(tool?.function?.name)))
       .map(toGeminiFunctionDeclaration)
       .filter((d): d is any => d !== null);
     console.log(

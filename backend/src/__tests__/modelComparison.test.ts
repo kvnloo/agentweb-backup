@@ -1516,4 +1516,3 @@ describe('admin turns in the history a comparison reads', () => {
     expect(await sentFor({ ...OWNER, isAdmin: true })).toContain('SECRET-546');
   });
 });
-
