@@ -38,12 +38,8 @@ const app = express();
 app.use(express.json());
 app.use('/api/tasks', router);
 
-const STARTS = [
-  ['execute', '/api/tasks/t1/execute', mockExecuteTask],
-  ['revision', '/api/tasks/t1/executions/revision', mockCreateRevision],
-] as const;
-
-describe.each(STARTS)('POST %s', (_label, url, start) => {
+describe('POST /api/tasks/:id/execute', () => {
+  const url = '/api/tasks/t1/execute';
   beforeEach(() => jest.clearAllMocks());
 
   it('is refused for an account over its limit, and nothing is started', async () => {
@@ -53,21 +49,38 @@ describe.each(STARTS)('POST %s', (_label, url, start) => {
 
     expect(res.status).toBe(429);
     expect(res.body.usageBlock).toBeDefined();
+    // The portal's task pages show `message`.
+    expect(res.body.message).toBe(res.body.error);
+    expect(res.body.message).toEqual(expect.any(String));
     expect(mockCheckTokenUsage).toHaveBeenCalledWith('user123', { recordAdmission: true });
-    expect(start).not.toHaveBeenCalled();
+    expect(mockExecuteTask).not.toHaveBeenCalled();
   });
 
   it('runs for an account within its limit', async () => {
     mockCheckTokenUsage.mockResolvedValue({ allowed: true, month: '2026-12' });
 
     expect((await request(app).post(url).send({})).status).toBe(200);
-    expect(start).toHaveBeenCalledTimes(1);
+    expect(mockExecuteTask).toHaveBeenCalledTimes(1);
   });
 
   it('is not started when the usage cannot be read', async () => {
     mockCheckTokenUsage.mockRejectedValue(new Error('meter unavailable'));
 
     expect((await request(app).post(url).send({})).status).toBe(500);
-    expect(start).not.toHaveBeenCalled();
+    expect(mockExecuteTask).not.toHaveBeenCalled();
+  });
+});
+
+// The agent engine posts a revision after a run to reformat the report for email, with a token that looks like the
+// owner's own. Gating this route would mail an over-limit account's subscribers the unformatted report.
+describe('POST /api/tasks/:id/executions/revision', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('is not usage-gated', async () => {
+    mockCheckTokenUsage.mockResolvedValue({ allowed: false, month: '2026-12' });
+
+    expect((await request(app).post('/api/tasks/t1/executions/revision').send({})).status).toBe(200);
+    expect(mockCreateRevision).toHaveBeenCalledTimes(1);
+    expect(mockCheckTokenUsage).not.toHaveBeenCalled();
   });
 });

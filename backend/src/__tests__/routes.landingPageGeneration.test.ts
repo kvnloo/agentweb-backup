@@ -3565,6 +3565,17 @@ describe("an account over its usage limit", () => {
     expect(mockIterateLandingPage).not.toHaveBeenCalled();
   });
 
+  it("does not use up the hourly generation slots while refused", async () => {
+    for (let i = 0; i < 12; i += 1) {
+      expect((await request(app).post("/api/landing-pages/v0/generate").send({ prompt: "a page" })).status).toBe(429);
+    }
+    mockCheckTokenUsage.mockResolvedValue({ allowed: true, month: "2026-12" } as any);
+
+    const res = await request(app).post("/api/landing-pages/v0/generate").send({});
+
+    expect(res.status).toBe(400);
+  });
+
   it.each(["publish", "revert-publish"])("can still %s a page it already has", async (action) => {
     const res = await request(app).post(`/api/landing-pages/v0/generated/page-1/${action}`).send({ branch: "draft/agentweb-preview" });
 
