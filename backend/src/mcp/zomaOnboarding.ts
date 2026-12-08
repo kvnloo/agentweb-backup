@@ -198,6 +198,8 @@ export interface ZomaOnboardingDeps {
   /** ENG-3134: origin of Zoma's own pages (card return, docs) — the API, never the Emma app. */
   pagesUrl: () => string;
   now: () => number;
+  /** zoma_status wait=true: pause between state checks; defaults to setTimeout. */
+  sleep?: (ms: number) => Promise<void>;
   getUsage: (userId: string, range: { start: string; end: string }) => Promise<McpUserUsage>;
   /** ENG-3128: persist the ads-experience answer on the user row. */
   saveAdsExperience?: (userId: string, answer: ZomaAdsExperience) => Promise<void>;
@@ -743,6 +745,66 @@ export function formatZomaUsage(u: McpUserUsage, billing?: ZomaBillingUsage, goo
 export const ZOMA_READ_ONLY_STATUS_NOTE =
   'This connection is read-only: reading and reporting work here. Changes need Zoma connected from Claude, ChatGPT, Codex or Cursor.';
 
+/**
+ * zoma_status wait=true: the agent hands the user a setup link (Meta, Google, X, LinkedIn, payment) and then
+ * waits inside this call, so it carries on by itself when the user finishes, instead of the user coming back
+ * to say "done". An MCP server cannot start a model turn on its own; a tool call that is still open is the
+ * one place the agent is listening. State is read without minting links (no Stripe session, no OAuth state)
+ * every ZOMA_STATUS_WAIT_POLL_MS, for at most ZOMA_STATUS_WAIT_MS so the call stays under client tool
+ * timeouts; the agent calls again while the user is still on the link.
+ */
+export const ZOMA_STATUS_WAIT_MS = 45_000;
+export const ZOMA_STATUS_WAIT_POLL_MS = 3_000;
+
+/** What the user can finish in a browser. A change in any of these ends the wait. */
+function setupSignature(r: ZomaReadiness): string {
+  return JSON.stringify([
+    r.ads_experience,
+    r.payment.ready,
+    r.meta.ready,
+    r.meta.accounts.map((a) => `${a.account_id}:${a.ads_management}`).sort(),
+    r.meta.reason ?? null,
+    r.blocker ? JSON.stringify(r.blocker) : null,
+    r.google_ads.ready,
+    r.google_ads.accounts.map((a: any) => String(a.customer_id ?? a.account_id ?? '')).sort(),
+    r.x_ads?.ready ?? null,
+    r.x_ads?.accounts.map((a) => a.account_id).sort() ?? null,
+    r.linkedin_ads?.ready ?? null,
+    r.linkedin_ads?.reason ?? null,
+    r.linkedin_ads?.accounts.map((a) => a.account_id).sort() ?? null,
+  ]);
+}
+
+async function waitForSetupChange(userId: string, deps: ZomaOnboardingDeps, readOnly: boolean): Promise<{ changed: boolean; seconds: number }> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const read = async () => setupSignature(await getZomaReadiness(userId, deps, { mintLinks: false, ...(readOnly ? { readOnly: true } : {}) }));
+  const before = await read();
+  const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
+  for (let i = 1; i <= polls; i++) {
+    await sleep(ZOMA_STATUS_WAIT_POLL_MS);
+    let now: string;
+    try {
+      now = await read();
+    } catch {
+      continue; // a transient read failure is not a change; the final zoma_status read reports any real error
+    }
+    if (now !== before) return { changed: true, seconds: Math.round((i * ZOMA_STATUS_WAIT_POLL_MS) / 1000) };
+  }
+  return { changed: false, seconds: Math.round((polls * ZOMA_STATUS_WAIT_POLL_MS) / 1000) };
+}
+
+/** True when this status hands the user a setup link to open in a browser. */
+function hasSetupLink(r: ZomaReadiness): boolean {
+  return Boolean(r.payment.link || r.meta.link || r.google_ads.link || r.x_ads?.link || r.linkedin_ads?.link);
+}
+
+export const ZOMA_WAIT_HINT =
+  'After giving the user the link, call zoma_status with wait=true: it returns as soon as they finish in the browser (or after about 45 seconds with no change; then call it again while they are still on the link).';
+
+function withWaitHint(summary: string, r: ZomaReadiness): string {
+  return hasSetupLink(r) ? `${summary}\n\n${ZOMA_WAIT_HINT}` : summary;
+}
+
 /** Tool entry point for the toolkit gateway. Returns the text plus the structured state. */
 export async function runZomaTool(
   name: ZomaToolName,
@@ -758,12 +820,20 @@ export async function runZomaTool(
       if (!answer) throw new ZomaNotReadyError(`ads_experience must be one of: ${ZOMA_ADS_EXPERIENCE_VALUES.join(', ')}.`);
       await (deps.saveAdsExperience ?? defaultDeps.saveAdsExperience!)(context.userId, answer);
     }
+    const wait = (args as { wait?: unknown } | null | undefined)?.wait;
+    if (wait !== undefined && typeof wait !== 'boolean') throw new ZomaNotReadyError('wait must be true or false.');
+    const waited = wait === true && raw === undefined ? await waitForSetupChange(context.userId, deps, context.readOnly === true) : undefined;
     const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
     // ENG-3134: a friend's whole answer is the thank-you — no checklist, links or setup state.
     if (readiness.ads_experience === 'not_interested') {
       return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null };
     }
-    return { summary: formatZomaStatus(readiness), ...readiness };
+    const summary = formatZomaStatus(readiness);
+    if (!waited) return { summary: withWaitHint(summary, readiness), ...readiness };
+    const lead = waited.changed
+      ? 'The user just finished a setup step. Here is where setup stands now:'
+      : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
+    return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness) : summary}`, ...readiness, waited };
   }
   if (name === 'zoma_usage') {
     const usage = await deps.getUsage(context.userId, currentUsageMonth(deps.now()));

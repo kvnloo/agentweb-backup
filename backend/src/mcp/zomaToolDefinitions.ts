@@ -95,6 +95,10 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
             enum: ['runs_ads', 'new_to_ads', 'not_interested'],
             description: `The user's answer to "How familiar are you with ads?": runs_ads = already runs ads or uses the ${google ? 'Meta/Google' : 'Meta'} MCP; new_to_ads = interested but never ran ads; not_interested = not interested, just a friend. Omit to only check status.`,
           },
+          wait: {
+            type: 'boolean',
+            description: 'After handing the user a setup link: true waits (up to about 45 seconds) and returns as soon as they finish that step in the browser, so you can carry on without them coming back to say so. Call again while they are still on the link.',
+          },
         },
         additionalProperties: false,
       },
