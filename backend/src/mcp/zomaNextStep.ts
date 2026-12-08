@@ -60,8 +60,31 @@ const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
 
+/**
+ * A message that sends the user to a browser step Zoma can see finishing: a Meta / Google / LinkedIn / X
+ * connect or reconnect, or one of Zoma's own setup pages. The agent then waits in zoma_status (wait=true)
+ * instead of the user coming back to say they are done.
+ */
+const BROWSER_STEP_LINK =
+  /https:\/\/(www\.)?facebook\.com\/v[\d.]+\/dialog\/oauth|https:\/\/accounts\.google\.com\/|https:\/\/www\.linkedin\.com\/oauth\/|https:\/\/(api\.)?(x|twitter)\.com\/oauth|https:\/\/[^\s]+\/api\/(zoma|oauth)\//i;
+
+export const ZOMA_WAIT_AFTER_LINK =
+  'After giving the user the link, call zoma_status with wait=true: it returns as soon as they finish in the browser, so they do not need to come back and say so.';
+
+/** Meta refused because the AD ACCOUNT has no payment method (Meta's billing, not the Zoma plan). */
+const META_NO_PAYMENT_METHOD = /No Payment Method|Billing and payment center/i;
+const META_BILLING_NEXT =
+  "Tell the user Meta needs a payment method on this ad account before it can run ads (this is Meta's billing, not the Zoma plan). " +
+  'They add it at https://business.facebook.com/billing_hub/payment_settings for this ad account. Then call zoma_status with wait=true, ' +
+  'waiting_for=meta_payment_method and account_id set to this ad account: it returns when Meta has the payment method; then retry.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
+  const step = baseErrorNextStep(message, options);
+  return BROWSER_STEP_LINK.test(message) && !/wait=true/.test(step) ? `${step} ${ZOMA_WAIT_AFTER_LINK}` : step;
+}
+
+function baseErrorNextStep(message: string, options: ZomaNextStepOptions): string {
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
@@ -98,6 +121,7 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
   if (/preview_token|PREVIEW/i.test(message)) {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }
+  if (META_NO_PAYMENT_METHOD.test(message)) return META_BILLING_NEXT;
   if (/payment method/i.test(message)) return 'Call zoma_status for the link to add a payment method (nothing is charged), then retry.';
   if (/read-only/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
@@ -132,6 +156,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (result.ads_experience === 'not_interested' || result.summary === ZOMA_NOT_INTERESTED_MESSAGE) return null;
     if (toolName === 'zoma_status') return null; // its summary/next_step is the setup order
     if (typeof result.next_step === 'string' && result.next_step) return null;
+    if (result.status === 'TERMS_NOT_ACCEPTED' && typeof result.terms_url === 'string') {
+      return "Give the user terms_url to accept Meta's Custom Audience Terms. Then call zoma_status with wait=true, waiting_for=meta_custom_audience_terms and account_id set to this ad account: it returns as soon as they accept; then repeat the same request.";
+    }
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
