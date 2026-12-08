@@ -7,3 +7,7 @@ those. It is no longer read from the stored chat. Admin tools are listed only fo
 
 If a server-side path should act for support, pass `isDelegatedAccess` to `generateSessionResponse`. Never derive it
 from `session.delegateInfo` alone.
+
+A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
+share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
+so it checks admin access there too.
