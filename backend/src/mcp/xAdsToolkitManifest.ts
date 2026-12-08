@@ -13,6 +13,7 @@
  * Everything else is refused before any account or X call.
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
 import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
@@ -33,6 +34,13 @@ export const X_ADS_WRITES: Record<string, readonly string[]> = {
   MEDIA: ['UPLOAD'],
   AD_POST: ['CREATE'],
 };
+
+/** ENG-3231: the writes behind ZOMA_X_ADS_MEDIA_ENABLED (ads from the user's own creative). */
+const X_ADS_MEDIA_ENTITIES = ['MEDIA', 'AD_POST'];
+/** The write surface right now: MEDIA and AD_POST only while the media flag is on. */
+export function xAdsWriteSurface(media: boolean = xAdsMediaEnabled()): Record<string, readonly string[]> {
+  return media ? X_ADS_WRITES : Object.fromEntries(Object.entries(X_ADS_WRITES).filter(([e]) => !X_ADS_MEDIA_ENTITIES.includes(e)));
+}
 
 export const X_ADS_MEDIA_TYPES = ['IMAGE', 'VIDEO'] as const;
 
@@ -73,15 +81,21 @@ export function assertXAdsToolkitCall(name: string, args: any): void {
   }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if (!(X_ADS_WRITES[entity] ?? []).includes(action)) {
-    throw new MetaToolkitRefusal(`${entity} ${action} is not part of the X Ads toolkit surface.`);
+  if (!(xAdsWriteSurface()[entity] ?? []).includes(action)) {
+    throw new MetaToolkitRefusal(X_ADS_WRITES[entity]?.includes(action)
+      ? `${entity} ${action} is not enabled for X Ads yet.`
+      : `${entity} ${action} is not part of the X Ads toolkit surface.`);
   }
 }
 
 const ACCOUNT_ID = { type: 'string', description: 'X Ads account id; needed only when more than one is connected.' };
 
-export function getXAdsToolkitManifest() {
-  return withUseWhen([
+/** inputSchema properties that only MEDIA UPLOAD / AD_POST CREATE take. */
+const X_ADS_MEDIA_PROPERTIES = ['media_type', 'media_url', 'media_key', 'as_user_id', 'text', 'media_keys', 'website_url', 'headline'];
+
+export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
+  const surface = xAdsWriteSurface(media);
+  const tools = withUseWhen([
     {
       name: X_ADS_READ_TOOL,
       description:
@@ -118,11 +132,15 @@ export function getXAdsToolkitManifest() {
         'UPDATE (campaign_id, name?; daily_budget?/total_budget? only for a legacy campaign that already has a campaign budget); ' +
         'LINE_ITEM CREATE (campaign_id, name, objective, daily_budget, total_budget?, bid_amount? — omit for automatic bidding, placements? default ALL_ON_TWITTER, ' +
         'targeting? {locations: X location targeting_values, keywords: broad keywords, follower_lookalike_user_ids: X user ids}) / UPDATE (line_item_id, name? bid_amount? daily_budget? total_budget?); ' +
-        'PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50: existing posts or the post_id from AD_POST CREATE); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ' +
-        'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name?) uploads it to X and adds it to the ' +
-        'account media library, returning media_key; it cannot spend, so it runs without a preview but is read back (a video still processing returns status PROCESSING: ' +
-        'call again with media_key only to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, website_url? + headline? for a website card with one media) ' +
-        'creates a promoted-only (nullcast) post via the usual preview and approval, and returns post_id for PROMOTED_TWEET CREATE. ' +
+        `PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50: existing posts${media ? ' or the post_id from AD_POST CREATE' : ''}); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ` +
+        (media
+          ? 'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name? up to 100 characters, ' +
+            'as_user_id? = the promotable X user who will post it, default the account\'s full promotable user) uploads it to X and adds it to the ' +
+            'account media library, returning media_key; it cannot spend, so it runs without a preview but is read back (a video still processing returns status PROCESSING: ' +
+            'call again with media_key only to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, as_user_id?, website_url? + headline? for a website card with one media: ' +
+            'a card image must be JPG, PNG or BMP, at most 3 MB and at least 800 px wide) ' +
+            'creates a promoted-only (nullcast) post via the usual preview and approval, and returns post_id for PROMOTED_TWEET CREATE. '
+          : '') +
         'Budgets and bids are MAJOR units of the account currency (daily_budget: 50 = 50.00/day); the preview echoes the micros. ' +
         'New campaigns and line items are always created PAUSED; activating is its own ACTIVATE preview and approval ' +
         '(activating a campaign can spend up to the sum of its line items\' daily budgets). ' +
@@ -130,16 +148,29 @@ export function getXAdsToolkitManifest() {
       inputSchema: {
         type: 'object',
         properties: {
-          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES), description: 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group), PROMOTED_TWEET, MEDIA (upload an image or video) or AD_POST (a promoted-only post).' },
-          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE', 'UPLOAD'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET and AD_POST support CREATE only; MEDIA supports UPLOAD only.' },
+          entity_type: {
+            type: 'string',
+            enum: Object.keys(surface),
+            description: media
+              ? 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group), PROMOTED_TWEET, MEDIA (upload an image or video) or AD_POST (a promoted-only post).'
+              : 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group) or PROMOTED_TWEET.',
+          },
+          action: {
+            type: 'string',
+            enum: [...new Set(Object.values(surface).flat())],
+            description: media
+              ? 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET and AD_POST support CREATE only; MEDIA supports UPLOAD only.'
+              : 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET supports CREATE only.',
+          },
           account_id: ACCOUNT_ID,
           campaign_id: { type: 'string', description: 'X campaign ID: the campaign to UPDATE, PAUSE or ACTIVATE, or the parent campaign for LINE_ITEM CREATE.' },
           line_item_id: { type: 'string', description: 'X line item ID: the line item to UPDATE, PAUSE or ACTIVATE, or the parent line item for PROMOTED_TWEET CREATE.' },
           funding_instrument_id: { type: 'string', description: 'CAMPAIGN CREATE: an ACTIVE one from LIST_FUNDING_INSTRUMENTS (none → add a payment method at ads.x.com Billing).' },
-          name: { type: 'string', description: 'Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name. MEDIA UPLOAD: optional media library name.' },
+          name: { type: 'string', description: `Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.${media ? ' MEDIA UPLOAD: optional media library name, 1 to 100 characters.' : ''}` },
           media_type: { type: 'string', enum: [...X_ADS_MEDIA_TYPES], description: 'MEDIA UPLOAD: IMAGE (jpg, png, gif, webp, up to 5 MB) or VIDEO (mp4 or mov, up to 512 MB).' },
           media_url: { type: 'string', description: 'MEDIA UPLOAD: public https URL of the image or video file, or the file_url from zoma_prepare_upload for a file on the user\'s computer.' },
           media_key: { type: 'string', description: 'MEDIA UPLOAD: instead of media_url, the media_key of an upload that was still PROCESSING, to re-check it.' },
+          as_user_id: { type: 'string', description: 'MEDIA UPLOAD / AD_POST CREATE: optional numeric id of a FULL promotable user of this X Ads account to own the media / post as. Default: the account\'s full promotable user.' },
           text: { type: 'string', description: 'AD_POST CREATE: the post text, 1 to 280 characters.' },
           media_keys: { type: 'array', items: { type: 'string' }, description: 'AD_POST CREATE: media_key values from MEDIA UPLOAD: 1-4 images, or 1 video (exactly 1 with a website card).' },
           website_url: { type: 'string', description: 'AD_POST CREATE: optional https landing page; makes the post a website card (needs headline and exactly one media_key).' },
@@ -170,6 +201,11 @@ export function getXAdsToolkitManifest() {
       },
     },
   ]);
+  if (!media) {
+    const props = (tools[1] as any).inputSchema.properties;
+    for (const key of X_ADS_MEDIA_PROPERTIES) delete props[key];
+  }
+  return tools;
 }
 
 // ── Reads ──────────────────────────────────────────────────────────────────────

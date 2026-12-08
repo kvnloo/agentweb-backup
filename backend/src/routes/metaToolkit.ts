@@ -16,7 +16,7 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -115,14 +115,18 @@ const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-link
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
+const X_MEDIA_DOC_SECTION = /<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g;
+const X_MEDIA_DOC_MARKERS = /<!-- zoma-x-media:(start|end) -->\n?/g;
 export function zomaSkillDoc(
   doc: string,
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
   linkedinWrites: boolean = linkedInAdsWritesEnabled(),
   x: boolean = xAdsToolkitEnabled(),
+  xMedia: boolean = xAdsMediaEnabled(),
 ): string {
-  const withX = x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, '');
+  const withXMedia = x && xMedia ? doc.replace(X_MEDIA_DOC_MARKERS, '') : doc.replace(X_MEDIA_DOC_SECTION, '');
+  const withX = x ? withXMedia.replace(X_DOC_MARKERS, '') : withXMedia.replace(X_DOC_SECTION, '');
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
   if (!linkedin) return withGoogle.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? withGoogle.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : withGoogle.replace(LINKEDIN_WRITES_DOC_SECTION, '');

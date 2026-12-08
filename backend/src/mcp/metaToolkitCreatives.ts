@@ -44,7 +44,7 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, xAdsMediaEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
 
 export const CREATIVE_ASSET_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE', 'BULK_CREATE'] as const;
@@ -103,16 +103,17 @@ export interface MetaToolkitCreativeDeps {
  * an X Ads MEDIA UPLOAD (ENG-3231), so a user ready on any enabled one of them may stage.
  */
 export async function assertZomaUploadReady(userId: string, check: typeof assertZomaWriteReady = assertZomaWriteReady): Promise<void> {
+  const xMedia = xAdsToolkitEnabled() && xAdsMediaEnabled();
   try {
     await check(userId);
   } catch (error) {
-    if (!(error instanceof ZomaNotReadyError) || (!googleToolkitEnabled() && !xAdsToolkitEnabled())) throw error;
+    if (!(error instanceof ZomaNotReadyError) || (!googleToolkitEnabled() && !xMedia)) throw error;
     if (googleToolkitEnabled()) {
       try {
         await check(userId, undefined, 'google_ads');
         return;
       } catch (googleError) {
-        if (!(googleError instanceof ZomaNotReadyError) || !xAdsToolkitEnabled()) throw googleError;
+        if (!(googleError instanceof ZomaNotReadyError) || !xMedia) throw googleError;
       }
     }
     await check(userId, undefined, 'x_ads');
@@ -364,7 +365,9 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       // Google image assets accept PNG, JPG and GIF only, so a WebP file is not offered to Google.
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
-      (xAdsToolkitEnabled() ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads)` : '') +
+      // X Ads video accepts MP4/MOV only, so a WebM file is not offered to X.
+      (xAdsToolkitEnabled() && xAdsMediaEnabled() && ext !== 'webm'
+        ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }
