@@ -144,6 +144,15 @@ describe('gateway', () => {
     expect(raw.reportBillableCall).not.toHaveBeenCalled();
   });
 
+  it('a write Meta refused in-band for a missing permission also gets the reconnect link', async () => {
+    const { deps } = makeGatewayDeps({
+      runCatalogFeedTool: jest.fn().mockResolvedValue({ status: 'FAILED', success: false, message: 'Meta refused the catalog delete: (#200) Requires catalog_management permission to manage the object.' }),
+    });
+    const error: any = await handleMetaToolkitCall({ authorization: 'Bearer oauth_fixture', toolName: 'meta_catalog_delete', args: { account_id: '111', catalog_id: '501' } }, deps).catch((e) => e);
+    expect(error).toBeInstanceOf(MetaToolkitRefusal);
+    expect(isMetaCatalogReconnectRefusal(error.message)).toBe(true);
+  });
+
   it('other Meta errors pass through unchanged', async () => {
     const { deps } = makeGatewayDeps({ runCatalogTool: jest.fn().mockRejectedValue(new MetaToolkitRefusal('Could not read catalogs from Meta: rate limited.')) });
     await expect(call(deps)).rejects.toThrow('Could not read catalogs from Meta: rate limited.');
@@ -221,6 +230,18 @@ describe('meta_catalog_delete', () => {
     const res: any = await runMetaCatalogFeedTool('meta_catalog_delete', 'u', '111', { catalog_id: '501', confirm_in_use: true, confirm: true, preview_token: preview.preview_token }, g.deps);
     expect(res.status).toBe('PREVIEW_MISMATCH');
     expect(g.writes).toEqual([]);
+  });
+
+  it('more than 100 product sets: cannot prove unused, refused unless confirm_in_use', async () => {
+    const g = graph();
+    g.nodes['501/product_sets'] = { data: [{ id: '801' }], paging: { next: 'https://graph.facebook.com/next' } };
+    await expect(runMetaCatalogFeedTool('meta_catalog_delete', 'u', '111', { catalog_id: '501' }, g.deps)).rejects.toThrow(/more than 100 product sets/);
+  });
+
+  it('the confirm_in_use preview says ads in other ad accounts of the business can stop too', async () => {
+    const g = graph();
+    const preview: any = await runMetaCatalogFeedTool('meta_catalog_delete', 'u', '111', { catalog_id: '501', confirm_in_use: true }, g.deps);
+    expect(preview.preview).toMatch(/OTHER ad accounts of this business/);
   });
 
   it('cannot prove unused (paged scan): refused unless confirm_in_use', async () => {
