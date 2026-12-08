@@ -3,6 +3,9 @@ import { isEvaluationUser, requireActiveEvaluation } from './evaluationPolicy';
 import AWS from "aws-sdk";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
+import { ApiKeyScopeConflictError, knowledgeScopeConflict } from "../mcp/server/apiKeyScopes";
+
+export { ApiKeyScopeConflictError };
 
 const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
 
@@ -26,6 +29,19 @@ export interface AgentApiKey {
   expiresAt?: string;
   lastUsedAt?: string;
   status: "active" | "revoked";
+  /** ENG-3250: set when an admin mints the key for a customer (the admin's userId). */
+  approvedBy?: string;
+  /** ENG-3250: where the customer agreed to the key (e.g. a Slack permalink). Set with approvedBy. */
+  clientConsentRef?: string;
+  /** ENG-3250: the org the key was minted for. A knowledge write is refused once the key's user is no longer in it. */
+  orgId?: string;
+}
+
+/** Provenance stored on a key minted on someone's behalf (ENG-3250). */
+export interface ApiKeyProvenance {
+  approvedBy?: string;
+  clientConsentRef?: string;
+  orgId?: string;
 }
 
 export class AgentApiKeyService {
@@ -40,8 +56,13 @@ export class AgentApiKeyService {
     keyName: string,
     scopes: string[] = ["tools:read", "tools:execute"],
     rateLimitPerMin: number = 60,
-    expiresAt?: string
+    expiresAt?: string,
+    provenance: ApiKeyProvenance = {}
   ): Promise<{ rawKey: string; keyRecord: AgentApiKey }> {
+    // ENG-3250: a knowledge key must not be able to start an Emma run (tools:execute) or hold any other opt-in scope. Checked here, where
+    // every key is minted, so no route can store such a key.
+    const conflict = knowledgeScopeConflict(scopes);
+    if (conflict) throw new ApiKeyScopeConflictError(conflict);
     if (isEvaluationUser(userId)) await requireActiveEvaluation(userId);
     const keyId = uuidv4();
     const rawKey = `aw_${crypto.randomBytes(32).toString("hex")}`;
@@ -59,6 +80,9 @@ export class AgentApiKeyService {
       createdAt: new Date().toISOString(),
       status: "active",
       ...(expiresAt && { expiresAt }),
+      ...(provenance.approvedBy && { approvedBy: provenance.approvedBy }),
+      ...(provenance.clientConsentRef && { clientConsentRef: provenance.clientConsentRef }),
+      ...(provenance.orgId && { orgId: provenance.orgId }),
     };
 
     await writeWithEvaluationGuard(dynamodb, userId, TABLE_PREFIX, { Put: {
@@ -118,14 +142,23 @@ export class AgentApiKeyService {
    * read failure throws.
    */
   async keyStillHoldsScope(keyId: string, userId: string, scope: string): Promise<boolean> {
+    const key = await this.getUsableKey(keyId, userId);
+    return !!key && Array.isArray(key.scopes) && key.scopes.includes(scope);
+  }
+
+  /**
+   * The key as stored right now when it still belongs to this user and would still pass `validateKey` (active, unexpired, a live
+   * evaluation), else null. A strongly consistent read; a read failure throws.
+   */
+  async getUsableKey(keyId: string, userId: string): Promise<AgentApiKey | null> {
     const result = await dynamodb.get({ TableName: this.tableName, Key: { keyId }, ConsistentRead: true }).promise();
     const key = result.Item as AgentApiKey | undefined;
-    if (!key || key.userId !== userId || key.status !== "active") return false;
-    if (key.expiresAt !== undefined && !(typeof key.expiresAt === "string" && Date.parse(key.expiresAt) > Date.now())) return false;
+    if (!key || key.userId !== userId || key.status !== "active") return null;
+    if (key.expiresAt !== undefined && !(typeof key.expiresAt === "string" && Date.parse(key.expiresAt) > Date.now())) return null;
     if (isEvaluationUser(userId)) {
-      try { await requireActiveEvaluation(userId); } catch { return false; }
+      try { await requireActiveEvaluation(userId); } catch { return null; }
     }
-    return Array.isArray(key.scopes) && key.scopes.includes(scope);
+    return key;
   }
 
   async getKeysByUserId(userId: string): Promise<AgentApiKey[]> {

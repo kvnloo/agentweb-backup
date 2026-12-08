@@ -2,9 +2,12 @@ import { Router, Request, Response } from "express";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
 import { agentApiKeyService } from "../services/agentApiKeyService";
 import {
+  ApiKeyScopeConflictError,
   API_KEY_SCOPE_EMAIL_READ,
   API_KEY_SCOPE_EXECUTE,
   API_KEY_SCOPE_GTM_EMAIL,
+  API_KEY_SCOPE_KNOWLEDGE_DELETE,
+  API_KEY_SCOPE_KNOWLEDGE_WRITE,
   API_KEY_SCOPE_MEMORY_ORG,
   API_KEY_SCOPE_CONTENT_PUBLISH,
   API_KEY_SCOPE_READ,
@@ -21,6 +24,8 @@ const GRANTABLE_API_KEY_SCOPES: readonly string[] = [
   API_KEY_SCOPE_MEMORY_ORG,
   API_KEY_SCOPE_GTM_EMAIL,
   API_KEY_SCOPE_CONTENT_PUBLISH,
+  API_KEY_SCOPE_KNOWLEDGE_WRITE,
+  API_KEY_SCOPE_KNOWLEDGE_DELETE,
 ];
 
 /** Highest per-minute rate a key may be minted with: ten times the default of 60, far above what any agent has used (prod: 60 and 10). */
@@ -94,6 +99,14 @@ router.post(
             error: `The '${API_KEY_SCOPE_CONTENT_PUBLISH}' scope cannot be granted from a delegated session.`,
           });
         }
+        // ENG-3250: what a knowledge key writes is read by Emma for the whole org: the account owner grants it, or an admin through the
+        // admin route that records the customer's consent (adminKnowledgeApiKeys.ts), never someone acting for the owner here.
+        const knowledgeScope = [API_KEY_SCOPE_KNOWLEDGE_WRITE, API_KEY_SCOPE_KNOWLEDGE_DELETE].find((s) => scopes.includes(s));
+        if (knowledgeScope && authReq.delegateInfo?.isDelegated) {
+          return res.status(403).json({
+            error: `The '${knowledgeScope}' scope cannot be granted from a delegated session.`,
+          });
+        }
         // Same for the customer's own Smartlead account: the customer grants it, not someone acting for them.
         const smartleadScope = [API_KEY_SCOPE_SMARTLEAD_READ, API_KEY_SCOPE_SMARTLEAD_CONTROL].find((s) => scopes.includes(s));
         if (smartleadScope && authReq.delegateInfo?.isDelegated) {
@@ -120,6 +133,10 @@ router.post(
 
       return res.status(201).json({ rawKey, key: safeRecord });
     } catch (error: any) {
+      // ENG-3250: a knowledge key may hold only tools:read besides (enforced in generateKey).
+      if (error instanceof ApiKeyScopeConflictError) {
+        return res.status(400).json({ error: error.message });
+      }
       console.error("Error generating API key:", error);
       return res.status(500).json({ error: "Failed to generate API key" });
     }

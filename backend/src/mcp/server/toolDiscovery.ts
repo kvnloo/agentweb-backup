@@ -59,6 +59,9 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
+  // ENG-3250: a knowledge key holds tools:read at most besides, so it is offered only the tools its scope gates.
+  'knowledge:write': ['create_knowledge_base_file', 'update_knowledge_base_file_content'],
+  'knowledge:delete': ['delete_knowledge_base_file'],
 };
 
 /** What an external client sees in `tools/list`. `grantedScopes` is set only for api_key sessions. */
