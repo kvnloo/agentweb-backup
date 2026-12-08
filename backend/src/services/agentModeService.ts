@@ -8149,8 +8149,9 @@ export class AgentModeService {
       unassociatedTools.forEach(t => allowedToolNames.add(t.name));
     }
 
-    // Handle virtual admin_tools skill — always available to admin users regardless of session install
-    if (hasAdminAccess || sessionAssociatedSkillIds.includes(ADMIN_SKILL_VIRTUAL_ID)) {
+    // Handle virtual admin_tools skill — always available to admin users regardless of session install. Only to them:
+    // the skill stays installed on a chat support used, and that chat is the customer's too.
+    if (hasAdminAccess) {
       ADMIN_SKILL_TOOL_NAMES.forEach(t => allowedToolNames.add(t));
     }
 
