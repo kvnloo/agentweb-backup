@@ -64,10 +64,13 @@ function deps(connectAfter: number | null) {
   return d;
 }
 
+/** setup_state of a user with Meta not connected: what the agent saw when it handed out the link. */
+const notConnectedState = async () => ((await runZomaTool('zoma_status', {}, { userId: 'u1' }, deps(null))) as any).setup_state as string;
+
 describe('zoma_status wait=true', () => {
   it('returns as soon as the user connects Meta, and says so', async () => {
     const d = deps(3); // first read + 2 polls see nothing, the 3rd poll sees the account
-    const result: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(result.waited).toEqual({ changed: true, seconds: (3 * ZOMA_STATUS_WAIT_POLL_MS) / 1000 });
     expect(d.sleep).toHaveBeenCalledTimes(3);
     expect(result.summary).toMatch(/^The user just finished a setup step/);
@@ -76,13 +79,13 @@ describe('zoma_status wait=true', () => {
 
   it('waits without minting links: only the final status read builds one', async () => {
     const d = deps(null);
-    await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    await runZomaTool('zoma_status', { wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(d.buildMetaConnectUrl).toHaveBeenCalledTimes(1);
   });
 
   it('no change: returns after the wait limit with "no change yet" and tells the agent to call again', async () => {
     const d = deps(null);
-    const result: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(d.sleep).toHaveBeenCalledTimes(Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS));
     expect(result.waited).toEqual({ changed: false, seconds: ZOMA_STATUS_WAIT_MS / 1000 });
     expect(result.summary).toMatch(/^No change yet/);
@@ -93,7 +96,7 @@ describe('zoma_status wait=true', () => {
   it('a transient read failure while waiting is not treated as a change', async () => {
     const d = deps(null);
     d.listAccounts.mockImplementationOnce(async () => []).mockRejectedValueOnce(new Error('dynamo blip'));
-    const result: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(result.waited.changed).toBe(false);
   });
 
@@ -107,7 +110,10 @@ describe('zoma_status wait=true', () => {
     }
     const d = deps(null);
     const r: any = await runZomaTool('zoma_status', { wait: 'true', since: 'not-a-state' }, { userId: 'u1' }, d);
-    expect(r.waited.changed).toBe(false); // waited the full time; the bad since was ignored, not an error
+    expect(r.waited).toBeUndefined(); // a bad since is ignored, not an error; without since there is no wait
+    expect(r.summary).toMatch(/To wait for the user, call zoma_status with wait=true and since=/);
+    const w: any = await runZomaTool('zoma_status', { wait: 'true', since: await notConnectedState() }, { userId: 'u1' }, deps(null));
+    expect(w.waited.changed).toBe(false); // "true" waits
   });
 
   it('a NEW ads-experience answer with wait does not wait (the user has not seen the link yet) and says so (Opslane P2)', async () => {
@@ -121,10 +127,19 @@ describe('zoma_status wait=true', () => {
 
   it('the SAME answer carried along on a wait call is not new: it waits as usual and saves nothing', async () => {
     const d = deps(null); // stored answer is runs_ads
-    const r: any = await runZomaTool('zoma_status', { ads_experience: 'runs_ads', wait: true }, { userId: 'u1' }, d);
+    const r: any = await runZomaTool('zoma_status', { ads_experience: 'runs_ads', wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(d.saveAdsExperience).not.toHaveBeenCalled();
     expect(d.sleep).toHaveBeenCalled();
     expect(r.waited.changed).toBe(false);
+  });
+
+  it('wait without since does not wait: it returns the CURRENT status at once, so a step finished before the call shows (Opslane P1)', async () => {
+    const d = deps(0); // the user already connected Meta before this call
+    const r: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    expect(d.sleep).not.toHaveBeenCalled();
+    expect(r.waited).toBeUndefined();
+    expect(r.meta.ready).toBe(true);
+    expect(r.summary).toContain(`since=${r.setup_state}`);
   });
 
   it('a step finished between two calls is caught at once: since = the setup_state the agent last saw', async () => {
@@ -151,7 +166,7 @@ describe('zoma_status wait=true', () => {
   it('a change between the last poll and the final read still counts', async () => {
     const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
     const d = deps(1 + polls); // unchanged for the first read and every poll; connected only on the final read
-    const result: any = await runZomaTool('zoma_status', { wait: true }, { userId: 'u1' }, d);
+    const result: any = await runZomaTool('zoma_status', { wait: true, since: await notConnectedState() }, { userId: 'u1' }, d);
     expect(result.waited.changed).toBe(true);
     expect(result.meta.ready).toBe(true);
   });
