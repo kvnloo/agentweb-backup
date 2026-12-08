@@ -142,6 +142,17 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const pageId = args?.page_id;
     const encodedPageId = encodeURIComponent(pageId);
+    // Passing the text to the page generator's revise route is not a fix: that route does not write to the
+    // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
+    // Checked before the revert too: a call carrying both says two things, and one of them changes the live page.
+    if (String(args?.instructions ?? '').trim() !== '') {
+      return jsonResult({
+        status: 'failed',
+        published: false,
+        page_id: pageId ?? null,
+        error: `This tool cannot write edits, so nothing was changed or published. To undo a publish, send revert_last_publish without instructions. ${HOW_TO_EDIT}`,
+      });
+    }
     if (args?.revert_last_publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
       if (withdrawn) return jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error });
@@ -151,16 +162,6 @@ mcpToolRegistry.register({
         context: ctx(context),
       });
       return jsonResult({ reverted: true, page_id: pageId, message: reverted?.message ?? null });
-    }
-    // Passing the text to the page generator's revise route is not a fix: that route does not write to the
-    // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
-    if (String(args?.instructions ?? '').trim() !== '') {
-      return jsonResult({
-        status: 'failed',
-        published: false,
-        page_id: pageId ?? null,
-        error: `This tool cannot write edits, so nothing was changed or published. ${HOW_TO_EDIT}`,
-      });
     }
     const branch = args?.branch ?? PREVIEW_BRANCH;
     const preview: any = await mcpFetch({
