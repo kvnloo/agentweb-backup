@@ -556,8 +556,19 @@ describe('GmailService', () => {
         expect.objectContaining({
           userId: 'me',
           requestBody: expect.objectContaining({ raw: expect.any(String) }),
-        })
+        }),
+        expect.anything(), // ENG-3236: per-request options carrying the abort signal
       );
+    });
+
+    it('ENG-3236: forwards the caller\'s AbortSignal to the Gmail send request', async () => {
+      mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
+      mockMessagesSend.mockResolvedValueOnce({ data: { id: 'sent-009', threadId: 'thread-009' } });
+      const controller = new AbortController();
+
+      await service.sendEmail('user-123', ACCOUNT_ID, { to: 'bob@example.com', subject: 'Hi', body: 'Hello', signal: controller.signal });
+
+      expect(mockMessagesSend.mock.calls[0][1]).toEqual({ signal: controller.signal });
     });
 
     it('sends to multiple recipients with CC and BCC', async () => {
