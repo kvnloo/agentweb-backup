@@ -62,7 +62,7 @@ export class AgentApiKeyService {
     // ENG-3250: a knowledge key must not be able to start an Emma run (tools:execute) or hold any other opt-in scope. Checked here, where
     // every key is minted, so no route can store such a key.
     const conflict = knowledgeScopeConflict(scopes);
-    if (conflict) throw new ApiKeyScopeConflictError(conflict);
+    if (conflict !== null) throw new ApiKeyScopeConflictError(conflict);
     if (isEvaluationUser(userId)) await requireActiveEvaluation(userId);
     const keyId = uuidv4();
     const rawKey = `aw_${crypto.randomBytes(32).toString("hex")}`;

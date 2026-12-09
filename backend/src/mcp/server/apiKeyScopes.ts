@@ -69,7 +69,8 @@ export const API_KEY_SCOPE_CONTENT_PUBLISH = 'content:publish';
  * Knowledge-base writes over MCP for outside agents (ENG-3250), for `aw_` keys only. These are an extra, narrow way in: the three KB
  * write tools stay callable by `tools:execute` keys and OAuth clients exactly as before. A key that holds `knowledge:write` (create and
  * update: `create_knowledge_base_file`, `update_knowledge_base_file_content`) or `knowledge:delete` (`delete_knowledge_base_file`, never
- * implied by `knowledge:write`) but not `tools:execute` may call the matching tools (registry `narrowScope`).
+ * implied by `knowledge:write`) but not `tools:execute` may call the matching tools, and `list_knowledge_bases` to find a kb_id (registry
+ * `narrowScope`).
  *
  * A new key that holds either one is refused `tools:execute` and every other scope when it is minted (knowledgeScopeConflict, enforced in
  * agentApiKeyService.generateKey): it may hold `tools:read` and nothing else, so it can never start an Emma run (which reaches Emma's own
@@ -87,8 +88,10 @@ const KNOWLEDGE_KEY_COMPANION_SCOPES: readonly string[] = [API_KEY_SCOPE_READ];
  * knowledge scope is always allowed here. An empty or missing set means the defaults, which hold no knowledge scope.
  */
 export function knowledgeScopeConflict(scopes: readonly string[] | undefined): string | null {
-  if (!scopes || !scopes.some((s) => KNOWLEDGE_API_KEY_SCOPES.includes(s))) return null;
-  return scopes.find((s) => !KNOWLEDGE_API_KEY_SCOPES.includes(s) && !KNOWLEDGE_KEY_COMPANION_SCOPES.includes(s)) ?? null;
+  if (scopes === undefined || !scopes.some((s) => KNOWLEDGE_API_KEY_SCOPES.includes(s))) return null;
+  // Compared with undefined, not truthiness: an empty-string scope is a conflict too.
+  const conflict = scopes.find((s) => !KNOWLEDGE_API_KEY_SCOPES.includes(s) && !KNOWLEDGE_KEY_COMPANION_SCOPES.includes(s));
+  return conflict === undefined ? null : conflict;
 }
 /** Thrown when a key is asked for with scopes that may not be held together (agentApiKeyService.generateKey). Nothing is stored. */
 export class ApiKeyScopeConflictError extends Error {
@@ -118,7 +121,7 @@ function toolNameOf(message: unknown): string {
   return typeof name === 'string' ? name : '';
 }
 
-type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean; narrowScope?: string } | undefined;
+type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean; narrowScope?: string | readonly string[] } | undefined;
 
 export function requiredScopeForTool(name: string, lookup: ToolLookup): string {
   const tool = lookup(name);
@@ -177,9 +180,10 @@ export function findScopeDenial(body: unknown, granted: string[], lookup: ToolLo
     const tool = toolNameOf(message);
     const requiredScope = requiredScopeForTool(tool, lookup);
     if (scopeSatisfies(granted, requiredScope)) continue;
-    // ENG-3250: a tool with a narrow scope also admits a key that holds just that scope.
+    // ENG-3250: a tool with a narrow scope also admits a key that holds just that scope (or one of them).
     const narrowScope = lookup(tool)?.narrowScope;
-    if (narrowScope && granted.includes(narrowScope)) continue;
+    const narrowScopes = narrowScope === undefined ? [] : typeof narrowScope === 'string' ? [narrowScope] : narrowScope;
+    if (narrowScopes.some((s) => granted.includes(s))) continue;
     return { tool, requiredScope };
   }
   return null;
