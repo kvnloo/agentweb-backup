@@ -15,6 +15,9 @@ import {
   API_KEY_SCOPE_SMARTLEAD_READ,
 } from "../mcp/server/apiKeyScopes";
 
+/** Same bound as the admin route (adminKnowledgeApiKeys.ts), which imports this module, so the value lives here. */
+export const CLIENT_CONSENT_REF_MAX_CHARS = 500;
+
 const GRANTABLE_API_KEY_SCOPES: readonly string[] = [
   API_KEY_SCOPE_READ,
   API_KEY_SCOPE_EXECUTE,
@@ -49,7 +52,7 @@ router.post(
   authenticateToken,
   async (req: Request, res: Response) => {
     try {
-      const { keyName, scopes, rateLimitPerMin, expiresAt } = req.body;
+      const { keyName, scopes, rateLimitPerMin, expiresAt, clientConsentRef } = req.body;
       const authReq = req as AuthenticatedRequest;
 
       if (!keyName) {
@@ -116,6 +119,30 @@ router.post(
         }
       }
 
+      // ENG-3250: optional for the owner (they are approving their own key), but stored as given, so it is bounded like the admin route's.
+      if (
+        clientConsentRef !== undefined && clientConsentRef !== null &&
+        (typeof clientConsentRef !== "string" || clientConsentRef.length > CLIENT_CONSENT_REF_MAX_CHARS)
+      ) {
+        return res.status(400).json({ error: `clientConsentRef must be text of at most ${CLIENT_CONSENT_REF_MAX_CHARS} characters` });
+      }
+
+      // ENG-3250: the key records the org it was minted in and who approved it (the owner), the same fields the admin route stores. A
+      // knowledge key is minted for an org member only: kbWriteGate refuses a knowledge write from a key without orgId, and refuses one
+      // once the user has left the org the key names.
+      const { userDb } = await import("../services/db");
+      const owner = await userDb.getUserById(authReq.user.userId);
+      const orgId = typeof owner?.orgId === "string" && owner.orgId ? owner.orgId : undefined;
+      const requestedKnowledgeScope = Array.isArray(scopes)
+        ? [API_KEY_SCOPE_KNOWLEDGE_WRITE, API_KEY_SCOPE_KNOWLEDGE_DELETE].find((s) => scopes.includes(s))
+        : undefined;
+      if (requestedKnowledgeScope && !orgId) {
+        return res.status(400).json({
+          error: `The '${requestedKnowledgeScope}' scope is granted only to an organization member, and this account is not in an organization.`,
+        });
+      }
+      const consentRef = typeof clientConsentRef === "string" && clientConsentRef.trim() ? clientConsentRef.trim() : undefined;
+
       // API key access is available to all authenticated users.
       // Usage is controlled via per-key rate limiting (rateLimitPerMin)
       // and token usage tracking at the session level.
@@ -125,7 +152,12 @@ router.post(
         keyName,
         scopes === undefined ? undefined : Array.from(new Set<string>(scopes)),
         rate.value,
-        expiresAt
+        expiresAt,
+        {
+          approvedBy: authReq.user.userId,
+          ...(orgId && { orgId }),
+          ...(consentRef && { clientConsentRef: consentRef }),
+        }
       );
 
       // Strip hash from response

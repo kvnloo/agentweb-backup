@@ -19,9 +19,8 @@ import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth
 import { isAdmin } from '../middleware/admin';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { ApiKeyScopeConflictError, API_KEY_SCOPE_READ, KNOWLEDGE_API_KEY_SCOPES } from '../mcp/server/apiKeyScopes';
-import { checkRateLimitPerMin } from './agentApi';
+import { checkRateLimitPerMin, CLIENT_CONSENT_REF_MAX_CHARS } from './agentApi';
 
-export const CLIENT_CONSENT_REF_MAX_CHARS = 500;
 const KEY_NAME_MAX_CHARS = 100;
 const MINTABLE_SCOPES: readonly string[] = [...KNOWLEDGE_API_KEY_SCOPES, API_KEY_SCOPE_READ];
 
