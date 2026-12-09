@@ -1,0 +1,816 @@
+/**
+ * ZOMA_YOUTUBE_ADS_ENABLED=true — youtube_ads_write (Phase 3). Invariants:
+ *   - the tool is offered only in full mode; in "read" it is not listed and is refused before any scope check, paywall or lookup;
+ *   - nothing is created without confirm + a matching single-use token; the preview sends the same atomic request with
+ *     validateOnly; a changed argument is a new preview; a replay never applies twice;
+ *   - the atomic request: own non-shared budget, DEMAND_GEN campaign, ad group with no type and all seven channel flags plus
+ *     use_audience_grouped, location + language (+ audience) criteria, a Demand Gen video ad, everything PAUSED;
+ *   - budgets are limited per currency (JPY, a missing or unlisted currency included) and per change;
+ *   - enabling re-reads the channels from Google and refuses anything not limited to YouTube; "live" is never claimed until the
+ *     campaign, an ad group and an ad are all enabled; an unmeasurable landing page blocks enabling, with no override;
+ *   - go-live is a paywalled write; the tool needs the write scope and is refused on Databricks;
+ *   - google_ads_write refuses Demand Gen and Video campaigns by type (only pausing stays open).
+ * Mock-only: there is no YouTube test ad account yet, so every Google answer here is simulated.
+ */
+jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
+jest.mock('../utils/scheduledPublishConsentGuard', () => ({
+  refuseUnauthorizedScheduledPublish: jest.fn().mockResolvedValue(null),
+  attachPublishRevalidation: (_: unknown, context: unknown) => context,
+}));
+jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../services/connectedAccountsDb', () => ({
+  getAccountsByUserIdIncludingOrgShared: jest.fn(),
+  updateAccountTokens: jest.fn(),
+}));
+jest.mock('../services/googleAdsService', () => ({
+  googleAdsService: { getAccountCredentials: jest.fn(), search: jest.fn(), batchMutate: jest.fn(), queryReporting: jest.fn() },
+}));
+
+import { googleAdsService } from '../services/googleAdsService';
+import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
+import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { isZomaPublishWrite } from '../mcp/zomaBilling';
+import { youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import { refuseYouTubeWriteWhenNotOffered } from '../mcp/youtubeAdsToolkitManifest';
+import { handleYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitGateway';
+import { ZomaNotReadyError } from '../mcp/zomaOnboarding';
+import { executeGoogleToolkitWrite, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
+import {
+  buildYouTubeCreateOperations, executeYouTubeAdsWrite, parseYouTubeVideoId, validateYouTubeWriteShape, youtubeWriteKind, YOUTUBE_CURRENCY_LIMITS,
+  type YouTubeWriteDeps,
+} from '../mcp/youtubeAdsToolkitWrites';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { toolkitManifest } = require('../routes/metaToolkit');
+
+const NOW = Date.parse('2026-12-09T00:00:00Z');
+const CID = '1234567890';
+const LOGO = `customers/${CID}/assets/77`;
+const mockedGoogle = googleAdsService as unknown as { getAccountCredentials: jest.Mock; search: jest.Mock; batchMutate: jest.Mock; queryReporting: jest.Mock };
+
+const keys = ['ZOMA_YOUTUBE_ADS_ENABLED', 'ZOMA_GOOGLE_ENABLED', 'ZOMA_X_ADS_ENABLED', 'ZOMA_LINKEDIN_ADS_ENABLED'] as const;
+const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+afterEach(() => {
+  for (const k of keys) (prev[k] === undefined ? delete process.env[k] : (process.env[k] = prev[k]));
+  jest.clearAllMocks();
+});
+
+// ── A simulated Google Ads account ───────────────────────────────────────────
+
+interface World {
+  campaigns: Map<string, any>;
+  budgets: Map<string, any>;
+  adGroups: any[];
+  ads: any[];
+  criteria: any[];
+  videoAssets: Map<string, string>; // resource name -> youtube id
+  existingVideoAssets: Map<string, string>; // youtube id -> resource name
+  logo: { type: string; w: number; h: number } | null;
+  conversions: number;
+  userLists: string[];
+  interests: string[];
+  failQueries: RegExp | null;
+  seq: number;
+}
+
+const freshWorld = (): World => ({
+  campaigns: new Map(), budgets: new Map(), adGroups: [], ads: [], criteria: [], videoAssets: new Map(), existingVideoAssets: new Map(),
+  logo: { type: 'IMAGE', w: 600, h: 600 }, conversions: 12, userLists: [`customers/${CID}/userLists/5`], interests: [`customers/${CID}/userInterests/9`], failQueries: null, seq: 500,
+});
+
+const SELECTED = (over: Record<string, boolean> = {}) => ({ youtubeInStream: true, youtubeInFeed: true, youtubeShorts: true, discover: false, gmail: false, display: false, maps: false, ...over });
+const groupRow = (g: any) => ({
+  adGroup: {
+    resourceName: g.rn, name: g.name, status: g.status, audienceSetting: { useAudienceGrouped: g.audienceGrouped },
+    demandGenAdGroupSettings: g.channels === null ? undefined : { channelControls: { channelConfig: 'SELECTED_CHANNELS', selectedChannels: g.channels } },
+  },
+  campaign: { id: g.campaignId },
+});
+
+/** Seed an existing campaign with one ad group and one ad. */
+function seedCampaign(w: World, over: { id?: string; type?: string; status?: string; groupStatus?: string; adStatus?: string; channels?: any; amountMicros?: number; shared?: boolean; finalUrl?: string } = {}) {
+  const id = over.id ?? '300';
+  const crn = `customers/${CID}/campaigns/${id}`;
+  const brn = `customers/${CID}/campaignBudgets/${id}1`;
+  w.budgets.set(brn, { resourceName: brn, name: `Budget ${id}`, amountMicros: over.amountMicros ?? 25_000_000, explicitlyShared: over.shared ?? false, referenceCount: 1 });
+  w.campaigns.set(crn, { resourceName: crn, id, name: `Existing ${id}`, status: over.status ?? 'PAUSED', advertisingChannelType: over.type ?? 'DEMAND_GEN', campaignBudget: brn, biddingStrategyType: 'TARGET_SPEND', containsEuPoliticalAdvertising: 'DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING' });
+  const grn = `customers/${CID}/adGroups/${id}2`;
+  w.adGroups.push({ rn: grn, name: `Group ${id}`, status: over.groupStatus ?? 'PAUSED', campaignId: id, campaign: crn, audienceGrouped: true, channels: over.channels === undefined ? SELECTED() : over.channels });
+  const arn = `customers/${CID}/adGroupAds/${id}2~${id}3`;
+  w.ads.push({ rn: arn, status: over.adStatus ?? 'PAUSED', adGroup: grn, campaignId: id, finalUrls: [over.finalUrl ?? 'https://shop.example.com/'], type: 'DEMAND_GEN_VIDEO_RESPONSIVE_AD', videos: [] });
+  return { crn, brn, grn, arn, id };
+}
+
+function route(w: World, gaql: string): any[] {
+  if (w.failQueries && w.failQueries.test(gaql)) throw new Error('boom');
+  const has = (s: string) => gaql.includes(s);
+  const name = (re: RegExp) => gaql.match(re)?.[1];
+  if (has('FROM campaign WHERE campaign.name =')) {
+    const n = name(/campaign\.name = '((?:[^'\\]|\\.)*)'/)!.replace(/\\(.)/g, '$1');
+    return [...w.campaigns.values()].filter((c) => c.name === n && c.status !== 'REMOVED').map((c) => ({ campaign: { id: c.id } }));
+  }
+  if (has('FROM campaign_budget WHERE campaign_budget.name =')) {
+    const n = name(/campaign_budget\.name = '((?:[^'\\]|\\.)*)'/)!.replace(/\\(.)/g, '$1');
+    return [...w.budgets.values()].filter((b) => b.name === n).map((b) => ({ campaignBudget: { id: '1' } }));
+  }
+  if (has("asset.youtube_video_asset.youtube_video_id IN")) {
+    const ids = [...gaql.matchAll(/'([A-Za-z0-9_-]{11})'/g)].map((m) => m[1]);
+    return ids.filter((id) => w.existingVideoAssets.has(id)).map((id) => ({ asset: { resourceName: w.existingVideoAssets.get(id), youtubeVideoAsset: { youtubeVideoId: id } } }));
+  }
+  if (has("asset.resource_name IN")) {
+    const rns = [...gaql.matchAll(/'(customers\/\d+\/assets\/-?\d+)'/g)].map((m) => m[1]);
+    return rns.filter((r) => w.videoAssets.has(r)).map((r) => ({ asset: { resourceName: r, youtubeVideoAsset: { youtubeVideoId: w.videoAssets.get(r) } } }));
+  }
+  if (has('asset.image_asset.full_size')) return w.logo ? [{ asset: { resourceName: LOGO, type: w.logo.type, imageAsset: { fullSize: { widthPixels: String(w.logo.w), heightPixels: String(w.logo.h) } } } }] : [];
+  if (has('FROM user_list')) return w.userLists.filter((n) => gaql.includes(`'${n}'`)).map((n) => ({ userList: { resourceName: n } }));
+  if (has('FROM user_interest')) return w.interests.filter((n) => gaql.includes(`'${n}'`)).map((n) => ({ userInterest: { resourceName: n } }));
+  if (has('FROM customer WHERE segments.date')) return [{ metrics: { conversions: w.conversions } }];
+  if (has('FROM campaign WHERE campaign.resource_name =')) {
+    const c = w.campaigns.get(name(/= '([^']+)'/)!);
+    return c ? [{ campaign: { ...c } }] : [];
+  }
+  if (has('FROM campaign_budget WHERE campaign_budget.resource_name =')) {
+    const b = w.budgets.get(name(/= '([^']+)'/)!);
+    return b ? [{ campaignBudget: { ...b, amountMicros: String(b.amountMicros) } }] : [];
+  }
+  if (has('FROM campaign WHERE campaign.campaign_budget =')) {
+    const brn = name(/= '([^']+)'/)!;
+    return [...w.campaigns.values()].filter((c) => c.campaignBudget === brn).map((c) => ({ campaign: { ...c } }));
+  }
+  if (has('FROM ad_group WHERE ad_group.resource_name =')) {
+    const g = w.adGroups.find((x) => x.rn === name(/= '([^']+)'/));
+    return g ? [{ ...groupRow(g), campaign: { ...w.campaigns.get(g.campaign) } }] : [];
+  }
+  if (has('FROM ad_group_ad WHERE ad_group_ad.resource_name =')) {
+    const a = w.ads.find((x) => x.rn === name(/= '([^']+)'/));
+    return a ? [{ adGroupAd: { resourceName: a.rn, status: a.status }, adGroup: { resourceName: a.adGroup }, campaign: { ...w.campaigns.get(w.adGroups.find((g) => g.rn === a.adGroup).campaign) } }] : [];
+  }
+  if (has('FROM ad_group WHERE campaign.id =')) return w.adGroups.filter((g) => gaql.includes(`campaign.id = ${g.campaignId} `)).map(groupRow);
+  if (has('FROM ad_group_ad WHERE campaign.id =')) {
+    return w.ads.filter((a) => gaql.includes(`campaign.id = ${a.campaignId} `)).map((a) => ({
+      adGroupAd: { resourceName: a.rn, status: a.status, ad: { type: a.type, finalUrls: a.finalUrls, demandGenVideoResponsiveAd: { videos: a.videos.map((asset: string) => ({ asset })) } } },
+    }));
+  }
+  if (has('FROM ad_group_criterion')) {
+    const g = name(/ad_group\.resource_name = '([^']+)'/);
+    return w.criteria.filter((c) => c.adGroup === g).map((c) => ({ adGroupCriterion: c.body }));
+  }
+  throw new Error(`unrouted query: ${gaql}`);
+}
+
+/** Apply an atomic create to the world exactly as sent, so the read-back reflects the request itself. */
+function applyCreate(w: World, ops: any[]) {
+  const temp = new Map<string, string>();
+  const real = (rn: string) => temp.get(rn) ?? rn;
+  const out: any[] = [];
+  for (const op of ops) {
+    const [key, body] = Object.entries(op)[0] as [string, any];
+    const c = body.create;
+    w.seq += 1;
+    if (key === 'campaignBudgetOperation') {
+      const rn = `customers/${CID}/campaignBudgets/${w.seq}`; temp.set(c.resourceName, rn);
+      w.budgets.set(rn, { resourceName: rn, name: c.name, amountMicros: c.amountMicros, explicitlyShared: c.explicitlyShared === true, referenceCount: 1 });
+      out.push({ campaignBudgetResult: { resourceName: rn } });
+    } else if (key === 'campaignOperation') {
+      const rn = `customers/${CID}/campaigns/${w.seq}`; temp.set(c.resourceName, rn);
+      w.campaigns.set(rn, {
+        resourceName: rn, id: String(w.seq), name: c.name, status: c.status, advertisingChannelType: c.advertisingChannelType, campaignBudget: real(c.campaignBudget),
+        biddingStrategyType: c.targetSpend ? 'TARGET_SPEND' : 'MAXIMIZE_CONVERSIONS', containsEuPoliticalAdvertising: c.containsEuPoliticalAdvertising,
+      });
+      out.push({ campaignResult: { resourceName: rn } });
+    } else if (key === 'adGroupOperation') {
+      const rn = `customers/${CID}/adGroups/${w.seq}`; temp.set(c.resourceName, rn);
+      const campaign = real(c.campaign);
+      w.adGroups.push({ rn, name: c.name, status: c.status, campaignId: String(w.campaigns.get(campaign).id), campaign, audienceGrouped: c.audienceSetting?.useAudienceGrouped === true, channels: c.demandGenAdGroupSettings?.channelControls?.selectedChannels ?? null });
+      out.push({ adGroupResult: { resourceName: rn } });
+    } else if (key === 'assetOperation') {
+      const rn = `customers/${CID}/assets/${w.seq}`; temp.set(c.resourceName, rn);
+      w.videoAssets.set(rn, c.youtubeVideoAsset.youtubeVideoId);
+      out.push({ assetResult: { resourceName: rn } });
+    } else if (key === 'audienceOperation') {
+      const rn = `customers/${CID}/audiences/${w.seq}`; temp.set(c.resourceName, rn);
+      out.push({ audienceResult: { resourceName: rn } });
+    } else if (key === 'adGroupCriterionOperation') {
+      const body2: any = { ...c }; delete body2.adGroup;
+      if (body2.audience) body2.audience = { audience: real(body2.audience.audience) };
+      w.criteria.push({ adGroup: real(c.adGroup), body: body2 });
+      out.push({ adGroupCriterionResult: { resourceName: 'x' } });
+    } else if (key === 'adGroupAdOperation') {
+      const rn = `${real(c.adGroup).replace('adGroups', 'adGroupAds')}~${w.seq}`;
+      const ag = w.adGroups.find((g) => g.rn === real(c.adGroup));
+      w.ads.push({ rn, status: c.status, adGroup: ag.rn, campaignId: ag.campaignId, finalUrls: c.ad.finalUrls, type: c.ad.demandGenVideoResponsiveAd ? 'DEMAND_GEN_VIDEO_RESPONSIVE_AD' : 'OTHER', videos: c.ad.demandGenVideoResponsiveAd.videos.map((v: any) => real(v.asset)) });
+      out.push({ adGroupAdResult: { resourceName: rn } });
+    }
+  }
+  return { mutateOperationResponses: out };
+}
+
+function applyUpdate(w: World, op: any) {
+  const [key, body] = Object.entries(op)[0] as [string, any];
+  const u = body.update;
+  if (key === 'campaignOperation') Object.assign(w.campaigns.get(u.resourceName), { status: u.status });
+  if (key === 'adGroupOperation') Object.assign(w.adGroups.find((g) => g.rn === u.resourceName), { status: u.status });
+  if (key === 'adGroupAdOperation') Object.assign(w.ads.find((a) => a.rn === u.resourceName), { status: u.status });
+  if (key === 'campaignBudgetOperation') Object.assign(w.budgets.get(u.resourceName), { amountMicros: u.amountMicros });
+  return { mutateOperationResponses: [{}] };
+}
+
+function makeDeps(w: World, over: Partial<YouTubeWriteDeps> = {}) {
+  const deps = {
+    assertReady: jest.fn().mockResolvedValue(undefined),
+    query: jest.fn(async (_u: string, _c: string, gaql: string) => route(w, gaql)),
+    mutate: jest.fn(async (_u: string, _c: string, ops: any[], opts: { validateOnly: boolean }) => {
+      if (opts.validateOnly) return {};
+      const only = ops.length === 1 ? (Object.values(ops[0])[0] as any) : null;
+      return only?.update ? applyUpdate(w, ops[0]) : applyCreate(w, ops);
+    }),
+    trackingPreview: jest.fn().mockResolvedValue({ ok: true, message: 'measured' }),
+    trackingEnforce: jest.fn().mockResolvedValue({ proceed: true }),
+    secret: () => 'test-secret',
+    now: () => NOW,
+    consumedTokens: new Map<string, number>(),
+    ...over,
+  } as unknown as YouTubeWriteDeps & { query: jest.Mock; mutate: jest.Mock; trackingPreview: jest.Mock; trackingEnforce: jest.Mock; assertReady: jest.Mock };
+  return deps;
+}
+
+const createArgs = (over: Record<string, unknown> = {}) => ({
+  customer_id: CID, entity_type: 'CAMPAIGN', action: 'CREATE', name: 'Spring launch', amount: 25, bidding_strategy: 'MAXIMIZE_CLICKS', contains_eu_political_advertising: false,
+  location_target_ids: [2840], language_ids: [1000], final_url: 'https://shop.example.com/spring', business_name: 'Acme', logo_asset_resource_name: LOGO,
+  video_ids: ['dQw4w9WgXcQ', 'https://youtu.be/aaaaaaaaaaa'], headlines: ['Spring sale'], long_headlines: ['Everything for spring, 20% off this week'], descriptions: ['Shop the new range today.'],
+  ...over,
+});
+const real = (deps: any) => deps.mutate.mock.calls.filter((c: any[]) => c[3].validateOnly === false);
+const checked = (deps: any) => deps.mutate.mock.calls.filter((c: any[]) => c[3].validateOnly === true);
+
+// ── Flag and mode ────────────────────────────────────────────────────────────
+
+describe('write mode needs the "true" state, with Google on', () => {
+  it('only "true" offers writes; "read" does not', () => {
+    expect(youtubeAdsWritesEnabled({ ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'true' })).toBe(true);
+    for (const v of [undefined, 'read', 'TRUE', '1', 'false']) {
+      expect(youtubeAdsWritesEnabled({ ZOMA_GOOGLE_ENABLED: 'true', ...(v === undefined ? {} : { ZOMA_YOUTUBE_ADS_ENABLED: v }) } as any)).toBe(false);
+    }
+    expect(youtubeAdsWritesEnabled({ ZOMA_YOUTUBE_ADS_ENABLED: 'true' })).toBe(false); // Google off
+  });
+
+  it('the tool is listed only in full mode, and then asks for confirm and preview_token', () => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'read';
+    expect(toolkitManifest(false).map((t: any) => t.name)).not.toContain('youtube_ads_write');
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
+    const tool = toolkitManifest(false).find((t: any) => t.name === 'youtube_ads_write');
+    expect(tool).toBeDefined();
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(expect.arrayContaining(['confirm', 'preview_token', 'contains_eu_political_advertising', 'location_target_ids', 'language_ids']));
+    expect(toolkitManifest(false).map((t: any) => t.name)).toContain('youtube_ads_read');
+  });
+
+  it('refuseYouTubeWriteWhenNotOffered refuses the write tool only when writes are off', () => {
+    expect(() => refuseYouTubeWriteWhenNotOffered('youtube_ads_write', { ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'read' })).toThrow(MetaToolkitRefusal);
+    expect(() => refuseYouTubeWriteWhenNotOffered('youtube_ads_write', { ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'true' })).not.toThrow();
+    expect(() => refuseYouTubeWriteWhenNotOffered('youtube_ads_read', { ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'read' })).not.toThrow();
+  });
+});
+
+function gatewayDeps(over: Partial<MetaToolkitGatewayDeps> = {}, scopes?: string[]): MetaToolkitGatewayDeps {
+  return {
+    validateApiKey: jest.fn().mockResolvedValue({ userId: 'u-yt', keyId: 'k1', ...(scopes ? { scopes } : {}) }),
+    validateOAuthToken: jest.fn().mockResolvedValue(null),
+    listAccounts: jest.fn().mockResolvedValue([{ platform: 'google_ads', account_id: CID, account_name: 'Acme', config: { customer_id: CID, login_customer_id: CID, refresh_token: 'r', access_token: 'a', currency: 'USD' } }]),
+    execute: jest.fn().mockRejectedValue(new MetaToolkitRefusal('not part of the toolkit')) as any,
+    recordUsage: jest.fn().mockResolvedValue(true) as any,
+    recordWrite: jest.fn().mockResolvedValue(true) as any,
+    recordFailure: jest.fn().mockResolvedValue(true) as any,
+    now: () => NOW,
+    rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) } as any,
+    ...over,
+  };
+}
+const call = (deps: MetaToolkitGatewayDeps, toolName: string, args: any) => handleMetaToolkitCall({ authorization: 'Bearer aw_good', toolName, args }, deps);
+const WRITE_CALL = { customer_id: CID, entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: `customers/${CID}/campaigns/300`, status: 'ENABLED' };
+
+describe('the gateway: scope, paywall, read mode and Databricks', () => {
+  beforeEach(() => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    delete process.env.ZOMA_X_ADS_ENABLED;
+    delete process.env.ZOMA_LINKEDIN_ADS_ENABLED;
+  });
+
+  it('in "read" mode a write is refused before the scope check, the paywall and any lookup', async () => {
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'read';
+    const assertPublishAllowed = jest.fn();
+    const deps = gatewayDeps({ assertPublishAllowed });
+    await expect(call(deps, 'youtube_ads_write', WRITE_CALL)).rejects.toThrow(/not available yet/);
+    expect(deps.listAccounts).not.toHaveBeenCalled();
+    expect(assertPublishAllowed).not.toHaveBeenCalled();
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+    expect(mockedGoogle.batchMutate).not.toHaveBeenCalled();
+  });
+
+  it('with the flag off the name is not routed at all', async () => {
+    delete process.env.ZOMA_YOUTUBE_ADS_ENABLED;
+    const deps = gatewayDeps();
+    await expect(call(deps, 'youtube_ads_write', WRITE_CALL)).rejects.toThrow();
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+    expect(mockedGoogle.batchMutate).not.toHaveBeenCalled();
+  });
+
+  it('a read-only API key cannot call it', async () => {
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
+    const deps = gatewayDeps({}, ['tools:read']);
+    await expect(call(deps, 'youtube_ads_write', WRITE_CALL)).rejects.toThrow(/lacks the .* scope/);
+    expect(deps.listAccounts).not.toHaveBeenCalled();
+  });
+
+  it('enabling reaches the paywall before any account lookup; a paused or create call does not', async () => {
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
+    const assertPublishAllowed = jest.fn().mockRejectedValue(new ZomaNotReadyError('Start the Zoma plan first.'));
+    const deps = gatewayDeps({ assertPublishAllowed });
+    await expect(call(deps, 'youtube_ads_write', WRITE_CALL)).rejects.toThrow('Start the Zoma plan first.');
+    expect(assertPublishAllowed).toHaveBeenCalledWith('u-yt', { platform: 'google_ads', toolName: 'youtube_ads_write' });
+    expect(deps.listAccounts).not.toHaveBeenCalled();
+  });
+
+  it('is classified as a go-live write only when status is ENABLED, and is never allowed on Databricks', () => {
+    expect(isZomaPublishWrite('google_ads', { entity_type: 'CAMPAIGN', action: 'UPDATE', status: 'ENABLED' })).toBe(true);
+    expect(isZomaPublishWrite('google_ads', { entity_type: 'AD', action: 'UPDATE', status: 'ENABLED' })).toBe(true);
+    expect(isZomaPublishWrite('google_ads', { entity_type: 'CAMPAIGN', action: 'UPDATE', status: 'PAUSED' })).toBe(false);
+    expect(isZomaPublishWrite('google_ads', createArgs())).toBe(false);
+    expect(isZomaPublishWrite('google_ads', { status: ['ENABLED'] })).toBe(false); // the shape check refuses it; it must not be mistaken for a paused write
+    expect(isDatabricksAllowedCall('youtube_ads_write', WRITE_CALL)).toBe(false);
+    expect(isDatabricksAllowedCall('youtube_ads_read', { customer_id: CID, entity_type: 'CAMPAIGN', action: 'LIST' })).toBe(true);
+  });
+});
+
+describe('the gateway handler: currency, metering, no override', () => {
+  const account = (currency?: string) => ({ platform: 'google_ads', account_id: CID, account_name: 'Acme', config: { customer_id: CID, login_customer_id: CID, refresh_token: 'r', access_token: 'a', ...(currency === undefined ? {} : { currency }) } }) as any;
+  const handler = (currency: string | undefined, executeWrite: jest.Mock) => {
+    const recordWrite = jest.fn().mockResolvedValue(true);
+    const meter = jest.fn().mockResolvedValue(true);
+    const deps = { listAccounts: jest.fn().mockResolvedValue([account(currency)]), now: () => NOW, meter, recordWrite: recordWrite as any, executeWrite, accessError: (m: string) => new Error(m) };
+    return { deps, recordWrite, meter };
+  };
+
+  it('passes the account currency as held (none stays none) and records one write event with the tool name and kind', async () => {
+    const exec = jest.fn().mockResolvedValue({ success: true, verification: 'CONFIRMED', id: `customers/${CID}/campaigns/300` });
+    const { deps, recordWrite, meter } = handler(undefined, exec);
+    await handleYouTubeAdsToolkitCall({ userId: 'u1' }, { toolName: 'youtube_ads_write', args: { ...WRITE_CALL } }, deps);
+    expect(exec).toHaveBeenCalledWith('u1', expect.objectContaining({ customer_id: CID }), undefined);
+    expect(recordWrite).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'youtube_ads_write', platform: 'google_ads', entityType: 'CAMPAIGN', action: 'UPDATE', verification: 'CONFIRMED', writeKind: 'approve' }));
+    expect(meter).toHaveBeenCalledTimes(1);
+  });
+
+  it('a preview is not recorded as an executed write', async () => {
+    const exec = jest.fn().mockResolvedValue({ status: 'PREVIEW', success: false, preview: 'x', preview_token: 'v1.1.x' });
+    const { deps, recordWrite } = handler('USD', exec);
+    await handleYouTubeAdsToolkitCall({ userId: 'u1' }, { toolName: 'youtube_ads_write', args: { ...WRITE_CALL } }, deps);
+    expect(recordWrite).not.toHaveBeenCalled();
+  });
+
+  it('refuses client_id and tracking overrides before any lookup', async () => {
+    const exec = jest.fn();
+    for (const extra of [{ client_id: 'x' }, { override_tracking_check: true }, { tracking_override_token: 't' }]) {
+      const { deps } = handler('USD', exec);
+      await expect(handleYouTubeAdsToolkitCall({ userId: 'u1' }, { toolName: 'youtube_ads_write', args: { ...WRITE_CALL, ...extra } }, deps)).rejects.toThrow(/not available to external/);
+      expect(deps.listAccounts).not.toHaveBeenCalled();
+    }
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('refuses an operation outside the surface', async () => {
+    const { deps } = handler('USD', jest.fn());
+    await expect(handleYouTubeAdsToolkitCall({ userId: 'u1' }, { toolName: 'youtube_ads_write', args: { customer_id: CID, entity_type: 'KEYWORD', action: 'ADD' } }, deps)).rejects.toThrow(/not part of the YouTube Ads write surface/);
+    await expect(handleYouTubeAdsToolkitCall({ userId: 'u1' }, { toolName: 'youtube_ads_write', args: { customer_id: CID, entity_type: 'CAMPAIGN', action: 'REMOVE' } }, deps)).rejects.toThrow(/write surface/);
+  });
+});
+
+// ── Shape and spend limits ───────────────────────────────────────────────────
+
+describe('shape validation and per-currency limits (pure, before any Google call)', () => {
+  it('YouTube links and ids are parsed strictly', () => {
+    expect(parseYouTubeVideoId('dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseYouTubeVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3')).toBe('dQw4w9WgXcQ');
+    expect(parseYouTubeVideoId('https://youtu.be/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseYouTubeVideoId('https://www.youtube.com/shorts/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    for (const bad of ['http://youtu.be/dQw4w9WgXcQ', 'https://evil.example.com/watch?v=dQw4w9WgXcQ', 'short', 'https://www.youtube.com/watch?v=dQw4w9WgXcQx', 5, null]) {
+      expect(parseYouTubeVideoId(bad)).toBeNull();
+    }
+  });
+
+  it('the EU declaration is asked, never assumed; a worldwide campaign, a status on create and micros are refused', () => {
+    const { contains_eu_political_advertising: _eu, ...noEu } = createArgs() as any;
+    expect(() => validateYouTubeWriteShape(noEu, 'USD')).toThrow(/contains_eu_political_advertising is required/);
+    expect(() => validateYouTubeWriteShape(createArgs({ location_target_ids: [] }), 'USD')).toThrow(/location_target_ids/);
+    expect(() => validateYouTubeWriteShape(createArgs({ language_ids: undefined }), 'USD')).toThrow(/language_ids/);
+    expect(() => validateYouTubeWriteShape(createArgs({ status: 'ENABLED' }), 'USD')).toThrow(/accepts only/);
+    expect(() => validateYouTubeWriteShape(createArgs({ amount_micros: 5_000_000 }), 'USD')).toThrow(/major units/);
+    expect(() => validateYouTubeWriteShape(createArgs({ target_cpa: 5 }), 'USD')).toThrow(/MAXIMIZE_CONVERSIONS/);
+    expect(() => validateYouTubeWriteShape(createArgs({ headlines: ['x'.repeat(41)] }), 'USD')).toThrow(/at most 40/);
+    expect(() => validateYouTubeWriteShape(createArgs({ business_name: 'x'.repeat(26) }), 'USD')).toThrow(/business_name/);
+    expect(() => validateYouTubeWriteShape(createArgs({ final_url: 'http://shop.example.com' }), 'USD')).toThrow(/https/);
+    expect(() => validateYouTubeWriteShape(createArgs({ video_ids: [] }), 'USD')).toThrow(/video_ids/);
+    expect(() => validateYouTubeWriteShape(createArgs({ age_ranges: [{ min_age: 20 }] }), 'USD')).toThrow(/min_age/);
+  });
+
+  it('budgets are limited per currency: JPY is not USD, and a missing or unlisted currency is refused', () => {
+    expect(() => validateYouTubeWriteShape(createArgs({ amount: 25 }), 'JPY')).toThrow(/below the minimum/); // 25 yen
+    expect(() => validateYouTubeWriteShape(createArgs({ amount: 2000 }), 'JPY')).not.toThrow(); // about USD 13
+    expect(() => validateYouTubeWriteShape(createArgs({ amount: 2000 }), 'USD')).not.toThrow(); // limits are checked at execute, the shape only needs the currency
+    expect(() => validateYouTubeWriteShape(createArgs(), undefined)).toThrow(/no currency on file/);
+    expect(() => validateYouTubeWriteShape(createArgs(), '')).toThrow(/no currency on file/);
+    expect(() => validateYouTubeWriteShape(createArgs(), 'KWD')).toThrow(/not available in KWD/);
+    expect(() => validateYouTubeWriteShape(createArgs({ amount: 5.555 }), 'USD')).toThrow(/decimals/);
+    expect(Object.keys(YOUTUBE_CURRENCY_LIMITS)).toEqual(expect.arrayContaining(['USD', 'INR', 'EUR', 'GBP', 'AUD', 'CAD', 'JPY']));
+  });
+
+  it('the maximum is enforced at execute in the account currency, before any Google call', async () => {
+    const w = freshWorld();
+    for (const [currency, amount] of [['USD', 150], ['JPY', 20_000], ['INR', 9_000], ['EUR', 100]] as const) {
+      const deps = makeDeps(w);
+      await expect(executeYouTubeAdsWrite('u1', createArgs({ amount }), currency, deps)).rejects.toThrow(/exceeds/);
+      expect(deps.query).not.toHaveBeenCalled();
+      expect(deps.mutate).not.toHaveBeenCalled();
+    }
+    const ok = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ amount: 2000 }), 'JPY', ok)).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('write kinds: create, approve, pause, edit', () => {
+    expect(youtubeWriteKind({ action: 'CREATE' })).toBe('create');
+    expect(youtubeWriteKind({ action: 'UPDATE', status: 'ENABLED' })).toBe('approve');
+    expect(youtubeWriteKind({ action: 'UPDATE', status: 'PAUSED' })).toBe('pause');
+    expect(youtubeWriteKind({ action: 'UPDATE', amount: 30 })).toBe('edit');
+  });
+});
+
+// ── CAMPAIGN CREATE ──────────────────────────────────────────────────────────
+
+describe('CAMPAIGN CREATE: preview, confirm, read-back', () => {
+  it('the preview validates the same request with validateOnly and creates nothing', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    expect(p.status).toBe('PREVIEW');
+    expect(p.preview_token).toMatch(/^v1\./);
+    expect(checked(deps)).toHaveLength(1);
+    expect(real(deps)).toHaveLength(0);
+    expect(w.campaigns.size).toBe(0);
+    for (const text of ['25.00 USD', 'twice the daily budget', 'YouTube in-stream, in-feed and Shorts only', 'Locations: 2840', 'Languages: 1000', 'Audience: none',
+      'expand who sees the ads', 'does NOT contain political advertising', 'PAUSED everywhere', 'enhancements', 'would accept it']) {
+      expect(p.preview).toContain(text);
+    }
+  });
+
+  it('sends one atomic request: own budget, DEMAND_GEN campaign, typeless ad group with all seven channel flags, criteria, ad; everything PAUSED', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    await executeYouTubeAdsWrite('u1', createArgs({ age_ranges: [{ min_age: 25, max_age: 44 }], genders: ['FEMALE'], user_list_resource_names: [`customers/${CID}/userLists/5`], user_interest_resource_names: [`customers/${CID}/userInterests/9`] }), 'USD', deps);
+    const ops: any[] = checked(deps)[0][2];
+    const byKey = (k: string) => ops.filter((o) => k in o).map((o) => o[k].create);
+    const [budget] = byKey('campaignBudgetOperation');
+    expect(budget).toMatchObject({ amountMicros: 25_000_000, explicitlyShared: false, name: 'Spring launch budget' });
+    const [campaign] = byKey('campaignOperation');
+    expect(campaign).toMatchObject({ advertisingChannelType: 'DEMAND_GEN', status: 'PAUSED', campaignBudget: budget.resourceName, containsEuPoliticalAdvertising: 'DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING', targetSpend: {} });
+    expect(campaign.advertisingChannelSubType).toBeUndefined();
+    const [group] = byKey('adGroupOperation');
+    expect(group.type).toBeUndefined();
+    expect(group).toMatchObject({ status: 'PAUSED', campaign: campaign.resourceName, audienceSetting: { useAudienceGrouped: true } });
+    expect(group.demandGenAdGroupSettings.channelControls.selectedChannels).toEqual({ youtubeInStream: true, youtubeInFeed: true, youtubeShorts: true, discover: false, gmail: false, display: false, maps: false });
+    const criteria = byKey('adGroupCriterionOperation');
+    expect(criteria.filter((c) => c.location)).toEqual([{ adGroup: group.resourceName, location: { geoTargetConstant: 'geoTargetConstants/2840' } }]);
+    expect(criteria.filter((c) => c.language)).toEqual([{ adGroup: group.resourceName, language: { languageConstant: 'languageConstants/1000' } }]);
+    expect(criteria.filter((c) => c.audience)).toHaveLength(1);
+    const [audience] = byKey('audienceOperation');
+    expect(audience.dimensions).toEqual([
+      { age: { ageRanges: [{ minAge: 25, maxAge: 44 }], includeUndetermined: true } },
+      { gender: { genders: ['FEMALE'], includeUndetermined: true } },
+      { audienceSegments: { segments: [{ userList: { userList: `customers/${CID}/userLists/5` } }, { userInterest: { userInterestCategory: `customers/${CID}/userInterests/9` } }] } },
+    ]);
+    const [ad] = byKey('adGroupAdOperation');
+    expect(ad).toMatchObject({ adGroup: group.resourceName, status: 'PAUSED' });
+    expect(ad.ad.finalUrls).toEqual(['https://shop.example.com/spring']);
+    expect(ad.ad.demandGenVideoResponsiveAd).toMatchObject({ businessName: { text: 'Acme' }, logoImages: [{ asset: LOGO }], headlines: [{ text: 'Spring sale' }] });
+    expect(ad.ad.demandGenVideoResponsiveAd.videos).toHaveLength(2);
+    expect(byKey('assetOperation').map((a) => a.youtubeVideoAsset.youtubeVideoId)).toEqual(['dQw4w9WgXcQ', 'aaaaaaaaaaa']);
+    // Nothing in the request is anything but paused.
+    const statuses = ops.flatMap((o) => Object.values(o)).map((x: any) => x.create.status).filter(Boolean);
+    expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses.every((s) => s === 'PAUSED')).toBe(true);
+  });
+
+  it('bidding: Maximize clicks is targetSpend; Maximize conversions carries the optional target CPA; a video the account holds is reused', () => {
+    const base = validateYouTubeWriteShape(createArgs({ bidding_strategy: 'MAXIMIZE_CONVERSIONS', target_cpa: 12.5 }), 'USD') as any;
+    const ops = buildYouTubeCreateOperations({ ...base.plan, videos: [{ id: 'dQw4w9WgXcQ', asset: `customers/${CID}/assets/99` }, { id: 'aaaaaaaaaaa' }] });
+    expect(ops[1].campaignOperation.create.maximizeConversions).toEqual({ targetCpaMicros: 12_500_000 });
+    expect(ops[1].campaignOperation.create.targetSpend).toBeUndefined();
+    expect(ops.filter((o) => o.assetOperation)).toHaveLength(1);
+    expect(ops.find((o) => o.adGroupAdOperation).adGroupAdOperation.create.ad.demandGenVideoResponsiveAd.videos[0]).toEqual({ asset: `customers/${CID}/assets/99` });
+  });
+
+  it('confirm applies once (validateOnly false) and the read-back proves every part: CONFIRMED', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const args = createArgs({ user_list_resource_names: [`customers/${CID}/userLists/5`] });
+    const p: any = await executeYouTubeAdsWrite('u1', args, 'USD', deps);
+    const r: any = await executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(real(deps)).toHaveLength(1);
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'PAUSED' });
+    expect(r.id).toMatch(/campaigns\/\d+$/);
+    expect(r.message).toContain('Nothing is live');
+    // A second approval with the same token never creates a second campaign.
+    await expect(executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps)).rejects.toThrow(/already exists/);
+    expect(real(deps)).toHaveLength(1);
+  });
+
+  it('nothing is created without confirm and a matching token; a changed argument is a new preview', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const none: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true }, 'USD', deps);
+    expect(none.status).toBe('PREVIEW_MISMATCH');
+    const bad: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: 'v1.9999999999999.x' }, 'USD', deps);
+    expect(bad.status).toBe('PREVIEW_MISMATCH');
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    const changed: any = await executeYouTubeAdsWrite('u1', { ...createArgs({ amount: 30 }), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(changed.status).toBe('PREVIEW_MISMATCH');
+    expect(real(deps)).toHaveLength(0);
+    expect(w.campaigns.size).toBe(0);
+    // Every mismatch preview was itself validated with Google first.
+    expect(checked(deps).length).toBe(4);
+  });
+
+  it('a token cannot be used by another user', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    const other: any = await executeYouTubeAdsWrite('u2', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(other.status).toBe('PREVIEW_MISMATCH');
+    expect(real(deps)).toHaveLength(0);
+  });
+
+  it('Google rejecting the validate-only check is a refusal with its reason, and no token is issued', async () => {
+    const w = freshWorld();
+    const err: any = Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { error: { details: [{ errors: [{ message: 'The budget is below the minimum for this currency.' }] }] } } } });
+    const deps = makeDeps(w, { mutate: jest.fn().mockRejectedValue(err) } as any);
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps)).rejects.toThrow(/below the minimum for this currency/);
+    const timeout = makeDeps(w, { mutate: jest.fn().mockRejectedValue(new Error('timeout of 30000ms exceeded')) } as any);
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', timeout)).rejects.toThrow(/could not check this request just now/);
+  });
+
+  it('Maximize conversions needs recently recorded conversions', async () => {
+    const w = freshWorld();
+    w.conversions = 0;
+    const deps = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ bidding_strategy: 'MAXIMIZE_CONVERSIONS' }), 'USD', deps)).rejects.toThrow(/recently recorded conversions/);
+    w.conversions = 3;
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ bidding_strategy: 'MAXIMIZE_CONVERSIONS' }), 'USD', makeDeps(w))).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('refuses a duplicate name, a bad logo, a missing audience list and an unreadable account before sending anything', async () => {
+    const w = freshWorld();
+    seedCampaign(w, { id: '300' });
+    w.campaigns.get(`customers/${CID}/campaigns/300`).name = 'Spring launch';
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', makeDeps(w))).rejects.toThrow(/already exists/);
+    const w2 = freshWorld();
+    w2.logo = { type: 'IMAGE', w: 600, h: 300 };
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', makeDeps(w2))).rejects.toThrow(/square \(1:1\)/);
+    w2.logo = { type: 'IMAGE', w: 100, h: 100 };
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', makeDeps(w2))).rejects.toThrow(/at least 128x128/);
+    w2.logo = null;
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', makeDeps(w2))).rejects.toThrow(/was not found/);
+    const w3 = freshWorld();
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ user_list_resource_names: [`customers/${CID}/userLists/404`] }), 'USD', makeDeps(w3))).rejects.toThrow(/was not found/);
+    const w4 = freshWorld();
+    w4.failQueries = /FROM campaign WHERE campaign.name/;
+    const deps = makeDeps(w4);
+    await expect(executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps)).rejects.toThrow(/Could not read/);
+    expect(deps.mutate).not.toHaveBeenCalled();
+  });
+
+  it('an apply that fails without a definite answer is UNCONFIRMED, never "did not apply"; a definite rejection is FAILED', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    deps.mutate.mockImplementation(async (_u: string, _c: string, _o: any[], opts: any) => {
+      if (opts.validateOnly) return {};
+      throw new Error('timeout of 30000ms exceeded');
+    });
+    const r: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    expect(r.message).toContain('Do not retry blindly');
+
+    const w2 = freshWorld();
+    const d2 = makeDeps(w2);
+    const p2: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', d2);
+    d2.mutate.mockImplementation(async (_u: string, _c: string, _o: any[], opts: any) => {
+      if (opts.validateOnly) return {};
+      throw Object.assign(new Error('bad'), { response: { status: 400, data: {} } });
+    });
+    const r2: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p2.preview_token }, 'USD', d2);
+    expect(r2).toMatchObject({ success: false, status: 'FAILED' });
+  });
+
+  it('a read-back that disagrees is MISMATCH (here Google left Discover on); an unreadable one is UNCONFIRMED', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    const original = deps.mutate.getMockImplementation()!;
+    deps.mutate.mockImplementation(async (u: string, c: string, ops: any[], opts: any) => {
+      const out = await original(u, c, ops, opts);
+      if (!opts.validateOnly) w.adGroups[0].channels = SELECTED({ discover: true });
+      return out;
+    });
+    const r: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(r).toMatchObject({ success: false, verification: 'MISMATCH' });
+    expect(r.message).toContain('not limited to YouTube');
+
+    const w2 = freshWorld();
+    const d2 = makeDeps(w2);
+    const p2: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', d2);
+    const orig2 = d2.mutate.getMockImplementation()!;
+    d2.mutate.mockImplementation(async (u: string, c: string, ops: any[], opts: any) => {
+      const out = await orig2(u, c, ops, opts);
+      if (!opts.validateOnly) w2.failQueries = /FROM ad_group_criterion/;
+      return out;
+    });
+    const r2: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p2.preview_token }, 'USD', d2);
+    expect(r2).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+  });
+});
+
+// ── Status updates ───────────────────────────────────────────────────────────
+
+describe('enabling, pausing and budgets', () => {
+  const enable = (rn: string, entity: 'CAMPAIGN' | 'AD_GROUP' | 'AD', status = 'ENABLED') => ({
+    customer_id: CID, entity_type: entity, action: 'UPDATE', status,
+    ...(entity === 'CAMPAIGN' ? { campaign_resource_name: rn } : entity === 'AD_GROUP' ? { ad_group_resource_name: rn } : { ad_resource_name: rn }),
+  });
+  const run = async (deps: any, args: any) => {
+    const p: any = await executeYouTubeAdsWrite('u1', args, 'USD', deps);
+    return { p, r: p.status === 'PREVIEW' ? await executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps) as any : null };
+  };
+
+  it('enabling the campaign alone says what is still paused and never claims it is live', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w);
+    const deps = makeDeps(w);
+    const { p, r } = await run(deps, enable(s.crn, 'CAMPAIGN'));
+    expect(p.preview).toContain('Still PAUSED after this: every ad group, every ad');
+    expect(p.preview).toContain('NOT live');
+    expect(p.preview).toContain('every ad group is limited to YouTube');
+    expect(deps.trackingEnforce).toHaveBeenCalledTimes(1);
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'ENABLED', delivery: { campaign_enabled: true, ad_groups_enabled: 0, ads_enabled: 0 } });
+    expect(r.message).toContain('NOT live yet');
+  });
+
+  it('the last of the three says it can deliver', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w, { status: 'ENABLED', groupStatus: 'ENABLED' });
+    const deps = makeDeps(w);
+    const { p, r } = await run(deps, enable(s.arn, 'AD'));
+    expect(p.preview).toContain('all ENABLED: it can start delivery');
+    expect(r.delivery).toEqual({ campaign_enabled: true, ad_groups_enabled: 1, ads_enabled: 1 });
+    expect(r.message).toContain('can start delivering');
+    expect(r.message).not.toContain('NOT live');
+  });
+
+  it('re-reads the channels from Google before every enable and refuses a campaign not limited to YouTube; pausing it stays open', async () => {
+    for (const channels of [SELECTED({ discover: true }), SELECTED({ display: true, youtubeShorts: false }), null]) {
+      const w = freshWorld();
+      const s = seedCampaign(w, { channels });
+      const deps = makeDeps(w);
+      for (const [entity, rn] of [['CAMPAIGN', s.crn], ['AD_GROUP', s.grn], ['AD', s.arn]] as const) {
+        await expect(executeYouTubeAdsWrite('u1', enable(rn, entity), 'USD', deps)).rejects.toThrow(/not limited to YouTube/);
+      }
+      expect(real(deps)).toHaveLength(0);
+      const paused = await executeYouTubeAdsWrite('u1', enable(s.crn, 'CAMPAIGN', 'PAUSED'), 'USD', makeDeps(w));
+      expect((paused as any).status).toBe('PREVIEW');
+    }
+  });
+
+  it('an unmeasurable landing page blocks enabling at the preview and again when applied, with no override', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w);
+    const blocked = makeDeps(w, { trackingPreview: jest.fn().mockResolvedValue({ ok: false, message: 'No analytics found on https://shop.example.com/.' }) } as any);
+    await expect(executeYouTubeAdsWrite('u1', enable(s.crn, 'CAMPAIGN'), 'USD', blocked)).rejects.toThrow(/cannot be overridden/);
+    await expect(executeYouTubeAdsWrite('u1', { ...enable(s.crn, 'CAMPAIGN'), override_tracking_check: true }, 'USD', blocked)).rejects.toThrow(/accepts only/);
+
+    const deps = makeDeps(w, { trackingEnforce: jest.fn().mockResolvedValue({ proceed: false, blockResult: { error: 'Blocked: no conversion measurement.', reason: 'tracking_preflight' } }) } as any);
+    const { r } = await run(deps, enable(s.crn, 'CAMPAIGN'));
+    expect(r).toMatchObject({ success: false, status: 'FAILED', blocked: true });
+    expect(real(deps)).toHaveLength(0);
+    expect(w.campaigns.get(s.crn).status).toBe('PAUSED');
+  });
+
+  it('pausing needs no tracking check and no channel check', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w, { status: 'ENABLED', groupStatus: 'ENABLED', adStatus: 'ENABLED' });
+    const deps = makeDeps(w);
+    const { r } = await run(deps, enable(s.crn, 'CAMPAIGN', 'PAUSED'));
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'PAUSED' });
+    expect(deps.trackingPreview).not.toHaveBeenCalled();
+    expect(deps.trackingEnforce).not.toHaveBeenCalled();
+  });
+
+  it('enabling is limited by the per-currency maximum on the campaign budget and fails closed when the budget cannot be read', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w, { amountMicros: 500_000_000 });
+    await expect(executeYouTubeAdsWrite('u1', enable(s.crn, 'CAMPAIGN'), 'USD', makeDeps(w))).rejects.toThrow(/Enabling this would start spend/);
+    const w2 = freshWorld();
+    const s2 = seedCampaign(w2);
+    w2.budgets.delete(s2.brn);
+    await expect(executeYouTubeAdsWrite('u1', enable(s2.crn, 'CAMPAIGN'), 'USD', makeDeps(w2))).rejects.toThrow(/budget could not be read/);
+    const w3 = freshWorld();
+    const s3 = seedCampaign(w3, { amountMicros: 20_000_000_000 }); // 20,000 yen: far above the JPY maximum, though it is only 20,000 "USD micros"
+    await expect(executeYouTubeAdsWrite('u1', enable(s3.crn, 'CAMPAIGN'), 'JPY', makeDeps(w3))).rejects.toThrow(/Enabling this would start spend/);
+    const w4 = freshWorld();
+    const s4 = seedCampaign(w4, { amountMicros: 5_000_000_000 }); // 5,000 yen is within the JPY range
+    await expect(executeYouTubeAdsWrite('u1', enable(s4.crn, 'CAMPAIGN'), 'JPY', makeDeps(w4))).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('only Demand Gen campaigns are changed here: Search is sent to google_ads_write, classic Video is read only', async () => {
+    const w = freshWorld();
+    const search = seedCampaign(w, { id: '400', type: 'SEARCH' });
+    const video = seedCampaign(w, { id: '500', type: 'VIDEO' });
+    const deps = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', enable(search.crn, 'CAMPAIGN', 'PAUSED'), 'USD', deps)).rejects.toThrow(/use google_ads_write/);
+    await expect(executeYouTubeAdsWrite('u1', enable(video.crn, 'CAMPAIGN', 'PAUSED'), 'USD', deps)).rejects.toThrow(/classic Video campaign/);
+    await expect(executeYouTubeAdsWrite('u1', enable(video.grn, 'AD_GROUP'), 'USD', deps)).rejects.toThrow(/classic Video campaign/);
+    expect(real(deps)).toHaveLength(0);
+  });
+
+  it('BUDGET UPDATE: only a budget used solely by Demand Gen campaigns, within the limits and the 2x change ratio', async () => {
+    const w = freshWorld();
+    const dg = seedCampaign(w, { id: '300', amountMicros: 20_000_000 });
+    const search = seedCampaign(w, { id: '400', type: 'SEARCH' });
+    const shared = seedCampaign(w, { id: '600', shared: true });
+    const upd = (brn: string, amount: number) => ({ customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: brn, amount });
+    await expect(executeYouTubeAdsWrite('u1', upd(search.brn, 20), 'USD', makeDeps(w))).rejects.toThrow(/not used only by Demand Gen/);
+    await expect(executeYouTubeAdsWrite('u1', upd(shared.brn, 20), 'USD', makeDeps(w))).rejects.toThrow(/shared budget/);
+    await expect(executeYouTubeAdsWrite('u1', upd(dg.brn, 50), 'USD', makeDeps(w))).rejects.toThrow(/above this account's max single-change ratio/);
+    await expect(executeYouTubeAdsWrite('u1', upd(dg.brn, 150), 'USD', makeDeps(w))).rejects.toThrow(/exceeds/);
+    const deps = makeDeps(w);
+    const { p, r } = await run(deps, upd(dg.brn, 30));
+    expect(p.preview).toContain('20.00 USD → 30.00 USD');
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', amount_micros: 30_000_000 });
+    expect(real(deps)).toHaveLength(1);
+  });
+});
+
+// ── google_ads_write refuses YouTube campaigns by type ───────────────────────
+
+describe('google_ads_write cannot get around the YouTube rules: it keys on the campaign type', () => {
+  const CAMP = `customers/${CID}/campaigns/300`;
+  const GROUP = `customers/${CID}/adGroups/302`;
+  const AD = `customers/${CID}/adGroupAds/302~303`;
+  const BUDGET = `customers/${CID}/campaignBudgets/3001`;
+
+  function googleDeps(type: string, over: Record<string, any> = {}) {
+    const state: Record<string, any> = {
+      [CAMP]: { resourceName: CAMP, name: 'Yt', status: 'PAUSED', budget: BUDGET, channelType: type },
+      [GROUP]: { resourceName: GROUP, name: 'G', status: 'PAUSED', campaign: CAMP },
+      [AD]: { resourceName: AD, status: 'PAUSED', adGroup: GROUP },
+      [BUDGET]: { resourceName: BUDGET, name: 'B', amountMicros: 20_000_000, explicitlyShared: false, referenceCount: 1, channelTypes: [type], ...over },
+    };
+    const deps: GoogleToolkitWriteDeps = {
+      assertReady: jest.fn().mockResolvedValue(undefined),
+      read: jest.fn(async (_u: string, _c: string, _k: string, rn: string) => (state[rn] ? { ...state[rn] } : null)),
+      dispatch: jest.fn().mockResolvedValue({ success: true }),
+      spendCeilingPolicy: () => null,
+      secret: () => 'test-secret',
+      now: () => NOW,
+      consumedTokens: new Map(),
+    };
+    return deps;
+  }
+  const write = (deps: GoogleToolkitWriteDeps, args: any) => executeGoogleToolkitWrite('u1', { customer_id: CID, ...args }, 'USD', deps);
+
+  it.each(['DEMAND_GEN', 'VIDEO'])('refuses to enable, edit or re-budget a %s campaign, its ad group or its budget', async (type) => {
+    const d = googleDeps(type);
+    await expect(write(d, { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: CAMP, status: 'ENABLED' })).rejects.toThrow(type === 'VIDEO' ? /classic Video/ : /youtube_ads_write/);
+    await expect(write(d, { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: CAMP, name: 'Renamed' })).rejects.toThrow(MetaToolkitRefusal);
+    await expect(write(d, { entity_type: 'AD_GROUP', action: 'UPDATE', ad_group_resource_name: GROUP, status: 'ENABLED' })).rejects.toThrow(MetaToolkitRefusal);
+    await expect(write(d, { entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' })).rejects.toThrow(MetaToolkitRefusal);
+    await expect(write(d, { entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 })).rejects.toThrow(MetaToolkitRefusal);
+    await expect(write(d, { entity_type: 'AD_GROUP', action: 'CREATE', name: 'New', campaign_resource_name: CAMP, type: 'SEARCH_STANDARD' })).rejects.toThrow(MetaToolkitRefusal);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('a budget whose users could not be checked is refused, not assumed to be Search', async () => {
+    const d = googleDeps('DEMAND_GEN', { channelTypes: null });
+    await expect(write(d, { entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 })).rejects.toThrow(/Could not check which campaigns use this budget/);
+  });
+
+  it('pausing stays open: it stops spend and is the kill path when the flag is off', async () => {
+    const d = googleDeps('DEMAND_GEN');
+    const p: any = await write(d, { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: CAMP, status: 'PAUSED' });
+    expect(p.status).toBe('PREVIEW');
+    const pa: any = await write(d, { entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'PAUSED' });
+    expect(pa.status).toBe('PREVIEW');
+  });
+
+  it('Search campaigns are unaffected', async () => {
+    const d = googleDeps('SEARCH');
+    const p: any = await write(d, { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: CAMP, status: 'ENABLED' });
+    expect(p.status).toBe('PREVIEW');
+  });
+});

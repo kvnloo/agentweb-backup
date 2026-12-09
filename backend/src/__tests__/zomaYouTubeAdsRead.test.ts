@@ -3,7 +3,7 @@
  *   - one variable, strict states, and it needs Google on; off, the product is what Meta, Google and X alone produce;
  *   - youtube_ads_read is a read: read scope, no paywall, read-only on Databricks, one metering event on the Google
  *     platform carrying the tool name; a call that reports failure is not metered;
- *   - a write attempt is refused before any account lookup or Google call, and there is no youtube_ads_write;
+ *   - a write attempt is refused before any account lookup or Google call, and in read mode youtube_ads_write is refused too;
  *   - every query is a fixed GAQL string: a hostile id never reaches Google;
  *   - a campaign is YOUTUBE_ONLY only when every ad group's channels say so.
  * Mock-only: there is no YouTube test ad account yet.
@@ -185,7 +185,7 @@ describe('flag "read": youtube_ads_read is a read and there is no write tool', (
     expect(deps.recordUsage).not.toHaveBeenCalled();
   });
 
-  it('there is no youtube_ads_write: the name is not routed', async () => {
+  it('in read mode youtube_ads_write is refused before any lookup (writes exist only in full mode: zomaYouTubeAdsWrite.test.ts)', async () => {
     const deps = gatewayDeps([googleAccount()]);
     await expect(call(deps, 'youtube_ads_write', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'CREATE' })).rejects.toThrow();
     expect(mockedGoogle.search).not.toHaveBeenCalled();
