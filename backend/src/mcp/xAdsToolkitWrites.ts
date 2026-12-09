@@ -38,6 +38,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
@@ -50,6 +51,8 @@ export interface XAdsWriteDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: ConsumedTokens;
+  /** ENG-3265: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
 }
 
 export const defaultXAdsWriteDeps: XAdsWriteDeps = {
@@ -61,6 +64,42 @@ export const defaultXAdsWriteDeps: XAdsWriteDeps = {
   now: () => Date.now(),
   consumedTokens: defaultConsumedTokenStore,
 };
+
+/**
+ * ENG-3265 (child of ENG-1970): map an X write on an existing campaign/line item to risk-policy
+ * changes. CREATE ops (always PAUSED) and PROMOTED_TWEET CREATE are not classified. Shadow only.
+ */
+export function xWriteToCampaignChanges(
+  userId: string,
+  accountId: string,
+  v: { op: string; target?: { kind: string; id: string }; fields: Record<string, string | number> },
+  prior: any,
+): CampaignChange[] {
+  if (!v.target) return [];
+  const base = { orgId: userId, provider: 'x_ads', objectId: `${accountId}:${v.target.kind}:${v.target.id}` };
+  if (v.fields.entity_status === 'PAUSED') return [{ ...base, kind: 'pause', field: 'entity_status', value: 'PAUSED', reversible: true }];
+  if (v.fields.entity_status === 'ACTIVE') return [{ ...base, kind: 'activation', field: 'entity_status', value: 'ACTIVE', reversible: true }];
+  const out: CampaignChange[] = [];
+  for (const field of ['daily_budget_amount_local_micro', 'total_budget_amount_local_micro']) {
+    const proposed = v.fields[field];
+    if (typeof proposed !== 'number') continue;
+    const was = prior?.[field];
+    // Unreadable prior counts as an increase (conservative).
+    out.push({ ...base, kind: typeof was === 'number' && proposed <= was ? 'budget_decrease' : 'budget_increase', field, value: proposed, reversible: true });
+  }
+  if (typeof v.fields.bid_amount_local_micro === 'number') {
+    out.push({ ...base, kind: 'bid_adjustment', field: 'bid_amount_local_micro', value: v.fields.bid_amount_local_micro, reversible: true });
+  }
+  if (v.fields.name !== undefined) out.push({ ...base, kind: 'creative_copy_edit', field: 'name', value: null, reversible: true });
+  return out;
+}
+
+function defaultXShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
 
 const ID = /^[A-Za-z0-9]{1,32}$/;
 const NUMERIC_ID = /^\d{1,25}$/;
@@ -387,7 +426,17 @@ export async function executeXAdsWrite(
   const fingerprint = previewFingerprint({ platform: 'x_ads', userId, accountId: session.accountId, op: v.op, fields: v.fields, targeting: v.targeting, state, currency });
   const now = deps.now();
   const secret = deps.secret();
-  if (confirm !== true) return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+  if (confirm !== true) {
+    // Shadow mode (ENG-3265): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior)) {
+        (deps.shadowClassify ?? defaultXShadowClassify)(change, classifyCampaignChange(change, null));
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     throw new MetaToolkitRefusal('preview_token is missing, expired, or does not match these arguments (or the object changed since the preview). Get a fresh PREVIEW. Nothing was sent.');
   }
