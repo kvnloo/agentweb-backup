@@ -169,10 +169,10 @@ Content-Type: application/json
 
 ### Writing Knowledge Bases (opt-in scopes)
 
-An outside agent can keep a knowledge base up to date with a key that may do nothing else, except also hold `tools:read`. `knowledge:write` lets a key call `create_knowledge_base_file` and `update_knowledge_base_file_content`. `knowledge:delete` lets it call `delete_knowledge_base_file`; `knowledge:write` does not include it. Either scope also lets the key call `list_knowledge_bases` to find a `kb_id`; for such a key it lists only your own private knowledge bases, the ones it may write, and not those your organization shares, public ones, or connected Google Drive, ClickUp or Foreplay sources. Keys with `tools:execute` (the default) and signed-in OAuth clients call these tools as before and need neither scope.
+An outside agent can keep a knowledge base up to date with a key that may do nothing else, except also hold `tools:read`. `knowledge:write` lets a key call `create_knowledge_base_file` and `update_knowledge_base_file_content`. `knowledge:delete` lets it call `delete_knowledge_base_file`; `knowledge:write` does not include it. Either scope also lets the key call `list_knowledge_bases` to find a `kb_id`; for such a key it lists only your own private knowledge bases, and not those your organization shares, public ones, or connected Google Drive, ClickUp or Foreplay sources. Keys with `tools:execute` (the default) and signed-in OAuth clients call these tools as before and need neither scope.
 
 - A key that holds `knowledge:write` or `knowledge:delete` may also hold `tools:read` (which adds `read_knowledge_base_files`) and nothing else. It cannot hold `tools:execute`, so it cannot start an Emma run.
-- Only an owner of an organization can create one for themselves, and it stops working once that person leaves the organization. Someone acting through delegated access cannot grant it.
+- Only an owner of an organization can create one for themselves, and it stops working once that person leaves the organization. Someone acting through delegated access cannot grant it. The owner role is checked when the key is minted, and the key keeps working until its user leaves the organization, even if they are later demoted.
 - Each call from such a key must pass `request_ref`: the ticket id or link the write answers, at most 500 characters. It is logged with the write.
 - Only your own knowledge bases can be written. Every write, and every refused write, is logged with the key, the file and a hash of the content, never the content itself.
 
