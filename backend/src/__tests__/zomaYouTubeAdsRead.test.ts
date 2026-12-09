@@ -320,6 +320,36 @@ describe('delivery diagnosis names the first blocker and never guesses', () => {
     expect(diagnoseFromRows(input({ adRows: [video], assets })).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_POLICY' })]);
   });
 
+  it('a rejected video blocks the campaign only when no enabled ad can still serve', () => {
+    const adWith = (id: string, asset: string) => ({
+      adGroup: { id: '21' },
+      adGroupAd: { ad: { id, demandGenVideoResponsiveAd: { videos: [{ asset }] } }, status: 'ENABLED', policySummary: { approvalStatus: 'APPROVED', reviewStatus: 'REVIEWED' } },
+    });
+    const assets = new Map([
+      ['customers/1/assets/1', { youtube_video_id: 'goodvideo11', title: null, approval: 'APPROVED', review: 'REVIEWED' }],
+      ['customers/1/assets/2', { youtube_video_id: 'badvideo111', title: null, approval: 'DISAPPROVED', review: 'REVIEWED' }],
+    ]);
+    const both: any = diagnoseFromRows(input({ adRows: [adWith('31', 'customers/1/assets/1'), adWith('32', 'customers/1/assets/2')], assets, todayRow: { metrics: { impressions: '9', costMicros: '1000000' } } }));
+    expect(both).toMatchObject({ state: 'DELIVERING', blockers: [], ad_issues: [{ ad_id: '32', issues: [expect.stringContaining('DISAPPROVED')] }] });
+    const only: any = diagnoseFromRows(input({ adRows: [adWith('32', 'customers/1/assets/2')], assets }));
+    expect(only.state).toBe('BLOCKED_BY_POLICY');
+    expect(only.blockers).toEqual([expect.objectContaining({ entity_id: '32' })]);
+  });
+
+  it.each([['MISCONFIGURED', ['BIDDING_STRATEGY_MISCONFIGURED']], ['NOT_ELIGIBLE', []]])('Google reporting the campaign as %s is never READY or DELIVERING', (primaryStatus, reasons) => {
+    const row = input({ todayRow: { metrics: { impressions: '50', costMicros: '2000000' } } });
+    row.campaignRow.campaign = { ...row.campaignRow.campaign, primaryStatus, primaryStatusReasons: reasons };
+    const result: any = diagnoseFromRows(row);
+    expect(result).toMatchObject({ state: 'BLOCKED_BY_CAMPAIGN', ready: false, serving: false });
+    expect(result.blockers[0].reason).toContain(primaryStatus);
+  });
+
+  it.each(['ELIGIBLE', 'LIMITED', 'LEARNING'])('Google reporting %s does not block a campaign that is otherwise ready', (primaryStatus) => {
+    const row = input();
+    row.campaignRow.campaign = { ...row.campaignRow.campaign, primaryStatus };
+    expect(diagnoseFromRows(row)).toMatchObject({ state: 'READY', blockers: [] });
+  });
+
   it('says plainly when a Demand Gen campaign also serves beyond YouTube', () => {
     const wide = input({ adGroupRows: [{ adGroup: { id: '21', status: 'ENABLED', demandGenAdGroupSettings: { channelControls: { channelConfig: 'CHANNEL_STRATEGY', channelStrategy: 'ALL_CHANNELS' } } }, campaign: { advertisingChannelType: 'DEMAND_GEN' } }] });
     const result = diagnoseFromRows(wide);

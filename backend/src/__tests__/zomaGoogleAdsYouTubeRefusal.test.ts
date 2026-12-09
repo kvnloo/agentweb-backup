@@ -17,6 +17,7 @@ const BUDGET = `customers/${CID}/campaignBudgets/11`;
 const CAMP = `customers/${CID}/campaigns/22`;
 const GROUP = `customers/${CID}/adGroups/33`;
 const KEYWORD = `customers/${CID}/adGroupCriteria/33~44`;
+const GOAL = `customers/${CID}/campaignConversionGoals/22~PURCHASE~WEBSITE`;
 
 function makeDeps(opts: { rulesOn: boolean; campaignType: string; budgetChannelTypes?: string[] | null; failReads?: string[] }) {
   const state: Record<string, Record<string, unknown>> = {
@@ -24,6 +25,7 @@ function makeDeps(opts: { rulesOn: boolean; campaignType: string; budgetChannelT
     [CAMP]: { resourceName: CAMP, name: 'Camp', status: 'PAUSED', budget: BUDGET, channelType: opts.campaignType },
     [GROUP]: { resourceName: GROUP, name: 'Group', status: 'PAUSED', campaign: CAMP },
     [KEYWORD]: { resourceName: KEYWORD, status: 'PAUSED', adGroup: GROUP, negative: false, text: 'shoes', matchType: 'BROAD' },
+    [GOAL]: { resourceName: GOAL, campaign: CAMP, name: 'Camp', category: 'PURCHASE', origin: 'WEBSITE', biddable: true },
   };
   const deps = {
     assertReady: jest.fn().mockResolvedValue(undefined),
@@ -220,5 +222,31 @@ describe('without an injected gate, production follows ZOMA_YOUTUBE_ADS_ENABLED'
     if (value === undefined) delete process.env.ZOMA_YOUTUBE_ADS_ENABLED;
     else process.env.ZOMA_YOUTUBE_ADS_ENABLED = value;
     expect((await preview(depsWithoutGate(), enableCampaign)).status).toBe('PREVIEW');
+  });
+});
+
+describe('CAMPAIGN_CONVERSION_GOAL UPDATE changes bidding, so it follows the same campaign-type rule', () => {
+  const goalUpdate = { customer_id: CID, entity_type: 'CAMPAIGN_CONVERSION_GOAL', action: 'UPDATE', resource_name: GOAL, biddable: false };
+
+  it.each([['DEMAND_GEN', /Demand Gen \(YouTube\) campaign/], ['VIDEO', /classic Video campaign/]])('switch on: refused for a %s campaign before any preview', async (type, message) => {
+    const d = makeDeps({ rulesOn: true, campaignType: type });
+    await expect(preview(d, goalUpdate)).rejects.toThrow(message);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('switch on: a goal whose campaign type cannot be read is refused, not previewed', async () => {
+    const d = makeDeps({ rulesOn: true, campaignType: 'SEARCH', failReads: [CAMP] });
+    await expect(preview(d, goalUpdate)).rejects.toThrow(/Could not check which kind of campaign/);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('switch on: a Search campaign goal still previews', async () => {
+    expect((await preview(makeDeps({ rulesOn: true, campaignType: 'SEARCH' }), goalUpdate)).status).toBe('PREVIEW');
+  });
+
+  it('switch off: no campaign type is read for the goal and a Demand Gen goal previews as it did before YouTube ads', async () => {
+    const d = makeDeps({ rulesOn: false, campaignType: 'DEMAND_GEN' });
+    expect((await preview(d, goalUpdate)).status).toBe('PREVIEW');
+    expect((d.read as jest.Mock).mock.calls.map((c) => c[2])).not.toContain('campaign'); // the existing goal reads are unchanged; no new type lookup
   });
 });
