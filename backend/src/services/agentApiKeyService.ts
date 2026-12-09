@@ -29,15 +29,15 @@ export interface AgentApiKey {
   expiresAt?: string;
   lastUsedAt?: string;
   status: "active" | "revoked";
-  /** ENG-3250: set when an admin mints the key for a customer (the admin's userId). */
+  /** ENG-3250: who approved the key: the admin who minted it for a customer, or the owner's own userId when the owner minted it. */
   approvedBy?: string;
-  /** ENG-3250: where the customer agreed to the key (e.g. a Slack permalink). Set with approvedBy. */
+  /** ENG-3250: where the customer agreed to the key (e.g. a Slack permalink). Required from an admin, optional from the owner. */
   clientConsentRef?: string;
-  /** ENG-3250: the org the key was minted for. A knowledge write is refused once the key's user is no longer in it. */
+  /** ENG-3250: the org the key was minted in. A knowledge write is refused when it is missing or the key's user is no longer in it. */
   orgId?: string;
 }
 
-/** Provenance stored on a key minted on someone's behalf (ENG-3250). */
+/** Provenance stored on a minted key (ENG-3250). */
 export interface ApiKeyProvenance {
   approvedBy?: string;
   clientConsentRef?: string;

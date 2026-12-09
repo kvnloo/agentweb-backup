@@ -8,8 +8,9 @@
  *  1. the auth method and scope again, on the tool's own context (a reused session, a direct registry call);
  *  2. `request_ref`: required, non-empty text of at most KB_WRITE_REQUEST_REF_MAX_CHARS characters, naming the outside request the write
  *     answers (a ticket, a Slack permalink). It is logged, never stored on the file;
- *  3. the key as stored right now (a consistent read): still active, unexpired, still holding the scope; and, when the key was minted for
- *     an org (an admin-minted knowledge key stores `orgId`), its user must still be in that org;
+ *  3. the key as stored right now (a consistent read): still active, unexpired, still holding the scope, and minted for an org (`orgId`,
+ *     stamped by both the owner and the admin mint route) that its user is still in. A knowledge key without `orgId` is refused: there is
+ *     no "unknown org" path;
  *  4. one audit line per attempt, allowed or refused (`mcp_kb_write`): key, user, org, tool, KB, file name, request_ref, the sha256 and
  *     byte length of the content, the outcome. Never the content.
  *
@@ -151,10 +152,11 @@ export async function runGatedKbWrite(
   if (!(Array.isArray(stored.scopes) && stored.scopes.includes(scope))) {
     return refuse('scope_withdrawn', `this API key no longer holds the '${scope}' scope`);
   }
-  if (stored.orgId) {
-    if (orgLookupFailed) return refuse('org_unverified', 'the account\'s organization could not be confirmed');
-    if (stored.orgId !== orgId) return refuse('org_mismatch', 'this API key was issued for an organization the account is no longer in');
+  if (typeof stored.orgId !== 'string' || !stored.orgId) {
+    return refuse('org_missing', 'this API key was not issued for an organization; mint a new knowledge key');
   }
+  if (orgLookupFailed) return refuse('org_unverified', 'the account\'s organization could not be confirmed');
+  if (stored.orgId !== orgId) return refuse('org_mismatch', 'this API key was issued for an organization the account is no longer in');
 
   let result: any;
   try {

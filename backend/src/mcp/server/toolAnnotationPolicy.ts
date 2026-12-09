@@ -121,7 +121,7 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   list_connected_accounts: 'write',
   list_crm_sequences: 'write',
   list_gtm_plans: 'write',
-  list_knowledge_bases: 'write',
+  list_knowledge_bases: 'read',
   list_landing_page_files: 'write',
   list_landing_pages: 'write',
   list_lead_lists: 'read',

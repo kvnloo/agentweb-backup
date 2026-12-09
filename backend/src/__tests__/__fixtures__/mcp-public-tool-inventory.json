@@ -3364,7 +3364,7 @@
       },
       "required": []
     },
-    "sideEffect": "write",
+    "sideEffect": "read",
     "gating": {
       "internalOnly": false,
       "requiresUserAccount": false
