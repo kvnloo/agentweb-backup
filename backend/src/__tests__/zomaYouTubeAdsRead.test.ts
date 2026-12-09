@@ -1,5 +1,5 @@
 /**
- * ZOMA_YOUTUBE_ADS_ENABLED — YouTube Ads, read only (Phase 1). Invariants:
+ * ZOMA_YOUTUBE_ADS_ENABLED — YouTube Ads, read only. Invariants:
  *   - one variable, strict states, and it needs Google on; off, the product is what Meta, Google and X alone produce;
  *   - youtube_ads_read is a read: read scope, no paywall, read-only on Databricks, one metering event on the Google
  *     platform carrying the tool name; a call that reports failure is not metered;
@@ -121,7 +121,7 @@ describe('flag OFF: nothing about YouTube is listed, routed or served', () => {
 
   it('a call is not routed (it falls to the Meta path) and Google is never called', async () => {
     const deps = gatewayDeps([googleAccount()]);
-    await expect(call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST' })).rejects.toThrow();
+    await expect(call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST' })).rejects.toThrow(/No usable Meta ad account is connected/);
     expect(mockedGoogle.search).not.toHaveBeenCalled();
     expect(mockedGoogle.getAccountCredentials).not.toHaveBeenCalled();
     expect(deps.recordUsage).not.toHaveBeenCalled();
@@ -187,7 +187,7 @@ describe('flag "read": youtube_ads_read is a read and there is no write tool', (
 
   it('in read mode youtube_ads_write is refused before any lookup (writes exist only in full mode: zomaYouTubeAdsWrite.test.ts)', async () => {
     const deps = gatewayDeps([googleAccount()]);
-    await expect(call(deps, 'youtube_ads_write', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'CREATE' })).rejects.toThrow();
+    await expect(call(deps, 'youtube_ads_write', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'CREATE' })).rejects.toThrow(/not available yet/);
     expect(mockedGoogle.search).not.toHaveBeenCalled();
   });
 
@@ -256,6 +256,21 @@ describe('where a campaign serves is never assumed', () => {
     const all = summarizeChannels({ adGroup: { demandGenAdGroupSettings: { channelControls: { channelConfig: 'CHANNEL_STRATEGY', channelStrategy: 'ALL_CHANNELS' } } } });
     expect(campaignChannelLabel('DEMAND_GEN', [only, plusDiscover])).toBe('MULTI_CHANNEL');
     expect(campaignChannelLabel('DEMAND_GEN', [all])).toBe('MULTI_CHANNEL');
+  });
+
+  it('Google may omit channelConfig: the flags decide (omitted means off), and a setting with no flags or both kinds is never YouTube only', () => {
+    const withoutConfig = (controls: Record<string, unknown>) => ({ adGroup: { demandGenAdGroupSettings: { channelControls: controls } } });
+    const onlyYouTube = summarizeChannels(withoutConfig({ selectedChannels: { youtubeInStream: true, youtubeInFeed: true, youtubeShorts: true } }));
+    expect(onlyYouTube).toMatchObject({ mode: 'SELECTED_CHANNELS', youtube_only: true, other: [] });
+    expect(summarizeChannels(withoutConfig({ selectedChannels: { youtubeShorts: true, gmail: true } })).youtube_only).toBe(false);
+    expect(summarizeChannels(withoutConfig({ selectedChannels: {} })).youtube_only).toBe(false);
+    expect(summarizeChannels(withoutConfig({})).mode).toBe('UNKNOWN');
+    expect(summarizeChannels(withoutConfig({ channelStrategy: 'ALL_CHANNELS' }))).toMatchObject({ mode: 'CHANNEL_STRATEGY', youtube_only: false });
+    // Both a strategy and selected channels with no config to say which: ambiguous, so not YouTube only.
+    expect(summarizeChannels(withoutConfig({ channelStrategy: 'ALL_CHANNELS', selectedChannels: { youtubeShorts: true } })).mode).toBe('UNKNOWN');
+    // A config naming one kind with only the other present is unreadable, not YouTube only.
+    expect(summarizeChannels(withoutConfig({ channelConfig: 'SELECTED_CHANNELS' })).mode).toBe('UNKNOWN');
+    expect(summarizeChannels(withoutConfig({ channelConfig: 'SOMETHING_NEW', selectedChannels: { youtubeShorts: true } })).youtube_only).toBe(false);
   });
 
   it('UNKNOWN when a setting is missing or unreadable, and CLASSIC_VIDEO for Video campaigns', () => {
