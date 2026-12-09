@@ -191,3 +191,34 @@ describe('the reserved campaign types', () => {
     await expect(preview(d, enableCampaign)).rejects.toBeInstanceOf(MetaToolkitRefusal);
   });
 });
+
+describe('without an injected gate, production follows ZOMA_YOUTUBE_ADS_ENABLED', () => {
+  const keys = ['ZOMA_GOOGLE_ENABLED', 'ZOMA_YOUTUBE_ADS_ENABLED'] as const;
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  afterEach(() => {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+  const depsWithoutGate = () => {
+    const d = makeDeps({ rulesOn: false, campaignType: 'DEMAND_GEN' });
+    delete (d as { youtubeRulesOn?: unknown }).youtubeRulesOn; // what production passes
+    return d;
+  };
+
+  it('"true" with Google on refuses enabling a Demand Gen campaign', async () => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
+    const d = depsWithoutGate();
+    await expect(preview(d, enableCampaign)).rejects.toThrow(/Demand Gen \(YouTube\) campaign/);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(['read', undefined])('%s: enabling a Demand Gen campaign previews as it did before YouTube ads', async (value) => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    if (value === undefined) delete process.env.ZOMA_YOUTUBE_ADS_ENABLED;
+    else process.env.ZOMA_YOUTUBE_ADS_ENABLED = value;
+    expect((await preview(depsWithoutGate(), enableCampaign)).status).toBe('PREVIEW');
+  });
+});

@@ -35,8 +35,11 @@ import { databricksToolView, isDatabricksAllowedCall } from '../mcp/zomaDatabric
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { youtubeAdsMode, youtubeAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { assertYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitManifest';
-import { campaignChannelLabel, diagnoseFromRows, parseReportRange, summarizeChannels, youtubeQueries } from '../services/youtubeAdsReadService';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
+import {
+  campaignChannelLabel, diagnoseFromRows, diagnoseYouTubeCampaign, listYouTubeCampaigns, parseReportRange, summarizeChannels, YOUTUBE_CHANNEL_ROWS_LIMIT, YOUTUBE_LIST_LIMIT,
+  youtubeQueries, type YouTubeAdsSource,
+} from '../services/youtubeAdsReadService';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { toolkitManifest, zomaSkillDoc } = require('../routes/metaToolkit');
 
 const NOW = Date.parse('2026-12-09T00:00:00Z');
@@ -68,7 +71,10 @@ const call = (deps: MetaToolkitGatewayDeps, toolName: string, args: any) =>
 const keys = ['ZOMA_YOUTUBE_ADS_ENABLED', 'ZOMA_GOOGLE_ENABLED', 'ZOMA_X_ADS_ENABLED', 'ZOMA_LINKEDIN_ADS_ENABLED'] as const;
 const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 afterEach(() => {
-  for (const k of keys) (prev[k] === undefined ? delete process.env[k] : (process.env[k] = prev[k]));
+  for (const k of keys) {
+    if (prev[k] === undefined) delete process.env[k];
+    else process.env[k] = prev[k];
+  }
   jest.clearAllMocks();
 });
 
@@ -319,5 +325,69 @@ describe('delivery diagnosis names the first blocker and never guesses', () => {
     const result = diagnoseFromRows(wide);
     expect(result.channels).toBe('MULTI_CHANNEL');
     expect(result.notes.join(' ')).toMatch(/not YouTube only/);
+  });
+});
+
+// ── Capped reads: googleAdsService cannot tell a capped read from a complete one ──
+
+describe('a read that hit its row cap is never judged as if it were complete', () => {
+  const sourceFor = (answers: Record<string, any[]>): YouTubeAdsSource => ({
+    query: async (gaql: string) => {
+      const hit = Object.entries(answers).find(([key]) => gaql.includes(key));
+      return hit ? hit[1] : [];
+    },
+  });
+  const channelRows = (count: number) => Array.from({ length: count }, (_, i) => youtubeOnlyGroup(i === 0 ? '11' : String(9000 + i)));
+
+  it('the campaign list labels campaigns UNKNOWN and says it is truncated when the ad group read is at its cap; one row fewer is trusted', async () => {
+    const answers = (rows: number) => ({
+      'FROM customer': [{ customer: { currencyCode: 'USD' } }],
+      'campaign_budget.amount_micros': campaignRows,
+      'FROM ad_group WHERE campaign.advertising_channel_type': channelRows(rows),
+    });
+    const cut: any = await listYouTubeCampaigns(sourceFor(answers(YOUTUBE_CHANNEL_ROWS_LIMIT)));
+    expect(cut.campaigns[0].channels).toBe('UNKNOWN');
+    expect(cut.truncated).toBe(true);
+    const whole: any = await listYouTubeCampaigns(sourceFor(answers(YOUTUBE_CHANNEL_ROWS_LIMIT - 1)));
+    expect(whole.campaigns[0].channels).toBe('YOUTUBE_ONLY');
+    expect(whole.truncated).toBeUndefined();
+  });
+
+  it('a classic Video campaign keeps its label when the channel read is cut: it has no channels to read', async () => {
+    const video = [{ ...campaignRows[0], campaign: { ...campaignRows[0].campaign, advertisingChannelType: 'VIDEO' } }];
+    const result: any = await listYouTubeCampaigns(sourceFor({
+      'FROM customer': [{ customer: { currencyCode: 'USD' } }], 'campaign_budget.amount_micros': video, 'FROM ad_group WHERE campaign.advertising_channel_type': channelRows(YOUTUBE_CHANNEL_ROWS_LIMIT),
+    }));
+    expect(result.campaigns[0].channels).toBe('CLASSIC_VIDEO');
+  });
+
+  const diagnoseInput = (over: any = {}) => ({
+    campaignId: '11', today: '2026-12-09', assets: new Map(),
+    campaignRow: { campaign: { id: '11', status: 'ENABLED', advertisingChannelType: 'DEMAND_GEN', startDateTime: '2026-12-01 00:00:00' }, campaignBudget: { status: 'ENABLED', amountMicros: '10000000' } },
+    adGroupRows: [{ adGroup: { id: '21', status: 'PAUSED' }, campaign: { advertisingChannelType: 'DEMAND_GEN' } }],
+    adRows: [],
+    ...over,
+  });
+
+  it('a diagnosis from a cut ad group or ad list does not say READY or DELIVERING, and does not guess a channel verdict', () => {
+    const result: any = diagnoseFromRows(diagnoseInput({ truncated: true, todayRow: { metrics: { impressions: '40', costMicros: '3000000' } } }));
+    expect(result).toMatchObject({ state: 'UNVERIFIED', success: false, ready: false, serving: false, truncated: true, channels: 'UNKNOWN' });
+    expect(result.blockers).toEqual([]); // "no enabled ad group" and "no ads" could be false on a cut list
+    expect(result.error).toBeTruthy();
+  });
+
+  it('a campaign or budget blocker is still reported from a cut list: it does not depend on the lists', () => {
+    const paused = diagnoseInput({ truncated: true });
+    paused.campaignRow.campaign.status = 'PAUSED';
+    expect(diagnoseFromRows(paused)).toMatchObject({ state: 'BLOCKED_BY_CAMPAIGN', success: true, truncated: true });
+  });
+
+  it('end to end, a campaign with a full page of ad groups is UNVERIFIED', async () => {
+    const result: any = await diagnoseYouTubeCampaign(sourceFor({
+      'FROM customer': [{ customer: { timeZone: 'UTC' } }],
+      'campaign.primary_status_reasons': [diagnoseInput().campaignRow],
+      'FROM ad_group WHERE campaign.id = 11': Array.from({ length: YOUTUBE_LIST_LIMIT }, (_, i) => ({ adGroup: { id: String(i), status: 'ENABLED' }, campaign: { advertisingChannelType: 'DEMAND_GEN' } })),
+    }), '11', new Date('2026-12-09T12:00:00Z'));
+    expect(result).toMatchObject({ state: 'UNVERIFIED', success: false, ready: false });
   });
 });

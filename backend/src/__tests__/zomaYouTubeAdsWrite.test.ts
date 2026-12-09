@@ -36,10 +36,11 @@ import { refuseYouTubeWriteWhenNotOffered } from '../mcp/youtubeAdsToolkitManife
 import { handleYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitGateway';
 import { ZomaNotReadyError } from '../mcp/zomaOnboarding';
 import { executeGoogleToolkitWrite, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
-import {
-  buildYouTubeCreateOperations, defaultYouTubeWriteDeps, executeYouTubeAdsWrite, parseYouTubeVideoId, validateYouTubeWriteShape, youtubeWriteKind, YOUTUBE_CURRENCY_LIMITS,
-  type YouTubeWriteDeps,
-} from '../mcp/youtubeAdsToolkitWrites';
+import { defaultYouTubeWriteDeps, executeYouTubeAdsWrite, youtubeWriteKind, type YouTubeWriteDeps } from '../mcp/youtubeAdsToolkitWrites';
+import { buildYouTubeCreateOperations } from '../mcp/youtubeAdsWriteOperations';
+import { CRITERIA_READ_LIMIT, youtubeWriteQueries } from '../mcp/youtubeAdsWriteQueries';
+import { parseYouTubeVideoId, validateYouTubeWriteShape, YOUTUBE_CURRENCY_LIMITS, YOUTUBE_WRITE_ENTITIES } from '../mcp/youtubeAdsWriteValidation';
+import { YOUTUBE_LIST_LIMIT } from '../services/youtubeAdsReadService';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { toolkitManifest } = require('../routes/metaToolkit');
 
@@ -988,6 +989,7 @@ describe('"live" and the YouTube-only check hold across several ad groups', () =
   it('more ad groups than Zoma can check is refused (enable and budget change), never judged on a truncated list', async () => {
     const w = freshWorld();
     const s = seedCampaign(w, { amountMicros: 20_000_000 });
+    // seedCampaign already made one ad group, so 50 more make 51: one over the 50 Zoma can check. Do not lower this to 49.
     for (let i = 0; i < 50; i += 1) seedGroup(w, s.id, String(900 + i));
     await expect(executeYouTubeAdsWrite('u1', enableArgs(s.crn, 'CAMPAIGN'), 'USD', makeDeps(w))).rejects.toThrow(/more than 50 ad groups/);
     await expect(executeYouTubeAdsWrite('u1', budgetArgs(s.brn, 30), 'USD', makeDeps(w))).rejects.toThrow(/more than 50 ad groups/);
@@ -1107,7 +1109,8 @@ describe('the read-back checks what the success message says', () => {
     const r: any = await executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps);
     expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'PAUSED' });
     expect(r.message).toContain('ad text');
-    expect(r.message).toContain('its contents (ages, genders, lists, interests) are not read back');
+    expect(r.not_read_back).toEqual(expect.arrayContaining([expect.stringContaining('audience contents'), 'the logo', 'other assets']));
+    expect(r.message).toContain('Not read back, so not confirmed');
   });
 
   it('padded text is sent and read back trimmed; the preview notes thin text and a small logo', async () => {
@@ -1238,5 +1241,134 @@ describe('google_ads_write cannot get around the YouTube rules: it keys on the c
     const d = googleDeps('SEARCH');
     const p: any = await write(d, { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: CAMP, status: 'ENABLED' });
     expect(p.status).toBe('PREVIEW');
+  });
+});
+
+// ── Final review pass ────────────────────────────────────────────────────────
+
+describe('the preview token binds the state the preview described', () => {
+  it('a budget change: another budget amount or another campaign status after the preview makes the token stale', async () => {
+    for (const tamper of [
+      (w: World, s: ReturnType<typeof seedCampaign>) => { w.budgets.get(s.brn).amountMicros = 40_000_000; },
+      (w: World, s: ReturnType<typeof seedCampaign>) => { w.campaigns.get(s.crn).status = 'ENABLED'; },
+    ]) {
+      const w = freshWorld();
+      const s = seedCampaign(w, { amountMicros: 20_000_000 });
+      const deps = makeDeps(w);
+      const p: any = await executeYouTubeAdsWrite('u1', budgetArgs(s.brn, 30), 'USD', deps);
+      tamper(w, s);
+      const r: any = await executeYouTubeAdsWrite('u1', { ...budgetArgs(s.brn, 30), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+      expect(r.status).toBe('PREVIEW_MISMATCH');
+      expect(real(deps)).toHaveLength(0);
+    }
+  });
+
+  it('a create: a logo that changed size, or a landing page that now cannot be measured, makes the token stale', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    w.logo = { type: 'IMAGE', w: 300, h: 300 };
+    const r: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps);
+    expect(r.status).toBe('PREVIEW_MISMATCH');
+    expect(real(deps)).toHaveLength(0);
+
+    const w2 = freshWorld();
+    const d2 = makeDeps(w2);
+    const p2: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', d2);
+    d2.trackingPreview.mockResolvedValue({ ok: false, message: 'no tag' });
+    const r2: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p2.preview_token }, 'USD', d2);
+    expect(r2.status).toBe('PREVIEW_MISMATCH');
+    expect(real(d2)).toHaveLength(0);
+  });
+});
+
+describe('the fixed queries only take names of the caller\'s own customer', () => {
+  const own = (collection: string, id = '1') => `customers/${CID}/${collection}/${id}`;
+  const hostileNames = (collection: string) => [`customers/999/${collection}/1`, `${own(collection)}\n`, `${own(collection)}' OR '1'='1`, `${own(collection)} `];
+
+  it('campaign, logo, user list, interest and criteria queries accept the own name and refuse every hostile one', () => {
+    expect(youtubeWriteQueries.campaign(CID, own('campaigns'))).toContain(`'${own('campaigns')}'`);
+    expect(youtubeWriteQueries.criteria(CID, own('adGroups'))).toContain(`'${own('adGroups')}'`);
+    for (const bad of hostileNames('campaigns')) expect(() => youtubeWriteQueries.campaign(CID, bad)).toThrow(MetaToolkitRefusal);
+    for (const bad of hostileNames('assets')) expect(() => youtubeWriteQueries.logo(CID, bad)).toThrow(MetaToolkitRefusal);
+    for (const bad of hostileNames('userLists')) expect(() => youtubeWriteQueries.userLists(CID, [bad])).toThrow(MetaToolkitRefusal);
+    for (const bad of hostileNames('userInterests')) expect(() => youtubeWriteQueries.userInterests(CID, [bad])).toThrow(MetaToolkitRefusal);
+    for (const bad of hostileNames('adGroups')) expect(() => youtubeWriteQueries.criteria(CID, bad)).toThrow(MetaToolkitRefusal);
+  });
+});
+
+describe('enabling: the ads read cap and shared budgets', () => {
+  const addAds = (w: World, s: ReturnType<typeof seedCampaign>, extra: number) => {
+    for (let i = 0; i < extra; i += 1) {
+      w.ads.push({ rn: `${s.grn.replace('adGroups', 'adGroupAds')}~${7000 + i}`, status: 'PAUSED', adGroup: s.grn, campaignId: s.id, finalUrls: ['https://shop.example.com/'], type: 'DEMAND_GEN_VIDEO_RESPONSIVE_AD', videos: [] });
+    }
+  };
+
+  it(`a campaign with ${YOUTUBE_LIST_LIMIT} ads cannot be read in full and is refused; one fewer is allowed`, async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w); // one ad already
+    addAds(w, s, YOUTUBE_LIST_LIMIT - 1);
+    const deps = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', enableArgs(s.crn, 'CAMPAIGN'), 'USD', deps)).rejects.toThrow(MetaToolkitRefusal);
+    expect(real(deps)).toHaveLength(0);
+    const w2 = freshWorld();
+    const s2 = seedCampaign(w2);
+    addAds(w2, s2, YOUTUBE_LIST_LIMIT - 2);
+    await expect(executeYouTubeAdsWrite('u1', enableArgs(s2.crn, 'CAMPAIGN'), 'USD', makeDeps(w2))).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('a campaign on a shared budget is refused and nothing is sent', async () => {
+    const w = freshWorld();
+    const s = seedCampaign(w, { shared: true });
+    const deps = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', enableArgs(s.crn, 'CAMPAIGN'), 'USD', deps)).rejects.toThrow(MetaToolkitRefusal);
+    expect(deps.mutate).not.toHaveBeenCalled();
+  });
+});
+
+describe('the create read-back ignores excluded targets and catches extra ones', () => {
+  const confirmWith = async (tamper: (w: World) => void) => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    const original = deps.mutate.getMockImplementation()!;
+    deps.mutate.mockImplementation(async (u: string, c: string, ops: any[], opts: any) => {
+      const out = await original(u, c, ops, opts);
+      if (!opts.validateOnly) tamper(w);
+      return out;
+    });
+    return executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps) as Promise<any>;
+  };
+
+  it('an excluded (negative) location does not satisfy the requested one', async () => {
+    const r = await confirmWith((w) => { for (const c of w.criteria) if (c.body.location) c.body.negative = true; });
+    expect(r).toMatchObject({ success: false, verification: 'MISMATCH' });
+    expect(r.message).toContain('locations missing: 2840');
+  });
+
+  it('an extra positive location, or language, is a MISMATCH; an extra excluded one is not', async () => {
+    const group = (w: World) => w.adGroups[w.adGroups.length - 1].rn;
+    const extraLocation = await confirmWith((w) => { w.criteria.push({ adGroup: group(w), body: { location: { geoTargetConstant: 'geoTargetConstants/2124' } } }); });
+    expect(extraLocation).toMatchObject({ success: false, verification: 'MISMATCH' });
+    expect(extraLocation.message).toContain('unexpected locations: 2124');
+    const extraLanguage = await confirmWith((w) => { w.criteria.push({ adGroup: group(w), body: { language: { languageConstant: 'languageConstants/1002' } } }); });
+    expect(extraLanguage).toMatchObject({ verification: 'MISMATCH' });
+    const excluded = await confirmWith((w) => { w.criteria.push({ adGroup: group(w), body: { negative: true, location: { geoTargetConstant: 'geoTargetConstants/2124' } } }); });
+    expect(excluded).toMatchObject({ success: true, verification: 'CONFIRMED' });
+  });
+
+  it('a criteria read at its row cap cannot show completeness: UNCONFIRMED', async () => {
+    const r = await confirmWith((w) => {
+      const rn = w.adGroups[w.adGroups.length - 1].rn;
+      for (let i = 0; i < CRITERIA_READ_LIMIT; i += 1) w.criteria.push({ adGroup: rn, body: { negative: true, location: { geoTargetConstant: `geoTargetConstants/${5000 + i}` } } });
+    });
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+  });
+});
+
+describe('the write surface has one definition', () => {
+  it('the tool schema and the shape check allow the same entity and action pairs', () => {
+    const fromSchema = Object.entries(YOUTUBE_WRITE_ENTITIES).flatMap(([entity, actions]) => actions.map((a) => `${entity} ${a}`)).sort();
+    expect(fromSchema).toEqual(['AD UPDATE', 'AD_GROUP UPDATE', 'BUDGET UPDATE', 'CAMPAIGN CREATE', 'CAMPAIGN UPDATE']);
   });
 });
