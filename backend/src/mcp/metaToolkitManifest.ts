@@ -94,8 +94,35 @@ function isV1Tool(name: string): name is MetaToolkitToolName {
   return (META_TOOLKIT_V1_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/**
+ * Emma's shared descriptions name tools and fallbacks that only exist in Emma. The Zoma copy says what
+ * Zoma offers instead (or drops the sentence); Emma's own definitions are unchanged.
+ */
+const ZOMA_DESCRIPTION_FIXES: ReadonlyArray<[RegExp, string]> = [
+  // Zoma always runs against a connected ad account (the gateway refuses without one).
+  [/\s*Works even without a Meta connected account \(falls back to legacy adAccount config\)\./g, ''],
+  [/\s*\(works even without a connected Meta account\)/g, ''],
+  // Zoma returns the insights rows inline; Emma's S3 offload and its reader tools are not on this surface.
+  [/\s*\(If the result set is very large it may be offloaded to an S3 key readable with read_tool_response\/search_tool_response\.\)/g, ''],
+  // Zoma lists the connected ad accounts in zoma_status.
+  [/list_connected_accounts\(platform='meta'\)/g, 'zoma_status'],
+  [/\blist_connected_accounts\b/g, 'zoma_status'],
+  [/from list_meta_pages or PAGE LIST/g, 'from PAGE LIST'],
+];
+
+function applyZomaDescriptionFixes(node: any): void {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.description === 'string') {
+    for (const [pattern, replacement] of ZOMA_DESCRIPTION_FIXES) node.description = node.description.replace(pattern, replacement);
+  }
+  for (const prop of Object.values(node.properties ?? {})) applyZomaDescriptionFixes(prop);
+  if (node.items) applyZomaDescriptionFixes(node.items);
+}
+
 function narrowDefinition(definition: any): any {
   const def = JSON.parse(JSON.stringify(definition));
+  applyZomaDescriptionFixes(def);
+  applyZomaDescriptionFixes(def.inputSchema);
   // ENG-2747: client_id is removed below, so no shared Emma text may advertise it either, at the
   // tool or the parameter level (the toolkit list is public: docs, skill.md, anonymous tools/list).
   const stripClientId = (holder: any) => {
@@ -152,23 +179,19 @@ function narrowDefinition(definition: any): any {
 
 /** ENG-3218: the zoma_custom_audiences definition as three single-purpose tools (zomaSplitAdsTools.ts). */
 function splitAudienceDefinitions(base: any): any[] {
-  const keep = (def: any, props: string[]) => {
-    for (const k of Object.keys(def.inputSchema.properties)) if (!props.includes(k)) delete def.inputSchema.properties[k];
-    return def;
-  };
+  // The read and delete tools advertise only their own properties (ZOMA_SPLIT_ADS_TOOLS props).
   return [
-    keep(splitAdsToolDefinition(base, AUDIENCES_READ_TOOL,
-      'Read Meta custom audiences on the connected ad account. LIST; GET (audience_id); LIST_AD_SETS (audience_id → ad sets that include or exclude it). Read-only.'), ['action', 'account_id', 'audience_id']),
+    splitAdsToolDefinition(base, AUDIENCES_READ_TOOL,
+      'Read Meta custom audiences on the connected ad account. LIST; GET (audience_id); LIST_AD_SETS (audience_id → ad sets that include or exclude it). Read-only.'),
     splitAdsToolDefinition(base, AUDIENCES_WRITE_TOOL,
       'Create and change Meta custom audiences. Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
       'CREATE (params.name + source: customer_list | website {pixel_id, retention_days ≤180, url_contains?, event_name?} | engagement {source_type page|ig_business, source_id, event?, retention_days ≤365} | lookalike {origin_audience_id, country, ratio_percent 1-10}); ' +
       'UPDATE (audience_id; params.name / description / rule); ADD_USERS / REMOVE_USERS (audience_id; params.emails / params.phones as plain text — Zoma normalizes and SHA-256 hashes them, raw values are never stored); ' +
       'EXCLUDE_CUSTOMERS (ad_set_ids + params.emails/phones or audience_id: creates or reuses a customer list and adds it to excluded_custom_audiences on those ad sets; the preview shows the targeting diff). ' +
       "A write is done only when verification is CONFIRMED. If the result is TERMS_NOT_ACCEPTED, relay terms_url so the user accepts Meta's Custom Audience Terms, then retry. To delete an audience use zoma_audiences_delete."),
-    keep(splitAdsToolDefinition(base, AUDIENCES_DELETE_TOOL,
+    splitAdsToolDefinition(base, AUDIENCES_DELETE_TOOL,
       'Delete a Meta custom audience (audience_id). Two calls: omit confirm to get a PREVIEW, then confirm=true + preview_token after the user approves it. ' +
       'Refused while an active ad set uses the audience unless confirm_in_use=true, set only after the user explicitly agreed. Done only when verification is CONFIRMED.'),
-      ['action', 'account_id', 'audience_id', 'confirm_in_use', 'confirm', 'preview_token']),
   ];
 }
 

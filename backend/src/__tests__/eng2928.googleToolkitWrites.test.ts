@@ -24,7 +24,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludi
 import {
   assertGoogleToolkitCall, getGoogleToolkitManifest, isGoogleGuardedWrite, isGoogleToolkitWrite,
 } from '../mcp/googleToolkitManifest';
-import { executeGoogleToolkitWrite, mapGoogleReadRows, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
+import { executeGoogleToolkitWrite, googleWriteToCampaignChanges, mapGoogleReadRows, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
@@ -566,5 +566,60 @@ describe('ENG-2928 double-width text weighting', () => {
     };
     expect(() => validateGoogleWriteShape(args, 'USD')).toThrow();
     expect(() => validateGoogleWriteShape({ ...args, headlines: ['中'.repeat(15), 'Two', 'Three'] }, 'USD')).not.toThrow();
+  });
+});
+
+describe('ENG-3264: shadow risk classification on previews (log only)', () => {
+  const kinds = (entity: string, action: string, v: any, prior: any = undefined) => googleWriteToCampaignChanges('u', CID, entity, action, v, prior).map((c) => c.kind);
+  const t = (kind: any, rn: string) => ({ target: { kind, resourceName: rn } });
+
+  it('maps writes to risk-policy kinds; creates are not classified', () => {
+    expect(kinds('CAMPAIGN', 'UPDATE', { ...t('campaign', CAMPAIGN), expectedStatus: 'PAUSED' })).toEqual(['pause']);
+    expect(kinds('AD', 'UPDATE', { ...t('ad', AD), expectedStatus: 'ENABLED' })).toEqual(['activation']);
+    expect(kinds('BUDGET', 'UPDATE', { ...t('budget', BUDGET), budgetMicros: 40_000_000 }, { amountMicros: 20_000_000 })).toEqual(['budget_increase']);
+    expect(kinds('BUDGET', 'UPDATE', { ...t('budget', BUDGET), budgetMicros: 10_000_000 }, { amountMicros: 20_000_000 })).toEqual(['budget_decrease']);
+    expect(kinds('BUDGET', 'UPDATE', { ...t('budget', BUDGET), budgetMicros: 10_000_000 }, undefined)).toEqual(['budget_increase']);
+    expect(kinds('AD_GROUP', 'UPDATE', { ...t('ad_group', AD_GROUP), expectedEdit: { cpcBidMicros: 2_000_000, name: 'x' } })).toEqual(['bid_adjustment', 'creative_copy_edit']);
+    expect(kinds('AD', 'UPDATE', { ...t('ad', AD), expectedAdContent: { headlines: ['a'] } })).toEqual(['creative_copy_edit']);
+    expect(kinds('KEYWORD', 'REMOVE', t('keyword', KEYWORD))).toEqual(['delete']);
+    for (const [entity, action] of [['CAMPAIGN', 'CREATE'], ['BUDGET', 'CREATE'], ['KEYWORD', 'ADD'], ['AD', 'CREATE'], ['ASSET', 'UPLOAD']]) {
+      expect(kinds(entity, action, { budgetMicros: 1, expectedStatus: 'PAUSED', parent: { kind: 'ad_group', resourceName: AD_GROUP } })).toEqual([]);
+    }
+  });
+
+  it('emits classification without changing the preview response', async () => {
+    const args = { ...base, entity_type: 'AD_GROUP', action: 'UPDATE', ad_group_resource_name: AD_GROUP, status: 'PAUSED' };
+    const shadow = jest.fn();
+    const withShadow: any = await executeGoogleToolkitWrite('u1', args, 'USD', writeDeps({ shadowClassify: shadow }));
+    const without: any = await executeGoogleToolkitWrite('u1', args, 'USD', writeDeps({ shadowClassify: () => undefined }));
+    expect(shadow).toHaveBeenCalledTimes(1);
+    expect(shadow.mock.calls[0][0]).toMatchObject({ provider: 'google_ads', kind: 'pause', objectId: `${CID}:ad_group:${AD_GROUP}` });
+    expect(shadow.mock.calls[0][1]).toMatchObject({ risk: 'low' });
+    expect(withShadow.status).toBe('PREVIEW');
+    expect(withShadow).toEqual(without);
+  });
+
+  it('default hook logs one campaign_change_risk_shadow line; a budget increase classifies high', async () => {
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const res: any = await executeGoogleToolkitWrite('u1', { ...base, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 }, 'USD', writeDeps());
+      expect(res.status).toBe('PREVIEW');
+      const lines = info.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('campaign_change_risk_shadow'));
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0])).toMatchObject({ event: 'campaign_change_risk_shadow', provider: 'google_ads', kind: 'budget_increase', risk: 'high' });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('a throwing hook never breaks the preview, and confirm does not classify', async () => {
+    const args = { ...base, entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' };
+    const shadow = jest.fn(() => { throw new Error('boom'); });
+    const d = writeDeps({ shadowClassify: shadow });
+    const { preview, result } = await approve(d, args);
+    expect(preview.status).toBe('PREVIEW');
+    expect(result).toMatchObject({ success: true, verification: 'CONFIRMED' });
+    expect(shadow).toHaveBeenCalledTimes(1);
+    expect(d.dispatch).toHaveBeenCalledTimes(1);
   });
 });

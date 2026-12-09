@@ -142,7 +142,7 @@ export const ZOMA_MEASUREMENT_REPORT_DEFINITION = {
       since: { type: 'string', description: 'Start date YYYY-MM-DD (inclusive). Needs until.' },
       until: { type: 'string', description: 'End date YYYY-MM-DD (inclusive). Needs since.' },
       account_id: { type: 'string', description: 'Meta ad account id; needed only when more than one is connected.' },
-      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
+      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule_write SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
     },
     additionalProperties: false,
   },

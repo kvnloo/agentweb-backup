@@ -1,3 +1,62 @@
+## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
+
+Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
+
+## ENG-2840: support access is per turn, not per chat (2026-12-09)
+
+A chat opened through support access (or the admin Slack channel, or a work item started by support) is also the
+customer's own chat. Support access now applies to a turn only when whoever started that turn has it: the support
+request itself, a message from the admin Slack channel, a work item started by support, and the automatic follow-ups of
+those. It is no longer read from the stored chat. Admin tools are listed only for turns with admin access.
+
+If a server-side path should act for support, pass `isDelegatedAccess` to `generateSessionResponse`. Never derive it
+from `session.delegateInfo` alone.
+
+A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
+share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
+so it checks admin access there too.
+
+Limit: only the turns that ran an admin tool are left out. A later turn in which support repeats or summarises the
+result stays readable.
+
+## ENG-3259: Direct-provider SDK import inventory + ratchet guard (2026-12-08)
+
+Added `backend/src/config/directProviderSdkInventory.ts` (12 inventoried direct LLM SDK imports with owner/review date/removal condition) and a Jest ratchet that fails on any new non-inventoried provider SDK import or a stale entry. No runtime change. Child of ENG-1452.
+
+## Zoma: the agent carries on by itself after every browser step (2026-12-08)
+
+- **Why a blocking call:** an MCP server cannot start a model turn. The only place the agent is listening is an open tool call, so `zoma_status` with `wait=true` polls the user's setup every 3 s for up to 45 s (under client tool timeouts) and returns as soon as it changes. Prod ALB and nginx idle timeouts are 600 s.
+- **setup_state and since:** every status returns `setup_state`, a 12-hex hash of what the user can finish in a browser (`setupSignature` in `mcp/zomaOnboarding.ts`). The agent passes it back as `since`, so a step finished between two calls is seen at once instead of becoming the new baseline. A wait without `since` returns the current state at once.
+- **Never mint while waiting:** polls read with `mintLinks:false`, and the plan with `getPlan(userId, {mintLink:false})`, so no Stripe Checkout session, OAuth state or funnel event is created. Only the final status read mints, as a plain call does.
+- **Plan reads:** the plan is polled only while a plan step is open, the ads question is answered, and it could be read, and only every 3rd poll (Stripe's customer search is rate-limited). A plan read that fails (`check_failed`) is "unknown", never a change; a `since` minted while the plan was unknown matches on everything else.
+- **Meta-side steps:** Custom Audience Terms and an ad-account payment method are finished on Meta's site, which Zoma's records do not show. `waiting_for=meta_custom_audience_terms|meta_payment_method` plus a numeric `account_id` reads `tos_accepted` / `funding_source` from the user's own ad account. If it is already set, the reply says Meta already shows it, not that the user just finished: a declined card still has a `funding_source`.
+- **Two "No payment method" messages:** Meta's "No Payment Method" (capitalised) is the ad account's billing; Zoma's own "No payment method on file" is the Zoma plan's card. `META_NO_PAYMENT_METHOD` in `zomaNextStep.ts` is case-sensitive to keep them apart.
+- **Metering:** an idle wait (no change) is neither billed nor counted.
+
+## Zoma: tool titles and annotations for the Claude and ChatGPT stores (2026-12-08)
+
+- **What the stores check:** OpenAI's plugin guidelines (section 6) require explicit `readOnlyHint`, `destructiveHint` and `openWorldHint` on every tool. `readOnlyHint` is false for anything that changes external state, persists an artifact (our S3 measurement report) or starts a stateful job (`call_meta_ads_insights_api` POSTs a Meta report run). `openWorldHint` may be false for a tool confined to the user's own private account; it must be true for public data, caller-supplied URLs, and writes that post to public platforms or publish content. The Meta, X and LinkedIn writes can make ads live, so they stay open world.
+- **Where it lives:** `backend/src/mcp/toolkitToolAnnotations.ts` (`READ_ONLY_TOOLKIT_TOOLS`, `CLOSED_WORLD_TOOLKIT_TOOLS`, `EXPLICIT_ANNOTATIONS`, titles). Unclassified tools default to non-read-only, destructive, open world.
+- **Hints change client behaviour:** gateways (Databricks included) use these hints to decide what needs approval. Making a tool non-read-only can make a client ask before running it, even when our own allowlist still treats it as a read.
+- **Advertised schema vs call time:** the split read and delete tools advertise only their own inputs (`ZOMA_SPLIT_ADS_TOOLS` in `metaToolkitManifest.ts`). The gateway does not check arguments against the advertised schema; only `toolAcceptsAccountId` reads it.
+- **Emma-only wording:** shared Emma descriptions mention tools and fallbacks Zoma does not have. `ZOMA_DESCRIPTION_FIXES` in `metaToolkitManifest.ts` rewrites them for Zoma only, and `zomaDirectoryListing.test.ts` checks that no description names a tool Zoma does not advertise.
+
+## ENG-2840: the usage limit now covers landing page generation and browser task starts (2026-12-08)
+
+Found by auditing what outside agents can spend. Nothing checked the monthly limit on `/api/landing-pages/v0`
+(generate, iterate, duplicate) or on starting browser work (`/api/tasks/:id/execute`, `/api/workflows/:id/run`,
+`.../rerun`), from the portal or over MCP. They now use the same admission as `/api/emma/*`
+(`requireUsageAdmission`): 429 with the usage-block copy. Publishing and reverting an existing page stay open.
+Production at the time: no account that would be refused.
+
+Blog article text booked to "system" when it came through the REST route; it now carries the customer.
+
+**Not covered.** Task revisions (`/executions/revision`) stay open: the agent engine posts there itself after a run, to
+reformat the report for email, with a token the backend cannot tell from the owner's. Gating it needs the engine to
+identify those calls first. Batch-review rejection and Slack revision requests start revisions too. Deploy can still make
+paid correction calls, but only for a draft that already exists. Scheduled runs do not pass these routes; browser tasks' image and video costs are still not recorded
+(agent engine). Knowledge base search is still not recorded (no rate in the code).
+
 ## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
 
 A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.

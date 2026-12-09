@@ -40,6 +40,12 @@ jest.mock('../services/db', () => ({
   },
 }));
 jest.mock('../services/workflow', () => ({}));
+const mockCheckTokenUsage = jest.fn();
+jest.mock('../services/tokenUsageService', () => ({
+  TURN_ADMISSION: { recordAdmission: true },
+  checkTokenUsage: (...a: any[]) => mockCheckTokenUsage(...a),
+  toCustomerTokenUsage: (status: any) => status,
+}));
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const router = require('../routes/workflows').default;
@@ -55,6 +61,7 @@ beforeEach(() => {
   mockCreateWorkflowExecution.mockResolvedValue({});
   mockUpdateWorkflowExecution.mockResolvedValue({ ok: true });
   mockCreateTaskExecution.mockResolvedValue(undefined);
+  mockCheckTokenUsage.mockResolvedValue({ allowed: true });
 });
 
 describe('POST /api/workflows/:id/run', () => {
@@ -115,5 +122,23 @@ describe('PUT /api/workflows/:wid/executions/:eid/tasks/:tid/rerun', () => {
     const res = await request(app).put(url).set('x-test-user', 'owner').send({});
     expect(res.status).toBe(200);
     expect(mockCreateTaskExecution).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an account over its usage limit cannot start browser work through a workflow', () => {
+  beforeEach(() => mockCheckTokenUsage.mockResolvedValue({ allowed: false, month: '2026-12' }));
+
+  it.each([
+    ['run', () => request(app).post('/api/workflows/w1/run')],
+    ['rerun', () => request(app).put('/api/workflows/w1/executions/e1/tasks/t1/rerun').send({ prompt: 'x' })],
+  ])('%s: 429 before anything is read or queued', async (_label, call) => {
+    const res = await call().set('x-test-user', 'owner');
+
+    expect(res.status).toBe(429);
+    expect(res.body.usageBlock).toBeDefined();
+    expect(mockCheckTokenUsage).toHaveBeenCalledWith('owner', { recordAdmission: true });
+    expect(mockCreateWorkflowExecution).not.toHaveBeenCalled();
+    expect(mockCreateTaskExecution).not.toHaveBeenCalled();
+    expect(mockGetWorkflow).not.toHaveBeenCalled();
   });
 });
