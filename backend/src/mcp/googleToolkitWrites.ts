@@ -39,6 +39,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
@@ -73,6 +74,8 @@ export interface GoogleToolkitWriteDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: ConsumedTokens;
+  /** ENG-3264: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
 }
 
 /**
@@ -692,6 +695,53 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
 }
 
 
+/**
+ * ENG-3264 (child of ENG-1970): map a Google write on an existing object to risk-policy changes.
+ * CREATE / ADD make new PAUSED objects (never serving) and ASSET UPLOAD cannot spend, so they are
+ * not classified. Shadow/telemetry only.
+ */
+export function googleWriteToCampaignChanges(
+  userId: string,
+  customerId: string,
+  entity: string,
+  action: string,
+  v: Pick<ValidatedWrite, 'target' | 'parent' | 'budgetMicros' | 'expectedStatus' | 'expectedEdit' | 'expectedAdContent'>,
+  prior: any,
+): CampaignChange[] {
+  const base = { orgId: userId, provider: 'google_ads' };
+  if (entity === 'KEYWORD' && action === 'ADD_NEGATIVE' && v.parent) {
+    return [{ ...base, objectId: `${customerId}:${v.parent.kind}:${v.parent.resourceName}`, kind: 'targeting', field: 'negative_keywords', value: null, reversible: true }];
+  }
+  if (!v.target || action === 'CREATE' || action === 'ADD' || action === 'UPLOAD') return [];
+  const at = { ...base, objectId: `${customerId}:${v.target.kind}:${v.target.resourceName}` };
+  if (action === 'REMOVE') return [{ ...at, kind: 'delete', field: 'status', value: 'REMOVED', reversible: false }];
+  if (entity === 'CAMPAIGN_CONVERSION_GOAL') return [{ ...at, kind: 'conversion_definition', field: 'biddable', value: null, reversible: true }];
+  if (v.expectedStatus === 'PAUSED') return [{ ...at, kind: 'pause', field: 'status', value: 'PAUSED', reversible: true }];
+  if (v.expectedStatus === 'ENABLED') return [{ ...at, kind: 'activation', field: 'status', value: 'ENABLED', reversible: true }];
+  const out: CampaignChange[] = [];
+  if (v.budgetMicros !== undefined) {
+    const was = prior?.amountMicros;
+    // Unknown prior fails closed to an increase.
+    const kind = Number.isFinite(was) && v.budgetMicros <= was ? 'budget_decrease' : 'budget_increase';
+    out.push({ ...at, kind, field: 'daily_budget', value: v.budgetMicros, reversible: true });
+  }
+  const e = v.expectedEdit;
+  if (e?.cpcBidMicros !== undefined) out.push({ ...at, kind: 'bid_adjustment', field: 'cpc_bid', value: e.cpcBidMicros, reversible: true });
+  if (e && (e.searchPartners !== undefined || e.displayNetwork !== undefined)) {
+    out.push({ ...at, kind: 'targeting', field: 'networks', value: { searchPartners: e.searchPartners, displayNetwork: e.displayNetwork }, reversible: true });
+  }
+  const copy = [...(e?.name !== undefined ? ['name'] : []), ...Object.keys(v.expectedAdContent ?? {})];
+  if (copy.length) out.push({ ...at, kind: 'creative_copy_edit', field: copy.sort().join(','), value: null, reversible: true });
+  return out;
+}
+
+function defaultGoogleShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
+
 const CREATED: Record<string, { kind: GoogleReadKind; field: string }> = {
   BUDGET: { kind: 'budget', field: 'budgetResourceName' },
   CAMPAIGN: { kind: 'campaign', field: 'campaignResourceName' },
@@ -1129,7 +1179,17 @@ export async function executeGoogleToolkitWrite(
   const secret = deps.secret();
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n') });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3264): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior)) {
+        (deps.shadowClassify ?? defaultGoogleShadowClassify)(change, classifyCampaignChange(change, null));
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
