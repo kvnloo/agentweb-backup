@@ -3,7 +3,7 @@
  *
  * Pins: the three KB write tools need an aw_ key holding knowledge:write (create, update) or knowledge:delete (delete); tools:execute and
  * OAuth do not reach them; every call names a request_ref; the stored key is re-read (revoked/expired/withdrawn scope refused, an org key
- * whose user left the org refused); a key never writes another account's (or org's) KB; every attempt writes one audit line without the
+ * whose user left the org, or with no org at all, refused); a key never writes another account's (or org's) KB; every attempt writes one audit line without the
  * content; a knowledge key cannot call any agent-run tool; and a write lands where Emma reads that org's knowledge.
  */
 const mockMcpFetch = jest.fn();
@@ -245,10 +245,23 @@ describe('a key never writes another org\'s knowledge base', () => {
     expect(auditLines[0]).toMatchObject({ outcome: 'refused', reason: 'org_mismatch', orgId: 'org-other' });
   });
 
-  it('a key minted without an org (the account owner\'s own key) is not org-checked', async () => {
+  it.each([
+    ['the user is in an org', ORG],
+    ['the user is in no org', undefined],
+  ])('a knowledge key stored without orgId is refused (fails closed) when %s', async (_label, userOrg) => {
     mockGetUsableKey.mockResolvedValue({ scopes: ALL_KNOWLEDGE });
-    store.users[WRITER].orgId = undefined;
+    store.users[WRITER].orgId = userOrg;
+    for (const [tool, args] of [['create_knowledge_base_file', CREATE], ['update_knowledge_base_file_content', UPDATE], ['delete_knowledge_base_file', DELETE]] as const) {
+      expect(await call(tool, args)).toMatchObject({ success: false, refused: true, reason: 'org_missing' });
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  it('an owner-minted key (orgId stamped, approvedBy the owner) writes while its user is in that org, and is refused once they leave', async () => {
+    mockGetUsableKey.mockResolvedValue({ scopes: ALL_KNOWLEDGE, orgId: ORG, approvedBy: WRITER });
     expect((await call('create_knowledge_base_file', CREATE)).success).toBe(true);
+    store.users[WRITER].orgId = undefined;
+    expect(await call('create_knowledge_base_file', CREATE)).toMatchObject({ success: false, reason: 'org_mismatch' });
   });
 });
 
@@ -271,6 +284,24 @@ describe('a knowledge key cannot start an Emma run', () => {
     for (const name of listed) {
       if (AGENT_EXECUTION_TOOLS.includes(name)) expect(findScopeDenial(rpc(name), KNOWLEDGE_KEY, lookup)).not.toBeNull();
     }
+  });
+});
+
+describe('list_knowledge_bases is a read a knowledge key can make', () => {
+  it('is registered readOnly and annotated read', () => {
+    expect(lookup('list_knowledge_bases')?.readOnly).toBe(true);
+  });
+
+  it('a key holding only tools:read + knowledge:write may call it; knowledge:write alone may not', () => {
+    expect(findScopeDenial(rpc('list_knowledge_bases'), ['tools:read', 'knowledge:write'], lookup)).toBeNull();
+    expect(findScopeDenial(rpc('list_knowledge_bases'), ['knowledge:write'], lookup)).toEqual({ tool: 'list_knowledge_bases', requiredScope: 'tools:read' });
+  });
+
+  it('run with that key it sends one GET and writes nothing', async () => {
+    mockMcpFetch.mockImplementationOnce(async () => ({ success: true, knowledge_bases: [{ identifier: 'kb-own', files: [] }] }));
+    const res = await call('list_knowledge_bases', {}, keyCtx(['tools:read', 'knowledge:write']));
+    expect(res.knowledge_bases[0].identifier).toBe('kb-own');
+    expect(mockMcpFetch.mock.calls.map(([o]) => [o.method, o.path])).toEqual([['GET', '/api/emma/knowledge-bases']]);
   });
 });
 
