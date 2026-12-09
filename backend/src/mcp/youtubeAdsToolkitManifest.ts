@@ -1,8 +1,8 @@
 /**
- * Zoma YouTube Ads toolkit manifest (Phase 1, read only). Dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true"
- * (and ZOMA_GOOGLE_ENABLED is "true": YouTube ads are campaigns on the user's Google Ads connection).
+ * Zoma YouTube Ads toolkit manifest. Dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" (and ZOMA_GOOGLE_ENABLED is
+ * "true": YouTube ads are campaigns on the user's Google Ads connection).
  *
- * One tool, youtube_ads_read, over fixed queries (services/youtubeAdsReadService.ts):
+ * youtube_ads_read runs fixed queries (services/youtubeAdsReadService.ts):
  *   CAMPAIGN LIST                     Demand Gen and Video campaigns, each labelled YOUTUBE_ONLY / MULTI_CHANNEL / CLASSIC_VIDEO / UNKNOWN
  *   AD_GROUP LIST  (campaign_id)      ad groups with their channel controls
  *   AD LIST        (campaign_id)      video ads, their review state and the videos they use
@@ -17,15 +17,15 @@ import { withUseWhen } from './zomaUseWhen';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import {
   diagnoseYouTubeCampaign, listYouTubeAdGroups, listYouTubeAds, listYouTubeCampaigns, openYouTubeAdsSource, parseReportRange,
-  reportYouTubeCampaigns, requireNumericId, YOUTUBE_REPORT_PRESETS, type YouTubeAdsSource,
+  reportYouTubeCampaigns, requireNumericId, YOUTUBE_REPORT_PRESETS, type YouTubeAdsSource, type YouTubeReportRange,
 } from '../services/youtubeAdsReadService';
 
 export const YOUTUBE_ADS_READ_TOOL = 'youtube_ads_read';
 export const YOUTUBE_ADS_WRITE_TOOL = 'youtube_ads_write';
-export const YOUTUBE_ADS_TOOL_NAMES = [YOUTUBE_ADS_READ_TOOL, YOUTUBE_ADS_WRITE_TOOL] as const;
+const YOUTUBE_ADS_TOOL_NAMES = [YOUTUBE_ADS_READ_TOOL, YOUTUBE_ADS_WRITE_TOOL] as const;
 
 /** entity_type -> actions the write tool accepts (the full per-operation argument check is youtubeAdsToolkitWrites.validateYouTubeWriteShape). */
-export const YOUTUBE_WRITE_ENTITIES: Record<string, readonly string[]> = {
+const YOUTUBE_WRITE_ENTITIES: Record<string, readonly string[]> = {
   CAMPAIGN: ['CREATE', 'UPDATE'],
   AD_GROUP: ['UPDATE'],
   AD: ['UPDATE'],
@@ -44,7 +44,7 @@ export function refuseYouTubeWriteWhenNotOffered(name: string, env: NodeJS.Proce
 }
 
 /** entity_type -> actions, with the arguments each needs. */
-export const YOUTUBE_READ_SURFACE: Record<string, readonly string[]> = {
+const YOUTUBE_READ_SURFACE: Record<string, readonly string[]> = {
   CAMPAIGN: ['LIST', 'REPORT', 'DIAGNOSE'],
   AD_GROUP: ['LIST'],
   AD: ['LIST'],
@@ -74,7 +74,7 @@ const WRITE_DESCRIPTION =
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token (single use, 15 minutes). A write is done only when the result says verification CONFIRMED. ' +
   'CAMPAIGN CREATE (name, amount = daily budget in major units of the account currency, bidding_strategy MAXIMIZE_CLICKS | MAXIMIZE_CONVERSIONS with optional target_cpa (conversions only with recent recorded conversions), ' +
   'contains_eu_political_advertising true|false (ask the user; never assume), location_target_ids at least one (google_ads_read LOCATION SEARCH), language_ids at least one, final_url https, business_name <=25, ' +
-  'logo_asset_resource_name (a square image from google_ads_write ASSET UPLOAD asset_type LOGO), video_ids 1-5 (YouTube video ids or links; public or unlisted; the user must have the rights), headlines 1-5 <=40, long_headlines 1-5 <=90, descriptions 1-5 <=90; ' +
+  'logo_asset_resource_name (a square image from google_ads_write ASSET UPLOAD asset_type LOGO), video_ids 1-5 (YouTube video ids or links; the user must have the rights; public videos are the safe choice, unlisted ones may not serve), headlines 1-5 <=40, long_headlines 1-5 <=90, descriptions 1-5 <=90; ' +
   'optional audience: age_ranges, genders, include_unknown_demographics, user_list_resource_names, user_interest_resource_names) creates the budget, campaign, ad group and video ad in ONE request, all PAUSED. ' +
   'UPDATE status ENABLED|PAUSED on a CAMPAIGN (campaign_resource_name), AD_GROUP (ad_group_resource_name) or AD (ad_resource_name) of a Demand Gen campaign; BUDGET UPDATE (budget_resource_name, amount). ' +
   'Going live needs the campaign, an ad group and an ad all ENABLED: enable each with its own preview and approval, and never say a campaign is live until all three are. ' +
@@ -107,7 +107,7 @@ const WRITE_PARAMS: Record<string, any> = {
   final_url: { type: 'string', description: 'CAMPAIGN CREATE: the https landing page.' },
   business_name: { type: 'string', description: 'CAMPAIGN CREATE: the business name shown on the ad (at most 25 characters).' },
   logo_asset_resource_name: { type: 'string', description: 'CAMPAIGN CREATE: customers/<id>/assets/<id> of a square (1:1) logo of at least 128x128 pixels, from google_ads_write ASSET UPLOAD asset_type LOGO.' },
-  video_ids: strs('CAMPAIGN CREATE: 1-5 YouTube video ids or youtube.com / youtu.be links. Public or unlisted videos the user has the rights to advertise.'),
+  video_ids: strs('CAMPAIGN CREATE: 1-5 YouTube video ids or youtube.com / youtu.be links the user has the rights to advertise. Public videos are the safe choice (Google says an unlisted video may not serve); videos under 10 seconds do not serve in-stream.'),
   headlines: strs('CAMPAIGN CREATE: 1-5 headlines of at most 40 characters.'),
   long_headlines: strs('CAMPAIGN CREATE: 1-5 long headlines of at most 90 characters.'),
   descriptions: strs('CAMPAIGN CREATE: 1-5 descriptions of at most 90 characters.'),
@@ -159,7 +159,7 @@ export function assertYouTubeAdsToolkitCall(name: string, args: any): void {
   const sent = Object.keys(args && typeof args === 'object' ? args : {});
   const writeArgs = sent.filter((k) => WRITE_ARGS.includes(k) && args[k] !== undefined);
   if (writeArgs.length) {
-    throw new MetaToolkitRefusal(`${YOUTUBE_ADS_READ_TOOL} is read-only and does not take ${writeArgs.join(', ')}. Creating or changing YouTube ads is not available yet.`);
+    throw new MetaToolkitRefusal(`${YOUTUBE_ADS_READ_TOOL} is read-only and does not take ${writeArgs.join(', ')}. ${youtubeAdsWritesEnabled() ? `To create or change YouTube ads use ${YOUTUBE_ADS_WRITE_TOOL}.` : 'Creating or changing YouTube ads is not available yet.'}`);
   }
   const unknown = sent.filter((k) => !(ALLOWED_ARGS as readonly string[]).includes(k) && args[k] !== undefined);
   if (unknown.length) throw new MetaToolkitRefusal(`${YOUTUBE_ADS_READ_TOOL} does not take ${unknown.join(', ')}.`);
@@ -171,19 +171,35 @@ export function assertYouTubeAdsToolkitCall(name: string, args: any): void {
   }
 }
 
-/** Runs the read on an already-opened source. Inputs are validated before any query is built. */
-export async function runYouTubeAdsRead(src: YouTubeAdsSource, args: any) {
+type ValidatedRead =
+  | { kind: 'report'; range: YouTubeReportRange; split: boolean; campaignId?: string }
+  | { kind: 'campaigns' }
+  | { kind: 'diagnose'; campaignId: string }
+  | { kind: 'ad_groups' | 'ads'; campaignId: string };
+
+/** Every input of a read, checked once and before the account is opened. Assumes the surface check (assertYouTubeAdsToolkitCall) passed. */
+function validateYouTubeReadArgs(args: any): ValidatedRead {
   const { entity_type: entity, action } = args;
   if (action === 'REPORT') {
     const range = parseReportRange(args);
     const campaignId = args.campaign_id === undefined ? undefined : requireNumericId(args.campaign_id, 'campaign_id');
     if (args.split_by_surface !== undefined && typeof args.split_by_surface !== 'boolean') throw new MetaToolkitRefusal('split_by_surface must be true or false.');
-    return reportYouTubeCampaigns(src, { range, split: args.split_by_surface === true, campaignId });
+    return { kind: 'report', range, split: args.split_by_surface === true, campaignId };
   }
-  if (action === 'LIST' && entity === 'CAMPAIGN') return listYouTubeCampaigns(src);
+  if (action === 'LIST' && entity === 'CAMPAIGN') return { kind: 'campaigns' };
   const campaignId = requireNumericId(args.campaign_id, 'campaign_id');
-  if (action === 'DIAGNOSE') return diagnoseYouTubeCampaign(src, campaignId);
-  return entity === 'AD_GROUP' ? listYouTubeAdGroups(src, campaignId) : listYouTubeAds(src, campaignId);
+  if (action === 'DIAGNOSE') return { kind: 'diagnose', campaignId };
+  return { kind: entity === 'AD_GROUP' ? 'ad_groups' : 'ads', campaignId };
+}
+
+function runValidatedRead(src: YouTubeAdsSource, v: ValidatedRead) {
+  switch (v.kind) {
+    case 'report': return reportYouTubeCampaigns(src, { range: v.range, split: v.split, campaignId: v.campaignId });
+    case 'campaigns': return listYouTubeCampaigns(src);
+    case 'diagnose': return diagnoseYouTubeCampaign(src, v.campaignId);
+    case 'ad_groups': return listYouTubeAdGroups(src, v.campaignId);
+    case 'ads': return listYouTubeAds(src, v.campaignId);
+  }
 }
 
 /** Execute a toolkit read. `open` is injectable for tests. */
@@ -194,8 +210,6 @@ export async function executeYouTubeAdsToolkitRead(
 ) {
   if (!userId) throw new MetaToolkitRefusal('YouTube Ads toolkit calls require an authenticated user.');
   assertYouTubeAdsToolkitCall(YOUTUBE_ADS_READ_TOOL, args);
-  // Validate every input before the account is opened.
-  if (args.action === 'REPORT') parseReportRange(args);
-  else if (!(args.action === 'LIST' && args.entity_type === 'CAMPAIGN')) requireNumericId(args.campaign_id, 'campaign_id');
-  return runYouTubeAdsRead(await open(userId, args.customer_id), args);
+  const validated = validateYouTubeReadArgs(args); // before the account is opened
+  return runValidatedRead(await open(userId, args.customer_id), validated);
 }

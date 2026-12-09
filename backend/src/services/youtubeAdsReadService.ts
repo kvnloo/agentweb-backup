@@ -1,11 +1,14 @@
 /**
- * Zoma YouTube Ads, read side (Phase 1). YouTube ads are Demand Gen campaigns (the Google Ads API cannot create
- * or change classic Video campaigns, so those are only read and reported) on the user's Google Ads connection.
+ * Zoma YouTube Ads, read side. YouTube ads are Demand Gen campaigns on the user's Google Ads connection. Classic Video
+ * campaigns are only read and reported: the Google Ads API cannot create or change them
+ * (https://developers.google.com/google-ads/api/docs/video/overview).
  *
  * Every query here is a fixed GAQL string: the only inputs are ids matched against /^\d+$/, dates matched against
  * a real calendar date, and values from closed lists. There is no free-form query argument. Nothing here writes.
  *
- * Google Ads API v24 (googleAdsService.ts). Field names checked against the v24 reference.
+ * Google Ads API v24 (googleAdsService.ts). Most field names were checked against the v24 RPC field pages and the
+ * Demand Gen guides (which are written for v26); nothing has run against a live v24 account yet, so anything not
+ * listed in the dev note as live-checked is unverified.
  */
 import { googleAdsService } from './googleAdsService';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
@@ -16,6 +19,8 @@ export type YouTubeReportPreset = (typeof YOUTUBE_REPORT_PRESETS)[number];
 
 /** Rows one read returns at most; a result that hit it says so. */
 export const YOUTUBE_LIST_LIMIT = 200;
+/** Ad group rows the channel-label read asks for: up to this many ad groups per listed campaign, so a label never rests on a cut list. */
+const YOUTUBE_CHANNEL_ROWS_LIMIT = YOUTUBE_LIST_LIMIT * 5;
 /** Longest custom report range, in days. */
 export const YOUTUBE_REPORT_MAX_DAYS = 366;
 
@@ -55,7 +60,8 @@ export function parseReportRange(args: { date_range?: unknown; start_date?: unkn
 
 // ── Fixed queries ────────────────────────────────────────────────────────────
 
-const CHANNEL_FIELDS =
+/** Every channel-control field of an ad group, shared by the read and write queries so summarizeChannels sees the same fields. */
+export const CHANNEL_FIELDS =
   'ad_group.demand_gen_ad_group_settings.channel_controls.channel_config, ' +
   'ad_group.demand_gen_ad_group_settings.channel_controls.channel_strategy, ' +
   'ad_group.demand_gen_ad_group_settings.channel_controls.selected_channels.youtube_in_stream, ' +
@@ -83,7 +89,7 @@ export const youtubeQueries = {
   /** Channel controls of every Demand Gen ad group, to label each campaign (Video campaigns have none). */
   campaignChannels: () =>
     `SELECT campaign.id, ad_group.id, ad_group.status, ${CHANNEL_FIELDS} FROM ad_group ` +
-    `WHERE campaign.advertising_channel_type = 'DEMAND_GEN' AND campaign.status != 'REMOVED' AND ad_group.status != 'REMOVED' LIMIT ${YOUTUBE_LIST_LIMIT * 5}`,
+    `WHERE campaign.advertising_channel_type = 'DEMAND_GEN' AND campaign.status != 'REMOVED' AND ad_group.status != 'REMOVED' LIMIT ${YOUTUBE_CHANNEL_ROWS_LIMIT}`,
 
   adGroups: (campaignId: string) =>
     `SELECT campaign.id, campaign.advertising_channel_type, ad_group.id, ad_group.name, ad_group.status, ad_group.primary_status, ad_group.primary_status_reasons, ${CHANNEL_FIELDS} ` +
@@ -169,21 +175,31 @@ export interface ChannelSummary {
   youtube_only: boolean;
 }
 
-/** Where one Demand Gen ad group may serve, from its channel controls. An unreadable setting is UNKNOWN, never YouTube only. */
+/**
+ * Where one Demand Gen ad group may serve, from its channel controls. Anything unreadable or ambiguous is UNKNOWN, never
+ * YouTube only. Google's JSON omits false booleans and may omit `channelConfig` (it is a one-of), so a `selectedChannels`
+ * object with no `channelConfig` is read from its flags, with omitted flags meaning false.
+ */
 export function summarizeChannels(row: any): ChannelSummary {
+  const unknown: ChannelSummary = { mode: 'UNKNOWN', youtube: [], other: [], youtube_only: false };
   const controls = row?.adGroup?.demandGenAdGroupSettings?.channelControls;
-  const config = controls?.channelConfig;
-  if (config === 'SELECTED_CHANNELS' && controls?.selectedChannels && typeof controls.selectedChannels === 'object') {
-    const picked = controls.selectedChannels;
+  if (!controls || typeof controls !== 'object') return unknown;
+  const config = controls.channelConfig;
+  const picked = controls.selectedChannels;
+  const hasSelected = picked !== undefined && picked !== null;
+  const hasStrategy = controls.channelStrategy !== undefined && controls.channelStrategy !== null;
+  const wantsSelected = config === 'SELECTED_CHANNELS' || (config === undefined && hasSelected && !hasStrategy);
+  const wantsStrategy = config === 'CHANNEL_STRATEGY' || (config === undefined && hasStrategy && !hasSelected);
+  if (wantsSelected && typeof picked === 'object' && picked !== null) {
     const youtube = YOUTUBE_CHANNELS.filter(([key]) => picked[key] === true).map(([, name]) => name);
     const other = OTHER_CHANNELS.filter(([key]) => picked[key] === true).map(([, name]) => name);
     return { mode: 'SELECTED_CHANNELS', youtube, other, youtube_only: youtube.length > 0 && other.length === 0 };
   }
-  if (config === 'CHANNEL_STRATEGY' && typeof controls?.channelStrategy === 'string') {
+  if (wantsStrategy && typeof controls.channelStrategy === 'string') {
     // ALL_CHANNELS and ALL_OWNED_AND_OPERATED_CHANNELS both serve beyond YouTube.
     return { mode: 'CHANNEL_STRATEGY', strategy: controls.channelStrategy, youtube: [], other: [], youtube_only: false };
   }
-  return { mode: 'UNKNOWN', youtube: [], other: [], youtube_only: false };
+  return unknown;
 }
 
 export type CampaignChannelLabel = 'YOUTUBE_ONLY' | 'MULTI_CHANNEL' | 'UNKNOWN' | 'CLASSIC_VIDEO';
