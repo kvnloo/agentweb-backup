@@ -15,6 +15,7 @@
  */
 import type { InboundDeckAnswer, PendingApprovalDeck } from './agentMode/core/approvalDeck';
 import { SMARTLEAD_APPROVAL_KIND_PREFIX } from './smartleadPushApprovalGate';
+import { LEMLIST_APPROVAL_KIND_PREFIX } from './lemlistApprovalGate';
 import { APPROVAL_KIND_RESERVED_PREFIX as HOT_LEAD_CALL_KIND_PREFIX, APPROVE_OPTION_ID } from './voice/hotLeadCallApprovalGate';
 import { ACTIVATION_KIND_PREFIX, ACTIVATE_OPTION_ID } from './crmSequenceActivationGate';
 
@@ -25,13 +26,14 @@ import { ACTIVATION_KIND_PREFIX, ACTIVATE_OPTION_ID } from './crmSequenceActivat
 const PAUSED_BUNDLE_ACTION = 'CREATE_PAUSED_BUNDLE';
 
 /** What a card is, for the refusal message. */
-export type PersonOnlyAction = 'smartlead' | 'hot_lead_call' | 'crm_sequence_activation' | 'meta_paused_bundle';
+export type PersonOnlyAction = 'smartlead' | 'lemlist' | 'hot_lead_call' | 'crm_sequence_activation' | 'meta_paused_bundle';
 
 type DeckItem = PendingApprovalDeck['items'][number];
 
 function personOnlyActionOf(item: DeckItem): { action: PersonOnlyAction; approvingVerdict: string } | null {
   const kind = typeof item.kind === 'string' ? item.kind : '';
   if (kind.startsWith(SMARTLEAD_APPROVAL_KIND_PREFIX)) return { action: 'smartlead', approvingVerdict: APPROVE_OPTION_ID };
+  if (kind.startsWith(LEMLIST_APPROVAL_KIND_PREFIX)) return { action: 'lemlist', approvingVerdict: APPROVE_OPTION_ID };
   if (kind.startsWith(HOT_LEAD_CALL_KIND_PREFIX)) return { action: 'hot_lead_call', approvingVerdict: APPROVE_OPTION_ID };
   if (kind === ACTIVATION_KIND_PREFIX || kind.startsWith(`${ACTIVATION_KIND_PREFIX}:`)) return { action: 'crm_sequence_activation', approvingVerdict: ACTIVATE_OPTION_ID };
   if (item.metaWriteDispatch?.action === PAUSED_BUNDLE_ACTION) return { action: 'meta_paused_bundle', approvingVerdict: 'approve' };

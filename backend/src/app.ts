@@ -63,6 +63,9 @@ import smartleadAuthRoutes from "./routes/smartleadAuth";
 import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
+import lemlistAuthRoutes from "./routes/lemlistAuth";
+import lemlistRoutes from "./routes/lemlist";
+import lemlistWebhookRoutes, { lemlistWebhookPreParse } from "./routes/lemlistWebhook";
 import googleDriveAuthRoutes from "./routes/googleDriveAuth";
 import twitterAuthRoutes from "./routes/twitterAuth";
 import metaAuthRoutes from "./routes/metaAuth";
@@ -379,6 +382,7 @@ app.use("/api/stripe/connect/webhook", express.raw({ type: "application/json" })
 app.use("/api/webhooks/hubspot", express.raw({ type: "application/json" }));
 app.use("/api/webhooks/calendly", express.raw({ type: "application/json" })); // raw body needed for HMAC signature verification
 app.use("/api/webhooks/smartlead", ...smartleadWebhookPreParse); // ENG-673: token check first, then the capped raw body (see the route for why the order matters)
+app.use("/api/webhooks/lemlist", ...lemlistWebhookPreParse); // Lemlist: token check first, then the capped raw body (same reason as Smartlead)
 app.use("/api/webhooks/attio", express.raw({ type: "application/json" })); // raw body needed for Attio-Signature HMAC verification
 // Linear webhook (bug-resolve bridge) needs raw body for HMAC signature verification — before express.json().
 app.use("/api/integrations/linear/webhook", express.raw({ type: "application/json" }));
@@ -522,6 +526,7 @@ app.use("/api/messaging-channels", messagingChannelsRoutes);
 app.use("/api/approval-requests", approvalRequestsRoutes);
 app.use("/api/webhooks/calendly", calendlyWebhookRoutes);
 app.use("/api/webhooks/smartlead", smartleadWebhookRoutes); // ENG-673: no user auth; the URL token proves the caller (see the route)
+app.use("/api/webhooks/lemlist", lemlistWebhookRoutes); // Lemlist: no user auth; the URL token proves the caller (see the route)
 app.use("/api/webhooks/unipile", unipileWebhookRoutes);
 registerConversionRelayProcessor();
 registerLeadNotificationProcessor();
@@ -562,6 +567,8 @@ app.use("/api/oauth/calendly", calendlyAuthRoutes);
 app.use("/api/oauth/luma", lumaAuthRoutes);
 app.use("/api/oauth/smartlead", smartleadAuthRoutes);
 app.use("/api/oauth/stackadapt", stackadaptAuthRoutes); // ENG-2491: connect/validate/disconnect for read-only reporting
+app.use("/api/oauth/lemlist", lemlistAuthRoutes); // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED=true)
+app.use("/api/lemlist", lemlistRoutes);
 app.use("/api/oauth/google-drive", googleDriveAuthRoutes);
 app.use("/api/oauth/twitter", twitterAuthRoutes);
 app.use("/api/oauth/meta", metaAuthRoutes);
