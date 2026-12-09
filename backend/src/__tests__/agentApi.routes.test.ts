@@ -71,7 +71,8 @@ describe('Agent API Routes', () => {
         'My Key',
         undefined,
         undefined,
-        undefined
+        undefined,
+        { approvedBy: 'test-user-id' }
       );
     });
 
@@ -105,7 +106,8 @@ describe('Agent API Routes', () => {
         'Custom Key',
         ['tools:read'],
         120,
-        '2027-01-01T00:00:00.000Z'
+        '2027-01-01T00:00:00.000Z',
+        { approvedBy: 'test-user-id' }
       );
     });
   });
@@ -132,7 +134,7 @@ describe('Agent API Routes', () => {
         .post('/api/v1/agent/api-keys')
         .send({ keyName: 'K', scopes: ['tools:read', 'email:read', 'email:read'] });
       expect(res.status).toBe(201);
-      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'K', ['tools:read', 'email:read'], undefined, undefined);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'K', ['tools:read', 'email:read'], undefined, undefined, { approvedBy: 'test-user-id' });
     });
 
     it('refuses email:read from a delegated (admin-as-customer) session with 403', async () => {
@@ -157,7 +159,7 @@ describe('Agent API Routes', () => {
         .post('/api/v1/agent/api-keys')
         .send({ keyName: 'Hermes', scopes: ['tools:read', 'smartlead:read', 'smartlead:control'] });
       expect(res.status).toBe(201);
-      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'smartlead:read', 'smartlead:control'], undefined, undefined);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'smartlead:read', 'smartlead:control'], undefined, undefined, { approvedBy: 'test-user-id' });
     });
 
     it.each([['smartlead:read'], ['smartlead:control']])('refuses %s from a delegated (admin-as-customer) session with 403', async (scope) => {
@@ -185,7 +187,7 @@ describe('Agent API Routes', () => {
         .post('/api/v1/agent/api-keys')
         .send({ keyName: 'Hermes', scopes: ['tools:read', 'tools:execute', 'memory:org', 'memory:org'] });
       expect(res.status).toBe(201);
-      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'tools:execute', 'memory:org'], undefined, undefined);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'tools:execute', 'memory:org'], undefined, undefined, { approvedBy: 'test-user-id' });
     });
 
     it('refuses memory:org from a delegated (admin-as-customer) session with 403 and creates no key', async () => {
@@ -221,7 +223,7 @@ describe('Agent API Routes', () => {
         .post('/api/v1/agent/api-keys')
         .send({ keyName: 'Hermes', scopes: ['tools:read', 'tools:execute', 'gtm:email', 'gtm:email'] });
       expect(res.status).toBe(201);
-      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'tools:execute', 'gtm:email'], undefined, undefined);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'tools:execute', 'gtm:email'], undefined, undefined, { approvedBy: 'test-user-id' });
     });
 
     it('refuses gtm:email from a delegated (admin-as-customer) session with 403 and creates no key', async () => {
@@ -263,7 +265,7 @@ describe('Agent API Routes', () => {
         .post('/api/v1/agent/api-keys')
         .send({ keyName: 'Publisher', scopes: ['tools:read', 'tools:execute', 'content:publish'] });
       expect(res.status).toBe(201);
-      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Publisher', ['tools:read', 'tools:execute', 'content:publish'], undefined, undefined);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Publisher', ['tools:read', 'tools:execute', 'content:publish'], undefined, undefined, { approvedBy: 'test-user-id' });
     });
 
     it('refuses content:publish from a delegated (admin-as-customer) session with 403 and creates no key', async () => {
