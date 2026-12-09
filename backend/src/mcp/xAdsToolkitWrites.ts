@@ -52,7 +52,7 @@ export interface XAdsWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   /** ENG-3265: shadow-only risk telemetry on PREVIEW. Never affects the response. */
-  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
 }
 
 export const defaultXAdsWriteDeps: XAdsWriteDeps = {
@@ -430,7 +430,8 @@ export async function executeXAdsWrite(
     // Shadow mode (ENG-3265): no standing authorization is passed; classification is telemetry only.
     try {
       for (const change of xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior)) {
-        (deps.shadowClassify ?? defaultXShadowClassify)(change, classifyCampaignChange(change, null));
+        const pending = (deps.shadowClassify ?? defaultXShadowClassify)(change, classifyCampaignChange(change, null));
+        if (pending) pending.catch(() => undefined);
       }
     } catch {
       /* telemetry must never break a preview */
