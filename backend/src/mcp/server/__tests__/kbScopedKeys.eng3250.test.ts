@@ -360,8 +360,8 @@ describe('audit line per attempt', () => {
       kbId: 'kb-own', fileName: args.file_name, requestRef: args.request_ref,
     });
     if ('content' in args) {
-      expect(line).toMatchObject({ contentSha256: sha(args.content), contentBytes: bytes(args.content) });
-      expect(JSON.stringify(line)).not.toContain(args.content);
+      expect(line).toMatchObject({ contentSha256: sha(String(args.content)), contentBytes: bytes(String(args.content)) });
+      expect(JSON.stringify(line)).not.toContain(String(args.content));
     } else {
       expect(line.contentSha256).toBeUndefined();
     }
