@@ -6,6 +6,7 @@
 process.env.ZOMA_GOOGLE_ENABLED = 'true';
 process.env.ZOMA_X_ADS_ENABLED = 'true';
 process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
+process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'read';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { toolkitManifest, zomaMcpInstructions } = require('../routes/metaToolkit');

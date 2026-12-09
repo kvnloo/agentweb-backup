@@ -1,0 +1,308 @@
+/**
+ * ZOMA_YOUTUBE_ADS_ENABLED — YouTube Ads, read only (Phase 1). Invariants:
+ *   - one variable, strict states, and it needs Google on; off, the product is what Meta, Google and X alone produce;
+ *   - youtube_ads_read is a read: read scope, no paywall, read-only on Databricks, one metering event on the Google
+ *     platform carrying the tool name; a call that reports failure is not metered;
+ *   - a write attempt is refused before any account lookup or Google call, and there is no youtube_ads_write;
+ *   - every query is a fixed GAQL string: a hostile id never reaches Google;
+ *   - a campaign is YOUTUBE_ONLY only when every ad group's channels say so.
+ * Mock-only: there is no YouTube test ad account yet.
+ */
+import fs from 'fs';
+import path from 'path';
+
+jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
+jest.mock('../utils/scheduledPublishConsentGuard', () => ({
+  refuseUnauthorizedScheduledPublish: jest.fn().mockResolvedValue(null),
+  attachPublishRevalidation: (_: unknown, context: unknown) => context,
+}));
+jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../services/connectedAccountsDb', () => ({
+  getAccountsByUserIdIncludingOrgShared: jest.fn(),
+  updateAccountTokens: jest.fn(),
+}));
+jest.mock('../services/googleAdsService', () => ({
+  googleAdsService: { getAccountCredentials: jest.fn(), search: jest.fn() },
+}));
+
+import { googleAdsService } from '../services/googleAdsService';
+import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
+import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
+import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
+import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
+import { databricksToolView, isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
+import { youtubeAdsMode, youtubeAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
+import { assertYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitManifest';
+import { campaignChannelLabel, diagnoseFromRows, parseReportRange, summarizeChannels, youtubeQueries } from '../services/youtubeAdsReadService';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { toolkitManifest, zomaSkillDoc } = require('../routes/metaToolkit');
+
+const NOW = Date.parse('2026-12-09T00:00:00Z');
+const doc = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
+const mockedGoogle = googleAdsService as unknown as { getAccountCredentials: jest.Mock; search: jest.Mock };
+
+const googleAccount = () => ({
+  platform: 'google_ads', account_id: '1234567890', account_name: 'Acme',
+  config: { customer_id: '1234567890', login_customer_id: '1234567890', refresh_token: 'r', access_token: 'a', currency: 'USD' },
+});
+
+function gatewayDeps(accounts: any[], over: Partial<MetaToolkitGatewayDeps> = {}): MetaToolkitGatewayDeps {
+  return {
+    validateApiKey: jest.fn().mockResolvedValue({ userId: 'u-yt', keyId: 'k1' }),
+    validateOAuthToken: jest.fn().mockResolvedValue(null),
+    listAccounts: jest.fn().mockResolvedValue(accounts),
+    execute: jest.fn().mockRejectedValue(new MetaToolkitRefusal('not part of the toolkit')) as any,
+    recordUsage: jest.fn().mockResolvedValue(true) as any,
+    recordWrite: jest.fn().mockResolvedValue(true) as any,
+    recordFailure: jest.fn().mockResolvedValue(true) as any,
+    now: () => NOW,
+    rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) } as any,
+    ...over,
+  };
+}
+const call = (deps: MetaToolkitGatewayDeps, toolName: string, args: any) =>
+  handleMetaToolkitCall({ authorization: 'Bearer aw_good', toolName, args }, deps);
+
+const keys = ['ZOMA_YOUTUBE_ADS_ENABLED', 'ZOMA_GOOGLE_ENABLED', 'ZOMA_X_ADS_ENABLED', 'ZOMA_LINKEDIN_ADS_ENABLED'] as const;
+const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+afterEach(() => {
+  for (const k of keys) (prev[k] === undefined ? delete process.env[k] : (process.env[k] = prev[k]));
+  jest.clearAllMocks();
+});
+
+const campaignRows = [{
+  campaign: { id: '11', name: 'Shorts push', status: 'ENABLED', primaryStatus: 'ELIGIBLE', advertisingChannelType: 'DEMAND_GEN', biddingStrategyType: 'TARGET_SPEND', startDateTime: '2026-12-01 00:00:00' },
+  campaignBudget: { amountMicros: '10000000', explicitlyShared: false },
+}];
+const youtubeOnlyGroup = (campaignId = '11') => ({
+  campaign: { id: campaignId },
+  adGroup: { id: '21', status: 'ENABLED', demandGenAdGroupSettings: { channelControls: { channelConfig: 'SELECTED_CHANNELS', selectedChannels: { youtubeShorts: true, youtubeInFeed: true } } } },
+});
+function routeSearch(query: string): any[] {
+  if (query.includes('FROM customer')) return [{ customer: { currencyCode: 'USD', timeZone: 'UTC' } }];
+  if (query.includes('FROM campaign') && query.includes('campaign_budget.amount_micros') && query.includes('bidding_strategy_type')) return campaignRows;
+  if (query.includes('FROM ad_group WHERE campaign.advertising_channel_type')) return [youtubeOnlyGroup()];
+  return [];
+}
+
+describe('the flag is one variable with strict states and needs Google', () => {
+  it('only "read" and "true" turn anything on, and only while Google is on', () => {
+    for (const off of [undefined, '', 'false', '1', 'TRUE', 'Read', ' read', 'yes']) {
+      const env: any = { ZOMA_GOOGLE_ENABLED: 'true', ...(off === undefined ? {} : { ZOMA_YOUTUBE_ADS_ENABLED: off }) };
+      expect(youtubeAdsMode(env)).toBe('off');
+      expect(youtubeAdsToolkitEnabled(env)).toBe(false);
+    }
+    expect(youtubeAdsMode({ ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'read' })).toBe('read');
+    expect(youtubeAdsMode({ ZOMA_GOOGLE_ENABLED: 'true', ZOMA_YOUTUBE_ADS_ENABLED: 'true' })).toBe('full');
+    expect(youtubeAdsToolkitEnabled({ ZOMA_YOUTUBE_ADS_ENABLED: 'read' })).toBe(false); // Google off
+    expect(youtubeAdsToolkitEnabled({ ZOMA_GOOGLE_ENABLED: 'false', ZOMA_YOUTUBE_ADS_ENABLED: 'true' })).toBe(false);
+  });
+});
+
+describe('flag OFF: nothing about YouTube is listed, routed or served', () => {
+  beforeEach(() => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    delete process.env.ZOMA_YOUTUBE_ADS_ENABLED;
+    delete process.env.ZOMA_X_ADS_ENABLED;
+    delete process.env.ZOMA_LINKEDIN_ADS_ENABLED;
+  });
+
+  it('the advertised tool list equals the Meta + Google list', () => {
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()]));
+    expect(JSON.stringify(toolkitManifest(false))).toBe(JSON.stringify(expected));
+    expect(JSON.stringify(toolkitManifest(false))).not.toMatch(/youtube_ads/);
+  });
+
+  it('the served guide does not mention YouTube ads', () => {
+    expect(zomaSkillDoc(doc)).not.toMatch(/youtube_ads|zoma-youtube/);
+  });
+
+  it('a call is not routed (it falls to the Meta path) and Google is never called', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    await expect(call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST' })).rejects.toThrow();
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+    expect(mockedGoogle.getAccountCredentials).not.toHaveBeenCalled();
+    expect(deps.recordUsage).not.toHaveBeenCalled();
+  });
+});
+
+describe('flag "read": youtube_ads_read is a read and there is no write tool', () => {
+  beforeEach(() => {
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'read';
+    mockedGoogle.getAccountCredentials.mockResolvedValue({ accessToken: 't', loginCustomerId: '1234567890', customerId: '1234567890', currency: 'USD' });
+    mockedGoogle.search.mockImplementation(async (_c: string, _t: string, query: string) => routeSearch(query));
+  });
+
+  it('lists exactly one YouTube tool, read-only, and serves the guide section', () => {
+    const names = toolkitManifest(false).map((t: any) => t.name);
+    expect(names.filter((n: string) => /^youtube_ads/.test(n))).toEqual(['youtube_ads_read']);
+    const tool = toolkitManifest(false).find((t: any) => t.name === 'youtube_ads_read');
+    expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    expect(zomaSkillDoc(doc)).toContain('## YouTube Ads (when enabled for the account)');
+    expect(zomaSkillDoc(doc)).not.toContain('zoma-youtube:');
+  });
+
+  it('is allowed and listed on Databricks (a read)', () => {
+    expect(isDatabricksAllowedCall('youtube_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST' })).toBe(true);
+    expect(databricksToolView(toolkitManifest(false)).map((t: any) => t.name)).toContain('youtube_ads_read');
+  });
+
+  it('a read returns the campaign with a YOUTUBE_ONLY label and is metered once on the Google platform with the tool name', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    const result: any = await call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST' });
+    expect(result.campaigns).toEqual([expect.objectContaining({ id: '11', type: 'DEMAND_GEN', channels: 'YOUTUBE_ONLY', daily_budget: 10 })]);
+    expect(deps.recordUsage).toHaveBeenCalledTimes(1);
+    expect(deps.recordUsage).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'youtube_ads_read', platform: 'google_ads' }));
+  });
+
+  it('a call that reports failure in-band is not metered', async () => {
+    mockedGoogle.search.mockImplementation(async (_c: string, _t: string, query: string) => {
+      if (query.includes('FROM customer')) throw new Error('boom');
+      return [];
+    });
+    const deps = gatewayDeps([googleAccount()]);
+    const result: any = await call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'DIAGNOSE', campaign_id: '11' });
+    expect(result).toMatchObject({ success: false, state: 'UNVERIFIED' });
+    expect(deps.recordUsage).not.toHaveBeenCalled();
+  });
+
+  it('refuses a write attempt before any account lookup or Google call', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    for (const args of [
+      { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'CREATE', name: 'x' },
+      { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'UPDATE', status: 'ENABLED', confirm: true, preview_token: 't' },
+      { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST', confirm: true },
+      { customer_id: '1234567890', entity_type: 'AD', action: 'UPLOAD', data: 'abc' },
+      { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST', query: 'SELECT 1' },
+    ]) {
+      await expect(call(deps, 'youtube_ads_read', args)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+    }
+    expect(deps.listAccounts).not.toHaveBeenCalled();
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+    expect(deps.recordUsage).not.toHaveBeenCalled();
+  });
+
+  it('there is no youtube_ads_write: the name is not routed', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    await expect(call(deps, 'youtube_ads_write', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'CREATE' })).rejects.toThrow();
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+  });
+
+  it('a hostile id never reaches Google', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    for (const campaign_id of ['11 OR campaign.id > 0', "11' OR '1'='1", '11; DROP', '', '-1', '1.5']) {
+      await expect(call(deps, 'youtube_ads_read', { customer_id: '1234567890', entity_type: 'AD', action: 'LIST', campaign_id })).rejects.toBeInstanceOf(MetaToolkitRefusal);
+    }
+    expect(mockedGoogle.search).not.toHaveBeenCalled();
+  });
+
+  it('every query sent for every action is fixed: a SELECT with only digits, listed enums and validated dates', async () => {
+    const deps = gatewayDeps([googleAccount()]);
+    const base = { customer_id: '1234567890' };
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'LIST' });
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD_GROUP', action: 'LIST', campaign_id: '11' });
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD', action: 'LIST', campaign_id: '11' });
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'REPORT', campaign_id: '11', start_date: '2026-12-01', end_date: '2026-12-08', split_by_surface: true });
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'REPORT', date_range: 'LAST_30_DAYS' });
+    await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'DIAGNOSE', campaign_id: '11' });
+    const queries = mockedGoogle.search.mock.calls.map((c) => String(c[2]));
+    expect(queries.length).toBeGreaterThan(10);
+    for (const q of queries) {
+      expect(q).toMatch(/^SELECT [a-z0-9_., ]+ FROM [a-z_]+/);
+      expect(q).not.toMatch(/;|--|\/\*|\bMUTATE\b|\bINSERT\b|\bDELETE\b/i);
+      // The only literals: digits, quoted listed values, resource names and ISO dates.
+      for (const literal of q.match(/'[^']*'/g) ?? []) expect(literal).toMatch(/^'([A-Z_]+|\d{4}-\d{2}-\d{2}|customers\/\d+\/assets\/\d+)'$/);
+    }
+  });
+});
+
+describe('report range and ids', () => {
+  it('defaults to LAST_7_DAYS and refuses odd, reversed, mixed or too-long ranges', () => {
+    expect(parseReportRange({})).toEqual({ preset: 'LAST_7_DAYS' });
+    expect(parseReportRange({ start_date: '2026-12-01', end_date: '2026-12-08' })).toEqual({ startDate: '2026-12-01', endDate: '2026-12-08' });
+    for (const bad of [
+      { date_range: 'LAST_999_DAYS' }, { start_date: '2026-12-08', end_date: '2026-12-01' }, { start_date: '2026-02-30', end_date: '2026-03-01' },
+      { start_date: '2026-12-01', end_date: '2026-12-08', date_range: 'LAST_7_DAYS' }, { start_date: '2025-01-01', end_date: '2026-12-08' }, { start_date: '2026-12-01' },
+    ]) expect(() => parseReportRange(bad)).toThrow(MetaToolkitRefusal);
+  });
+
+  it('the surface refuses unknown entities, actions and arguments', () => {
+    expect(() => assertYouTubeAdsToolkitCall('youtube_ads_read', { entity_type: 'BUDGET', action: 'LIST' })).toThrow(MetaToolkitRefusal);
+    expect(() => assertYouTubeAdsToolkitCall('youtube_ads_read', { entity_type: 'AD', action: 'REPORT' })).toThrow(MetaToolkitRefusal);
+    expect(() => assertYouTubeAdsToolkitCall('youtube_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST', client_id: 'x' })).toThrow(MetaToolkitRefusal);
+    expect(() => assertYouTubeAdsToolkitCall('google_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST' })).toThrow(MetaToolkitRefusal);
+    expect(() => youtubeQueries.videoAssets(['customers/1/assets/2', "x' OR '1'='1"])).toThrow(MetaToolkitRefusal);
+    expect(() => youtubeQueries.adGroups('1; DROP')).toThrow(MetaToolkitRefusal);
+  });
+});
+
+describe('where a campaign serves is never assumed', () => {
+  const selected = (flags: Record<string, boolean>) => ({
+    adGroup: { demandGenAdGroupSettings: { channelControls: { channelConfig: 'SELECTED_CHANNELS', selectedChannels: flags } } },
+  });
+
+  it('YOUTUBE_ONLY only when every ad group is selected channels with YouTube on and nothing else', () => {
+    const only = summarizeChannels(selected({ youtubeShorts: true }));
+    expect(only).toMatchObject({ mode: 'SELECTED_CHANNELS', youtube: ['YOUTUBE_SHORTS'], other: [], youtube_only: true });
+    expect(campaignChannelLabel('DEMAND_GEN', [only, only])).toBe('YOUTUBE_ONLY');
+  });
+
+  it('MULTI_CHANNEL when any ad group also serves elsewhere or uses an all-channels strategy', () => {
+    const only = summarizeChannels(selected({ youtubeShorts: true }));
+    const plusDiscover = summarizeChannels(selected({ youtubeShorts: true, discover: true }));
+    const all = summarizeChannels({ adGroup: { demandGenAdGroupSettings: { channelControls: { channelConfig: 'CHANNEL_STRATEGY', channelStrategy: 'ALL_CHANNELS' } } } });
+    expect(campaignChannelLabel('DEMAND_GEN', [only, plusDiscover])).toBe('MULTI_CHANNEL');
+    expect(campaignChannelLabel('DEMAND_GEN', [all])).toBe('MULTI_CHANNEL');
+  });
+
+  it('UNKNOWN when a setting is missing or unreadable, and CLASSIC_VIDEO for Video campaigns', () => {
+    expect(summarizeChannels({ adGroup: {} }).mode).toBe('UNKNOWN');
+    expect(campaignChannelLabel('DEMAND_GEN', [])).toBe('UNKNOWN');
+    expect(campaignChannelLabel('DEMAND_GEN', [summarizeChannels({ adGroup: {} })])).toBe('UNKNOWN');
+    expect(campaignChannelLabel('VIDEO', [])).toBe('CLASSIC_VIDEO');
+  });
+});
+
+describe('delivery diagnosis names the first blocker and never guesses', () => {
+  const ad = (over: any = {}) => ({
+    adGroup: { id: '21' },
+    adGroupAd: { ad: { id: '31' }, status: 'ENABLED', policySummary: { approvalStatus: 'APPROVED', reviewStatus: 'REVIEWED' }, ...over },
+  });
+  const input = (over: any = {}) => ({
+    campaignId: '11', today: '2026-12-09', assets: new Map(),
+    campaignRow: { campaign: { id: '11', status: 'ENABLED', advertisingChannelType: 'DEMAND_GEN', startDateTime: '2026-12-01 00:00:00' }, campaignBudget: { status: 'ENABLED', amountMicros: '10000000' } },
+    adGroupRows: [{ adGroup: { id: '21', status: 'ENABLED' }, campaign: { advertisingChannelType: 'DEMAND_GEN' } }],
+    adRows: [ad()],
+    ...over,
+  });
+
+  it('READY with nothing blocking and no delivery today; DELIVERING with impressions', () => {
+    expect(diagnoseFromRows(input())).toMatchObject({ state: 'READY', blockers: [] });
+    expect(diagnoseFromRows(input({ todayRow: { metrics: { impressions: '12', costMicros: '0' } } })).state).toBe('DELIVERING');
+  });
+
+  it('a paused campaign, a zero budget, a paused ad group, a disapproved ad and a disapproved video each block', () => {
+    const paused = input(); paused.campaignRow.campaign.status = 'PAUSED';
+    expect(diagnoseFromRows(paused).state).toBe('BLOCKED_BY_CAMPAIGN');
+    const zero = input(); zero.campaignRow.campaignBudget.amountMicros = '0';
+    expect(diagnoseFromRows(zero).state).toBe('BLOCKED_BY_BUDGET');
+    expect(diagnoseFromRows(input({ adGroupRows: [{ adGroup: { id: '21', status: 'PAUSED' } }] })).state).toBe('BLOCKED_BY_AD_GROUP');
+    expect(diagnoseFromRows(input({ adRows: [ad({ policySummary: { approvalStatus: 'DISAPPROVED', reviewStatus: 'REVIEWED' } })] })).state).toBe('BLOCKED_BY_POLICY');
+    const video = {
+      adGroup: { id: '21' },
+      adGroupAd: { ad: { id: '31', demandGenVideoResponsiveAd: { videos: [{ asset: 'customers/1/assets/9' }] } }, status: 'ENABLED', policySummary: { approvalStatus: 'APPROVED', reviewStatus: 'REVIEWED' } },
+    };
+    const assets = new Map([['customers/1/assets/9', { youtube_video_id: 'abcdefghijk', title: null, approval: 'DISAPPROVED', review: 'REVIEWED' }]]);
+    expect(diagnoseFromRows(input({ adRows: [video], assets })).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_POLICY' })]);
+  });
+
+  it('says plainly when a Demand Gen campaign also serves beyond YouTube', () => {
+    const wide = input({ adGroupRows: [{ adGroup: { id: '21', status: 'ENABLED', demandGenAdGroupSettings: { channelControls: { channelConfig: 'CHANNEL_STRATEGY', channelStrategy: 'ALL_CHANNELS' } } }, campaign: { advertisingChannelType: 'DEMAND_GEN' } }] });
+    const result = diagnoseFromRows(wide);
+    expect(result.channels).toBe('MULTI_CHANNEL');
+    expect(result.notes.join(' ')).toMatch(/not YouTube only/);
+  });
+});
