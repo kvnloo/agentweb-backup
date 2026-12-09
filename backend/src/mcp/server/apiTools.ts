@@ -1378,13 +1378,22 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
   exitConditions?: { onEmailEngagement?: string[]; onLinkedInReply?: boolean };
   error?: string;
 } {
-  if (raw === undefined || raw === null) {
+  // Model-built clients often send null/'' for unused options or the object as JSON text.
+  const isUnset = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return { error: 'exit_conditions must be an object' };
+    }
+  }
+  if (isUnset(raw)) {
     return isCreate ? { exitConditions: { onEmailEngagement: ['replied'] } } : {};
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'exit_conditions must be an object' };
   const input = raw as Record<string, unknown>;
   const out: { onEmailEngagement?: string[]; onLinkedInReply?: boolean } = {};
-  if (input.on_email_engagement !== undefined) {
+  if (!isUnset(input.on_email_engagement)) {
     const events = input.on_email_engagement;
     if (!Array.isArray(events) || events.some((e) => !EMAIL_ENGAGEMENT_EVENTS.includes(e as any))) {
       return { error: `exit_conditions.on_email_engagement must be an array of: ${EMAIL_ENGAGEMENT_EVENTS.join(', ')}` };
@@ -1393,7 +1402,7 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
   } else if (isCreate) {
     out.onEmailEngagement = ['replied'];
   }
-  if (input.on_linkedin_reply !== undefined) {
+  if (!isUnset(input.on_linkedin_reply)) {
     if (typeof input.on_linkedin_reply !== 'boolean') return { error: 'exit_conditions.on_linkedin_reply must be a boolean' };
     out.onLinkedInReply = input.on_linkedin_reply;
   }

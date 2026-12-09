@@ -154,4 +154,18 @@ describe("ENG-3261 exit_conditions", () => {
     expect(r.success).toBe(false);
     expect(putCalls).toHaveLength(0);
   });
+
+  it("null/empty option values are treated as unset (Opslane P1)", async () => {
+    await run({ action: "update", sequence_id: "seq-1", name: "R1", exit_conditions: { on_linkedin_reply: null } });
+    expect(putCalls.at(-1)).toEqual({ name: "R1", requireStatusNot: "active" });
+    await run({ action: "update", sequence_id: "seq-1", name: "R2", exit_conditions: { on_email_engagement: "" } });
+    expect(putCalls.at(-1)).toEqual({ name: "R2", requireStatusNot: "active" });
+  });
+
+  it("exit_conditions sent as JSON text is parsed (Opslane P2)", async () => {
+    await run({ action: "update", sequence_id: "seq-1", exit_conditions: '{"on_email_engagement":["opened"]}' });
+    expect(putCalls.at(-1)).toEqual({ exitConditions: { onEmailEngagement: ["opened"] }, requireStatusNot: "active" });
+    const bad = await run({ action: "update", sequence_id: "seq-1", exit_conditions: "not json" });
+    expect(bad.success).toBe(false);
+  });
 });
