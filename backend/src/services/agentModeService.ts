@@ -7027,6 +7027,16 @@ export class AgentModeService {
     'cancel_smartlead_push',
     'release_leads_from_smartlead',
 
+    // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED): the user's own Lemlist account; starting a push and changing a campaign are approval-card gated
+    'list_lemlist_campaigns',
+    'get_lemlist_campaign_sequence',
+    'list_lemlist_senders',
+    'get_lemlist_campaign_stats',
+    'get_lemlist_campaign_reply_settings',
+    'update_lemlist_campaign_reply_settings',
+    'preview_lemlist_push',
+    'start_lemlist_push',
+
     // Scheduled Chat Management
     'list_scheduled_chats',
     'manage_scheduled_chat',

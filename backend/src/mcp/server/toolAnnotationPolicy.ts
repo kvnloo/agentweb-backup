@@ -181,6 +181,13 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   inspect_client_usage: 'write',
   export_lead_list: 'write',
   update_landing_page_files: 'write',
+  // Lemlist MCP tools (lemlistTools.ts): read only
+  list_lemlist_campaigns: 'read',
+  get_lemlist_campaign_sequence: 'read',
+  list_lemlist_senders: 'read',
+  get_lemlist_campaign_stats: 'read',
+  get_lemlist_campaign_reply_settings: 'read',
+  preview_lemlist_push: 'read',
 });
 
 export class UnclassifiedMcpToolError extends Error {
