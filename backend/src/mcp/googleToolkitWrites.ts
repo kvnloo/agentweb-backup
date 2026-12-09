@@ -50,7 +50,11 @@ export type GoogleReadKind =
   /** Multi-row reads (arrays / aggregates), keyed by the parent's resource name. */
   | 'ad_group_keywords' | 'campaign_negative_keywords' | 'campaign_brand' | 'campaign_conversion_goals' | 'campaign_locations';
 
-export interface GoogleBudgetState { resourceName: string; name?: string; amountMicros: number; explicitlyShared: boolean; referenceCount: number; status?: string }
+export interface GoogleBudgetState {
+  resourceName: string; name?: string; amountMicros: number; explicitlyShared: boolean; referenceCount: number; status?: string;
+  /** Advertising channel type of every campaign using the budget (set by the default reader; null when that read failed). Decides which tool may change it. */
+  channelTypes?: string[] | null;
+}
 export interface GoogleCampaignState {
   resourceName: string; name?: string; status: string; budget?: string; channelType?: string;
   /** network_settings (proto3 JSON omits false, so absent reads as false). */
@@ -215,7 +219,14 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
     const { googleAdsService } = await import('../services/googleAdsService');
     const rows = await googleAdsService.queryReporting(userId, customerId, `${GAQL[kind]}'${resourceName}'`);
     if (MULTI_ROW[kind]) return mapGoogleReadRows(kind, rows);
-    return rows.length === 1 ? mapGoogleReadRow(kind, rows[0]) : null;
+    const mapped = rows.length === 1 ? mapGoogleReadRow(kind, rows[0]) : null;
+    if (mapped && kind === 'budget') {
+      // Which kinds of campaign use this budget: a Demand Gen / Video campaign's budget is not changed through this tool.
+      mapped.channelTypes = await googleAdsService.queryReporting(userId, customerId,
+        `SELECT campaign.advertising_channel_type FROM campaign WHERE campaign.status != 'REMOVED' AND campaign.campaign_budget = '${resourceName}'`)
+        .then((r: any[]) => r.map((x) => String(x?.campaign?.advertisingChannelType ?? '')).filter(Boolean), () => null);
+    }
+    return mapped;
   },
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
@@ -381,7 +392,7 @@ const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() 
 /** Double-width scripts (CJK, Hangul, kana, fullwidth forms) that Google counts as two characters toward ad-text limits. */
 const DOUBLE_WIDTH = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
 /** Characters as Google counts them for these limits: code points, double-width scripts weighted 2. */
-const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
+export const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
 const normalizeKeyword = (text: string) => text.trim().replace(/\s+/g, ' ').toLowerCase();
 const keywordKey = (k: { text: string; matchType: string }) => `${k.matchType}:${normalizeKeyword(k.text)}`;
 
@@ -835,6 +846,20 @@ function outcomeUnknown(result: any): boolean {
   return !Number.isInteger(code) || code >= 500;
 }
 
+/** YouTube ads are Demand Gen campaigns (youtube_ads_write); classic Video campaigns cannot be changed through the API at all. */
+const YOUTUBE_CAMPAIGN_TYPES = ['DEMAND_GEN', 'VIDEO'];
+
+/**
+ * The rule keys on the campaign type, not the tool: google_ads_write never starts, edits or re-budgets a Demand Gen or Video
+ * campaign (only pausing, which stops spend, stays open). Called only once the type is positively known.
+ */
+function refuseYouTubeCampaign(channelType: unknown, what: string): void {
+  if (!YOUTUBE_CAMPAIGN_TYPES.includes(String(channelType))) return;
+  throw new MetaToolkitRefusal(channelType === 'VIDEO'
+    ? `${what} belongs to a classic Video campaign. The Google Ads API cannot change those; google_ads_write can only pause one. Change it in Google Ads. Nothing was sent.`
+    : `${what} belongs to a Demand Gen (YouTube) campaign. Those are changed with youtube_ads_write (google_ads_write can only pause them). Nothing was sent.`);
+}
+
 const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
@@ -970,6 +995,9 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'BUDGET UPDATE') {
     const prior: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', validated.target!.resourceName);
     if (!prior) refuseNotFound('Budget', validated.target!.resourceName);
+    // A budget of a Demand Gen / Video campaign is changed with youtube_ads_write (per-currency limits). A failed check is a refusal.
+    if (prior!.channelTypes === null) throw new MetaToolkitRefusal('Could not check which campaigns use this budget, so nothing was sent. Try again shortly.');
+    for (const type of prior!.channelTypes ?? []) refuseYouTubeCampaign(type, `Budget "${prior!.name ?? prior!.resourceName}"`);
     state = { prior };
     lines.push(`Change budget "${prior!.name ?? prior!.resourceName}": ${money(prior!.amountMicros)} → ${money(validated.budgetMicros!)}.`);
     const note = sharedNote(prior!);
@@ -1008,6 +1036,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'AD_GROUP CREATE') {
     const campaign: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', String(validated.dispatchArgs.campaign_resource_name));
     if (!campaign) refuseNotFound('Campaign', String(validated.dispatchArgs.campaign_resource_name));
+    refuseYouTubeCampaign(campaign!.channelType, `Campaign "${campaign!.name ?? campaign!.resourceName}"`);
     state = { campaign };
     const bid = validated.dispatchArgs.cpc_bid_micros as number | undefined;
     lines.push(`Create ${args.type} ad group "${args.name}" in campaign "${campaign!.name ?? campaign!.resourceName}" (campaign is ${campaign!.status})${bid !== undefined ? `, max CPC ${formatMicros(bid, currency)} (= ${bid} micros)` : ''}.`);
@@ -1069,6 +1098,21 @@ export async function executeGoogleToolkitWrite(
       throw new MetaToolkitRefusal('Negative keywords have no status to change. Use KEYWORD REMOVE to stop excluding it. Nothing was sent.');
     }
     state = { prior };
+    if (!(validated.expectedStatus === 'PAUSED' && !validated.expectedEdit && !validated.expectedAdContent)) {
+      // Anything but a plain pause: find the campaign's type and refuse YouTube (Demand Gen / Video) campaigns here.
+      const campaignRn = async (): Promise<string | undefined> => {
+        if (kind === 'campaign') return prior.resourceName;
+        if (kind === 'ad_group' || kind === 'asset_group') return prior.campaign;
+        if ((kind === 'keyword' || kind === 'ad') && isCustomerResource(cid, 'ad_group', prior.adGroup)) {
+          return (await deps.read(userId, cid, 'ad_group', prior.adGroup).catch(() => null))?.campaign;
+        }
+        return undefined;
+      };
+      const rn = await campaignRn();
+      const type = kind === 'campaign' ? prior.channelType
+        : isCustomerResource(cid, 'campaign', rn) ? (await deps.read(userId, cid, 'campaign', rn).catch(() => null))?.channelType : undefined;
+      refuseYouTubeCampaign(type, `${capitalize(NOUN[kind] ?? kind)} "${prior.name ?? prior.resourceName}"`);
+    }
     if (validated.expectedAdContent) {
       // ENG-2979: only responsive search ads are editable; current vs new, status untouched.
       if (prior.type !== 'RESPONSIVE_SEARCH_AD') {

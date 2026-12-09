@@ -165,6 +165,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
     }
+    if (toolName === 'youtube_ads_write' && result.verification === 'CONFIRMED') {
+      return 'Done and verified. Tell the user exactly what changed and what is still PAUSED. Do not say a YouTube campaign is live until its result shows the campaign, an ad group and an ad all enabled (delivery); offer the next enable as its own preview.';
+    }
     if (typeof result.verification === 'string') {
       // ENG-3155: a confirmed launch that enrolled the account in measurement reports says so.
       const schedule = isObject(result.report_schedule) ? ` ${scheduleNoticeText(result.report_schedule as ScheduleNotice)} Tell the user.` : '';
@@ -186,7 +189,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
   if (toolName === 'zoma_prepare_upload') return 'Run the upload_command with the real file path, then pass file_url to the creative upload call.';
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
   if (toolName === 'youtube_ads_read') {
-    return 'Summarize this for the user. A campaign labelled MULTI_CHANNEL or UNKNOWN is not shown to be YouTube only: say so. Offer the next useful question, such as a report split by YouTube surface or why a campaign is not delivering. Creating or changing YouTube ads is not available yet, so do not offer it.';
+    return 'Summarize this for the user. A campaign labelled MULTI_CHANNEL or UNKNOWN is not shown to be YouTube only: say so. Offer the next useful question, such as a report split by YouTube surface or why a campaign is not delivering. Offer creating or changing YouTube ads only if youtube_ads_write is among your tools; otherwise do not offer it.';
   }
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {

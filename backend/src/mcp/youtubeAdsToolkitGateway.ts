@@ -1,22 +1,31 @@
 /**
- * Zoma YouTube Ads branch of the toolkit gateway (Phase 1, read only). Reached from handleMetaToolkitCall after
- * authentication, only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and ZOMA_GOOGLE_ENABLED is "true".
+ * Zoma YouTube Ads branch of the toolkit gateway. Reached from handleMetaToolkitCall after authentication, only while
+ * ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and ZOMA_GOOGLE_ENABLED is "true" (youtube_ads_write: "true" only).
  *
- *   1. refuse anything outside the read surface (youtubeAdsToolkitManifest) before any lookup;
+ *   1. refuse anything outside the surface (youtubeAdsToolkitManifest) before any lookup;
  *   2. resolve the caller's Google Ads customer with the Google provider (own or org-shared connection, the same
  *      visibility the Google tools use) and refuse a foreign or unusable one;
- *   3. run the fixed read queries;
- *   4. meter one tool-use event with platform 'google_ads' (the usage event carries the tool name youtube_ads_read).
+ *   3. reads: run the fixed read queries. Writes: youtubeAdsToolkitWrites (preview -> confirm -> apply once -> read-back),
+ *      given the account currency exactly as Zoma holds it (no USD fallback: an account without one is refused budgets);
+ *   4. meter one tool-use event with platform 'google_ads' (the usage event carries the tool name), plus one write event
+ *      per write that reached Google, as the Google tools do.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool } from './youtubeAdsToolkitManifest';
+import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
+import {
+  assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
+} from './youtubeAdsToolkitManifest';
+import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 
-export { isYouTubeAdsToolkitTool };
+export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
 
 export interface YouTubeAdsToolkitCaller {
   userId: string;
+  authMethod?: McpAuthMethod;
+  apiKeyId?: string;
+  clientId?: string;
 }
 
 export interface YouTubeAdsToolkitGatewayDeps {
@@ -25,13 +34,15 @@ export interface YouTubeAdsToolkitGatewayDeps {
   /** Records the single mcp_tool_used event (platform google_ads); skips a result that reports failure. */
   meter: (result?: unknown) => Promise<unknown>;
   executeRead?: typeof executeYouTubeAdsToolkitRead;
+  recordWrite?: typeof recordMcpWriteExecuted;
+  executeWrite?: (userId: string, args: any, currency: unknown) => Promise<any>;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
   accessError: (message: string) => Error;
 }
 
 export async function handleYouTubeAdsToolkitCall(
   caller: YouTubeAdsToolkitCaller,
-  request: { toolName: string; args?: any },
+  request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
   deps: YouTubeAdsToolkitGatewayDeps,
 ) {
   const args = { ...(request.args ?? {}) };
@@ -44,6 +55,36 @@ export async function handleYouTubeAdsToolkitCall(
     throw deps.accessError(resolved.message);
   }
   args.customer_id = resolved.accountId;
+
+  if (isYouTubeAdsToolkitWrite(request.toolName)) {
+    // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.
+    const currency = (resolved.account.config as any)?.currency;
+    const result = await (deps.executeWrite ?? executeYouTubeAdsWrite)(caller.userId, args, currency);
+    // Only a write with a read-back verdict reached Google. A metering failure never makes an executed write look failed.
+    if (deps.recordWrite && typeof result?.verification === 'string') {
+      await deps.recordWrite({
+        product: 'zoma',
+        userId: caller.userId,
+        toolName: request.toolName,
+        authMethod: caller.authMethod ?? 'unknown',
+        apiKeyId: caller.apiKeyId,
+        clientId: caller.clientId,
+        sessionId: request.sessionId,
+        userAgent: request.userAgent,
+        platform: 'google_ads',
+        entityType: String(args.entity_type),
+        action: String(args.action),
+        verification: result.verification,
+        objectId: result.id ?? undefined,
+        writeKind: youtubeWriteKind(args),
+      }).catch((error) => {
+        console.error('[youtube-ads-toolkit] write metering failed:', error instanceof Error ? error.message : error);
+        result.metering = 'failed: this write executed but was not recorded in usage';
+      });
+    }
+    await deps.meter(result);
+    return result;
+  }
 
   const result = await (deps.executeRead ?? executeYouTubeAdsToolkitRead)(caller.userId, args);
   await deps.meter(result);

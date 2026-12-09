@@ -117,7 +117,8 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'x_ads_read',
   // LinkedIn Ads: linkedin_ads_read only issues GETs (lists, targeting lookups, audience counts, adAnalytics). linkedin_ads_write stays on the default.
   'linkedin_ads_read',
-  // YouTube Ads: youtube_ads_read only runs fixed GAQL reads (lists, reports, delivery diagnosis).
+  // YouTube Ads: youtube_ads_read only runs fixed GAQL reads (lists, reports, delivery diagnosis). youtube_ads_write stays on the default
+  // (writes that can make ads live are open-world, like google_ads_write).
   'youtube_ads_read',
 ]);
 
@@ -299,6 +300,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   linkedin_ads_write: 'Change LinkedIn Ads',
   // YouTube Ads
   youtube_ads_read: 'Read YouTube Ads',
+  youtube_ads_write: 'Change YouTube Ads',
 });
 
 /** The table's title for a tool, or undefined when it has none (own keys only). */

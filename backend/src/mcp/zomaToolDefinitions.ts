@@ -71,7 +71,8 @@ export function linkedInAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): 
  *   - unset, or anything but "read" / "true" (the default): OFF. youtube_ads_read is not listed or routed and every
  *     other Zoma surface behaves exactly as it did before YouTube existed.
  *   - "read": youtube_ads_read is on (lists, reports, delivery diagnosis; nothing changes).
- *   - "true": FULL. Today the same as "read": the YouTube write tools do not exist yet.
+ *   - "true": FULL. "read" plus youtube_ads_write (create a Demand Gen campaign limited to YouTube, enable, pause, change budget).
+ *     In "read" the write tool is not listed, not routed and refused at call time.
  */
 export const ZOMA_YOUTUBE_ADS_FLAG = 'ZOMA_YOUTUBE_ADS_ENABLED';
 
@@ -88,6 +89,11 @@ export function youtubeAdsMode(env: NodeJS.ProcessEnv = process.env): YouTubeAds
 /** YouTube Ads is offered at all: read mode or full, and only while Google is on. */
 export function youtubeAdsToolkitEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return youtubeAdsMode(env) !== 'off';
+}
+
+/** YouTube Ads writes are offered: full mode only (the value "true", with Google on). */
+export function youtubeAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return youtubeAdsMode(env) === 'full';
 }
 
 export const ZOMA_TOOL_NAMES = ['zoma_status', 'zoma_usage', 'zoma_prepare_upload', 'zoma_custom_audiences'] as const;

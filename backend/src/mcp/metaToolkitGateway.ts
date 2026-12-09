@@ -644,19 +644,30 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     }
   }
 
-  // YouTube Ads (read only; dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and Google is on), loaded lazily like Google.
-  // The tool is a read: it needs the read scope, never reaches the paywall, and is metered on the Google platform.
+  // YouTube Ads (dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and Google is on), loaded lazily like Google.
+  // youtube_ads_read is a read: read scope, never the paywall. youtube_ads_write is offered only in full mode: in read mode it
+  // reaches this branch only to be refused (before the scope check and the paywall). A write needs the write scope, and
+  // enabling anything is a go-live (status ENABLED) that passes the paywall like every Google write.
   if (youtubeAdsToolkitEnabled()) {
     const youtube = await import('./youtubeAdsToolkitGateway');
     if (youtube.isYouTubeAdsToolkitTool(request.toolName)) {
-      assertMetaToolkitScope(caller, toolName, false);
+      const ytWrite = youtube.isYouTubeAdsToolkitWrite(request.toolName);
+      youtube.refuseYouTubeWriteWhenNotOffered(request.toolName);
+      assertMetaToolkitScope(caller, toolName, ytWrite);
+      if (ytWrite && isZomaPublishWrite('google_ads', request.args)) await assertPublishAllowed('google_ads');
+      const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
       const youtubeResult = await youtube.handleYouTubeAdsToolkitCall(caller, request, {
         listAccounts: deps.listAccounts,
         now: deps.now,
         meter: (result) => meter('google_ads', result),
+        recordWrite: async (input) => {
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT, toolName });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
+          return recorded;
+        },
         accessError: (message) => new MetaToolkitAuthError(message, 403),
       });
-      if (youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
+      if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(youtubeResult);
     }
   }
