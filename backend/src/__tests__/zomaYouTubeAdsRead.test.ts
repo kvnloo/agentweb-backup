@@ -336,6 +336,24 @@ describe('delivery diagnosis names the first blocker and never guesses', () => {
     expect(only.blockers).toEqual([expect.objectContaining({ entity_id: '32' })]);
   });
 
+  it('a note about a rejected ad never says the campaign is not blocked while Google reports it blocked', () => {
+    const adWith = (id: string, asset: string) => ({
+      adGroup: { id: '21' },
+      adGroupAd: { ad: { id, demandGenVideoResponsiveAd: { videos: [{ asset }] } }, status: 'ENABLED', policySummary: { approvalStatus: 'APPROVED', reviewStatus: 'REVIEWED' } },
+    });
+    const assets = new Map([
+      ['customers/1/assets/1', { youtube_video_id: 'goodvideo11', title: null, approval: 'APPROVED', review: 'REVIEWED' }],
+      ['customers/1/assets/2', { youtube_video_id: 'badvideo111', title: null, approval: 'DISAPPROVED', review: 'REVIEWED' }],
+    ]);
+    const row = input({ adRows: [adWith('31', 'customers/1/assets/1'), adWith('32', 'customers/1/assets/2')], assets });
+    row.campaignRow.campaign = { ...row.campaignRow.campaign, primaryStatus: 'MISCONFIGURED', primaryStatusReasons: ['BIDDING_STRATEGY_MISCONFIGURED'] };
+    const result: any = diagnoseFromRows(row);
+    expect(result.state).toBe('BLOCKED_BY_CAMPAIGN');
+    const notes = JSON.stringify(result.notes ?? result);
+    expect(notes).toContain('blocked for the reason above');
+    expect(notes).not.toContain('is not blocked');
+  });
+
   it.each([['MISCONFIGURED', ['BIDDING_STRATEGY_MISCONFIGURED']], ['NOT_ELIGIBLE', []]])('Google reporting the campaign as %s is never READY or DELIVERING', (primaryStatus, reasons) => {
     const row = input({ todayRow: { metrics: { impressions: '50', costMicros: '2000000' } } });
     row.campaignRow.campaign = { ...row.campaignRow.campaign, primaryStatus, primaryStatusReasons: reasons };

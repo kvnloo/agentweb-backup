@@ -1422,6 +1422,13 @@ describe('enabling: everything is read again right before the change is sent', (
     expect(real(deps)).toHaveLength(0);
   });
 
+  it('the campaign moved to another budget meanwhile: nothing is sent', async () => {
+    const { r, deps } = await enableAfterTracking((w) => { for (const c of w.campaigns.values()) c.campaignBudget = `customers/${CID}/campaignBudgets/999`; });
+    expect(r).toMatchObject({ success: false, status: 'FAILED' });
+    expect(r.message).toMatch(/different budget/);
+    expect(real(deps)).toHaveLength(0);
+  });
+
   it('a budget raised meanwhile: nothing is sent', async () => {
     const { r, deps } = await enableAfterTracking((w) => { for (const b of w.budgets.values()) b.amountMicros = 90_000_000; });
     expect(r).toMatchObject({ success: false, status: 'FAILED' });
