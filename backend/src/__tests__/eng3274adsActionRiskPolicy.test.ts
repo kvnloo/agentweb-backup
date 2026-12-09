@@ -72,4 +72,17 @@ describe("ENG-3274 risk-policy classifier", () => {
       expect(classifyProposedMutation(m({ kind })).reasons.length).toBeGreaterThan(0);
     }
   });
+
+  it("unknown kinds stay staged even when manifest-covered", () => {
+    const mut = m({ kind: "new_operation", payload: { x: 1 } });
+    const auth = { approvedManifest: [{ kind: "new_operation", objectIds: ["ad-1"], payload: { x: 1 } }] };
+    expect(classifyProposedMutation(mut, auth).tier).toBe("stage_for_approval");
+  });
+
+  it("budget_decrease with non-numeric newBudget is staged; numeric 0 is auto", () => {
+    const auth = { approvedBudgetCeiling: 100 };
+    expect(classifyProposedMutation(m({ kind: "budget_decrease", payload: { newBudget: null } }), auth).tier).toBe("stage_for_approval");
+    expect(classifyProposedMutation(m({ kind: "budget_decrease", payload: { newBudget: "50" } }), auth).tier).toBe("stage_for_approval");
+    expect(classifyProposedMutation(m({ kind: "budget_decrease", payload: { newBudget: 0 } }), auth).tier).toBe("auto");
+  });
 });

@@ -45,6 +45,8 @@ const HIGH_RISK_KINDS = new Set<string>([
   'account_wide_change',
 ]);
 
+const KNOWN_KINDS = new Set<string>(['pause', 'budget_decrease', ...HIGH_RISK_KINDS]);
+
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -80,6 +82,9 @@ export function classifyProposedMutation(m: ProposedMutation, auth: StandingAuth
     if (HIGH_RISK_KINDS.has(m.kind) || m.objectType === 'account') {
       return { tier: 'stage_for_approval', reasons: [`'${m.kind}' is high-risk and is never automatic, even when covered by a manifest.`] };
     }
+    if (!KNOWN_KINDS.has(m.kind)) {
+      return { tier: 'stage_for_approval', reasons: [`Unknown mutation kind '${m.kind}' fails closed.`] };
+    }
     if (m.reversible) return { tier: 'auto', reasons: ['Exactly covered by an approved manifest and reversible.'] };
     return { tier: 'stage_for_approval', reasons: ['Covered by an approved manifest but not reversible.'] };
   }
@@ -103,7 +108,8 @@ export function classifyProposedMutation(m: ProposedMutation, auth: StandingAuth
   }
 
   if (m.kind === 'budget_decrease') {
-    const newBudget = Number(m.payload?.newBudget);
+    const raw = m.payload?.newBudget;
+    const newBudget = typeof raw === 'number' ? raw : NaN;
     const ceiling = auth.approvedBudgetCeiling;
     if (ceiling !== undefined && Number.isFinite(newBudget) && newBudget >= 0 && newBudget <= ceiling) {
       return { tier: 'auto', reasons: ['Reversible budget decrease within an existing approved budget.'] };
