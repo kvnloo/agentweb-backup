@@ -1173,6 +1173,25 @@ export class MetaService {
   }
 
   /**
+   * ENG-3244: the Pages granted through Business Manager (debug_token granular
+   * pages_show_list target_ids), read the same strict way as getPageAccess but
+   * with names and no 50-Page cap. `maxReads` bounds how many are read; `total`
+   * is how many are granted. Throws when the lookup failed outright (never a
+   * confirmed zero). Page access tokens are never returned.
+   */
+  public async getGrantedPages(
+    accessToken: string,
+    opts: { maxReads?: number } = {},
+  ): Promise<{ pages: Array<{ id: string; name?: string; category?: string }>; total: number; incomplete: boolean }> {
+    const r = await this.getPagesFromGranularScopes(accessToken, { strict: true, maxReads: opts.maxReads });
+    return {
+      pages: r.pages.map(p => ({ id: p.id, name: p.name, category: p.category })),
+      total: r.total,
+      incomplete: r.incomplete,
+    };
+  }
+
+  /**
    * OAuth-time health check for the two Meta grants that most often look
    * "connected" while being unusable:
    *   - /me/accounts: Pages selected in the consent dialog.
@@ -1414,8 +1433,8 @@ export class MetaService {
    */
   private async getPagesFromGranularScopes(
     accessToken: string,
-    opts: { strict?: boolean; capGranularPages?: boolean } = {},
-  ): Promise<{ pages: MetaPage[]; incomplete: boolean }> {
+    opts: { strict?: boolean; capGranularPages?: boolean; maxReads?: number } = {},
+  ): Promise<{ pages: MetaPage[]; incomplete: boolean; total: number }> {
     const strict = opts.strict === true;
     try {
       const { getMetaCredentials } = await import('../utils/secretsManager');
@@ -1435,7 +1454,7 @@ export class MetaService {
       const pageIds = [...new Set((Array.isArray(rawIds) ? rawIds : [])
         .filter(x => (typeof x === 'string' || typeof x === 'number') && String(x).trim())
         .map(x => String(x).trim()))];
-      if (pageIds.length === 0) return { pages: [], incomplete: false };
+      if (pageIds.length === 0) return { pages: [], incomplete: false, total: 0 };
       if (strict && opts.capGranularPages === true && pageIds.length > META_GRANULAR_MAX_PAGES) {
         // Connect-time only: never present a truncated list as complete.
         throw new Error(`granular Page list has ${pageIds.length} Pages (> ${META_GRANULAR_MAX_PAGES}); Page access not verified at connect`);
@@ -1459,20 +1478,21 @@ export class MetaService {
         }
       };
 
+      const toRead = opts.maxReads === undefined ? pageIds : pageIds.slice(0, opts.maxReads);
       const pages: MetaPage[] = [];
-      for (let k = 0; k < pageIds.length; k += META_GRANULAR_CONCURRENCY) {
-        const batch = await Promise.all(pageIds.slice(k, k + META_GRANULAR_CONCURRENCY).map(readPage));
+      for (let k = 0; k < toRead.length; k += META_GRANULAR_CONCURRENCY) {
+        const batch = await Promise.all(toRead.slice(k, k + META_GRANULAR_CONCURRENCY).map(readPage));
         for (const p of batch) if (p) pages.push(p);
       }
       if (strict && pages.length === 0 && failures.length > 0) {
         throw new Error(`no granted Page could be read (${failures.join('; ')})`);
       }
       this.log(`getPages granular fallback returned ${pages.length}/${pageIds.length} page(s)`);
-      return { pages, incomplete: failures.length > 0 };
+      return { pages, incomplete: failures.length > 0, total: pageIds.length };
     } catch (error: any) {
       if (strict) throw error;
       console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
-      return { pages: [], incomplete: false };
+      return { pages: [], incomplete: false, total: 0 };
     }
   }
 

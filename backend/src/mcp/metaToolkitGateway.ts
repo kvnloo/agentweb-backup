@@ -25,7 +25,7 @@ import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } 
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
-import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsToolkitEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
@@ -641,6 +641,34 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       });
       if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
+    }
+  }
+
+  // YouTube Ads (dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and Google is on), loaded lazily like Google.
+  // youtube_ads_read is a read: read scope, never the paywall. youtube_ads_write is offered only in full mode: in read mode it
+  // reaches this branch only to be refused (before the scope check and the paywall). A write needs the write scope, and
+  // enabling anything is a go-live (status ENABLED) that passes the paywall like every Google write.
+  if (youtubeAdsToolkitEnabled()) {
+    const youtube = await import('./youtubeAdsToolkitGateway');
+    if (youtube.isYouTubeAdsToolkitTool(request.toolName)) {
+      const ytWrite = youtube.isYouTubeAdsToolkitWrite(request.toolName);
+      youtube.refuseYouTubeWriteWhenNotOffered(request.toolName);
+      assertMetaToolkitScope(caller, toolName, ytWrite);
+      if (ytWrite && isZomaPublishWrite('google_ads', request.args)) await assertPublishAllowed('google_ads');
+      const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
+      const youtubeResult = await youtube.handleYouTubeAdsToolkitCall(caller, request, {
+        listAccounts: deps.listAccounts,
+        now: deps.now,
+        meter: (result) => meter('google_ads', result),
+        recordWrite: async (input) => {
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT, toolName });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
+          return recorded;
+        },
+        accessError: (message) => new MetaToolkitAuthError(message, 403),
+      });
+      if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
+      return stripCredentials(youtubeResult);
     }
   }
 
