@@ -8,11 +8,11 @@
 const mockMcpFetch = jest.fn();
 jest.mock('../httpClient', () => ({ mcpFetch: (...args: any[]) => mockMcpFetch(...args) }));
 jest.mock('../../../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
-// ENG-3250: the gate re-reads the key and the user's org before a write (kbWriteGate.ts).
+// ENG-3250: the gate re-reads the key and the user's org before a write (kbWriteGate.ts); a knowledge key is minted for an org.
 jest.mock('../../../services/agentApiKeyService', () => ({
-  agentApiKeyService: { getUsableKey: jest.fn(async () => ({ scopes: ['knowledge:write', 'knowledge:delete'] })) },
+  agentApiKeyService: { getUsableKey: jest.fn(async () => ({ scopes: ['knowledge:write', 'knowledge:delete'], orgId: 'org-1' })) },
 }));
-jest.mock('../../../services/db', () => ({ userDb: { getUserById: jest.fn(async () => ({ userId: 'owner-1' })) } }));
+jest.mock('../../../services/db', () => ({ userDb: { getUserById: jest.fn(async () => ({ userId: 'owner-1', orgId: 'org-1' })) } }));
 jest.mock('../../../services/funding/runFunding', () => ({
   currentRunFunding: () => ({ source: 'test' }),
   resolveRunFunding: jest.fn(),

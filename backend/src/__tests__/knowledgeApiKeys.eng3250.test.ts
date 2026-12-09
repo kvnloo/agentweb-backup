@@ -1,7 +1,8 @@
 /**
  * ENG-3250: minting knowledge keys. generateKey refuses knowledge:write / knowledge:delete together with tools:execute (or any scope
  * other than tools:read) and stores nothing; the owner route and the admin route answer that 400; the admin route records approvedBy
- * (the signed-in admin), clientConsentRef and the customer's orgId; and a stored key that is expired or revoked is not usable.
+ * (the signed-in admin), clientConsentRef and the customer's orgId; the owner route stamps the owner's orgId and approvedBy (the owner) and
+ * refuses a knowledge scope outside an org; and a stored key that is expired or revoked is not usable.
  */
 import express from 'express';
 import request from 'supertest';
@@ -32,6 +33,9 @@ import { ApiKeyScopeConflictError, knowledgeScopeConflict } from '../mcp/server/
 import agentApiRoutes from '../routes/agentApi';
 import { createAdminKnowledgeApiKeysRouter } from '../routes/adminKnowledgeApiKeys';
 import { isAdmin } from '../middleware/admin';
+import { userDb } from '../services/db';
+
+const mockGetUserById = userDb.getUserById as jest.Mock;
 
 const storedItems = () => mockPut.mock.calls.map(([p]) => p?.Item ?? p?.Put?.Item);
 
@@ -39,6 +43,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   currentUser = { userId: 'owner-1', email: 'o@x.com', isAdmin: false };
   delegated = false;
+  mockGetUserById.mockResolvedValue({ userId: 'owner-1', orgId: 'org-1' });
 });
 
 describe('generateKey refuses a knowledge key that can reach an Emma run', () => {
@@ -114,10 +119,62 @@ describe('owner route POST /api/v1/agent/api-keys', () => {
     expect(mockPut).not.toHaveBeenCalled();
   });
 
-  it('mints a knowledge-only key for the account owner', async () => {
-    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write', 'tools:read'] });
+  it('mints a knowledge-only key for the account owner, stamped with their org and approvedBy = the owner', async () => {
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write', 'tools:read'], approvedBy: 'forged', orgId: 'forged' });
     expect(res.status).toBe(201);
-    expect(res.body.key.scopes).toEqual(['knowledge:write', 'tools:read']);
+    expect(res.body.key).toMatchObject({ scopes: ['knowledge:write', 'tools:read'], orgId: 'org-1', approvedBy: 'owner-1' });
+    expect(res.body.key.clientConsentRef).toBeUndefined();
+    expect(storedItems()[0]).toMatchObject({ orgId: 'org-1', approvedBy: 'owner-1' });
+    expect(storedItems()[0]).not.toHaveProperty('clientConsentRef');
+  });
+
+  it('stores clientConsentRef when given (trimmed), and nothing for a blank one', async () => {
+    const withRef = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:delete'], clientConsentRef: '  https://slack.example/p9  ' });
+    expect(withRef.status).toBe(201);
+    expect(storedItems()[0]).toMatchObject({ clientConsentRef: 'https://slack.example/p9', orgId: 'org-1', approvedBy: 'owner-1' });
+    const blank = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write'], clientConsentRef: '   ' });
+    expect(blank.status).toBe(201);
+    expect(storedItems()[1]).not.toHaveProperty('clientConsentRef');
+  });
+
+  it.each([
+    ['too long', 'x'.repeat(501)],
+    ['not text', 42],
+  ])('refuses a %s clientConsentRef (400) and stores nothing', async (_label, ref) => {
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write'], clientConsentRef: ref });
+    expect(res.status).toBe(400);
+    expect(mockPut).not.toHaveBeenCalled();
+  });
+
+  it('accepts a clientConsentRef of exactly 500 characters', async () => {
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write'], clientConsentRef: 'r'.repeat(500) });
+    expect(res.status).toBe(201);
+  });
+
+  it.each([['knowledge:write'], ['knowledge:delete']])('refuses %s to an owner outside any org (400) and stores nothing', async (scope) => {
+    mockGetUserById.mockResolvedValue({ userId: 'owner-1' });
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: [scope, 'tools:read'] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/organization/);
+    expect(mockPut).not.toHaveBeenCalled();
+  });
+
+  it('a non-knowledge key is still minted outside an org (no orgId), and carries orgId inside one', async () => {
+    mockGetUserById.mockResolvedValueOnce({ userId: 'owner-1' });
+    const loner = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k' });
+    expect(loner.status).toBe(201);
+    expect(storedItems()[0]).toMatchObject({ approvedBy: 'owner-1', scopes: ['tools:read', 'tools:execute'] });
+    expect(storedItems()[0]).not.toHaveProperty('orgId');
+    const member = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['tools:read'] });
+    expect(member.status).toBe(201);
+    expect(storedItems()[1]).toMatchObject({ orgId: 'org-1', approvedBy: 'owner-1' });
+  });
+
+  it('fails closed (500, nothing stored) when the owner cannot be read', async () => {
+    mockGetUserById.mockRejectedValue(new Error('dynamo down'));
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:write'] });
+    expect(res.status).toBe(500);
+    expect(mockPut).not.toHaveBeenCalled();
   });
 
   it('a delegated session cannot grant a knowledge scope', async () => {

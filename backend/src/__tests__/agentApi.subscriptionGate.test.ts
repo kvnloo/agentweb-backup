@@ -9,6 +9,11 @@ jest.mock('../middleware/auth', () => ({
   },
 }));
 
+// The key route reads the owner's org (ENG-3250).
+jest.mock('../services/db', () => ({
+  userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'test-user-id' }) },
+}));
+
 // Mock agentApiKeyService
 const mockGenerateKey = jest.fn();
 const mockGetKeysByUserId = jest.fn();
@@ -60,7 +65,8 @@ describe('Agent API - API Key Access (all authenticated users)', () => {
         'My Key',
         undefined,
         undefined,
-        undefined
+        undefined,
+        { approvedBy: 'test-user-id' }
       );
     });
 
