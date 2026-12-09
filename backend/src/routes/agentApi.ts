@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
 import { agentApiKeyService, type ApiKeyProvenance } from "../services/agentApiKeyService";
+import { roleOf } from "../services/orgAuthz";
 import {
   ApiKeyScopeConflictError,
   API_KEY_SCOPE_EMAIL_READ,
@@ -120,8 +121,9 @@ router.post(
       }
 
       // ENG-3250: a knowledge key records the org it was minted in and who approved it (the owner), the same fields the admin route
-      // stores. It is minted for an org member only: kbWriteGate refuses a knowledge write from a key without orgId, and refuses one once
-      // the user has left the org the key names. Any other key is created exactly as before: no user read, no provenance.
+      // stores. What it writes is read by Emma for the whole org, so only an owner of that org mints one here (an admin or member is
+      // refused; the admin route is the path for anyone else). kbWriteGate refuses a knowledge write from a key without orgId, and refuses
+      // one once the user has left the org the key names. Any other key is created exactly as before: no user read, no provenance.
       const requestedKnowledgeScope = Array.isArray(scopes)
         ? [API_KEY_SCOPE_KNOWLEDGE_WRITE, API_KEY_SCOPE_KNOWLEDGE_DELETE].find((s) => scopes.includes(s))
         : undefined;
@@ -134,12 +136,19 @@ router.post(
         ) {
           return res.status(400).json({ error: `clientConsentRef must be text of at most ${CLIENT_CONSENT_REF_MAX_CHARS} characters` });
         }
-        const { userDb } = await import("../services/db");
-        const owner = await userDb.getUserById(authReq.user.userId);
+        const { userDb, orgDb } = await import("../services/db");
+        // A consistent read: a user who was just removed from the org, or demoted, must not mint on a stale index row.
+        const owner = await userDb.getUserByIdConsistent(authReq.user.userId);
         const orgId = typeof owner?.orgId === "string" && owner.orgId ? owner.orgId : undefined;
         if (!orgId) {
           return res.status(400).json({
             error: `The '${requestedKnowledgeScope}' scope is granted only to an organization member, and this account is not in an organization.`,
+          });
+        }
+        const org = await orgDb.getOrgById(orgId, undefined, true);
+        if (!org || roleOf({ userId: authReq.user.userId, orgId, orgRole: owner?.orgRole }, org) !== "owner") {
+          return res.status(403).json({
+            error: `The '${requestedKnowledgeScope}' scope is granted only by an owner of the organization.`,
           });
         }
         const consentRef = typeof clientConsentRef === "string" && clientConsentRef.trim() ? clientConsentRef.trim() : undefined;

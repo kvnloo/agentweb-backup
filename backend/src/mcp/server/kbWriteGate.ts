@@ -13,16 +13,19 @@
  *       stamped by both the owner and the admin mint route) that its user is still in. A knowledge key without `orgId` is refused;
  *  2. one audit line per call, by any caller, allowed or refused (`mcp_kb_write`; a call refused at the MCP scope boundary is audited
  *     there, auditKbWriteBoundaryRefusal): auth method, key (api_key only), user, org (narrow keys),
- *     tool, KB, file name, request_ref when given, the sha256 and byte length of the content, the outcome. Never the content.
+ *     tool, KB, file name, request_ref when given, the sha256 and byte length of the content, the outcome (`ok`, `refused`, `failed`,
+ *     `error`, or `unconfirmed` when the write route answered but the read-back could not confirm it). Never the content.
  *
  * Which knowledge base may be written is still decided by the tool: only one whose owner is the caller's own user (apiTools.ts
  * `loadOwnKnowledgeBase`), so no caller writes another account's, or another org's, knowledge base.
  */
 import { createHash } from 'node:crypto';
 import { jsonResult } from './toolHelpers';
-import { API_KEY_SCOPE_EXECUTE, API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, effectiveApiKeyScopes } from './apiKeyScopes';
+import { API_KEY_SCOPE_EXECUTE, API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE } from './apiKeyScopes';
 
 export const KB_WRITE_REQUEST_REF_MAX_CHARS = 500;
+/** Same bound as the tools' own (apiTools.ts KB_TEXT_FILE_MAX_BYTES, 1 MiB); content over it is measured, not hashed. */
+export const AUDIT_HASH_MAX_BYTES = 1024 * 1024;
 
 export type KbWriteTool = 'create_knowledge_base_file' | 'update_knowledge_base_file_content' | 'delete_knowledge_base_file';
 
@@ -96,9 +99,19 @@ function auditTarget(tool: KbWriteTool, args: any): Record<string, unknown> {
     ...(tool === 'create_knowledge_base_file' && !kbId ? { kbName: text(args?.kb_name) } : {}),
     ...(text(args?.file_key) ? { fileKey: text(args?.file_key) } : {}),
     requestRef: typeof args?.request_ref === 'string' ? args.request_ref.slice(0, KB_WRITE_REQUEST_REF_MAX_CHARS) : undefined,
-    contentSha256: content !== undefined ? createHash('sha256').update(content, 'utf8').digest('hex') : undefined,
-    contentBytes: content !== undefined ? Buffer.byteLength(content, 'utf8') : undefined,
+    ...contentDigest(content),
   };
+}
+
+/**
+ * The content's sha256 and byte length. Content over AUDIT_HASH_MAX_BYTES (the tools refuse it anyway) is not hashed: its size is
+ * measured first, so an oversized argument costs no hashing before the tool refuses it.
+ */
+function contentDigest(content: string | undefined): { contentSha256?: string; contentBytes?: number; contentTooLarge?: true } {
+  if (content === undefined) return {};
+  const contentBytes = Buffer.byteLength(content, 'utf8');
+  if (contentBytes > AUDIT_HASH_MAX_BYTES) return { contentBytes, contentTooLarge: true };
+  return { contentSha256: createHash('sha256').update(content, 'utf8').digest('hex'), contentBytes };
 }
 
 /** A tool's answer as an object, whether it returned one or wrapped it as MCP text content. */
@@ -124,6 +137,9 @@ async function runAudited(work: () => Promise<any>, audit: (fields: Record<strin
   const answer = answerOf(result);
   if (answer?.success === true) {
     audit({ outcome: 'ok', fileKey: typeof answer.file_key === 'string' ? answer.file_key : fileKey, storedKbId: answer.kb_id });
+  } else if (answer?.unverified === true) {
+    // The write route answered success, but the read-back did not show it: it may have landed. Not a clean failure.
+    audit({ outcome: 'unconfirmed', error: String(answer?.error ?? 'unknown').slice(0, 200), storedKbId: answer.kb_id });
   } else {
     audit({ outcome: 'failed', error: String(answer?.error ?? 'unknown').slice(0, 200) });
   }
@@ -150,8 +166,10 @@ export async function runGatedKbWrite(
   const target = auditTarget(tool, args);
   const base: Record<string, unknown> = { event: 'mcp_kb_write', tool, authMethod, ...(keyId && { keyId }), userId, ...target };
 
-  // Only an outside aw_ key without tools:execute is gated here. A key whose scopes were never set holds the defaults (tools:execute).
-  const scopes = authMethod === 'api_key' ? effectiveApiKeyScopes(context?.apiKeyScopes) : [];
+  // Only an outside aw_ key without tools:execute is gated here. A key whose scopes were never set already carries the defaults
+  // (tools:execute) by the time it gets here: mcpServer.ts applies effectiveApiKeyScopes when it authenticates the key. So scopes missing
+  // here mean nothing was resolved, and fail closed, as in externalPublishGate.
+  const scopes: string[] = authMethod === 'api_key' && Array.isArray(context?.apiKeyScopes) ? context.apiKeyScopes : [];
   if (authMethod !== 'api_key' || scopes.includes(API_KEY_SCOPE_EXECUTE)) {
     return runAudited(work, (fields) => console.info(JSON.stringify({ ...base, ...fields })), target.fileKey);
   }
