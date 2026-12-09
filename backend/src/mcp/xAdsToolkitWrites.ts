@@ -430,8 +430,13 @@ export async function executeXAdsWrite(
     // Shadow mode (ENG-3265): no standing authorization is passed; classification is telemetry only.
     try {
       for (const change of xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior)) {
-        const pending = (deps.shadowClassify ?? defaultXShadowClassify)(change, classifyCampaignChange(change, null));
-        if (pending) pending.catch(() => undefined);
+        // Per-change isolation: one failing classification must not suppress telemetry for the rest.
+        try {
+          const pending = (deps.shadowClassify ?? defaultXShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
       }
     } catch {
       /* telemetry must never break a preview */
