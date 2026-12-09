@@ -50,13 +50,13 @@ const BAD_TEXT_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a
 
 /**
  * Keys that other code reads off an event, or that the route sets itself. Compared case-insensitively.
- * `smartleadEventKey`, `source`, `campaignId`, `invitationId`, `accountId`, `linkedin`: provider events (a forged one would make the
+ * `smartleadEventKey`, `lemlistEventKey`, `source`, `campaignId`, `invitationId`, `accountId`, `linkedin`: provider events (a forged one would make the
  * Smartlead poller skip a real event, or look like a LinkedIn or campaign event); `from`, `to`, `subject`, `message`, `content`, `platform`,
  * `reason`: read and rendered for every event by the portal and the summaries; `channel`, `idempotencyKey`, `eventId`, `eventType`,
  * `createdAt`: set by the server.
  */
 export const RESERVED_DATA_KEYS: ReadonlySet<string> = new Set([
-  'smartleadeventkey', 'source', 'campaignid', 'invitationid', 'accountid', 'linkedin',
+  'smartleadeventkey', 'lemlisteventkey', 'source', 'campaignid', 'invitationid', 'accountid', 'linkedin',
   'from', 'to', 'subject', 'message', 'content', 'platform', 'reason',
   'channel', 'idempotencykey', 'eventid', 'eventtype', 'createdat',
 ]);
