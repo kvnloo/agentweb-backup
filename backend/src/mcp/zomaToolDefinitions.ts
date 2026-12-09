@@ -126,7 +126,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
           ads_experience: {
             type: 'string',
             enum: ['runs_ads', 'new_to_ads', 'not_interested'],
-            description: `The user's answer to "How familiar are you with ads?": runs_ads = already runs ads or uses the ${google ? 'Meta/Google' : 'Meta'} MCP; new_to_ads = interested but never ran ads; not_interested = not interested, just a friend. Omit to only check status.`,
+            description: `The user's answer to "How familiar are you with ads?": runs_ads = already runs ads on ${google ? 'Meta or Google' : 'Meta'}; new_to_ads = interested but never ran ads; not_interested = not interested, just a friend. Omit to only check status.`,
           },
           wait: {
             type: 'boolean',
@@ -152,7 +152,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_usage',
       description:
-        "Shows this month's Zoma usage for the logged-in user: tool calls, and writes sent to Meta with their read-back result (confirmed, mismatch, unconfirmed). Call when the user asks what they have used. When billing is on, also shows the plan's included calls, calls used, overage and billing period.",
+        "Shows this month's Zoma usage for the logged-in user: tool calls, and writes sent to Meta with their read-back result (confirmed, mismatch, unconfirmed). Call when the user asks what they have used. When billing is on, also shows the plan's included calls and calls used for the billing period.",
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {
