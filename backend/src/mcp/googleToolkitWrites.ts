@@ -884,7 +884,7 @@ async function campaignTypeOf(
 ): Promise<string | undefined> {
   if (kind === 'campaign') return prior.channelType;
   let campaignRn: unknown;
-  if (kind === 'ad_group' || kind === 'asset_group') {
+  if (kind === 'ad_group' || kind === 'asset_group' || kind === 'campaign_conversion_goal') {
     campaignRn = prior.campaign;
   } else if ((kind === 'keyword' || kind === 'ad') && isCustomerResource(cid, 'ad_group', prior.adGroup)) {
     campaignRn = (await deps.read(userId, cid, 'ad_group', prior.adGroup).catch(() => null))?.campaign;
@@ -1007,6 +1007,13 @@ export async function executeGoogleToolkitWrite(
   if (op === 'CAMPAIGN_CONVERSION_GOAL UPDATE') {
     const prior = await deps.read(userId, cid, 'campaign_conversion_goal', validated.target!.resourceName);
     if (!prior || typeof prior.biddable !== 'boolean') refuseNotFound('Campaign conversion goal', validated.target!.resourceName);
+    if (youtubeRulesOn) {
+      // Which goal drives bidding is a bidding change: for a Demand Gen / Video campaign it is not made through this tool.
+      const what = `Conversion goal ${prior.category ?? ''} for campaign "${prior.name ?? prior.campaign}"`;
+      const type = await campaignTypeOf(deps, userId, cid, 'campaign_conversion_goal', prior);
+      if (!type) throw new MetaToolkitRefusal(`Could not check which kind of campaign ${what} belongs to, so nothing was sent. Try again shortly.`);
+      refuseYouTubeCampaign(type, what);
+    }
     state = { prior };
     lines.push(`Campaign "${prior.name ?? prior.campaign ?? prior.resourceName}", category ${prior.category}, origin ${prior.origin}: biddable ${prior.biddable} → ${args.biddable}.`);
     if (args.biddable === false && prior.biddable === true && isCustomerResource(cid, 'campaign_conversion_goals', prior.campaign)) {

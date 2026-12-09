@@ -20,7 +20,10 @@ export function buildYouTubeCreateOperations(plan: YouTubeCreatePlan): any[] {
       create: {
         resourceName: campaign, name: plan.name, advertisingChannelType: 'DEMAND_GEN', status: 'PAUSED', campaignBudget: budget,
         containsEuPoliticalAdvertising: plan.euPolitical ? 'CONTAINS_EU_POLITICAL_ADVERTISING' : 'DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING',
-        ...(plan.bidding === 'MAXIMIZE_CLICKS' ? { targetSpend: {} } : { maximizeConversions: plan.targetCpaMicros !== undefined ? { targetCpaMicros: plan.targetCpaMicros } : {} }),
+        // Google rejects MaximizeConversions.target_cpa_micros on Demand Gen (OPERATION_NOT_PERMITTED_FOR_CONTEXT): a target is set on Campaign.target_cpa instead.
+        // https://developers.google.com/google-ads/api/docs/campaigns/bidding/strategy-types
+        ...(plan.bidding === 'MAXIMIZE_CLICKS' ? { targetSpend: {} }
+          : plan.targetCpaMicros !== undefined ? { targetCpa: { targetCpaMicros: plan.targetCpaMicros } } : { maximizeConversions: {} }),
       },
     },
   });

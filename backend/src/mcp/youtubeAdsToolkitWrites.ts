@@ -197,7 +197,8 @@ export async function executeYouTubeAdsWrite(userId: string, rawArgs: any, curre
     if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
     throw error;
   }
-  // Anything that can start or raise spend is checked against the currency limits; a pause never needs a currency, so it always works.
+  // Anything that can start or raise spend is checked against the currency limits. A pause needs no currency, but like every Zoma write
+  // (Meta and Google pauses included) it still needs a connected account and a payment method on file: assertReady above is the shared check.
   const startsSpend = validated.kind !== 'status' || validated.status === 'ENABLED';
   let code = normalizeCurrency(currency);
   let spend: SpendLimits | undefined;
@@ -229,6 +230,31 @@ function notYouTubeOnlyReason(groups: AdGroupRow[]): string | null {
   const bad = groups.map((g) => ({ name: g.adGroup?.name, channels: summarizeChannels(g) })).filter((g) => !g.channels.youtube_only);
   if (!bad.length) return null;
   return `ad group(s) ${bad.map((g) => `"${oneLine(g.name)}" ${g.channels.mode === 'UNKNOWN' ? 'could not be read' : 'also serves beyond YouTube'}`).join(', ')}`;
+}
+
+/** Re-reads what an enable depends on. Returns why it no longer holds, or null. A read that fails counts as changed (fail closed). */
+async function enableConditionsChanged(
+  deps: YouTubeWriteDeps, userId: string, cid: string, campaignId: string,
+  before: { groups: unknown; ads: unknown; budget: unknown; budgetName: string } | undefined,
+): Promise<string | null> {
+  if (!before) return 'The state this enable was checked against is not available.';
+  try {
+    const groups = await readAllAdGroups(deps, userId, cid, campaignId);
+    const ads = await mustQuery(deps, userId, cid, youtubeQueries.ads(campaignId), 'the ads');
+    const budgetRows = await mustQuery(deps, userId, cid, youtubeWriteQueries.budget(cid, before.budgetName), 'the campaign budget');
+    const budget = budgetRows[0]?.campaignBudget;
+    if (!budget) return 'The campaign budget could not be read again just before the change.';
+    const channels = notYouTubeOnlyReason(groups);
+    if (channels) return `The campaign is no longer limited to YouTube (${channels}).`;
+    if (budget.explicitlyShared === true) return 'The campaign budget is now shared.';
+    if (Number(budget.amountMicros) !== before.budget) return 'The campaign budget changed since the preview.';
+    const sameGroups = JSON.stringify(groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status])) === JSON.stringify(before.groups);
+    const sameAds = JSON.stringify(ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status])) === JSON.stringify(before.ads);
+    return sameGroups && sameAds ? null : 'An ad group or ad changed status since the preview.';
+  } catch (error) {
+    if (error instanceof MetaToolkitRefusal) return error.message.replace(/ Nothing was sent\.$/, '');
+    return 'The campaign could not be read again just before the change.';
+  }
 }
 
 async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, common: Common) {
@@ -300,7 +326,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     'PREVIEW — nothing has changed yet.',
     `Create the YouTube campaign "${p.name}": a Demand Gen campaign limited to YouTube. The budget, campaign, ad group and video ad are all created PAUSED in one request: either everything is created or nothing is.`,
     `Budget: ${cur(p.dailyBudgetMicros)} a day, its own budget (not shared). ${DAY_NOTE}`,
-    `Bidding: ${p.bidding === 'MAXIMIZE_CLICKS' ? 'Maximize clicks' : `Maximize conversions${p.targetCpaMicros !== undefined ? ` with a target CPA of ${cur(p.targetCpaMicros)}` : ' (no target CPA)'}`}.`,
+    `Bidding: ${p.bidding === 'MAXIMIZE_CLICKS' ? 'Maximize clicks' : (p.targetCpaMicros !== undefined ? `Target CPA of ${cur(p.targetCpaMicros)} (Google aims for conversions at about that cost each)` : 'Maximize conversions (no target CPA)')}.`,
     'Channels: YouTube in-stream, in-feed and Shorts only. Discover, Gmail, Display and Maps are switched off on the ad group.',
     `Locations: ${p.locationIds.join(', ')} (Google location ids). Languages: ${p.languageIds.join(', ')} (Google language ids).`,
     audienceLines.length ? `Audience: ${audienceLines.join('; ')}.` : 'Audience: none chosen beyond location and language.',
@@ -363,7 +389,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
       }
       const results = Array.isArray(response?.mutateOperationResponses) ? response.mutateOperationResponses : [];
       const pick = (key: string): string | undefined => results.map((r: any) => r?.[key]?.resourceName).find(Boolean);
-      const ids = { campaign: pick('campaignResult'), adGroup: pick('adGroupResult'), ad: pick('adGroupAdResult') };
+      const ids = { campaign: pick('campaignResult'), adGroup: pick('adGroupResult'), ad: pick('adGroupAdResult'), audience: pick('audienceResult') };
       if (!ids.campaign) {
         const found = await deps.query(userId, cid, youtubeWriteQueries.campaignByName(p.name)).catch(() => null);
         return {
@@ -371,7 +397,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
           message: 'UNCONFIRMED: Google accepted the create request but did not return the campaign id. Do not report it as done and do not retry: list the YouTube campaigns to find it.',
         };
       }
-      const rb = await readBackCreate((gaql) => deps.query(userId, cid, gaql), cid, ids as { campaign: string; adGroup?: string; ad?: string }, p);
+      const rb = await readBackCreate((gaql) => deps.query(userId, cid, gaql), cid, ids as { campaign: string; adGroup?: string; ad?: string; audience?: string }, p);
       const base = { success: rb.verification === 'CONFIRMED', verification: rb.verification, id: ids.campaign, campaign_id: lastId(ids.campaign), ad_group: ids.adGroup ?? null, ad: ids.ad ?? null, status: rb.campaignStatus ?? null, not_read_back: rb.unverified };
       if (rb.verification === 'CONFIRMED') {
         const verified = `campaign type, budget, bidding${p.targetCpaMicros !== undefined ? ' and target CPA' : ''}, EU declaration, YouTube-only channels, `
@@ -379,7 +405,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
         return {
           ...base,
           message: `CAMPAIGN CREATE confirmed by read-back: ${ids.campaign}. Read back and matching what was approved: ${verified}`
-            + `${p.audience ? ' and that an audience is attached' : ''}. Not read back, so not confirmed: ${rb.unverified.join('; ')}. `
+            + `${rb.audienceAttached ? ' and that the audience created for it is attached' : ''}. Not read back, so not confirmed: ${rb.unverified.join('; ')}. `
             + 'Nothing is live: enable the campaign, the ad group and the ad (one preview and approval each) to start delivery.',
         };
       }
@@ -446,9 +472,10 @@ async function runBudgetUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'budget
 }
 
 /** What a confirmed ENABLE adds to its message: whether the campaign can deliver yet. */
+// Only the status of the changed object is read back. The rest of the chain is what was checked just before the change, not re-read after it.
 const liveNote = (stillPaused: boolean | undefined) => (stillPaused
   ? ' It is NOT live yet: enable the rest (the campaign, an ad group and an ad in it all need to be ENABLED) before saying it is running.'
-  : ' Campaign, ad group and ad are all enabled: it can start delivering.');
+  : ' As checked just before this change (not re-read after it), the campaign, an ad group and an ad in it are all enabled: it can start delivering.');
 
 /** One update operation. Returns a result when it did not complete (unknown outcome or rejection), otherwise null. */
 async function dispatchUpdate(deps: YouTubeWriteDeps, userId: string, cid: string, operation: any, what: string): Promise<any | null> {
@@ -478,7 +505,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
   const target = v.entity === 'CAMPAIGN' ? campaign : v.entity === 'AD_GROUP' ? row?.adGroup : row?.adGroupAd;
   if (!target || !campaign) throw new MetaToolkitRefusal(`${v.resourceName} was not found in this Google Ads account. Nothing was sent.`);
   if (campaign.advertisingChannelType === 'VIDEO') {
-    throw new MetaToolkitRefusal('This is a classic Video campaign. The Google Ads API cannot change those, so Zoma can only read and report them. Pause or change it in Google Ads. Nothing was sent.');
+    throw new MetaToolkitRefusal('This is a classic Video campaign. The Google Ads API cannot change those, so Zoma can only read and report them. Pause it with google_ads_write (CAMPAIGN UPDATE, status PAUSED) or change it in Google Ads. Nothing was sent.');
   }
   if (campaign.advertisingChannelType !== 'DEMAND_GEN') {
     throw new MetaToolkitRefusal(`This belongs to a ${campaign.advertisingChannelType ?? 'non-Demand Gen'} campaign. youtube_ads_write changes Demand Gen (YouTube) campaigns only; use google_ads_write for this one. Nothing was sent.`);
@@ -492,6 +519,8 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
   const lines: string[] = ['PREVIEW — nothing has changed yet.', `${label}: ${target.status} → ${v.status}. It belongs to the YouTube campaign "${oneLine(campaign.name)}".`];
   let state: Record<string, unknown> = { target: { status: target.status }, campaign: { status: campaign.status } };
   let delivery: { campaign_enabled: boolean; ad_groups_enabled: number; ads_enabled: number; ads_in_enabled_ad_groups: number } | undefined;
+  /** What the enable preview saw (statuses, budget); compared again right before the change is sent. */
+  let enableFacts: { groups: unknown; ads: unknown; budget: unknown; budgetName: string } | undefined;
   const campaignId = String(campaign.id);
 
   if (v.status === 'ENABLED') {
@@ -543,6 +572,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
       lines.push(measured?.ok ? 'Landing page: conversion measurement detected.' : 'Landing page: the measurement check could not run just now; it runs again before this is applied and blocks if it fails.');
     }
     state = { ...state, groups: groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status]), ads: ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status]), budget: Number(budget.amountMicros) };
+    enableFacts = { groups: state.groups, ads: state.ads, budget: state.budget, budgetName: String(campaign.campaignBudget) };
   } else {
     lines.push('Status: PAUSED — stops delivery.');
   }
@@ -561,6 +591,10 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
             { blocked: true, reason: gate.blockResult?.reason ?? 'tracking_preflight', note: 'Nothing was changed.' },
           );
         }
+        // The tracking check can take a while: read the budget, channels and statuses again immediately before sending. Google offers no
+        // write-time precondition on a status change, so this narrows the window between the checks and the change; it does not close it.
+        const changed = await enableConditionsChanged(deps, userId, cid, campaignId, enableFacts);
+        if (changed) return failed(`${changed} Nothing was changed. Run the preview again.`, { note: 'Nothing was changed.' });
       }
       const outcome = await dispatchUpdate(deps, userId, cid, operation, `${noun} status change`);
       if (outcome) return { ...outcome, id: v.resourceName };
@@ -569,7 +603,8 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
       const verification: WriteVerification = got === undefined ? 'UNCONFIRMED' : got === v.status ? 'CONFIRMED' : 'MISMATCH';
       const stillPaused = v.status === 'ENABLED' && delivery && !(delivery.campaign_enabled && delivery.ads_in_enabled_ad_groups > 0);
       return {
-        success: verification === 'CONFIRMED', verification, id: v.resourceName, status: got ?? null, ...(delivery ? { delivery } : {}),
+        success: verification === 'CONFIRMED', verification, id: v.resourceName, status: got ?? null,
+        ...(delivery ? { delivery, delivery_checked: 'just before the change; only the status of this object is read back after it' } : {}),
         message: verification === 'CONFIRMED'
           ? `${v.entity} UPDATE confirmed by read-back: ${noun} is ${got}.${v.status === 'ENABLED' ? liveNote(stillPaused) : ''}`
           : verification === 'MISMATCH' ? `Google accepted the change, but the ${noun} reads back as ${got}. Review it before doing anything else.`

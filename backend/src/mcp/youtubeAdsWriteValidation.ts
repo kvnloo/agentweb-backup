@@ -241,7 +241,10 @@ export function validateYouTubeWriteShape(args: any, currency: unknown): Validat
     `video_ids must be ${YOUTUBE_TEXT_LIMITS.videos.min}-${YOUTUBE_TEXT_LIMITS.videos.max} YouTube video ids or links.`);
   const videoIds = (args.video_ids as unknown[]).map((raw) => {
     const id = parseYouTubeVideoId(raw);
-    need(id, `"${String(raw).slice(0, VIDEO_ECHO_MAX)}" is not a YouTube video id or a youtube.com / youtu.be link.`);
+    // Only a string is echoed back: coercing any other value could throw (for example an object with a broken toString) instead of refusing.
+    need(id, typeof raw === 'string'
+      ? `"${raw.slice(0, VIDEO_ECHO_MAX)}" is not a YouTube video id or a youtube.com / youtu.be link.`
+      : 'Each video_ids entry must be a YouTube video id or a youtube.com / youtu.be link (as text).');
     return id as string;
   });
   need(new Set(videoIds).size === videoIds.length, 'video_ids contains the same video twice.');

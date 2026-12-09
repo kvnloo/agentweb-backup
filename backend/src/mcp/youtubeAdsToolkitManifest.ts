@@ -65,13 +65,13 @@ const WRITE_DESCRIPTION =
   'Create and change YouTube ads on the connected Google Ads account: Demand Gen campaigns limited to YouTube placements (in-stream, in-feed, Shorts). ' +
   'Every write is two calls: first without confirm (returns a PREVIEW and preview_token; nothing is created, and Google has already checked the request), show the preview to the user, ' +
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token (single use, 15 minutes). A write is done only when the result says verification CONFIRMED. ' +
-  'CAMPAIGN CREATE (name, amount = daily budget in major units of the account currency, bidding_strategy MAXIMIZE_CLICKS | MAXIMIZE_CONVERSIONS with optional target_cpa (conversions only with recent recorded conversions), ' +
+  'CAMPAIGN CREATE (name, amount = daily budget in major units of the account currency, bidding_strategy MAXIMIZE_CLICKS | MAXIMIZE_CONVERSIONS (needs recent recorded conversions; adding target_cpa makes it the Target CPA strategy), ' +
   'contains_eu_political_advertising true|false (ask the user; never assume), location_target_ids at least one (google_ads_read LOCATION SEARCH), language_ids at least one, final_url https, business_name <=25, ' +
   'logo_asset_resource_name (a square image from google_ads_write ASSET UPLOAD asset_type LOGO), video_ids 1-5 (YouTube video ids or links; the user must have the rights; public videos are the safe choice, unlisted ones may not serve), headlines 1-5 <=40, long_headlines 1-5 <=90, descriptions 1-5 <=90; ' +
   'optional audience: age_ranges, genders, include_unknown_demographics, user_list_resource_names, user_interest_resource_names) creates the budget, campaign, ad group and video ad in ONE request, all PAUSED. ' +
   'UPDATE status ENABLED|PAUSED on a CAMPAIGN (campaign_resource_name), AD_GROUP (ad_group_resource_name) or AD (ad_resource_name) of a Demand Gen campaign; BUDGET UPDATE (budget_resource_name, amount). ' +
   'Going live needs the campaign, an ad group and an ad all ENABLED: enable each with its own preview and approval, and never say a campaign is live until all three are. ' +
-  'Enabling is refused for a campaign not limited to YouTube and when the landing page cannot be shown to measure conversions (this cannot be overridden). Classic Video campaigns can only be read, not changed.';
+  'Enabling is refused for a campaign not limited to YouTube and when the landing page cannot be shown to measure conversions (this cannot be overridden). Classic Video campaigns can be read and paused (with google_ads_write), not otherwise changed.';
 
 const PARAMS: Record<string, any> = {
   customer_id: { type: 'string', description: 'Google Ads customer id (numeric, no dashes), from zoma_status.' },
@@ -93,7 +93,7 @@ const WRITE_PARAMS: Record<string, any> = {
   name: { type: 'string', description: 'CAMPAIGN CREATE: the campaign name (1-100 characters, unique in the account).' },
   amount: { type: 'number', description: 'CAMPAIGN CREATE and BUDGET UPDATE: the daily budget in MAJOR units of the account currency (25 = 25.00). Converted to micros; the preview echoes both.' },
   bidding_strategy: { type: 'string', enum: ['MAXIMIZE_CLICKS', 'MAXIMIZE_CONVERSIONS'], description: 'CAMPAIGN CREATE. MAXIMIZE_CONVERSIONS needs recently recorded conversions on the account.' },
-  target_cpa: { type: 'number', description: 'CAMPAIGN CREATE with MAXIMIZE_CONVERSIONS only: optional target cost per conversion in major units.' },
+  target_cpa: { type: 'number', description: 'CAMPAIGN CREATE with MAXIMIZE_CONVERSIONS only: optional target cost per conversion in major units. Setting it makes the campaign use the Target CPA strategy (Demand Gen does not accept a target on Maximize conversions).' },
   contains_eu_political_advertising: { type: 'boolean', description: 'CAMPAIGN CREATE, required: ask the user whether the campaign contains political advertising targeted at the European Union. Never assume.' },
   location_target_ids: num('CAMPAIGN CREATE: 1-50 Google location ids (google_ads_read LOCATION SEARCH). Required; there is no worldwide default.'),
   language_ids: num('CAMPAIGN CREATE: 1-10 Google language constant ids (for example 1000 is English). Required.'),

@@ -376,6 +376,8 @@ export interface YouTubeBlocker { state: YouTubeServingState; entity_id: string;
 
 const dayOf = (value: unknown): string | null => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null);
 const DIAGNOSE_CUT_NOTE = `This campaign has ${YOUTUBE_LIST_LIMIT} or more ad groups or ads, more than Zoma can read in full, so its ad group, ad and channel state is not judged. Check it in Google Ads.`;
+/** CampaignPrimaryStatus values (Google Ads API v24) under which a campaign does not serve. */
+const BLOCKING_PRIMARY_STATUSES = ['MISCONFIGURED', 'NOT_ELIGIBLE', 'PENDING', 'ENDED', 'PAUSED', 'REMOVED'];
 const APPROVED = ['APPROVED', 'APPROVED_LIMITED', 'AREA_OF_INTEREST_ONLY'];
 const REVIEWED = ['REVIEWED', 'ELIGIBLE_MAY_SERVE'];
 
@@ -397,6 +399,11 @@ export function diagnoseFromRows(input: {
   if (campaign.status !== 'ENABLED' || (start !== null && start > today) || (end !== null && end < today)) {
     block('BLOCKED_BY_CAMPAIGN', input.campaignId, `${campaign.status}; dates=${start ?? 'unknown'}..${end ?? 'indefinite'}`);
   }
+  // Google's own verdict on the campaign. ELIGIBLE, LIMITED and LEARNING still serve; these do not, whatever the other checks say.
+  if (BLOCKING_PRIMARY_STATUSES.includes(String(campaign.primaryStatus))) {
+    const why = Array.isArray(campaign.primaryStatusReasons) && campaign.primaryStatusReasons.length ? ` (${campaign.primaryStatusReasons.join(', ')})` : '';
+    block('BLOCKED_BY_CAMPAIGN', input.campaignId, `Google reports the campaign as ${campaign.primaryStatus}${why}`);
+  }
   if (budget.status !== undefined && budget.status !== 'ENABLED') block('BLOCKED_BY_BUDGET', input.campaignId, `budget ${budget.status}`);
   if (num(budget.amountMicros) === 0) block('BLOCKED_BY_BUDGET', input.campaignId, 'daily budget is 0');
 
@@ -409,19 +416,22 @@ export function diagnoseFromRows(input: {
   const ads = adRows.map((r) => shapeAd(r, assets));
   const liveGroupIds = new Set(enabledGroups.map((g) => g.id));
   const enabledAds = ads.filter((a) => a.status === 'ENABLED' && liveGroupIds.has(a.ad_group_id));
+  /** Why one ad cannot serve: its own review state, or a disapproved video on it. Empty = viable. */
+  const adIssues = (a: (typeof ads)[number]): string[] => [
+    ...(APPROVED.includes(String(a.approval_status)) && REVIEWED.includes(String(a.review_status)) ? [] : [`${a.approval_status}; ${a.review_status}`]),
+    ...a.videos.filter((v: any) => v.approval === 'DISAPPROVED').map((v: any) => `video ${v.youtube_video_id ?? v.asset} is DISAPPROVED`),
+  ];
+  const viableAds = enabledAds.filter((a) => adIssues(a).length === 0);
+  const adProblems = enabledAds.map((a) => ({ ad_id: a.id, issues: adIssues(a) })).filter((a) => a.issues.length);
   // From a cut list "no enabled ad group" or "no ad" could be false, so the ad group and ad blockers are only judged on complete lists.
   if (!cut) {
     if (!groups.length) block('BLOCKED_BY_AD_GROUP', input.campaignId, 'no ad groups');
     else if (!enabledGroups.length) for (const g of groups) block('BLOCKED_BY_AD_GROUP', g.id, String(g.status));
     if (!ads.length) block('BLOCKED_BY_AD', input.campaignId, 'no ads');
     else if (!enabledAds.length && enabledGroups.length) for (const a of ads) block('BLOCKED_BY_AD', a.id, String(a.status));
-    else if (enabledAds.length && !enabledAds.some((a) => APPROVED.includes(String(a.approval_status)) && REVIEWED.includes(String(a.review_status)))) {
-      for (const a of enabledAds) block('BLOCKED_BY_POLICY', a.id, `${a.approval_status}; ${a.review_status}`);
-    }
-    for (const a of enabledAds) {
-      for (const v of a.videos) {
-        if (v.approval === 'DISAPPROVED') block('BLOCKED_BY_POLICY', v.youtube_video_id ?? v.asset, `video ${v.youtube_video_id ?? v.asset} is DISAPPROVED`);
-      }
+    else if (enabledAds.length && !viableAds.length) {
+      // Approval belongs to each ad: the campaign is blocked by policy only when no enabled ad can serve.
+      for (const a of enabledAds) block('BLOCKED_BY_POLICY', a.id, adIssues(a).join('; '));
     }
   }
 
@@ -434,6 +444,9 @@ export function diagnoseFromRows(input: {
   const notes: string[] = [cut ? DIAGNOSE_CUT_NOTE : LABEL_NOTE[label]];
   if (campaign.primaryStatus && campaign.primaryStatus !== 'ELIGIBLE') {
     notes.push(`Google's own status for the campaign: ${campaign.primaryStatus}${(campaign.primaryStatusReasons ?? []).length ? ` (${campaign.primaryStatusReasons.join(', ')})` : ''}.`);
+  }
+  if (adProblems.length && viableAds.length) {
+    notes.push(`${adProblems.length} enabled ad(s) cannot serve (${adProblems.map((a) => `${a.ad_id}: ${a.issues.join('; ')}`).join(' | ')}), but ${viableAds.length} can, so the campaign is not blocked.`);
   }
   if (state === 'READY') notes.push('Nothing blocks delivery, but there are no impressions or spend yet today; new campaigns can take time to start.');
 
@@ -448,6 +461,7 @@ export function diagnoseFromRows(input: {
     ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${DIAGNOSE_CUT_NOTE}` } : {}),
     ...(cut ? { truncated: true } : {}),
     blockers,
+    ...(adProblems.length ? { ad_issues: adProblems } : {}),
     notes,
     channels: label,
     ad_groups: groups,

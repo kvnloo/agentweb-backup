@@ -82,7 +82,11 @@ export async function handleYouTubeAdsToolkitCall(
         result.metering = 'failed: this write executed but was not recorded in usage';
       });
     }
-    await deps.meter(result);
+    // The same rule for the usage event: once the write reached Google, a failing meter must not turn the result into an error (a retry could duplicate it).
+    await Promise.resolve().then(() => deps.meter(result)).catch((error) => {
+      console.error('[youtube-ads-toolkit] usage metering failed:', error instanceof Error ? error.message : error);
+      result.metering = 'failed: this write executed but was not recorded in usage';
+    });
     return result;
   }
 

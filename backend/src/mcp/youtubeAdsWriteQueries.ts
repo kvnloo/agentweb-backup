@@ -13,7 +13,7 @@ export const lastId = (resourceName: string) => String(resourceName).split('/').
 
 const CAMPAIGN_FIELDS = 'campaign.resource_name, campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.campaign_budget, campaign.bidding_strategy_type, campaign.contains_eu_political_advertising';
 /** Only the create read-back asks for the target CPA, so an unsupported field cannot break status or budget changes. */
-const CREATE_READ_BACK_CAMPAIGN_FIELDS = `${CAMPAIGN_FIELDS}, campaign.maximize_conversions.target_cpa_micros`;
+const CREATE_READ_BACK_CAMPAIGN_FIELDS = `${CAMPAIGN_FIELDS}, campaign.target_cpa.target_cpa_micros`;
 const AD_TEXT_FIELDS = ['headlines', 'long_headlines', 'descriptions', 'business_name'].map((f) => `ad_group_ad.ad.demand_gen_video_responsive_ad.${f}`).join(', ');
 
 /** The enable and budget checks read every ad group of a campaign; more than this and the YouTube-only rule cannot be shown to hold, so they refuse. */
@@ -40,7 +40,8 @@ export const youtubeWriteQueries = {
   recentConversions: () => 'SELECT metrics.conversions FROM customer WHERE segments.date DURING LAST_30_DAYS',
   campaign: (c: string, name: string) => `SELECT ${CAMPAIGN_FIELDS} FROM campaign WHERE campaign.resource_name = '${checkedName(c, 'campaigns', name)}'`,
   campaignForReadBack: (c: string, name: string) => `SELECT ${CREATE_READ_BACK_CAMPAIGN_FIELDS} FROM campaign WHERE campaign.resource_name = '${checkedName(c, 'campaigns', name)}'`,
-  adTexts: (campaignId: string) => `SELECT ad_group_ad.resource_name, ${AD_TEXT_FIELDS} FROM ad_group_ad WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND ad_group_ad.status != 'REMOVED'`,
+  /** The text of ONE ad, by the resource name the create returned: never "the first ad of the campaign". */
+  adTexts: (c: string, adName: string) => `SELECT ad_group_ad.resource_name, ${AD_TEXT_FIELDS} FROM ad_group_ad WHERE ad_group_ad.resource_name = '${checkedName(c, 'adGroupAds', adName, true)}'`,
   budget: (c: string, name: string) => 'SELECT campaign_budget.resource_name, campaign_budget.name, campaign_budget.amount_micros, '
     + 'campaign_budget.explicitly_shared, campaign_budget.reference_count FROM campaign_budget '
     + `WHERE campaign_budget.resource_name = '${checkedName(c, 'campaignBudgets', name)}'`,
