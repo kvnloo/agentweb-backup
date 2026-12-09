@@ -57,6 +57,14 @@ const mockGetChatSession = jest.fn();
 // ENG-2651: /generate reads the originating session's record to decide whether to attach it.
 const mockGetChatSessionRecord = jest.fn();
 
+// The real usage admission runs; only the account's usage lookup is stubbed.
+const mockCheckTokenUsage = jest.fn(async () => ({ allowed: true, month: "2026-12" }));
+jest.mock("../services/tokenUsageService", () => ({
+  TURN_ADMISSION: { recordAdmission: true },
+  checkTokenUsage: (...args: any[]) => (mockCheckTokenUsage as any)(...args),
+  toCustomerTokenUsage: (status: any) => status,
+}));
+
 jest.mock("../services/chatbotService", () => ({
   chatbotDb: {
     getChatSession: (...args: any[]) => mockGetChatSession(...args),
@@ -3531,5 +3539,47 @@ describe("call-consent business name reaches generation (ENG-2783)", () => {
     const brand = mockGenerateLandingPage.mock.calls[0][3];
     expect(brand.registeredBusinessName).toBe(expected);
     expect("registeredBusinessName" in brand).toBe(expected !== undefined);
+  });
+});
+
+describe("an account over its usage limit", () => {
+  beforeEach(() => {
+    _resetRateLimitState();
+    mockGenerateLandingPage.mockClear();
+    mockIterateLandingPage.mockClear();
+    mockCheckTokenUsage.mockClear();
+    mockCheckTokenUsage.mockResolvedValue({ allowed: false, month: "2026-12" } as any);
+  });
+  afterAll(() => mockCheckTokenUsage.mockResolvedValue({ allowed: true, month: "2026-12" } as any));
+
+  it.each([
+    ["generate", "/api/landing-pages/v0/generate", { prompt: "a page" }],
+    ["iterate", "/api/landing-pages/v0/generated/page-1/iterate", { message: "bigger headline" }],
+    ["duplicate", "/api/landing-pages/v0/generated/page-1/duplicate", {}],
+  ])("is refused before the generator is called: %s", async (_label, url, body) => {
+    const res = await request(app).post(url).send(body);
+
+    expect(res.status).toBe(429);
+    expect(res.body.usageBlock).toBeDefined();
+    expect(mockGenerateLandingPage).not.toHaveBeenCalled();
+    expect(mockIterateLandingPage).not.toHaveBeenCalled();
+  });
+
+  it("does not use up the hourly generation slots while refused", async () => {
+    for (let i = 0; i < 12; i += 1) {
+      expect((await request(app).post("/api/landing-pages/v0/generate").send({ prompt: "a page" })).status).toBe(429);
+    }
+    mockCheckTokenUsage.mockResolvedValue({ allowed: true, month: "2026-12" } as any);
+
+    const res = await request(app).post("/api/landing-pages/v0/generate").send({});
+
+    expect(res.status).toBe(400);
+  });
+
+  it.each(["publish", "revert-publish"])("can still %s a page it already has", async (action) => {
+    const res = await request(app).post(`/api/landing-pages/v0/generated/page-1/${action}`).send({ branch: "draft/agentweb-preview" });
+
+    expect(res.status).not.toBe(429);
+    expect(mockCheckTokenUsage).not.toHaveBeenCalled();
   });
 });

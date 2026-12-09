@@ -1,5 +1,5 @@
 jest.mock('../config/jwt', () => ({ getJwtSecret: () => 'test-secret' }));
-import { runMetaExperimentWriteTool, type MetaExperimentWriteDeps, isMetaExperimentWrite } from '../mcp/metaToolkitExperimentWrites';
+import { runMetaExperimentWriteTool, type MetaExperimentWriteDeps, isMetaExperimentWrite, metaExperimentWriteToCampaignChanges } from '../mcp/metaToolkitExperimentWrites';
 import { ZOMA_META_PARITY_MATRIX } from '../mcp/zomaMetaParityMatrix';
 
 const NOW_MS = 1_800_000_000_000;
@@ -143,5 +143,36 @@ describe('ENG-2980 experiment writes', () => {
     for (const t of ['ads_experiment_check_eligibility', 'ads_experiment_abtest_create_test', 'ads_experiment_abtest_update_test', 'ads_experiment_lift_create_test']) {
       expect((ZOMA_META_PARITY_MATRIX as any[]).find((r) => r.metaTool === t)?.status).toBe('covered');
     }
+  });
+});
+
+describe('ENG-3266 experiment preview risk shadow', () => {
+  it('maps study cells and updates to risk-policy kinds', () => {
+    const create = metaExperimentWriteToCampaignChanges('u1', '123', undefined, { type: 'LIFT', cells: [{ campaign_ids: ['11', '12'] }, { campaign_ids: ['12'] }] });
+    expect(create.map((c) => [c.kind, c.objectId])).toEqual([['targeting', '123:campaign:11'], ['targeting', '123:campaign:12']]);
+    const upd = metaExperimentWriteToCampaignChanges('u1', '123', '555', { name: 'N', end_time: 5 });
+    expect(upd.map((c) => [c.kind, c.field])).toEqual([['targeting', 'schedule'], ['creative_copy_edit', 'name']]);
+  });
+
+  it('emits gated classification without changing the preview response', async () => {
+    const shadow = jest.fn();
+    const a = makeDeps(); const b = makeDeps();
+    const withShadow: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, { ...a.deps, shadowClassify: shadow });
+    const without: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, { ...b.deps, shadowClassify: () => undefined });
+    expect(withShadow).toEqual(without);
+    expect(shadow).toHaveBeenCalledTimes(2);
+    for (const [ch, c] of shadow.mock.calls) { expect(ch.kind).toBe('targeting'); expect(c.decision).not.toBe('execute'); }
+  });
+
+  it('a throwing hook never breaks the preview, and confirm does not re-run it', async () => {
+    const shadow = jest.fn(() => { throw new Error('boom'); });
+    const { deps, posts } = makeDeps();
+    const d = { ...deps, shadowClassify: shadow };
+    const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', name: 'New' }, d);
+    expect(preview.preview_token).toBeTruthy();
+    expect(shadow).toHaveBeenCalledTimes(1);
+    await runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', name: 'New', confirm: true, preview_token: preview.preview_token }, d);
+    expect(shadow).toHaveBeenCalledTimes(1);
+    expect(posts).toHaveLength(1);
   });
 });

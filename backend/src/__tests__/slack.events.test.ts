@@ -1181,6 +1181,28 @@ describe('Slack Events API', () => {
         generateSessionResponse.mockResolvedValue({ content: 'Delegated follow-up handled' });
         await request(app).post('/api/slack/events').send({ type: 'event_callback', event: { type: 'app_mention', user: 'U_ADMIN', text: '<@UEMMA123> continue', channel: 'C_ADMIN', ts: '2', thread_ts: '1' } });
         await new Promise(resolve => setTimeout(resolve, 100));
+        // The admin channel is where support works, so this turn has support access.
+        expect(generateSessionResponse).toHaveBeenCalledWith('delegated-session', 'John Doe: continue', 'customer-user', 'gpt-4o', [], undefined, undefined, true);
+      });
+
+      it("gives no support access to a message from outside the admin channel, even in a support-opened chat", async () => {
+        settingsService.getSetting.mockImplementation(async (key: string) => {
+          if (key === 'slack_thread_C_CUSTOMER_1') return { settingValue: JSON.stringify({ sessionId: 'delegated-session', userId: 'customer-user' }) };
+          if (key === 'slack_admin_channels') return { settingValue: JSON.stringify(['C_ADMIN']) };
+          return null;
+        });
+        chatbotDb.getChatSession.mockResolvedValue({
+          sessionId: 'delegated-session',
+          userId: 'customer-user',
+          llmModel: 'gpt-4o',
+          delegateInfo: { isDelegated: true, adminUserId: 'admin-user' },
+        });
+        userDb.getUserById.mockResolvedValue({ userId: 'customer-user', slackChannel: 'C_CUSTOMER' });
+        getSlackUserEmail.mockResolvedValue('customer@example.com');
+        userDb.getUserByEmail.mockResolvedValue({ userId: 'customer-user', slackChannel: 'C_CUSTOMER' });
+        generateSessionResponse.mockResolvedValue({ content: 'ok' });
+        await request(app).post('/api/slack/events').send({ type: 'event_callback', event: { type: 'app_mention', user: 'U_CUSTOMER', text: '<@UEMMA123> continue', channel: 'C_CUSTOMER', ts: '2', thread_ts: '1' } });
+        await new Promise(resolve => setTimeout(resolve, 100));
         expect(generateSessionResponse).toHaveBeenCalledWith('delegated-session', 'John Doe: continue', 'customer-user', 'gpt-4o', []);
       });
 

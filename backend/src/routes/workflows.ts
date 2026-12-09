@@ -15,6 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import yaml from 'js-yaml';
 import { taskDb } from '../services/db';
 import { Task } from '../types/task';
+import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
 
 // Initialize workflow service
 const workflowDb = new WorkflowService();
@@ -78,7 +79,7 @@ router.post('/generate', generateWorkflow as unknown as RequestHandlerAuth);
 // Workflow execution routes
 router.get('/:id/executions', getWorkflowExecutions as unknown as RequestHandlerAuth);
 router.get('/:id/executions/:executionId', getWorkflowExecutions as unknown as RequestHandlerAuth);
-router.post('/:id/run', async (req: Request, res: Response) => {
+router.post('/:id/run', requireUsageAdmission, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.user?.userId;
@@ -214,7 +215,7 @@ router.put('/:workflowId/executions/:executionId/kill', authenticateToken, async
   }
 });
 
-router.put('/:workflowId/executions/:executionId/tasks/:taskId/rerun', authenticateToken, async (req: Request, res: Response) => {
+router.put('/:workflowId/executions/:executionId/tasks/:taskId/rerun', authenticateToken, requireUsageAdmission, async (req: Request, res: Response) => {
   try {
     const { workflowId, executionId, taskId } = req.params;
     const { prompt } = req.body;

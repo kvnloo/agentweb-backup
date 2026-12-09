@@ -73,8 +73,9 @@ describe('manifest: limits, annotations, surface', () => {
 
   it('annotations are deny-by-default: the read tool is read-only, the write tool is the destructive default', () => {
     const [read, write] = annotateToolkitTools(tools) as any[];
-    expect(read.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
-    expect(write.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    // openWorldHint false: both act only on the user's own connected LinkedIn ad accounts (CLOSED_WORLD_TOOLKIT_TOOLS).
+    expect(read.annotations).toEqual({ title: 'Read LinkedIn Ads', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    expect(write.annotations).toEqual({ title: 'Change LinkedIn Ads', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
   });
 
   it('the advertised write schema has no status argument and the advertised actions match the call-time table', () => {

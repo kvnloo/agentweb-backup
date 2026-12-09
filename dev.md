@@ -1,3 +1,98 @@
+## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
+
+Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
+
+## ENG-2840: support access is per turn, not per chat (2026-12-09)
+
+A chat opened through support access (or the admin Slack channel, or a work item started by support) is also the
+customer's own chat. Support access now applies to a turn only when whoever started that turn has it: the support
+request itself, a message from the admin Slack channel, a work item started by support, and the automatic follow-ups of
+those. It is no longer read from the stored chat. Admin tools are listed only for turns with admin access.
+
+If a server-side path should act for support, pass `isDelegatedAccess` to `generateSessionResponse`. Never derive it
+from `session.delegateInfo` alone.
+
+A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
+share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
+so it checks admin access there too.
+
+Limit: only the turns that ran an admin tool are left out. A later turn in which support repeats or summarises the
+result stays readable.
+
+## ENG-3259: Direct-provider SDK import inventory + ratchet guard (2026-12-08)
+
+Added `backend/src/config/directProviderSdkInventory.ts` (12 inventoried direct LLM SDK imports with owner/review date/removal condition) and a Jest ratchet that fails on any new non-inventoried provider SDK import or a stale entry. No runtime change. Child of ENG-1452.
+
+## Zoma: the agent carries on by itself after every browser step (2026-12-08)
+
+- **Why a blocking call:** an MCP server cannot start a model turn. The only place the agent is listening is an open tool call, so `zoma_status` with `wait=true` polls the user's setup every 3 s for up to 45 s (under client tool timeouts) and returns as soon as it changes. Prod ALB and nginx idle timeouts are 600 s.
+- **setup_state and since:** every status returns `setup_state`, a 12-hex hash of what the user can finish in a browser (`setupSignature` in `mcp/zomaOnboarding.ts`). The agent passes it back as `since`, so a step finished between two calls is seen at once instead of becoming the new baseline. A wait without `since` returns the current state at once.
+- **Never mint while waiting:** polls read with `mintLinks:false`, and the plan with `getPlan(userId, {mintLink:false})`, so no Stripe Checkout session, OAuth state or funnel event is created. Only the final status read mints, as a plain call does.
+- **Plan reads:** the plan is polled only while a plan step is open, the ads question is answered, and it could be read, and only every 3rd poll (Stripe's customer search is rate-limited). A plan read that fails (`check_failed`) is "unknown", never a change; a `since` minted while the plan was unknown matches on everything else.
+- **Meta-side steps:** Custom Audience Terms and an ad-account payment method are finished on Meta's site, which Zoma's records do not show. `waiting_for=meta_custom_audience_terms|meta_payment_method` plus a numeric `account_id` reads `tos_accepted` / `funding_source` from the user's own ad account. If it is already set, the reply says Meta already shows it, not that the user just finished: a declined card still has a `funding_source`.
+- **Two "No payment method" messages:** Meta's "No Payment Method" (capitalised) is the ad account's billing; Zoma's own "No payment method on file" is the Zoma plan's card. `META_NO_PAYMENT_METHOD` in `zomaNextStep.ts` is case-sensitive to keep them apart.
+- **Metering:** an idle wait (no change) is neither billed nor counted.
+
+## Zoma: tool titles and annotations for the Claude and ChatGPT stores (2026-12-08)
+
+- **What the stores check:** OpenAI's plugin guidelines (section 6) require explicit `readOnlyHint`, `destructiveHint` and `openWorldHint` on every tool. `readOnlyHint` is false for anything that changes external state, persists an artifact (our S3 measurement report) or starts a stateful job (`call_meta_ads_insights_api` POSTs a Meta report run). `openWorldHint` may be false for a tool confined to the user's own private account; it must be true for public data, caller-supplied URLs, and writes that post to public platforms or publish content. The Meta, X and LinkedIn writes can make ads live, so they stay open world.
+- **Where it lives:** `backend/src/mcp/toolkitToolAnnotations.ts` (`READ_ONLY_TOOLKIT_TOOLS`, `CLOSED_WORLD_TOOLKIT_TOOLS`, `EXPLICIT_ANNOTATIONS`, titles). Unclassified tools default to non-read-only, destructive, open world.
+- **Hints change client behaviour:** gateways (Databricks included) use these hints to decide what needs approval. Making a tool non-read-only can make a client ask before running it, even when our own allowlist still treats it as a read.
+- **Advertised schema vs call time:** the split read and delete tools advertise only their own inputs (`ZOMA_SPLIT_ADS_TOOLS` in `metaToolkitManifest.ts`). The gateway does not check arguments against the advertised schema; only `toolAcceptsAccountId` reads it.
+- **Emma-only wording:** shared Emma descriptions mention tools and fallbacks Zoma does not have. `ZOMA_DESCRIPTION_FIXES` in `metaToolkitManifest.ts` rewrites them for Zoma only, and `zomaDirectoryListing.test.ts` checks that no description names a tool Zoma does not advertise.
+
+## ENG-2840: the usage limit now covers landing page generation and browser task starts (2026-12-08)
+
+Found by auditing what outside agents can spend. Nothing checked the monthly limit on `/api/landing-pages/v0`
+(generate, iterate, duplicate) or on starting browser work (`/api/tasks/:id/execute`, `/api/workflows/:id/run`,
+`.../rerun`), from the portal or over MCP. They now use the same admission as `/api/emma/*`
+(`requireUsageAdmission`): 429 with the usage-block copy. Publishing and reverting an existing page stay open.
+Production at the time: no account that would be refused.
+
+Blog article text booked to "system" when it came through the REST route; it now carries the customer.
+
+**Not covered.** Task revisions (`/executions/revision`) stay open: the agent engine posts there itself after a run, to
+reformat the report for email, with a token the backend cannot tell from the owner's. Gating it needs the engine to
+identify those calls first. Batch-review rejection and Slack revision requests start revisions too. Deploy can still make
+paid correction calls, but only for a draft that already exists. Scheduled runs do not pass these routes; browser tasks' image and video costs are still not recorded
+(agent engine). Knowledge base search is still not recorded (no rate in the code).
+
+## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
+
+A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.
+
+## ENG-3226: Zoma Meta catalogs on for AgentWeb admins until Meta App Review (2026-12-08)
+
+- **Why the tools were hidden:** Zoma's Meta catalog tools need `business_management` (catalogs belong to the Business portfolio; even `act_X?fields=business` fails without it: "(#100) Requires business_management permission to access the field.") and `catalog_management` for writes. On the AgentWeb Meta app (1842366079956363) both are at Standard access. Only people with a role on the app can grant them, until App Review grants Advanced access. `business_management` alone was rejected in App Review on 2025-10-17 (Developer Policy 1.6, "not needed to support its core functionality"). Apply with `catalog_management` as the main permission and `business_management` as its dependency.
+- **Who gets them now:** `backend/src/mcp/zomaCatalogAccess.ts` turns the catalog tools on for AgentWeb admins (AW-Users `isAdmin`) or for everyone when `ZOMA_META_CATALOGS=on`. Set that only after Meta grants Advanced access. Before that, also add the payment write gate (`assertZomaWriteReady`) to catalog writes; they skip it today.
+- **Scopes on connect:** only Zoma's own connect links (state carries the `zoma` claim) ask for the two scopes. The portal link never does. They are not in `flowCfg.scopes`, so declining them does not mark the connection unhealthy.
+- **Deleting a catalog on Meta:** `DELETE /{catalog_id}` is blocked by Meta while the catalog has live product sets, unless `allow_delete_catalog_with_live_product_set=true`. Error 3970 means the caller must be an admin of the catalog. Zoma sends the override only with `confirm_in_use`.
+- **Testing:** env1 runs the separate dev Meta app (1281816352875498). Calls made through it do not count toward App Review on the prod app. Record the screencast on prod.
+
+## ENG-2840: emma_edit_landing_page no longer offers plain-language revising (2026-12-08)
+
+Every revise call failed: the tool sent `instructions` where the generator's iterate route requires `message`. Sending
+`message` would not have fixed it. Iterate edits the page in the generator, not on `draft/agentweb-preview`, so the
+preview would not show the change and `publish: true` would ship whatever else the draft held.
+
+The tool now previews, publishes or reverts only. An edit is written with `list_landing_page_files`,
+`read_landing_page_file` and `update_landing_page_files`. A call that still passes `instructions` changes and publishes
+nothing, and says so. A preview answer now carries `build_status` (and `build_error`), and takes the `commit_sha` of the
+staged change so an older build is not shown as the preview.
+
+Found in review and fixed with it:
+- With `instructions` gone every publish of a page looked identical, so a second one was refused for 10 minutes. The tool
+  now counts as safe to repeat, like `publish_landing_page_changes`.
+- A key with `content:publish` and `tools:execute` is now offered the page list, file and publish tools in `tools/list`
+  (many clients can only call listed tools). A key without `tools:execute` could not call them and is no longer offered
+  the publisher.
+- A call carrying both `instructions` and `revert_last_publish` is refused rather than rolling the live page back.
+- `update_landing_page_files` could fail with "Not Found" right after a publish: the draft it had just recreated was not
+  visible to GitHub yet. That 404 is now retried, only when the branch was created by the same request.
+
+**Found, not fixed.** When publish answers `draft_behind_main`, it says to re-run the edit, but
+`update_landing_page_files` does not rebuild the draft on `main`.
+
 ## ENG-3256: classify LinkedIn "Unable to obtain activity for urn" as config (2026-12-07)
 
 All five post-#4222 `tool-failure:linkedin_manage_post:bug` samples (Dev-AW-LoopEvents, 12-03..12-07) are one daily scheduled `list_comments` on `urn:li:share:7527955882241044480`, which LinkedIn can no longer resolve. None carry the ENG-3176 "Syntax exception in path variables" signature. A deleted/inaccessible post is a missing resource, so `classifyToolFailureType` now returns `config` for it (`backend/src/utils/toolFailureType.ts`). Historical rows are not backfilled.

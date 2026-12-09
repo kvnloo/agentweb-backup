@@ -519,10 +519,14 @@ export interface ZomaPlanSummary {
   /** Early-signup free period: publishing is allowed without a plan until this date (display string). */
   free_until?: string;
   error?: string;
+  /** The plan could not be read (Stripe error): status is a placeholder, not the user's real state. */
+  check_failed?: true;
 }
 
 /** zoma_status plan section. Mints a pay link only when there is no plan that allows publishing. */
-export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaPlanSummary | undefined> {
+export async function getZomaPlanSummary(
+  userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps, opts: { mintLink?: boolean } = {},
+): Promise<ZomaPlanSummary | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
   // ENG-2781 option (a): nothing is billed during the flagged open window, so no trial checkout either.
@@ -554,7 +558,8 @@ export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps =
       summary.error = PAYMENT_PENDING_MESSAGE;
     } else if (planPaymentFailed(state)) {
       summary.error = paymentFailedMessage(cfg);
-    } else if (!summary.publish_enabled) {
+    } else if (!summary.publish_enabled && opts.mintLink !== false) {
+      // mintLink false (zoma_status wait polling) reads plan state only: no Checkout session, no funnel event.
       summary.link = await createZomaTrialCheckoutLink(userId, deps);
       void deps.recordFunnel({ userId, step: 'paywall_shown', dedupeKey: `zoma_status#${new Date(deps.now()).toISOString().slice(0, 13)}`, dimensions: { surface: 'zoma_status', planStatus: state.status } })
         .catch((e) => console.error('[zoma-billing] funnel record failed:', e));
@@ -562,7 +567,7 @@ export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps =
     return summary;
   } catch (error) {
     console.error('[zoma-billing] plan summary failed:', error instanceof Error ? error.message : error);
-    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.' };
+    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.', check_failed: true };
   }
 }
 

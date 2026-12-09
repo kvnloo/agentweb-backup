@@ -103,6 +103,15 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
             type: 'string',
             description: 'Required for wait=true: the setup_state from the zoma_status result that gave the link, so a step finished in between is not missed. Without it the call returns the current status at once.',
           },
+          waiting_for: {
+            type: 'string',
+            enum: ['meta_custom_audience_terms', 'meta_payment_method'],
+            description: "With wait=true, for a step the user finishes on Meta's side (accepting the Custom Audience Terms, adding a payment method to the ad account): also watch that on the ad account named by account_id.",
+          },
+          account_id: {
+            type: 'string',
+            description: 'With waiting_for: the Meta ad account id the step is for.',
+          },
         },
         additionalProperties: false,
       },
