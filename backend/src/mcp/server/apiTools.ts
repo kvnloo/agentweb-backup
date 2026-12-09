@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
-import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE } from './apiKeyScopes';
+import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
 import { sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
 import './adminLookupTools';
@@ -1873,10 +1873,8 @@ mcpToolRegistry.register({
 
 mcpToolRegistry.register({
   name: 'list_knowledge_bases',
-  // ENG-3250: a read only, so a tools:read key (a knowledge key that must find its kb_id) can call it. GET /api/emma/knowledge-bases
-  // (listKnowledgeBaseFiles) only reads: task/user/org rows, Drive through AgentWeb's read-only service account, ClickUp and Foreplay with
-  // stored tokens that are decrypted, never refreshed or saved; it creates no knowledge base and its token budget entry is 'exempt'.
-  readOnly: true,
+  // ENG-3250: a knowledge key finds its kb_id here.
+  narrowScope: KNOWLEDGE_API_KEY_SCOPES,
   definition: {
     name: 'list_knowledge_bases',
     description: 'List knowledge base files for the authenticated user: the platform knowledge bases (yours, those your organisation shares with you, and public ones) and your connected Google Drive folders, ClickUp docs and Foreplay boards. '

@@ -11,7 +11,8 @@
  *       (a ticket, a Slack permalink). Logged, never stored on the file;
  *     - the key as stored right now (a consistent read): still active, unexpired, still holding the scope, and minted for an org (`orgId`,
  *       stamped by both the owner and the admin mint route) that its user is still in. A knowledge key without `orgId` is refused;
- *  2. one audit line per call, by any caller, allowed or refused (`mcp_kb_write`): auth method, key (api_key only), user, org (narrow keys),
+ *  2. one audit line per call, by any caller, allowed or refused (`mcp_kb_write`; a call refused at the MCP scope boundary is audited
+ *     there, auditKbWriteBoundaryRefusal): auth method, key (api_key only), user, org (narrow keys),
  *     tool, KB, file name, request_ref when given, the sha256 and byte length of the content, the outcome. Never the content.
  *
  * Which knowledge base may be written is still decided by the tool: only one whose owner is the caller's own user (apiTools.ts
@@ -50,10 +51,27 @@ const defaultDeps: KbWriteGateDeps = {
   },
   getUserOrgId: async (userId) => {
     const { userDb } = await import('../../services/db');
-    const user = await userDb.getUserById(userId);
+    // A consistent read: a user who just left the org must not pass on a stale index row.
+    const user = await userDb.getUserByIdConsistent(userId);
     return typeof user?.orgId === 'string' && user.orgId ? user.orgId : undefined;
   },
 };
+
+/** Whether `tool` is one of the three knowledge-base write tools. */
+export function isKbWriteTool(tool: string): tool is KbWriteTool {
+  return Object.prototype.hasOwnProperty.call(KB_WRITE_TOOL_SCOPE, tool);
+}
+
+/**
+ * The audit line for a knowledge-base write the MCP boundary refused before it reached the tool (mcpServer.ts: the key holds neither
+ * tools:execute nor the tool's knowledge scope, e.g. a knowledge:write key calling delete_knowledge_base_file). Other tools: nothing.
+ */
+export function auditKbWriteBoundaryRefusal(tool: string, keyId: string | undefined, userId: string | undefined): void {
+  if (!isKbWriteTool(tool)) return;
+  console.info(JSON.stringify({
+    event: 'mcp_kb_write', tool, authMethod: 'api_key', ...(keyId && { keyId }), userId, outcome: 'refused', reason: 'scope_boundary',
+  }));
+}
 
 /** request_ref as given, or the reason it is refused. */
 export function requestRefError(raw: unknown): string | null {
