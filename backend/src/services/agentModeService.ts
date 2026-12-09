@@ -16507,6 +16507,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
+  }
+
+  /**
    * ENG-3033: create the ad creative that points at an existing Instagram post, on the caller's
    * own ad account. metaToolkitBoost proves the Instagram account, Page and post belong to the
    * account before calling. A creative cannot spend. `outcomeUnknown` marks a failure without a

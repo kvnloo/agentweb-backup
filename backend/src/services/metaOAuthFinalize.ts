@@ -183,17 +183,6 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
     let meta_page_health_error: string | undefined;
     let meta_pages_incomplete: boolean | undefined;
     if (flow === 'marketing') {
-        // TODO(2027-01-15): remove this Facebook user ID log.
-        // TEMPORARY diagnostics (remove by 2027-01-15, TeroAI Meta Page bug / PR #4320):
-        // which Facebook profile authorized this connect (best-effort, never blocks).
-        try {
-            const apiVersion = process.env.META_API_VERSION || 'v25.0';
-            const meRes = await fetch(`https://graph.facebook.com/${apiVersion}/me?fields=id&access_token=${encodeURIComponent(access_token)}`, { signal: AbortSignal.timeout(5000) });
-            const me: any = await meRes.json();
-            console.log(`[Meta Finalize] facebook_user_id=${me?.id ?? 'unknown'} for user ${userId}${me?.error ? ` (error: ${me.error.message})` : ''}`);
-        } catch (err: any) {
-            console.warn(`[Meta Finalize] Could not read Facebook user ID: ${err?.message ?? err}`);
-        }
         try {
             const health = await metaService.checkOAuthConnectionHealth(access_token, flowCfg.scopes);
             granted_scopes = health.grantedPermissions.length > 0 ? health.grantedPermissions : granted_scopes;

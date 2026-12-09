@@ -28,7 +28,7 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
   },
 }));
 
-import { sendAsSender, SenderSendError } from '../services/sendAsSender';
+import { sendAsSender, SenderSendError, SenderSendTimeoutError, MAILBOX_SEND_TIMEOUT_MS } from '../services/sendAsSender';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { CrmSender } from '../services/crmSenderTypes';
 
@@ -323,5 +323,46 @@ describe('sendAsSender — daily cap / warmup (ENG-265)', () => {
 
     // Day 1 of warmup caps at 10 (see senderUsageTracker.effectiveDailyLimit), not 200.
     expect(mockReserveSend).toHaveBeenCalledWith('u1', 's1', 10);
+  });
+});
+
+describe('sendAsSender — mailbox send timeout (ENG-3236)', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('rejects a hanging mailbox send with SenderSendTimeoutError instead of waiting forever', async () => {
+    jest.useFakeTimers();
+    mockGetEmailProvider.mockReturnValue({ sendEmail: jest.fn(() => new Promise(() => {})) });
+    const pending = sendAsSender('u1', gmailSender, { to: 'a@b.com', subject: 's', html: 'h' });
+    const assertion = expect(pending).rejects.toBeInstanceOf(SenderSendTimeoutError);
+    await jest.advanceTimersByTimeAsync(MAILBOX_SEND_TIMEOUT_MS + 1000);
+    await assertion;
+  });
+
+  it('a timeout is a SenderSendError so callers record it as an ordinary failed send', async () => {
+    jest.useFakeTimers();
+    mockGetEmailProvider.mockReturnValue({ sendEmail: jest.fn(() => new Promise(() => {})) });
+    const pending = sendAsSender('u1', outlookSender, { to: 'a@b.com', subject: 's', html: 'h' });
+    const assertion = expect(pending).rejects.toBeInstanceOf(SenderSendError);
+    await jest.advanceTimersByTimeAsync(MAILBOX_SEND_TIMEOUT_MS + 1000);
+    await assertion;
+  });
+
+  it('aborts the provider request via its AbortSignal when the send times out', async () => {
+    jest.useFakeTimers();
+    const mockSendEmail = jest.fn((_u: string, _a: string, _p: any) => new Promise(() => {}));
+    mockGetEmailProvider.mockReturnValue({ sendEmail: mockSendEmail });
+    const pending = sendAsSender('u1', gmailSender, { to: 'a@b.com', subject: 's', html: 'h' }).catch((e) => e);
+    await jest.advanceTimersByTimeAsync(1000);
+    const signal: AbortSignal = mockSendEmail.mock.calls[0][2].signal;
+    expect(signal).toBeDefined();
+    expect(signal.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(MAILBOX_SEND_TIMEOUT_MS);
+    expect(signal.aborted).toBe(true);
+    expect(await pending).toBeInstanceOf(SenderSendTimeoutError);
+  });
+
+  it('a mailbox send that resolves in time still succeeds', async () => {
+    mockGetEmailProvider.mockReturnValue({ sendEmail: jest.fn().mockResolvedValue({ messageId: 'gm-9', threadId: 't' }) });
+    await expect(sendAsSender('u1', gmailSender, { to: 'a@b.com', subject: 's', html: 'h' })).resolves.toEqual({ provider: 'gmail', messageId: 'gm-9', threadId: 't' });
   });
 });

@@ -14,6 +14,7 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
 import adminVendorRatesRoutes from "./routes/adminVendorRates";
@@ -461,6 +462,7 @@ app.use("/api/schedules", scheduleRoutes);
 app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRoutes));
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
 app.use("/api/admin", mcpUsageAdminRoutes);
