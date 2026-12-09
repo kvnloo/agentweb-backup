@@ -14,6 +14,7 @@ import {
   API_KEY_SCOPE_READ,
   API_KEY_SCOPE_SMARTLEAD_CONTROL,
   API_KEY_SCOPE_SMARTLEAD_READ,
+  API_KEY_SCOPE_LEMLIST_READ,
 } from "../mcp/server/apiKeyScopes";
 
 /** Same bound as the admin route (adminKnowledgeApiKeys.ts), which imports this module, so the value lives here. */
@@ -25,6 +26,7 @@ const GRANTABLE_API_KEY_SCOPES: readonly string[] = [
   API_KEY_SCOPE_EMAIL_READ,
   API_KEY_SCOPE_SMARTLEAD_READ,
   API_KEY_SCOPE_SMARTLEAD_CONTROL,
+  API_KEY_SCOPE_LEMLIST_READ,
   API_KEY_SCOPE_MEMORY_ORG,
   API_KEY_SCOPE_GTM_EMAIL,
   API_KEY_SCOPE_CONTENT_PUBLISH,
@@ -111,11 +113,11 @@ router.post(
             error: `The '${knowledgeScope}' scope cannot be granted from a delegated session.`,
           });
         }
-        // Same for the customer's own Smartlead account: the customer grants it, not someone acting for them.
-        const smartleadScope = [API_KEY_SCOPE_SMARTLEAD_READ, API_KEY_SCOPE_SMARTLEAD_CONTROL].find((s) => scopes.includes(s));
-        if (smartleadScope && authReq.delegateInfo?.isDelegated) {
+        // Same for the customer's own Smartlead or Lemlist account: the customer grants it, not someone acting for them.
+        const outreachScope = [API_KEY_SCOPE_SMARTLEAD_READ, API_KEY_SCOPE_SMARTLEAD_CONTROL, API_KEY_SCOPE_LEMLIST_READ].find((s) => scopes.includes(s));
+        if (outreachScope && authReq.delegateInfo?.isDelegated) {
           return res.status(403).json({
-            error: `The '${smartleadScope}' scope cannot be granted from a delegated session.`,
+            error: `The '${outreachScope}' scope cannot be granted from a delegated session.`,
           });
         }
       }
