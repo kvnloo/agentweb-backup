@@ -1,27 +1,25 @@
 /**
- * ENG-3250: the gate in front of the three knowledge-base write tools when an outside agent calls them over MCP
- * (`create_knowledge_base_file`, `update_knowledge_base_file_content`, `delete_knowledge_base_file`).
+ * ENG-3250: the gate and audit line in front of the three knowledge-base write tools (`create_knowledge_base_file`,
+ * `update_knowledge_base_file_content`, `delete_knowledge_base_file`).
  *
- * The tools are registered `requiredScope` + `apiKeyOnly` (apiTools.ts), so the HTTP layer (mcpServer.ts) and the registry already refuse
- * an OAuth or anonymous caller and a key without the scope. This gate is the part that needs the call's arguments and the stored key:
+ * Purely additive. Every caller that could call these tools before (a `tools:execute` or legacy no-scope key, an OAuth client, Emma and
+ * the portal in process) still can, with no request_ref. What is new:
  *
- *  1. the auth method and scope again, on the tool's own context (a reused session, a direct registry call);
- *  2. `request_ref`: required, non-empty text of at most KB_WRITE_REQUEST_REF_MAX_CHARS characters, naming the outside request the write
- *     answers (a ticket, a Slack permalink). It is logged, never stored on the file;
- *  3. the key as stored right now (a consistent read): still active, unexpired, still holding the scope, and minted for an org (`orgId`,
- *     stamped by both the owner and the admin mint route) that its user is still in. A knowledge key without `orgId` is refused: there is
- *     no "unknown org" path;
- *  4. one audit line per attempt, allowed or refused (`mcp_kb_write`): key, user, org, tool, KB, file name, request_ref, the sha256 and
- *     byte length of the content, the outcome. Never the content.
+ *  1. a narrow way in: an `aw_` key that holds `knowledge:write` (create, update) or `knowledge:delete` (delete) but not `tools:execute`
+ *     (registry `narrowScope`, apiKeyScopes.ts). Such a key, and only such a key, must also pass:
+ *     - `request_ref`: non-empty text of at most KB_WRITE_REQUEST_REF_MAX_CHARS characters, naming the outside request the write answers
+ *       (a ticket, a Slack permalink). Logged, never stored on the file;
+ *     - the key as stored right now (a consistent read): still active, unexpired, still holding the scope, and minted for an org (`orgId`,
+ *       stamped by both the owner and the admin mint route) that its user is still in. A knowledge key without `orgId` is refused;
+ *  2. one audit line per call, by any caller, allowed or refused (`mcp_kb_write`): auth method, key (api_key only), user, org (narrow keys),
+ *     tool, KB, file name, request_ref when given, the sha256 and byte length of the content, the outcome. Never the content.
  *
- * Which knowledge base may be written is still decided by the tool: only one whose owner is the key's own user (apiTools.ts
- * `loadOwnKnowledgeBase`), so a key never writes another account's, or another org's, knowledge base.
- *
- * In-process callers (externalMcp not true: Emma, the portal) do not pass through this gate and need no request_ref.
+ * Which knowledge base may be written is still decided by the tool: only one whose owner is the caller's own user (apiTools.ts
+ * `loadOwnKnowledgeBase`), so no caller writes another account's, or another org's, knowledge base.
  */
 import { createHash } from 'node:crypto';
 import { jsonResult } from './toolHelpers';
-import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE } from './apiKeyScopes';
+import { API_KEY_SCOPE_EXECUTE, API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, effectiveApiKeyScopes } from './apiKeyScopes';
 
 export const KB_WRITE_REQUEST_REF_MAX_CHARS = 500;
 
@@ -96,9 +94,27 @@ function answerOf(result: any): any {
   }
 }
 
+/** What actually ran (or was refused), audited whatever the outcome. */
+async function runAudited(work: () => Promise<any>, audit: (fields: Record<string, unknown>) => void, fileKey: unknown): Promise<any> {
+  let result: any;
+  try {
+    result = await work();
+  } catch (error: any) {
+    audit({ outcome: 'error', error: String(error?.message ?? error).slice(0, 200) });
+    throw error;
+  }
+  const answer = answerOf(result);
+  if (answer?.success === true) {
+    audit({ outcome: 'ok', fileKey: typeof answer.file_key === 'string' ? answer.file_key : fileKey, storedKbId: answer.kb_id });
+  } else {
+    audit({ outcome: 'failed', error: String(answer?.error ?? 'unknown').slice(0, 200) });
+  }
+  return result;
+}
+
 /**
- * Run one knowledge-base write. An in-process call runs `work` as is. An outside call is admitted (or refused with a `success: false`
- * answer and nothing written), and every outside attempt writes one audit line.
+ * Run one knowledge-base write. Every call writes one audit line. A narrow knowledge key (holds the tool's knowledge scope, not
+ * `tools:execute`) is admitted or refused with a `success: false` answer and nothing written; every other caller runs `work` as before.
  */
 export async function runGatedKbWrite(
   tool: KbWriteTool,
@@ -107,12 +123,20 @@ export async function runGatedKbWrite(
   work: () => Promise<any>,
   deps: KbWriteGateDeps = defaultDeps,
 ): Promise<any> {
-  if (context?.externalMcp !== true) return work();
-
+  const external = context?.externalMcp === true;
+  const authMethod: string = external ? (typeof context?.authMethod === 'string' ? context.authMethod : 'unknown') : 'internal';
   const userId: string | undefined = typeof context?.userId === 'string' && context.userId ? context.userId : undefined;
-  const keyId: string | undefined = typeof context?.apiKeyId === 'string' && context.apiKeyId ? context.apiKeyId : undefined;
+  const keyId: string | undefined =
+    authMethod === 'api_key' && typeof context?.apiKeyId === 'string' && context.apiKeyId ? context.apiKeyId : undefined;
   const scope = KB_WRITE_TOOL_SCOPE[tool];
   const target = auditTarget(tool, args);
+  const base: Record<string, unknown> = { event: 'mcp_kb_write', tool, authMethod, ...(keyId && { keyId }), userId, ...target };
+
+  // Only an outside aw_ key without tools:execute is gated here. A key whose scopes were never set holds the defaults (tools:execute).
+  const scopes = authMethod === 'api_key' ? effectiveApiKeyScopes(context?.apiKeyScopes) : [];
+  if (authMethod !== 'api_key' || scopes.includes(API_KEY_SCOPE_EXECUTE)) {
+    return runAudited(work, (fields) => console.info(JSON.stringify({ ...base, ...fields })), target.fileKey);
+  }
 
   let orgId: string | undefined;
   let orgLookupFailed = false;
@@ -124,20 +148,14 @@ export async function runGatedKbWrite(
       console.error(`[mcp_kb_write] could not read the org of ${userId}:`, error?.message ?? error);
     }
   }
-
-  const audit = (fields: Record<string, unknown>) =>
-    console.info(JSON.stringify({ event: 'mcp_kb_write', tool, keyId, userId, orgId, authMethod: context?.authMethod, ...target, ...fields }));
+  const audit = (fields: Record<string, unknown>) => console.info(JSON.stringify({ ...base, orgId, ...fields }));
   const refuse = (reason: string, error: string) => {
     audit({ outcome: 'refused', reason });
     return jsonResult({ success: false, refused: true, reason, error: `${tool} was not run: ${error}. Nothing was written.` });
   };
 
-  if (context?.authMethod !== 'api_key' || !keyId || !userId) {
-    return refuse('not_api_key', `writing a knowledge base from an outside agent needs an AgentWeb API key that holds the '${scope}' scope`);
-  }
-  if (!(Array.isArray(context.apiKeyScopes) && context.apiKeyScopes.includes(scope))) {
-    return refuse('scope', `this API key does not hold the '${scope}' scope`);
-  }
+  if (!keyId || !userId) return refuse('not_api_key', `this call needs an AgentWeb API key that holds the '${scope}' scope`);
+  if (!scopes.includes(scope)) return refuse('scope', `this API key does not hold the '${scope}' scope`);
   const refError = requestRefError(args?.request_ref);
   if (refError) return refuse('request_ref', refError);
 
@@ -158,18 +176,5 @@ export async function runGatedKbWrite(
   if (orgLookupFailed) return refuse('org_unverified', 'the account\'s organization could not be confirmed');
   if (stored.orgId !== orgId) return refuse('org_mismatch', 'this API key was issued for an organization the account is no longer in');
 
-  let result: any;
-  try {
-    result = await work();
-  } catch (error: any) {
-    audit({ outcome: 'error', error: String(error?.message ?? error).slice(0, 200) });
-    throw error;
-  }
-  const answer = answerOf(result);
-  if (answer?.success === true) {
-    audit({ outcome: 'ok', fileKey: typeof answer.file_key === 'string' ? answer.file_key : target.fileKey, storedKbId: answer.kb_id });
-  } else {
-    audit({ outcome: 'failed', error: String(answer?.error ?? 'unknown').slice(0, 200) });
-  }
-  return result;
+  return runAudited(work, audit, target.fileKey);
 }

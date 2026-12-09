@@ -1939,16 +1939,15 @@ mcpToolRegistry.register({
 // is no client_id/user override. Every write is read back from the task record
 // before the tool reports success.
 //
-// ENG-3250: from outside, only an aw_ key that holds knowledge:write (create,
-// update) or knowledge:delete (delete) may call them, with a request_ref, and
-// every attempt writes an audit line (kbWriteGate.ts). OAuth clients and keys
-// with only tools:execute no longer reach them. Emma and the portal call the
-// KB routes in process and are unaffected.
+// ENG-3250: callable exactly as before (tools:execute keys, OAuth, in process).
+// knowledge:write (create, update) and knowledge:delete (delete) are an extra,
+// narrow way in for a key without tools:execute; such a key must also name a
+// request_ref. Every call writes an audit line (kbWriteGate.ts).
 
 const KB_REQUEST_REF_PROPERTY = {
   type: 'string',
   maxLength: KB_WRITE_REQUEST_REF_MAX_CHARS,
-  description: `Required from an API key: the request this write answers (a ticket id or a link), at most ${KB_WRITE_REQUEST_REF_MAX_CHARS} characters. Logged with the write.`,
+  description: `The request this write answers (a ticket id or a link), at most ${KB_WRITE_REQUEST_REF_MAX_CHARS} characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete.`,
 };
 
 export const KB_TEXT_FILE_MAX_BYTES = 1024 * 1024;
@@ -2024,12 +2023,10 @@ function routeFailure(data: any) {
 
 mcpToolRegistry.register({
   name: 'create_knowledge_base_file',
-  readOnly: false,
-  requiredScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
-  apiKeyOnly: true,
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'create_knowledge_base_file',
-    description: `Create a plain-text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (${KB_MAIN_FILE}) holds the content. Returns the stored file key, size and sha256. From outside, needs an API key with the knowledge:write scope and a request_ref.`,
+    description: `Create a plain-text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (${KB_MAIN_FILE}) holds the content. Returns the stored file key, size and sha256.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -2039,7 +2036,7 @@ mcpToolRegistry.register({
         content: { type: 'string', description: 'File text' },
         request_ref: KB_REQUEST_REF_PROPERTY
       },
-      required: ['content', 'request_ref']
+      required: ['content']
     }
   },
   execute: (args: any, context: any) => runGatedKbWrite('create_knowledge_base_file', args, context, () => createKbFile(args, context)),
@@ -2086,12 +2083,10 @@ async function createKbFile(args: any, context: any) {
 
 mcpToolRegistry.register({
   name: 'update_knowledge_base_file_content',
-  readOnly: false,
-  requiredScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
-  apiKeyOnly: true,
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'update_knowledge_base_file_content',
-    description: `Replace the full content of an existing text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). Returns the stored file key, size and sha256. From outside, needs an API key with the knowledge:write scope and a request_ref.`,
+    description: `Replace the full content of an existing text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). Returns the stored file key, size and sha256.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -2100,7 +2095,7 @@ mcpToolRegistry.register({
         content: { type: 'string', description: 'New file text (replaces the old content)' },
         request_ref: KB_REQUEST_REF_PROPERTY
       },
-      required: ['kb_id', 'file_name', 'content', 'request_ref']
+      required: ['kb_id', 'file_name', 'content']
     }
   },
   execute: (args: any, context: any) => runGatedKbWrite('update_knowledge_base_file_content', args, context, () => updateKbFile(args, context)),
@@ -2126,12 +2121,10 @@ async function updateKbFile(args: any, context: any) {
 
 mcpToolRegistry.register({
   name: 'delete_knowledge_base_file',
-  readOnly: false,
-  requiredScope: API_KEY_SCOPE_KNOWLEDGE_DELETE,
-  apiKeyOnly: true,
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_DELETE,
   definition: {
     name: 'delete_knowledge_base_file',
-    description: `Delete one uploaded or attached file from one of your own knowledge bases. The main ${KB_MAIN_FILE} file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone. From outside, needs an API key with the knowledge:delete scope and a request_ref.`,
+    description: `Delete one uploaded or attached file from one of your own knowledge bases. The main ${KB_MAIN_FILE} file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -2140,7 +2133,7 @@ mcpToolRegistry.register({
         file_key: { type: 'string', description: 'Stored file key (optional; disambiguates duplicate names)' },
         request_ref: KB_REQUEST_REF_PROPERTY
       },
-      required: ['kb_id', 'file_name', 'request_ref']
+      required: ['kb_id', 'file_name']
     }
   },
   execute: (args: any, context: any) => runGatedKbWrite('delete_knowledge_base_file', args, context, () => deleteKbFile(args, context)),
