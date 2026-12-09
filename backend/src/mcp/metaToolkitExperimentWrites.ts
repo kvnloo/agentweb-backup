@@ -116,7 +116,7 @@ export interface MetaExperimentWriteDeps {
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
   /** ENG-3266: shadow-only risk telemetry on PREVIEW. Never affects the response. */
-  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
 }
 
 /**
@@ -360,7 +360,13 @@ export async function runMetaExperimentWriteTool(
     // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
     try {
       for (const change of metaExperimentWriteToCampaignChanges(userId, accountNum, studyId, spec)) {
-        (deps.shadowClassify ?? defaultMetaExperimentShadowClassify)(change, classifyCampaignChange(change, null));
+        // Per-change isolation: one failing classification must not suppress telemetry for the rest.
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaExperimentShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
       }
     } catch {
       /* telemetry must never break a preview */
