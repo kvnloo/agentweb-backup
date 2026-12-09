@@ -1871,9 +1871,47 @@ mcpToolRegistry.register({
 
 // ─── Knowledge Base ─────────────────────────────────────────────────────────
 
+/**
+ * ENG-3250: an aw_ key that reaches list_knowledge_bases without tools:execute holds only a knowledge scope (registry narrowScope). It
+ * finds the kb_id it may write, nothing more: its own user's private platform knowledge bases. Not what the org shares, public ones, or
+ * connected Google Drive, ClickUp or Foreplay sources. Scopes missing on an api_key context fail closed (narrow); a key stored without
+ * scopes already carries the defaults (tools:execute) from mcpServer.ts.
+ */
+function isNarrowKnowledgeKey(context: any): boolean {
+  if (context?.externalMcp !== true || context?.authMethod !== 'api_key') return false;
+  const scopes: unknown = context?.apiKeyScopes;
+  return !(Array.isArray(scopes) && scopes.includes('tools:execute'));
+}
+
+async function listOwnPrivateKnowledgeBases(userId: unknown) {
+  if (typeof userId !== 'string' || !userId) return { success: false, error: 'This API key is not tied to an account' };
+  const { taskDb } = await import('../../services/db');
+  const tasks = await taskDb.getTasksWithKnowledgeBase(userId);
+  const knowledgeBases = (tasks || [])
+    .filter((task: any) => (task.knowledgeBaseType || 'private') === 'private')
+    .map((task: any) => ({
+      identifier: task.taskId,
+      name: task.name,
+      type: 'private',
+      updatedAt: task.knowledgeBaseUpdatedAt || task.updatedAt || task.createdAt,
+      files: [
+        { fileName: KB_MAIN_FILE, fileSize: task.knowledgeBaseSize || 0 },
+        ...(task.knowledgeBaseFiles || []).map((f: any) => ({ fileName: f.filename, fileSize: f.size || 0 })),
+      ],
+    }));
+  return {
+    success: true,
+    scope: 'own_private',
+    message: 'This key lists only your own private knowledge bases (the ones it may write).',
+    knowledge_bases: knowledgeBases,
+    totalKnowledgeBases: knowledgeBases.length,
+    totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
+  };
+}
+
 mcpToolRegistry.register({
   name: 'list_knowledge_bases',
-  // ENG-3250: a knowledge key finds its kb_id here.
+  // ENG-3250: a knowledge key finds its kb_id here (its own private knowledge bases only, isNarrowKnowledgeKey).
   narrowScope: KNOWLEDGE_API_KEY_SCOPES,
   definition: {
     name: 'list_knowledge_bases',
@@ -1894,6 +1932,7 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    if (isNarrowKnowledgeKey(context)) return jsonResult(await listOwnPrivateKnowledgeBases(context.userId));
     const data = await mcpFetch({ method: 'GET', path: '/api/emma/knowledge-bases', context: ctx(context), queryParams: buildKbListQuery(args) });
     // No year-2500 signed file links (knowledgeBaseParams.ts): read a file with read_knowledge_base_files.
     return jsonResult(withoutSignedStorageLinks(data));
@@ -2003,7 +2042,7 @@ async function verifiedKbWrite(kbId: string, fileName: string, content: string, 
   const expected = Buffer.byteLength(content, 'utf8');
   const stored = await readBackKbFile(kbId, fileName, context);
   if (!stored || stored.size_bytes !== expected) {
-    return jsonResult({ success: false, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
+    return jsonResult({ success: false, unverified: true, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
   }
   return jsonResult({
     success: true,
@@ -2159,7 +2198,7 @@ async function deleteKbFile(args: any, context: any) {
   });
   const after = await loadOwnKnowledgeBase(task.taskId, context);
   const stillPresent = !after || (after.knowledgeBaseFiles || []).some((f: any) => f?.key === key);
-  if (stillPresent) return jsonResult({ success: false, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
+  if (stillPresent) return jsonResult({ success: false, unverified: true, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
   return jsonResult({ success: true, deleted: true, kb_id: task.taskId, file_name: fileName, file_key: key });
 }
 

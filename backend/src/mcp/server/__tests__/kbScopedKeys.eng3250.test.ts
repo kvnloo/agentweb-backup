@@ -44,7 +44,7 @@ jest.mock('../../../services/db', () => ({
   },
   taskDb: {
     getTasksWithKnowledgeBase: jest.fn(async (userId: string) => Object.values(store.tasks).filter((t: any) => t.userId === userId)),
-    getAllPublicKnowledgeBaseTasks: jest.fn(async () => []),
+    getAllPublicKnowledgeBaseTasks: jest.fn(async () => Object.values(store.tasks).filter((t: any) => t.knowledgeBaseType === 'public')),
   },
 }));
 jest.mock('../../../utils/secretsManager', () => ({ getGCSPPrivateKey: jest.fn(), getSecret: jest.fn() }));
@@ -53,7 +53,7 @@ import { createHash } from 'node:crypto';
 import { mcpToolRegistry } from '../registry';
 import '../apiTools';
 import '../workflowTools';
-import { findApiKeyOnlyToolCall, findApiKeyOnlyToolCallForNonKey, findScopeDenial } from '../apiKeyScopes';
+import { DEFAULT_API_KEY_SCOPES, effectiveApiKeyScopes, findApiKeyOnlyToolCall, findApiKeyOnlyToolCallForNonKey, findScopeDenial } from '../apiKeyScopes';
 import { AGENT_EXECUTION_TOOLS } from '../agentExecutionTools';
 import { getListedToolDefinitions } from '../toolDiscovery';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS } from '../kbWriteGate';
@@ -125,7 +125,16 @@ function fakeBackend() {
 const writes = () => mockMcpFetch.mock.calls.map(([o]) => o).filter((o: any) => o.method !== 'GET');
 let auditLines: any[];
 let rawAuditLines: string[];
+/** Everything written to any console channel during the test, as text. */
+let consoleText: string[];
 let infoSpy: jest.SpyInstance;
+const CONSOLE_CHANNELS = ['log', 'info', 'warn', 'error', 'debug'] as const;
+let channelSpies: jest.SpyInstance[];
+const asText = (v: unknown) => {
+  if (typeof v === 'string') return v;
+  if (v instanceof Error) return `${v.message}\n${v.stack ?? ''}`;
+  try { return JSON.stringify(v) ?? String(v); } catch { return String(v); }
+};
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -135,7 +144,12 @@ beforeEach(() => {
   mockGetUserByIdConsistent.mockImplementation(async (id: string) => store.users[id] ?? undefined);
   auditLines = [];
   rawAuditLines = [];
-  infoSpy = jest.spyOn(console, 'info').mockImplementation((line: any) => {
+  consoleText = [];
+  channelSpies = CONSOLE_CHANNELS.filter((c) => c !== 'info').map((c) =>
+    jest.spyOn(console, c).mockImplementation((...args: any[]) => { consoleText.push(args.map(asText).join(' ')); }));
+  infoSpy = jest.spyOn(console, 'info').mockImplementation((...args: any[]) => {
+    consoleText.push(args.map(asText).join(' '));
+    const line = args[0];
     try {
       const parsed = JSON.parse(line);
       if (parsed?.event === 'mcp_kb_write') {
@@ -145,23 +159,33 @@ beforeEach(() => {
     } catch { /* not an audit line */ }
   });
 });
-afterEach(() => infoSpy.mockRestore());
+afterEach(() => {
+  infoSpy.mockRestore();
+  for (const spy of channelSpies) spy.mockRestore();
+});
 
 const CREATE = { kb_id: 'kb-own', file_name: 'brief.md', content: '# Brief for the team, written by the outside agent', request_ref: 'https://slack.example/p123' };
 const UPDATE = { kb_id: 'kb-own', file_name: 'notes.md', content: 'new notes', request_ref: 'TICKET-7' };
 const DELETE = { kb_id: 'kb-own', file_name: 'notes.md', request_ref: 'TICKET-8' };
 
 const EXECUTE_KEY = ['tools:read', 'tools:execute'];
-/** Fails if the content (no newlines, so JSON escaping cannot hide it) appears in any audit field or raw line. */
+const SLICE = 12;
+/**
+ * Fails if any 12-character slice of the content (the whole content when shorter; no newlines or quotes, so JSON escaping cannot hide it)
+ * appears in anything written to console.log/info/warn/error/debug, the audit line included.
+ */
 function expectNoContent(content: string) {
   expect(content).not.toMatch(/[\n"\\]/);
   expect(auditLines.length).toBeGreaterThan(0);
-  for (const line of auditLines) {
-    for (const value of Object.values(line)) {
-      if (typeof value === 'string') expect(value).not.toContain(content);
+  expect(consoleText.length).toBeGreaterThan(0);
+  const slices = content.length <= SLICE
+    ? [content]
+    : Array.from({ length: content.length - SLICE + 1 }, (_v, i) => content.slice(i, i + SLICE));
+  for (const text of consoleText) {
+    for (const slice of slices) {
+      if (text.includes(slice)) throw new Error(`content slice ${JSON.stringify(slice)} was written to the console: ${text.slice(0, 300)}`);
     }
   }
-  for (const raw of rawAuditLines) expect(raw).not.toContain(content);
 }
 const NO_REF = (args: Record<string, unknown>) => { const { request_ref: _r, ...rest } = args; return rest; };
 
@@ -180,7 +204,8 @@ describe('existing callers keep the knowledge-base writes exactly as before', ()
 
   it.each([
     ['a tools:execute key', keyCtx(EXECUTE_KEY), 'api_key', 'key-1'],
-    ['a legacy key with no stored scopes', keyCtx(undefined as any, { apiKeyScopes: undefined }), 'api_key', 'key-1'],
+    // mcpServer.ts resolves a key stored without scopes to the defaults (effectiveApiKeyScopes) before any tool runs.
+    ['a legacy key with no stored scopes', keyCtx(effectiveApiKeyScopes(undefined)), 'api_key', 'key-1'],
     ['an OAuth client', OAUTH_CTX, 'oauth', undefined],
   ])('%s calls create, update and delete without request_ref, and each call is audited', async (_label, ctx, authMethod, keyId) => {
     expect(await call('create_knowledge_base_file', NO_REF(CREATE), ctx)).toMatchObject({ success: true });
@@ -298,6 +323,29 @@ describe('a narrow knowledge key (knowledge:* without tools:execute)', () => {
 
 });
 
+describe('scopes missing from an api_key context fail closed; a legacy key keeps working', () => {
+  it('the legacy default is applied upstream: a key stored without scopes resolves to tools:read + tools:execute', () => {
+    expect(effectiveApiKeyScopes(undefined)).toEqual(DEFAULT_API_KEY_SCOPES);
+    expect(DEFAULT_API_KEY_SCOPES).toContain('tools:execute');
+  });
+
+  it.each([
+    ['create_knowledge_base_file', CREATE],
+    ['update_knowledge_base_file_content', UPDATE],
+    ['delete_knowledge_base_file', DELETE],
+  ])('%s from an api_key context with no apiKeyScopes is refused, not treated as tools:execute', async (tool, args) => {
+    const res = await call(tool, args, keyCtx(undefined as any, { apiKeyScopes: undefined }));
+    expect(res).toMatchObject({ success: false, refused: true, reason: 'scope' });
+    expect(writes()).toEqual([]);
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'refused', reason: 'scope', authMethod: 'api_key' })]);
+  });
+
+  it('the same key with the defaults resolved writes as before, with no request_ref and no key re-read', async () => {
+    expect(await call('create_knowledge_base_file', NO_REF(CREATE), keyCtx(effectiveApiKeyScopes(undefined)))).toMatchObject({ success: true });
+    expect(mockGetUsableKey).not.toHaveBeenCalled();
+  });
+});
+
 describe('a key never writes another org\'s knowledge base', () => {
   it.each([
     ['create_knowledge_base_file', { ...CREATE, kb_id: 'kb-other-org' }],
@@ -384,10 +432,48 @@ describe('list_knowledge_bases: a knowledge key can find its kb_id', () => {
     expect(findScopeDenial(rpc('list_knowledge_bases'), ['tools:read', 'memory:org'], lookup)).not.toBeNull();
   });
 
-  it('run with a knowledge key it sends one GET and writes nothing', async () => {
-    mockMcpFetch.mockImplementationOnce(async () => ({ success: true, knowledge_bases: [{ identifier: 'kb-own', files: [] }] }));
-    const res = await call('list_knowledge_bases', {}, keyCtx(['knowledge:write']));
-    expect(res.knowledge_bases[0].identifier).toBe('kb-own');
+  function seedListing() {
+    store.tasks['kb-own-public'] = { taskId: 'kb-own-public', name: 'Writer public KB', userId: WRITER, knowledgeBaseType: 'public', knowledgeBaseSize: 1, knowledgeBaseFiles: [] };
+    store.tasks['kb-member'] = { taskId: 'kb-member', name: 'Shared by the org', userId: MEMBER, knowledgeBaseSize: 1, knowledgeBaseFiles: [] };
+    store.tasks['kb-public'] = { taskId: 'kb-public', name: 'Someone public', userId: OUTSIDER, knowledgeBaseType: 'public', knowledgeBaseSize: 1, knowledgeBaseFiles: [] };
+  }
+
+  it.each([
+    [['knowledge:write']], [['knowledge:delete']], [['tools:read', 'knowledge:write']],
+  ])('a %j key gets only its own private platform knowledge bases: no org-shared, public, Drive, ClickUp or Foreplay', async (scopes) => {
+    seedListing();
+    const res = await call('list_knowledge_bases', {}, keyCtx(scopes));
+    expect(res).toMatchObject({ success: true, scope: 'own_private', totalKnowledgeBases: 1 });
+    expect(res.knowledge_bases.map((k: any) => k.identifier)).toEqual(['kb-own']);
+    expect(res.knowledge_bases[0]).toMatchObject({ type: 'private', files: [{ fileName: 'knowledge-base.txt', fileSize: 5 }, { fileName: 'notes.md', fileSize: 3 }] });
+    // The full listing (which reads org-shared, public and every connected source) is never asked for.
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('kb_type cannot widen a narrow key\'s listing', async () => {
+    seedListing();
+    for (const kb_type of ['public', 'google-drive', 'clickup', 'foreplay-board']) {
+      const res = await call('list_knowledge_bases', { kb_type }, keyCtx(['knowledge:write']));
+      expect(res.knowledge_bases.map((k: any) => k.identifier)).toEqual(['kb-own']);
+    }
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('an api_key context with no resolved scopes gets the narrow listing (fails closed)', async () => {
+    seedListing();
+    const res = await call('list_knowledge_bases', {}, keyCtx(undefined as any, { apiKeyScopes: undefined }));
+    expect(res.scope).toBe('own_private');
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a tools:execute key', keyCtx(EXECUTE_KEY)],
+    ['a legacy key (defaults)', keyCtx(effectiveApiKeyScopes(undefined))],
+    ['an OAuth client', OAUTH_CTX],
+  ])('%s still gets the full listing from the route, as before', async (_label, ctx) => {
+    mockMcpFetch.mockImplementationOnce(async () => ({ success: true, knowledge_bases: [{ identifier: 'kb-member', files: [] }] }));
+    const res = await call('list_knowledge_bases', {}, ctx);
+    expect(res.knowledge_bases[0].identifier).toBe('kb-member');
     expect(mockMcpFetch.mock.calls.map(([o]) => [o.method, o.path])).toEqual([['GET', '/api/emma/knowledge-bases']]);
   });
 });
@@ -434,9 +520,73 @@ describe('audit line per attempt', () => {
     }
   });
 
-  it('a refusal is audited too', async () => {
+  it('a refusal is audited too, without the content', async () => {
     await call('create_knowledge_base_file', { ...CREATE, request_ref: undefined });
     expect(auditLines).toEqual([expect.objectContaining({ outcome: 'refused', reason: 'request_ref', keyId: 'key-1', orgId: ORG })]);
+    expect(auditLines[0]).toMatchObject({ contentSha256: sha(CREATE.content) });
+    expectNoContent(CREATE.content);
+  });
+
+  it('a write the route rejects is audited failed, without the content on any console channel', async () => {
+    mockMcpFetch.mockImplementation(async ({ method, path }: any) => {
+      if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+      if (path === '/api/emma/attach-knowledge-base-files') return { success: false, error: 'GCS write failed' };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const res = await call('create_knowledge_base_file', CREATE);
+    expect(res).toMatchObject({ success: false, error: 'GCS write failed' });
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'failed', error: 'GCS write failed' })]);
+    expectNoContent(CREATE.content);
+  });
+
+  it('a write that throws is audited error, without the content on any console channel', async () => {
+    mockMcpFetch.mockImplementation(async ({ method }: any) => {
+      if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+      throw new Error('API error (500): boom');
+    });
+    await expect(mcpToolRegistry.execute('create_knowledge_base_file', CREATE, keyCtx())).rejects.toThrow();
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'error' })]);
+    expectNoContent(CREATE.content);
+  });
+
+  it('a write that lands but is not confirmed on read-back is audited unconfirmed, not failed', async () => {
+    // The route answers success but the stored file does not show the new size.
+    mockMcpFetch.mockImplementation(async ({ method, path }: any) => {
+      if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+      if (path === '/api/emma/update-knowledge-base-file') return { success: true };
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    const res = await call('update_knowledge_base_file_content', { ...UPDATE, content: 'a longer body than before, never confirmed' });
+    expect(res).toMatchObject({ success: false, error: 'Write could not be verified on read-back' });
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'unconfirmed', error: 'Write could not be verified on read-back', storedKbId: 'kb-own' })]);
+    expectNoContent('a longer body than before, never confirmed');
+  });
+
+  it('a delete the route accepts but read-back still shows is audited unconfirmed', async () => {
+    mockMcpFetch.mockImplementation(async ({ method }: any) => {
+      if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+      return { message: 'File deleted successfully' };
+    });
+    const res = await call('delete_knowledge_base_file', DELETE);
+    expect(res).toMatchObject({ success: false, error: 'Delete could not be confirmed on read-back' });
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'unconfirmed', error: 'Delete could not be confirmed on read-back' })]);
+  });
+
+  it('content over 1 MiB is measured, not hashed, and the tool refuses it', async () => {
+    const big = 'a'.repeat(1024 * 1024 + 1);
+    const res = await call('create_knowledge_base_file', { ...CREATE, content: big });
+    expect(res.success).toBe(false);
+    expect(writes()).toEqual([]);
+    expect(auditLines).toHaveLength(1);
+    expect(auditLines[0]).toMatchObject({ contentBytes: 1024 * 1024 + 1, contentTooLarge: true });
+    expect(auditLines[0].contentSha256).toBeUndefined();
+  });
+
+  it('content of exactly 1 MiB is still hashed', async () => {
+    const max = 'b'.repeat(1024 * 1024);
+    await call('create_knowledge_base_file', { ...CREATE, content: max });
+    expect(auditLines[0]).toMatchObject({ contentSha256: sha(max), contentBytes: 1024 * 1024 });
+    expect(auditLines[0].contentTooLarge).toBeUndefined();
   });
 });
 

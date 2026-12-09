@@ -33,7 +33,8 @@ export interface AdminKnowledgeApiKeysDeps {
 
 async function defaultGetUserById(userId: string) {
   const { userDb } = await import('../services/db');
-  return userDb.getUserById(userId);
+  // A consistent read: the org stamped on the key must be the customer's org now, not a stale index row.
+  return userDb.getUserByIdConsistent(userId);
 }
 
 export function createAdminKnowledgeApiKeysRouter(deps: AdminKnowledgeApiKeysDeps = {}) {
