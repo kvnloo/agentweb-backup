@@ -7,7 +7,7 @@ const head = (s: string) => s.split('\n').slice(0, 3).join('\n');
 
 describe('agent guide title names the enabled platforms (pick-rate fix 7)', () => {
   it('Meta only when Google and X are off', () => {
-    expect(head(zomaSkillDoc(doc, false, false, false, false, false))).toMatch(/^# Zoma — Meta ads tools for your agent/);
+    expect(head(zomaSkillDoc(doc, false, false, false, false))).toMatch(/^# Zoma — Meta ads tools for your agent/);
   });
   it('Meta, Google and X when both are on, and the Search campaign walkthrough is served', () => {
     const out = zomaSkillDoc(doc, true, false, false, true);
