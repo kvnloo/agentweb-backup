@@ -1,3 +1,7 @@
+## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
+
+Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
+
 ## ENG-2840: support access is per turn, not per chat (2026-12-09)
 
 A chat opened through support access (or the admin Slack channel, or a work item started by support) is also the
