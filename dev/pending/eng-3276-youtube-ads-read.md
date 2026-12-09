@@ -1,0 +1,8 @@
+## ENG-3276: YouTube Ads read tool behind ZOMA_YOUTUBE_ADS_ENABLED (2026-12-09)
+
+- New flag `ZOMA_YOUTUBE_ADS_ENABLED`: unset (off), `read`, `true`. Needs `ZOMA_GOOGLE_ENABLED=true`. `true` adds `youtube_ads_write` (see eng-3276-youtube-ads-write.md); `read` does not list it and refuses it at call time. Off, every Zoma surface (tool list, routing, guide, instructions) is unchanged. Production is at the 4096-character environment limit (see the LinkedIn flag note); free a property before setting it there.
+- New tool `youtube_ads_read` (read-only, closed world, Databricks-allowed). Runs fixed GAQL on the user's existing Google Ads connection (API v24): `CAMPAIGN LIST` (Demand Gen and Video campaigns, labelled YOUTUBE_ONLY / MULTI_CHANNEL / CLASSIC_VIDEO / UNKNOWN from each ad group's channel controls), `AD_GROUP LIST`, `AD LIST` (review state and the YouTube videos used), `CAMPAIGN REPORT` (TrueView views, view rate, cost per view, quartiles, optional split by YouTube surface), `CAMPAIGN DIAGNOSE` (first blocker among campaign, budget, ad group, ad review, video review).
+- Metered as one tool-use event on platform `google_ads` carrying the tool name `youtube_ads_read`; a call that reports failure in-band is not metered.
+- Inputs are ids matched against digits, dates matched against a real calendar date, and values from closed lists. There is no free-form query argument.
+- The existing Search-only diagnosis in `googleAdsService.getServingChainStatus` is untouched; `youtube_ads_read DIAGNOSE` covers Demand Gen and Video campaigns.
+- Unverified: nothing here has run against a real YouTube campaign. Most field names were checked against the v24 RPC field pages and the Demand Gen guides (written for v26); the first real read is the live check.
