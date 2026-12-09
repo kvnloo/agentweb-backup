@@ -185,6 +185,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
   if (toolName === 'zoma_usage') return 'Ask about results with zoma_ads_report, e.g. spend and ROAS by campaign for the last 7 days.';
   if (toolName === 'zoma_prepare_upload') return 'Run the upload_command with the real file path, then pass file_url to the creative upload call.';
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
+  if (toolName === 'youtube_ads_read') {
+    return 'Summarize this for the user. A campaign labelled MULTI_CHANNEL or UNKNOWN is not shown to be YouTube only: say so. Offer the next useful question, such as a report split by YouTube surface or why a campaign is not delivering. Creating or changing YouTube ads is not available yet, so do not offer it.';
+  }
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return `Summarize this for the user, then offer the next useful question (e.g. "How did my Google campaigns do this month?" via call_google_ads_reporting_api mode=dashboard)${offer}`;

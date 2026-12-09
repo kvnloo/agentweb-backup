@@ -99,6 +99,8 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   // X (Twitter) Ads
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',
   x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, or promote existing posts',
+  // YouTube Ads
+  youtube_ads_read: 'asks how their YouTube ads (video, Shorts or Demand Gen campaigns) are doing, how many views they got, or why a YouTube campaign is not delivering',
   // LinkedIn Ads
   linkedin_ads_read: 'asks about their LinkedIn ad campaigns, how they are performing, or how big a LinkedIn audience would be',
   linkedin_ads_write: 'wants to create, pause or turn on LinkedIn ad campaigns or ads, or change a LinkedIn campaign budget or bid',

@@ -127,6 +127,14 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 - **Assets:** `ASSET UPLOAD` runs without a preview, because an asset can't spend until something uses it. Use `asset_type` IMAGE or LOGO with `data` set to an https image URL or the `file_url` from `zoma_prepare_upload`, TEXT with the text as `data`, or VIDEO with a YouTube video id. It returns the asset resource name.
 - **Performance Max, end to end:** (1) upload the logo (`LOGO`), the square and landscape images (`IMAGE`); (2) `BUDGET CREATE`; (3) `CAMPAIGN CREATE` with `type: PERFORMANCE_MAX`, `brand_business_name` (≤25 characters) and `brand_logo_asset_resource_name`; (4) `ASSET_GROUP CREATE` with `name`, `campaign_resource_name`, `final_url`, 3–15 `headlines` (≤30), 1–5 `long_headlines` (≤90), 2–5 `descriptions` (≤90, at least one ≤60), `square_image_assets`, `landscape_image_assets`, and optionally `logo_assets` / `video_assets`; (5) `ASSET_GROUP UPDATE status: ENABLED`, then `CAMPAIGN UPDATE status: ENABLED`, each with its own approval.
 <!-- zoma-google:end -->
+<!-- zoma-youtube:start -->
+## YouTube Ads (when enabled for the account)
+YouTube ads are Demand Gen and Video campaigns on the connected Google Ads account. `youtube_ads_read` reads them and changes nothing: `CAMPAIGN LIST`, `AD_GROUP LIST` and `AD LIST` (`campaign_id`), `CAMPAIGN REPORT` (optional `campaign_id`, `date_range` or `start_date` + `end_date`, `split_by_surface` for in-stream, in-feed and Shorts) and `CAMPAIGN DIAGNOSE` (`campaign_id`). Money is in the account currency, major units.
+- **Where it serves:** each campaign carries a `channels` label. `YOUTUBE_ONLY` means every ad group is limited to YouTube. `MULTI_CHANNEL` also serves beyond YouTube (Discover, Gmail, Display, Maps): say so and never call its spend YouTube spend. `UNKNOWN` means the setting could not be read: do not call it YouTube only. `CLASSIC_VIDEO` is a Video campaign made in Google Ads: Zoma reads and reports it but cannot change it.
+- **Reports:** TrueView views, view rate and quartile rates are Google's own figures (fractions: 0.25 = 25%); `cost_per_view` is cost divided by TrueView views. The YouTube surface split exists only for Demand Gen campaigns.
+- **Why it is not delivering:** `CAMPAIGN DIAGNOSE` names the first blocker (campaign, budget, ad group, ad, or ad and video review) or says it is ready or delivering today. If a result says it could not be verified, say that; do not guess.
+- Creating or changing YouTube ads is not available yet.
+<!-- zoma-youtube:end -->
 <!-- zoma-linkedin:start -->
 
 ## LinkedIn Ads (when enabled for the account)

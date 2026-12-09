@@ -16,7 +16,7 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -75,6 +75,12 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
     const { getGoogleToolkitManifest } = require('../mcp/googleToolkitManifest') as typeof import('../mcp/googleToolkitManifest');
     tools.push(...getGoogleToolkitManifest());
   }
+  // YouTube Ads tools only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" (and Google is on).
+  if (youtubeAdsToolkitEnabled()) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { getYouTubeAdsToolkitManifest } = require('../mcp/youtubeAdsToolkitManifest') as typeof import('../mcp/youtubeAdsToolkitManifest');
+    tools.push(...getYouTubeAdsToolkitManifest());
+  }
   // ENG-3142: X Ads tools only while ZOMA_X_ADS_ENABLED is on.
   if (xAdsToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -115,14 +121,19 @@ const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-link
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
+/** The YouTube Ads section (between zoma-youtube markers) is served only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true". */
+const YOUTUBE_DOC_SECTION = /<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g;
+const YOUTUBE_DOC_MARKERS = /<!-- zoma-youtube:(start|end) -->\n?/g;
 export function zomaSkillDoc(
   doc: string,
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
   linkedinWrites: boolean = linkedInAdsWritesEnabled(),
   x: boolean = xAdsToolkitEnabled(),
+  youtube: boolean = youtubeAdsToolkitEnabled(),
 ): string {
-  const withX = x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, '');
+  const withX = (x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, ''))
+    .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
   if (!linkedin) return withGoogle.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? withGoogle.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : withGoogle.replace(LINKEDIN_WRITES_DOC_SECTION, '');
