@@ -1,3 +1,52 @@
+## ENG-3261: MCP manage_crm_sequence accepts exit_conditions; create defaults to exit on email reply (2026-12-09)
+
+`manage_crm_sequence` create/update now take `exit_conditions` {on_email_engagement, on_linkedin_reply}. Create defaults onEmailEngagement to [replied] unless the caller sends a list (empty list = opt out). Update writes only what is sent. Reply exits still fire only for Resend sending domains (dripSequenceWorker).
+
+## ENG-3244: ads_get_user_pages falls back to Business Manager-granted Pages (2026-12-09)
+
+- `me/accounts` returns `[]` for Pages granted through Business Manager (Facebook Login for Business),
+  so the Zoma `ads_get_user_pages` tool reported no Pages for those users. When `me/accounts` is empty
+  (and not paged), it now uses `metaService.getGrantedPages`: the same strict debug_token
+  `granular_scopes` → `pages_show_list.target_ids` lookup as the connect check/sweep (PR #4320/#4321),
+  with no 50-Page cap. It reads at most `limit` Pages.
+- Fallback results carry `source: "granular_scopes"` and a note. `incomplete: true` means some granted
+  Pages could not be read, or the lookup failed outright (never reported as a confirmed zero).
+  `truncated: true` means more Pages were granted than `limit`. Page `tasks` are not readable on these Pages.
+- Page access tokens are stripped twice: in `getGrantedPages` and again in the tool.
+- `ads_get_ad_account_pages` (promote_pages) now adds a note when it returns no Pages, suggesting
+  `ads_get_user_pages`, because promote_pages can omit Business-granted Pages. Gating is unchanged.
+
+## ENG-3236: Background mailbox group email silently stalls mid-run (2026-12-09)
+
+- **Symptom:** `runMailboxGroupEmailBackground` (backend/src/routes/crm.ts) stopped mid-list twice with
+  no error. The heartbeat went stale and the lead marked attempted before its send was left unsent.
+- **Root cause (likely):** `sendAsSender` awaited the mailbox provider (`gmailService.sendEmail` /
+  `outlookService.sendEmail`) with no timeout. A Gmail or Graph request that never settles blocks the
+  loop forever. Nothing throws, so nothing is logged.
+- **Fix:**
+  - `sendAsSender` gives every mailbox send `MAILBOX_SEND_TIMEOUT_MS` (60s). An `AbortController`
+    signal is passed through `SendEmailParams.signal` to the Gmail request options and to the Graph
+    axios config. A `Promise.race` also bounds awaits that ignore the signal, such as a token refresh.
+    It rejects with `SenderSendTimeoutError`, which is a `SenderSendError`.
+  - The background loop records a timeout like any other failed send: the lead stays owed for resume
+    and the run continues.
+  - Every exit of a background run now logs
+    `[ENG-3236] background group email stopped {reason, sent, failed, timedOut, total, runId}`. The
+    reasons are `completed`, `completed_with_failures`, `daily_limit`, `cancelled`, and `error`;
+    `error` is logged and the error is rethrown.
+  - `GET /api/crm/lists/:listId/group-email/pending` adds `backgroundStatus: 'running' | 'stalled'`
+    when a run claims the record. `stalled` means the heartbeat is older than
+    `BACKGROUND_RUN_STALE_MS` (2 min). The handler also logs a warning. The response is unchanged
+    when no run owns the record.
+- **Invariant:** `MAILBOX_SEND_TIMEOUT_MS` must stay well below `BACKGROUND_RUN_STALE_MS`. Otherwise a
+  live run that is waiting on one slow send looks stalled. A test pins this.
+- **Not done:** auto-resume of stalled runs. A new send or resume already supersedes a stale run, and
+  doing it automatically would need a resumer with its own ownership semantics. The customer portal
+  does not yet show `backgroundStatus`.
+- **Ambiguity kept on purpose:** a timed-out send may still have been delivered by the provider. It is
+  treated like every other post-dispatch failure: counted as failed and kept owed for resume. Daily
+  quota is not released.
+
 ## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
 
 Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
