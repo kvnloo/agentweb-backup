@@ -1,10 +1,12 @@
 /**
  * ENG-3250: scoped knowledge-base writes for outside agents.
  *
- * Pins: the three KB write tools need an aw_ key holding knowledge:write (create, update) or knowledge:delete (delete); tools:execute and
- * OAuth do not reach them; every call names a request_ref; the stored key is re-read (revoked/expired/withdrawn scope refused, an org key
- * whose user left the org, or with no org at all, refused); a key never writes another account's (or org's) KB; every attempt writes one audit line without the
- * content; a knowledge key cannot call any agent-run tool; and a write lands where Emma reads that org's knowledge.
+ * Pins: purely additive. tools:execute (and legacy no-scope) keys, OAuth clients and in-process callers call the three KB write tools as
+ * before, request_ref optional. knowledge:write (create, update) / knowledge:delete (delete) let a key without tools:execute call the
+ * matching tools; such a narrow key must name a request_ref and its stored key is re-read (revoked/expired/withdrawn scope refused, an org
+ * key whose user left the org, or with no org at all, refused). No caller writes another account's (or org's) KB; every call, by anyone,
+ * writes one audit line without the content; a knowledge key cannot call any agent-run tool; and a write lands where Emma reads that org's
+ * knowledge.
  */
 const mockMcpFetch = jest.fn();
 jest.mock('../httpClient', () => ({
@@ -46,7 +48,7 @@ import { createHash } from 'node:crypto';
 import { mcpToolRegistry } from '../registry';
 import '../apiTools';
 import '../workflowTools';
-import { findApiKeyOnlyToolCallForNonKey, findScopeDenial } from '../apiKeyScopes';
+import { findApiKeyOnlyToolCall, findApiKeyOnlyToolCallForNonKey, findScopeDenial } from '../apiKeyScopes';
 import { AGENT_EXECUTION_TOOLS } from '../agentExecutionTools';
 import { getListedToolDefinitions } from '../toolDiscovery';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS } from '../kbWriteGate';
@@ -138,26 +140,78 @@ const CREATE = { kb_id: 'kb-own', file_name: 'brief.md', content: '# Brief\nfor 
 const UPDATE = { kb_id: 'kb-own', file_name: 'notes.md', content: 'new notes', request_ref: 'TICKET-7' };
 const DELETE = { kb_id: 'kb-own', file_name: 'notes.md', request_ref: 'TICKET-8' };
 
-describe('who may call the knowledge-base writes', () => {
+const EXECUTE_KEY = ['tools:read', 'tools:execute'];
+const NO_REF = (args: Record<string, unknown>) => { const { request_ref: _r, ...rest } = args; return rest; };
+
+describe('existing callers keep the knowledge-base writes exactly as before', () => {
+  it.each(['create_knowledge_base_file', 'update_knowledge_base_file_content', 'delete_knowledge_base_file'])(
+    '%s: a tools:execute key and a legacy no-scope key pass the MCP boundary; a tools:read-only key does not',
+    (tool) => {
+      expect(findScopeDenial(rpc(tool), EXECUTE_KEY, lookup)).toBeNull();
+      expect(findScopeDenial(rpc(tool), ['tools:execute'], lookup)).toBeNull();
+      expect(findScopeDenial(rpc(tool), ['tools:read'], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
+      // OAuth and anonymous boundary checks do not single them out.
+      expect(findApiKeyOnlyToolCallForNonKey(rpc(tool), lookup)).toBeNull();
+      expect(findApiKeyOnlyToolCall(rpc(tool), lookup)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['a tools:execute key', keyCtx(EXECUTE_KEY), 'api_key', 'key-1'],
+    ['a legacy key with no stored scopes', keyCtx(undefined as any, { apiKeyScopes: undefined }), 'api_key', 'key-1'],
+    ['an OAuth client', OAUTH_CTX, 'oauth', undefined],
+  ])('%s calls create, update and delete without request_ref, and each call is audited', async (_label, ctx, authMethod, keyId) => {
+    expect(await call('create_knowledge_base_file', NO_REF(CREATE), ctx)).toMatchObject({ success: true });
+    expect(await call('update_knowledge_base_file_content', NO_REF(UPDATE), ctx)).toMatchObject({ success: true });
+    expect(await call('delete_knowledge_base_file', NO_REF(DELETE), ctx)).toMatchObject({ success: true, deleted: true });
+    expect(mockGetUsableKey).not.toHaveBeenCalled();
+    expect(auditLines.map((l) => [l.tool, l.outcome])).toEqual([
+      ['create_knowledge_base_file', 'ok'], ['update_knowledge_base_file_content', 'ok'], ['delete_knowledge_base_file', 'ok'],
+    ]);
+    for (const line of auditLines) {
+      expect(line.authMethod).toBe(authMethod);
+      expect(line.keyId).toBe(keyId);
+      expect(line.requestRef).toBeUndefined();
+    }
+    expect(auditLines[0]).toMatchObject({ contentSha256: sha(CREATE.content), contentBytes: bytes(CREATE.content) });
+    expect(JSON.stringify(auditLines)).not.toContain(CREATE.content);
+  });
+
+  it('a request_ref from an existing caller is logged, not required to be well-formed', async () => {
+    expect(await call('create_knowledge_base_file', CREATE, OAUTH_CTX)).toMatchObject({ success: true });
+    expect(auditLines[0]).toMatchObject({ outcome: 'ok', authMethod: 'oauth', requestRef: CREATE.request_ref });
+    expect(await call('update_knowledge_base_file_content', { ...UPDATE, request_ref: '   ' }, keyCtx(EXECUTE_KEY))).toMatchObject({ success: true });
+  });
+
+  it('request_ref is in the schema but not required', () => {
+    for (const tool of ['create_knowledge_base_file', 'update_knowledge_base_file_content', 'delete_knowledge_base_file']) {
+      const schema = lookup(tool)!.definition.inputSchema;
+      expect(schema.properties.request_ref).toBeDefined();
+      expect(schema.required).not.toContain('request_ref');
+    }
+  });
+
+  it('in-process callers (Emma, the portal) need no request_ref and are not re-checked, but are audited', async () => {
+    const res = await call('create_knowledge_base_file', { kb_id: 'kb-own', file_name: 'internal.md', content: 'x' }, { userId: WRITER });
+    expect(res.success).toBe(true);
+    expect(mockGetUsableKey).not.toHaveBeenCalled();
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'ok', authMethod: 'internal', userId: WRITER })]);
+  });
+});
+
+describe('a narrow knowledge key (knowledge:* without tools:execute)', () => {
   it.each([
     ['create_knowledge_base_file', 'knowledge:write'],
     ['update_knowledge_base_file_content', 'knowledge:write'],
     ['delete_knowledge_base_file', 'knowledge:delete'],
-  ])('%s: a key without %s is refused at the MCP boundary, tools:execute included', (tool, scope) => {
-    expect(findScopeDenial(rpc(tool), ['tools:read', 'tools:execute'], lookup)).toEqual({ tool, requiredScope: scope });
+  ])('%s: a key holding only %s (or with tools:read) passes the MCP boundary', (tool, scope) => {
     expect(findScopeDenial(rpc(tool), [scope], lookup)).toBeNull();
-  });
-
-  it('a key without the scope is refused by the tool too (a reused session or direct call), and nothing is written', async () => {
-    const res = await call('create_knowledge_base_file', CREATE, keyCtx(['tools:read', 'tools:execute']));
-    expect(res).toMatchObject({ success: false, refused: true, reason: 'scope' });
-    expect(writes()).toEqual([]);
-    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'refused', reason: 'scope', tool: 'create_knowledge_base_file' })]);
+    expect(findScopeDenial(rpc(tool), ['tools:read', scope], lookup)).toBeNull();
   });
 
   it('knowledge:write alone cannot delete; knowledge:delete can', async () => {
     expect(findScopeDenial(rpc('delete_knowledge_base_file'), ['knowledge:write', 'tools:read'], lookup))
-      .toEqual({ tool: 'delete_knowledge_base_file', requiredScope: 'knowledge:delete' });
+      .toEqual({ tool: 'delete_knowledge_base_file', requiredScope: 'tools:execute' });
     const refused = await call('delete_knowledge_base_file', DELETE, keyCtx(['knowledge:write']));
     expect(refused).toMatchObject({ success: false, reason: 'scope' });
     expect(writes()).toEqual([]);
@@ -168,18 +222,10 @@ describe('who may call the knowledge-base writes', () => {
 
   it('knowledge:delete alone cannot create or update', async () => {
     for (const [tool, args] of [['create_knowledge_base_file', CREATE], ['update_knowledge_base_file_content', UPDATE]] as const) {
-      expect(findScopeDenial(rpc(tool), ['knowledge:delete'], lookup)).toEqual({ tool, requiredScope: 'knowledge:write' });
+      expect(findScopeDenial(rpc(tool), ['knowledge:delete'], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
       expect(await call(tool, args, keyCtx(['knowledge:delete']))).toMatchObject({ success: false, reason: 'scope' });
     }
     expect(writes()).toEqual([]);
-  });
-
-  it('an OAuth client is refused at the HTTP layer and by the registry, whatever it may otherwise do', async () => {
-    for (const tool of ['create_knowledge_base_file', 'update_knowledge_base_file_content', 'delete_knowledge_base_file']) {
-      expect(findApiKeyOnlyToolCallForNonKey(rpc(tool), lookup)).toEqual(expect.objectContaining({ tool }));
-      await expect(mcpToolRegistry.execute(tool, CREATE, OAUTH_CTX)).rejects.toThrow(/needs an AgentWeb API key/);
-    }
-    expect(mockMcpFetch).not.toHaveBeenCalled();
   });
 
   it('an expired or revoked key (the stored key is no longer usable) is refused', async () => {
@@ -219,12 +265,6 @@ describe('who may call the knowledge-base writes', () => {
     expect(res.success).toBe(true);
   });
 
-  it('in-process callers (Emma, the portal) are not gated and need no request_ref', async () => {
-    const res = await call('create_knowledge_base_file', { kb_id: 'kb-own', file_name: 'internal.md', content: 'x' }, { userId: WRITER });
-    expect(res.success).toBe(true);
-    expect(mockGetUsableKey).not.toHaveBeenCalled();
-    expect(auditLines).toEqual([]);
-  });
 });
 
 describe('a key never writes another org\'s knowledge base', () => {

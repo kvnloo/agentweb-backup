@@ -8,11 +8,6 @@
 const mockMcpFetch = jest.fn();
 jest.mock('../httpClient', () => ({ mcpFetch: (...args: any[]) => mockMcpFetch(...args) }));
 jest.mock('../../../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
-// ENG-3250: the gate re-reads the key and the user's org before a write (kbWriteGate.ts); a knowledge key is minted for an org.
-jest.mock('../../../services/agentApiKeyService', () => ({
-  agentApiKeyService: { getUsableKey: jest.fn(async () => ({ scopes: ['knowledge:write', 'knowledge:delete'], orgId: 'org-1' })) },
-}));
-jest.mock('../../../services/db', () => ({ userDb: { getUserById: jest.fn(async () => ({ userId: 'owner-1', orgId: 'org-1' })) } }));
 jest.mock('../../../services/funding/runFunding', () => ({
   currentRunFunding: () => ({ source: 'test' }),
   resolveRunFunding: jest.fn(),
@@ -27,13 +22,11 @@ import { findScopeDenial } from '../apiKeyScopes';
 import { classifyMcpTool } from '../toolAnnotationPolicy';
 
 const TOOLS = ['create_knowledge_base_file', 'update_knowledge_base_file_content', 'delete_knowledge_base_file'];
-const API_KEY_CTX = { userId: 'owner-1', externalMcp: true, isInternal: false, authMethod: 'api_key', apiKeyId: 'k1', apiKeyScopes: ['knowledge:write', 'knowledge:delete'] };
+const API_KEY_CTX = { userId: 'owner-1', externalMcp: true, isInternal: false, authMethod: 'api_key', apiKeyId: 'k1' };
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 
 function run(name: string, args: any, context: any = API_KEY_CTX): Promise<any> {
-  // ENG-3250: a key's write names the request it answers.
-  if (TOOLS.includes(name)) args = { request_ref: 'ENG-TEST-1', ...args };
   return mcpToolRegistry.getTool(name)!.execute(args, context).then((r: any) => JSON.parse(r.content[0].text));
 }
 
@@ -300,15 +293,19 @@ describe('scopes and annotations', () => {
   const lookup = (name: string) => mcpToolRegistry.getTool(name);
   const call = (name: string) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: {} } });
 
-  // ENG-3250: the writes need their opt-in knowledge scope; tools:execute no longer reaches them.
+  it.each(TOOLS)('%s is denied to a tools:read-only key and allowed with tools:execute', (tool) => {
+    expect(findScopeDenial(call(tool), ['tools:read'], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
+    expect(findScopeDenial(call(tool), ['tools:execute'], lookup)).toBeNull();
+  });
+
+  // ENG-3250: knowledge:write (create, update) and knowledge:delete (delete) are an extra way in for a key without tools:execute.
   it.each([
-    ['create_knowledge_base_file', 'knowledge:write'],
-    ['update_knowledge_base_file_content', 'knowledge:write'],
-    ['delete_knowledge_base_file', 'knowledge:delete'],
-  ])('%s is denied to tools:read and tools:execute keys and allowed only with %s', (tool, scope) => {
-    expect(findScopeDenial(call(tool), ['tools:read'], lookup)).toEqual({ tool, requiredScope: scope });
-    expect(findScopeDenial(call(tool), ['tools:read', 'tools:execute'], lookup)).toEqual({ tool, requiredScope: scope });
+    ['create_knowledge_base_file', 'knowledge:write', 'knowledge:delete'],
+    ['update_knowledge_base_file_content', 'knowledge:write', 'knowledge:delete'],
+    ['delete_knowledge_base_file', 'knowledge:delete', 'knowledge:write'],
+  ])('%s is also allowed to a key holding only %s, not %s', (tool, scope, other) => {
     expect(findScopeDenial(call(tool), [scope], lookup)).toBeNull();
+    expect(findScopeDenial(call(tool), ['tools:read', other], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
   });
 
   it.each(TOOLS)('%s is classified write and annotated destructive, externally discoverable', (tool) => {
