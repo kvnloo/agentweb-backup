@@ -429,6 +429,16 @@ export async function openPublicStreamFollowingRedirects(
       stream?.destroy?.();
       throw new Error(`Request failed with status code ${res.status}`);
     }
+    // We ask for identity, but a server may ignore Accept-Encoding. A compressed body would not
+    // be the file, and its length would not match what the upload declares, so refuse it.
+    const encodingHeader = res.headers?.['content-encoding'] ?? res.headers?.['Content-Encoding'];
+    if (encodingHeader !== undefined && encodingHeader !== null) {
+      const encoding = String(encodingHeader).trim().toLowerCase();
+      if (encoding !== 'identity') {
+        stream?.destroy?.();
+        throw new Error(`Refusing response with Content-Encoding "${String(encodingHeader).trim()}": the file must be served uncompressed (identity)`);
+      }
+    }
     const declared = Number(res.headers?.['content-length'] ?? res.headers?.['Content-Length']);
     if (Number.isFinite(declared) && declared > maxBytes) {
       stream?.destroy?.();
