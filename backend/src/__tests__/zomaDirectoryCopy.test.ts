@@ -234,6 +234,15 @@ describe('zoma_status plan line', () => {
     expect(line).not.toMatch(SELLING);
   });
 
+  it('a failed plan payment: the zoma_status plan line has no billing-portal link for a directory caller; unchanged for others', async () => {
+    const failed = () => billingDeps({ findCustomerId: jest.fn().mockResolvedValue('cus_1'), listSubscriptions: jest.fn().mockResolvedValue([sub({ status: 'past_due' })]) });
+    const dir = (await getZomaPlanSummary('u1', failed(), { directoryClient: 'claude' }))!;
+    expect(dir.error).toBe(DIRECTORY_PAYMENT_FAILED_MESSAGE);
+    expect(formatZomaPlanLine(dir, CFG, { directoryClient: 'claude' })).not.toMatch(/https?:\/\//);
+    const other = (await getZomaPlanSummary('u1', failed()))!;
+    expect(other.error).toContain('→ https://billing.stripe.com/p/login/test_portal');
+  });
+
   it('every other caller with no plan: unchanged trial line with the checkout link', async () => {
     const plan = (await getZomaPlanSummary('u1', billingDeps()))!;
     expect(plan.link).toBe(CHECKOUT_LINK);
