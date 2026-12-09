@@ -466,10 +466,19 @@ describe('list_knowledge_bases: a knowledge key can find its kb_id', () => {
     expect(mockMcpFetch).not.toHaveBeenCalled();
   });
 
+  it('a narrow key with no userId in its context is answered "not tied to an account", and nothing is listed', async () => {
+    seedListing();
+    const res = await call('list_knowledge_bases', {}, keyCtx(['knowledge:write'], { userId: undefined }));
+    expect(res).toEqual({ success: false, error: 'This API key is not tied to an account' });
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a tools:execute key', keyCtx(EXECUTE_KEY)],
     ['a legacy key (defaults)', keyCtx(effectiveApiKeyScopes(undefined))],
     ['an OAuth client', OAUTH_CTX],
+    // Only an outside (externalMcp) key is narrowed; an api_key context that is not external gets the full listing.
+    ['an api_key context with knowledge scopes but no externalMcp', keyCtx(['knowledge:write'], { externalMcp: undefined })],
   ])('%s still gets the full listing from the route, as before', async (_label, ctx) => {
     mockMcpFetch.mockImplementationOnce(async () => ({ success: true, knowledge_bases: [{ identifier: 'kb-member', files: [] }] }));
     const res = await call('list_knowledge_bases', {}, ctx);
@@ -570,6 +579,45 @@ describe('audit line per attempt', () => {
     const res = await call('delete_knowledge_base_file', DELETE);
     expect(res).toMatchObject({ success: false, error: 'Delete could not be confirmed on read-back' });
     expect(auditLines).toEqual([expect.objectContaining({ outcome: 'unconfirmed', error: 'Delete could not be confirmed on read-back' })]);
+  });
+
+  describe.each([
+    ['a tools:execute key', () => keyCtx(EXECUTE_KEY), 'api_key'],
+    ['an OAuth client', () => OAUTH_CTX, 'oauth'],
+    ['an in-process caller', () => ({ userId: WRITER }), 'internal'],
+  ])('ungated: %s', (_label, ctx, authMethod) => {
+    it('a write the route rejects is audited failed, without the content on any console channel', async () => {
+      mockMcpFetch.mockImplementation(async ({ method, path }: any) => {
+        if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+        if (path === '/api/emma/attach-knowledge-base-files') return { success: false, error: 'GCS write failed' };
+        throw new Error(`unexpected ${method} ${path}`);
+      });
+      expect(await call('create_knowledge_base_file', CREATE, ctx())).toMatchObject({ success: false, error: 'GCS write failed' });
+      expect(auditLines).toEqual([expect.objectContaining({ outcome: 'failed', authMethod })]);
+      expectNoContent(CREATE.content);
+    });
+
+    it('a write that throws is audited error, without the content on any console channel', async () => {
+      mockMcpFetch.mockImplementation(async ({ method }: any) => {
+        if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+        throw new Error('API error (500): boom');
+      });
+      await expect(mcpToolRegistry.execute('create_knowledge_base_file', CREATE, ctx())).rejects.toThrow();
+      expect(auditLines).toEqual([expect.objectContaining({ outcome: 'error', authMethod })]);
+      expectNoContent(CREATE.content);
+    });
+
+    it('a write not confirmed on read-back is audited unconfirmed, without the content on any console channel', async () => {
+      const content = 'a longer body than before, never confirmed';
+      mockMcpFetch.mockImplementation(async ({ method, path }: any) => {
+        if (method === 'GET') return JSON.parse(JSON.stringify(store.tasks['kb-own']));
+        if (path === '/api/emma/update-knowledge-base-file') return { success: true };
+        throw new Error(`unexpected ${method} ${path}`);
+      });
+      expect(await call('update_knowledge_base_file_content', { ...UPDATE, content }, ctx())).toMatchObject({ success: false });
+      expect(auditLines).toEqual([expect.objectContaining({ outcome: 'unconfirmed', authMethod })]);
+      expectNoContent(content);
+    });
   });
 
   it('content over 1 MiB is measured, not hashed, and the tool refuses it', async () => {
