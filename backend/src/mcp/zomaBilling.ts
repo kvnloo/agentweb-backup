@@ -214,7 +214,7 @@ export const ZOMA_SITE_URL = 'https://zomamcp.com';
 
 /** Directory callers: a write that makes ads live, refused for want of a plan. */
 export const DIRECTORY_PLAN_NEEDED_MESSAGE =
-  `This change needs an active Zoma plan on your account. Nothing was changed. Zoma plans are handled outside this chat (${ZOMA_SITE_URL}).`;
+  `This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at ${ZOMA_SITE_URL}.`;
 
 /** Directory callers: the plan's last payment failed. Same facts as paymentFailedMessage, no link. */
 export const DIRECTORY_PAYMENT_FAILED_MESSAGE =
@@ -652,7 +652,7 @@ function directoryPlanLine(plan: ZomaPlanSummary): string {
   }
   // The open tester window allows publishing with no plan.
   if (plan.publish_enabled) return '  [x] Zoma plan: not needed to make ads live right now';
-  return `  [ ] Zoma plan (needed only to make ads live): not active. Zoma plans are handled outside this chat (${ZOMA_SITE_URL}).`;
+  return `  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at ${ZOMA_SITE_URL}.`;
 }
 
 export interface ZomaBillingUsage {

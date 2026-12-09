@@ -187,7 +187,7 @@ describe('the publish paywall', () => {
     const d = billingDeps();
     const err: any = await assertZomaPublishAllowed('u1', { platform: 'meta', directoryClient }, d).catch((e) => e);
     expect(err.message).toBe(
-      'This change needs an active Zoma plan on your account. Nothing was changed. Zoma plans are handled outside this chat (https://zomamcp.com).',
+      "This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at https://zomamcp.com.",
     );
     expect(err.message).toBe(DIRECTORY_PLAN_NEEDED_MESSAGE);
     expect(err.message).not.toMatch(SELLING);
@@ -230,7 +230,7 @@ describe('zoma_status plan line', () => {
     expect(plan.link).toBeUndefined();
     expect(d.createCheckoutSession).not.toHaveBeenCalled();
     const line = formatZomaPlanLine(plan, CFG, { directoryClient: 'claude' });
-    expect(line).toBe('  [ ] Zoma plan (needed only to make ads live): not active. Zoma plans are handled outside this chat (https://zomamcp.com).');
+    expect(line).toBe("  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com.");
     expect(line).not.toMatch(SELLING);
   });
 
@@ -250,7 +250,7 @@ describe('zoma_status plan line', () => {
     ['active, cancelled', { status: 'active', publish_enabled: true, cancels_at_period_end: true, period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' } },
       '  [x] Zoma plan: active until 2026-12-01, cancelled, it will not renew', '  [x] Zoma plan: active until 2026-12-01, cancelled, it will not renew'],
     ['returning, no plan', { status: 'canceled', publish_enabled: false, returning: true, link: CHECKOUT_LINK },
-      '  [ ] Zoma plan (needed only to make ads live): not active. Zoma plans are handled outside this chat (https://zomamcp.com).',
+      "  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com.",
       `  [ ] Zoma plan (needed to make ads live): $50/month → ${CHECKOUT_LINK}`],
   ];
   it.each(states)('%s: directory wording has no price; other callers unchanged', (_name, plan, directory, others) => {
