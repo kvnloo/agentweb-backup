@@ -1,4 +1,4 @@
-import { AgentModeService } from '../services/agentModeService';
+import { ADMIN_SKILL_VIRTUAL_ID, AgentModeService } from '../services/agentModeService';
 import { normalizeSkillIdArg } from '../services/agentMode/skillIdArg';
 
 // Mock all dependencies
@@ -962,6 +962,13 @@ describe('AgentModeService - Skills', () => {
   });
 
   describe('buildSkillContext', () => {
+    it('lists admin tools only for a turn with admin access, not because the chat has the admin skill installed', () => {
+      const build = (hasAdminAccess: boolean): Set<string> =>
+        (agentModeService as any).buildSkillContext([], ['*'], [], [ADMIN_SKILL_VIRTUAL_ID], hasAdminAccess).allowedToolNames;
+      expect(build(true).has('list_all_clients')).toBe(true);
+      expect(build(false).has('list_all_clients')).toBe(false);
+    });
+
     it('should add install_skills to allowed tools by default', () => {
       const result = (agentModeService as any).buildSkillContext([], ['*'], [], []);
 

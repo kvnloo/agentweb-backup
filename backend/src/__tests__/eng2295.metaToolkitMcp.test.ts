@@ -82,7 +82,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(mockAuthenticate).not.toHaveBeenCalled();
     expect(res.headers['www-authenticate']).toBeUndefined();
     expect(res.body.result.tools).toEqual([
-      { name: 'meta_get_insights', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+      { name: 'meta_get_insights', title: 'Meta Get Insights', inputSchema: { type: 'object' }, annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
     ]);
     // The anonymous list follows the global measurement-reports flag only (no per-user lookup).
     expect(mockManifest).toHaveBeenCalledWith(undefined, { measurementReports: false });
@@ -128,7 +128,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(mockAuthenticate).toHaveBeenCalledWith('Bearer aw_x');
     // ENG-2747: an unclassified tool is advertised with the conservative (destructive) annotations.
     expect(res.body.result.tools).toEqual([
-      { name: 'meta_get_insights', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+      { name: 'meta_get_insights', title: 'Meta Get Insights', inputSchema: { type: 'object' }, annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
     ]);
   });
 

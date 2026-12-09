@@ -11,6 +11,7 @@ import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
+import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -67,11 +68,41 @@ const DIRECTORY_PLAN_NEEDED = /needs an active Zoma plan/i;
 const DIRECTORY_PLAN_NEXT =
   'This change needs an active Zoma plan, which is managed outside this chat. Do not retry it until the user says the plan is active.';
 
+/**
+ * A message that sends the user to a browser step Zoma can see finishing: a Meta / Google / LinkedIn / X
+ * connect or reconnect, or one of Zoma's own setup pages. The agent then waits in zoma_status (wait=true)
+ * instead of the user coming back to say they are done.
+ */
+const BROWSER_STEP_LINK =
+  /https:\/\/(www\.)?facebook\.com\/v[\d.]+\/dialog\/oauth|https:\/\/accounts\.google\.com\/|https:\/\/www\.linkedin\.com\/oauth\/|https:\/\/(api\.)?(x|twitter)\.com\/oauth|https:\/\/[^\s]+\/api\/(zoma|oauth)\//i;
+
+export const ZOMA_WAIT_AFTER_LINK =
+  'Before any retry: after giving the user the link, call zoma_status with wait=true. It returns as soon as they finish in the browser, so they do not need to come back and say so; retry after it returns.';
+
+/** Meta refused because the AD ACCOUNT has no payment method (Meta's billing, not the Zoma plan). */
+// Case-sensitive on Meta's own capitalisation: Zoma's write gate says "No payment method on file" (zomaOnboarding.ts),
+// which is the Zoma plan's card and must keep routing to zoma_status.
+const META_NO_PAYMENT_METHOD = /\bNo Payment Method\b(?! on file)|Billing and payment center/;
+const META_BILLING_NEXT =
+  "Tell the user Meta needs a payment method on this ad account before it can run ads (this is Meta's billing, not the Zoma plan). " +
+  'They add it at https://business.facebook.com/billing_hub/payment_settings for this ad account. Then call zoma_status with wait=true, ' +
+  'waiting_for=meta_payment_method and account_id set to this ad account: it returns when Meta has the payment method; then retry.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
+  const step = baseErrorNextStep(message, options);
+  return BROWSER_STEP_LINK.test(message) && !/wait=true/.test(step) ? `${step} ${ZOMA_WAIT_AFTER_LINK}` : step;
+}
+
+function baseErrorNextStep(message: string, options: ZomaNextStepOptions): string {
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  // A catalog tool on a connection that did not grant the catalog permissions (zomaCatalogAccess.ts): the fix is
+  // the reconnect link in the message, not zoma_status or Meta Business settings.
+  if (isMetaCatalogReconnectRefusal(message)) {
+    return 'Give the user the reconnect link from this message. Then call zoma_status with wait=true: it returns when they approve product catalog access on Meta\'s screen. Then retry once.';
+  }
   // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
   // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
   // the read-only step.
@@ -101,6 +132,7 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
   if (/preview_token|PREVIEW/i.test(message)) {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }
+  if (META_NO_PAYMENT_METHOD.test(message)) return META_BILLING_NEXT;
   if (/payment method/i.test(message)) return 'Call zoma_status to see how to add a payment method, then retry.';
   if (/read-only/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
@@ -135,9 +167,15 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (result.ads_experience === 'not_interested' || result.summary === ZOMA_NOT_INTERESTED_MESSAGE) return null;
     if (toolName === 'zoma_status') return null; // its summary/next_step is the setup order
     if (typeof result.next_step === 'string' && result.next_step) return null;
+    if (result.status === 'TERMS_NOT_ACCEPTED' && typeof result.terms_url === 'string') {
+      return "Give the user terms_url to accept Meta's Custom Audience Terms. Then call zoma_status with wait=true, waiting_for=meta_custom_audience_terms and account_id set to this ad account: it returns as soon as they accept; then repeat the same request.";
+    }
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
+    }
+    if (toolName === 'youtube_ads_write' && result.verification === 'CONFIRMED') {
+      return 'Done and verified. Tell the user exactly what changed and what is still PAUSED. Do not say a YouTube campaign is live until its result shows the campaign, an ad group and an ad all enabled (delivery); offer the next enable as its own preview.';
     }
     if (typeof result.verification === 'string') {
       // ENG-3155: a confirmed launch that enrolled the account in measurement reports says so.
@@ -157,6 +195,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
   if (toolName === 'zoma_usage') return 'zoma_ads_report shows results, e.g. spend and ROAS by campaign for the last 7 days.';
   if (toolName === 'zoma_prepare_upload') return 'Run the upload_command with the real file path, then pass file_url to the creative upload call.';
   if (args?.confirm === true) return 'Read the object back (GET) to confirm the change, then tell the user what changed.';
+  if (toolName === 'youtube_ads_read') {
+    return 'Summarize this for the user. A campaign labelled MULTI_CHANNEL or UNKNOWN is not shown to be YouTube only: say so. Offer the next useful question, such as a report split by YouTube surface or why a campaign is not delivering. Offer creating or changing YouTube ads only if youtube_ads_write is among your tools; otherwise do not offer it.';
+  }
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return `Follow-up questions such as "How did my Google campaigns do this month?" are answered by call_google_ads_reporting_api mode=dashboard.${changes}`;

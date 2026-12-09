@@ -30,7 +30,7 @@ jest.mock('../mcp/zomaOnboarding', () => ({
 import * as realService from '../services/linkedInAdsService';
 import {
   amountToMicros, ceilingForCurrency, DEFAULT_LINKEDIN_SPEND_CEILING, defaultLinkedInAdsWriteDeps, executeLinkedInAdsWrite,
-  linkedInSpendCeilingFromEnv, validateLinkedInAdsWriteShape, type LinkedInAdsWriteDeps,
+  linkedInSpendCeilingFromEnv, linkedInWriteToCampaignChanges, validateLinkedInAdsWriteShape, type LinkedInAdsWriteDeps,
 } from '../mcp/linkedInAdsToolkitWrites';
 import { handleLinkedInAdsToolkitCall, LINKEDIN_ADS_CALLS_PER_MINUTE } from '../mcp/linkedInAdsToolkitGateway';
 import { LINKEDIN_WRITE_NOT_ENABLED, LINKEDIN_WRITES_NOT_AVAILABLE, type LinkedInAdsSession } from '../mcp/linkedInAdsCall';
@@ -1214,5 +1214,34 @@ describe('token refresh: single flight, saved before use, no secret in an error'
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(getFreshLinkedInAdsToken('u1', stored(), d)).rejects.toBeInstanceOf(LinkedInConnectionError);
     expect((await getFreshLinkedInAdsToken('u1', stored(), d)).accessToken).toBe('second-try');
+  });
+});
+
+describe('ENG-3263: shadow risk classification on previews (log only)', () => {
+  it('maps actions to risk-policy kinds; CREATE is not classified', () => {
+    const t = { kind: 'campaign', id: '1' };
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'PAUSE', target: t }, {})[0]).toMatchObject({ kind: 'pause' });
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'ACTIVATE', target: t }, {})[0]).toMatchObject({ kind: 'activation' });
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'CREATE' }, {})).toEqual([]);
+    const prior = { dailyBudget: money('50.00') };
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'UPDATE', target: t, dailyMicros: 80_000_000, params: { daily_budget_amount: '80.00' } }, prior).map((c) => c.kind)).toEqual(['budget_increase']);
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'UPDATE', target: t, dailyMicros: 20_000_000, params: { daily_budget_amount: '20.00' } }, prior).map((c) => c.kind)).toEqual(['budget_decrease']);
+    expect(linkedInWriteToCampaignChanges('u', 'a', { action: 'UPDATE', target: t, unitCostMicros: 6_000_000, params: { unit_cost_amount: '6.00', name: 'x' } }, {}).map((c) => c.kind)).toEqual(['bid_adjustment', 'creative_copy_edit']);
+  });
+
+  it('emits classification without changing the preview response', async () => {
+    const args = { entity_type: 'CAMPAIGN', action: 'ACTIVATE', campaign_id: '81123' };
+    const shadow = jest.fn();
+    const withShadow: any = await executeLinkedInAdsWrite('u1', args, session(), deps(fakeLinkedIn(), { shadowClassify: shadow }));
+    const without: any = await executeLinkedInAdsWrite('u1', args, session(), deps(fakeLinkedIn(), { shadowClassify: () => undefined }));
+    expect(shadow).toHaveBeenCalledTimes(1);
+    expect(shadow.mock.calls[0][1]).toMatchObject({ risk: 'high' });
+    expect(withShadow.status).toBe('PREVIEW');
+    expect(withShadow).toEqual(without);
+  });
+
+  it('a throwing hook never breaks the preview', async () => {
+    const res: any = await executeLinkedInAdsWrite('u1', { entity_type: 'CAMPAIGN', action: 'PAUSE', campaign_id: '81124' }, session(), deps(fakeLinkedIn(), { shadowClassify: () => { throw new Error('boom'); } }));
+    expect(res.status).toBe('PREVIEW');
   });
 });

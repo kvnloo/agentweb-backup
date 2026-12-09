@@ -13,6 +13,7 @@ import { Request, Response } from 'express';
 import { AuthenticatedRequest, getUserFromToken, isRealAdmin } from '../middleware/auth';
 import { isSessionOwnerRequest } from '../services/shareViewerIdentity';
 import { agentModeService, AgentModeService, normalizeWorkPlanTitleForMatch, ADMIN_SKILL_TOOL_NAMES, ADMIN_SKILL_VIRTUAL_ID } from '../services/agentModeService';
+import { isScheduledRunDelivered } from '../utils/scheduledRunDelivered';
 import { filterMessagesForClient as filterMessagesForClientPure } from '../utils/adminOnlyMessageFilter';
 import {
   buildConversableShareSession,
@@ -221,6 +222,8 @@ function approvalChatUrl(sessionId: string): string {
 const ZERO_ASSISTANT_REQUEUE_BASE_MS = 15 * 60 * 1000;
 const ZERO_ASSISTANT_REQUEUE_MAX_MS = 2 * 60 * 60 * 1000;
 const ZERO_ASSISTANT_MAX_REQUEUES = 3;
+// ENG-3221: consecutive drain-ceiling kills requeued without filing an issue.
+const DRAIN_SILENT_REQUEUES = 2;
 const SCHEDULED_CHATS_FEATURE: SubscriptionFeatureId = 'scheduled_chats';
 const SCHEDULED_CHATS_NOT_INCLUDED_ERROR = {
   error: 'Scheduled chats are not included in your current plan.',
@@ -2050,6 +2053,8 @@ async function scheduleAutoMediaContinuation(
   // ENG-2816: whether the request being continued came from a share-link visitor. Carried through every round like
   // isUnattendedRun: dropping it would run the follow-up with the owner's full tool set over a visitor's request.
   isInteractiveShare: boolean = false,
+  // Whether the turn being continued was started with support access. Carried through every round.
+  isDelegatedAccess: boolean = false,
 ): Promise<void> {
   if (round > AUTO_MEDIA_CONTINUATION_MAX_ROUNDS) {
     console.error(
@@ -2150,7 +2155,7 @@ async function scheduleAutoMediaContinuation(
       undefined, // attachments
       isInteractiveShare || undefined, // isInteractiveShare (ENG-2816: kept for a visitor's request, see the parameter)
       undefined, // pageContext
-      undefined, // isDelegatedAccess
+      isDelegatedAccess || undefined, // isDelegatedAccess (of the turn that started this chain)
       undefined, // ishareSenderInfo
       undefined, // answerAck
       undefined, // answeredQuestionMeta
@@ -2257,7 +2262,7 @@ async function scheduleAutoMediaContinuation(
         // (the try/catch above now guards its one known throw point), but every
         // fire-and-forget call site catches defensively anyway, so a future,
         // unanticipated throw logs instead of becoming an unhandled rejection.
-        scheduleAutoMediaContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isInteractiveShare).catch((chainErr) =>
+        scheduleAutoMediaContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isInteractiveShare, isDelegatedAccess).catch((chainErr) =>
           console.error(`AgentMode: media auto-continuation chain failed for session ${sessionId}:`, chainErr),
         );
       }
@@ -2693,6 +2698,8 @@ async function scheduleAutoWorkPlanContinuation(
   round: number,
   // ENG-669 (#3676 follow-up 2): see scheduleAutoMediaContinuation.
   isUnattendedRun: boolean,
+  // See scheduleAutoMediaContinuation.
+  isDelegatedAccess: boolean = false,
 ): Promise<void> {
   if (round > AUTO_WORK_PLAN_CONTINUATION_MAX_ROUNDS) {
     console.error(
@@ -2883,7 +2890,7 @@ async function scheduleAutoWorkPlanContinuation(
       undefined, // attachments
       undefined, // isInteractiveShare
       undefined, // pageContext
-      undefined, // isDelegatedAccess
+      isDelegatedAccess || undefined, // isDelegatedAccess (of the turn that started this chain)
       undefined, // ishareSenderInfo
       undefined, // answerAck
       undefined, // answeredQuestionMeta
@@ -2966,7 +2973,7 @@ async function scheduleAutoWorkPlanContinuation(
       autoContinuationSessions.delete(sessionId);
       releaseSessionGeneration(sessionId);
       if (stillStalled) {
-        scheduleAutoWorkPlanContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun).catch((chainErr) =>
+        scheduleAutoWorkPlanContinuation(sessionId, userId, llmModel, round + 1, isUnattendedRun, isDelegatedAccess).catch((chainErr) =>
           console.error(`AgentMode: work-plan auto-continuation chain failed for session ${sessionId}:`, chainErr),
         );
       }
@@ -5010,6 +5017,8 @@ async function runVerifiedChatInner(
     maxAttempts?: number;
     attachments?: any[];
     llmModel?: string;
+    /** Whether whoever started this run has support access (see generateSessionResponse). */
+    isDelegatedAccess?: boolean;
     // Opt-in deterministic completion gate (scheduled runs only). When true and
     // the latest turn admits unfinished work (scheduledRunSignalsIncompleteWork),
     // issue up to `completionGateMaxContinuations` extra continuation turns
@@ -5679,7 +5688,7 @@ async function runVerifiedChatInner(
           userId,
           defaultModel,
           [],
-          undefined, undefined, undefined, undefined, undefined, undefined,
+          undefined, undefined, params.isDelegatedAccess, undefined, undefined, undefined,
           undefined, // ENG-907 turnStartMs — this path runs without a whole-turn cap
           livePublishAuthorization,
           approvedRevisionImageSources,
@@ -5831,7 +5840,7 @@ async function runVerifiedChatInner(
         userId,
         defaultModel,
         attachmentsForThisAttempt,
-        undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, params.isDelegatedAccess, undefined, undefined, undefined,
         undefined, // ENG-907 turnStartMs — this path runs without a whole-turn cap
         livePublishAuthorization,
         approvedRevisionImageSources,
@@ -8579,7 +8588,8 @@ export async function runScheduledChat(
     // ENG-635: a run that met its requirements but still deferred to an absent human
     // (deferredUnresolved) produced no real deliverable — record it as a failure so it
     // is surfaced (auto-issue + oncall) instead of scored as a clean run.
-    const runDelivered = result.success && !result.deferredUnresolved && !linkedInInviteSendRequirementMissed;
+    // ENG-3254: a step-capped run with no misses also counts as delivered.
+    const runDelivered = isScheduledRunDelivered(result, { linkedInInviteSendRequirementMissed });
 
     // ENG-1131: read off this run's tool ledger before it is trimmed for storage.
     const blockedBy = detectRunBlockedReason(result.toolCalls);
@@ -9372,9 +9382,15 @@ export async function runScheduledChat(
     // Only the drain-ceiling shutdown qualifies — a subprocess crash ("Worker
     // process exited with code ...", OOM / instance replacement) is a real
     // incident and must still file (CodeRabbit on PR #3844).
-    const drainRequeuedFirstAttempt = isDrainCeilingShutdownError(error)
+    // ENG-3221: a run longer than the drain ceiling can be killed by two
+    // back-to-back deploys, so the first TWO consecutive drain kills are silent;
+    // the third files, and names the drain cause so oncall can tell infra churn
+    // from an agent failure.
+    const drainKill = isDrainCeilingShutdownError(error);
+    const consecutiveDrainKills = getZeroAssistantRetryCount(schedule) + 1;
+    const drainRequeuedFirstAttempt = drainKill
       && Boolean(zeroAssistantRequeuedAt)
-      && getZeroAssistantRetryCount(schedule) === 0;
+      && consecutiveDrainKills <= DRAIN_SILENT_REQUEUES;
     const skipAutoIssue = (workerShutdownInterrupted && Boolean(zeroAssistantRequeuedAt))
       || drainRequeuedFirstAttempt;
     void (skipAutoIssue ? Promise.resolve() : fileAutoIssue({
@@ -9394,6 +9410,7 @@ export async function runScheduledChat(
         'Is Test Run': isTest ? 'Yes' : 'No',
         'Zero Assistant Output': zeroAssistantOutput ? 'Yes' : 'No',
         ...(zeroAssistantRequeuedAt ? { 'Requeued At': zeroAssistantRequeuedAt } : {}),
+        ...(drainKill ? { 'Failure Cause': `drain-ceiling shutdown, ${consecutiveDrainKills} consecutive` } : {}),
         'Error Message': errorMessage,
         ...(originalMessage ? { 'Original Error (Bedrock/API)': originalMessage } : {}),
         // ENG-2758: one canonical per (source x errorClass), not one per schedule.
@@ -10188,10 +10205,11 @@ async function runSessionTurn(
   } else {
     turnRouting = messageRoutingOf(turnModelDecision, llmModel);
   }
-  // Some server-side callers (notably Slack) resume a persisted delegated
-  // session without carrying the HTTP request's delegation flag. Preserve the
-  // session's authority when dispatching the turn to the worker.
-  const effectiveIsDelegatedAccess = isDelegatedAccess || session.delegateInfo?.isDelegated === true;
+  // Support (admin) access belongs to whoever started THIS turn, never to the chat: a chat support opened is also the
+  // customer's own chat, and later messages in it come from the customer, their email, their API key or a share link.
+  // A server-side caller acting for support says so itself (Slack admin channel, the support request that started a
+  // work item, the automatic follow-ups of such a turn). A share-link visitor never has it.
+  const effectiveIsDelegatedAccess = isDelegatedAccess === true && !isInteractiveShare;
 
   // Check message limit before starting a new turn so in-progress writes (e.g. tool
   // system messages) that pushed the count over the limit don't silently drop the
@@ -11998,7 +12016,9 @@ export const agentModeController = {
 
       // Check if this request is from admin delegated access (per-request, from JWT)
       const authReqForGenerate = req as any;
-      const isDelegatedAccessForMessage = authReqForGenerate.delegateInfo?.isDelegated === true;
+      // A real admin writing with their own login in a customer's support-opened chat is support too.
+      const isDelegatedAccessForMessage = authReqForGenerate.delegateInfo?.isDelegated === true
+        || (user.isAdmin === true && session.userId !== user.userId && session.delegateInfo?.isDelegated === true);
 
       // Generate AI response using common function (wrapped in wall-clock timeout
       // so the activeSessionGenerations lock always releases even if generation hangs).
@@ -12194,7 +12214,7 @@ export const agentModeController = {
               timedOutSession?.workPlan?.autocomplete === true &&
               workPlanHasUnfinishedAutocompleteWork(timedOutSession.workPlan, timedOutSession.calledFunctions)
             ) {
-              setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+              setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false, isDelegatedAccessForMessage).catch((err) =>
                 console.error(`AgentMode: work-plan auto-continuation (whole-turn timeout) failed for session ${sessionId}:`, err),
               ));
             }
@@ -12226,7 +12246,7 @@ export const agentModeController = {
               // slow turn that merely made images along the way doesn't get an unwanted
               // extra continuation call.
               if (hasPersistedMediaBudgetDeferral(timedOutSession?.messages, turnStartMs)) {
-                setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+                setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false, false, isDelegatedAccessForMessage).catch((err) =>
                   console.error(`AgentMode: media auto-continuation (whole-turn timeout) failed for session ${sessionId}:`, err),
                 ));
               }
@@ -12277,7 +12297,7 @@ export const agentModeController = {
       // claims the generation lock only after THIS request has released it.
       // ENG-2113: automatic follow-up turns would run on AgentWeb's models; on the plan route the user is asked to continue instead.
       if (!planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasDeferredMediaBudgetToolCall(response.toolCalls)) {
-        setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+        setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false, false, isDelegatedAccessForMessage).catch((err) =>
           console.error(`AgentMode: media auto-continuation (soft deferral) failed for session ${sessionId}:`, err),
         ));
       }
@@ -12289,7 +12309,7 @@ export const agentModeController = {
       // contract, and the session then sat idle for 3+ hours. Auto-fire the continuation
       // ourselves, same setImmediate-after-release pattern as the media case above.
       if (!planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasStalledAutocompleteWorkPlan(response.workPlan, response.toolCalls, response.calledFunctions)) {
-        setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false).catch((err) =>
+        setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false, isDelegatedAccessForMessage).catch((err) =>
           console.error(`AgentMode: work-plan auto-continuation failed for session ${sessionId}:`, err),
         ));
       } else if (!planRoute && response.workPlan?.autocomplete && hasNonRetryableWorkPlanStatusBlock(response.toolCalls)) {
@@ -18719,6 +18739,7 @@ export const agentModeController = {
         maxAttempts: maxAttemptsParam || 5,
         attachments: attachmentsArray,
         llmModel: selectedModel,
+        isDelegatedAccess: (req as any).delegateInfo?.isDelegated === true,
         ...(selectedModelDecision && { modelPolicyDecisionForAudit: selectedModelDecision }),
         // ENG-636: interactive endpoint — the user's live session renders the
         // deck-of-one card, so a park reaches a human who can answer.

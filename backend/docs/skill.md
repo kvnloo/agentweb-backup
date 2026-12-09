@@ -161,11 +161,31 @@ Content-Type: application/json
 ```
 
 - An account may publish or delete 10 times an hour this way, all of its keys together.
-- The same publish or removal (same tool and arguments) is refused while it runs. A social or blog post, and an `emma_edit_landing_page` publish, are also refused for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting, the refusal lasts an hour when the write had started and 10 minutes when it had not.
+- The same publish or removal (same tool and arguments) is refused while it runs. A social or blog post is also refused for 10 minutes after, unless it is known that nothing went out. If AgentWeb stopped waiting, the refusal lasts an hour when the write had started and 10 minutes when it had not.
 - Undoing a publish needs the scope but does not count towards the hourly limit.
 - If an answer says a publish may still be going out, check the account or page before sending anything again.
 - `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
 - The scope does not cover creating a new page: `generate_landing_page`, `emma_create_landing_page` and `duplicate_landing_page` put a new page online (by default under your existing site's address) with any key that may call them. Over MCP they refuse to build over a page at that address that may be live and is not up to date: one with unpublished changes, or whose build failed or was abandoned (looked for on all your sites when no `site_id` is given). They also refuse to add a page to a site whose live repository already has files at that address, even if no page record knows of them, and a name with no letter (a to z) or digit, which makes no address. Choose another name.
+
+### Writing Knowledge Bases (opt-in scopes)
+
+An outside agent can keep a knowledge base up to date with a key that may do nothing else, except also hold `tools:read`. `knowledge:write` lets a key call `create_knowledge_base_file` and `update_knowledge_base_file_content`. `knowledge:delete` lets it call `delete_knowledge_base_file`; `knowledge:write` does not include it. Either scope also lets the key call `list_knowledge_bases` to find a `kb_id`; for such a key it lists only your own private knowledge bases, and not those your organization shares, public ones, or connected Google Drive, ClickUp or Foreplay sources. Keys with `tools:execute` (the default) and signed-in OAuth clients call these tools as before and need neither scope.
+
+- A key that holds `knowledge:write` or `knowledge:delete` may also hold `tools:read` (which adds `read_knowledge_base_files`) and nothing else. It cannot hold `tools:execute`, so it cannot start an Emma run.
+- Only an owner of an organization can create one for themselves, and it stops working once that person leaves the organization. Someone acting through delegated access cannot grant it. The owner role is checked when the key is minted, and the key keeps working until its user leaves the organization, even if they are later demoted.
+- Each call from such a key must pass `request_ref`: the ticket id or link the write answers, at most 500 characters. It is logged with the write.
+- Only your own knowledge bases can be written. Every write, and every refused write, is logged with the key, the file and a hash of the content, never the content itself.
+
+```http
+POST https://api.agentweb.pro/api/v1/agent/api-keys
+Authorization: Bearer JWT_TOKEN
+Content-Type: application/json
+
+{
+  "keyName": "Knowledge agent",
+  "scopes": ["tools:read", "knowledge:write"]
+}
+```
 
 ---
 

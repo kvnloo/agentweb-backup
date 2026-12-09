@@ -59,9 +59,10 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
-  // The two draft publishers are listed for everyone (previews need no scope); a key that may publish is also offered the landing page one.
-  // Its page_id comes from list_landing_pages, found with emma_search_tools.
-  'content:publish': ['publish_landing_page_changes'],
+  // ENG-3250: a knowledge key holds tools:read at most besides. It is offered the write tools its scope gates, plus (below)
+  // list_knowledge_bases to find a kb_id, and read_knowledge_base_files when it also holds tools:read.
+  'knowledge:write': ['create_knowledge_base_file', 'update_knowledge_base_file_content'],
+  'knowledge:delete': ['delete_knowledge_base_file'],
 };
 
 /** What an external client sees in `tools/list`. `grantedScopes` is set only for api_key sessions. */
@@ -75,9 +76,22 @@ export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
   if ((grantedScopes ?? []).includes('memory:org') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_memories');
   }
+  // content:publish: the landing page publisher, and what it takes to find a page and stage a change on it (the two draft publishers are
+  // listed for everyone, since previews need no scope). None of these is registered read-only, so only a key with tools:execute can call them.
+  if ((grantedScopes ?? []).includes('content:publish') && (grantedScopes ?? []).includes('tools:execute')) {
+    for (const name of ['publish_landing_page_changes', 'list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files']) {
+      listed.add(name);
+    }
+  }
   // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
   if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_lead_lists');
+  }
+  // ENG-3250: a knowledge key needs a kb_id: list_knowledge_bases admits it through its knowledge scope (narrowScope). Reading a file is a
+  // plain read, listed only when the key can call it (tools:read or tools:execute).
+  if ((grantedScopes ?? []).some(s => s === 'knowledge:write' || s === 'knowledge:delete')) {
+    listed.add('list_knowledge_bases');
+    if ((grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) listed.add('read_knowledge_base_files');
   }
   return mcpToolRegistry.getToolDefinitions().filter((d: any) => listed.has(d.name));
 }

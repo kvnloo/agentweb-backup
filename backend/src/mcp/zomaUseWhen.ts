@@ -60,6 +60,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   meta_event_source_disconnect: 'wants to disconnect a Meta pixel from a catalog',
   meta_catalog_create: 'wants to create a new product catalog in Meta',
   meta_catalog_update: 'wants to rename a Meta product catalog',
+  meta_catalog_delete: 'wants to delete a Meta product catalog',
   meta_product_feed_create: 'wants to add a product feed to a Meta catalog, such as a spreadsheet or feed URL that updates on a schedule',
   meta_product_feed_update: 'wants to rename a Meta product feed or change how often it updates',
   meta_product_feed_delete: 'wants to delete a product feed from a Meta catalog',
@@ -98,6 +99,9 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   // X (Twitter) Ads
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',
   x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, or promote existing posts',
+  // YouTube Ads
+  youtube_ads_read: 'asks how their YouTube ads (video, Shorts or Demand Gen campaigns) are doing, how many views they got, or why a YouTube campaign is not delivering',
+  youtube_ads_write: 'wants to create, turn on, pause or change the budget of a YouTube Demand Gen ad campaign (in-stream, in-feed or Shorts); classic Video campaigns are only read',
   // LinkedIn Ads
   linkedin_ads_read: 'asks about their LinkedIn ad campaigns, how they are performing, or how big a LinkedIn audience would be',
   linkedin_ads_write: 'wants to create, pause or turn on LinkedIn ad campaigns or ads, or change a LinkedIn campaign budget or bid',

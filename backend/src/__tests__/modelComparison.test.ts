@@ -84,6 +84,7 @@ function makeDeps(over: Partial<CompareDeps> = {}, sess: CompareSession | null =
     checkUsage: jest.fn(async () => ({ allowed: true, month: '2026-10' })),
     buildUsageBlock: () => ({ message: 'Usage paused until reset' }),
     normalizeModelId: (m) => ALIASES[m] ?? m,
+    adminToolNames: () => ['list_all_clients'],
     resolveModel: jest.fn(async ({ requestedModel }) => ({ effectiveModel: requestedModel, modelSelection: 'honored' })),
     getModelInfo: (m) => (Object.prototype.hasOwnProperty.call(REGISTRY, m) ? REGISTRY[m] : null), // mirrors agentModeService.getModelCompareInfo
     isPriced: (m) => !UNPRICED.has(m),
@@ -1488,5 +1489,30 @@ describe('ENG-669 PR-C AgentWeb Model column', () => {
     isAgentWebModelRouterEnabled.mockClear();
     await run(makeDeps({ isAgentWebModelRouterEnabled }).deps, body());
     expect(isAgentWebModelRouterEnabled).not.toHaveBeenCalled();
+  });
+});
+
+describe('admin turns in the history a comparison reads', () => {
+  const messages = [
+    { role: 'user', content: 'list every client' },
+    { role: 'tool', name: 'list_all_clients', content: 'rows' },
+    { role: 'assistant', content: 'Support was told: SECRET-546' },
+    { role: 'user', content: 'thanks' },
+    { role: 'assistant', content: 'Any time.' },
+  ];
+  const sentFor = async (user: typeof OWNER) => {
+    const { deps, callLLM } = makeDeps({}, session({ messages: messages as any }));
+    await run(deps, body(), user);
+    return JSON.stringify(callLLM.mock.calls[0][1]);
+  };
+
+  it('is left out for a caller without admin access', async () => {
+    const sent = await sentFor(OWNER);
+    expect(sent).not.toContain('SECRET-546');
+    expect(sent).toContain('Any time.');
+  });
+
+  it('is kept for an admin', async () => {
+    expect(await sentFor({ ...OWNER, isAdmin: true })).toContain('SECRET-546');
   });
 });

@@ -112,6 +112,7 @@ import { reconcileModelMentionAck, buildModelMentionIndex, type ModelMentionInde
 import { resolveTurnModelCorrection } from '../utils/modelCorrectionStamp';
 import type { MessageModelRouting } from './agentMode/agentWebModelRouter';
 import { taskDb, taskTemplateDb, accountMemoryDb, userDb, scheduleDb } from './db';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import { boundToolsForModel } from '../utils/boundToolsForModel';
 // ENG-2103 (F2, Pattern A): resolveOrgProfileField's only 5 callers
 // (readBrandGuidelines/readMarketStrategy and friends) moved to
@@ -3131,7 +3132,7 @@ export class AgentModeService {
     humanPacedTurn: boolean;
     loopBreakerActive: boolean;
   }> {
-    const { messageContent, sessionHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
+    const { messageContent, sessionHistory: storedHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
     // 1. Initial Data Fetching (Pre-Loop) - Parallel fetch for performance
     const { userDb: userDbForAdmin } = await import('./db');
     // Lazy-imported for the same reason usageRecorderService lazy-requires it:
@@ -3211,6 +3212,7 @@ export class AgentModeService {
     // Admin tools are available to real admins OR to messages arriving via admin delegated access.
     // iShare sessions always block admin tools even if somehow isDelegatedAccess is set.
     const hasAdminAccess = (isAdmin || isDelegatedAccess) && !isInteractiveShare;
+    const sessionHistory = hasAdminAccess ? storedHistory : omitAdminTurns(storedHistory, ADMIN_SKILL_TOOL_NAMES);
 
     const workPlan = currentSession?.workPlan;
     const openResearchRequests = currentSession?.openResearchRequests;
@@ -8149,8 +8151,9 @@ export class AgentModeService {
       unassociatedTools.forEach(t => allowedToolNames.add(t.name));
     }
 
-    // Handle virtual admin_tools skill — always available to admin users regardless of session install
-    if (hasAdminAccess || sessionAssociatedSkillIds.includes(ADMIN_SKILL_VIRTUAL_ID)) {
+    // Handle virtual admin_tools skill — always available to admin users regardless of session install. Only to them:
+    // the skill stays installed on a chat support used, and that chat is the customer's too.
+    if (hasAdminAccess) {
       ADMIN_SKILL_TOOL_NAMES.forEach(t => allowedToolNames.add(t));
     }
 
@@ -16412,8 +16415,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // ENG-2925 adds a bare numeric node (product / product-set read-back and parent-catalog
     // lookup) and the account's adsets edge (product-set in-use check) for the catalog writes.
     // ENG-2927 adds the account's adspixels edge (event-source pixel ownership), and a pixel's
-    // stats edge (its recent event counts — fresher than last_fired_time).
-    if (!/^(act_\d+(\/(adsets|adspixels))?|\d+(\/(owned_product_catalogs|client_product_catalogs|products|product_sets|product_feeds|diagnostics|external_event_sources|uploads|rules|stats))?)$/.test(path)) {
+    // stats edge (its recent event counts — fresher than last_fired_time). meta_catalog_delete adds the
+    // account's campaigns edge (catalog in-use check: promoted_object.product_catalog_id).
+    if (!/^(act_\d+(\/(adsets|adspixels|campaigns))?|\d+(\/(owned_product_catalogs|client_product_catalogs|products|product_sets|product_feeds|diagnostics|external_event_sources|uploads|rules|stats))?)$/.test(path)) {
       throw new Error('Unsupported catalog path.');
     }
     const { accountId, accessToken } = await this.getMetaCredentials(userId, account_id);
@@ -16500,6 +16504,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
       throw wrapped;
     }
+  }
+
+  /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
   }
 
   /**

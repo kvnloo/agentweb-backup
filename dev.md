@@ -1,3 +1,173 @@
+## ENG-3276: YouTube Ads write tool `youtube_ads_write` behind ZOMA_YOUTUBE_ADS_ENABLED=true (2026-12-09)
+
+- New tool `youtube_ads_write`, listed and routed only when `ZOMA_YOUTUBE_ADS_ENABLED=true` (and `ZOMA_GOOGLE_ENABLED=true`). In `read` it is not listed and is refused at call time, before the scope check, the paywall and any lookup. Same two-call preview -> `confirm` + `preview_token` -> apply once -> read-back flow as the other Zoma writes; metered on platform `google_ads` with the tool name; write scope required; refused on Databricks.
+- `CAMPAIGN CREATE` makes a Demand Gen campaign limited to YouTube in ONE atomic `googleAds:mutate`: own (non-shared) daily budget, campaign `DEMAND_GEN` PAUSED, ad group (no type, PAUSED, all seven `selected_channels` flags set, `audience_setting.use_audience_grouped=true` because it cannot be set later), location + language criteria on the ad group (at least one of each; no worldwide default), an optional `Audience` (age, gender, the account's own user lists, Google interest segments; no lookalike creation), YouTube video assets (reused when the account already has one) and a Demand Gen video responsive ad (PAUSED). The preview sends the same request with `validateOnly`, so Google's errors show before approval. `contains_eu_political_advertising` is required from the caller, never assumed. Bidding: Maximize clicks (`target_spend`), or Maximize conversions only when the account recorded conversions in the last 30 days; with a `target_cpa` it is sent as Google's Target CPA strategy (`Campaign.target_cpa`), because Demand Gen rejects a target on `MaximizeConversions`. Videos are YouTube ids or links only (no file upload yet).
+- `UPDATE` status on a campaign, ad group or ad of a Demand Gen campaign, and `BUDGET UPDATE`. Every ENABLE re-reads each ad group's channel controls from Google and refuses a campaign that is not YouTube only (MULTI_CHANNEL or unreadable); the preview says what is still paused and never claims live until the campaign, an ad group and an ad are all enabled. Pausing needs no check. Classic Video campaigns can be read but not changed (the API cannot).
+- Per-currency daily budget limits for Demand Gen in `YOUTUBE_CURRENCY_LIMITS` (USD, EUR, GBP, AUD, CAD, INR, JPY), max change ratio 2x, applied to creates, budget updates and enabling (fail closed when the budget cannot be read). A missing or unlisted currency is refused. **Values are provisional: confirm with Harsha.** The Search/X ceiling compares raw micros whatever the currency; that is untouched and still a separate problem for the existing Google Search and X writes.
+- Landing-page measurement: warns at the create preview, blocks at every enable preview (no override for external callers) and again, persisted, through `enforceGoogleAdsLaunchGate` (now exported from `emma/impl/adsCrmApis.ts`) when applied.
+- `google_ads_write` now refuses by campaign TYPE: it will not enable, edit, re-budget or add an ad group to a Demand Gen or Video campaign (or change their budgets); pausing stays allowed (it is the kill path when the flag is off). `googleAdsService.batchMutate` takes an optional `validateOnly`.
+- Paywall: enabling is `status === 'ENABLED'`, already a go-live write in `isZomaPublishWrite('google_ads')`; creates and pauses are free.
+- Review hardening (PR #4385): pausing works for any currency (only enabling, creating and budget changes need a limit); `BUDGET UPDATE` applies the same YouTube-only channel check as enabling; the enable and budget checks refuse a campaign with more than 50 ad groups (or 200 ads) instead of reading a truncated list; "live" needs an enabled ad inside an enabled ad group; a channel setting Google returns without `channelConfig` is read from its flags; the account currency is read live from Google and must equal the one Zoma holds; removed targets and no-op changes are refused at the preview; the create read-back also verifies the target CPA and the ad text, the result status is the one read back, and the success message names only what was verified (the audience's contents are not read back); text is trimmed before it is sent; the preview notes fewer than 3 unique headlines, long headlines or descriptions, and a logo under 144x144.
+- Unverified: nothing has run against a real account. Field names come from the v24 RPC field pages where they were reachable and otherwise from Google's v26 Demand Gen guides (the v24 REST pages were not reachable): `target_spend`, `target_cpa.target_cpa_micros`, `contains_eu_political_advertising`, `AdGroup.audience_setting`, `DemandGenAdGroupSettings`, `Audience.dimensions`, `AdGroupCriterion.{location,language,audience}`, `DemandGenVideoResponsiveAdInfo`. The live check must confirm on v24: `audienceOperation` inside `GoogleAdsService.Mutate`, `use_audience_grouped`, `selected_channels.maps`, the empty `target_spend` object, `campaign.target_cpa.target_cpa_micros` as a GAQL field, the ad text GAQL fields used by the read-back, whether Google returns `channel_config` at all, whether 1 or 2 headlines are accepted (Google's help says 3), deduplication of an existing YouTube video asset, and the 128x128 logo minimum (the API reference says 128, Google's help says 144).
+- Second review round (PR #4385): enabling re-reads the budget, channels and statuses right before the change is sent (Google has no write-time precondition, so the window is narrowed, not closed); `CAMPAIGN_CONVERSION_GOAL UPDATE` in `google_ads_write` follows the same Demand Gen / Video rule when YouTube writes are on; a failing usage meter no longer hides a write that reached Google; the create read-back ties the audience and the ad text to the resources the mutation returned; non-text `video_ids` entries are refused; the delivery diagnosis judges video policy per ad and honours Google's blocking campaign `primary_status`. A pause still needs a connected account and a payment method on file, like every Zoma write.
+
+## ENG-3276: YouTube Ads read tool behind ZOMA_YOUTUBE_ADS_ENABLED (2026-12-09)
+
+- New flag `ZOMA_YOUTUBE_ADS_ENABLED`: unset (off), `read`, `true`. Needs `ZOMA_GOOGLE_ENABLED=true`. `true` adds `youtube_ads_write` (see eng-3276-youtube-ads-write.md); `read` does not list it and refuses it at call time. Off, every Zoma surface (tool list, routing, guide, instructions) is unchanged. Production is at the 4096-character environment limit (see the LinkedIn flag note); free a property before setting it there.
+- New tool `youtube_ads_read` (read-only, closed world, Databricks-allowed). Runs fixed GAQL on the user's existing Google Ads connection (API v24): `CAMPAIGN LIST` (Demand Gen and Video campaigns, labelled YOUTUBE_ONLY / MULTI_CHANNEL / CLASSIC_VIDEO / UNKNOWN from each ad group's channel controls), `AD_GROUP LIST`, `AD LIST` (review state and the YouTube videos used), `CAMPAIGN REPORT` (TrueView views, view rate, cost per view, quartiles, optional split by YouTube surface), `CAMPAIGN DIAGNOSE` (first blocker among campaign, budget, ad group, ad review, video review).
+- Metered as one tool-use event on platform `google_ads` carrying the tool name `youtube_ads_read`; a call that reports failure in-band is not metered.
+- Inputs are ids matched against digits, dates matched against a real calendar date, and values from closed lists. There is no free-form query argument.
+- The existing Search-only diagnosis in `googleAdsService.getServingChainStatus` is untouched; `youtube_ads_read DIAGNOSE` covers Demand Gen and Video campaigns.
+- Unverified: nothing here has run against a real YouTube campaign. Most field names were checked against the v24 RPC field pages and the Demand Gen guides (written for v26); the first real read is the live check.
+
+## ENG-3274: Pure risk-policy classifier for proposed campaign mutations (2026-12-09)
+
+Adds backend/src/services/adsActionRiskPolicy.ts (shadow-only, no callers, no persistence). High-risk kinds never auto; unknown kinds fail closed.
+
+## ENG-3261: MCP manage_crm_sequence accepts exit_conditions; create defaults to exit on email reply (2026-12-09)
+
+`manage_crm_sequence` create/update now take `exit_conditions` {on_email_engagement, on_linkedin_reply}. Create defaults onEmailEngagement to [replied] unless the caller sends a list (empty list = opt out). Update writes only what is sent. Reply exits still fire only for Resend sending domains (dripSequenceWorker).
+
+## ENG-3244: ads_get_user_pages falls back to Business Manager-granted Pages (2026-12-09)
+
+- `me/accounts` returns `[]` for Pages granted through Business Manager (Facebook Login for Business),
+  so the Zoma `ads_get_user_pages` tool reported no Pages for those users. When `me/accounts` is empty
+  (and not paged), it now uses `metaService.getGrantedPages`: the same strict debug_token
+  `granular_scopes` → `pages_show_list.target_ids` lookup as the connect check/sweep (PR #4320/#4321),
+  with no 50-Page cap. It reads at most `limit` Pages.
+- Fallback results carry `source: "granular_scopes"` and a note. `incomplete: true` means some granted
+  Pages could not be read, or the lookup failed outright (never reported as a confirmed zero).
+  `truncated: true` means more Pages were granted than `limit`. Page `tasks` are not readable on these Pages.
+- Page access tokens are stripped twice: in `getGrantedPages` and again in the tool.
+- `ads_get_ad_account_pages` (promote_pages) now adds a note when it returns no Pages, suggesting
+  `ads_get_user_pages`, because promote_pages can omit Business-granted Pages. Gating is unchanged.
+
+## ENG-3236: Background mailbox group email silently stalls mid-run (2026-12-09)
+
+- **Symptom:** `runMailboxGroupEmailBackground` (backend/src/routes/crm.ts) stopped mid-list twice with
+  no error. The heartbeat went stale and the lead marked attempted before its send was left unsent.
+- **Root cause (likely):** `sendAsSender` awaited the mailbox provider (`gmailService.sendEmail` /
+  `outlookService.sendEmail`) with no timeout. A Gmail or Graph request that never settles blocks the
+  loop forever. Nothing throws, so nothing is logged.
+- **Fix:**
+  - `sendAsSender` gives every mailbox send `MAILBOX_SEND_TIMEOUT_MS` (60s). An `AbortController`
+    signal is passed through `SendEmailParams.signal` to the Gmail request options and to the Graph
+    axios config. A `Promise.race` also bounds awaits that ignore the signal, such as a token refresh.
+    It rejects with `SenderSendTimeoutError`, which is a `SenderSendError`.
+  - The background loop records a timeout like any other failed send: the lead stays owed for resume
+    and the run continues.
+  - Every exit of a background run now logs
+    `[ENG-3236] background group email stopped {reason, sent, failed, timedOut, total, runId}`. The
+    reasons are `completed`, `completed_with_failures`, `daily_limit`, `cancelled`, and `error`;
+    `error` is logged and the error is rethrown.
+  - `GET /api/crm/lists/:listId/group-email/pending` adds `backgroundStatus: 'running' | 'stalled'`
+    when a run claims the record. `stalled` means the heartbeat is older than
+    `BACKGROUND_RUN_STALE_MS` (2 min). The handler also logs a warning. The response is unchanged
+    when no run owns the record.
+- **Invariant:** `MAILBOX_SEND_TIMEOUT_MS` must stay well below `BACKGROUND_RUN_STALE_MS`. Otherwise a
+  live run that is waiting on one slow send looks stalled. A test pins this.
+- **Not done:** auto-resume of stalled runs. A new send or resume already supersedes a stale run, and
+  doing it automatically would need a resumer with its own ownership semantics. The customer portal
+  does not yet show `backgroundStatus`.
+- **Ambiguity kept on purpose:** a timed-out send may still have been delivered by the provider. It is
+  treated like every other post-dispatch failure: counted as failed and kept owed for resume. Daily
+  quota is not released.
+
+## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
+
+Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
+
+## ENG-2840: support access is per turn, not per chat (2026-12-09)
+
+A chat opened through support access (or the admin Slack channel, or a work item started by support) is also the
+customer's own chat. Support access now applies to a turn only when whoever started that turn has it: the support
+request itself, a message from the admin Slack channel, a work item started by support, and the automatic follow-ups of
+those. It is no longer read from the stored chat. Admin tools are listed only for turns with admin access.
+
+If a server-side path should act for support, pass `isDelegatedAccess` to `generateSessionResponse`. Never derive it
+from `session.delegateInfo` alone.
+
+A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
+share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
+so it checks admin access there too.
+
+Limit: only the turns that ran an admin tool are left out. A later turn in which support repeats or summarises the
+result stays readable.
+
+## ENG-3259: Direct-provider SDK import inventory + ratchet guard (2026-12-08)
+
+Added `backend/src/config/directProviderSdkInventory.ts` (12 inventoried direct LLM SDK imports with owner/review date/removal condition) and a Jest ratchet that fails on any new non-inventoried provider SDK import or a stale entry. No runtime change. Child of ENG-1452.
+
+## Zoma: the agent carries on by itself after every browser step (2026-12-08)
+
+- **Why a blocking call:** an MCP server cannot start a model turn. The only place the agent is listening is an open tool call, so `zoma_status` with `wait=true` polls the user's setup every 3 s for up to 45 s (under client tool timeouts) and returns as soon as it changes. Prod ALB and nginx idle timeouts are 600 s.
+- **setup_state and since:** every status returns `setup_state`, a 12-hex hash of what the user can finish in a browser (`setupSignature` in `mcp/zomaOnboarding.ts`). The agent passes it back as `since`, so a step finished between two calls is seen at once instead of becoming the new baseline. A wait without `since` returns the current state at once.
+- **Never mint while waiting:** polls read with `mintLinks:false`, and the plan with `getPlan(userId, {mintLink:false})`, so no Stripe Checkout session, OAuth state or funnel event is created. Only the final status read mints, as a plain call does.
+- **Plan reads:** the plan is polled only while a plan step is open, the ads question is answered, and it could be read, and only every 3rd poll (Stripe's customer search is rate-limited). A plan read that fails (`check_failed`) is "unknown", never a change; a `since` minted while the plan was unknown matches on everything else.
+- **Meta-side steps:** Custom Audience Terms and an ad-account payment method are finished on Meta's site, which Zoma's records do not show. `waiting_for=meta_custom_audience_terms|meta_payment_method` plus a numeric `account_id` reads `tos_accepted` / `funding_source` from the user's own ad account. If it is already set, the reply says Meta already shows it, not that the user just finished: a declined card still has a `funding_source`.
+- **Two "No payment method" messages:** Meta's "No Payment Method" (capitalised) is the ad account's billing; Zoma's own "No payment method on file" is the Zoma plan's card. `META_NO_PAYMENT_METHOD` in `zomaNextStep.ts` is case-sensitive to keep them apart.
+- **Metering:** an idle wait (no change) is neither billed nor counted.
+
+## Zoma: tool titles and annotations for the Claude and ChatGPT stores (2026-12-08)
+
+- **What the stores check:** OpenAI's plugin guidelines (section 6) require explicit `readOnlyHint`, `destructiveHint` and `openWorldHint` on every tool. `readOnlyHint` is false for anything that changes external state, persists an artifact (our S3 measurement report) or starts a stateful job (`call_meta_ads_insights_api` POSTs a Meta report run). `openWorldHint` may be false for a tool confined to the user's own private account; it must be true for public data, caller-supplied URLs, and writes that post to public platforms or publish content. The Meta, X and LinkedIn writes can make ads live, so they stay open world.
+- **Where it lives:** `backend/src/mcp/toolkitToolAnnotations.ts` (`READ_ONLY_TOOLKIT_TOOLS`, `CLOSED_WORLD_TOOLKIT_TOOLS`, `EXPLICIT_ANNOTATIONS`, titles). Unclassified tools default to non-read-only, destructive, open world.
+- **Hints change client behaviour:** gateways (Databricks included) use these hints to decide what needs approval. Making a tool non-read-only can make a client ask before running it, even when our own allowlist still treats it as a read.
+- **Advertised schema vs call time:** the split read and delete tools advertise only their own inputs (`ZOMA_SPLIT_ADS_TOOLS` in `metaToolkitManifest.ts`). The gateway does not check arguments against the advertised schema; only `toolAcceptsAccountId` reads it.
+- **Emma-only wording:** shared Emma descriptions mention tools and fallbacks Zoma does not have. `ZOMA_DESCRIPTION_FIXES` in `metaToolkitManifest.ts` rewrites them for Zoma only, and `zomaDirectoryListing.test.ts` checks that no description names a tool Zoma does not advertise.
+
+## ENG-2840: the usage limit now covers landing page generation and browser task starts (2026-12-08)
+
+Found by auditing what outside agents can spend. Nothing checked the monthly limit on `/api/landing-pages/v0`
+(generate, iterate, duplicate) or on starting browser work (`/api/tasks/:id/execute`, `/api/workflows/:id/run`,
+`.../rerun`), from the portal or over MCP. They now use the same admission as `/api/emma/*`
+(`requireUsageAdmission`): 429 with the usage-block copy. Publishing and reverting an existing page stay open.
+Production at the time: no account that would be refused.
+
+Blog article text booked to "system" when it came through the REST route; it now carries the customer.
+
+**Not covered.** Task revisions (`/executions/revision`) stay open: the agent engine posts there itself after a run, to
+reformat the report for email, with a token the backend cannot tell from the owner's. Gating it needs the engine to
+identify those calls first. Batch-review rejection and Slack revision requests start revisions too. Deploy can still make
+paid correction calls, but only for a draft that already exists. Scheduled runs do not pass these routes; browser tasks' image and video costs are still not recorded
+(agent engine). Knowledge base search is still not recorded (no rate in the code).
+
+## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
+
+A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.
+
+## ENG-3226: Zoma Meta catalogs on for AgentWeb admins until Meta App Review (2026-12-08)
+
+- **Why the tools were hidden:** Zoma's Meta catalog tools need `business_management` (catalogs belong to the Business portfolio; even `act_X?fields=business` fails without it: "(#100) Requires business_management permission to access the field.") and `catalog_management` for writes. On the AgentWeb Meta app (1842366079956363) both are at Standard access. Only people with a role on the app can grant them, until App Review grants Advanced access. `business_management` alone was rejected in App Review on 2025-10-17 (Developer Policy 1.6, "not needed to support its core functionality"). Apply with `catalog_management` as the main permission and `business_management` as its dependency.
+- **Who gets them now:** `backend/src/mcp/zomaCatalogAccess.ts` turns the catalog tools on for AgentWeb admins (AW-Users `isAdmin`) or for everyone when `ZOMA_META_CATALOGS=on`. Set that only after Meta grants Advanced access. Before that, also add the payment write gate (`assertZomaWriteReady`) to catalog writes; they skip it today.
+- **Scopes on connect:** only Zoma's own connect links (state carries the `zoma` claim) ask for the two scopes. The portal link never does. They are not in `flowCfg.scopes`, so declining them does not mark the connection unhealthy.
+- **Deleting a catalog on Meta:** `DELETE /{catalog_id}` is blocked by Meta while the catalog has live product sets, unless `allow_delete_catalog_with_live_product_set=true`. Error 3970 means the caller must be an admin of the catalog. Zoma sends the override only with `confirm_in_use`.
+- **Testing:** env1 runs the separate dev Meta app (1281816352875498). Calls made through it do not count toward App Review on the prod app. Record the screencast on prod.
+
+## ENG-2840: emma_edit_landing_page no longer offers plain-language revising (2026-12-08)
+
+Every revise call failed: the tool sent `instructions` where the generator's iterate route requires `message`. Sending
+`message` would not have fixed it. Iterate edits the page in the generator, not on `draft/agentweb-preview`, so the
+preview would not show the change and `publish: true` would ship whatever else the draft held.
+
+The tool now previews, publishes or reverts only. An edit is written with `list_landing_page_files`,
+`read_landing_page_file` and `update_landing_page_files`. A call that still passes `instructions` changes and publishes
+nothing, and says so. A preview answer now carries `build_status` (and `build_error`), and takes the `commit_sha` of the
+staged change so an older build is not shown as the preview.
+
+Found in review and fixed with it:
+- With `instructions` gone every publish of a page looked identical, so a second one was refused for 10 minutes. The tool
+  now counts as safe to repeat, like `publish_landing_page_changes`.
+- A key with `content:publish` and `tools:execute` is now offered the page list, file and publish tools in `tools/list`
+  (many clients can only call listed tools). A key without `tools:execute` could not call them and is no longer offered
+  the publisher.
+- A call carrying both `instructions` and `revert_last_publish` is refused rather than rolling the live page back.
+- `update_landing_page_files` could fail with "Not Found" right after a publish: the draft it had just recreated was not
+  visible to GitHub yet. That 404 is now retried, only when the branch was created by the same request.
+
+**Found, not fixed.** When publish answers `draft_behind_main`, it says to re-run the edit, but
+`update_landing_page_files` does not rebuild the draft on `main`.
+
 ## ENG-3256: classify LinkedIn "Unable to obtain activity for urn" as config (2026-12-07)
 
 All five post-#4222 `tool-failure:linkedin_manage_post:bug` samples (Dev-AW-LoopEvents, 12-03..12-07) are one daily scheduled `list_comments` on `urn:li:share:7527955882241044480`, which LinkedIn can no longer resolve. None carry the ENG-3176 "Syntax exception in path variables" signature. A deleted/inaccessible post is a missing resource, so `classifyToolFailureType` now returns `config` for it (`backend/src/utils/toolFailureType.ts`). Historical rows are not backfilled.

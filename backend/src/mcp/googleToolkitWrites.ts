@@ -36,9 +36,11 @@
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
@@ -49,7 +51,11 @@ export type GoogleReadKind =
   /** Multi-row reads (arrays / aggregates), keyed by the parent's resource name. */
   | 'ad_group_keywords' | 'campaign_negative_keywords' | 'campaign_brand' | 'campaign_conversion_goals' | 'campaign_locations';
 
-export interface GoogleBudgetState { resourceName: string; name?: string; amountMicros: number; explicitlyShared: boolean; referenceCount: number; status?: string }
+export interface GoogleBudgetState {
+  resourceName: string; name?: string; amountMicros: number; explicitlyShared: boolean; referenceCount: number; status?: string;
+  /** Advertising channel type of every campaign using the budget (set by the default reader; null when that read failed). Decides which tool may change it. */
+  channelTypes?: string[] | null;
+}
 export interface GoogleCampaignState {
   resourceName: string; name?: string; status: string; budget?: string; channelType?: string;
   /** network_settings (proto3 JSON omits false, so absent reads as false). */
@@ -73,6 +79,10 @@ export interface GoogleToolkitWriteDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: ConsumedTokens;
+  /** ENG-3264: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
+  /** Whether Demand Gen / Video campaigns are reserved for youtube_ads_write (default: ZOMA_YOUTUBE_ADS_ENABLED=true). Off: google_ads_write behaves as it did before YouTube ads existed. */
+  youtubeRulesOn?: () => boolean;
 }
 
 /**
@@ -212,7 +222,15 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
     const { googleAdsService } = await import('../services/googleAdsService');
     const rows = await googleAdsService.queryReporting(userId, customerId, `${GAQL[kind]}'${resourceName}'`);
     if (MULTI_ROW[kind]) return mapGoogleReadRows(kind, rows);
-    return rows.length === 1 ? mapGoogleReadRow(kind, rows[0]) : null;
+    const mapped = rows.length === 1 ? mapGoogleReadRow(kind, rows[0]) : null;
+    if (mapped && kind === 'budget' && youtubeAdsWritesEnabled()) {
+      // Which kinds of campaign use this budget: a Demand Gen / Video campaign's budget is not changed through this tool.
+      // Sorted and de-duplicated so the preview fingerprint does not depend on the order Google returns the rows in.
+      mapped.channelTypes = await googleAdsService.queryReporting(userId, customerId,
+        `SELECT campaign.advertising_channel_type FROM campaign WHERE campaign.status != 'REMOVED' AND campaign.campaign_budget = '${resourceName}'`)
+        .then((r: Array<{ campaign?: { advertisingChannelType?: string } }>) => [...new Set(r.map((x) => String(x?.campaign?.advertisingChannelType ?? '')).filter(Boolean))].sort(), () => null);
+    }
+    return mapped;
   },
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
@@ -378,7 +396,7 @@ const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() 
 /** Double-width scripts (CJK, Hangul, kana, fullwidth forms) that Google counts as two characters toward ad-text limits. */
 const DOUBLE_WIDTH = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
 /** Characters as Google counts them for these limits: code points, double-width scripts weighted 2. */
-const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
+export const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
 const normalizeKeyword = (text: string) => text.trim().replace(/\s+/g, ' ').toLowerCase();
 const keywordKey = (k: { text: string; matchType: string }) => `${k.matchType}:${normalizeKeyword(k.text)}`;
 
@@ -692,6 +710,53 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
 }
 
 
+/**
+ * ENG-3264 (child of ENG-1970): map a Google write on an existing object to risk-policy changes.
+ * CREATE / ADD make new PAUSED objects (never serving) and ASSET UPLOAD cannot spend, so they are
+ * not classified. Shadow/telemetry only.
+ */
+export function googleWriteToCampaignChanges(
+  userId: string,
+  customerId: string,
+  entity: string,
+  action: string,
+  v: Pick<ValidatedWrite, 'target' | 'parent' | 'budgetMicros' | 'expectedStatus' | 'expectedEdit' | 'expectedAdContent'>,
+  prior: any,
+): CampaignChange[] {
+  const base = { orgId: userId, provider: 'google_ads' };
+  if (entity === 'KEYWORD' && action === 'ADD_NEGATIVE' && v.parent) {
+    return [{ ...base, objectId: `${customerId}:${v.parent.kind}:${v.parent.resourceName}`, kind: 'targeting', field: 'negative_keywords', value: null, reversible: true }];
+  }
+  if (!v.target || action === 'CREATE' || action === 'ADD' || action === 'UPLOAD') return [];
+  const at = { ...base, objectId: `${customerId}:${v.target.kind}:${v.target.resourceName}` };
+  if (action === 'REMOVE') return [{ ...at, kind: 'delete', field: 'status', value: 'REMOVED', reversible: false }];
+  if (entity === 'CAMPAIGN_CONVERSION_GOAL') return [{ ...at, kind: 'conversion_definition', field: 'biddable', value: null, reversible: true }];
+  if (v.expectedStatus === 'PAUSED') return [{ ...at, kind: 'pause', field: 'status', value: 'PAUSED', reversible: true }];
+  if (v.expectedStatus === 'ENABLED') return [{ ...at, kind: 'activation', field: 'status', value: 'ENABLED', reversible: true }];
+  const out: CampaignChange[] = [];
+  if (v.budgetMicros !== undefined) {
+    const was = prior?.amountMicros;
+    // Unknown prior fails closed to an increase.
+    const kind = Number.isFinite(was) && v.budgetMicros <= was ? 'budget_decrease' : 'budget_increase';
+    out.push({ ...at, kind, field: 'daily_budget', value: v.budgetMicros, reversible: true });
+  }
+  const e = v.expectedEdit;
+  if (e?.cpcBidMicros !== undefined) out.push({ ...at, kind: 'bid_adjustment', field: 'cpc_bid', value: e.cpcBidMicros, reversible: true });
+  if (e && (e.searchPartners !== undefined || e.displayNetwork !== undefined)) {
+    out.push({ ...at, kind: 'targeting', field: 'networks', value: { searchPartners: e.searchPartners, displayNetwork: e.displayNetwork }, reversible: true });
+  }
+  const copy = [...(e?.name !== undefined ? ['name'] : []), ...Object.keys(v.expectedAdContent ?? {})];
+  if (copy.length) out.push({ ...at, kind: 'creative_copy_edit', field: copy.sort().join(','), value: null, reversible: true });
+  return out;
+}
+
+function defaultGoogleShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
+
 const CREATED: Record<string, { kind: GoogleReadKind; field: string }> = {
   BUDGET: { kind: 'budget', field: 'budgetResourceName' },
   CAMPAIGN: { kind: 'campaign', field: 'campaignResourceName' },
@@ -785,6 +850,49 @@ function outcomeUnknown(result: any): boolean {
   return !Number.isInteger(code) || code >= 500;
 }
 
+/**
+ * Campaign types reserved for youtube_ads_write: YouTube ads are Demand Gen campaigns, and classic Video campaigns cannot be
+ * changed through the API at all. Same list as YOUTUBE_CAMPAIGN_TYPES in services/youtubeAdsReadService.ts, which is not imported
+ * here so this module does not load the Google service stack up front; a test pins the two together.
+ */
+export const YOUTUBE_RESERVED_CAMPAIGN_TYPES: readonly string[] = ['DEMAND_GEN', 'VIDEO'];
+
+/**
+ * The rule keys on the campaign type, not the tool: while youtube_ads_write is offered, google_ads_write never starts, edits or
+ * re-budgets a Demand Gen or Video campaign (only pausing, which stops spend, stays open). Called only once the type is known.
+ */
+function refuseYouTubeCampaign(channelType: unknown, what: string): void {
+  if (!YOUTUBE_RESERVED_CAMPAIGN_TYPES.includes(String(channelType))) return;
+  throw new MetaToolkitRefusal(channelType === 'VIDEO'
+    ? `${what} belongs to a classic Video campaign. The Google Ads API cannot change those; google_ads_write can only pause one. Change it in Google Ads. Nothing was sent.`
+    : `${what} belongs to a Demand Gen (YouTube) campaign. Those are changed with youtube_ads_write (google_ads_write can only pause them). Nothing was sent.`);
+}
+
+/** A budget shared with a Demand Gen / Video campaign is changed with youtube_ads_write. A failed check is a refusal. */
+function refuseYouTubeBudget(budget: GoogleBudgetState): void {
+  if (budget.channelTypes === null) throw new MetaToolkitRefusal('Could not check which campaigns use this budget, so nothing was sent. Try again shortly.');
+  for (const type of budget.channelTypes ?? []) refuseYouTubeCampaign(type, `Budget "${budget.name ?? budget.resourceName}"`);
+}
+
+/**
+ * Advertising channel type of the campaign a status or edit target belongs to: a campaign is its own; an ad group or asset
+ * group names its campaign; a keyword or ad reaches it through its ad group. undefined when any step cannot be read.
+ */
+async function campaignTypeOf(
+  deps: GoogleToolkitWriteDeps, userId: string, cid: string, kind: GoogleReadKind,
+  prior: { channelType?: string; campaign?: string; adGroup?: string },
+): Promise<string | undefined> {
+  if (kind === 'campaign') return prior.channelType;
+  let campaignRn: unknown;
+  if (kind === 'ad_group' || kind === 'asset_group' || kind === 'campaign_conversion_goal') {
+    campaignRn = prior.campaign;
+  } else if ((kind === 'keyword' || kind === 'ad') && isCustomerResource(cid, 'ad_group', prior.adGroup)) {
+    campaignRn = (await deps.read(userId, cid, 'ad_group', prior.adGroup).catch(() => null))?.campaign;
+  }
+  if (!isCustomerResource(cid, 'campaign', campaignRn)) return undefined;
+  return (await deps.read(userId, cid, 'campaign', campaignRn).catch(() => null))?.channelType;
+}
+
 const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
@@ -858,6 +966,7 @@ export async function executeGoogleToolkitWrite(
   const action = String(args.action);
   const validated = validateGoogleWriteShape(args, currency);
   const cid = String(validated.dispatchArgs.customer_id);
+  const youtubeRulesOn = (deps.youtubeRulesOn ?? youtubeAdsWritesEnabled)();
 
   try {
     await deps.assertReady(userId);
@@ -898,6 +1007,13 @@ export async function executeGoogleToolkitWrite(
   if (op === 'CAMPAIGN_CONVERSION_GOAL UPDATE') {
     const prior = await deps.read(userId, cid, 'campaign_conversion_goal', validated.target!.resourceName);
     if (!prior || typeof prior.biddable !== 'boolean') refuseNotFound('Campaign conversion goal', validated.target!.resourceName);
+    if (youtubeRulesOn) {
+      // Which goal drives bidding is a bidding change: for a Demand Gen / Video campaign it is not made through this tool.
+      const what = `Conversion goal ${prior.category ?? ''} for campaign "${prior.name ?? prior.campaign}"`;
+      const type = await campaignTypeOf(deps, userId, cid, 'campaign_conversion_goal', prior);
+      if (!type) throw new MetaToolkitRefusal(`Could not check which kind of campaign ${what} belongs to, so nothing was sent. Try again shortly.`);
+      refuseYouTubeCampaign(type, what);
+    }
     state = { prior };
     lines.push(`Campaign "${prior.name ?? prior.campaign ?? prior.resourceName}", category ${prior.category}, origin ${prior.origin}: biddable ${prior.biddable} → ${args.biddable}.`);
     if (args.biddable === false && prior.biddable === true && isCustomerResource(cid, 'campaign_conversion_goals', prior.campaign)) {
@@ -920,6 +1036,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'BUDGET UPDATE') {
     const prior: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', validated.target!.resourceName);
     if (!prior) refuseNotFound('Budget', validated.target!.resourceName);
+    if (youtubeRulesOn && prior) refuseYouTubeBudget(prior);
     state = { prior };
     lines.push(`Change budget "${prior!.name ?? prior!.resourceName}": ${money(prior!.amountMicros)} → ${money(validated.budgetMicros!)}.`);
     const note = sharedNote(prior!);
@@ -958,6 +1075,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'AD_GROUP CREATE') {
     const campaign: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', String(validated.dispatchArgs.campaign_resource_name));
     if (!campaign) refuseNotFound('Campaign', String(validated.dispatchArgs.campaign_resource_name));
+    if (youtubeRulesOn && campaign) refuseYouTubeCampaign(campaign.channelType, `Campaign "${campaign.name ?? campaign.resourceName}"`);
     state = { campaign };
     const bid = validated.dispatchArgs.cpc_bid_micros as number | undefined;
     lines.push(`Create ${args.type} ad group "${args.name}" in campaign "${campaign!.name ?? campaign!.resourceName}" (campaign is ${campaign!.status})${bid !== undefined ? `, max CPC ${formatMicros(bid, currency)} (= ${bid} micros)` : ''}.`);
@@ -1019,6 +1137,13 @@ export async function executeGoogleToolkitWrite(
       throw new MetaToolkitRefusal('Negative keywords have no status to change. Use KEYWORD REMOVE to stop excluding it. Nothing was sent.');
     }
     state = { prior };
+    if (youtubeRulesOn && !(validated.expectedStatus === 'PAUSED' && !validated.expectedEdit && !validated.expectedAdContent)) {
+      // Anything but a plain pause: refuse YouTube (Demand Gen / Video) campaigns here, and refuse when the type cannot be read.
+      const what = `${noun} "${prior.name ?? prior.resourceName}"`;
+      const type = await campaignTypeOf(deps, userId, cid, kind, prior);
+      if (!type) throw new MetaToolkitRefusal(`Could not check which kind of campaign ${what} belongs to, so nothing was sent. Try again shortly.`);
+      refuseYouTubeCampaign(type, what);
+    }
     if (validated.expectedAdContent) {
       // ENG-2979: only responsive search ads are editable; current vs new, status untouched.
       if (prior.type !== 'RESPONSIVE_SEARCH_AD') {
@@ -1129,7 +1254,17 @@ export async function executeGoogleToolkitWrite(
   const secret = deps.secret();
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n') });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3264): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior)) {
+        (deps.shadowClassify ?? defaultGoogleShadowClassify)(change, classifyCampaignChange(change, null));
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {

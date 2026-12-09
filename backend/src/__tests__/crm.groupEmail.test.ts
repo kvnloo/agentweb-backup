@@ -30,6 +30,9 @@ import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchCo
 import router, { runMailboxGroupEmailBackground } from '../routes/crm';
 import * as sendAsSenderModule from '../services/sendAsSender';
 
+// Mirrors crm.ts BACKGROUND_RUN_STALE_MS (ENG-2929).
+const BACKGROUND_RUN_STALE_MS_FOR_TEST = 2 * 60 * 1000;
+
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadListsByUserId: jest.fn(),
@@ -1031,6 +1034,80 @@ describe('CRM Group Email Endpoints', () => {
         resetStore();
       });
 
+      const sender3236 = { id: 'gm-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
+      const runInput3236 = (n: number) => ({
+        userId: 'test-user-id', listId: 'list-1', sender: sender3236, subject: 'Hi', htmlContent: '<p/>',
+        leads: manyLeads(n), buildMessage: (l: any) => ({ to: l.email, subject: 'Hi', html: '<p/>', headers: {} }),
+      });
+      const ownedRecord = (n: number) => ({ listId: 'list-1', skippedLeadIds: manyLeads(n).map((l: any) => l.leadId), sentSoFar: 0, totalOriginal: n, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c' });
+      const stopLogs = (spy: jest.SpyInstance) =>
+        spy.mock.calls.filter((c: any[]) => typeof c[0] === 'string' && c[0].includes('[ENG-3236] background group email stopped')).map((c: any[]) => c[1]);
+
+      it('ENG-3236: a timed-out send is recorded as failed and the loop continues to the next lead', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender')
+          .mockRejectedValueOnce(new sendAsSenderModule.SenderSendTimeoutError(sender3236, 60000))
+          .mockResolvedValue(undefined as any);
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const st = casStore(ownedRecord(3));
+        const result = await runMailboxGroupEmailBackground(runInput3236(3), 'run-a');
+        expect(providerSend).toHaveBeenCalledTimes(3);
+        expect(result).toMatchObject({ sent: 2, failed: 1, aborted: false });
+        // The timed-out lead stays owed for resume, and the run releases ownership.
+        expect(st.record.skippedLeadIds).toEqual(['0']);
+        expect(st.record.backgroundRunId).toBeUndefined();
+        const [stop] = stopLogs(logSpy);
+        expect(stop).toMatchObject({ reason: 'completed_with_failures', sent: 2, failed: 1, timedOut: 1, total: 3, runId: 'run-a' });
+        providerSend.mockRestore(); logSpy.mockRestore(); errSpy.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3236: logs reason=completed when every lead sends', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        casStore(ownedRecord(2));
+        await runMailboxGroupEmailBackground(runInput3236(2), 'run-a');
+        expect(stopLogs(logSpy)).toEqual([expect.objectContaining({ reason: 'completed', sent: 2, failed: 0, timedOut: 0 })]);
+        providerSend.mockRestore(); logSpy.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3236: logs reason=cancelled when the run loses ownership of its record', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        casStore(null); // dismissed: no record left to own
+        const result = await runMailboxGroupEmailBackground(runInput3236(2), 'run-a');
+        expect(result.aborted).toBe(true);
+        expect(stopLogs(logSpy)).toEqual([expect.objectContaining({ reason: 'cancelled', sent: 0 })]);
+        providerSend.mockRestore(); logSpy.mockRestore(); errSpy.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3236: logs reason=daily_limit when the sender cap stops the run', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new sendAsSenderModule.SenderDailyLimitExceededError('gm-1', 10));
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        casStore(ownedRecord(2));
+        await runMailboxGroupEmailBackground(runInput3236(2), 'run-a');
+        expect(stopLogs(logSpy)).toEqual([expect.objectContaining({ reason: 'daily_limit' })]);
+        providerSend.mockRestore(); logSpy.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3236: logs reason=error (and rethrows) when the run crashes', async () => {
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        (getPendingBatch as jest.Mock).mockRejectedValue(new Error('dynamo down'));
+        await expect(runMailboxGroupEmailBackground(runInput3236(2), 'run-a')).rejects.toThrow('dynamo down');
+        expect(stopLogs(errSpy)).toEqual([expect.objectContaining({ reason: 'error', error: 'dynamo down' })]);
+        providerSend.mockRestore(); errSpy.mockRestore();
+        resetStore();
+      });
+
+      it('ENG-3236: a single send times out well before the run would be considered stale', () => {
+        expect(sendAsSenderModule.MAILBOX_SEND_TIMEOUT_MS).toBeLessThan(BACKGROUND_RUN_STALE_MS_FOR_TEST);
+      });
+
       it('ENG-2929: a new send to a half-sent list only emails leads still owed', async () => {
         mailboxSenderConfig();
         const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
@@ -1495,6 +1572,30 @@ describe('CRM Group Email Endpoints', () => {
 
       expect(getPendingBatch).toHaveBeenCalledWith('test-user-id', 'list-1');
       expect(mockRes.json).toHaveBeenCalledWith({ batch });
+    });
+
+    it('ENG-3236: reports a background run whose heartbeat went stale as stalled', async () => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+      const old = new Date(Date.now() - BACKGROUND_RUN_STALE_MS_FOR_TEST - 1000).toISOString();
+      const batch = { listId: 'list-1', skippedLeadIds: ['4'], sentSoFar: 3, totalOriginal: 5, backgroundRunId: 'run-a', backgroundHeartbeatAt: old };
+      (getPendingBatch as jest.Mock).mockResolvedValue(batch);
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const handler = findHandler('/lists/:listId/group-email/pending', 'get');
+      await handler!(mockReq, mockRes);
+      expect(mockRes.json).toHaveBeenCalledWith({ batch, backgroundStatus: 'stalled' });
+      expect(warnSpy.mock.calls.some((c: any[]) => String(c[0]).includes('[ENG-3236]'))).toBe(true);
+      warnSpy.mockRestore();
+      (getPendingBatch as jest.Mock).mockResolvedValue(null);
+    });
+
+    it('ENG-3236: reports a background run with a fresh heartbeat as running', async () => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+      const batch = { listId: 'list-1', skippedLeadIds: ['4'], sentSoFar: 3, totalOriginal: 5, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString() };
+      (getPendingBatch as jest.Mock).mockResolvedValue(batch);
+      const handler = findHandler('/lists/:listId/group-email/pending', 'get');
+      await handler!(mockReq, mockRes);
+      expect(mockRes.json).toHaveBeenCalledWith({ batch, backgroundStatus: 'running' });
+      (getPendingBatch as jest.Mock).mockResolvedValue(null);
     });
 
     it('returns { batch: null } when there is nothing pending', async () => {

@@ -452,6 +452,21 @@ export async function describeImage(
           console.warn(
             `AgentMode: describeImage could not decode uploaded image (content-type "${contentType || 'none'}"); fast-failing with re-upload guidance`
           );
+          // ENG-3255: when the agent passed a web page / document URL (text/html,
+          // application/json, ...) instead of a direct image link, "re-upload the
+          // logo" is wrong guidance and invites retrying the same URL; say what to pass.
+          const baseType = contentType.toLowerCase();
+          if (!baseType.startsWith('image/') && (baseType.startsWith('text/') || /(html|json|xml|pdf)/.test(baseType))) {
+            return {
+              success: false,
+              retryable: false,
+              message:
+                `This URL returned a ${contentType} document, not an image file, so it cannot be analyzed as an image. ` +
+                'Do not retry the same URL. Pass a direct link to the image file itself (a URL that serves image/png, image/jpeg, image/webp or image/gif), ' +
+                'or use a page-reading or screenshot tool if you need to see the web page.',
+              error: 'URL is not an image',
+            };
+          }
           return {
             success: false,
             retryable: false,

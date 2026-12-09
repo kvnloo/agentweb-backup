@@ -14,10 +14,12 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
 import adminVendorRatesRoutes from "./routes/adminVendorRates";
 import adminCustomSubscriptionLinksRoutes from "./routes/adminCustomSubscriptionLinks";
+import clientAllowanceAdminRoutes from "./routes/clientAllowanceAdmin";
 import internalUsageRoutes from "./routes/internalUsage";
 import configRouter from "./routes/config";
 import browserCookiesRouter from "./routes/browserCookies";
@@ -460,12 +462,14 @@ app.use("/api/schedules", scheduleRoutes);
 app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRoutes));
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
 app.use("/api/admin", mcpUsageAdminRoutes);
 app.use("/api/admin", adminV0CreditsRoutes);
 app.use("/api/admin", adminVendorRatesRoutes);
 app.use("/api/admin", adminCustomSubscriptionLinksRoutes);
+app.use("/api/admin", clientAllowanceAdminRoutes); // ENG-528: read-only (GET) allowance inspection
 app.use("/api/internal", internalUsageRoutes);
 // ENG-2109: MCP endpoint for claude -p sessions this backend spawned. Local-only; see routes/toolBridge.ts.
 app.use("/internal/tool-bridge", createToolBridgeRouter(toolBridgeMcp));
