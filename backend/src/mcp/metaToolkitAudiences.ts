@@ -38,6 +38,7 @@ import {
   batches, buildAudienceSpec, hashIdentifiers, identifiersDigest, type HashedIdentifiers,
 } from './metaToolkitAudienceSources';
 import { AUDIENCE_READ_ACTIONS, AUDIENCE_TOOL_NAME, AUDIENCE_WRITE_ACTIONS } from './zomaToolDefinitions';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export type GraphMethod = 'GET' | 'POST' | 'DELETE';
 
@@ -60,6 +61,40 @@ export interface MetaToolkitAudienceDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: ConsumedTokens;
+  /** ENG-3272: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3272 (child of ENG-1970): map an audience write preview to one risk-policy change.
+ * DELETE cannot be undone; every other audience write changes who ads reach (targeting).
+ * No audience name or identifiers are logged. Shadow/telemetry only.
+ */
+export function metaAudienceToCampaignChange(userId: string, accountId: string, action: string, audienceId: unknown): CampaignChange {
+  const isDelete = action === 'DELETE';
+  return {
+    orgId: userId, provider: 'meta_ads',
+    objectId: `${normAccount(accountId)}:audience:${audienceId ? String(audienceId) : 'new'}`,
+    kind: isDelete ? 'delete' : 'targeting', field: 'audience', value: null, reversible: !isDelete,
+  };
+}
+
+function defaultMetaAudienceShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
+
+function emitAudienceShadow(ctx: Ctx, action: string, fingerprintData: Record<string, unknown>): void {
+  try {
+    const audienceId = fingerprintData.audienceId ?? (fingerprintData.audience as any)?.id;
+    const change = metaAudienceToCampaignChange(ctx.userId, ctx.accountId, action, audienceId);
+    const out = (ctx.deps.shadowClassify ?? defaultMetaAudienceShadowClassify)(change, classifyCampaignChange(change, null));
+    if (out && typeof (out as Promise<void>).catch === 'function') (out as Promise<void>).catch(() => undefined);
+  } catch {
+    // Shadow telemetry must never affect the preview.
+  }
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -227,7 +262,10 @@ async function guarded(ctx: Ctx, action: string, fingerprintData: Record<string,
   const secret = ctx.deps.secret();
   const preview = ['PREVIEW — nothing has changed yet.', ...lines].filter(Boolean).join('\n');
   const fresh = () => previewResponse({ secret, userId: ctx.userId, now, fingerprint, preview });
-  if (ctx.confirm !== true) return fresh();
+  if (ctx.confirm !== true) {
+    emitAudienceShadow(ctx, action, fingerprintData);
+    return fresh();
+  }
   if (!previewTokenMatches(ctx.previewToken, secret, ctx.userId, fingerprint, now)) {
     return {
       ...fresh(),
