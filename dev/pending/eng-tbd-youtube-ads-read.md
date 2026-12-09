@@ -5,4 +5,4 @@
 - Metered as one tool-use event on platform `google_ads` carrying the tool name `youtube_ads_read`; a call that reports failure in-band is not metered.
 - Inputs are ids matched against digits, dates matched against a real calendar date, and values from closed lists. There is no free-form query argument.
 - The existing Search-only diagnosis in `googleAdsService.getServingChainStatus` is untouched; `youtube_ads_read DIAGNOSE` covers Demand Gen and Video campaigns.
-- Unverified: nothing here has run against a real YouTube campaign. Field names were checked against the v24 reference; the first real read is the Phase 0 spike.
+- Unverified: nothing here has run against a real YouTube campaign. Most field names were checked against the v24 RPC field pages and the Demand Gen guides (written for v26); the first real read is the live check.
