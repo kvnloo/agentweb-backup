@@ -799,7 +799,7 @@
   {
     "name": "create_knowledge_base_file",
     "listed": false,
-    "description": "Create a plain-text or markdown file in one of your own knowledge bases (max 1048576 bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (knowledge-base.txt) holds the content. Returns the stored file key, size and sha256. From outside, needs an API key with the knowledge:write scope and a request_ref.",
+    "description": "Create a plain-text or markdown file in one of your own knowledge bases (max 1048576 bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (knowledge-base.txt) holds the content. Returns the stored file key, size and sha256.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -822,12 +822,11 @@
         "request_ref": {
           "type": "string",
           "maxLength": 500,
-          "description": "Required from an API key: the request this write answers (a ticket id or a link), at most 500 characters. Logged with the write."
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
-        "content",
-        "request_ref"
+        "content"
       ]
     },
     "sideEffect": "write",
@@ -1004,7 +1003,7 @@
   {
     "name": "delete_knowledge_base_file",
     "listed": false,
-    "description": "Delete one uploaded or attached file from one of your own knowledge bases. The main knowledge-base.txt file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone. From outside, needs an API key with the knowledge:delete scope and a request_ref.",
+    "description": "Delete one uploaded or attached file from one of your own knowledge bases. The main knowledge-base.txt file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1023,13 +1022,12 @@
         "request_ref": {
           "type": "string",
           "maxLength": 500,
-          "description": "Required from an API key: the request this write answers (a ticket id or a link), at most 500 characters. Logged with the write."
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
         "kb_id",
-        "file_name",
-        "request_ref"
+        "file_name"
       ]
     },
     "sideEffect": "write",
@@ -6031,7 +6029,7 @@
   {
     "name": "update_knowledge_base_file_content",
     "listed": false,
-    "description": "Replace the full content of an existing text or markdown file in one of your own knowledge bases (max 1048576 bytes, no binary). Returns the stored file key, size and sha256. From outside, needs an API key with the knowledge:write scope and a request_ref.",
+    "description": "Replace the full content of an existing text or markdown file in one of your own knowledge bases (max 1048576 bytes, no binary). Returns the stored file key, size and sha256.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -6050,14 +6048,13 @@
         "request_ref": {
           "type": "string",
           "maxLength": 500,
-          "description": "Required from an API key: the request this write answers (a ticket id or a link), at most 500 characters. Logged with the write."
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
         "kb_id",
         "file_name",
-        "content",
-        "request_ref"
+        "content"
       ]
     },
     "sideEffect": "write",

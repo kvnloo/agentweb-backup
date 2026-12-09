@@ -66,17 +66,15 @@ export const API_KEY_SCOPE_GTM_EMAIL = 'gtm:email';
  */
 export const API_KEY_SCOPE_CONTENT_PUBLISH = 'content:publish';
 /**
- * Knowledge-base writes over MCP for outside agents (ENG-3250). Opt-in like the others, and for `aw_` keys only: a file an outside agent
- * writes lands in the account's knowledge base, which Emma reads for that user and (through org sharing) for the other members of the org.
- * `knowledge:write` creates a file or replaces one (`create_knowledge_base_file`, `update_knowledge_base_file_content`); `knowledge:delete`
- * removes one (`delete_knowledge_base_file`) and is never implied by `knowledge:write`. A signed-in OAuth client does not get either, and a
- * delegated (admin-as-customer) session cannot grant them.
+ * Knowledge-base writes over MCP for outside agents (ENG-3250), for `aw_` keys only. These are an extra, narrow way in: the three KB
+ * write tools stay callable by `tools:execute` keys and OAuth clients exactly as before. A key that holds `knowledge:write` (create and
+ * update: `create_knowledge_base_file`, `update_knowledge_base_file_content`) or `knowledge:delete` (`delete_knowledge_base_file`, never
+ * implied by `knowledge:write`) but not `tools:execute` may call the matching tools (registry `narrowScope`).
  *
- * Unlike the scopes above, a key that holds either one is also refused `tools:execute` and every other scope when it is minted
- * (knowledgeScopeConflict, enforced in agentApiKeyService.generateKey): it may hold `tools:read` and nothing else. `tools:execute` reaches
- * the agent-run tools (AGENT_EXECUTION_TOOLS), and an Emma run reaches Emma's own knowledge-base tools with no scope, no request_ref and no
- * audit line, so a knowledge key that could start a run would not be bounded by any of this. Every call needs a `request_ref` and writes
- * an audit line (mcp/server/kbWriteGate.ts).
+ * A new key that holds either one is refused `tools:execute` and every other scope when it is minted (knowledgeScopeConflict, enforced in
+ * agentApiKeyService.generateKey): it may hold `tools:read` and nothing else, so it can never start an Emma run (which reaches Emma's own
+ * KB tools ungated). A narrow knowledge key must name a `request_ref`, its stored key and org are re-checked, and every call to the three
+ * tools, by anyone, writes an audit line (mcp/server/kbWriteGate.ts).
  */
 export const API_KEY_SCOPE_KNOWLEDGE_WRITE = 'knowledge:write';
 export const API_KEY_SCOPE_KNOWLEDGE_DELETE = 'knowledge:delete';
@@ -120,7 +118,7 @@ function toolNameOf(message: unknown): string {
   return typeof name === 'string' ? name : '';
 }
 
-type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean } | undefined;
+type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean; narrowScope?: string } | undefined;
 
 export function requiredScopeForTool(name: string, lookup: ToolLookup): string {
   const tool = lookup(name);
@@ -178,7 +176,11 @@ export function findScopeDenial(body: unknown, granted: string[], lookup: ToolLo
     if ((message as any)?.method !== 'tools/call') continue;
     const tool = toolNameOf(message);
     const requiredScope = requiredScopeForTool(tool, lookup);
-    if (!scopeSatisfies(granted, requiredScope)) return { tool, requiredScope };
+    if (scopeSatisfies(granted, requiredScope)) continue;
+    // ENG-3250: a tool with a narrow scope also admits a key that holds just that scope.
+    const narrowScope = lookup(tool)?.narrowScope;
+    if (narrowScope && granted.includes(narrowScope)) continue;
+    return { tool, requiredScope };
   }
   return null;
 }
