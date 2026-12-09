@@ -82,7 +82,7 @@ export function metaAudienceToCampaignChange(userId: string, accountId: string, 
 function defaultMetaAudienceShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
   console.info(JSON.stringify({
     event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
-    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+    risk: c.risk, decision: c.decision, reasons: c.reasons,
   }));
 }
 
