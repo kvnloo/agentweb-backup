@@ -26,6 +26,7 @@ import {
 } from './compareProviderPolicy';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import type { ChatMessage } from '../chatbotService';
+import { omitAdminTurns } from '../../utils/adminOnlyMessageFilter';
 import { AGENTWEB_MODEL_ID } from './modelAccess';
 import { classifyToolErrorClass } from '../../utils/toolErrorClassifier';
 import type { UsageBlockPaygInput } from '../../utils/usageBlockCopy';
@@ -202,6 +203,7 @@ export interface CompareDeps {
   servedModelMatches(requestedCanonical: string, served: unknown): boolean | Promise<boolean>;
   /** Resolves a billing owner id for metering (org members pool onto the owner). */
   resolveBillingUserId(userId: string): Promise<string>;
+  adminToolNames(): readonly string[];
   callLLM(model: string, messages: Array<{ role: string; content: string }>, options: CompareCallOptions): Promise<unknown>;
   /**
    * ENG-55: provider data-collection policy (AW-Settings `model_compare_deny_data_collection`).
@@ -699,7 +701,10 @@ export async function compareModels(
       models.map((m, i) => classifyCandidate(deps, input.user, session.userId, m, canonical[i])),
     );
     const billingUserId = await deps.resolveBillingUserId(session.userId).catch(() => session.userId);
-    const messages = buildCompareMessages(session.messages, prompt);
+    // Same rule as a chat turn: without admin access the models do not read turns in which an admin tool ran.
+    // Before buildCompareMessages, which drops the tool rows that mark such a turn.
+    const readable = input.user.isAdmin ? session.messages : omitAdminTurns(session.messages ?? [], deps.adminToolNames());
+    const messages = buildCompareMessages(readable, prompt);
     const issuedAt = deps.now();
     const compareId = deps.newId();
     const secret = deps.getSecret();

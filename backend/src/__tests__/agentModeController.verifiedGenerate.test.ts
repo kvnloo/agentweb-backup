@@ -156,6 +156,27 @@ describe('AgentModeController - Verified Generate', () => {
       );
     });
 
+    it.each([
+      ['a support request', { isDelegated: true, adminUserId: 'admin-user', adminEmail: 'a@example.com' }, true],
+      ['an ordinary request', undefined, false],
+    ])('runs %s with that request\'s own support access', async (_who, delegateInfo, expected) => {
+      mockGenerateMarketingResponseWorkerService.runInWorker.mockResolvedValue({ ...mockResponse, toolCalls: [{ name: 'generate_image', arguments: {} }] });
+      const mockReq = {
+        user: { userId: mockUserId },
+        delegateInfo,
+        body: { sessionId: mockSessionId, startingMessage: 'Create an image', requiredFunctions: [{ functionName: 'generate_image', minCount: 1 }], keywords: [], attachments: [] },
+        on: jest.fn(),
+      } as unknown as Request;
+      const mockRes = { json: jest.fn(), status: jest.fn().mockReturnThis(), on: jest.fn() } as unknown as Response;
+
+      await agentModeController.verifiedGenerate(mockReq, mockRes);
+
+      expect(mockGenerateMarketingResponseWorkerService.runInWorker.mock.calls.length).toBeGreaterThan(0);
+      for (const [args] of mockGenerateMarketingResponseWorkerService.runInWorker.mock.calls as any[]) {
+        expect(args.isDelegatedAccess).toBe(expected);
+      }
+    });
+
     it('should retry when function calls are not met', async () => {
       // First attempt: no function calls
       const incompleteResponse = {

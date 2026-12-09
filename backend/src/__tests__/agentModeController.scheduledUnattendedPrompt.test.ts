@@ -151,18 +151,28 @@ describe('Scheduled lead-engagement run — assembled system prompt (E2E)', () =
     });
   });
 
-  it('derives delegated access from persisted session metadata when the caller omits it', async () => {
-    mockChatbotDb.getChatSession.mockResolvedValue({
-      ...scheduledSession,
-      delegateInfo: { isDelegated: true, adminUserId: 'admin-user' },
-    } as any);
+  // Support (admin) access belongs to the caller of a turn, never to the chat: a chat support opened is also the
+  // customer's own chat.
+  const supportOpened = () => ({ ...scheduledSession, delegateInfo: { isDelegated: true, adminUserId: 'admin-user' } } as any);
+  const workerGot = (isDelegatedAccess: boolean) =>
+    expect(mockWorker.runInWorker).toHaveBeenCalledWith(expect.objectContaining({ isDelegatedAccess }), expect.any(Function));
 
+  it('does not take support access from a support-opened chat when the caller has none', async () => {
+    mockChatbotDb.getChatSession.mockResolvedValue(supportOpened());
     await generateSessionResponse(SESSION_ID, 'Continue', USER_ID, scheduledSession.llmModel, []);
+    workerGot(false);
+  });
 
-    expect(mockWorker.runInWorker).toHaveBeenCalledWith(
-      expect.objectContaining({ isDelegatedAccess: true }),
-      expect.any(Function),
-    );
+  it('keeps support access when the caller of this turn says it has it', async () => {
+    mockChatbotDb.getChatSession.mockResolvedValue(supportOpened());
+    await generateSessionResponse(SESSION_ID, 'Continue', USER_ID, scheduledSession.llmModel, [], undefined, undefined, true);
+    workerGot(true);
+  });
+
+  it('never gives a share-link visitor turn support access', async () => {
+    mockChatbotDb.getChatSession.mockResolvedValue(supportOpened());
+    await generateSessionResponse(SESSION_ID, 'Continue', USER_ID, scheduledSession.llmModel, [], true, undefined, true);
+    workerGot(false);
   });
 
   it('persists a system message on the first turn of a scheduled session', async () => {
