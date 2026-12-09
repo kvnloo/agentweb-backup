@@ -63,6 +63,10 @@ describe('ENG-3259 direct provider SDK ratchet', () => {
     expect(findProviderImports("import type OpenAI from 'openai';")).toEqual(['openai']);
     expect(findProviderImports("const A = require('@anthropic-ai/sdk');")).toEqual(['@anthropic-ai/sdk']);
     expect(findProviderImports("} from '@google/genai';")).toEqual(['@google/genai']);
+    // ENG-3269: legacy Gemini SDK must not hide from the ratchet.
+    expect(findProviderImports("import { GoogleGenerativeAI } from '@google/generative-ai';")).toEqual([
+      '@google/generative-ai',
+    ]);
     expect(findProviderImports("await import('@aws-sdk/client-bedrock-runtime')")).toEqual([
       '@aws-sdk/client-bedrock-runtime',
     ]);

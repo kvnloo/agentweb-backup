@@ -12,6 +12,7 @@ export const DIRECT_PROVIDER_SDK_MODULES = [
   '@anthropic-ai/sdk',
   'openai',
   '@google/genai',
+  '@google/generative-ai',
   '@google-cloud/vertexai',
   '@aws-sdk/client-bedrock-runtime',
 ] as const;
@@ -83,5 +84,12 @@ export const DIRECT_PROVIDER_SDK_EXCEPTIONS: readonly DirectProviderException[] 
     owner: 'Harsha (ENG-1452)',
     reviewBy: '2027-03-01',
     removalCondition: 'Gemini Live realtime audio has no gateway equivalent; remove when the gateway supports realtime voice sessions.',
+  },
+  {
+    file: 'src/emma/impl/searchResearch.ts',
+    sdk: '@google/generative-ai',
+    owner: 'Harsha (ENG-3269)',
+    reviewBy: '2027-03-01',
+    removalCondition: 'Legacy Gemini SDK used by search/research tools; remove when those calls route through llmClients/callLLM (ENG-1452 AC1).',
   },
 ];
