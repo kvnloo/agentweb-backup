@@ -20,7 +20,7 @@ export type YouTubeReportPreset = (typeof YOUTUBE_REPORT_PRESETS)[number];
 /** Rows one read returns at most; a result that hit it says so. */
 export const YOUTUBE_LIST_LIMIT = 200;
 /** Ad group rows the channel-label read asks for: up to this many ad groups per listed campaign, so a label never rests on a cut list. */
-const YOUTUBE_CHANNEL_ROWS_LIMIT = YOUTUBE_LIST_LIMIT * 5;
+export const YOUTUBE_CHANNEL_ROWS_LIMIT = YOUTUBE_LIST_LIMIT * 5;
 /** Longest custom report range, in days. */
 export const YOUTUBE_REPORT_MAX_DAYS = 366;
 
@@ -166,6 +166,8 @@ const idOf = (value: unknown): string => String(value ?? '');
 
 const YOUTUBE_CHANNELS = [['youtubeInStream', 'YOUTUBE_IN_STREAM'], ['youtubeInFeed', 'YOUTUBE_IN_FEED'], ['youtubeShorts', 'YOUTUBE_SHORTS']] as const;
 const OTHER_CHANNELS = [['discover', 'DISCOVER'], ['gmail', 'GMAIL'], ['display', 'DISPLAY'], ['maps', 'MAPS']] as const;
+/** The YouTube placements a YouTube-only ad group has switched on (in-stream, in-feed, Shorts). */
+export const YOUTUBE_CHANNEL_COUNT = YOUTUBE_CHANNELS.length;
 
 export interface ChannelSummary {
   mode: 'SELECTED_CHANNELS' | 'CHANNEL_STRATEGY' | 'UNKNOWN';
@@ -219,11 +221,16 @@ const LABEL_NOTE: Record<CampaignChannelLabel, string> = {
   CLASSIC_VIDEO: 'A classic Video campaign: Zoma can read and report it but cannot change it. Changes are made in Google Ads.',
 };
 
+/** Said instead of a label when the ad group read hit its row cap: the labels would rest on a cut list. */
+const CHANNELS_CUT_NOTE = `There are ${YOUTUBE_CHANNEL_ROWS_LIMIT} or more Demand Gen ad groups in this account, more than Zoma can read to label campaigns, so do not say this is YouTube only. Check the channels in Google Ads.`;
+
 export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
   const [customerRows, rows, channelRows] = await Promise.all([
     src.query(youtubeQueries.customer()), src.query(youtubeQueries.campaigns()), src.query(youtubeQueries.campaignChannels()),
   ]);
   const currency = customerRows[0]?.customer?.currencyCode ?? null;
+  // The channel read is capped and googleAdsService cannot tell a capped read from a complete one, so a full batch means ad groups may be missing.
+  const channelsCut = channelRows.length >= YOUTUBE_CHANNEL_ROWS_LIMIT;
   const byCampaign = new Map<string, ChannelSummary[]>();
   for (const r of channelRows) {
     const id = idOf(r.campaign?.id);
@@ -232,7 +239,7 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
   const campaigns = rows.map((r: any) => {
     const id = idOf(r.campaign?.id);
     const type = String(r.campaign?.advertisingChannelType ?? '');
-    const label = campaignChannelLabel(type, byCampaign.get(id) ?? []);
+    const label = channelsCut && type !== 'VIDEO' ? 'UNKNOWN' : campaignChannelLabel(type, byCampaign.get(id) ?? []);
     return {
       id,
       name: r.campaign?.name ?? null,
@@ -245,10 +252,10 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
       start: r.campaign?.startDateTime ?? null,
       end: r.campaign?.endDateTime || null,
       channels: label,
-      channels_note: LABEL_NOTE[label],
+      channels_note: channelsCut && type !== 'VIDEO' ? CHANNELS_CUT_NOTE : LABEL_NOTE[label],
     };
   });
-  return { success: true, currency, campaigns, count: campaigns.length, ...(campaigns.length >= YOUTUBE_LIST_LIMIT ? { truncated: true } : {}) };
+  return { success: true, currency, campaigns, count: campaigns.length, ...(campaigns.length >= YOUTUBE_LIST_LIMIT || channelsCut ? { truncated: true } : {}) };
 }
 
 export async function listYouTubeAdGroups(src: YouTubeAdsSource, campaignId: string) {
@@ -368,14 +375,18 @@ export type YouTubeServingState =
 export interface YouTubeBlocker { state: YouTubeServingState; entity_id: string; reason: string }
 
 const dayOf = (value: unknown): string | null => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null);
+const DIAGNOSE_CUT_NOTE = `This campaign has ${YOUTUBE_LIST_LIMIT} or more ad groups or ads, more than Zoma can read in full, so its ad group, ad and channel state is not judged. Check it in Google Ads.`;
 const APPROVED = ['APPROVED', 'APPROVED_LIMITED', 'AREA_OF_INTEREST_ONLY'];
 const REVIEWED = ['REVIEWED', 'ELIGIBLE_MAY_SERVE'];
 
 /** The first blocker in this order is the state. Pure: all inputs are rows already read. */
 export function diagnoseFromRows(input: {
   campaignId: string; today: string; campaignRow: any; adGroupRows: any[]; adRows: any[]; assets: Map<string, any>; todayRow?: any;
+  /** The ad group or ad read hit its row cap: only the campaign and budget blockers can be trusted, never READY or DELIVERING. */
+  truncated?: boolean;
 }) {
   const { campaignRow, adGroupRows, adRows, assets, today } = input;
+  const cut = input.truncated === true;
   const campaign = campaignRow.campaign ?? {};
   const budget = campaignRow.campaignBudget ?? {};
   const blockers: YouTubeBlocker[] = [];
@@ -395,43 +406,47 @@ export function diagnoseFromRows(input: {
     channels: String(campaign.advertisingChannelType) === 'DEMAND_GEN' ? summarizeChannels(r) : undefined,
   }));
   const enabledGroups = groups.filter((g) => g.status === 'ENABLED');
-  if (!groups.length) block('BLOCKED_BY_AD_GROUP', input.campaignId, 'no ad groups');
-  else if (!enabledGroups.length) for (const g of groups) block('BLOCKED_BY_AD_GROUP', g.id, String(g.status));
-
   const ads = adRows.map((r) => shapeAd(r, assets));
   const liveGroupIds = new Set(enabledGroups.map((g) => g.id));
   const enabledAds = ads.filter((a) => a.status === 'ENABLED' && liveGroupIds.has(a.ad_group_id));
-  if (!ads.length) block('BLOCKED_BY_AD', input.campaignId, 'no ads');
-  else if (!enabledAds.length && enabledGroups.length) for (const a of ads) block('BLOCKED_BY_AD', a.id, String(a.status));
-  else if (enabledAds.length && !enabledAds.some((a) => APPROVED.includes(String(a.approval_status)) && REVIEWED.includes(String(a.review_status)))) {
-    for (const a of enabledAds) block('BLOCKED_BY_POLICY', a.id, `${a.approval_status}; ${a.review_status}`);
-  }
-  for (const a of enabledAds) {
-    for (const v of a.videos) {
-      if (v.approval === 'DISAPPROVED') block('BLOCKED_BY_POLICY', v.youtube_video_id ?? v.asset, `video ${v.youtube_video_id ?? v.asset} is DISAPPROVED`);
+  // From a cut list "no enabled ad group" or "no ad" could be false, so the ad group and ad blockers are only judged on complete lists.
+  if (!cut) {
+    if (!groups.length) block('BLOCKED_BY_AD_GROUP', input.campaignId, 'no ad groups');
+    else if (!enabledGroups.length) for (const g of groups) block('BLOCKED_BY_AD_GROUP', g.id, String(g.status));
+    if (!ads.length) block('BLOCKED_BY_AD', input.campaignId, 'no ads');
+    else if (!enabledAds.length && enabledGroups.length) for (const a of ads) block('BLOCKED_BY_AD', a.id, String(a.status));
+    else if (enabledAds.length && !enabledAds.some((a) => APPROVED.includes(String(a.approval_status)) && REVIEWED.includes(String(a.review_status)))) {
+      for (const a of enabledAds) block('BLOCKED_BY_POLICY', a.id, `${a.approval_status}; ${a.review_status}`);
+    }
+    for (const a of enabledAds) {
+      for (const v of a.videos) {
+        if (v.approval === 'DISAPPROVED') block('BLOCKED_BY_POLICY', v.youtube_video_id ?? v.asset, `video ${v.youtube_video_id ?? v.asset} is DISAPPROVED`);
+      }
     }
   }
 
   const impressions = num(input.todayRow?.metrics?.impressions);
   const cost = micros(input.todayRow?.metrics?.costMicros) ?? 0;
-  const state: YouTubeServingState = blockers[0]?.state ?? (impressions > 0 || cost > 0 ? 'DELIVERING' : 'READY');
+  const state: YouTubeServingState = blockers[0]?.state ?? (cut ? 'UNVERIFIED' : impressions > 0 || cost > 0 ? 'DELIVERING' : 'READY');
 
   const type = String(campaign.advertisingChannelType);
-  const label = campaignChannelLabel(type, groups.map((g) => g.channels).filter((c): c is ChannelSummary => !!c));
-  const notes: string[] = [LABEL_NOTE[label]];
+  const label: CampaignChannelLabel = cut && type !== 'VIDEO' ? 'UNKNOWN' : campaignChannelLabel(type, groups.map((g) => g.channels).filter((c): c is ChannelSummary => !!c));
+  const notes: string[] = [cut ? DIAGNOSE_CUT_NOTE : LABEL_NOTE[label]];
   if (campaign.primaryStatus && campaign.primaryStatus !== 'ELIGIBLE') {
     notes.push(`Google's own status for the campaign: ${campaign.primaryStatus}${(campaign.primaryStatusReasons ?? []).length ? ` (${campaign.primaryStatusReasons.join(', ')})` : ''}.`);
   }
   if (state === 'READY') notes.push('Nothing blocks delivery, but there are no impressions or spend yet today; new campaigns can take time to start.');
 
   return {
-    success: true,
+    success: state !== 'UNVERIFIED',
     campaign_id: input.campaignId,
     name: campaign.name ?? null,
     type,
     state,
     serving: state === 'DELIVERING',
     ready: state === 'READY' || state === 'DELIVERING',
+    ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${DIAGNOSE_CUT_NOTE}` } : {}),
+    ...(cut ? { truncated: true } : {}),
     blockers,
     notes,
     channels: label,
@@ -463,7 +478,9 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
       src.query(youtubeQueries.adGroups(campaignId)), src.query(youtubeQueries.ads(campaignId)), src.query(youtubeQueries.today(campaignId, today)),
     ]);
     const assets = await readVideoAssets(src, adRows);
-    return { ...diagnoseFromRows({ campaignId, today, campaignRow: campaignRows[0], adGroupRows, adRows, assets, todayRow: todayRows[0] }), checked_at: now.toISOString() };
+    // The two reads are capped, and a capped read looks complete to googleAdsService.
+    const truncated = adGroupRows.length >= YOUTUBE_LIST_LIMIT || adRows.length >= YOUTUBE_LIST_LIMIT;
+    return { ...diagnoseFromRows({ campaignId, today, campaignRow: campaignRows[0], adGroupRows, adRows, assets, todayRow: todayRows[0], truncated }), checked_at: now.toISOString() };
   } catch (error) {
     if (error instanceof MetaToolkitRefusal) throw error;
     // A failed read is a failure, said in one line, never a verdict.

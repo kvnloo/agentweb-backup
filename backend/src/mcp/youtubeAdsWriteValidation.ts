@@ -8,7 +8,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 // ── Spend limits (provisional: to confirm with Harsha) ───────────────────────
 
-export interface YouTubeCurrencyLimits {
+interface YouTubeCurrencyLimits {
   /** Lowest daily budget, major units. Google's own minimum is about USD 5 a day; these are rounded down so Zoma never refuses what Google accepts. */
   minDaily: number;
   /** Highest daily budget, major units (about USD 100). */
@@ -34,7 +34,7 @@ export const YOUTUBE_CURRENCY_LIMITS: Readonly<Record<string, YouTubeCurrencyLim
 /** At most this many times the current budget in one change. */
 const YOUTUBE_MAX_CHANGE_RATIO = 2;
 /** Google Ads money fields are in millionths of the currency unit. */
-export const MICROS_PER_UNIT = 1_000_000;
+const MICROS_PER_UNIT = 1_000_000;
 
 /** The upper-case currency code, or '' when there is none. Every currency comparison goes through this. */
 export const normalizeCurrency = (currency: unknown): string => (typeof currency === 'string' ? currency.trim().toUpperCase() : '');
@@ -56,7 +56,7 @@ export function youtubeLimitsForCurrency(currency: unknown): { limits: YouTubeCu
 
 // ── Surface, arguments and shape validation (pure) ───────────────────────────
 
-/** Arguments each operation accepts. The entity/action surface is YOUTUBE_WRITE_ENTITIES in the manifest (the tool's schema). */
+/** Arguments each operation accepts: the one definition of the write surface (YOUTUBE_WRITE_ENTITIES below is derived from its keys). */
 const COMMON = ['customer_id', 'entity_type', 'action'];
 const CREATE_ARGS = [
   'name', 'amount', 'bidding_strategy', 'target_cpa', 'contains_eu_political_advertising', 'location_target_ids', 'language_ids', 'final_url',
@@ -71,12 +71,23 @@ const ALLOWED: Record<string, string[]> = {
   'BUDGET UPDATE': ['budget_resource_name', 'amount'],
 };
 
+/** entity_type -> actions the write tool accepts, derived from ALLOWED so the tool's schema and the shape check cannot drift. */
+export const YOUTUBE_WRITE_ENTITIES: Readonly<Record<string, readonly string[]>> = Object.freeze(
+  Object.keys(ALLOWED).reduce<Record<string, string[]>>((byEntity, op) => {
+    const [entity, action] = op.split(' ');
+    (byEntity[entity] ??= []).push(action);
+    return byEntity;
+  }, {}),
+);
+
 export const YOUTUBE_TEXT_LIMITS = {
   name: 100, businessName: 25, headline: { min: 1, max: 5, chars: 40 }, longHeadline: { min: 1, max: 5, chars: 90 }, description: { min: 1, max: 5, chars: 90 },
   videos: { min: 1, max: 5 }, locations: 50, languages: 10, listIds: 10,
 } as const;
 /** Smallest square logo the API reference accepts for Demand Gen video ads, pixels (128x128, 1:1 within 1%). */
 export const YOUTUBE_LOGO_MIN_PIXELS = 128;
+/** A logo counts as square when width / height is within this of 1 (Google: 1:1 within 1%). */
+export const YOUTUBE_LOGO_SQUARE_TOLERANCE = 0.01;
 /** Google's help page asks for at least 144x144; a smaller logo is accepted but warned about. */
 export const YOUTUBE_LOGO_RECOMMENDED_PIXELS = 144;
 /** Google's help page asks for at least this many unique headlines, long headlines and descriptions; fewer are accepted but warned about. */
@@ -84,9 +95,9 @@ export const YOUTUBE_RECOMMENDED_TEXT_COUNT = 3;
 const ALLOWED_MIN_AGES = [18, 25, 35, 45, 55, 65];
 const ALLOWED_MAX_AGES = [24, 34, 44, 54, 64];
 
-export type YouTubeBidding = 'MAXIMIZE_CLICKS' | 'MAXIMIZE_CONVERSIONS';
+type YouTubeBidding = 'MAXIMIZE_CLICKS' | 'MAXIMIZE_CONVERSIONS';
 
-export interface YouTubeAudienceSpec {
+interface YouTubeAudienceSpec {
   ageRanges: Array<{ minAge: number; maxAge?: number }>;
   genders: string[];
   includeUnknown: boolean;
@@ -120,6 +131,8 @@ export type ValidatedYouTubeWrite =
   | { kind: 'budget'; customerId: string; args: Record<string, unknown>; resourceName: string; amountMicros: number };
 
 const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+/** How much of a refused video value is echoed back in the message. */
+const VIDEO_ECHO_MAX = 80;
 const hasControlChars = (v: string) => [...v].some((ch) => ch.charCodeAt(0) < 0x20);
 
 /** An 11 character YouTube id from an id or a youtube.com / youtu.be link. Anything else is refused, never guessed. */
@@ -228,7 +241,7 @@ export function validateYouTubeWriteShape(args: any, currency: unknown): Validat
     `video_ids must be ${YOUTUBE_TEXT_LIMITS.videos.min}-${YOUTUBE_TEXT_LIMITS.videos.max} YouTube video ids or links.`);
   const videoIds = (args.video_ids as unknown[]).map((raw) => {
     const id = parseYouTubeVideoId(raw);
-    need(id, `"${String(raw).slice(0, 80)}" is not a YouTube video id or a youtube.com / youtu.be link.`);
+    need(id, `"${String(raw).slice(0, VIDEO_ECHO_MAX)}" is not a YouTube video id or a youtube.com / youtu.be link.`);
     return id as string;
   });
   need(new Set(videoIds).size === videoIds.length, 'video_ids contains the same video twice.');

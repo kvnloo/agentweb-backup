@@ -18,8 +18,8 @@ const AD_TEXT_FIELDS = ['headlines', 'long_headlines', 'descriptions', 'business
 
 /** The enable and budget checks read every ad group of a campaign; more than this and the YouTube-only rule cannot be shown to hold, so they refuse. */
 export const MAX_AD_GROUPS_CHECKED = 50;
-/** One create makes a handful of criteria (at most locations + languages + audience); this only bounds the read-back query. */
-const CRITERIA_READ_LIMIT = 200;
+/** One create makes a handful of criteria (at most locations + languages + audience); a read-back that returns this many cannot be shown to be complete. */
+export const CRITERIA_READ_LIMIT = 200;
 
 /** Resource names reach GAQL only after matching a strict per-customer pattern (the shape validator or the callers check it). */
 const checkedName = (customerId: string, collection: string, value: string, composite = false): string => {

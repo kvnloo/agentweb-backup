@@ -15,6 +15,7 @@
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { withUseWhen } from './zomaUseWhen';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
+import { YOUTUBE_WRITE_ENTITIES } from './youtubeAdsWriteValidation';
 import {
   diagnoseYouTubeCampaign, listYouTubeAdGroups, listYouTubeAds, listYouTubeCampaigns, openYouTubeAdsSource, parseReportRange,
   reportYouTubeCampaigns, requireNumericId, YOUTUBE_REPORT_PRESETS, type YouTubeAdsSource, type YouTubeReportRange,
@@ -23,14 +24,6 @@ import {
 export const YOUTUBE_ADS_READ_TOOL = 'youtube_ads_read';
 export const YOUTUBE_ADS_WRITE_TOOL = 'youtube_ads_write';
 const YOUTUBE_ADS_TOOL_NAMES = [YOUTUBE_ADS_READ_TOOL, YOUTUBE_ADS_WRITE_TOOL] as const;
-
-/** entity_type -> actions the write tool accepts (the full per-operation argument check is youtubeAdsToolkitWrites.validateYouTubeWriteShape). */
-const YOUTUBE_WRITE_ENTITIES: Record<string, readonly string[]> = {
-  CAMPAIGN: ['CREATE', 'UPDATE'],
-  AD_GROUP: ['UPDATE'],
-  AD: ['UPDATE'],
-  BUDGET: ['UPDATE'],
-};
 
 export function isYouTubeAdsToolkitWrite(name: string): boolean {
   return name === YOUTUBE_ADS_WRITE_TOOL;

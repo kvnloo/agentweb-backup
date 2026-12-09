@@ -31,8 +31,8 @@ import { buildYouTubeCreateOperations } from './youtubeAdsWriteOperations';
 import { lastId, MAX_AD_GROUPS_CHECKED, youtubeWriteQueries } from './youtubeAdsWriteQueries';
 import { readBackCreate } from './youtubeAdsWriteReadBack';
 import {
-  normalizeCurrency, validateYouTubeWriteShape, YOUTUBE_LOGO_MIN_PIXELS, YOUTUBE_LOGO_RECOMMENDED_PIXELS, YOUTUBE_RECOMMENDED_TEXT_COUNT, youtubeLimitsForCurrency,
-  type ValidatedYouTubeWrite, type YouTubeCreatePlan,
+  normalizeCurrency, validateYouTubeWriteShape, YOUTUBE_LOGO_MIN_PIXELS, YOUTUBE_LOGO_RECOMMENDED_PIXELS, YOUTUBE_LOGO_SQUARE_TOLERANCE,
+  YOUTUBE_RECOMMENDED_TEXT_COUNT, youtubeLimitsForCurrency, type ValidatedYouTubeWrite, type YouTubeCreatePlan,
 } from './youtubeAdsWriteValidation';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -42,8 +42,6 @@ import {
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
 // The pure parts live in youtubeAdsWriteValidation / Operations; the fixed queries and the read-back have their own modules.
-export { buildYouTubeCreateOperations } from './youtubeAdsWriteOperations';
-export { parseYouTubeVideoId, validateYouTubeWriteShape, YOUTUBE_CURRENCY_LIMITS } from './youtubeAdsWriteValidation';
 
 /** The scoreboard's create | edit | pause | approve for a YouTube write (same field every provider records). */
 export function youtubeWriteKind(args: Record<string, unknown>) {
@@ -52,7 +50,7 @@ export function youtubeWriteKind(args: Record<string, unknown>) {
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
 
-export interface YouTubeTrackingCheck { ok: boolean; message: string; warnings?: unknown[] }
+interface YouTubeTrackingCheck { ok: boolean; message: string; warnings?: unknown[] }
 
 export interface YouTubeWriteDeps {
   assertReady: (userId: string) => Promise<void>;
@@ -87,8 +85,15 @@ export const defaultYouTubeWriteDeps: YouTubeWriteDeps = {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/** Longest echo of free text (names, ad group names) in a preview or result. */
+const TEXT_LINE_MAX = 400;
+/** Longest echo of Google's error reason, and of a short reason quoted inside a longer message. */
+const GOOGLE_REASON_MAX = 500;
+const REASON_SNIPPET_MAX = 200;
+/** Longest echo of a landing-page measurement message. */
+const TRACKING_MESSAGE_MAX = 800;
 /** One line of text, bounded: Google's free text and names never reach a result unchanged. */
-const oneLine = (value: unknown, max = 400) => String(value ?? '').replace(/\s+/g, ' ').slice(0, max);
+const oneLine = (value: unknown, max = TEXT_LINE_MAX) => String(value ?? '').replace(/\s+/g, ' ').slice(0, max);
 const DAY_NOTE = 'Google can spend up to twice the daily budget on a single day; across a month it averages out to the daily budget.';
 
 /** A fixed query that must answer: a failed read is a refusal, never an empty answer. */
@@ -104,7 +109,7 @@ async function mustQuery(deps: YouTubeWriteDeps, userId: string, cid: string, ga
 function googleReason(error: unknown): string {
   const body = (error as any)?.response?.data?.error;
   const details = Array.isArray(body?.details) ? body.details.flatMap((d: any) => (Array.isArray(d?.errors) ? d.errors.map((e: any) => e?.message).filter(Boolean) : [])) : [];
-  return oneLine(details.length ? details.slice(0, 3).join('; ') : (error as any)?.message ?? error, 500);
+  return oneLine(details.length ? details.slice(0, 3).join('; ') : (error as any)?.message ?? error, GOOGLE_REASON_MAX);
 }
 
 /** A thrown mutate error that may still have been applied (timeout, network, 5xx). */
@@ -156,7 +161,10 @@ function budgetCeiling(policy: MetaSpendCeilingPolicy, proposed: unknown, prior:
 
 // ── Execute ──────────────────────────────────────────────────────────────────
 
-type Common = { userId: string; currency: string; deps: YouTubeWriteDeps; confirm: boolean; previewToken: unknown };
+type SpendLimits = ReturnType<typeof youtubeLimitsForCurrency>;
+/** `spend` is the per-currency limits, computed once up front; only a pause has none (it never needs a currency). */
+type Common = { userId: string; currency: string; deps: YouTubeWriteDeps; confirm: boolean; previewToken: unknown; spend?: SpendLimits };
+const spendOf = (common: Common): SpendLimits => common.spend ?? youtubeLimitsForCurrency(common.currency);
 
 /**
  * What Google Ads reports as the account currency must equal what Zoma holds: the per-currency limits are in that unit, and a
@@ -192,12 +200,13 @@ export async function executeYouTubeAdsWrite(userId: string, rawArgs: any, curre
   // Anything that can start or raise spend is checked against the currency limits; a pause never needs a currency, so it always works.
   const startsSpend = validated.kind !== 'status' || validated.status === 'ENABLED';
   let code = normalizeCurrency(currency);
+  let spend: SpendLimits | undefined;
   if (startsSpend) {
-    const { policy } = youtubeLimitsForCurrency(currency); // refuses a missing or unlisted currency, no I/O
-    if (validated.kind === 'create') budgetCeiling(policy, validated.plan.dailyBudgetMicros, undefined, code); // before any Google call
+    spend = youtubeLimitsForCurrency(currency); // refuses a missing or unlisted currency, no I/O
+    if (validated.kind === 'create') budgetCeiling(spend.policy, validated.plan.dailyBudgetMicros, undefined, code); // before any Google call
     code = await confirmedCurrency(deps, userId, validated.customerId, currency);
   }
-  const common: Common = { userId, currency: code, deps, confirm: confirm === true, previewToken };
+  const common: Common = { userId, currency: code, deps, confirm: confirm === true, previewToken, spend };
   if (validated.kind === 'create') return runCreate(validated, common);
   if (validated.kind === 'budget') return runBudgetUpdate(validated, common);
   return runStatusUpdate(validated, common);
@@ -226,7 +235,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
   const { userId, currency, deps } = common;
   const { plan: p } = v;
   const cid = v.customerId;
-  const { limits } = youtubeLimitsForCurrency(currency);
+  const { limits } = spendOf(common);
 
   // Names must be unique in the account; Google would reject the whole request, so say it now.
   if ((await mustQuery(deps, userId, cid, youtubeWriteQueries.campaignByName(p.name), 'the account campaigns')).length) {
@@ -244,7 +253,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
   if (logo.type !== 'IMAGE' || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
     throw new MetaToolkitRefusal(`Logo asset ${p.logoAsset} is not an image Zoma can check. Upload a square logo with google_ads_write ASSET UPLOAD asset_type LOGO. Nothing was sent.`);
   }
-  if (Math.abs(w / h - 1) > 0.01 || Math.min(w, h) < YOUTUBE_LOGO_MIN_PIXELS) {
+  if (Math.abs(w / h - 1) > YOUTUBE_LOGO_SQUARE_TOLERANCE || Math.min(w, h) < YOUTUBE_LOGO_MIN_PIXELS) {
     throw new MetaToolkitRefusal(`The logo is ${w}x${h} pixels; Demand Gen video ads need a square (1:1) logo of at least ${YOUTUBE_LOGO_MIN_PIXELS}x${YOUTUBE_LOGO_MIN_PIXELS}. Nothing was sent.`);
   }
   // Reuse a YouTube video asset the account already holds; never create a duplicate.
@@ -315,7 +324,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     `EU political advertising: declared as ${p.euPolitical ? 'CONTAINS' : 'does NOT contain'} political advertising targeted at the European Union (the user's own declaration).`,
     tracking === null ? 'Landing page: the measurement check could not run now; it runs again, and blocks, before any enable.'
       : tracking.ok ? `Landing page: ${tracking.warnings?.length ? 'measurable (a tag container was found, but no Google Ads conversion tag was seen)' : 'conversion measurement detected'}.`
-        : `WARNING — the landing page cannot be shown to measure conversions, and enabling this campaign will be blocked until it can: ${oneLine(tracking.message, 600)}`,
+        : `WARNING — the landing page cannot be shown to measure conversions, and enabling this campaign will be blocked until it can: ${oneLine(tracking.message, TRACKING_MESSAGE_MAX)}`,
     `Status: PAUSED everywhere. Going live is three separate previews and approvals (campaign, ad group, ad); it is not live until all three are enabled. Daily budget limit for ${currency}: ${limits.minDaily}-${limits.maxDaily}.`,
   ];
 
@@ -345,7 +354,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
           const found = await deps.query(userId, cid, youtubeWriteQueries.campaignByName(p.name)).catch(() => null);
           return {
             success: false, verification: 'UNCONFIRMED' as WriteVerification, id: found?.[0]?.campaign?.id ? `customers/${cid}/campaigns/${found[0].campaign.id}` : null,
-            message: `UNCONFIRMED: the create request failed without a definite answer from Google Ads (${oneLine(googleReason(error), 200)}), `
+            message: `UNCONFIRMED: the create request failed without a definite answer from Google Ads (${oneLine(googleReason(error), REASON_SNIPPET_MAX)}), `
               + `so the campaign "${p.name}" may or may not exist${found?.length ? ' (a campaign with that name now exists: check it)' : ''}. `
               + 'It is one atomic request, so there is nothing half created. Do not retry blindly: list the YouTube campaigns first.',
           };
@@ -363,14 +372,14 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
         };
       }
       const rb = await readBackCreate((gaql) => deps.query(userId, cid, gaql), cid, ids as { campaign: string; adGroup?: string; ad?: string }, p);
-      const base = { success: rb.verification === 'CONFIRMED', verification: rb.verification, id: ids.campaign, campaign_id: lastId(ids.campaign), ad_group: ids.adGroup ?? null, ad: ids.ad ?? null, status: rb.campaignStatus ?? null };
+      const base = { success: rb.verification === 'CONFIRMED', verification: rb.verification, id: ids.campaign, campaign_id: lastId(ids.campaign), ad_group: ids.adGroup ?? null, ad: ids.ad ?? null, status: rb.campaignStatus ?? null, not_read_back: rb.unverified };
       if (rb.verification === 'CONFIRMED') {
         const verified = `campaign type, budget, bidding${p.targetCpaMicros !== undefined ? ' and target CPA' : ''}, EU declaration, YouTube-only channels, `
           + 'locations, languages, videos, ad text (business name, headlines, long headlines, descriptions), landing page and PAUSED statuses';
-        const audienceNote = p.audience ? ' The audience is attached to the ad group; its contents (ages, genders, lists, interests) are not read back.' : '';
         return {
           ...base,
-          message: `CAMPAIGN CREATE confirmed by read-back: ${ids.campaign}. Read back and matching what was approved: ${verified}.${audienceNote} `
+          message: `CAMPAIGN CREATE confirmed by read-back: ${ids.campaign}. Read back and matching what was approved: ${verified}`
+            + `${p.audience ? ' and that an audience is attached' : ''}. Not read back, so not confirmed: ${rb.unverified.join('; ')}. `
             + 'Nothing is live: enable the campaign, the ad group and the ad (one preview and approval each) to start delivery.',
         };
       }
@@ -384,11 +393,10 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
   });
 }
 
-
 async function runBudgetUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'budget' }>, common: Common) {
   const { userId, currency, deps } = common;
   const cid = v.customerId;
-  const { policy } = youtubeLimitsForCurrency(currency);
+  const { policy } = spendOf(common);
   const budgetRows = await mustQuery(deps, userId, cid, youtubeWriteQueries.budget(cid, v.resourceName), 'the budget');
   const prior = budgetRows[0]?.campaignBudget;
   if (!prior) throw new MetaToolkitRefusal(`Budget ${v.resourceName} was not found in this Google Ads account. Nothing was sent.`);
@@ -451,7 +459,7 @@ async function dispatchUpdate(deps: YouTubeWriteDeps, userId: string, cid: strin
     if (outcomeUnknownError(error)) {
       return {
         success: false, verification: 'UNCONFIRMED' as WriteVerification,
-        message: `UNCONFIRMED: the ${what} failed without a definite answer from Google Ads (${oneLine(googleReason(error), 200)}), `
+        message: `UNCONFIRMED: the ${what} failed without a definite answer from Google Ads (${oneLine(googleReason(error), REASON_SNIPPET_MAX)}), `
           + 'so it may or may not have been applied. Do not retry blindly: read the current state first.',
       };
     }
@@ -467,7 +475,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
   const rows = await mustQuery(deps, userId, cid, query, `the ${v.entity === 'AD_GROUP' ? 'ad group' : v.entity.toLowerCase()}`);
   const row = rows[0];
   const campaign = row?.campaign;
-  const target = v.entity === 'CAMPAIGN' ? row?.campaign : v.entity === 'AD_GROUP' ? row?.adGroup : row?.adGroupAd;
+  const target = v.entity === 'CAMPAIGN' ? campaign : v.entity === 'AD_GROUP' ? row?.adGroup : row?.adGroupAd;
   if (!target || !campaign) throw new MetaToolkitRefusal(`${v.resourceName} was not found in this Google Ads account. Nothing was sent.`);
   if (campaign.advertisingChannelType === 'VIDEO') {
     throw new MetaToolkitRefusal('This is a classic Video campaign. The Google Ads API cannot change those, so Zoma can only read and report them. Pause or change it in Google Ads. Nothing was sent.');
@@ -480,14 +488,14 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
     throw new MetaToolkitRefusal(`This ${noun} (or the campaign or ad group it belongs to) is removed in Google Ads and cannot be changed. Nothing was sent.`);
   }
   if (target.status === v.status) throw new MetaToolkitRefusal(`This ${noun} is already ${v.status}, so there is nothing to change. Nothing was sent.`);
-  const label = `${noun} "${oneLine(target.name ?? row?.campaign?.name ?? v.resourceName)}"`;
+  const label = `${noun} "${oneLine(target.name ?? campaign.name ?? v.resourceName)}"`;
   const lines: string[] = ['PREVIEW — nothing has changed yet.', `${label}: ${target.status} → ${v.status}. It belongs to the YouTube campaign "${oneLine(campaign.name)}".`];
   let state: Record<string, unknown> = { target: { status: target.status }, campaign: { status: campaign.status } };
   let delivery: { campaign_enabled: boolean; ad_groups_enabled: number; ads_enabled: number; ads_in_enabled_ad_groups: number } | undefined;
   const campaignId = String(campaign.id);
 
   if (v.status === 'ENABLED') {
-    const { policy } = youtubeLimitsForCurrency(currency);
+    const { policy } = spendOf(common);
     const groups = await readAllAdGroups(deps, userId, cid, campaignId);
     const ads = await mustQuery(deps, userId, cid, youtubeQueries.ads(campaignId), 'the ads');
     if (ads.length >= YOUTUBE_LIST_LIMIT) {
@@ -531,7 +539,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
       } catch {
         measured = null;
       }
-      if (measured && !measured.ok) throw new MetaToolkitRefusal(`Blocked: the landing page cannot be shown to measure conversions. ${oneLine(measured.message, 800)} This check cannot be overridden through Zoma. Nothing was sent.`);
+      if (measured && !measured.ok) throw new MetaToolkitRefusal(`Blocked: the landing page cannot be shown to measure conversions. ${oneLine(measured.message, TRACKING_MESSAGE_MAX)} This check cannot be overridden through Zoma. Nothing was sent.`);
       lines.push(measured?.ok ? 'Landing page: conversion measurement detected.' : 'Landing page: the measurement check could not run just now; it runs again before this is applied and blocks if it fails.');
     }
     state = { ...state, groups: groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status]), ads: ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status]), budget: Number(budget.amountMicros) };
@@ -549,7 +557,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
         const gate = await deps.trackingEnforce(userId, cid, String(campaign.resourceName));
         if (!gate.proceed) {
           return failed(
-            oneLine(gate.blockResult?.error ?? 'Blocked: the landing page cannot be shown to measure conversions.', 800),
+            oneLine(gate.blockResult?.error ?? 'Blocked: the landing page cannot be shown to measure conversions.', TRACKING_MESSAGE_MAX),
             { blocked: true, reason: gate.blockResult?.reason ?? 'tracking_preflight', note: 'Nothing was changed.' },
           );
         }

@@ -77,7 +77,8 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
   }
   // YouTube Ads tools only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" (and Google is on).
   if (youtubeAdsToolkitEnabled()) {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    // toolkitManifest is synchronous and exported, so the lazy load stays a require (the YouTube stack must not load with the flag off).
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { getYouTubeAdsToolkitManifest } = require('../mcp/youtubeAdsToolkitManifest') as typeof import('../mcp/youtubeAdsToolkitManifest');
     tools.push(...getYouTubeAdsToolkitManifest());
   }

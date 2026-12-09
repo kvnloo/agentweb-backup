@@ -1,12 +1,13 @@
 /** youtube_ads_write: the independent read-back after a create. Each part is read on its own; a part that cannot be read is UNCONFIRMED. */
-import { summarizeChannels, youtubeQueries } from '../services/youtubeAdsReadService';
+import { summarizeChannels, YOUTUBE_CHANNEL_COUNT, youtubeQueries } from '../services/youtubeAdsReadService';
 import type { WriteVerification } from './zomaWriteGuard';
-import { lastId, youtubeWriteQueries } from './youtubeAdsWriteQueries';
+import { CRITERIA_READ_LIMIT, lastId, youtubeWriteQueries } from './youtubeAdsWriteQueries';
 import type { ValidatedYouTubeWrite } from './youtubeAdsWriteValidation';
 
 type CreateSpec = Extract<ValidatedYouTubeWrite, { kind: 'create' }>['plan'];
 
-export interface ReadBack { verification: WriteVerification; problems: string[]; unread: string[]; campaignStatus?: string }
+export /** `unread`: parts that could not be read (UNCONFIRMED). `unverified`: parts that are never read back, listed so the result does not claim them. */
+interface ReadBack { verification: WriteVerification; problems: string[]; unread: string[]; unverified: string[]; campaignStatus?: string }
 
 const sameTexts = (want: string[], got: unknown): boolean => {
   const have = Array.isArray(got) ? got.map((x: { text?: unknown } | null) => String(x?.text ?? '').trim()).sort() : [];
@@ -66,17 +67,26 @@ export async function readBackCreate(
     if (g) {
       if (g.adGroup?.status !== 'PAUSED') problems.push(`ad group status is ${g.adGroup?.status}`);
       const channels = summarizeChannels(g);
-      if (!(channels.mode === 'SELECTED_CHANNELS' && channels.youtube_only && channels.youtube.length === 3)) problems.push('the ad group is not limited to YouTube in-stream, in-feed and Shorts');
+      if (!(channels.mode === 'SELECTED_CHANNELS' && channels.youtube_only && channels.youtube.length === YOUTUBE_CHANNEL_COUNT)) problems.push('the ad group is not limited to YouTube in-stream, in-feed and Shorts');
       if (g.adGroup?.audienceSetting?.useAudienceGrouped !== true) problems.push('audience_setting.use_audience_grouped is not set');
       const criteria = await read('the targeting criteria', () => youtubeWriteQueries.criteria(cid, g.adGroup.resourceName));
-      if (criteria) {
-        const have = (pick: (c: any) => unknown) => new Set(criteria.map((r: any) => String(pick(r.adGroupCriterion ?? {}) ?? '')).filter(Boolean));
+      if (criteria && criteria.length >= CRITERIA_READ_LIMIT) unread.push('the targeting criteria (too many to read in full)');
+      else if (criteria) {
+        // Only positive criteria count: an excluded location or language does not satisfy (or add to) what was approved.
+        const positive = criteria.filter((r: any) => r.adGroupCriterion?.negative !== true);
+        const have = (pick: (c: any) => unknown) => new Set(positive.map((r: any) => String(pick(r.adGroupCriterion ?? {}) ?? '')).filter(Boolean));
         const locations = have((c) => c.location?.geoTargetConstant);
         const languages = have((c) => c.language?.languageConstant);
-        const missingLoc = p.locationIds.filter((id) => !locations.has(`geoTargetConstants/${id}`));
-        const missingLang = p.languageIds.filter((id) => !languages.has(`languageConstants/${id}`));
-        if (missingLoc.length) problems.push(`locations missing: ${missingLoc.join(', ')}`);
-        if (missingLang.length) problems.push(`languages missing: ${missingLang.join(', ')}`);
+        const wantedLoc = new Set(p.locationIds.map((id) => `geoTargetConstants/${id}`));
+        const wantedLang = new Set(p.languageIds.map((id) => `languageConstants/${id}`));
+        const missingLoc = [...wantedLoc].filter((n) => !locations.has(n));
+        const missingLang = [...wantedLang].filter((n) => !languages.has(n));
+        const extraLoc = [...locations].filter((n) => !wantedLoc.has(n));
+        const extraLang = [...languages].filter((n) => !wantedLang.has(n));
+        if (missingLoc.length) problems.push(`locations missing: ${missingLoc.map(lastId).join(', ')}`);
+        if (missingLang.length) problems.push(`languages missing: ${missingLang.map(lastId).join(', ')}`);
+        if (extraLoc.length) problems.push(`unexpected locations: ${extraLoc.map(lastId).join(', ')}`);
+        if (extraLang.length) problems.push(`unexpected languages: ${extraLang.map(lastId).join(', ')}`);
         if (p.audience && !have((c) => c.audience?.audience).size) problems.push('the audience is not attached to the ad group');
       }
     } else if (!problems.length) unread.push('the ad group');
@@ -113,5 +123,7 @@ export async function readBackCreate(
       }
     } else if (!problems.length) unread.push('the ad');
   }
-  return { verification: problems.length ? 'MISMATCH' : unread.length ? 'UNCONFIRMED' : 'CONFIRMED', problems, unread, campaignStatus };
+  // Never read back: what the audience resource holds, the logo asset, and the other assets. A CONFIRMED means everything that is read matches.
+  const unverified = [...(p.audience ? ['the audience contents (ages, genders, lists, interests)'] : []), 'the logo', 'other assets'];
+  return { verification: problems.length ? 'MISMATCH' : unread.length ? 'UNCONFIRMED' : 'CONFIRMED', problems, unread, unverified, campaignStatus };
 }
