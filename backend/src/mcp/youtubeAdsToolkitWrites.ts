@@ -241,6 +241,9 @@ async function enableConditionsChanged(
   try {
     const groups = await readAllAdGroups(deps, userId, cid, campaignId);
     const ads = await mustQuery(deps, userId, cid, youtubeQueries.ads(campaignId), 'the ads');
+    // Google lets a campaign be moved to another budget: read which budget it uses now, not the one saved at preview.
+    const campaignRows = await mustQuery(deps, userId, cid, youtubeWriteQueries.campaign(cid, `customers/${cid}/campaigns/${campaignId}`), 'the campaign');
+    if (campaignRows[0]?.campaign?.campaignBudget !== before.budgetName) return 'The campaign now uses a different budget than the one checked in the preview.';
     const budgetRows = await mustQuery(deps, userId, cid, youtubeWriteQueries.budget(cid, before.budgetName), 'the campaign budget');
     const budget = budgetRows[0]?.campaignBudget;
     if (!budget) return 'The campaign budget could not be read again just before the change.';

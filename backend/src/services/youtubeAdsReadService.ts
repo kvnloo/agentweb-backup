@@ -446,7 +446,8 @@ export function diagnoseFromRows(input: {
     notes.push(`Google's own status for the campaign: ${campaign.primaryStatus}${(campaign.primaryStatusReasons ?? []).length ? ` (${campaign.primaryStatusReasons.join(', ')})` : ''}.`);
   }
   if (adProblems.length && viableAds.length) {
-    notes.push(`${adProblems.length} enabled ad(s) cannot serve (${adProblems.map((a) => `${a.ad_id}: ${a.issues.join('; ')}`).join(' | ')}), but ${viableAds.length} can, so the campaign is not blocked.`);
+    const rest = blockers.length ? 'but the campaign is blocked for the reason above.' : 'so the ads are not the reason it is blocked.';
+    notes.push(`${adProblems.length} enabled ad(s) cannot serve (${adProblems.map((a) => `${a.ad_id}: ${a.issues.join('; ')}`).join(' | ')}); ${viableAds.length} can, ${rest}`);
   }
   if (state === 'READY') notes.push('Nothing blocks delivery, but there are no impressions or spend yet today; new campaigns can take time to start.');
 
