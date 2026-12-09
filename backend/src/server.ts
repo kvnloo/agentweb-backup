@@ -1470,10 +1470,11 @@ createTestAccount().then(async () => {
 
       // Gmail Bounce Monitor (ENG-2981) — parity with Resend/Outlook auto-DNC for
       // Gmail-connected senders: polls DSNs, flags permanent 5.x bounces DNC, and
-      // records email.bounced events. Runs every 15 minutes.
+      // records email.bounced events. Runs every 5 minutes so a bounce is handled
+      // well inside a 15-minute window even when it lands just after a run.
       try {
         const { runGmailBounceMonitor } = await import('./cron/gmailBounceMonitorCron');
-        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 15 * 60 * 1000;
+        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 5 * 60 * 1000;
         cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
           .catch(e => console.error('[gmailBounceMonitorCron] Error on first run:', e));
         setInterval(() => {
@@ -1481,7 +1482,7 @@ createTestAccount().then(async () => {
           cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
             .catch(e => console.error('[gmailBounceMonitorCron] Error:', e));
         }, GMAIL_BOUNCE_MONITOR_INTERVAL_MS);
-        console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
+        console.log('[gmailBounceMonitorCron] Initialized — running every 5 minutes');
       } catch (error) {
         console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
       }
