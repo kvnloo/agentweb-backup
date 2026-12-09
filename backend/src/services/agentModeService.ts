@@ -74,7 +74,7 @@ import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
 import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
-import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
+import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
 import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
@@ -5513,8 +5513,14 @@ export class AgentModeService {
 
         // ENG-2863: serial-read spiral — one independent read per step burns the step cap.
         if (recordSerialReadStep(serialReadState, responseMessage.tool_calls)) {
-          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge`);
-          (messages as any[]).push({ role: 'system', content: SERIAL_READ_BATCH_MESSAGE });
+          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge #${serialReadState.nudges}`);
+          (messages as any[]).push({
+            role: 'system',
+            content: serialReadNudgeMessage(
+              serialReadState,
+              requiredToolsBudgetNote(uncalledRequiredTools(requiredToolNamesForTurn, toolCalls)),
+            ),
+          });
         }
 
         // Do not append an assistant message; tool messages above are sufficient for model continuation
@@ -16504,6 +16510,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
       throw wrapped;
     }
+  }
+
+  /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
   }
 
   /**

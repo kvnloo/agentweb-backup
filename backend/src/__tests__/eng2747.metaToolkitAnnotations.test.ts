@@ -28,6 +28,7 @@ import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest';
+import { getYouTubeAdsToolkitManifest } from '../mcp/youtubeAdsToolkitManifest';
 import {
   annotateToolkitTools,
   CLOSED_WORLD_TOOLKIT_TOOLS,
@@ -62,7 +63,7 @@ const hints = (a: Partial<ToolkitToolAnnotations> | undefined) =>
 
 function allAdvertised(): Advertised[] {
   return annotateToolkitTools([
-    ...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest(), ...getLinkedInAdsToolkitManifest(true),
+    ...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest(), ...getLinkedInAdsToolkitManifest(true), ...getYouTubeAdsToolkitManifest(),
   ]) as Advertised[];
 }
 

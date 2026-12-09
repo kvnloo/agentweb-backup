@@ -59,6 +59,10 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
+  // ENG-3250: a knowledge key holds tools:read at most besides. It is offered the write tools its scope gates, plus (below)
+  // list_knowledge_bases to find a kb_id, and read_knowledge_base_files when it also holds tools:read.
+  'knowledge:write': ['create_knowledge_base_file', 'update_knowledge_base_file_content'],
+  'knowledge:delete': ['delete_knowledge_base_file'],
 };
 
 /** What an external client sees in `tools/list`. `grantedScopes` is set only for api_key sessions. */
@@ -82,6 +86,12 @@ export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
   // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
   if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_lead_lists');
+  }
+  // ENG-3250: a knowledge key needs a kb_id: list_knowledge_bases admits it through its knowledge scope (narrowScope). Reading a file is a
+  // plain read, listed only when the key can call it (tools:read or tools:execute).
+  if ((grantedScopes ?? []).some(s => s === 'knowledge:write' || s === 'knowledge:delete')) {
+    listed.add('list_knowledge_bases');
+    if ((grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) listed.add('read_knowledge_base_files');
   }
   return mcpToolRegistry.getToolDefinitions().filter((d: any) => listed.has(d.name));
 }
