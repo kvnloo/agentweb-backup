@@ -18,6 +18,7 @@ import { can } from "../services/orgAuthz";
 import { assertOwnedMetaPixel } from '../services/metaAccountCredentials';
 import { DEFAULT_DAILY_INVITE_CAP } from '../services/linkedInWritePacer';
 import { prepareSmartleadEventCleanup } from '../services/smartleadEventCleanup';
+import { prepareLemlistWebhookCleanup } from '../services/lemlistRuntime';
 import { cronJobRegistry } from '../utils/cronJobRegistry';
 
 /**
@@ -355,6 +356,10 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // services/smartleadConnection.ts, which sets this flag after a probe confirms it.
         status = 'disconnected';
         expiryMessage = 'Reconnect required — Smartlead rejected the API key';
+      } else if (acc.platform === 'lemlist' && (acc.config as any).needs_reconnect) {
+        // Lemlist rejected the API key (revoked or regenerated) — see services/lemlistConnection.ts.
+        status = 'disconnected';
+        expiryMessage = 'Reconnect required — Lemlist rejected the API key';
       } else if (adsCapability.ads_capable === false) {
         // The token is valid and unexpired, but the Meta account never granted (or
         // has since lost) ads_read/ads_management, so this ad account cannot serve
@@ -529,9 +534,12 @@ router.delete('/connected-accounts/:platform', authenticateToken, async (req: an
 
     // ENG-673: take AgentWeb's event webhook off the customer's Smartlead campaigns, with the key found while it is still stored. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' ? await prepareSmartleadEventCleanup(userId, `smartlead-${userId}`) : null;
+    // Lemlist: take AgentWeb's webhooks off the customer's Lemlist team, with the key read while it is still stored. Best effort.
+    const lemlistCleanup = platform === 'lemlist' ? await prepareLemlistWebhookCleanup(userId, `lemlist-${userId}`) : null;
 
     await deleteAccount(userId, platform);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
+    if (lemlistCleanup) void cronJobRegistry.track('LemlistWebhookCleanup', lemlistCleanup.run());
     res.json({ success: true, message: `${platform} account(s) disconnected` });
   } catch (error) {
     console.error('Delete Account Error:', error);
@@ -582,9 +590,11 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // ENG-673: only the caller's OWN Smartlead connection (id smartlead-<userId>): an admin whose delete of a teammate's id removes nothing must not
     // strip that teammate's webhooks. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' && accountId === `smartlead-${userId}` ? await prepareSmartleadEventCleanup(userId, accountId) : null;
+    const lemlistCleanup = platform === 'lemlist' && accountId === `lemlist-${userId}` ? await prepareLemlistWebhookCleanup(userId, accountId) : null;
 
     await deleteAccountById(userId, platform, storedAccountId);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
+    if (lemlistCleanup) void cronJobRegistry.track('LemlistWebhookCleanup', lemlistCleanup.run());
     res.json({ success: true, message: `${platform} account ${accountId} disconnected` });
   } catch (error) {
     console.error('Delete Account By ID Error:', error);

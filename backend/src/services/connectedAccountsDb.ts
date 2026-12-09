@@ -9,7 +9,7 @@ import { emitAppSignal } from './serverSignalEmitter';
 // Type Definitions
 // ============================================
 
-export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'x_ads';
+export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'lemlist' | 'x_ads';
 
 /**
  * ENG-1616 — the subset of `PlatformType` that `postOnConnectedAccount` treats as
@@ -309,6 +309,19 @@ export interface SmartleadConfig extends BaseOAuthConfig {
   needs_reconnect?: boolean;
 }
 
+/**
+ * A customer's own Lemlist API key (Lemlist integration MVP). Lemlist sends their cold email from their own mailboxes;
+ * AgentWeb only holds the key. Same storage as Smartlead: the key lives in `access_token` (encrypted, covered by the shared
+ * secret redaction), never expires, and a dead key is flagged with `needs_reconnect`. One connection per user.
+ */
+export interface LemlistConfig extends BaseOAuthConfig {
+  account_type: 'api_key';
+  /** The Lemlist team the key belongs to (from GET /team at connect). */
+  team_id: string;
+  /** Set when Lemlist rejected the key on a probe; cleared by a reconnect. See services/lemlistConnection.ts. */
+  needs_reconnect?: boolean;
+}
+
 export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
   account_type: 'ad_account';
   currency: string;
@@ -453,7 +466,7 @@ export interface SlackConfig extends BaseOAuthConfig {
   team_id: string;
 }
 
-export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | XAdsConfig;
+export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | LemlistConfig | XAdsConfig;
 
 /**
  * Per-connection engagement memory: a persona profile generated from LinkedIn data
@@ -1324,7 +1337,7 @@ export const getAccountsByAttioWorkspaceId = async (
  * Attio would be better served by its own key (e.g. `webhook_scope_missing`); until then
  * the exception is explicit rather than implied.
  */
-const RECONNECT_MEANS_DEAD_CREDENTIAL = new Set(['hubspot', 'twitter', 'luma', 'smartlead']);
+const RECONNECT_MEANS_DEAD_CREDENTIAL = new Set(['hubspot', 'twitter', 'luma', 'smartlead', 'lemlist']);
 
 export const isTokenValid = async (account: ConnectedAccount): Promise<boolean> => {
   const now = Date.now();
