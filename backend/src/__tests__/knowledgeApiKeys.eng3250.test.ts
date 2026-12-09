@@ -2,7 +2,8 @@
  * ENG-3250: minting knowledge keys. generateKey refuses knowledge:write / knowledge:delete together with tools:execute (or any scope
  * other than tools:read) and stores nothing; the owner route and the admin route answer that 400; the admin route records approvedBy
  * (the signed-in admin), clientConsentRef and the customer's orgId; the owner route stamps the owner's orgId and approvedBy (the owner) and
- * refuses a knowledge scope outside an org; and a stored key that is expired or revoked is not usable.
+ * refuses a knowledge scope outside an org; an ordinary key is minted exactly as before (no user read, no provenance); the key list never
+ * shows approvedBy; and a stored key that is expired or revoked is not usable.
  */
 import express from 'express';
 import request from 'supertest';
@@ -68,6 +69,12 @@ describe('generateKey refuses a knowledge key that can reach an Emma run', () =>
   ])('%j is allowed', async (scopes) => {
     const { keyRecord } = await service.generateKey('owner-1', 'k', scopes);
     expect(keyRecord.scopes).toEqual(scopes);
+  });
+
+  it('an empty-string scope beside a knowledge scope is a conflict, not skipped', async () => {
+    expect(knowledgeScopeConflict(['knowledge:write', ''])).toBe('');
+    await expect(service.generateKey('owner-1', 'k', ['knowledge:write', ''])).rejects.toBeInstanceOf(ApiKeyScopeConflictError);
+    expect(mockPut).not.toHaveBeenCalled();
   });
 
   it('keys without a knowledge scope are unaffected (defaults included)', () => {
@@ -159,15 +166,27 @@ describe('owner route POST /api/v1/agent/api-keys', () => {
     expect(mockPut).not.toHaveBeenCalled();
   });
 
-  it('a non-knowledge key is still minted outside an org (no orgId), and carries orgId inside one', async () => {
-    mockGetUserById.mockResolvedValueOnce({ userId: 'owner-1' });
-    const loner = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k' });
-    expect(loner.status).toBe(201);
-    expect(storedItems()[0]).toMatchObject({ approvedBy: 'owner-1', scopes: ['tools:read', 'tools:execute'] });
-    expect(storedItems()[0]).not.toHaveProperty('orgId');
-    const member = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['tools:read'] });
-    expect(member.status).toBe(201);
-    expect(storedItems()[1]).toMatchObject({ orgId: 'org-1', approvedBy: 'owner-1' });
+  it.each([
+    ['the default scopes', undefined],
+    ['tools:read', ['tools:read']],
+    ['an opt-in scope', ['tools:read', 'tools:execute', 'memory:org']],
+  ])('an ordinary key (%s) reads no user and stores no provenance, exactly as before', async (_label, scopes) => {
+    const generate = jest.spyOn(agentApiKeyService, 'generateKey');
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', ...(scopes && { scopes }), clientConsentRef: 42 });
+    expect(res.status).toBe(201);
+    expect(mockGetUserById).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledWith('owner-1', 'k', scopes, undefined, undefined);
+    expect(generate.mock.calls[0]).toHaveLength(5);
+    for (const field of ['approvedBy', 'orgId', 'clientConsentRef']) expect(storedItems()[0]).not.toHaveProperty(field);
+    generate.mockRestore();
+  });
+
+  it('an ordinary key is minted even when the user read would throw', async () => {
+    mockGetUserById.mockRejectedValue(new Error('dynamo down'));
+    const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k' });
+    expect(res.status).toBe(201);
+    expect(mockGetUserById).not.toHaveBeenCalled();
+    expect(mockPut).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed (500, nothing stored) when the owner cannot be read', async () => {
@@ -182,6 +201,44 @@ describe('owner route POST /api/v1/agent/api-keys', () => {
     const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'k', scopes: ['knowledge:delete'] });
     expect(res.status).toBe(403);
     expect(mockPut).not.toHaveBeenCalled();
+  });
+});
+
+describe('owner route GET /api/v1/agent/api-keys', () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/v1/agent', agentApiRoutes);
+
+  it('returns clientConsentRef but never approvedBy or the hash', async () => {
+    jest.spyOn(agentApiKeyService, 'getKeysByUserId').mockResolvedValueOnce([{
+      keyId: 'k1', userId: 'owner-1', keyHash: 'h', maskedKey: 'aw_...abcd', keyName: 'k', scopes: ['knowledge:write'], rateLimitPerMin: 60,
+      createdAt: '2026-12-01T00:00:00Z', status: 'active', approvedBy: 'admin-1', clientConsentRef: 'https://slack.example/p1', orgId: 'org-1',
+    }]);
+    const res = await request(app).get('/api/v1/agent/api-keys');
+    expect(res.status).toBe(200);
+    expect(res.body.keys).toHaveLength(1);
+    expect(res.body.keys[0]).toMatchObject({ keyId: 'k1', clientConsentRef: 'https://slack.example/p1', orgId: 'org-1' });
+    expect(res.body.keys[0]).not.toHaveProperty('approvedBy');
+    expect(res.body.keys[0]).not.toHaveProperty('keyHash');
+  });
+});
+
+describe('admin route mounted with its default auth (authenticateToken + the real isAdmin)', () => {
+  const app = express();
+  app.use('/api/admin', createAdminKnowledgeApiKeysRouter({ getUserById: async () => ({ userId: 'cust-1', orgId: 'org-1' }) }));
+  const body = { keyName: 'Agent X', scopes: ['knowledge:write'], clientConsentRef: 'https://slack.example/p2' };
+
+  it('refuses a signed-in non-admin with 403 and mints nothing', async () => {
+    const res = await request(app).post('/api/admin/users/cust-1/knowledge-api-keys').send(body);
+    expect(res.status).toBe(403);
+    expect(mockPut).not.toHaveBeenCalled();
+  });
+
+  it('lets an admin through', async () => {
+    currentUser = { userId: 'admin-1', email: 'a@agentweb.pro', isAdmin: true };
+    const res = await request(app).post('/api/admin/users/cust-1/knowledge-api-keys').send(body);
+    expect(res.status).toBe(201);
+    expect(res.body.key).toMatchObject({ userId: 'cust-1', approvedBy: 'admin-1' });
   });
 });
 

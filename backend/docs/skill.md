@@ -167,6 +167,26 @@ Content-Type: application/json
 - `publish_blog_article` and `post_on_account`, shown further down, are Emma's own tools and are not available to outside agents.
 - The scope does not cover creating a new page: `generate_landing_page`, `emma_create_landing_page` and `duplicate_landing_page` put a new page online (by default under your existing site's address) with any key that may call them. Over MCP they refuse to build over a page at that address that may be live and is not up to date: one with unpublished changes, or whose build failed or was abandoned (looked for on all your sites when no `site_id` is given). They also refuse to add a page to a site whose live repository already has files at that address, even if no page record knows of them, and a name with no letter (a to z) or digit, which makes no address. Choose another name.
 
+### Writing Knowledge Bases (opt-in scopes)
+
+An outside agent can keep a knowledge base up to date with a key that may do nothing else. `knowledge:write` lets a key call `create_knowledge_base_file` and `update_knowledge_base_file_content`. `knowledge:delete` lets it call `delete_knowledge_base_file`; `knowledge:write` does not include it. Either scope also lets the key call `list_knowledge_bases` to find a `kb_id`. Keys with `tools:execute` (the default) and signed-in OAuth clients call these tools as before and need neither scope.
+
+- A key that holds `knowledge:write` or `knowledge:delete` may also hold `tools:read` (which adds `read_knowledge_base_files`) and nothing else. It cannot hold `tools:execute`, so it cannot start an Emma run.
+- Only a member of an organization can get one, and it stops working once that person leaves the organization. Someone acting through delegated access cannot grant it.
+- Each call from such a key must pass `request_ref`: the ticket id or link the write answers, at most 500 characters. It is logged with the write.
+- Only your own knowledge bases can be written. Every write, and every refused write, is logged with the key, the file and a hash of the content, never the content itself.
+
+```http
+POST https://api.agentweb.pro/api/v1/agent/api-keys
+Authorization: Bearer JWT_TOKEN
+Content-Type: application/json
+
+{
+  "keyName": "Knowledge agent",
+  "scopes": ["tools:read", "knowledge:write"]
+}
+```
+
 ---
 
 ## Tool Organization

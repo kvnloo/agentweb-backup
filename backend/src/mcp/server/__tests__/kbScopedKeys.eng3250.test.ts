@@ -25,6 +25,7 @@ jest.mock('../../../services/funding/runFunding', () => ({
   withRunFunding: (_f: any, fn: () => any) => fn(),
 }));
 const mockGetUsableKey = jest.fn();
+const mockGetUserByIdConsistent = jest.fn();
 jest.mock('../../../services/agentApiKeyService', () => ({
   agentApiKeyService: { getUsableKey: (...args: any[]) => mockGetUsableKey(...args) },
 }));
@@ -32,7 +33,11 @@ jest.mock('../../../services/agentApiKeyService', () => ({
 // One task store behind the KB write routes (mcpFetch) AND the db reads Emma's knowledge listing uses.
 const store: { tasks: Record<string, any>; users: Record<string, any>; orgs: Record<string, any> } = { tasks: {}, users: {}, orgs: {} };
 jest.mock('../../../services/db', () => ({
-  userDb: { getUserById: jest.fn(async (id: string) => store.users[id] ?? null) },
+  userDb: {
+    getUserById: jest.fn(async (id: string) => store.users[id] ?? null),
+    // kbWriteGate reads the org consistently.
+    getUserByIdConsistent: (...args: any[]) => mockGetUserByIdConsistent(...args),
+  },
   orgDb: {
     getOrgById: jest.fn(async (id: string) => store.orgs[id] ?? null),
     getOrgMembers: jest.fn(async (orgId: string) => Object.values(store.users).filter((u: any) => u.orgId === orgId)),
@@ -119,6 +124,7 @@ function fakeBackend() {
 
 const writes = () => mockMcpFetch.mock.calls.map(([o]) => o).filter((o: any) => o.method !== 'GET');
 let auditLines: any[];
+let rawAuditLines: string[];
 let infoSpy: jest.SpyInstance;
 
 beforeEach(() => {
@@ -126,21 +132,37 @@ beforeEach(() => {
   seed();
   fakeBackend();
   mockGetUsableKey.mockResolvedValue({ scopes: ALL_KNOWLEDGE, orgId: ORG });
+  mockGetUserByIdConsistent.mockImplementation(async (id: string) => store.users[id] ?? undefined);
   auditLines = [];
+  rawAuditLines = [];
   infoSpy = jest.spyOn(console, 'info').mockImplementation((line: any) => {
     try {
       const parsed = JSON.parse(line);
-      if (parsed?.event === 'mcp_kb_write') auditLines.push(parsed);
+      if (parsed?.event === 'mcp_kb_write') {
+        auditLines.push(parsed);
+        rawAuditLines.push(line);
+      }
     } catch { /* not an audit line */ }
   });
 });
 afterEach(() => infoSpy.mockRestore());
 
-const CREATE = { kb_id: 'kb-own', file_name: 'brief.md', content: '# Brief\nfor the team', request_ref: 'https://slack.example/p123' };
+const CREATE = { kb_id: 'kb-own', file_name: 'brief.md', content: '# Brief for the team, written by the outside agent', request_ref: 'https://slack.example/p123' };
 const UPDATE = { kb_id: 'kb-own', file_name: 'notes.md', content: 'new notes', request_ref: 'TICKET-7' };
 const DELETE = { kb_id: 'kb-own', file_name: 'notes.md', request_ref: 'TICKET-8' };
 
 const EXECUTE_KEY = ['tools:read', 'tools:execute'];
+/** Fails if the content (no newlines, so JSON escaping cannot hide it) appears in any audit field or raw line. */
+function expectNoContent(content: string) {
+  expect(content).not.toMatch(/[\n"\\]/);
+  expect(auditLines.length).toBeGreaterThan(0);
+  for (const line of auditLines) {
+    for (const value of Object.values(line)) {
+      if (typeof value === 'string') expect(value).not.toContain(content);
+    }
+  }
+  for (const raw of rawAuditLines) expect(raw).not.toContain(content);
+}
 const NO_REF = (args: Record<string, unknown>) => { const { request_ref: _r, ...rest } = args; return rest; };
 
 describe('existing callers keep the knowledge-base writes exactly as before', () => {
@@ -174,7 +196,8 @@ describe('existing callers keep the knowledge-base writes exactly as before', ()
       expect(line.requestRef).toBeUndefined();
     }
     expect(auditLines[0]).toMatchObject({ contentSha256: sha(CREATE.content), contentBytes: bytes(CREATE.content) });
-    expect(JSON.stringify(auditLines)).not.toContain(CREATE.content);
+    expectNoContent(CREATE.content);
+    expectNoContent(UPDATE.content);
   });
 
   it('a request_ref from an existing caller is logged, not required to be well-formed', async () => {
@@ -260,6 +283,14 @@ describe('a narrow knowledge key (knowledge:* without tools:execute)', () => {
     expect(writes()).toEqual([]);
   });
 
+  it('an api_key context with no key id is refused (not_api_key)', async () => {
+    const res = await call('create_knowledge_base_file', CREATE, keyCtx(['knowledge:write'], { apiKeyId: undefined }));
+    expect(res).toMatchObject({ success: false, refused: true, reason: 'not_api_key' });
+    expect(writes()).toEqual([]);
+    expect(mockGetUsableKey).not.toHaveBeenCalled();
+    expect(auditLines).toEqual([expect.objectContaining({ outcome: 'refused', reason: 'not_api_key' })]);
+  });
+
   it('a request_ref of exactly the maximum length is accepted', async () => {
     const res = await call('create_knowledge_base_file', { ...CREATE, request_ref: 'r'.repeat(KB_WRITE_REQUEST_REF_MAX_CHARS) });
     expect(res.success).toBe(true);
@@ -283,6 +314,16 @@ describe('a key never writes another org\'s knowledge base', () => {
     expect(await call('create_knowledge_base_file', CREATE)).toMatchObject({ success: false, reason: 'org_mismatch' });
     expect(writes()).toEqual([]);
     expect(auditLines[0]).toMatchObject({ outcome: 'refused', reason: 'org_mismatch', orgId: 'org-other' });
+  });
+
+  it('the org is read consistently, and a key whose user\'s org cannot be read is refused (org_unverified)', async () => {
+    expect((await call('create_knowledge_base_file', CREATE)).success).toBe(true);
+    expect(mockGetUserByIdConsistent).toHaveBeenCalledWith(WRITER);
+    mockGetUserByIdConsistent.mockRejectedValue(new Error('dynamo down'));
+    mockMcpFetch.mockClear();
+    jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+    expect(await call('update_knowledge_base_file_content', UPDATE)).toMatchObject({ success: false, refused: true, reason: 'org_unverified' });
+    expect(writes()).toEqual([]);
   });
 
   it.each([
@@ -327,21 +368,47 @@ describe('a knowledge key cannot start an Emma run', () => {
   });
 });
 
-describe('list_knowledge_bases is a read a knowledge key can make', () => {
-  it('is registered readOnly and annotated read', () => {
-    expect(lookup('list_knowledge_bases')?.readOnly).toBe(true);
+describe('list_knowledge_bases: a knowledge key can find its kb_id', () => {
+  it('stays registered and annotated exactly as before (not read-only)', () => {
+    expect(lookup('list_knowledge_bases')?.readOnly).toBeUndefined();
   });
 
-  it('a key holding only tools:read + knowledge:write may call it; knowledge:write alone may not', () => {
-    expect(findScopeDenial(rpc('list_knowledge_bases'), ['tools:read', 'knowledge:write'], lookup)).toBeNull();
-    expect(findScopeDenial(rpc('list_knowledge_bases'), ['knowledge:write'], lookup)).toEqual({ tool: 'list_knowledge_bases', requiredScope: 'tools:read' });
+  it.each([
+    [['knowledge:write']], [['knowledge:delete']], [['tools:read', 'knowledge:write']], [['tools:read', 'knowledge:delete']],
+  ])('a key holding %j may call it', (scopes) => {
+    expect(findScopeDenial(rpc('list_knowledge_bases'), scopes, lookup)).toBeNull();
   });
 
-  it('run with that key it sends one GET and writes nothing', async () => {
+  it('a tools:read-only key without a knowledge scope is still refused it', () => {
+    expect(findScopeDenial(rpc('list_knowledge_bases'), ['tools:read'], lookup)).toEqual({ tool: 'list_knowledge_bases', requiredScope: 'tools:execute' });
+    expect(findScopeDenial(rpc('list_knowledge_bases'), ['tools:read', 'memory:org'], lookup)).not.toBeNull();
+  });
+
+  it('run with a knowledge key it sends one GET and writes nothing', async () => {
     mockMcpFetch.mockImplementationOnce(async () => ({ success: true, knowledge_bases: [{ identifier: 'kb-own', files: [] }] }));
-    const res = await call('list_knowledge_bases', {}, keyCtx(['tools:read', 'knowledge:write']));
+    const res = await call('list_knowledge_bases', {}, keyCtx(['knowledge:write']));
     expect(res.knowledge_bases[0].identifier).toBe('kb-own');
     expect(mockMcpFetch.mock.calls.map(([o]) => [o.method, o.path])).toEqual([['GET', '/api/emma/knowledge-bases']]);
+  });
+});
+
+describe('tools/list offers a knowledge key what it needs to find and read a knowledge base', () => {
+  const names = (scopes: string[]) => getListedToolDefinitions(scopes).map((d: any) => d.name);
+
+  it.each([[['knowledge:write']], [['knowledge:delete']]])('%j: list_knowledge_bases is listed, read_knowledge_base_files is not', (scopes) => {
+    expect(names(scopes)).toContain('list_knowledge_bases');
+    expect(names(scopes)).not.toContain('read_knowledge_base_files');
+  });
+
+  it.each([[['tools:read', 'knowledge:write']], [['tools:read', 'knowledge:delete']]])('%j: both are listed', (scopes) => {
+    expect(names(scopes)).toEqual(expect.arrayContaining(['list_knowledge_bases', 'read_knowledge_base_files']));
+  });
+
+  it('a key without a knowledge scope is offered neither', () => {
+    for (const scopes of [['tools:read'], ['tools:read', 'tools:execute']]) {
+      expect(names(scopes)).not.toContain('list_knowledge_bases');
+      expect(names(scopes)).not.toContain('read_knowledge_base_files');
+    }
   });
 });
 
@@ -361,7 +428,7 @@ describe('audit line per attempt', () => {
     });
     if ('content' in args) {
       expect(line).toMatchObject({ contentSha256: sha(String(args.content)), contentBytes: bytes(String(args.content)) });
-      expect(JSON.stringify(line)).not.toContain(String(args.content));
+      expectNoContent(String(args.content));
     } else {
       expect(line.contentSha256).toBeUndefined();
     }
@@ -387,5 +454,17 @@ describe('a write lands where Emma reads the org\'s knowledge', () => {
     // ...and someone outside the org does not.
     const outsider = await knowledgeBaseImpl.listKnowledgeBaseFiles(OUTSIDER, { kb_type: 'private' });
     expect(outsider.knowledge_bases.map((k: any) => k.identifier)).not.toContain('kb-own');
+  });
+
+  it('with the org\'s knowledge sharing turned off, a plain member does not see the agent-written file', async () => {
+    store.orgs[ORG].shareSettings.knowledgeBase.enabled = false;
+    expect((await call('create_knowledge_base_file', CREATE)).success).toBe(true);
+
+    const knowledgeBaseImpl = await import('../../../emma/impl/knowledgeBase');
+    const listing = await knowledgeBaseImpl.listKnowledgeBaseFiles(MEMBER, { kb_type: 'private' });
+    expect(listing.knowledge_bases.map((k: any) => k.identifier)).not.toContain('kb-own');
+    // The writer still sees their own.
+    const own = await knowledgeBaseImpl.listKnowledgeBaseFiles(WRITER, { kb_type: 'private' });
+    expect(own.knowledge_bases.find((k: any) => k.identifier === 'kb-own')?.files.map((f: any) => f.fileName)).toContain('brief.md');
   });
 });
