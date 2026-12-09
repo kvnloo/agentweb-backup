@@ -818,6 +818,11 @@
         "content": {
           "type": "string",
           "description": "File text"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
@@ -1013,6 +1018,11 @@
         "file_key": {
           "type": "string",
           "description": "Stored file key (optional; disambiguates duplicate names)"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
@@ -3995,6 +4005,27 @@
             }
           }
         },
+        "exit_conditions": {
+          "type": "object",
+          "description": "create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.",
+          "properties": {
+            "on_email_engagement": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "opened",
+                  "clicked",
+                  "replied"
+                ]
+              }
+            },
+            "on_linkedin_reply": {
+              "type": "boolean",
+              "description": "Exit when the lead replies to any LinkedIn message."
+            }
+          }
+        },
         "preview_token": {
           "type": "string",
           "description": "activate only: the preview_token returned by preview_activation."
@@ -6013,6 +6044,11 @@
         "content": {
           "type": "string",
           "description": "New file text (replaces the old content)"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [

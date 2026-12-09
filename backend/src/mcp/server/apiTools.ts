@@ -14,6 +14,8 @@ import { carryStoredStepModels } from '../../services/agentMode/workPlanStepMode
 import { createHash } from 'node:crypto';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
+import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
+import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
 import { sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
 import './adminLookupTools';
@@ -1370,6 +1372,45 @@ function mapAudienceListIds(ids: unknown): { ids?: string[]; error?: string } {
   return { ids: ids.map((id: string) => id.trim()) };
 }
 
+// ENG-3261: MCP-created sequences got only onUnsubscribe, so a reply never
+// stopped them. Create defaults to exiting on email reply; update only changes
+// what the caller sends.
+const EMAIL_ENGAGEMENT_EVENTS = ['opened', 'clicked', 'replied'] as const;
+export function mapExitConditions(raw: unknown, isCreate: boolean): {
+  exitConditions?: { onEmailEngagement?: string[]; onLinkedInReply?: boolean };
+  error?: string;
+} {
+  // Model-built clients often send null/'' for unused options or the object as JSON text.
+  const isUnset = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return { error: 'exit_conditions must be an object' };
+    }
+  }
+  if (isUnset(raw)) {
+    return isCreate ? { exitConditions: { onEmailEngagement: ['replied'] } } : {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'exit_conditions must be an object' };
+  const input = raw as Record<string, unknown>;
+  const out: { onEmailEngagement?: string[]; onLinkedInReply?: boolean } = {};
+  if (!isUnset(input.on_email_engagement)) {
+    const events = input.on_email_engagement;
+    if (!Array.isArray(events) || events.some((e) => !EMAIL_ENGAGEMENT_EVENTS.includes(e as any))) {
+      return { error: `exit_conditions.on_email_engagement must be an array of: ${EMAIL_ENGAGEMENT_EVENTS.join(', ')}` };
+    }
+    out.onEmailEngagement = Array.from(new Set(events as string[]));
+  } else if (isCreate) {
+    out.onEmailEngagement = ['replied'];
+  }
+  if (!isUnset(input.on_linkedin_reply)) {
+    if (typeof input.on_linkedin_reply !== 'boolean') return { error: 'exit_conditions.on_linkedin_reply must be a boolean' };
+    out.onLinkedInReply = input.on_linkedin_reply;
+  }
+  return Object.keys(out).length ? { exitConditions: out } : {};
+}
+
 mcpToolRegistry.register({
   name: 'manage_crm_sequence',
   definition: {
@@ -1413,6 +1454,14 @@ Use list_crm_sequences to find sequence ids.`,
             },
           },
         },
+        exit_conditions: {
+          type: 'object',
+          description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
+          properties: {
+            on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies to any LinkedIn message.' },
+          },
+        },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
         approver: { type: 'string', description: 'external_* actions only: identity of the human who approved activation (e.g. slack:U123).' },
         digest: { type: 'object', description: 'external_activate_confirm only: the `digest` object returned by external_activation_preview, unmodified.' },
@@ -1445,13 +1494,15 @@ Use list_crm_sequences to find sequence ids.`,
           if (steps.error) return { success: false, error: steps.error };
           const audience = mapAudienceListIds(args?.audience_list_ids);
           if (audience.error) return { success: false, error: audience.error };
+          const exits = mapExitConditions(args?.exit_conditions, true);
+          if (exits.error) return { success: false, error: exits.error };
           // No status, no enrollmentTrigger: the route defaults to draft, and the
           // drip worker enrolls from autoEnrollListIds, not the trigger.
           const created = await mcpFetch({
             method: 'POST',
             path: '/api/crm/sequences',
             context: ctx(context),
-            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps },
+            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions },
           });
           let sequence = created?.sequence;
           if (!sequence?.sequenceId) return { success: false, error: 'Sequence creation returned no sequence' };
@@ -1491,6 +1542,9 @@ Use list_crm_sequences to find sequence ids.`,
           if (args?.campaign_type !== undefined) body.campaignType = args.campaign_type;
           if (steps.steps) body.steps = steps.steps;
           if (audience.ids) body.autoEnrollListIds = audience.ids;
+          const exits = mapExitConditions(args?.exit_conditions, false);
+          if (exits.error) return { success: false, error: exits.error };
+          if (exits.exitConditions) body.exitConditions = exits.exitConditions;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };
           // Atomic: the route refuses (409) if the sequence went active after the check above.
           body.requireStatusNot = 'active';
@@ -1817,8 +1871,48 @@ mcpToolRegistry.register({
 
 // ─── Knowledge Base ─────────────────────────────────────────────────────────
 
+/**
+ * ENG-3250: an aw_ key that reaches list_knowledge_bases without tools:execute holds only a knowledge scope (registry narrowScope). It
+ * finds the kb_id it may write, nothing more: its own user's private platform knowledge bases. Not what the org shares, public ones, or
+ * connected Google Drive, ClickUp or Foreplay sources. Scopes missing on an api_key context fail closed (narrow); a key stored without
+ * scopes already carries the defaults (tools:execute) from mcpServer.ts.
+ */
+function isNarrowKnowledgeKey(context: any): boolean {
+  if (context?.externalMcp !== true || context?.authMethod !== 'api_key') return false;
+  const scopes: unknown = context?.apiKeyScopes;
+  return !(Array.isArray(scopes) && scopes.includes('tools:execute'));
+}
+
+async function listOwnPrivateKnowledgeBases(userId: unknown) {
+  if (typeof userId !== 'string' || !userId) return { success: false, error: 'This API key is not tied to an account' };
+  const { taskDb } = await import('../../services/db');
+  const tasks = await taskDb.getTasksWithKnowledgeBase(userId);
+  const knowledgeBases = (tasks || [])
+    .filter((task: any) => (task.knowledgeBaseType || 'private') === 'private')
+    .map((task: any) => ({
+      identifier: task.taskId,
+      name: task.name,
+      type: 'private',
+      updatedAt: task.knowledgeBaseUpdatedAt || task.updatedAt || task.createdAt,
+      files: [
+        { fileName: KB_MAIN_FILE, fileSize: task.knowledgeBaseSize || 0 },
+        ...(task.knowledgeBaseFiles || []).map((f: any) => ({ fileName: f.filename, fileSize: f.size || 0 })),
+      ],
+    }));
+  return {
+    success: true,
+    scope: 'own_private',
+    message: 'This key lists only your own private knowledge bases (the ones it may write).',
+    knowledge_bases: knowledgeBases,
+    totalKnowledgeBases: knowledgeBases.length,
+    totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
+  };
+}
+
 mcpToolRegistry.register({
   name: 'list_knowledge_bases',
+  // ENG-3250: a knowledge key finds its kb_id here (its own private knowledge bases only, isNarrowKnowledgeKey).
+  narrowScope: KNOWLEDGE_API_KEY_SCOPES,
   definition: {
     name: 'list_knowledge_bases',
     description: 'List knowledge base files for the authenticated user: the platform knowledge bases (yours, those your organisation shares with you, and public ones) and your connected Google Drive folders, ClickUp docs and Foreplay boards. '
@@ -1838,6 +1932,7 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    if (isNarrowKnowledgeKey(context)) return jsonResult(await listOwnPrivateKnowledgeBases(context.userId));
     const data = await mcpFetch({ method: 'GET', path: '/api/emma/knowledge-bases', context: ctx(context), queryParams: buildKbListQuery(args) });
     // No year-2500 signed file links (knowledgeBaseParams.ts): read a file with read_knowledge_base_files.
     return jsonResult(withoutSignedStorageLinks(data));
@@ -1880,6 +1975,17 @@ mcpToolRegistry.register({
 // foreign KB/file exactly like a missing one so existence never leaks. There
 // is no client_id/user override. Every write is read back from the task record
 // before the tool reports success.
+//
+// ENG-3250: callable exactly as before (tools:execute keys, OAuth, in process).
+// knowledge:write (create, update) and knowledge:delete (delete) are an extra,
+// narrow way in for a key without tools:execute; such a key must also name a
+// request_ref. Every call writes an audit line (kbWriteGate.ts).
+
+const KB_REQUEST_REF_PROPERTY = {
+  type: 'string',
+  maxLength: KB_WRITE_REQUEST_REF_MAX_CHARS,
+  description: `The request this write answers (a ticket id or a link), at most ${KB_WRITE_REQUEST_REF_MAX_CHARS} characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete.`,
+};
 
 export const KB_TEXT_FILE_MAX_BYTES = 1024 * 1024;
 const KB_MAIN_FILE = 'knowledge-base.txt';
@@ -1936,7 +2042,7 @@ async function verifiedKbWrite(kbId: string, fileName: string, content: string, 
   const expected = Buffer.byteLength(content, 'utf8');
   const stored = await readBackKbFile(kbId, fileName, context);
   if (!stored || stored.size_bytes !== expected) {
-    return jsonResult({ success: false, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
+    return jsonResult({ success: false, unverified: true, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
   }
   return jsonResult({
     success: true,
@@ -1954,6 +2060,7 @@ function routeFailure(data: any) {
 
 mcpToolRegistry.register({
   name: 'create_knowledge_base_file',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'create_knowledge_base_file',
     description: `Create a plain-text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (${KB_MAIN_FILE}) holds the content. Returns the stored file key, size and sha256.`,
@@ -1963,53 +2070,57 @@ mcpToolRegistry.register({
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases). Omit to create a new knowledge base.' },
         kb_name: { type: 'string', description: 'Name for the new knowledge base (only when kb_id is omitted)' },
         file_name: { type: 'string', description: 'File name ending in .txt, .md or .markdown (required with kb_id)' },
-        content: { type: 'string', description: 'File text' }
+        content: { type: 'string', description: 'File text' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['content']
     }
   },
-  execute: async (args: any, context: any) => {
-    const contentError = kbTextContentError(args?.content);
-    if (contentError) return jsonResult({ success: false, error: contentError });
-    const content: string = args.content;
-    const kbId = kbArg(args?.kb_id);
-
-    if (!kbId) {
-      const kbName = kbArg(args?.kb_name);
-      if (!kbName) return jsonResult({ success: false, error: 'kb_name is required when kb_id is omitted' });
-      const data = await mcpFetch({
-        method: 'POST', path: '/api/emma/create-knowledge-base', context: ctx(context),
-        body: { name: kbName, content, knowledge_base_type: 'private' }
-      });
-      if (!data?.success || !data.taskId) return routeFailure(data);
-      return verifiedKbWrite(data.taskId, KB_MAIN_FILE, content, context);
-    }
-
-    const fileName = kbArg(args?.file_name);
-    const nameError = kbFileNameError(fileName);
-    if (nameError) return jsonResult({ success: false, error: nameError });
-    const task = await loadOwnKnowledgeBase(kbId, context);
-    if (!task) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    const lowered = fileName.toLowerCase();
-    const existingName = lowered === KB_MAIN_FILE
-      // An attachment stored under this exact case-variant name wins over the main file.
-      ? (fileName !== KB_MAIN_FILE && (task.knowledgeBaseFiles || []).find((f: any) => f?.filename === fileName)?.filename) || KB_MAIN_FILE
-      : (task.knowledgeBaseFiles || []).find((f: any) => String(f?.filename ?? '').toLowerCase() === lowered)?.filename;
-    if (existingName) {
-      // Report the stored name: update_knowledge_base_file_content matches names exactly.
-      return jsonResult({ success: false, error: `"${existingName}" already exists; use update_knowledge_base_file_content with file_name "${existingName}" to change it` });
-    }
-    const data = await mcpFetch({
-      method: 'POST', path: '/api/emma/attach-knowledge-base-files', context: ctx(context),
-      body: { task_id: task.taskId, files: [{ name: fileName, content }] }
-    });
-    if (!data?.success) return routeFailure(data);
-    return verifiedKbWrite(task.taskId, fileName, content, context);
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('create_knowledge_base_file', args, context, () => createKbFile(args, context)),
 });
+
+async function createKbFile(args: any, context: any) {
+  const contentError = kbTextContentError(args?.content);
+  if (contentError) return jsonResult({ success: false, error: contentError });
+  const content: string = args.content;
+  const kbId = kbArg(args?.kb_id);
+
+  if (!kbId) {
+    const kbName = kbArg(args?.kb_name);
+    if (!kbName) return jsonResult({ success: false, error: 'kb_name is required when kb_id is omitted' });
+    const data = await mcpFetch({
+      method: 'POST', path: '/api/emma/create-knowledge-base', context: ctx(context),
+      body: { name: kbName, content, knowledge_base_type: 'private' }
+    });
+    if (!data?.success || !data.taskId) return routeFailure(data);
+    return verifiedKbWrite(data.taskId, KB_MAIN_FILE, content, context);
+  }
+
+  const fileName = kbArg(args?.file_name);
+  const nameError = kbFileNameError(fileName);
+  if (nameError) return jsonResult({ success: false, error: nameError });
+  const task = await loadOwnKnowledgeBase(kbId, context);
+  if (!task) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  const lowered = fileName.toLowerCase();
+  const existingName = lowered === KB_MAIN_FILE
+    // An attachment stored under this exact case-variant name wins over the main file.
+    ? (fileName !== KB_MAIN_FILE && (task.knowledgeBaseFiles || []).find((f: any) => f?.filename === fileName)?.filename) || KB_MAIN_FILE
+    : (task.knowledgeBaseFiles || []).find((f: any) => String(f?.filename ?? '').toLowerCase() === lowered)?.filename;
+  if (existingName) {
+    // Report the stored name: update_knowledge_base_file_content matches names exactly.
+    return jsonResult({ success: false, error: `"${existingName}" already exists; use update_knowledge_base_file_content with file_name "${existingName}" to change it` });
+  }
+  const data = await mcpFetch({
+    method: 'POST', path: '/api/emma/attach-knowledge-base-files', context: ctx(context),
+    body: { task_id: task.taskId, files: [{ name: fileName, content }] }
+  });
+  if (!data?.success) return routeFailure(data);
+  return verifiedKbWrite(task.taskId, fileName, content, context);
+}
 
 mcpToolRegistry.register({
   name: 'update_knowledge_base_file_content',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'update_knowledge_base_file_content',
     description: `Replace the full content of an existing text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). Returns the stored file key, size and sha256.`,
@@ -2018,32 +2129,36 @@ mcpToolRegistry.register({
       properties: {
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases)' },
         file_name: { type: 'string', description: `Existing file name (e.g. ${KB_MAIN_FILE})` },
-        content: { type: 'string', description: 'New file text (replaces the old content)' }
+        content: { type: 'string', description: 'New file text (replaces the old content)' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['kb_id', 'file_name', 'content']
     }
   },
-  execute: async (args: any, context: any) => {
-    const contentError = kbTextContentError(args?.content);
-    if (contentError) return jsonResult({ success: false, error: contentError });
-    const content: string = args.content;
-    const fileName = kbArg(args?.file_name);
-    const nameError = kbFileNameError(fileName);
-    if (nameError) return jsonResult({ success: false, error: nameError });
-    const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
-    const exists = fileName === KB_MAIN_FILE || (task?.knowledgeBaseFiles || []).some((f: any) => f?.filename === fileName);
-    if (!task || !exists) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    const data = await mcpFetch({
-      method: 'POST', path: '/api/emma/update-knowledge-base-file', context: ctx(context),
-      body: { task_id: task.taskId, file_name: fileName, content, mode: 'replace' }
-    });
-    if (!data?.success) return routeFailure(data);
-    return verifiedKbWrite(task.taskId, fileName, content, context);
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('update_knowledge_base_file_content', args, context, () => updateKbFile(args, context)),
 });
+
+async function updateKbFile(args: any, context: any) {
+  const contentError = kbTextContentError(args?.content);
+  if (contentError) return jsonResult({ success: false, error: contentError });
+  const content: string = args.content;
+  const fileName = kbArg(args?.file_name);
+  const nameError = kbFileNameError(fileName);
+  if (nameError) return jsonResult({ success: false, error: nameError });
+  const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
+  const exists = fileName === KB_MAIN_FILE || (task?.knowledgeBaseFiles || []).some((f: any) => f?.filename === fileName);
+  if (!task || !exists) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  const data = await mcpFetch({
+    method: 'POST', path: '/api/emma/update-knowledge-base-file', context: ctx(context),
+    body: { task_id: task.taskId, file_name: fileName, content, mode: 'replace' }
+  });
+  if (!data?.success) return routeFailure(data);
+  return verifiedKbWrite(task.taskId, fileName, content, context);
+}
 
 mcpToolRegistry.register({
   name: 'delete_knowledge_base_file',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_DELETE,
   definition: {
     name: 'delete_knowledge_base_file',
     description: `Delete one uploaded or attached file from one of your own knowledge bases. The main ${KB_MAIN_FILE} file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone.`,
@@ -2052,37 +2167,40 @@ mcpToolRegistry.register({
       properties: {
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases)' },
         file_name: { type: 'string', description: 'File name to delete' },
-        file_key: { type: 'string', description: 'Stored file key (optional; disambiguates duplicate names)' }
+        file_key: { type: 'string', description: 'Stored file key (optional; disambiguates duplicate names)' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['kb_id', 'file_name']
     }
   },
-  execute: async (args: any, context: any) => {
-    const fileName = kbArg(args?.file_name);
-    const fileKey = kbArg(args?.file_key);
-    if (!fileName) return jsonResult({ success: false, error: 'file_name is required' });
-    if (fileName === KB_MAIN_FILE) return jsonResult({ success: false, error: `The main ${KB_MAIN_FILE} file cannot be deleted` });
-    const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
-    // Only keys recorded on the caller's own task are ever sent to the delete route.
-    const matches = (task?.knowledgeBaseFiles || []).filter(
-      (f: any) => f?.filename === fileName && typeof f?.key === 'string' && (!fileKey || f.key === fileKey)
-    );
-    if (!task || matches.length === 0) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    if (matches.length > 1) {
-      return jsonResult({ success: false, error: `${matches.length} files are named "${fileName}"; pass file_key`, file_keys: matches.map((f: any) => f.key) });
-    }
-    const key: string = matches[0].key;
-    await mcpFetch({
-      method: 'DELETE',
-      path: `/api/tasks/${encodeURIComponent(task.taskId)}/knowledge-base/files/${encodeURIComponent(key)}`,
-      context: ctx(context)
-    });
-    const after = await loadOwnKnowledgeBase(task.taskId, context);
-    const stillPresent = !after || (after.knowledgeBaseFiles || []).some((f: any) => f?.key === key);
-    if (stillPresent) return jsonResult({ success: false, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
-    return jsonResult({ success: true, deleted: true, kb_id: task.taskId, file_name: fileName, file_key: key });
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('delete_knowledge_base_file', args, context, () => deleteKbFile(args, context)),
 });
+
+async function deleteKbFile(args: any, context: any) {
+  const fileName = kbArg(args?.file_name);
+  const fileKey = kbArg(args?.file_key);
+  if (!fileName) return jsonResult({ success: false, error: 'file_name is required' });
+  if (fileName === KB_MAIN_FILE) return jsonResult({ success: false, error: `The main ${KB_MAIN_FILE} file cannot be deleted` });
+  const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
+  // Only keys recorded on the caller's own task are ever sent to the delete route.
+  const matches = (task?.knowledgeBaseFiles || []).filter(
+    (f: any) => f?.filename === fileName && typeof f?.key === 'string' && (!fileKey || f.key === fileKey)
+  );
+  if (!task || matches.length === 0) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  if (matches.length > 1) {
+    return jsonResult({ success: false, error: `${matches.length} files are named "${fileName}"; pass file_key`, file_keys: matches.map((f: any) => f.key) });
+  }
+  const key: string = matches[0].key;
+  await mcpFetch({
+    method: 'DELETE',
+    path: `/api/tasks/${encodeURIComponent(task.taskId)}/knowledge-base/files/${encodeURIComponent(key)}`,
+    context: ctx(context)
+  });
+  const after = await loadOwnKnowledgeBase(task.taskId, context);
+  const stillPresent = !after || (after.knowledgeBaseFiles || []).some((f: any) => f?.key === key);
+  if (stillPresent) return jsonResult({ success: false, unverified: true, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
+  return jsonResult({ success: true, deleted: true, kb_id: task.taskId, file_name: fileName, file_key: key });
+}
 
 // ─── Brand & Strategy ───────────────────────────────────────────────────────
 
