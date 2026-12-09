@@ -1370,6 +1370,36 @@ function mapAudienceListIds(ids: unknown): { ids?: string[]; error?: string } {
   return { ids: ids.map((id: string) => id.trim()) };
 }
 
+// ENG-3261: MCP-created sequences got only onUnsubscribe, so a reply never
+// stopped them. Create defaults to exiting on email reply; update only changes
+// what the caller sends.
+const EMAIL_ENGAGEMENT_EVENTS = ['opened', 'clicked', 'replied'] as const;
+export function mapExitConditions(raw: unknown, isCreate: boolean): {
+  exitConditions?: { onEmailEngagement?: string[]; onLinkedInReply?: boolean };
+  error?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return isCreate ? { exitConditions: { onEmailEngagement: ['replied'] } } : {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'exit_conditions must be an object' };
+  const input = raw as Record<string, unknown>;
+  const out: { onEmailEngagement?: string[]; onLinkedInReply?: boolean } = {};
+  if (input.on_email_engagement !== undefined) {
+    const events = input.on_email_engagement;
+    if (!Array.isArray(events) || events.some((e) => !EMAIL_ENGAGEMENT_EVENTS.includes(e as any))) {
+      return { error: `exit_conditions.on_email_engagement must be an array of: ${EMAIL_ENGAGEMENT_EVENTS.join(', ')}` };
+    }
+    out.onEmailEngagement = Array.from(new Set(events as string[]));
+  } else if (isCreate) {
+    out.onEmailEngagement = ['replied'];
+  }
+  if (input.on_linkedin_reply !== undefined) {
+    if (typeof input.on_linkedin_reply !== 'boolean') return { error: 'exit_conditions.on_linkedin_reply must be a boolean' };
+    out.onLinkedInReply = input.on_linkedin_reply;
+  }
+  return Object.keys(out).length ? { exitConditions: out } : {};
+}
+
 mcpToolRegistry.register({
   name: 'manage_crm_sequence',
   definition: {
@@ -1413,6 +1443,14 @@ Use list_crm_sequences to find sequence ids.`,
             },
           },
         },
+        exit_conditions: {
+          type: 'object',
+          description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
+          properties: {
+            on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies to any LinkedIn message.' },
+          },
+        },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
         approver: { type: 'string', description: 'external_* actions only: identity of the human who approved activation (e.g. slack:U123).' },
         digest: { type: 'object', description: 'external_activate_confirm only: the `digest` object returned by external_activation_preview, unmodified.' },
@@ -1445,13 +1483,15 @@ Use list_crm_sequences to find sequence ids.`,
           if (steps.error) return { success: false, error: steps.error };
           const audience = mapAudienceListIds(args?.audience_list_ids);
           if (audience.error) return { success: false, error: audience.error };
+          const exits = mapExitConditions(args?.exit_conditions, true);
+          if (exits.error) return { success: false, error: exits.error };
           // No status, no enrollmentTrigger: the route defaults to draft, and the
           // drip worker enrolls from autoEnrollListIds, not the trigger.
           const created = await mcpFetch({
             method: 'POST',
             path: '/api/crm/sequences',
             context: ctx(context),
-            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps },
+            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions },
           });
           let sequence = created?.sequence;
           if (!sequence?.sequenceId) return { success: false, error: 'Sequence creation returned no sequence' };
@@ -1491,6 +1531,9 @@ Use list_crm_sequences to find sequence ids.`,
           if (args?.campaign_type !== undefined) body.campaignType = args.campaign_type;
           if (steps.steps) body.steps = steps.steps;
           if (audience.ids) body.autoEnrollListIds = audience.ids;
+          const exits = mapExitConditions(args?.exit_conditions, false);
+          if (exits.error) return { success: false, error: exits.error };
+          if (exits.exitConditions) body.exitConditions = exits.exitConditions;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };
           // Atomic: the route refuses (409) if the sequence went active after the check above.
           body.requireStatusNot = 'active';
