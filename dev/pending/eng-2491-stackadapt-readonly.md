@@ -1,0 +1,38 @@
+## ENG-2491: StackAdapt read-only reporting tool (2026-12-10)
+
+**What shipped (dark).** `call_stackadapt_reporting_api` (readOnly) with actions `list_advertisers`, `list_campaigns`,
+`campaign_stats`, `line_item_stats`, `creative_stats`. One body (`backend/src/services/stackadapt/stackadaptTool.ts`),
+registered for Emma (`emma/stackadaptTools.ts`) and MCP (`mcp/server/stackadaptReportingTool.ts`).
+
+**Read-only by construction.** `stackadaptGraphqlClient.ts` only POSTs to `https://api.stackadapt.com/graphql`, and
+`assertQueryOnly` refuses any document that is not made only of `query` operations and fragments (mutation,
+subscription, SDL, unparseable) before `fetch` is called. The model never writes GraphQL: it picks an action enum,
+and the documents are fixed strings in `stackadaptReporting.ts`.
+
+**Token storage and scope.** Stored like Smartlead: a `connected_accounts` row (`platform: 'stackadapt'`,
+`account_id: stackadapt-<userId>`), token encrypted in `config.access_token` (covered by `redactAccountSecrets`),
+saved `sharedWithOrg: true` because it is an org-level agency credential (new `createAccount` option `shareWithOrg`).
+`resolveStackAdapt` looks only at the caller's own row and rows shared inside the caller's own org
+(`getAccountsWithOwnerIncludingOrgShared`), prefers the caller's own, refuses when several teammates connected one,
+and requires the ciphertext to decrypt to its owner. Token is never logged (`scrubStackAdaptSecrets`) or returned.
+
+**Ships dark.** Offered only when `hasStackAdaptConnection(userId)`: Emma via `agentModeService.getFilteredTools`
+(`applyConnectionGatedTools` adds or removes it and keeps the turn's `allowedToolNames` in step); MCP via
+`toolDiscovery.connectedToolNamesFor` in `tools/list` and `emma_search_tools`. Calling it by name without a
+connection returns `not_connected` with no request made. Blocked for share-link visitors.
+
+**Endpoints (for a future portal Settings card; no UI in this repo).**
+- `POST /api/oauth/stackadapt/connect` body `{ "api_token": "..." }` → lists advertisers, then stores. 200
+  `{ success, account (redacted), advertiser_count, warning? }`; 400 bad input; 422 rejected token; 429; 502.
+- `POST /api/oauth/stackadapt/validate` → re-lists advertisers with the org's saved token. 200
+  `{ valid, advertiser_count?, shared_by_teammate? }`; 404 not connected; 409 ambiguous/unreadable.
+- `DELETE /api/oauth/stackadapt/disconnect` → removes the caller's own row; 403 if the org's token is a teammate's.
+- Connection status for the card: the existing connected-accounts list (`platform: 'stackadapt'`).
+
+**UNVERIFIED until a real token.** StackAdapt's GraphQL reference is behind a login, so every schema name is
+assumed (listed in the header of `stackadaptReporting.ts`): Bearer auth; `first`/`after`/`nodes`/`pageInfo`;
+`advertisers`; `campaigns(filterBy: { advertiserIds })` with `campaignStatus { state }`, `advertiser`;
+`campaignDelivery` / `lineItemDelivery` / `adDelivery` with `date: { from, to }`, `filterBy`, `granularity: TOTAL`,
+`dataType: TABLE`, `... on <X>DeliveryOutcome { records { nodes { ... } } }`; entity keys `campaign`/`lineItem`/`ad`;
+`metrics { cost impressions clicks ctr conversions cpa }`; GraphQL error codes `UNAUTHENTICATED`/throttling. First
+step with a token: run an introspection query and correct that file. "Line item" may be StackAdapt's "campaign group".
