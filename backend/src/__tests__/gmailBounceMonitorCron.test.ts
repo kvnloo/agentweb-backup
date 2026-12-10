@@ -11,7 +11,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ updateAccountConfig: jest.
 jest.mock('../services/gmailService', () => ({ gmailService: { listRawMessages: jest.fn(), hasMessages: jest.fn() } }));
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { addEmailEvent: jest.fn() } }));
 
-import { runGmailBounceMonitor, parseHardBounces, originalMessageId, FIRST_RUN_LOOKBACK_MS } from '../cron/gmailBounceMonitorCron';
+import { runGmailBounceMonitor, parseHardBounces, originalMessageId, originalSubject, FIRST_RUN_LOOKBACK_MS } from '../cron/gmailBounceMonitorCron';
 import { userDb, crmDb } from '../services/db';
 import { updateAccountConfig } from '../services/connectedAccountsDb';
 import { gmailService } from '../services/gmailService';
@@ -91,6 +91,14 @@ describe('originalMessageId', () => {
     const raw = 'From: mailer-daemon@googlemail.com\r\nMessage-ID: <dsn@google>\r\n\r\n--b\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID:\r\n <orig@nuerraa.com>\r\n';
     expect(originalMessageId(raw)).toBe('<orig@nuerraa.com>');
     expect(originalMessageId(hardDsn('a@example.com'))).toBeNull();
+  });
+});
+
+describe('originalSubject (Opslane 2882 P2)', () => {
+  it('returns the quoted original Subject, not the DSN own subject', () => {
+    const raw = 'From: mailer-daemon@googlemail.com\r\nSubject: Delivery Status Notification (Failure)\r\n\r\n--b\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <orig@x>\r\nSubject: Campaign A\r\n';
+    expect(originalSubject(raw)).toBe('Campaign A');
+    expect(originalSubject(hardDsn('a@example.com'))).toBe('');
   });
 });
 
@@ -250,6 +258,21 @@ describe('runGmailBounceMonitor', () => {
     const s = await runGmailBounceMonitor();
     expect(crmDb.updateLead).toHaveBeenCalledTimes(2);
     expect(s).toMatchObject({ hardBouncesFound: 1, leadsFlagged: 2 });
+  });
+
+  it('books the bounce under the original subject and dedupes re-sent DSNs by original Message-ID (Opslane 2882 P2)', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
+    const raw = hardDsn('gone@example.com').replace('--b--', '--b\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <orig@nuerraa.com>\r\nSubject: Campaign A\r\n--b--');
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([
+      { id: 'd1', receivedAt: '2026-11-02T00:00:00.000Z', raw },
+      { id: 'd2', receivedAt: '2026-11-02T01:00:00.000Z', raw },
+    ]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([]);
+    await runGmailBounceMonitor();
+    const calls = (emailEventsDb.addEmailEvent as jest.Mock).mock.calls;
+    expect(calls[0][0].data).toMatchObject({ subject: 'Campaign A', email_id: '<orig@nuerraa.com>' });
+    expect(calls[0][2]).toBe('gmail-bounce:orig@nuerraa.com:gone@example.com');
+    expect(calls[1][2]).toBe(calls[0][2]);
   });
 
   it('isolates a failing account', async () => {

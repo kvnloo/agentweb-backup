@@ -197,6 +197,17 @@ export function originalMessageId(raw: string): string | null {
 }
 
 /**
+ * Pure — Subject of the original outbound message embedded in a DSN (the quoted
+ * headers after the DSN's own header block), so the bounce is booked against the
+ * campaign subject the send was recorded under instead of 'Unknown'.
+ */
+export function originalSubject(raw: string): string {
+  if (!raw) return '';
+  const body = raw.split(/\r?\n\r?\n/).slice(1).join('\n\n').replace(/\r?\n[ \t]+/g, ' ');
+  return body.match(/^Subject:[ \t]*([^\r\n]*)/im)?.[1]?.trim() || '';
+}
+
+/**
  * Forged-DSN guard (RFC 3464 §6.2): a mailer-daemon/postmaster From header is
  * not proof of a failed delivery. Only suppress when the DSN correlates to an
  * outbound message actually in this mailbox's Sent folder: by the embedded
@@ -280,8 +291,12 @@ async function recordBounceEvent(
   messageId: string,
   receivedAt: string,
   bounce: HardBounce,
+  rawDsn = '',
 ): Promise<boolean> {
-  const eventId = `gmail-bounce:${messageId}:${bounce.recipient}`;
+  // Key on the original sent message when the DSN embeds it: a re-sent notice for the
+  // same failed send then dedupes instead of counting a second bounce.
+  const origId = originalMessageId(rawDsn)?.replace(/^<|>$/g, '') || '';
+  const eventId = origId ? `gmail-bounce:${origId}:${bounce.recipient}` : `gmail-bounce:${messageId}:${bounce.recipient}`;
   try {
     await emailEventsDb.addEmailEvent(
       {
@@ -289,10 +304,10 @@ async function recordBounceEvent(
         created_at: receivedAt,
         data: {
           created_at: receivedAt,
-          email_id: `gmail-dsn:${messageId}`,
+          email_id: origId ? `<${origId}>` : `gmail-dsn:${messageId}`,
           from: senderEmail,
           to: [bounce.recipient],
-          subject: '',
+          subject: originalSubject(rawDsn),
           bounce: { type: 'Permanent', reason: `DSN status ${bounce.status}`, timestamp: receivedAt },
           tags: { source: 'gmail' },
         },
@@ -378,7 +393,7 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
             }
             summary.hardBouncesFound++;
             summary.leadsFlagged += await flagLeadIfMatched(user.userId, emailDomain, bounce.recipient, bounce.status);
-            if (emailDomain && (await recordBounceEvent(emailDomain, senderEmail, message.id, receivedAt, bounce))) {
+            if (emailDomain && (await recordBounceEvent(emailDomain, senderEmail, message.id, receivedAt, bounce, message.raw))) {
               summary.eventsRecorded++;
             }
           }
