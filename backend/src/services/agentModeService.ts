@@ -8253,6 +8253,27 @@ export class AgentModeService {
     return installSkillsTool ? [installSkillsTool.definition] : [];
   }
 
+  /**
+   * ENG-2491: a connection-gated tool (StackAdapt reporting) is offered exactly when the user's org has the
+   * connection, whatever the plan or installed skills say: removed otherwise, added when connected. Any failure
+   * to check hides it (hasStackAdaptConnection answers false). `allowedToolNames` is the turn's dispatch allow-set
+   * (the same Set the caller passes as the skill filter); it is kept in step so an offered tool is also callable,
+   * the way applyEvaluationWorkspaceListing keeps it in step for evaluation_workspace.
+   */
+  private async applyConnectionGatedTools(tools: any[], userId: string, allowedToolNames?: Set<string>): Promise<any[]> {
+    const name = 'call_stackadapt_reporting_api';
+    // Definitions here are wire format ({ type: 'function', function: { name } }); `name` covers a flat definition.
+    const without = tools.filter(t => (t?.function?.name ?? t?.name) !== name);
+    const { hasStackAdaptConnection } = await import('./stackadapt/stackadaptConnection');
+    const definition = this.toolRegistry.getTool(name)?.definition;
+    if (!definition || !(await hasStackAdaptConnection(userId))) {
+      allowedToolNames?.delete(name);
+      return without;
+    }
+    allowedToolNames?.add(name);
+    return [...without, definition];
+  }
+
   public async getFilteredTools(
     userId: string,
     precomputedAllowedSkillToolNames?: Set<string>,
@@ -8319,7 +8340,7 @@ export class AgentModeService {
         });
       }
 
-      return filterFunctionCalls(definitions, allowedFunctionCalls);
+      return await this.applyConnectionGatedTools(filterFunctionCalls(definitions, allowedFunctionCalls), userId, precomputedAllowedSkillToolNames);
     } catch (error) {
       console.error('Error filtering tools:', error);
       // Fallback: return only install_skills to be safe, or empty array
