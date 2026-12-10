@@ -159,7 +159,11 @@ function dateRange(args: StackAdaptToolArgs): { from: string; to: string } {
   return { from, to };
 }
 
-const nodesOf = (conn: any): any[] => (Array.isArray(conn?.nodes) ? conn.nodes : []);
+// A connection without a nodes list is a response we don't understand, not an empty result.
+const nodesOf = (conn: any): any[] => {
+  if (!Array.isArray(conn?.nodes)) throw new StackAdaptError('StackAdapt answered without a list of results.', 'api_error');
+  return conn.nodes;
+};
 const nextCursor = (conn: any): string | null =>
   conn?.pageInfo?.hasNextPage && typeof conn.pageInfo.endCursor === 'string' ? conn.pageInfo.endCursor : null;
 
@@ -206,12 +210,15 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
   const records: any[] = [];
   let after: string | null = null;
   let truncated = false;
+  let cursorMissing = false;
   for (let page = 0; ; page++) {
     if (page === MAX_STATS_PAGES) { truncated = true; break; }
     const data: any = await stackAdaptQuery(token, spec.query, { from, to, advertiserIds, campaignIds, first: STATS_PAGE, after }, opts);
     const conn = data?.[spec.root]?.records;
     records.push(...nodesOf(conn));
     after = nextCursor(conn);
+    // More records exist but StackAdapt gave no way to read them: what was read is partial.
+    if (!after && conn?.pageInfo?.hasNextPage) { truncated = true; cursorMissing = true; }
     if (!after) break;
   }
   const rows = records.map((r) => {
@@ -227,7 +234,9 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
     ...(truncated
       ? {
         truncated: true,
-        truncation_note: `Only the first ${MAX_STATS_PAGES * STATS_PAGE} ${spec.label} were read; rows and totals cover those only. Narrow the range or filter by advertiser_id or campaign_ids for complete numbers.`,
+        truncation_note: `${cursorMissing
+          ? `StackAdapt reported more ${spec.label} but gave no cursor to read them`
+          : `Only the first ${MAX_STATS_PAGES * STATS_PAGE} ${spec.label} were read`}; rows and totals cover those only. Narrow the range or filter by advertiser_id or campaign_ids for complete numbers.`,
       }
       : {}),
     ...(rows.length === 0 ? { note: `No delivery for these ${spec.label} between ${from} and ${to}.` } : {}),

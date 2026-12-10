@@ -132,6 +132,28 @@ describe('StackAdapt reporting actions (ENG-2491)', () => {
   });
 
   it.each([
+    ['list_advertisers', { advertisers: {} }],
+    ['list_campaigns', { campaigns: null }],
+    ['campaign_stats', { campaignDelivery: { records: {} } }],
+    ['campaign_stats', {}],
+  ])('%s: a response without a nodes list is an api_error, not an empty result (%j)', async (action, data) => {
+    const fetchImpl = fetchReturning(data);
+    await expect(runStackAdaptAction(TOKEN, { action, start_date: '2026-11-01', end_date: '2026-11-02' } as any, { fetchImpl: fetchImpl as any }))
+      .rejects.toMatchObject({ kind: 'api_error' });
+  });
+
+  it('flags stats as truncated when StackAdapt says there is another page but gives no cursor', async () => {
+    const fetchImpl = fetchReturning({ campaignDelivery: { records: {
+      nodes: [{ campaign: { id: '1', name: 'x' }, metrics: { cost: 5, impressions: 100, clicks: 1, conversions: 0 } }],
+      pageInfo: { hasNextPage: true, endCursor: null },
+    } } });
+    const out: any = await runStackAdaptAction(TOKEN, { action: 'campaign_stats', start_date: '2026-11-01', end_date: '2026-11-02' }, { fetchImpl: fetchImpl as any });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(out.rows).toHaveLength(1);
+    expect(out.truncated).toBe(true);
+  });
+
+  it.each([
     [{ action: 'campaign_stats' }, /start_date/],
     [{ action: 'campaign_stats', start_date: '2026-11-30', end_date: '2026-11-01' }, /on or before/],
     [{ action: 'campaign_stats', start_date: '2025-01-01', end_date: '2026-11-01' }, /at most/],
