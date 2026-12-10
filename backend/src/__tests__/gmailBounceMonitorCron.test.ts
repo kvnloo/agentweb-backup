@@ -5,7 +5,7 @@
  */
 jest.mock('../services/db', () => ({
   userDb: { getAllUsers: jest.fn(), getUsersByEmailDomain: jest.fn() },
-  crmDb: { getLeadListsForUser: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
+  crmDb: { getLeadListsForUser: jest.fn(), getLeadByEmail: jest.fn(), getAllLeadsByListId: jest.fn().mockResolvedValue([]), updateLead: jest.fn() },
 }));
 jest.mock('../services/connectedAccountsDb', () => ({ updateAccountConfig: jest.fn() }));
 jest.mock('../services/gmailService', () => ({ gmailService: { listRawMessages: jest.fn(), hasMessages: jest.fn() } }));
@@ -135,6 +135,7 @@ describe('runGmailBounceMonitor', () => {
     jest.clearAllMocks();
     (gmailService.hasMessages as jest.Mock).mockResolvedValue(true);
     (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+    (crmDb.getAllLeadsByListId as jest.Mock).mockResolvedValue([]);
   });
 
   it('flags the bounced lead in a teammate list on the same tenant domain (Opslane 2882 P1)', async () => {
@@ -168,6 +169,21 @@ describe('runGmailBounceMonitor', () => {
     const s = await runGmailBounceMonitor();
     expect(crmDb.getLeadListsForUser).toHaveBeenCalledWith('u1');
     expect(crmDb.updateLead).toHaveBeenCalledWith('LORG', 'leadO', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+    expect(s.leadsFlagged).toBe(1);
+  });
+  it('flags a lead stored with a mixed-case address the lowercased email GSI misses', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([
+      { id: 'mc', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') },
+    ]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue(null);
+    (crmDb.getAllLeadsByListId as jest.Mock).mockResolvedValue([
+      { leadId: 'other', email: 'someone@example.com' },
+      { leadId: 'leadMixed', email: 'Gone@Example.com' },
+    ]);
+    const s = await runGmailBounceMonitor();
+    expect(crmDb.updateLead).toHaveBeenCalledWith('L1', 'leadMixed', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }));
     expect(s.leadsFlagged).toBe(1);
   });
   const user = (cursor?: string) => ({

@@ -236,6 +236,25 @@ async function hasOutboundCorrelation(
  * owner's lists plus every teammate on the same tenant email domain (mirrors the Resend
  * bounce path in routes/webhooks.ts). Without a tenant domain only the owner's lists apply.
  */
+/**
+ * getLeadByEmail queries the email-index GSI with a lowercased key, so a lead stored with a
+ * mixed-case address (imports, API writes, seeded rows) never matches a DSN recipient. On a
+ * GSI miss, fall back to a case-insensitive pass over the list. Hard bounces are rare, so the
+ * list read runs only for the few addresses the GSI could not resolve.
+ */
+async function findLeadByEmail(listId: string, candidateEmail: string): Promise<any | null> {
+  const direct = await crmDb.getLeadByEmail(listId, candidateEmail);
+  if (direct) return direct;
+  const target = candidateEmail.toLowerCase().trim();
+  try {
+    const leads = (await crmDb.getAllLeadsByListId(listId)) || [];
+    return leads.find((l: any) => typeof l?.email === 'string' && l.email.toLowerCase().trim() === target) || null;
+  } catch (error) {
+    console.error(`${TAG} Case-insensitive lead lookup failed for list ${listId}:`, error);
+    return null;
+  }
+}
+
 async function flagLeadIfMatched(
   userId: string,
   emailDomain: string,
@@ -261,7 +280,7 @@ async function flagLeadIfMatched(
   for (const list of lists) {
     if (!list?.listId || seen.has(list.listId)) continue;
     seen.add(list.listId);
-    const lead = await crmDb.getLeadByEmail(list.listId, candidateEmail);
+    const lead = await findLeadByEmail(list.listId, candidateEmail);
     // Skip only an explicit DNC/unsubscribed status. A legacy row carrying just
     // unsubscribedFromGroupEmail (isDoNotContact=true, contactStatus unset) still gets the
     // bounce recorded, otherwise the CRM shows no status/reason for a dead address.
