@@ -36,8 +36,9 @@ import {
 import type { ZomaBillingFunnelInput } from '../services/mcpUsageEventsService';
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { getJwtSecret } from '../config/jwt';
+import { ZOMA_PLAN_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 
-export const ZOMA_PLAN_CLIENT_ID = 'zoma-plan-start';
+export const ZOMA_PLAN_CLIENT_ID = ZOMA_PLAN_OAUTH_CLIENT_ID;
 export const ZOMA_PLAN_CLIENT_NAME = 'Zoma (start your plan)';
 export const ZOMA_PLAN_COOKIE = 'zoma_plan_state';
 /** Time to sign in before the state expires. */
