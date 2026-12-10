@@ -8262,7 +8262,8 @@ export class AgentModeService {
    */
   private async applyConnectionGatedTools(tools: any[], userId: string, allowedToolNames?: Set<string>): Promise<any[]> {
     const name = 'call_stackadapt_reporting_api';
-    const without = tools.filter(t => t?.name !== name);
+    // Definitions here are wire format ({ type: 'function', function: { name } }); `name` covers a flat definition.
+    const without = tools.filter(t => (t?.function?.name ?? t?.name) !== name);
     const { hasStackAdaptConnection } = await import('./stackadapt/stackadaptConnection');
     const definition = this.toolRegistry.getTool(name)?.definition;
     if (!definition || !(await hasStackAdaptConnection(userId))) {
