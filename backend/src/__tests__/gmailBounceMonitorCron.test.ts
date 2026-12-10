@@ -214,3 +214,42 @@ describe('runGmailBounceMonitor', () => {
     expect(s.failed).toBe(1);
   });
 });
+
+describe('parseHardBounces — transfer-encoded delivery-status (Opslane run 2877)', () => {
+  const { parseHardBounces: parse } = jest.requireActual('../cron/gmailBounceMonitorCron');
+  const status = (action: string, code: string, rcpt: string) =>
+    `Reporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; ${rcpt}\r\nAction: ${action}\r\nStatus: ${code}\r\n`;
+  const dsn = (part: string, enc: string) =>
+    [
+      'From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      'Subject: Delivery Status Notification (Failure)',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="BND"',
+      '',
+      '--BND',
+      'Content-Type: text/plain',
+      '',
+      'Your message could not be delivered.',
+      '--BND',
+      'Content-Type: message/delivery-status',
+      `Content-Transfer-Encoding: ${enc}`,
+      '',
+      part,
+      '--BND--',
+      '',
+    ].join('\r\n');
+
+  it('finds a permanent failure in a base64-encoded delivery-status part', () => {
+    const b64 = Buffer.from(status('failed', '5.1.1', 'dead@x.com')).toString('base64');
+    expect(parse(dsn(b64, 'base64'), 'me@x.com')).toEqual([{ recipient: 'dead@x.com', status: '5.1.1' }]);
+  });
+
+  it('finds a permanent failure in a quoted-printable delivery-status part', () => {
+    const qp = status('failed', '5.1.1', 'dead@x.com').replace('Final-Recipient', 'Final-Recipient=\r\n');
+    expect(parse(dsn(qp, 'quoted-printable'), 'me@x.com')).toEqual([{ recipient: 'dead@x.com', status: '5.1.1' }]);
+  });
+
+  it('still ignores an encoded delay notice', () => {
+    const b64 = Buffer.from(status('delayed', '4.4.7', 'slow@x.com')).toString('base64');
+    expect(parse(dsn(b64, 'base64'), 'me@x.com')).toEqual([]);
+  });
+});

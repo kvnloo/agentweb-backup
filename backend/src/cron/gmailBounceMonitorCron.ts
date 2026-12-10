@@ -11,7 +11,7 @@
  * auto-DNCs matching leads across all of the owner's lists, and records an
  * `email.bounced` event so Gmail-sender bounce metrics populate.
  *
- * Registered in server.ts to run every 15 minutes.
+ * Registered in server.ts to run every 5 minutes.
  */
 
 import { userDb, crmDb } from '../services/db';
@@ -52,6 +52,40 @@ function headerValue(raw: string, name: string): string {
 }
 
 /**
+ * Pure — returns the message text with any base64 / quoted-printable MIME part
+ * bodies decoded in place. DSN generators may transfer-encode the
+ * message/delivery-status part, which hides Final-Recipient/Action/Status from
+ * the field parser (ENG-2981 Opslane run 2877: scanned=3 hardBounces=0).
+ */
+export function decodeTransferEncodedParts(raw: string): string {
+  if (!/^Content-Transfer-Encoding:[ \t]*(base64|quoted-printable)/im.test(raw)) return raw;
+  const boundaries = [...raw.matchAll(/boundary="?([^";\r\n]+)"?/gi)].map((m) => m[1]);
+  if (boundaries.length === 0) return raw;
+  const esc = (b: string) => b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const splitter = new RegExp(`^--(?:${boundaries.map(esc).join('|')})(?:--)?[ \\t]*\\r?$`, 'm');
+  return raw
+    .split(splitter)
+    .map((part) => {
+      const sep = part.search(/\r?\n\r?\n/);
+      if (sep < 0) return part;
+      const headers = part.slice(0, sep).replace(/\r?\n[ \t]+/g, ' ');
+      const enc = headers.match(/^Content-Transfer-Encoding:[ \t]*(\S+)/im)?.[1]?.toLowerCase();
+      const body = part.slice(sep).replace(/^\r?\n\r?\n/, '');
+      if (enc === 'base64') {
+        return `${headers}\n\n${Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8')}\n`;
+      }
+      if (enc === 'quoted-printable') {
+        const decoded = body
+          .replace(/=\r?\n/g, '')
+          .replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+        return `${headers}\n\n${decoded}\n`;
+      }
+      return part;
+    })
+    .join('\n');
+}
+
+/**
  * Pure — parses a raw DSN and returns the permanently failed recipients.
  * Per-recipient blocks (Final-Recipient + Action + Status) are authoritative:
  * only `Action: failed` with a 5.x.x status counts. Delay DSNs
@@ -59,8 +93,9 @@ function headerValue(raw: string, name: string): string {
  * when no per-recipient block exists and nothing in the message signals a
  * transient failure. The sender's own address is always excluded.
  */
-export function parseHardBounces(raw: string, senderEmail: string): HardBounce[] {
-  if (!raw) return [];
+export function parseHardBounces(encodedRaw: string, senderEmail: string): HardBounce[] {
+  if (!encodedRaw) return [];
+  const raw = decodeTransferEncodedParts(encodedRaw);
   const from = headerValue(raw, 'From');
   if (!/mailer-daemon|postmaster/i.test(from)) return [];
 
@@ -276,7 +311,12 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
           summary.messagesScanned++;
           if (receivedAt > newCursor) newCursor = receivedAt;
 
-          for (const bounce of parseHardBounces(message.raw, senderEmail)) {
+          const bounces = parseHardBounces(message.raw, senderEmail);
+          if (bounces.length === 0) {
+            const ctype = (message.raw.match(/^Content-Type:[ \t]*([^;\r\n]+)/im)?.[1] || '').trim();
+            console.log(`${TAG} DSN ${message.id} yielded no hard bounce (content-type=${ctype || 'none'})`);
+          }
+          for (const bounce of bounces) {
             if (!(await hasOutboundCorrelation(user.userId, account.account_id, message.raw, bounce.recipient))) {
               console.warn(`${TAG} Ignoring uncorrelated DSN ${message.id} (no matching sent message)`);
               continue;
