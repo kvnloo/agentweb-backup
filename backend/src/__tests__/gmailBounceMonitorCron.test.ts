@@ -94,6 +94,34 @@ describe('originalMessageId', () => {
   });
 });
 
+describe('embedded original headers in a base64 message/rfc822 part (Opslane 2882 P2 re-check)', () => {
+  it('decodes the transfer-encoded part before reading Subject and Message-ID', () => {
+    const inner = Buffer.from('Message-ID: <sent-1@mail.gmail.com>\r\nSubject: Campaign A\r\nTo: x@example.com\r\n\r\nhello').toString('base64');
+    const raw = [
+      'From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      'Message-ID: <dsn-1@mx.google.com>',
+      'Subject: Delivery Status Notification (Failure)',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="b1"',
+      '',
+      '--b1',
+      'Content-Type: message/delivery-status',
+      '',
+      'Final-Recipient: rfc822; x@example.com',
+      'Action: failed',
+      'Status: 5.1.1',
+      '',
+      '--b1',
+      'Content-Type: message/rfc822',
+      'Content-Transfer-Encoding: base64',
+      '',
+      inner,
+      '--b1--',
+    ].join('\r\n');
+    expect(originalMessageId(raw)).toBe('<sent-1@mail.gmail.com>');
+    expect(originalSubject(raw)).toBe('Campaign A');
+  });
+});
+
 describe('originalSubject (Opslane 2882 P2)', () => {
   it('returns the quoted original Subject, not the DSN own subject', () => {
     const raw = 'From: mailer-daemon@googlemail.com\r\nSubject: Delivery Status Notification (Failure)\r\n\r\n--b\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <orig@x>\r\nSubject: Campaign A\r\n';

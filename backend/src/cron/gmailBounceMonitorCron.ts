@@ -190,7 +190,8 @@ export function parseHardBounces(encodedRaw: string, senderEmail: string): HardB
  */
 export function originalMessageId(raw: string): string | null {
   if (!raw) return null;
-  const parts = raw.split(/\r?\n\r?\n/);
+  // Embedded rfc822 parts are often base64/QP-encoded; decode before searching headers.
+  const parts = decodeTransferEncodedParts(raw).split(/\r?\n\r?\n/);
   const body = parts.slice(1).join('\n\n').replace(/\r?\n[ \t]+/g, ' ');
   const m = body.match(/^Message-ID:[ \t]*(<[^>\s]+>)/im);
   return m ? m[1] : null;
@@ -203,7 +204,7 @@ export function originalMessageId(raw: string): string | null {
  */
 export function originalSubject(raw: string): string {
   if (!raw) return '';
-  const body = raw.split(/\r?\n\r?\n/).slice(1).join('\n\n').replace(/\r?\n[ \t]+/g, ' ');
+  const body = decodeTransferEncodedParts(raw).split(/\r?\n\r?\n/).slice(1).join('\n\n').replace(/\r?\n[ \t]+/g, ' ');
   return body.match(/^Subject:[ \t]*([^\r\n]*)/im)?.[1]?.trim() || '';
 }
 
