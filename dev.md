@@ -1,3 +1,7 @@
+## ENG-3323: Pilot fallback-to-Emma-MCP config validator (2026-12-10)
+
+Pure fail-closed validator for pilot fallback-to-Emma-MCP config (`backend/src/services/pilotMcpFallbackValidator.ts`): client/org scope, https-only endpoint, same-client credential ref, explicit fallback mode. Not wired into runtime yet.
+
 ## Zoma: billing text for ChatGPT, starting a plan from the website, and server instructions (2026-12-10)
 
 - **Who counts as a store caller:** an OAuth client whose registered redirect URI is Claude's hosted callback (`https://claude.ai/api/mcp/auth_callback`) or ChatGPT's connector callback (`https://chatgpt.com/connector/oauth/...` or `/connector_platform_oauth_redirect`). Detection is exact: https only, exact host and path (`zomaDirectoryClients.ts`). Claude Code (loopback redirect), Cursor, Codex, Databricks, `aw_` keys and device tokens are not tagged.
