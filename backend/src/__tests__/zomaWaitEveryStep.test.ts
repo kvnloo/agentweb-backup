@@ -153,7 +153,7 @@ describe('3. links handed out by other tools tell the agent to wait', () => {
 describe("4. steps finished on Meta's side", () => {
   it("Zoma's own write gate ('No payment method on file') still routes to zoma_status, not Meta billing", () => {
     const step = zomaErrorNextStep('No payment method on file, so no change was made. Reads still work. Run zoma_status for the link to add one.');
-    expect(step).toMatch(/zoma_status for the link to add a payment method/);
+    expect(step).toMatch(/zoma_status to see how to add a payment method/);
     expect(step).not.toContain('billing_hub');
   });
 

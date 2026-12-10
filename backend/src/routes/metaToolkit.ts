@@ -25,7 +25,6 @@ import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
-import { ZOMA_ADS_EXPERIENCE_QUESTION, ZOMA_WELCOME } from '../mcp/zomaAdsExperience';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
@@ -247,8 +246,10 @@ function toolResultContent(result: unknown, nextStep: string | null) {
 }
 
 /**
- * ENG-3134: MCP `instructions` (shown to the agent on connect). The first thing the user hears is
- * the welcome, then one question; zoma_status records the answer and returns the Meta connect link.
+ * MCP `instructions` (shown to the agent on connect): a plain description of what Zoma does and how
+ * to start. ENG-3134's scripted greeting and the broad "use Zoma whenever…" trigger were removed for
+ * the Claude and ChatGPT directories (no steering beyond the tools' own function). The first-contact
+ * question still comes from zoma_status itself.
  */
 export function zomaMcpInstructions(
   google: boolean = googleToolkitEnabled(),
@@ -257,17 +258,16 @@ export function zomaMcpInstructions(
   readOnly = false,
 ): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
-  const platforms = others.length ? `Meta (and ${others.join(' and ')})` : 'Meta';
+  const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
     readOnly
-      ? `${ZOMA_WELCOME} Zoma lets you report on the user's ${platforms} ads from this chat. This connection is read-only.`
-      : `${ZOMA_WELCOME} Zoma lets you run the user's ${platforms} ads safely from this chat.`,
-    `Use Zoma whenever the user talks about their Facebook or Instagram${others.length ? `, ${others.join(' or ')}` : ''} ads in their own words: ` +
-      'how the ads are doing or what they spent, why ads aren\'t spending, delivering or got rejected, ' +
+      ? `Zoma reports on the user's ${names} ads. This connection is read-only.`
+      : `Zoma connects to the user's ${names} ads.`,
+    'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
-      (readOnly ? 'or their audiences.' : 'pausing or changing ads, budgets or targeting, or audiences and retargeting.'),
-    `On first connect, greet the user with exactly "${ZOMA_WELCOME}" and ask one question: "${ZOMA_ADS_EXPERIENCE_QUESTION}". ` +
-      'Call zoma_status to get the answer options, then call zoma_status again with ads_experience set to their answer; it returns the next step (usually the Meta connect link). Relay it as given.',
+      (readOnly ? 'and their audiences.' : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
+    'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
+      'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
       (readOnly
         ? 'Never offer to pause, activate, re-budget, edit or delete anything: changes are not available on this connection. If the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
@@ -311,7 +311,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               ? params.protocolVersion
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP', version: '1.0.0' },
+          serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
           instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
         });
       }
