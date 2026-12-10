@@ -610,6 +610,64 @@
     }
   },
   {
+    "name": "call_stackadapt_reporting_api",
+    "listed": false,
+    "description": "Read-only reporting from the organization's connected StackAdapt account. Nothing in StackAdapt is changed. Actions: list_advertisers; list_campaigns (optionally for one advertiser_id); campaign_stats, line_item_stats and creative_stats for a start_date..end_date range (YYYY-MM-DD), optionally narrowed by advertiser_id or campaign_ids. Stats return spend, impressions, clicks, ctr (a fraction), conversions and cpa per row plus totals; truncated: true means only the first rows were read, so narrow the range or filters. Lists page with first and the returned next_cursor (pass it as after).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list_advertisers",
+            "list_campaigns",
+            "campaign_stats",
+            "line_item_stats",
+            "creative_stats"
+          ],
+          "description": "Which report to read."
+        },
+        "advertiser_id": {
+          "type": "string",
+          "description": "A StackAdapt advertiser id (from list_advertisers)."
+        },
+        "campaign_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "description": "StackAdapt campaign ids (from list_campaigns)."
+        },
+        "start_date": {
+          "type": "string",
+          "description": "First day of the range, YYYY-MM-DD. Required for the *_stats actions."
+        },
+        "end_date": {
+          "type": "string",
+          "description": "Last day of the range, YYYY-MM-DD, inclusive. Required for the *_stats actions."
+        },
+        "first": {
+          "type": "number",
+          "description": "Page size for the list actions (default 50, max 100)."
+        },
+        "after": {
+          "type": "string",
+          "description": "next_cursor from the previous page of a list action."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "cancel_smartlead_push",
     "listed": false,
     "description": "Cancel a Smartlead push for good; contacts already added stay in Smartlead (they can be removed there).",

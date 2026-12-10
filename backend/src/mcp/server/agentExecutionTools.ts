@@ -50,6 +50,8 @@ export const DETERMINISTIC_TOOLS: readonly string[] = Object.freeze([
   'get_smartlead_push_status',
   'pause_smartlead_push',
   'cancel_smartlead_push',
+  // ENG-2491: StackAdapt reporting reads StackAdapt directly; it never runs the agent.
+  'call_stackadapt_reporting_api',
   'assess_client_health',
   'check_account_tracking_health',
   'read_client_meta_activity',

@@ -28,6 +28,8 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   call_hubspot_api: 'write',
   call_linkedin_ads_insights_api: 'write',
   call_linkedin_marketing_api: 'write',
+  // ENG-2491: StackAdapt reporting sends only GraphQL query operations (stackadaptGraphqlClient.ts refuses anything else).
+  call_stackadapt_reporting_api: 'read',
   fathom_get_meetings: 'write',
   fathom_get_transcript: 'write',
   find_or_lookup_email: 'write',

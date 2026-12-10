@@ -60,6 +60,7 @@ import outlookAuthRoutes from "./routes/outlookAuth";
 import calendlyAuthRoutes from "./routes/calendlyAuth";
 import lumaAuthRoutes from "./routes/lumaAuth";
 import smartleadAuthRoutes from "./routes/smartleadAuth";
+import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
 import googleDriveAuthRoutes from "./routes/googleDriveAuth";
@@ -560,6 +561,7 @@ app.use("/api/oauth/outlook", outlookAuthRoutes);
 app.use("/api/oauth/calendly", calendlyAuthRoutes);
 app.use("/api/oauth/luma", lumaAuthRoutes);
 app.use("/api/oauth/smartlead", smartleadAuthRoutes);
+app.use("/api/oauth/stackadapt", stackadaptAuthRoutes); // ENG-2491: connect/validate/disconnect for read-only reporting
 app.use("/api/oauth/google-drive", googleDriveAuthRoutes);
 app.use("/api/oauth/twitter", twitterAuthRoutes);
 app.use("/api/oauth/meta", metaAuthRoutes);
