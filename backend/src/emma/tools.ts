@@ -134,6 +134,8 @@ import './leadNotificationTools';
 import './hotLeadCallTools';
 import './hotLeadCallSetupTools';
 import './smartleadPushTools';
+// ENG-2491: StackAdapt read-only reporting (offered only when the org has a token)
+import './stackadaptTools';
 
 // Register email lookup / find tool (provider-agnostic)
 import './emailLookupTool';

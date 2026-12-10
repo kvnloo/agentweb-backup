@@ -1,0 +1,120 @@
+import express from 'express';
+import rateLimit from 'express-rate-limit';
+import { authenticateToken } from '../middleware/auth';
+import { createAccount, deleteAccountById, StackAdaptConfig } from '../services/connectedAccountsDb';
+import { scrubStackAdaptSecrets, StackAdaptError } from '../services/stackadapt/stackadaptGraphqlClient';
+import { runStackAdaptAction } from '../services/stackadapt/stackadaptReporting';
+import { resolveStackAdapt, stackAdaptAccountId, STACKADAPT_PLATFORM } from '../services/stackadapt/stackadaptConnection';
+import { redactAccountSecrets } from '../utils/accountSecretRedaction';
+import { encryptPassword } from '../utils/crypto';
+import { NON_EXPIRING_TOKEN_TIMESTAMP } from '../utils/tokenUtils';
+
+/**
+ * StackAdapt connection endpoints (ENG-2491), backend only — a portal Settings card calls these:
+ *   POST   /api/oauth/stackadapt/connect     { api_token } -> validates by listing advertisers, stores it encrypted, shared with the org
+ *   POST   /api/oauth/stackadapt/validate    -> re-checks the org's saved token by listing advertisers
+ *   DELETE /api/oauth/stackadapt/disconnect  -> removes the caller's own connection
+ * The token is never returned or logged. Reporting itself is the read-only `call_stackadapt_reporting_api` tool.
+ */
+const router = express.Router();
+
+// connect and validate make an outbound call; without a limit /connect is a free StackAdapt-token validator.
+const outboundLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => String(req.user?.userId ?? 'anonymous'),
+  validate: { keyGeneratorIpFallback: false },
+  message: { error: 'Too many StackAdapt connection attempts. Try again in a few minutes.' },
+});
+
+/** Lists advertisers (first page) with the token: the validity check for both connect and validate. */
+async function countAdvertisers(token: string): Promise<number> {
+  const result = await runStackAdaptAction(token, { action: 'list_advertisers', first: 100 });
+  return (result.advertisers as unknown[]).length;
+}
+
+function sendStackAdaptFailure(res: express.Response, error: unknown, token: string, rejectedStatus: number) {
+  if (error instanceof StackAdaptError && error.kind === 'unauthorized') {
+    return res.status(rejectedStatus).json({ error: 'StackAdapt rejected this API token. Check it is a current StackAdapt GraphQL API token.' });
+  }
+  if (error instanceof StackAdaptError && error.kind === 'rate_limited') {
+    return res.status(429).json({ error: 'StackAdapt is rate-limiting requests. Try again in a minute.' });
+  }
+  console.error('[StackAdapt] token check failed:', scrubStackAdaptSecrets(error instanceof Error ? error.message : String(error), token));
+  return res.status(502).json({ error: 'Could not verify the token with StackAdapt. Try again shortly.' });
+}
+
+router.post('/connect', authenticateToken, outboundLimiter, async (req: any, res) => {
+  const userId = req.user.userId;
+  const token = typeof req.body?.api_token === 'string' ? req.body.api_token.trim() : '';
+  if (!token) return res.status(400).json({ error: 'A StackAdapt API token is required.' });
+  if (token.length > 512 || /\s/.test(token)) {
+    return res.status(400).json({ error: 'That does not look like a StackAdapt API token. Paste only the token.' });
+  }
+
+  let advertiserCount: number;
+  try {
+    advertiserCount = await countAdvertisers(token);
+  } catch (error) {
+    return sendStackAdaptFailure(res, error, token, 422);
+  }
+
+  try {
+    const config: StackAdaptConfig = {
+      account_type: 'api_key',
+      access_token: encryptPassword(token, userId),
+      token_expires_at: NON_EXPIRING_TOKEN_TIMESTAMP,
+      advertiser_count: advertiserCount,
+    };
+    // An org-level credential: every member of the caller's org may run reports with it (never another org).
+    const account = await createAccount(userId, STACKADAPT_PLATFORM, {
+      account_id: stackAdaptAccountId(userId),
+      account_name: 'StackAdapt',
+      config,
+    }, { shareWithOrg: true });
+    return res.json({
+      success: true,
+      account: redactAccountSecrets(account),
+      advertiser_count: advertiserCount,
+      ...(advertiserCount === 0 ? { warning: 'The token works but sees no advertisers yet.' } : {}),
+    });
+  } catch (error) {
+    console.error('[StackAdapt] failed to save the connection:', scrubStackAdaptSecrets(error instanceof Error ? error.message : String(error), token));
+    return res.status(500).json({ error: 'Failed to save the StackAdapt connection.' });
+  }
+});
+
+router.post('/validate', authenticateToken, outboundLimiter, async (req: any, res) => {
+  const resolved = await resolveStackAdapt(req.user.userId);
+  if (!resolved.ok) {
+    return res.status(resolved.reason === 'not_connected' ? 404 : 409).json({ valid: false, error: resolved.message });
+  }
+  try {
+    const advertiserCount = await countAdvertisers(resolved.token);
+    return res.json({ valid: true, advertiser_count: advertiserCount, shared_by_teammate: resolved.ownerUserId !== req.user.userId });
+  } catch (error) {
+    if (error instanceof StackAdaptError && error.kind === 'unauthorized') {
+      return res.json({ valid: false, error: 'StackAdapt rejected the saved API token. Reconnect StackAdapt.' });
+    }
+    return sendStackAdaptFailure(res, error, resolved.token, 422);
+  }
+});
+
+router.delete('/disconnect', authenticateToken, async (req: any, res) => {
+  const userId = req.user.userId;
+  try {
+    const resolved = await resolveStackAdapt(userId);
+    if (resolved.ok && resolved.ownerUserId !== userId) {
+      return res.status(403).json({ error: 'This StackAdapt connection was added by a teammate; only they can disconnect it.' });
+    }
+    await deleteAccountById(userId, STACKADAPT_PLATFORM, stackAdaptAccountId(userId));
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[StackAdapt] failed to disconnect:', error instanceof Error ? error.message : String(error));
+    return res.status(500).json({ error: 'Failed to disconnect StackAdapt.' });
+  }
+});
+
+export default router;
