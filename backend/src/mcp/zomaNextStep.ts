@@ -61,7 +61,7 @@ const UNAVAILABLE_NEXT =
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
 
 /**
- * After a write refused for want of a Zoma plan, worded for a Claude / ChatGPT directory caller
+ * After a write refused for want of a Zoma plan, worded for a ChatGPT caller
  * (zomaBilling.ts DIRECTORY_PLAN_NEEDED_MESSAGE): the plan is handled outside the chat, so nothing here fixes it.
  */
 const DIRECTORY_PLAN_NEEDED = /needs an active Zoma plan/i;

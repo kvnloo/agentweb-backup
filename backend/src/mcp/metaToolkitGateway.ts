@@ -265,7 +265,7 @@ export async function authenticateMetaToolkitCaller(
 interface OAuthClientOrigin {
   /** ENG-2747: a Databricks workspace (read-only Zoma). */
   databricks: boolean;
-  /** The Claude or ChatGPT app directory (neutral billing text). */
+  /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
   directoryClient?: ZomaDirectoryClient;
 }
 
@@ -563,7 +563,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, {
         platform,
         toolName,
-        // Claude / ChatGPT directory callers get the refusal without a price or checkout link.
+        // ChatGPT callers get the refusal without a price or checkout link.
         ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
       });
     } catch (error) {
@@ -633,7 +633,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
         ...(caller.databricksOrigin ? { readOnly: true } : {}),
-        // Claude / ChatGPT directory callers get plan and usage text without prices or checkout links.
+        // ChatGPT callers get plan and usage text without prices or checkout links.
         ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
       });
     } catch (error) {

@@ -1,8 +1,9 @@
 /**
  * Which app directory an OAuth client connects from: the Claude connectors directory or the ChatGPT
- * apps directory. Both directories forbid selling or promoting a subscription inside the chat
- * (prices, trial offers, checkout links, upgrade prompts), so billing text for these callers is
- * neutral (zomaBilling.ts). Every other client keeps today's text.
+ * apps directory. OpenAI's app rules forbid selling or promoting a subscription inside the chat
+ * (prices, trial offers, checkout links, upgrade prompts), so billing text for a ChatGPT caller is
+ * neutral (zomaBilling.ts restrictsInChatSelling). Claude's directory rules do not, so a Claude caller
+ * keeps today's text, as does every other client; it is still detected for funnel dimensions.
  *
  * Recognised the same way as a Databricks caller (zomaDatabricksReadOnly.ts): from the redirect URIs
  * the client registered through DCR. Only the exact callbacks each platform documents count:

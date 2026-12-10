@@ -189,32 +189,37 @@ export const paymentFailedMessage = (cfg: Pick<ZomaBillingConfig, 'billingPortal
   `The last Zoma payment did not go through, so nothing went live. Update your card on the existing plan${cfg.billingPortalUrl ? ` → ${cfg.billingPortalUrl}` : ' (see the payment-failed email from Stripe)'}, then ask again. Do not start a second plan.`;
 
 // ---------------------------------------------------------------------------------------------
-// Directory wording: callers from the Claude connectors directory or the ChatGPT apps directory
+// Directory wording: callers from the ChatGPT apps directory
 // ---------------------------------------------------------------------------------------------
 
 /**
  * Who billing text is for. `directoryClient` is set for an OAuth client registered from the Claude
- * connectors directory or the ChatGPT apps directory (zomaDirectoryClients.ts). Both directories forbid
- * selling or promoting a subscription in the chat, so for those callers billing text names no price,
- * offers no trial, carries no checkout or Stripe link and promotes no upgrade, and no checkout session
- * is created. Every other caller gets today's text and links.
+ * connectors directory or the ChatGPT apps directory (zomaDirectoryClients.ts). Only OpenAI's app rules
+ * (§5.1) forbid selling in the chat: no prices, no subscription offers, no checkout link. So a ChatGPT
+ * caller gets billing text that names no price, offers no trial, carries no checkout or Stripe link and
+ * points at the pricing page instead, and no checkout session is created. Claude's directory rules say
+ * nothing about prices or checkout links in tool results, so a Claude caller, like every other caller,
+ * gets today's text and links.
  */
 export interface ZomaBillingAudience {
   directoryClient?: ZomaDirectoryClient;
 }
 
-const forDirectory = (audience?: ZomaBillingAudience) => audience?.directoryClient !== undefined;
+/** True for a caller whose app forbids selling in the chat (today: ChatGPT only). */
+export const restrictsInChatSelling = (audience?: ZomaBillingAudience) => audience?.directoryClient === 'chatgpt';
+
+/** Zoma's website. */
+export const ZOMA_SITE_URL = 'https://zomamcp.com';
 
 /**
- * Zoma's website, which describes the plan. It has no plan or account page (/pricing, /account and
- * /billing are 404 on 2026-12-08), so the bare site is named. OpenAI allows linking "an informational
- * page describing available plans", never a checkout page.
+ * The plan page a ChatGPT caller is pointed at. It describes the plan only and has no buy button:
+ * OpenAI allows linking "an informational page describing available plans", never a checkout page.
  */
-export const ZOMA_SITE_URL = 'https://zomamcp.com';
+export const ZOMA_PRICING_URL = `${ZOMA_SITE_URL}/pricing`;
 
 /** Directory callers: a write that makes ads live, refused for want of a plan. */
 export const DIRECTORY_PLAN_NEEDED_MESSAGE =
-  `This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at ${ZOMA_SITE_URL}.`;
+  `This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at ${ZOMA_PRICING_URL}.`;
 
 /** Directory callers: the plan's last payment failed. Same facts as paymentFailedMessage, no link. */
 export const DIRECTORY_PAYMENT_FAILED_MESSAGE =
@@ -518,8 +523,8 @@ export async function assertZomaPublishAllowed(
   }
   if (planAllowsPublish(state)) return;
   if (planPaymentPending(state)) throw new ZomaPaywallError(PAYMENT_PENDING_MESSAGE);
-  if (planPaymentFailed(state)) throw new ZomaPaywallError(forDirectory(context) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg));
-  if (forDirectory(context)) {
+  if (planPaymentFailed(state)) throw new ZomaPaywallError(restrictsInChatSelling(context) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg));
+  if (restrictsInChatSelling(context)) {
     // No checkout session is created and no price or link is shown (see ZomaBillingAudience).
     void deps.recordFunnel({
       userId,
@@ -602,8 +607,8 @@ export async function getZomaPlanSummary(
     } else if (planPaymentPending(state)) {
       summary.error = PAYMENT_PENDING_MESSAGE;
     } else if (planPaymentFailed(state)) {
-      summary.error = forDirectory(opts) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg);
-    } else if (!summary.publish_enabled && forDirectory(opts)) {
+      summary.error = restrictsInChatSelling(opts) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg);
+    } else if (!summary.publish_enabled && restrictsInChatSelling(opts)) {
       // No checkout link for a directory caller; formatZomaPlanLine words the line without one.
     } else if (!summary.publish_enabled && opts.mintLink !== false) {
       // mintLink false (zoma_status wait polling) reads plan state only: no Checkout session, no funnel event.
@@ -622,7 +627,7 @@ export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig
   const box = plan.publish_enabled ? '[x]' : '[ ]';
   if (plan.error) return `  ${box} Zoma plan (needed to make ads live): ${plan.error}`;
   if (plan.free_until) return `  [x] Zoma plan: free until ${plan.free_until}, no card needed`;
-  if (forDirectory(audience)) return directoryPlanLine(plan);
+  if (restrictsInChatSelling(audience)) return directoryPlanLine(plan);
   if (plan.status === 'trialing') {
     const until = plan.trial_ends_at ? ` until ${plan.trial_ends_at.slice(0, 10)}` : '';
     return plan.cancels_at_period_end
@@ -652,7 +657,7 @@ function directoryPlanLine(plan: ZomaPlanSummary): string {
   }
   // The open tester window allows publishing with no plan.
   if (plan.publish_enabled) return '  [x] Zoma plan: not needed to make ads live right now';
-  return `  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at ${ZOMA_SITE_URL}.`;
+  return `  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at ${ZOMA_PRICING_URL}.`;
 }
 
 export interface ZomaBillingUsage {
@@ -694,12 +699,12 @@ export type ZomaDirectoryBillingUsage = Omit<ZomaBillingUsage, 'overage_cents' |
 
 /** zoma_usage billing block for this audience: price fields dropped for a directory caller. */
 export function zomaBillingUsageFor(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): ZomaBillingUsage | ZomaDirectoryBillingUsage {
-  if (!forDirectory(audience)) return b;
+  if (!restrictsInChatSelling(audience)) return b;
   return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage };
 }
 
 export function formatZomaBillingUsage(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): string[] {
-  if (forDirectory(audience)) {
+  if (restrictsInChatSelling(audience)) {
     return [
       `Zoma plan: ${b.plan === 'none' ? 'not active' : b.plan}`,
       `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,

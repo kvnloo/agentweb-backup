@@ -38,7 +38,7 @@ import {
   ZOMA_ADS_EXPERIENCE_VALUES, ZOMA_META_LOGIN_NOTE, ZOMA_NOT_INTERESTED_MESSAGE, type ZomaAdsExperience,
 } from './zomaAdsExperience';
 import {
-  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary, ZOMA_SITE_URL, zomaBillingUsageFor,
+  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary, ZOMA_PRICING_URL, restrictsInChatSelling, zomaBillingUsageFor,
   type ZomaBillingAudience, type ZomaBillingUsage, type ZomaPlanSummary,
 } from './zomaBilling';
 
@@ -442,7 +442,7 @@ export async function getZomaReadiness(
   opts: { mintLinks?: boolean; readOnly?: boolean; planState?: boolean } & ZomaBillingAudience = {},
 ): Promise<ZomaReadiness> {
   const readOnly = opts.readOnly === true;
-  // A Claude / ChatGPT directory caller is never sent a Stripe link (zomaBilling.ts ZomaBillingAudience).
+  // A ChatGPT caller is never sent a Stripe link (zomaBilling.ts ZomaBillingAudience).
   const audience: ZomaBillingAudience = opts.directoryClient ? { directoryClient: opts.directoryClient } : {};
   const user = await deps.getUser(userId);
   if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
@@ -453,7 +453,7 @@ export async function getZomaReadiness(
   const payment: ZomaReadiness['payment'] = zomaPaymentMethodRequired() ? { ready: false } : { ready: false, required: false };
   try {
     payment.ready = await hasPaymentMethod(user, userId, deps);
-    if (!payment.ready && mintLinks && !readOnly && !audience.directoryClient) payment.link = await paymentSetupLink(user, userId, deps);
+    if (!payment.ready && mintLinks && !readOnly && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
   } catch (error) {
     // Fail closed: an unreadable payment state never enables writes.
     payment.ready = false;
@@ -662,9 +662,9 @@ function nextStep(
   }
   if (!payment.ready) {
     if (payment.error) return payment.error;
-    if (audience.directoryClient) {
-      // No Stripe link for a directory caller (zomaBilling.ts ZomaBillingAudience).
-      return `Changes to ads need a payment method on your Zoma account; reads work without one. Payment details are handled outside this chat (${ZOMA_SITE_URL}).`;
+    if (restrictsInChatSelling(audience)) {
+      // No Stripe link for a ChatGPT caller (zomaBilling.ts ZomaBillingAudience).
+      return `Changes to ads need a payment method on your Zoma account; reads work without one. Payment details are handled outside this chat (${ZOMA_PRICING_URL}).`;
     }
     return [
       `Add a payment method → ${payment.link}`,
