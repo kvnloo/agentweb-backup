@@ -120,6 +120,31 @@ describe('StackAdapt reporting actions (ENG-2491)', () => {
     expect(out.totals.spend).toBe(MAX_STATS_PAGES);
   });
 
+  it('puts totals, truncated and truncation_note before rows so a 20,000-character cut keeps them', async () => {
+    let n = 0;
+    const fetchImpl = jest.fn(async () => {
+      n++;
+      return {
+        status: 200, ok: true, headers: { get: () => null },
+        json: async () => ({ data: { adDelivery: { records: {
+          nodes: [{ ad: { id: String(n), name: 'x'.repeat(3000) }, metrics: { cost: 1, impressions: 10, clicks: 1, conversions: 0 } }],
+          pageInfo: { hasNextPage: true, endCursor: `c${n}` },
+        } } } }),
+      };
+    });
+    const out: any = await runStackAdaptAction(TOKEN, { action: 'creative_stats', start_date: '2026-11-01', end_date: '2026-11-30' }, { fetchImpl: fetchImpl as any });
+    const keys = Object.keys(out);
+    const rowsAt = keys.indexOf('rows');
+    expect(keys.indexOf('totals')).toBeLessThan(rowsAt);
+    expect(keys.indexOf('truncated')).toBeLessThan(rowsAt);
+    expect(keys.indexOf('truncation_note')).toBeLessThan(rowsAt);
+    const head = JSON.stringify(out).slice(0, 20000);
+    expect(JSON.stringify(out).length).toBeGreaterThan(20000);
+    expect(head).toContain('"totals"');
+    expect(head).toContain('"truncated":true');
+    expect(head).toContain('"truncation_note"');
+  });
+
   it('reports empty results plainly instead of failing', async () => {
     const empty = fetchReturning({ campaignDelivery: { records: { nodes: [] } } });
     const out: any = await runStackAdaptAction(TOKEN, { action: 'campaign_stats', start_date: '2026-11-01', end_date: '2026-11-02' }, { fetchImpl: empty as any });

@@ -225,11 +225,11 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
     const entity = r?.[spec.entity] ?? {};
     return { id: entity?.id != null ? String(entity.id) : null, name: entity?.name ?? null, ...normalizeMetrics(r?.metrics) };
   });
+  // totals / truncated / truncation_note come before rows: Emma sees only the first 20,000 chars of a tool result (toolDispatch.ts).
   return {
     action,
     date_range: { start_date: from, end_date: to },
     metric_notes: 'spend is in the account currency; ctr is a fraction (0.01 = 1%); cpa = spend / conversions, null when there are no conversions.',
-    rows,
     totals: totals(rows),
     ...(truncated
       ? {
@@ -239,6 +239,7 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
           : `Only the first ${MAX_STATS_PAGES * STATS_PAGE} ${spec.label} were read`}; rows and totals cover those only. Narrow the range or filter by advertiser_id or campaign_ids for complete numbers.`,
       }
       : {}),
+    rows,
     ...(rows.length === 0 ? { note: `No delivery for these ${spec.label} between ${from} and ${to}.` } : {}),
   };
 }
