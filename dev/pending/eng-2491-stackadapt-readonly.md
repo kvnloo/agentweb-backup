@@ -13,10 +13,12 @@ and the documents are fixed strings in `stackadaptReporting.ts`.
 `account_id: stackadapt-<userId>`), token encrypted in `config.access_token` (covered by `redactAccountSecrets`),
 org-bound: when the connector has an org, connect saves `sharedWithOrg: true` (new `createAccount` option
 `shareWithOrg`) and records `config.org_id`; with no org the row is private (`resetSharing`). `resolveStackAdapt`
-prefers the caller's own row; a teammate's row (from `getAccountsWithOwnerIncludingOrgShared`) is used only when its
-`org_id` equals both the caller's and the connector's current org, read consistently (`getUserByIdConsistent`), so
-leaving or switching org cuts former teammates off with no write. Rows with no or another `org_id` serve only their
-owner. Several usable teammate rows are refused as ambiguous; the ciphertext must decrypt to its owner. Token is never
+uses the caller's own row only when its `org_id` equals the caller's current org (or both are empty: no org on the
+row and none on the caller), read consistently (`getUserByIdConsistent`); an own row bound to another org, or one
+with no `org_id` while the caller now has an org, is skipped, including for its owner. A teammate's row (from
+`getAccountsWithOwnerIncludingOrgShared`) is used only when its `org_id` equals both the caller's and the
+connector's current org, so leaving or switching org cuts off the connector and former teammates alike, with no
+write. A skipped row stays stored until its connector disconnects it. Several usable teammate rows are refused as ambiguous; the ciphertext must decrypt to its owner. Token is never
 logged (`scrubStackAdaptSecrets`) or returned.
 
 **Ships dark.** Offered only when `hasStackAdaptConnection(userId)`: Emma via `agentModeService.getFilteredTools`
