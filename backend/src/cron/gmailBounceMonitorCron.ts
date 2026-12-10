@@ -151,7 +151,7 @@ export function parseHardBounces(encodedRaw: string, senderEmail: string): HardB
   const transient =
     /^Action:[ \t]*delayed/im.test(raw) ||
     /^Status:[ \t]*4\./im.test(raw) ||
-    /\b4\.\d{1,3}\.\d{1,3}\b/.test(raw) ||
+    /\b4\.\d{1,3}\.\d{1,3}\b/.test(explanation) ||
     /^[ \t]*4\d\d[ \t-]/m.test(explanation) ||
     /^Diagnostic-Code:[^\n]*\b4\d\d\b/im.test(explanation);
   if (transient) return [];

@@ -66,6 +66,11 @@ describe('parseHardBounces', () => {
     expect(parseHardBounces(quotedOnly, 'me@example.com')).toEqual([]);
   });
 
+  it('ignores a 4.x.y version number in the quoted original subject (Opslane P1)', () => {
+    const raw = 'From: mailer-daemon@googlemail.com\r\nX-Failed-Recipients: lead-1@example.com\r\n\r\n550 5.1.1 The email account that you tried to reach does not exist.\r\n\r\nSubject: Upgrade notes 4.2.1\r\n';
+    expect(parseHardBounces(raw, 'me@example.com')).toEqual([{ recipient: 'lead-1@example.com', status: '5.0.0' }]);
+  });
+
   it('does not treat X-Failed-Recipients as permanent without a visible 5xx/5.x.x status', () => {
     const raw = 'From: mailer-daemon@example.org\r\nX-Failed-Recipients: c@example.com\r\nContent-Transfer-Encoding: base64\r\n\r\nRGVsYXllZDogNC40LjEgcmV0cnlpbmc=';
     expect(parseHardBounces(raw, SENDER)).toEqual([]);
