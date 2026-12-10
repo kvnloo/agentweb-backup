@@ -1902,7 +1902,7 @@ async function listOwnPrivateKnowledgeBases(userId: unknown) {
   return {
     success: true,
     scope: 'own_private',
-    message: 'This key lists only your own private knowledge bases (the ones it may write).',
+    message: 'This key lists only your own private knowledge bases.',
     knowledge_bases: knowledgeBases,
     totalKnowledgeBases: knowledgeBases.length,
     totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
