@@ -9,6 +9,9 @@
  *
  *   - AgentWeb admins (AW-Users isAdmin) get the catalog tools and are asked for both permissions on Meta
  *     connect. That is what the App Review screencast is recorded with. Customers see no change.
+ *   - A user whose AW-Users record has zomaMetaCatalogs = true gets the same, without being an admin. This is
+ *     for the Meta App Review reviewer login: reviewers must be able to use the catalog tools, and an admin
+ *     account would also open AgentWeb's admin views to them.
  *   - ZOMA_META_CATALOGS=on turns both on for everyone. Set it once Meta approves Advanced access.
  *
  * A failed user read fails closed (no catalogs). Results are cached per user for a few minutes, because
@@ -25,12 +28,12 @@ export function metaCatalogsOnForEveryone(env: NodeJS.ProcessEnv = process.env):
   return String(env[ZOMA_META_CATALOGS] ?? '').trim().toLowerCase() === 'on';
 }
 
-export type LoadCatalogSubject = (userId: string) => Promise<{ isAdmin?: boolean } | undefined>;
+export type LoadCatalogSubject = (userId: string) => Promise<{ isAdmin?: boolean; zomaMetaCatalogs?: boolean } | undefined>;
 
 const loadSubjectFromDb: LoadCatalogSubject = async (userId) => {
   const { userDb } = await import('../services/db');
   const user: any = await userDb.getUserByIdConsistent(userId);
-  return user ? { isAdmin: user.isAdmin === true } : undefined;
+  return user ? { isAdmin: user.isAdmin === true, zomaMetaCatalogs: user.zomaMetaCatalogs === true } : undefined;
 };
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -40,7 +43,7 @@ export function __resetMetaCatalogAccessCache() {
   cache.clear();
 }
 
-/** The one gate: catalogs on for everyone, or this user is an AgentWeb admin. */
+/** The one gate: catalogs on for everyone, or this user is an AgentWeb admin or has zomaMetaCatalogs set. */
 export async function metaCatalogsEnabledForUserId(
   userId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
@@ -53,7 +56,8 @@ export async function metaCatalogsEnabledForUserId(
   if (hit && now() - hit.at < CACHE_TTL_MS) return hit.enabled;
   let enabled = false;
   try {
-    enabled = (await load(userId))?.isAdmin === true;
+    const subject = await load(userId);
+    enabled = subject?.isAdmin === true || subject?.zomaMetaCatalogs === true;
   } catch (error) {
     console.error('[zoma-catalogs] admin read failed:', error instanceof Error ? error.message : error);
     return false; // not cached: the next call retries
