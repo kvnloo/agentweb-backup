@@ -324,6 +324,14 @@ export async function resolveMetaToolkitAdAccount(
   requestedAccountId: unknown,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ): Promise<string> {
+  // ENG-3336: a supplied id must be a string/number of digits (act_ optional). String() would turn ['111'] into a
+  // connected id, and an empty string would silently fall back to auto-selection.
+  if (requestedAccountId !== undefined && requestedAccountId !== null) {
+    const shaped = typeof requestedAccountId === 'string' || typeof requestedAccountId === 'number';
+    if (!shaped || !/^\d{1,32}$/.test(META_PROVIDER.normalizeId(requestedAccountId))) {
+      throw new MetaToolkitRefusal('account_id must be a Meta ad account id (digits, optionally prefixed act_); omit it to use the connected account.');
+    }
+  }
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
   const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now);
