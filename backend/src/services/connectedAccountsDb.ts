@@ -9,7 +9,7 @@ import { emitAppSignal } from './serverSignalEmitter';
 // Type Definitions
 // ============================================
 
-export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'x_ads';
+export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'x_ads' | 'stackadapt';
 
 /**
  * ENG-1616 — the subset of `PlatformType` that `postOnConnectedAccount` treats as
@@ -312,6 +312,19 @@ export interface SmartleadConfig extends BaseOAuthConfig {
   needs_reconnect?: boolean;
 }
 
+/**
+ * An org's StackAdapt GraphQL API token (ENG-2491), used only for read-only reporting. Like Smartlead the token
+ * lives in `access_token` (so the shared secret redaction covers it), encrypted, and never expires. When the
+ * connector has an org it is saved shared with that org and records it in `org_id`: one agency token serves every
+ * member of that org, and only while connector and caller are both still in it. Lookup:
+ * services/stackadapt/stackadaptConnection.ts.
+ */
+export interface StackAdaptConfig extends BaseOAuthConfig {
+  account_type: 'api_key';
+  advertiser_count: number;
+  org_id?: string;
+}
+
 export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
   account_type: 'ad_account';
   currency: string;
@@ -456,7 +469,7 @@ export interface SlackConfig extends BaseOAuthConfig {
   team_id: string;
 }
 
-export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | XAdsConfig;
+export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | XAdsConfig | StackAdaptConfig;
 
 /**
  * Per-connection engagement memory: a persona profile generated from LinkedIn data
@@ -524,7 +537,8 @@ export const createAccount = async (
   // ID that getAccount refused); the row is still saved but no integration_connected
   // signal fires for an integration that never happened.
   // ENG-673: resetSharing makes a reconnect private again (a replaced API key must not stay org-shared).
-  opts: { providerVerified?: boolean; resetSharing?: boolean } = {}
+  // ENG-2491: shareWithOrg saves an org-level credential (StackAdapt) shared with the caller's org in the same write.
+  opts: { providerVerified?: boolean; resetSharing?: boolean; shareWithOrg?: boolean } = {}
 ): Promise<ConnectedAccount> => {
   const user = await userDb.getUserById(userId);
   if (!user) {
@@ -550,6 +564,7 @@ export const createAccount = async (
     account_name: input.account_name,
     config: input.config,
     ...(opts.resetSharing ? { sharedWithOrg: false } : {}),
+    ...(opts.shareWithOrg ? { sharedWithOrg: true } : {}),
     created_at: existingAccount?.created_at || now,
     updated_at: now,
   };
