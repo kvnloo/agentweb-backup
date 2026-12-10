@@ -1,3 +1,52 @@
+## ENG-3314: Zoma offer display/checkout pricing contract (2026-12-10)
+
+Pure `backend/src/mcp/zomaOffer.ts` resolver shared by display and checkout discount projection; fail-closed to list price. Dark: not wired into live checkout.
+
+## ENG-3312: Client-scoped Hermes profile & API-key fallback validator (2026-12-10)
+
+Pure `validateClientProfile` in `backend/src/observability/clientProfileValidator.ts` fails closed on missing/wildcard/multi-org scope, cross-client or shared-admin credential scopes, and missing API-key fallback provider (ENG-2850 pilot). No runtime wiring yet.
+
+## ENG-3311: Pilot outcome & human-intervention telemetry aggregator (2026-12-10)
+
+Pure `backend/src/observability/pilotTelemetry.ts` folds Emma→Hermes pilot events into per-client/per-workType completion, intervention and median/p90 time-to-complete metrics, flagging malformed events. Not wired to runtime yet; no DB or copy change.
+
+## ENG-3310: Zoma first-ad failure-classification contract tests (2026-12-10)
+
+Mock-only jest suite pinning structured, deterministic classification of first-ad upstream failures (expired token, missing Page permission, billing rejection, invalid creative, rate-limit/5xx). No runtime change.
+
+## ENG-3309: Zoma first-ad step-coverage contract harness (2026-12-10)
+
+Mock-only Jest suite mapping the fresh-account first-ad journey tools (zoma_status, list_meta_ads_campaigns, ads_get_ad_account_pages, zoma_prepare_upload, meta_ads_read, meta_ads_write): registration + schema, preview->confirm gating (PREVIEW_MISMATCH, nothing dispatched), and campaign->ad set->ad id chaining. Test-only.
+
+## ENG-3305: Zoma ad-launch PAUSED-default and read-back contract tests (2026-12-10)
+
+- Contract tests: Meta CAMPAIGN/AD_SET/AD creates are sent PAUSED, ACTIVE-on-create is refused, activation is a separate guarded UPDATE.
+- Read-back is classified CONFIRMED / MISMATCH / UNCONFIRMED; when a status is expected (every CREATE, and an UPDATE that sets `status`), a read-back without a status field is now UNCONFIRMED (was MISMATCH).
+
+## ENG-3250: narrow-key list_knowledge_bases wording follow-up (2026-12-10)
+
+Text-only follow-up to #4387. The narrow-key `list_knowledge_bases` message no longer says "(the ones it may write)", and the comment above `isNarrowKnowledgeKey` now says writes are checked by owner, not type: a knowledge key lists only its own private knowledge bases but may also write its own public ones by `kb_id`. Matches `backend/docs/skill.md`. No behaviour change.
+
+## ENG-3246: Asset-tier Meta refusals no longer say "reconnect" (2026-12-10)
+
+`buildMetaAdsScopeError` takes the recorded `ads_scope_tier`; asset tier gets the account-access message and `needsReconnect: false` (agentModeService pre-flight + adsApis read failure). Zoma `resolveProviderAccount` uses the same message for asset-tier Meta connections.
+
+## ENG-3308: Zoma fresh-account first-ad preflight contract tests (2026-12-09)
+
+Mock-only Jest suite (backend/src/mcp/__tests__/eng3308.zomaFirstAdPreflight.test.ts) walking unlinked -> missing prerequisites -> valid preflight -> first-ad preview/confirm through the real readiness and write gates; asserts typed refusals with next actions, no dispatch on preview, PAUSED-only first create, zero network calls.
+
+## ENG-3304: Meta launch failure-reporting contract tests (2026-12-09)
+
+Mocked contract tests prove failed Meta CREATE dispatches (4xx, rejected creative, 5xx, timeout, partial creation with failed read-back) never return success. No handler change needed.
+
+## ENG-3297: AgentSuite spend/publish approval gate (2026-12-09)
+
+Added `backend/src/services/agentSuiteApprovalGate.ts`: task-scoped approval records (requester, action class, payload hash, channel, expiry), Approve/Reject Block Kit builders (placeholder text), and request/decision/execution audit via the existing `recordAdminAudit` log pattern. Store is injected; durable store held at the database gate.
+
+## ENG-3296: AgentSuite slack-start funnel events + internal daily line (2026-12-09)
+
+Added `backend/src/services/slackStartFunnelEvents.ts`: seven typed slack-start funnel events on the existing loop-events table (loop `slack-start-funnel`, no new tables), each with product=agentsuite, org id and ms since submitted; plus pure `buildSlackStartDailyLine` for the internal ops channel. Call-site wiring follows ENG-3294/3295 flows.
+
 ## ENG-3293: AgentSuite Slack Connect provisioning decoupled from Emma (2026-12-09)
 
 New `agentSuiteSlackProvision.ts`: own flag `SLACK_START_PROVISION_ENABLED` (default off), allowlist `SLACK_START_PROVISION_ALLOWLIST`, own token `AGENTSUITE_SLACK_BOT_TOKEN`; typed errors disabled/not_allowlisted/token_missing. Emma path unchanged. Dark: no caller yet.
