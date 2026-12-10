@@ -618,8 +618,15 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     }
 
     const id = action === 'CREATE' ? createdId : targetId(entity, args);
-    const readBack = id ? await deps.readBack(userId, accountId, entity, id).catch(() => null) : null;
-    const verification = verify(action, params, money.params, readBack);
+    let readError: string | null = id ? null : 'Meta returned no id to read back';
+    const readBack = id
+      ? await deps.readBack(userId, accountId, entity, id).catch((error: unknown) => {
+        readError = `read-back failed: ${error instanceof Error ? error.message : String(error)}`;
+        return null;
+      })
+      : null;
+    // ENG-3337: MISMATCH carries the diverging field; UNCONFIRMED carries why the read could not confirm.
+    const { verification, delta, reason } = verify(action, params, money.params, readBack);
     const base = {
       success: verification === 'CONFIRMED',
       verification,
@@ -627,6 +634,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       status: readBack?.status ?? null,
       effective_status: readBack?.effective_status ?? null,
       meta_message: String(result.message ?? ''),
+      ...(delta ? { mismatch: delta } : {}),
+      ...(verification === 'UNCONFIRMED' ? { read_back_error: readError ?? reason } : {}),
     };
     if (verification === 'CONFIRMED') {
       return { ...base, message: `${action} ${entity} confirmed by read-back: id ${id}, status ${readBack!.status}${readBack!.effective_status ? ` (effective ${readBack!.effective_status})` : ''}.` };
@@ -645,40 +654,52 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   return outcome;
 }
 
-function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): WriteVerification {
-  if (!readBack) return 'UNCONFIRMED';
+interface ReadBackVerdict {
+  verification: WriteVerification;
+  delta?: { field: string; requested: unknown; actual: unknown };
+  reason?: string;
+}
+
+function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): ReadBackVerdict {
+  const unconfirmed = (reason: string): ReadBackVerdict => ({ verification: 'UNCONFIRMED', reason });
+  const mismatch = (field: string, requested: unknown, actual: unknown): ReadBackVerdict =>
+    ({ verification: 'MISMATCH', delta: { field, requested, actual } });
+  const absent = (field: string) => unconfirmed(`${field} was absent on read-back`);
+  if (!readBack) return unconfirmed('read-back returned no object');
   const expectedStatus = action === 'CREATE' ? 'PAUSED' : params.status;
   // ENG-3305: an unreadable status is unverified, not a divergence.
-  if (expectedStatus !== undefined && (readBack.status === undefined || readBack.status === null)) return 'UNCONFIRMED';
-  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return 'MISMATCH';
+  if (expectedStatus !== undefined && (readBack.status === undefined || readBack.status === null)) return absent('status');
+  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return mismatch('status', expectedStatus, readBack.status);
   for (const field of ['daily_budget', 'lifetime_budget', 'bid_amount', 'spend_cap'] as const) {
     if (minor?.[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (Number(readBack[field]) !== Number(minor[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (Number(readBack[field]) !== Number(minor[field])) return mismatch(field, minor[field], readBack[field]);
   }
-  if (action !== 'UPDATE') return 'CONFIRMED';
+  if (action !== 'UPDATE') return { verification: 'CONFIRMED' };
   for (const field of ['bid_strategy', 'name', 'creative_id'] as const) {
     if (params[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (String(readBack[field]) !== String(params[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (String(readBack[field]) !== String(params[field])) return mismatch(field, params[field], readBack[field]);
   }
   for (const field of TIME_FIELDS) {
     if (params[field] === undefined) continue;
-    if (!readBack[field]) return 'UNCONFIRMED';
+    if (!readBack[field]) return absent(field);
     const got = Date.parse(readBack[field]);
     const want = Date.parse(params[field]);
-    if (Number.isNaN(got) || Number.isNaN(want)) return 'UNCONFIRMED';
-    if (got !== want) return 'MISMATCH';
+    if (Number.isNaN(got) || Number.isNaN(want)) return unconfirmed(`${field} could not be parsed on read-back`);
+    if (got !== want) return mismatch(field, params[field], readBack[field]);
   }
   if (params.targeting !== undefined) {
-    if (!readBack.targeting || typeof readBack.targeting !== 'object') return 'UNCONFIRMED';
-    if (!targetingApplied(params.targeting, readBack.targeting)) return 'MISMATCH';
+    if (!readBack.targeting || typeof readBack.targeting !== 'object') return absent('targeting');
+    if (!targetingApplied(params.targeting, readBack.targeting)) return mismatch('targeting', params.targeting, readBack.targeting);
     // A full replacement that leaves out a list (e.g. drops all exclusions) must remove it.
     for (const key of REMOVABLE_TARGETING_LISTS) {
-      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) return 'MISMATCH';
+      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) {
+        return mismatch(`targeting.${key}`, null, readBack.targeting[key]);
+      }
     }
   }
-  return 'CONFIRMED';
+  return { verification: 'CONFIRMED' };
 }
 
 /**
