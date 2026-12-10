@@ -648,6 +648,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
 function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): WriteVerification {
   if (!readBack) return 'UNCONFIRMED';
   const expectedStatus = action === 'CREATE' ? 'PAUSED' : params.status;
+  // ENG-3305: an unreadable status is unverified, not a divergence.
+  if (expectedStatus !== undefined && (readBack.status === undefined || readBack.status === null)) return 'UNCONFIRMED';
   if (expectedStatus !== undefined && readBack.status !== expectedStatus) return 'MISMATCH';
   for (const field of ['daily_budget', 'lifetime_budget', 'bid_amount', 'spend_cap'] as const) {
     if (minor?.[field] === undefined) continue;
