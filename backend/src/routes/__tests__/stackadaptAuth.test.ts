@@ -16,9 +16,11 @@ jest.mock('../../services/connectedAccountsDb', () => ({
 }));
 
 const mockResolve = jest.fn();
+const mockTeammates = jest.fn();
 jest.mock('../../services/stackadapt/stackadaptConnection', () => ({
   ...jest.requireActual('../../services/stackadapt/stackadaptConnection'),
   resolveStackAdapt: (...args: any[]) => mockResolve(...args),
+  teammateStackAdaptConnections: (...args: any[]) => mockTeammates(...args),
 }));
 
 const mockUsers: Record<string, { userId: string; orgId?: string; orgRole?: string }> = {};
@@ -51,6 +53,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   jest.spyOn(console, 'error').mockImplementation(() => {});
   fetchSpy = jest.spyOn(global, 'fetch' as any);
+  mockTeammates.mockResolvedValue([]);
   mockCreateAccount.mockImplementation(async (_u: string, platform: string, input: any, opts: any) => ({
     platform, account_id: input.account_id, account_name: input.account_name, config: input.config, sharedWithOrg: opts?.shareWithOrg === true,
   }));
@@ -64,9 +67,10 @@ describe('POST /api/oauth/stackadapt/connect (ENG-2491)', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('validates by listing advertisers, stores the token encrypted and org-shared, and never returns it', async () => {
+  it('validates by listing advertisers, stores the token encrypted, org-shared and bound to the org, and never returns it', async () => {
     fetchSpy.mockResolvedValue(reply(200, { data: { advertisers: { nodes: [{ id: '1', name: 'A' }, { id: '2', name: 'B' }] } } }));
     const u = user();
+    mockUsers[u] = { userId: u, orgId: 'org-x', orgRole: 'member' };
     const res = await request(app()).post('/api/oauth/stackadapt/connect').set('x-test-user', u).send({ api_token: TOKEN });
     expect(res.status).toBe(200);
     expect(res.body.advertiser_count).toBe(2);
@@ -74,8 +78,37 @@ describe('POST /api/oauth/stackadapt/connect (ENG-2491)', () => {
     expect(JSON.parse(fetchSpy.mock.calls[0][1].body).query).toContain('advertisers');
     const [owner, platform, input, opts] = mockCreateAccount.mock.calls[0];
     expect([owner, platform, opts]).toEqual([u, 'stackadapt', { shareWithOrg: true }]);
+    expect(input.config.org_id).toBe('org-x');
+    expect(mockGetUserByIdConsistent).toHaveBeenCalledWith(u);
     expect(input.config.access_token).not.toContain(TOKEN);
     expect(decryptPassword(input.config.access_token)).toMatchObject({ password: TOKEN, userId: u });
+    // The stored ciphertext is redacted from the response too, not just the plaintext.
+    expect(res.body.account.config.access_token).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain(input.config.access_token);
+  });
+
+  it('a connector with no org saves a private connection with no org id', async () => {
+    fetchSpy.mockResolvedValue(reply(200, { data: { advertisers: { nodes: [{ id: '1' }] } } }));
+    const u = user();
+    mockUsers[u] = { userId: u };
+    const res = await request(app()).post('/api/oauth/stackadapt/connect').set('x-test-user', u).send({ api_token: TOKEN });
+    expect(res.status).toBe(200);
+    const [, , input, opts] = mockCreateAccount.mock.calls[0];
+    expect(opts).toEqual({ resetSharing: true });
+    expect(input.config.org_id).toBeUndefined();
+    expect(res.body.account.sharedWithOrg).toBe(false);
+  });
+
+  it("answers 409 when a teammate already connected StackAdapt for the org, and stores nothing", async () => {
+    const u = user();
+    mockUsers[u] = { userId: u, orgId: 'org-x', orgRole: 'member' };
+    mockTeammates.mockResolvedValue([{ platform: 'stackadapt', account_id: 'stackadapt-teammate', userId: 'teammate' }]);
+    const res = await request(app()).post('/api/oauth/stackadapt/connect').set('x-test-user', u).send({ api_token: TOKEN });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/teammate already connected StackAdapt/);
+    expect(mockTeammates).toHaveBeenCalledWith(u);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockCreateAccount).not.toHaveBeenCalled();
   });
 
   it.each([401, 403])('rejects a token StackAdapt answers %i to and stores nothing', async (status) => {

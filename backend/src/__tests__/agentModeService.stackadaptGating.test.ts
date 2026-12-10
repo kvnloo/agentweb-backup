@@ -62,8 +62,11 @@ jest.mock('../mcp/client/toolRegistry', () => ({
 
 
 const NAME = 'call_stackadapt_reporting_api';
-const stackadaptTool = { name: NAME, definition: { name: NAME } };
-const otherTool = { name: 'you_search_web', definition: { name: 'you_search_web' } };
+// The real shape: registerTools() wraps every Emma definition as { type: 'function', function: { name, ... } }.
+const wire = (name: string) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object' } } });
+const stackadaptTool = { name: NAME, definition: wire(NAME) };
+const otherTool = { name: 'you_search_web', definition: wire('you_search_web') };
+const namesOf = (tools: any[]) => tools.map((t: any) => t.function?.name);
 
 describe('Emma tool list: StackAdapt reporting ships dark (ENG-2491)', () => {
   let service: AgentModeService;
@@ -79,9 +82,22 @@ describe('Emma tool list: StackAdapt reporting ships dark (ENG-2491)', () => {
   it('is not offered (and not callable) when the org has no StackAdapt token, even on a wildcard plan', async () => {
     const allowed = new Set<string>(['you_search_web', NAME]);
     const tools = await service.getFilteredTools('user-plain', allowed, ['*']);
-    expect(tools.map((t: any) => t.name)).not.toContain(NAME);
-    expect(tools.map((t: any) => t.name)).toContain('you_search_web');
+    expect(namesOf(tools)).not.toContain(NAME);
+    expect(namesOf(tools)).toContain('you_search_web');
     expect(allowed.has(NAME)).toBe(false);
+  });
+
+  it('is not offered when the org has no token and no skill filter is passed (every registered tool)', async () => {
+    const tools = await service.getFilteredTools('user-plain', undefined, ['*']);
+    expect(namesOf(tools)).toEqual(['you_search_web']);
+  });
+
+  it('is listed exactly once when connected and a skill already lists it', async () => {
+    CONNECTED.add('user-connected');
+    const allowed = new Set<string>(['you_search_web', NAME]);
+    const tools = await service.getFilteredTools('user-connected', allowed, ['*']);
+    expect(namesOf(tools).filter((n) => n === NAME)).toHaveLength(1);
+    expect(tools.find((t: any) => t.function?.name === NAME)).toEqual(wire(NAME));
   });
 
   it('is offered and callable when the org has a token, even if no skill lists it', async () => {
@@ -89,11 +105,19 @@ describe('Emma tool list: StackAdapt reporting ships dark (ENG-2491)', () => {
     const subscriptionService = require('../services/subscriptionService');
     subscriptionService.resolveSkillsToToolNames.mockResolvedValueOnce(['you_search_web']);
     subscriptionService.filterFunctionCalls.mockImplementationOnce(
-      (tools: any[], allowed: string[]) => tools.filter((t) => allowed.includes(t.name)),
+      (tools: any[], allowed: string[]) => tools.filter((t) => allowed.includes(t.function?.name)),
     );
     const allowed = new Set<string>(['you_search_web']);
     const tools = await service.getFilteredTools('user-connected', allowed, ['skill-narrow']);
-    expect(tools.filter((t: any) => t.name === NAME)).toHaveLength(1);
+    expect(namesOf(tools).filter((n) => n === NAME)).toHaveLength(1);
     expect(allowed.has(NAME)).toBe(true);
+  });
+});
+
+describe('StackAdapt reporting is kept out of the __other_skills__ catch-all pool', () => {
+  it('getUnassociatedTools never offers it, though no published skill lists it', () => {
+    const { getUnassociatedTools } = jest.requireActual('../emma/impl/misc');
+    const pool = getUnassociatedTools([], new Set<string>(), () => [otherTool, stackadaptTool]);
+    expect(pool.map((t: any) => t.name)).toEqual(['you_search_web']);
   });
 });

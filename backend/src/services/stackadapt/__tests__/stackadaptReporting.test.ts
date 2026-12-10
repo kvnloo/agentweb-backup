@@ -2,7 +2,7 @@
  * Fixture tests for the StackAdapt reporting actions (ENG-2491). The fixtures follow the GraphQL shape documented
  * in stackadaptReporting.ts; that shape is ASSUMED and unverified until a real token (see that file's header).
  */
-import { normalizeMetrics, runStackAdaptAction } from '../stackadaptReporting';
+import { MAX_STATS_PAGES, normalizeMetrics, runStackAdaptAction } from '../stackadaptReporting';
 
 const TOKEN = 'sa_test_token_abc123';
 
@@ -63,7 +63,8 @@ describe('StackAdapt reporting actions (ENG-2491)', () => {
       { id: '10', name: 'B', spend: 80, impressions: 4000, clicks: 20, ctr: 0.005, conversions: 0, cpa: null },
     ]);
     expect(out.totals).toEqual({ spend: 200.46, impressions: 14000, clicks: 70, ctr: 0.005, conversions: 4, cpa: 50.11 });
-    expect(sent(fetchImpl).variables).toEqual({ from: '2026-11-01', to: '2026-11-30', advertiserIds: null, campaignIds: ['9', '10'] });
+    expect(sent(fetchImpl).variables).toEqual({ from: '2026-11-01', to: '2026-11-30', advertiserIds: null, campaignIds: ['9', '10'], first: 100, after: null });
+    expect(out.truncated).toBeUndefined();
     expect(sent(fetchImpl).query).toContain('campaignDelivery');
   });
 
@@ -77,6 +78,46 @@ describe('StackAdapt reporting actions (ENG-2491)', () => {
     const out: any = await runStackAdaptAction(TOKEN, { action, start_date: '2026-12-01', end_date: '2026-12-01' }, { fetchImpl: fetchImpl as any });
     expect(out.rows).toEqual([{ id: '7', name: 'X', spend: 10, impressions: 1000, clicks: 10, ctr: 0.01, conversions: 2, cpa: 5 }]);
     expect(sent(fetchImpl).query).toContain(root);
+  });
+
+  it('reads every page of stats records and totals across all of them', async () => {
+    const page = (id: string, cost: number, endCursor: string | null) => ({
+      status: 200, ok: true, headers: { get: () => null },
+      json: async () => ({ data: { campaignDelivery: { records: {
+        nodes: [{ campaign: { id, name: id }, metrics: { cost, impressions: 100, clicks: 1, conversions: 1 } }],
+        pageInfo: { hasNextPage: endCursor != null, endCursor },
+      } } } }),
+    });
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(page('1', 10, 'p2'))
+      .mockResolvedValueOnce(page('2', 20, 'p3'))
+      .mockResolvedValueOnce(page('3', 30, null));
+    const out: any = await runStackAdaptAction(TOKEN, { action: 'campaign_stats', start_date: '2026-11-01', end_date: '2026-11-30' }, { fetchImpl: fetchImpl as any });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl.mock.calls.map((c) => JSON.parse(c[1].body).variables.after)).toEqual([null, 'p2', 'p3']);
+    expect(out.rows.map((r: any) => r.id)).toEqual(['1', '2', '3']);
+    expect(out.totals.spend).toBe(60);
+    expect(out.truncated).toBeUndefined();
+  });
+
+  it(`stops after ${MAX_STATS_PAGES} pages and says the answer is truncated`, async () => {
+    let n = 0;
+    const fetchImpl = jest.fn(async () => {
+      n++;
+      return {
+        status: 200, ok: true, headers: { get: () => null },
+        json: async () => ({ data: { adDelivery: { records: {
+          nodes: [{ ad: { id: String(n), name: 'x' }, metrics: { cost: 1, impressions: 10, clicks: 1, conversions: 0 } }],
+          pageInfo: { hasNextPage: true, endCursor: `c${n}` },
+        } } } }),
+      };
+    });
+    const out: any = await runStackAdaptAction(TOKEN, { action: 'creative_stats', start_date: '2026-11-01', end_date: '2026-11-30' }, { fetchImpl: fetchImpl as any });
+    expect(fetchImpl).toHaveBeenCalledTimes(MAX_STATS_PAGES);
+    expect(out.rows).toHaveLength(MAX_STATS_PAGES);
+    expect(out.truncated).toBe(true);
+    expect(out.truncation_note).toMatch(/Narrow the range/);
+    expect(out.totals.spend).toBe(MAX_STATS_PAGES);
   });
 
   it('reports empty results plainly instead of failing', async () => {
