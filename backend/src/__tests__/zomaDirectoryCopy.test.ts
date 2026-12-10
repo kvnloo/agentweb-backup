@@ -1,9 +1,9 @@
 /**
- * Claude connectors directory / ChatGPT apps directory: billing text for a caller whose OAuth client was
- * registered from either directory names no price, offers no trial, carries no checkout or Stripe link
- * and promotes no upgrade (OpenAI plugin guidelines §5.1; Claude connector review criteria). Every other
- * caller (Cursor, Codex, Databricks, aw_ keys, Zoma device tokens, unknown OAuth clients) keeps today's
- * text and links exactly.
+ * ChatGPT apps directory: billing text for a caller whose OAuth client was registered from ChatGPT
+ * names no price, offers no trial, carries no checkout or Stripe link, promotes no upgrade and points at
+ * zomamcp.com/pricing (OpenAI plugin guidelines §5.1). Claude's directory rules do not forbid this, so a
+ * Claude caller, like every other caller (Cursor, Codex, Databricks, aw_ keys, Zoma device tokens,
+ * unknown OAuth clients), keeps today's text and links exactly.
  */
 jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn(), getClient: jest.fn() } }));
@@ -183,11 +183,12 @@ describe('the gateway tags the OAuth caller from its client', () => {
 });
 
 describe('the publish paywall', () => {
-  it.each(['claude', 'chatgpt'] as const)('%s: neutral refusal, no checkout session, no price or link', async (directoryClient) => {
+  it('chatgpt: neutral refusal pointing at the pricing page, no checkout session, no price or link', async () => {
+    const directoryClient = 'chatgpt';
     const d = billingDeps();
     const err: any = await assertZomaPublishAllowed('u1', { platform: 'meta', directoryClient }, d).catch((e) => e);
     expect(err.message).toBe(
-      "This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at https://zomamcp.com.",
+      "This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at https://zomamcp.com/pricing.",
     );
     expect(err.message).toBe(DIRECTORY_PLAN_NEEDED_MESSAGE);
     expect(err.message).not.toMatch(SELLING);
@@ -197,9 +198,9 @@ describe('the publish paywall', () => {
     expect(d.recordFunnel).toHaveBeenCalledWith(expect.objectContaining({ step: 'paywall_shown', dimensions: expect.objectContaining({ directoryClient }) }));
   });
 
-  it('every other caller: unchanged trial offer and checkout link', async () => {
+  it.each([['claude', { directoryClient: 'claude' as const }], ['every other caller', {}]])('%s: unchanged trial offer and checkout link', async (_name, audience) => {
     const d = billingDeps();
-    const err: any = await assertZomaPublishAllowed('u1', { platform: 'meta' }, d).catch((e) => e);
+    const err: any = await assertZomaPublishAllowed('u1', { platform: 'meta', ...audience }, d).catch((e) => e);
     expect(err.message).toBe(paywallMessage(CFG, CHECKOUT_LINK, false));
     expect(err.message).toContain('Start it with a $1 7-day trial → https://api.example.com/api/zoma/billing/checkout/cs_test_1');
     expect(err.link).toBe(CHECKOUT_LINK);
@@ -224,29 +225,31 @@ describe('the publish paywall', () => {
 });
 
 describe('zoma_status plan line', () => {
-  it('a directory caller with no plan: no checkout session, no link, no price', async () => {
+  it('a ChatGPT caller with no plan: no checkout session, no link, no price', async () => {
     const d = billingDeps();
-    const plan = (await getZomaPlanSummary('u1', d, { directoryClient: 'claude' }))!;
+    const plan = (await getZomaPlanSummary('u1', d, { directoryClient: 'chatgpt' }))!;
     expect(plan.link).toBeUndefined();
     expect(d.createCheckoutSession).not.toHaveBeenCalled();
-    const line = formatZomaPlanLine(plan, CFG, { directoryClient: 'claude' });
-    expect(line).toBe("  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com.");
+    const line = formatZomaPlanLine(plan, CFG, { directoryClient: 'chatgpt' });
+    expect(line).toBe("  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com/pricing.");
     expect(line).not.toMatch(SELLING);
   });
 
   it('a failed plan payment: the zoma_status plan line has no billing-portal link for a directory caller; unchanged for others', async () => {
     const failed = () => billingDeps({ findCustomerId: jest.fn().mockResolvedValue('cus_1'), listSubscriptions: jest.fn().mockResolvedValue([sub({ status: 'past_due' })]) });
-    const dir = (await getZomaPlanSummary('u1', failed(), { directoryClient: 'claude' }))!;
+    const dir = (await getZomaPlanSummary('u1', failed(), { directoryClient: 'chatgpt' }))!;
     expect(dir.error).toBe(DIRECTORY_PAYMENT_FAILED_MESSAGE);
-    expect(formatZomaPlanLine(dir, CFG, { directoryClient: 'claude' })).not.toMatch(/https?:\/\//);
+    expect(formatZomaPlanLine(dir, CFG, { directoryClient: 'chatgpt' })).not.toMatch(/https?:\/\//);
+    const claude = (await getZomaPlanSummary('u1', failed(), { directoryClient: 'claude' }))!;
+    expect(claude.error).toContain('→ https://billing.stripe.com/p/login/test_portal');
     const other = (await getZomaPlanSummary('u1', failed()))!;
     expect(other.error).toContain('→ https://billing.stripe.com/p/login/test_portal');
   });
 
-  it('every other caller with no plan: unchanged trial line with the checkout link', async () => {
-    const plan = (await getZomaPlanSummary('u1', billingDeps()))!;
+  it.each([['claude', { directoryClient: 'claude' as const }], ['every other caller', {}]])('%s with no plan: unchanged trial line with the checkout link', async (_name, audience) => {
+    const plan = (await getZomaPlanSummary('u1', billingDeps(), audience))!;
     expect(plan.link).toBe(CHECKOUT_LINK);
-    expect(formatZomaPlanLine(plan, CFG)).toBe(
+    expect(formatZomaPlanLine(plan, CFG, audience)).toBe(
       `  [ ] Zoma plan (only needed to make ads live; reads and drafts are free until you start it): $1 7-day trial → ${CHECKOUT_LINK}`,
     );
   });
@@ -259,16 +262,17 @@ describe('zoma_status plan line', () => {
     ['active, cancelled', { status: 'active', publish_enabled: true, cancels_at_period_end: true, period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' } },
       '  [x] Zoma plan: active until 2026-12-01, cancelled, it will not renew', '  [x] Zoma plan: active until 2026-12-01, cancelled, it will not renew'],
     ['returning, no plan', { status: 'canceled', publish_enabled: false, returning: true, link: CHECKOUT_LINK },
-      "  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com.",
+      "  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at https://zomamcp.com/pricing.",
       `  [ ] Zoma plan (needed to make ads live): $50/month → ${CHECKOUT_LINK}`],
   ];
   it.each(states)('%s: directory wording has no price; other callers unchanged', (_name, plan, directory, others) => {
     expect(formatZomaPlanLine(plan, CFG, { directoryClient: 'chatgpt' })).toBe(directory);
     expect(formatZomaPlanLine(plan, CFG, { directoryClient: 'chatgpt' })).not.toMatch(SELLING);
     expect(formatZomaPlanLine(plan, CFG)).toBe(others);
+    expect(formatZomaPlanLine(plan, CFG, { directoryClient: 'claude' })).toBe(others);
   });
 
-  it('runZomaTool zoma_status for a directory caller: the whole result (text and JSON) has no price or checkout link', async () => {
+  it('runZomaTool zoma_status for a ChatGPT caller: the whole result (text and JSON) has no price or checkout link', async () => {
     const bd = billingDeps();
     const onboarding = {
       getUser: jest.fn().mockResolvedValue({ userId: 'u1', zomaAdsExperience: 'runs_ads', email: 'a@b.co' }),
@@ -292,14 +296,16 @@ describe('zoma_status plan line', () => {
     const saved = process.env.ZOMA_BILLING_ENABLED;
     process.env.ZOMA_BILLING_ENABLED = 'true';
     try {
-      const dir: any = await runZomaTool('zoma_status', {}, { userId: 'u1', directoryClient: 'claude' }, onboarding);
+      const dir: any = await runZomaTool('zoma_status', {}, { userId: 'u1', directoryClient: 'chatgpt' }, onboarding);
       expect(dir.summary).toContain('Zoma plan (needed only to make ads live): not active');
       expect(JSON.stringify(dir)).not.toMatch(SELLING);
       expect(bd.createCheckoutSession).not.toHaveBeenCalled();
 
-      const other: any = await runZomaTool('zoma_status', {}, { userId: 'u1' }, onboarding);
-      expect(other.summary).toContain(`$1 7-day trial → ${CHECKOUT_LINK}`);
-      expect(other.plan.link).toBe(CHECKOUT_LINK);
+      for (const audience of [{ directoryClient: 'claude' as const }, {}]) {
+        const other: any = await runZomaTool('zoma_status', {}, { userId: 'u1', ...audience }, onboarding);
+        expect(other.summary).toContain(`$1 7-day trial → ${CHECKOUT_LINK}`);
+        expect(other.plan.link).toBe(CHECKOUT_LINK);
+      }
     } finally {
       if (saved === undefined) delete process.env.ZOMA_BILLING_ENABLED;
       else process.env.ZOMA_BILLING_ENABLED = saved;
@@ -329,8 +335,10 @@ describe('zoma_usage billing block', () => {
     expect(JSON.stringify(res)).not.toMatch(SELLING);
   });
 
-  it('every other caller: unchanged', async () => {
+  it('a Claude caller and every other caller: unchanged', async () => {
     expect(zomaBillingUsageFor(billing)).toBe(billing);
+    expect(zomaBillingUsageFor(billing, { directoryClient: 'claude' })).toBe(billing);
+    expect(formatZomaBillingUsage(billing, { directoryClient: 'claude' })).toContain('  Overage: 250 calls × 1¢ = $2.50');
     expect(formatZomaBillingUsage(billing)).toContain('  Overage: 250 calls × 1¢ = $2.50');
     expect(formatZomaBillingUsage({ ...billing, plan: 'none' })[0]).toBe('Zoma plan: not started (reads and drafts are free)');
     const res: any = await runZomaTool('zoma_usage', {}, { userId: 'u1' }, {
