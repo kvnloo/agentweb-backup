@@ -5,7 +5,7 @@
  */
 jest.mock('../services/db', () => ({
   userDb: { getAllUsers: jest.fn(), getUsersByEmailDomain: jest.fn() },
-  crmDb: { getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
+  crmDb: { getLeadListsForUser: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
 }));
 jest.mock('../services/connectedAccountsDb', () => ({ updateAccountConfig: jest.fn() }));
 jest.mock('../services/gmailService', () => ({ gmailService: { listRawMessages: jest.fn(), hasMessages: jest.fn() } }));
@@ -107,7 +107,7 @@ describe('runGmailBounceMonitor', () => {
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([
       { id: 'mt', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') },
     ]);
-    (crmDb.getLeadListsByUserId as jest.Mock).mockImplementation(async (id: string) =>
+    (crmDb.getLeadListsForUser as jest.Mock).mockImplementation(async (id: string) =>
       id === 'u2' ? [{ listId: 'LB' }] : [],
     );
     (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) =>
@@ -116,6 +116,22 @@ describe('runGmailBounceMonitor', () => {
     const s = await runGmailBounceMonitor();
     expect(userDb.getUsersByEmailDomain).toHaveBeenCalledWith('nuerraa.com');
     expect(crmDb.updateLead).toHaveBeenCalledWith('LB', 'leadB', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }));
+    expect(s.leadsFlagged).toBe(1);
+  });
+  it('flags a lead held in an org member list returned by the org-aware lookup (Opslane 2882 P1 #1)', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([
+      { id: 'mo', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') },
+    ]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockImplementation(async (id: string) =>
+      id === 'u1' ? [{ listId: 'LOWN' }, { listId: 'LORG' }] : [],
+    );
+    (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) =>
+      listId === 'LORG' ? { leadId: 'leadO' } : null,
+    );
+    const s = await runGmailBounceMonitor();
+    expect(crmDb.getLeadListsForUser).toHaveBeenCalledWith('u1');
+    expect(crmDb.updateLead).toHaveBeenCalledWith('LORG', 'leadO', expect.objectContaining({ contactStatus: 'do-not-contact' }));
     expect(s.leadsFlagged).toBe(1);
   });
   const user = (cursor?: string) => ({
@@ -129,7 +145,7 @@ describe('runGmailBounceMonitor', () => {
     (userDb.getAllUsers as jest.Mock).mockResolvedValue([user()]);
     const received = new Date(now - 60_000).toISOString();
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm0', receivedAt: received, raw: hardDsn('gone@example.com') }]);
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1' });
     const s = await runGmailBounceMonitor();
     const query = (gmailService.listRawMessages as jest.Mock).mock.calls[0][2] as string;
@@ -154,7 +170,7 @@ describe('runGmailBounceMonitor', () => {
       { id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') },
       { id: 'm2', receivedAt: '2026-11-03T00:00:00.000Z', raw: hardDsn('slow@example.com', '4.4.7', 'delayed') },
     ]);
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }, { listId: 'L2' }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }, { listId: 'L2' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1' });
 
     const s = await runGmailBounceMonitor();
@@ -176,7 +192,7 @@ describe('runGmailBounceMonitor', () => {
     const noDomain = { ...user('2026-11-01T00:00:00.000Z'), emailDomain: undefined };
     (userDb.getAllUsers as jest.Mock).mockResolvedValue([noDomain]);
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') }]);
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1' });
     const s = await runGmailBounceMonitor();
     expect(crmDb.updateLead).toHaveBeenCalledWith('L1', 'lead1', expect.objectContaining({ contactStatus: 'do-not-contact' }));
@@ -187,7 +203,7 @@ describe('runGmailBounceMonitor', () => {
   it('skips already-DNC leads and tolerates duplicate events', async () => {
     (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') }]);
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1', contactStatus: 'do-not-contact' });
     (emailEventsDb.addEmailEvent as jest.Mock).mockRejectedValue(Object.assign(new Error('dup'), { isDuplicateEventId: true }));
     const s = await runGmailBounceMonitor();
@@ -219,7 +235,7 @@ describe('runGmailBounceMonitor', () => {
     const raw = hardDsn('victim@example.com') + '\r\n\r\nMessage-ID: <rewritten@relay.example>\r\n';
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw }]);
     (gmailService.hasMessages as jest.Mock).mockImplementation(async (_u: string, _a: string, q: string) => q === 'in:sent to:victim@example.com');
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'L1' }, { listId: 'L2' }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }, { listId: 'L2' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1', contactStatus: 'active' });
     const s = await runGmailBounceMonitor();
     expect(crmDb.updateLead).toHaveBeenCalledTimes(2);

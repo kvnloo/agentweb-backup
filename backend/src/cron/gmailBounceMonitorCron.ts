@@ -241,7 +241,9 @@ async function flagLeadIfMatched(
     }
   }
   const lists: any[] = [];
-  for (const id of userIds) lists.push(...((await crmDb.getLeadListsByUserId(id)) || []));
+  // Org-aware: a lead can live in an org member's list that the owner works from
+  // (getLeadListsForUser = own lists + org members' lists, same set the CRM UI shows).
+  for (const id of userIds) lists.push(...((await crmDb.getLeadListsForUser(id)) || []));
   const seen = new Set<string>();
   let flagged = 0;
   for (const list of lists) {
@@ -262,6 +264,9 @@ async function flagLeadIfMatched(
       console.log(`${TAG} Flagged lead ${lead.leadId} in list ${list.listId} as do-not-contact (Gmail bounce)`);
       flagged++;
     }
+  }
+  if (flagged === 0) {
+    console.log(`${TAG} No active lead matched ${candidateEmail} across ${seen.size} list(s) for ${userIds.size} user(s)`);
   }
   return flagged;
 }
