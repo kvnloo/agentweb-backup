@@ -49,6 +49,8 @@ export const SHARE_VISITOR_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   // every org-shared key, guests' registration answers and phone numbers included.
   'luma_list_events',
   'luma_get_guests',
+  // ENG-2491: the StackAdapt token is org-shared, so a visitor running as the owner would read the org's ad account.
+  'call_stackadapt_reporting_api',
   'save_org_memory',
   'delete_org_memory',
   'save_memory',

@@ -32,7 +32,7 @@ import { META_TOOLKIT_MCP_RESOURCE_PATH, MCP_RESOURCE_PATH, getBackendUrl } from
 
 export type JourneyProduct = 'zoma' | 'emma_mcp' | 'emma_web' | 'unknown';
 export type KnownProduct = Exclude<JourneyProduct, 'unknown'>;
-export type SignupPath = 'oauth_direct' | 'zoma_device' | 'api_key' | 'webapp';
+export type SignupPath = 'oauth_direct' | 'zoma_device' | 'zoma_web_plan' | 'api_key' | 'webapp';
 /**
  * Internal derivation confidence. explicit: the client/user told us (resource, setup endpoint,
  * web form); inferred: from a reliable endpoint hint; unknown: no signal.
@@ -82,6 +82,12 @@ export const MCP_CONSENT_SIGNUP_SOURCE = 'mcp';
 
 /** First-party OAuth client used by the Zoma device flow (zomaDeviceFlow re-exports it). */
 export const ZOMA_DEVICE_OAUTH_CLIENT_ID = 'zoma-device-setup';
+
+/**
+ * First-party OAuth client for starting a Zoma plan from the website (zomaPlanStart re-exports it).
+ * Its sign-in issues no token, so it is not an MCP connection.
+ */
+export const ZOMA_PLAN_OAUTH_CLIENT_ID = 'zoma-plan-start';
 
 export const REF_PATTERN = /^[a-z0-9_-]{1,64}$/;
 export const PRODUCT_TOUCH_THROTTLE_MS = 3600 * 1000;

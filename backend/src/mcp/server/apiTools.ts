@@ -22,6 +22,7 @@ import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
 import './smartleadTools';
+import './stackadaptReportingTool';
 import './conversionSummaryTool';
 import './memoryTools';
 import './gtmTools';
