@@ -1,3 +1,35 @@
+## ENG-3293: AgentSuite Slack Connect provisioning decoupled from Emma (2026-12-09)
+
+New `agentSuiteSlackProvision.ts`: own flag `SLACK_START_PROVISION_ENABLED` (default off), allowlist `SLACK_START_PROVISION_ALLOWLIST`, own token `AGENTSUITE_SLACK_BOT_TOKEN`; typed errors disabled/not_allowlisted/token_missing. Emma path unchanged. Dark: no caller yet.
+
+## ENG-3292: Signup intent carries a product enum (zoma | agentsuite) (2026-12-09)
+
+`zomaSignupIntent.ts` now mints/reads `<expiry>.as.<mac>` AgentSuite intents. Zoma intents are byte-identical; an AgentSuite intent is never a Zoma intent, so it cannot reach Zoma admission or the brand build. No caller wired yet.
+
+## ENG-3290: Shadow risk classification on Meta AD_CREATIVE CREATE (2026-12-09)
+
+AD_CREATIVE CREATE now logs a shadow `campaign_change_risk_shadow` classification (creative_copy_edit, reversible) after the creative is prepared and before dispatch. Telemetry only; no behavior change.
+
+## ENG-3289: Shadow risk classification on Meta event-source connect/disconnect previews (2026-12-09)
+
+`meta_event_source_connect`/`disconnect` previews now log a shadow `campaign_change_risk_shadow` classification (conversion_definition, reversible). Telemetry only; no behavior change.
+
+## ENG-3285: Re-fire escalated serial-read nudge (2026-12-09)
+
+The ENG-2863 batch-lookups nudge fired once per turn; prod session 022db146 ignored it and spent 30 one-search steps into the 40-step cap before its required `update_lead_status`. It now re-fires every further `SERIAL_READ_THRESHOLD` single-read steps (max 3 per turn) with an escalated stop-researching message that names the scheduled run's uncalled required tools.
+
+## ENG-3247: Healthy capability sweep clears stale Meta connect-time permissions error (2026-12-09)
+
+A successful ad-account read in `metaAdsCapabilitySync` now unsets `meta_oauth_health_error` (only when set against the same token), so Settings stops showing "Reconnect required" after a transient connect-time `/me/permissions` failure.
+
+## ENG-3245: Org connected-accounts list reports Meta ads capability status (2026-12-09)
+
+`GET /api/org/:orgId/connected-accounts` now returns the same `ads_capable`, `capability_warning`, `status`, `expiry_message` and `ad_account_access_needed` as the personal list for Meta ad accounts, via the shared `utils/metaAdsConnectionStatus.ts`. Portal follow-up (use these on org-only rows) is separate.
+
+## ENG-3221: Second consecutive drain-ceiling kill of a scheduled chat stays silent (2026-12-09)
+
+Zero-output scheduled runs killed by the deploy drain ceiling now get two silent requeues (was one) before an oncall issue is filed; filed issues carry `Failure Cause: drain-ceiling shutdown, N consecutive`.
+
 ## ENG-3276: YouTube Ads write tool `youtube_ads_write` behind ZOMA_YOUTUBE_ADS_ENABLED=true (2026-12-09)
 
 - New tool `youtube_ads_write`, listed and routed only when `ZOMA_YOUTUBE_ADS_ENABLED=true` (and `ZOMA_GOOGLE_ENABLED=true`). In `read` it is not listed and is refused at call time, before the scope check, the paywall and any lookup. Same two-call preview -> `confirm` + `preview_token` -> apply once -> read-back flow as the other Zoma writes; metered on platform `google_ads` with the tool name; write scope required; refused on Databricks.
