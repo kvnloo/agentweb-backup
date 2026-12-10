@@ -4,7 +4,7 @@ import { decryptPassword } from '../../utils/crypto';
 
 /**
  * Finding the StackAdapt token a caller may use (ENG-2491). Strictly org-bound:
- *   - the caller's own connection is always theirs to use;
+ *   - the caller's own connection is used only while it is bound to the caller's current org (or both have none);
  *   - a teammate's connection is used only when it was shared with the org, it records the org it was connected for
  *     (`config.org_id`), and that org is BOTH the caller's and the connector's current org, read consistently. A row
  *     with no org id, or one connected for another org, is never used by anyone but its owner, so leaving or
@@ -56,6 +56,9 @@ export async function resolveStackAdapt(userId: string): Promise<ResolvedStackAd
   if (!userId) return { ok: false, reason: 'not_connected', message: STACKADAPT_NOT_CONNECTED };
   const all = (await getAccountsWithOwnerIncludingOrgShared(userId)).filter((a) => a.platform === STACKADAPT_PLATFORM);
   let account = all.find((a) => ownerOf(a, userId) === userId);
+  // The caller's own row counts only for the org it was connected for (or no org, while they have none), read
+  // consistently: after leaving or switching org it is that org's connection, not theirs to keep using.
+  if (account && orgIdOf(account) !== ((await userDb.getUserByIdConsistent(userId))?.orgId || undefined)) account = undefined;
   if (!account) {
     const teammates = await teammateStackAdaptConnections(userId, all);
     if (teammates.length > 1) {

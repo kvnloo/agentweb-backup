@@ -107,7 +107,7 @@ describe('StackAdapt token lookup is scoped to the caller org (ENG-2491)', () =>
     const stolen = users.get('b-owner').connected_accounts[0].config.access_token;
     users.get('c-member').connected_accounts = [{
       platform: 'stackadapt', account_id: stackAdaptAccountId('c-member'), account_name: 'StackAdapt', sharedWithOrg: true,
-      config: { account_type: 'api_key', access_token: stolen, token_expires_at: 0 },
+      config: { account_type: 'api_key', access_token: stolen, token_expires_at: 0, org_id: 'org-C' },
     }];
     expect(await resolveStackAdapt('c-member')).toMatchObject({ ok: false, reason: 'key_unreadable' });
   });
@@ -150,18 +150,39 @@ describe('StackAdapt token lookup is scoped to the caller org (ENG-2491)', () =>
 });
 
 describe('StackAdapt sharing is bound to the org it was connected for', () => {
-  it('when the connector leaves the org, former teammates can no longer use it (the connector still can)', async () => {
+  it('when the connector leaves the org, no one can use it any more, the connector included', async () => {
     // The member list may still show them for a while; the consistent read is what counts.
     consistent.set('a-owner', { userId: 'a-owner', connected_accounts: users.get('a-owner').connected_accounts });
     expect(await resolveStackAdapt('a-member')).toMatchObject({ ok: false, reason: 'not_connected' });
     expect(await hasStackAdaptConnection('a-member')).toBe(false);
-    expect(await resolveStackAdapt('a-owner')).toMatchObject({ ok: true, token: TOKEN_A });
+    expect(await resolveStackAdapt('a-owner')).toMatchObject({ ok: false, reason: 'not_connected' });
+    expect(await hasStackAdaptConnection('a-owner')).toBe(false);
   });
 
-  it('when the connector switches org, neither the old org nor the new one can use it', async () => {
+  it('when the connector switches org, neither the old org, the new one, nor the connector can use it', async () => {
     users.set('a-owner', { ...users.get('a-owner'), orgId: 'org-C' });
     expect(await resolveStackAdapt('a-member')).toMatchObject({ ok: false, reason: 'not_connected' });
     expect(await resolveStackAdapt('c-member')).toMatchObject({ ok: false, reason: 'not_connected' });
+    expect(await resolveStackAdapt('a-owner')).toMatchObject({ ok: false, reason: 'not_connected' });
+  });
+
+  it("a connector who switched org uses the new org's connection, not their old org's row", async () => {
+    users.set('b-owner', { ...users.get('b-owner'), orgId: 'org-A' });
+    expect(await resolveStackAdapt('b-owner')).toMatchObject({ ok: true, token: TOKEN_A, ownerUserId: 'a-owner' });
+  });
+
+  it('a caller with no org never gets a teammate connection, even an unbound one whose owner has no org either', async () => {
+    // Both are still listed under org-D by the eventually consistent read, but neither is in an org any more.
+    users.set('x-owner', { userId: 'x-owner', connected_accounts: [] });
+    await connect('x-owner', TOKEN_B);
+    expect(rowOf('x-owner').config.org_id).toBeUndefined();
+    rowOf('x-owner').sharedWithOrg = true;
+    users.set('x-owner', { ...users.get('x-owner'), orgId: 'org-D' });
+    users.set('x-member', { userId: 'x-member', orgId: 'org-D', connected_accounts: [] });
+    consistent.set('x-owner', { userId: 'x-owner', connected_accounts: users.get('x-owner').connected_accounts });
+    consistent.set('x-member', { userId: 'x-member', connected_accounts: [] });
+    expect(await teammateStackAdaptConnections('x-member')).toEqual([]);
+    expect(await resolveStackAdapt('x-member')).toMatchObject({ ok: false, reason: 'not_connected' });
   });
 
   it('a caller who just left the org cannot use it, even while still listed as a member', async () => {
@@ -169,15 +190,16 @@ describe('StackAdapt sharing is bound to the org it was connected for', () => {
     expect(await resolveStackAdapt('a-member')).toMatchObject({ ok: false, reason: 'not_connected' });
   });
 
-  it('a row with no org id is never used by anyone but its owner', async () => {
+  it('a row with no org id is used only by its owner, and only while the owner has no org', async () => {
     users.set('no-org-2', { userId: 'no-org-2', connected_accounts: [] });
     await connect('no-org-2', TOKEN_A, undefined);
     expect(rowOf('no-org-2').sharedWithOrg).toBe(false);
+    expect(await resolveStackAdapt('no-org-2')).toMatchObject({ ok: true, token: TOKEN_A });
     // Even if the row ends up shared and its owner joins an org, it is not bound to that org.
     rowOf('no-org-2').sharedWithOrg = true;
     users.set('no-org-2', { ...users.get('no-org-2'), orgId: 'org-C' });
     expect(await resolveStackAdapt('c-member')).toMatchObject({ ok: false, reason: 'not_connected' });
-    expect(await resolveStackAdapt('no-org-2')).toMatchObject({ ok: true, token: TOKEN_A });
+    expect(await resolveStackAdapt('no-org-2')).toMatchObject({ ok: false, reason: 'not_connected' });
   });
 
   it('a row bound to a different org is not used in the org its owner is in now', async () => {
