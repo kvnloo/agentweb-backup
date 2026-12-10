@@ -17,23 +17,52 @@ export function mintZomaSignupIntent(opts: { databricks?: boolean } = {}): strin
   return `${payload}.${signature(payload)}`;
 }
 
-/** The signed intent's content, or null when it is forged, malformed or expired. */
-function readZomaSignupIntent(intent: unknown): { databricks: boolean } | null {
+/**
+ * ENG-3292: the signed intent carries a product. Zoma intents keep their exact existing forms;
+ * an AgentSuite intent is `<expiry>.as.<mac>`, the mac covering the `as` marker, so a token can
+ * never be moved between products.
+ */
+export type SignupProduct = 'zoma' | 'agentsuite';
+const AGENTSUITE_MARKER = 'as';
+
+export function mintSignupIntent(product: SignupProduct): string {
+  if (product === 'zoma') return mintZomaSignupIntent();
+  const payload = `${Math.floor(Date.now() / 1000) + 3600}.${AGENTSUITE_MARKER}`;
+  return `${payload}.${signature(payload)}`;
+}
+
+/** The signed intent's content, or null when it is forged, malformed, expired or an unknown product. */
+function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean } | null {
   if (typeof intent !== 'string' || intent.length > 100) return null;
   const parts = intent.split('.');
-  const databricks = parts.length === 3 && parts[1] === DATABRICKS_MARKER;
-  if (parts.length !== 2 && !databricks) return null;
+  const marker = parts.length === 3 ? parts[1] : undefined;
+  if (parts.length !== 2 && marker !== DATABRICKS_MARKER && marker !== AGENTSUITE_MARKER) return null;
+  const databricks = marker === DATABRICKS_MARKER;
   // A .db intent minted while the launch flag was on is not honored once the flag is off.
   if (databricks && !zomaDatabricksLaunchEnabled()) return null;
   const expiry = parts[0];
   const mac = parts[parts.length - 1];
   if (!/^\d+$/.test(expiry) || !mac || Number(expiry) <= Date.now() / 1000) return null;
-  const expected = Buffer.from(signature(databricks ? `${expiry}.${DATABRICKS_MARKER}` : expiry));
+  const expected = Buffer.from(signature(marker ? `${expiry}.${marker}` : expiry));
   const actual = Buffer.from(mac);
-  return actual.length === expected.length && timingSafeEqual(actual, expected) ? { databricks } : null;
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  return { product: marker === AGENTSUITE_MARKER ? 'agentsuite' : 'zoma', databricks };
 }
 
-/** True only for an unexpired, server-signed Zoma intent (minted by /oauth/authorize). */
+function readZomaSignupIntent(intent: unknown): { databricks: boolean } | null {
+  const read = readSignupIntent(intent);
+  return read?.product === 'zoma' ? { databricks: read.databricks } : null;
+}
+
+/** The product of a valid signed intent, or null. */
+export function signupIntentProduct(intent: unknown): SignupProduct | null {
+  return readSignupIntent(intent)?.product ?? null;
+}
+
+/**
+ * True only for an unexpired, server-signed Zoma intent (minted by /oauth/authorize).
+ * An AgentSuite intent is never a Zoma intent, so it cannot reach Zoma admission or the brand build.
+ */
 export function hasValidZomaSignupIntent(intent: unknown): boolean {
   return readZomaSignupIntent(intent) !== null;
 }

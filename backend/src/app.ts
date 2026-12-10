@@ -32,6 +32,7 @@ import stripeConnectRoutes from "./routes/stripeConnect";
 import brandRoutes from "./routes/brand";
 import marketStrategyRoutes from "./routes/marketStrategy";
 import slackRoutes from "./routes/slack";
+import agentSuiteClaimRoutes from "./routes/agentSuiteClaim";
 import teamsRoutes from "./routes/teamsMessages";
 import approvalDeskRoutes from "./routes/approvalDesk";
 import metaRoutes from "./routes/meta";
@@ -497,6 +498,8 @@ app.use("/api/html-templates", authenticateToken, htmlTemplatesRoutes);
 app.use("/api/domains", domainRoutes);
 app.use("/api/market-strategy", marketStrategyRoutes);
 app.use("/api/slack", slackRoutes);
+// ENG-3295: AgentSuite agent reply claim lock (service secret, dark behind SLACK_START_PROVISION_ENABLED).
+app.use("/api/agentsuite", agentSuiteClaimRoutes);
 // ENG-272: Teams' Bot Framework endpoint authenticates with a bearer JWT, not an HMAC over the
 // raw bytes, and CloudAdapter reads the parsed body — so this belongs here, after
 // express.json(), and NOT in the raw-body block above with Slack and WhatsApp.

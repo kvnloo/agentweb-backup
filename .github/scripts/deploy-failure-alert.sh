@@ -362,7 +362,9 @@ build_message() {
   fi
   reason="$(resolve_failure_reason)"
 
-  ALERT_TEXT=":rotating_light: *Production deploy FAILED* — ${REPO}
+  # Tag Yugo (the on-call ops agent) so it investigates every failed prod
+  # deploy immediately instead of the alert sitting unread.
+  ALERT_TEXT=":rotating_light: <@${ONCALL_SLACK_ID:-U0C06R91KED}> *Production deploy FAILED* — ${REPO}
 
 *Jobs:* ${JOB_SUMMARY}
 *Commit:* \`${short_sha}\` ${subject}
