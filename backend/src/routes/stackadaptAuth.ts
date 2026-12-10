@@ -4,7 +4,12 @@ import { authenticateToken } from '../middleware/auth';
 import { createAccount, deleteAccountById, StackAdaptConfig } from '../services/connectedAccountsDb';
 import { scrubStackAdaptSecrets, StackAdaptError } from '../services/stackadapt/stackadaptGraphqlClient';
 import { runStackAdaptAction } from '../services/stackadapt/stackadaptReporting';
-import { resolveStackAdapt, stackAdaptAccountId, STACKADAPT_PLATFORM } from '../services/stackadapt/stackadaptConnection';
+import {
+  resolveStackAdapt,
+  stackAdaptAccountId,
+  STACKADAPT_PLATFORM,
+  teammateStackAdaptConnections,
+} from '../services/stackadapt/stackadaptConnection';
 import { orgDb, userDb } from '../services/db';
 import { canInOrg } from '../services/orgAuthz';
 import { redactAccountSecrets } from '../utils/accountSecretRedaction';
@@ -13,7 +18,8 @@ import { NON_EXPIRING_TOKEN_TIMESTAMP } from '../utils/tokenUtils';
 
 /**
  * StackAdapt connection endpoints (ENG-2491), backend only — a portal Settings card calls these:
- *   POST   /api/oauth/stackadapt/connect     { api_token } -> validates by listing advertisers, stores it encrypted, shared with the org
+ *   POST   /api/oauth/stackadapt/connect     { api_token } -> validates by listing advertisers, stores it encrypted; with an
+ *                                             org, shared with that org and bound to it (409 if a teammate already connected)
  *   POST   /api/oauth/stackadapt/validate    -> re-checks the org's saved token by listing advertisers
  *   DELETE /api/oauth/stackadapt/disconnect  -> removes the org's connection: its connector, or an org owner/admin
  * The token is never returned or logged. Reporting itself is the read-only `call_stackadapt_reporting_api` tool.
@@ -56,6 +62,21 @@ router.post('/connect', authenticateToken, outboundLimiter, async (req: any, res
     return res.status(400).json({ error: 'That does not look like a StackAdapt API token. Paste only the token.' });
   }
 
+  // One connection per org: a second one would make every lookup ambiguous and hide the tool for the whole org.
+  // Checked before the outbound call, so nothing is validated or stored.
+  let orgId: string | undefined;
+  try {
+    if ((await teammateStackAdaptConnections(userId)).length > 0) {
+      return res.status(409).json({
+        error: 'A teammate already connected StackAdapt for your organization. They, or an org owner or admin, must disconnect it before a new token can be connected.',
+      });
+    }
+    orgId = (await userDb.getUserByIdConsistent(userId))?.orgId || undefined;
+  } catch (error) {
+    console.error('[StackAdapt] failed to check existing connections:', error instanceof Error ? error.message : String(error));
+    return res.status(500).json({ error: 'Failed to save the StackAdapt connection.' });
+  }
+
   let advertiserCount: number;
   try {
     advertiserCount = await countAdvertisers(token);
@@ -69,13 +90,16 @@ router.post('/connect', authenticateToken, outboundLimiter, async (req: any, res
       access_token: encryptPassword(token, userId),
       token_expires_at: NON_EXPIRING_TOKEN_TIMESTAMP,
       advertiser_count: advertiserCount,
+      ...(orgId ? { org_id: orgId } : {}),
     };
-    // An org-level credential: every member of the caller's org may run reports with it (never another org).
+    // With an org, an org-level credential bound to that org: its members may run reports with it while the connector
+    // is still in it (stackadaptConnection.ts). Without one it is private, and a reconnect after leaving an org
+    // un-shares the old row.
     const account = await createAccount(userId, STACKADAPT_PLATFORM, {
       account_id: stackAdaptAccountId(userId),
       account_name: 'StackAdapt',
       config,
-    }, { shareWithOrg: true });
+    }, orgId ? { shareWithOrg: true } : { resetSharing: true });
     return res.json({
       success: true,
       account: redactAccountSecrets(account),

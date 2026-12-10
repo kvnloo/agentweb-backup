@@ -311,12 +311,15 @@ export interface SmartleadConfig extends BaseOAuthConfig {
 
 /**
  * An org's StackAdapt GraphQL API token (ENG-2491), used only for read-only reporting. Like Smartlead the token
- * lives in `access_token` (so the shared secret redaction covers it), encrypted, and never expires. It is saved
- * shared with the org: one agency token serves every member. Lookup: services/stackadapt/stackadaptConnection.ts.
+ * lives in `access_token` (so the shared secret redaction covers it), encrypted, and never expires. When the
+ * connector has an org it is saved shared with that org and records it in `org_id`: one agency token serves every
+ * member of that org, and only while connector and caller are both still in it. Lookup:
+ * services/stackadapt/stackadaptConnection.ts.
  */
 export interface StackAdaptConfig extends BaseOAuthConfig {
   account_type: 'api_key';
   advertiser_count: number;
+  org_id?: string;
 }
 
 export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
