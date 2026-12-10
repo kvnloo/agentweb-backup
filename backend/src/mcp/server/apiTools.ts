@@ -1873,8 +1873,9 @@ mcpToolRegistry.register({
 
 /**
  * ENG-3250: an aw_ key that reaches list_knowledge_bases without tools:execute holds only a knowledge scope (registry narrowScope). It
- * finds the kb_id it may write, nothing more: its own user's private platform knowledge bases. Not what the org shares, public ones, or
- * connected Google Drive, ClickUp or Foreplay sources. Scopes missing on an api_key context fail closed (narrow); a key stored without
+ * lists only its own user's private platform knowledge bases, nothing more: not what the org shares, public ones, or connected Google
+ * Drive, ClickUp or Foreplay sources. Writes are checked by owner, not type, so the key may also write its own public knowledge bases
+ * by kb_id; they just aren't listed here. Scopes missing on an api_key context fail closed (narrow); a key stored without
  * scopes already carries the defaults (tools:execute) from mcpServer.ts.
  */
 function isNarrowKnowledgeKey(context: any): boolean {
@@ -1902,7 +1903,7 @@ async function listOwnPrivateKnowledgeBases(userId: unknown) {
   return {
     success: true,
     scope: 'own_private',
-    message: 'This key lists only your own private knowledge bases (the ones it may write).',
+    message: 'This key lists only your own private knowledge bases.',
     knowledge_bases: knowledgeBases,
     totalKnowledgeBases: knowledgeBases.length,
     totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
