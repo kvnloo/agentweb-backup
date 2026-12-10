@@ -211,6 +211,16 @@ describe('runGmailBounceMonitor', () => {
     expect(s).toMatchObject({ leadsFlagged: 0, eventsRecorded: 0, failed: 0 });
   });
 
+  it('records the bounce on a legacy-unsubscribed lead that has no contactStatus', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') }]);
+    (crmDb.getLeadListsForUser as jest.Mock).mockResolvedValue([{ listId: 'L1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead1', unsubscribedFromGroupEmail: true });
+    const s = await runGmailBounceMonitor();
+    expect(crmDb.updateLead).toHaveBeenCalledWith('L1', 'lead1', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }));
+    expect(s).toMatchObject({ leadsFlagged: 1, failed: 0 });
+  });
+
   it('ignores a forged DSN with no correlated sent message (RFC 3464 §6.2)', async () => {
     (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
     (gmailService.listRawMessages as jest.Mock).mockResolvedValue([{ id: 'm1', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('victim@example.com') }]);

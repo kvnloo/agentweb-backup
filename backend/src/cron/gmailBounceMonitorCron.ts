@@ -250,7 +250,10 @@ async function flagLeadIfMatched(
     if (!list?.listId || seen.has(list.listId)) continue;
     seen.add(list.listId);
     const lead = await crmDb.getLeadByEmail(list.listId, candidateEmail);
-    if (lead && !isDoNotContact(lead)) {
+    // Skip only an explicit DNC/unsubscribed status. A legacy row carrying just
+    // unsubscribedFromGroupEmail (isDoNotContact=true, contactStatus unset) still gets the
+    // bounce recorded, otherwise the CRM shows no status/reason for a dead address.
+    if (lead && !(lead.contactStatus && isDoNotContact(lead))) {
       const now = new Date().toISOString();
       await crmDb.updateLead(list.listId, lead.leadId, {
         contactStatus: 'do-not-contact',
