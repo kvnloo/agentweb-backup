@@ -50,3 +50,14 @@ describe('Zoma resolveProviderAccount Meta refusal', () => {
     expect(r.message).toMatch(/revoked or expired\. Reconnect Meta\./);
   });
 });
+
+describe('Zoma next step for an asset-tier refusal', () => {
+  it('names the ad-account admin, not zoma_status or a reconnect link', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { zomaErrorNextStep } = require('../mcp/zomaNextStep');
+    const step: string = zomaErrorNextStep(META_ADS_ASSET_ACCESS_MESSAGE);
+    expect(step).toMatch(/Meta Business Settings/);
+    expect(step).toMatch(/do not call zoma_status/);
+    expect(step).not.toMatch(/^Call zoma_status/);
+  });
+});
