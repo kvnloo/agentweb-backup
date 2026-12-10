@@ -473,7 +473,10 @@ export async function getZomaReadiness(
   // A connection without a recorded ads_management grant reads fine, but the write gate refuses every
   // change on it and tells the user to get a reconnect link from zoma_status, so offer that link here.
   // Read-only callers never change ads, so it does not apply to them.
-  const lackingAdsPermission = meta.accounts.filter((a) => a.ads_management !== 'granted').map((a) => a.account_id);
+  // ENG-3246: an asset-tier refusal (ad account not shared with this person) is not fixed by reconnecting.
+  const lackingAdsPermission = meta.accounts
+    .filter((a, i) => a.ads_management !== 'granted' && (accounts[i]?.config as any)?.ads_scope_tier !== 'asset')
+    .map((a) => a.account_id);
   if (!readOnly && meta.ready && lackingAdsPermission.length > 0) {
     meta.reason = 'meta_reconnect_for_changes';
     meta.reconnect_account_ids = lackingAdsPermission;
