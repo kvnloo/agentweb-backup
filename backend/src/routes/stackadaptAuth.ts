@@ -5,6 +5,8 @@ import { createAccount, deleteAccountById, StackAdaptConfig } from '../services/
 import { scrubStackAdaptSecrets, StackAdaptError } from '../services/stackadapt/stackadaptGraphqlClient';
 import { runStackAdaptAction } from '../services/stackadapt/stackadaptReporting';
 import { resolveStackAdapt, stackAdaptAccountId, STACKADAPT_PLATFORM } from '../services/stackadapt/stackadaptConnection';
+import { orgDb, userDb } from '../services/db';
+import { canInOrg } from '../services/orgAuthz';
 import { redactAccountSecrets } from '../utils/accountSecretRedaction';
 import { encryptPassword } from '../utils/crypto';
 import { NON_EXPIRING_TOKEN_TIMESTAMP } from '../utils/tokenUtils';
@@ -13,7 +15,7 @@ import { NON_EXPIRING_TOKEN_TIMESTAMP } from '../utils/tokenUtils';
  * StackAdapt connection endpoints (ENG-2491), backend only — a portal Settings card calls these:
  *   POST   /api/oauth/stackadapt/connect     { api_token } -> validates by listing advertisers, stores it encrypted, shared with the org
  *   POST   /api/oauth/stackadapt/validate    -> re-checks the org's saved token by listing advertisers
- *   DELETE /api/oauth/stackadapt/disconnect  -> removes the caller's own connection
+ *   DELETE /api/oauth/stackadapt/disconnect  -> removes the org's connection: its connector, or an org owner/admin
  * The token is never returned or logged. Reporting itself is the read-only `call_stackadapt_reporting_api` tool.
  */
 const router = express.Router();
@@ -107,7 +109,20 @@ router.delete('/disconnect', authenticateToken, async (req: any, res) => {
   try {
     const resolved = await resolveStackAdapt(userId);
     if (resolved.ok && resolved.ownerUserId !== userId) {
-      return res.status(403).json({ error: 'This StackAdapt connection was added by a teammate; only they can disconnect it.' });
+      // Offboarding: an org owner or admin may remove a teammate's org-shared connection. Consistent reads so a
+      // just-demoted admin or a connector who just left the org is not judged on a stale row.
+      const [caller, connector] = await Promise.all([
+        userDb.getUserByIdConsistent(userId),
+        userDb.getUserByIdConsistent(resolved.ownerUserId),
+      ]);
+      const org = caller?.orgId ? await orgDb.getOrgById(caller.orgId, undefined, true) : null;
+      const mayManage = !!caller && !!org && connector?.orgId === org.orgId
+        && canInOrg({ userId, orgId: caller.orgId, orgRole: caller.orgRole }, org, 'org:accounts:manage');
+      if (!mayManage) {
+        return res.status(403).json({ error: 'This StackAdapt connection was added by a teammate; only they or an org owner or admin can disconnect it.' });
+      }
+      await deleteAccountById(resolved.ownerUserId, STACKADAPT_PLATFORM, resolved.accountId);
+      return res.json({ success: true });
     }
     await deleteAccountById(userId, STACKADAPT_PLATFORM, stackAdaptAccountId(userId));
     return res.json({ success: true });
