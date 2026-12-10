@@ -253,3 +253,19 @@ describe('parseHardBounces — transfer-encoded delivery-status (Opslane run 287
     expect(parse(dsn(b64, 'base64'), 'me@x.com')).toEqual([]);
   });
 });
+
+describe('ENG-2981 plain-text and single-part DSNs', () => {
+  it('parses a single-part base64 plain-text DSN naming one recipient', () => {
+    const text = "Address not found\n\nYour message wasn't delivered to lead@acme.io because the address couldn't be found.\n\nThe response was:\n550 5.1.1 The email account that you tried to reach does not exist.\n";
+    const raw = ['From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', Buffer.from(text).toString('base64')].join('\n');
+    expect(parseHardBounces(raw, SENDER)).toEqual([{ recipient: 'lead@acme.io', status: '5.0.0' }]);
+  });
+  it('ignores a plain-text 5.x DSN naming several candidate addresses', () => {
+    const raw = ['From: postmaster@x.com', '', 'Delivery to a@acme.io and b@acme.io failed:', '550 5.1.1 user unknown'].join('\n');
+    expect(parseHardBounces(raw, SENDER)).toEqual([]);
+  });
+  it('ignores a plain-text delay notice', () => {
+    const raw = ['From: postmaster@x.com', '', 'Delivery to a@acme.io delayed:', '421 4.4.2 try later'].join('\n');
+    expect(parseHardBounces(raw, SENDER)).toEqual([]);
+  });
+});

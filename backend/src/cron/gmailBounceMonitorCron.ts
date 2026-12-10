@@ -60,7 +60,19 @@ function headerValue(raw: string, name: string): string {
 export function decodeTransferEncodedParts(raw: string): string {
   if (!/^Content-Transfer-Encoding:[ \t]*(base64|quoted-printable)/im.test(raw)) return raw;
   const boundaries = [...raw.matchAll(/boundary="?([^";\r\n]+)"?/gi)].map((m) => m[1]);
-  if (boundaries.length === 0) return raw;
+  if (boundaries.length === 0) {
+    // Single-part message: the top-level body itself is transfer-encoded.
+    const sep = raw.search(/\r?\n\r?\n/);
+    if (sep < 0) return raw;
+    const head = raw.slice(0, sep).replace(/\r?\n[ \t]+/g, ' ');
+    const enc = head.match(/^Content-Transfer-Encoding:[ \t]*(\S+)/im)?.[1]?.toLowerCase();
+    const body = raw.slice(sep).replace(/^\r?\n\r?\n/, '');
+    if (enc === 'base64') return `${head}\n\n${Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8')}`;
+    if (enc === 'quoted-printable') {
+      return `${head}\n\n${body.replace(/=\r?\n/g, '').replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))}`;
+    }
+    return raw;
+  }
   const esc = (b: string) => b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const splitter = new RegExp(`^--(?:${boundaries.map(esc).join('|')})(?:--)?[ \\t]*\\r?$`, 'm');
   return raw
@@ -156,6 +168,17 @@ export function parseHardBounces(encodedRaw: string, senderEmail: string): HardB
   for (const part of failedHeader.split(',')) {
     const m = part.match(EMAIL);
     if (m) add(m[0], '5.0.0');
+  }
+  if (found.size === 0 && !failedHeader) {
+    // Plain-text DSN with neither per-recipient fields nor X-Failed-Recipients
+    // (e.g. "wasn't delivered to x@y ... 550 5.1.1"): accept the address only
+    // when the DSN's own explanation names exactly one non-sender address.
+    const addrs = new Set(
+      [...explanation.matchAll(new RegExp(EMAIL.source, 'g'))]
+        .map((m) => m[0].toLowerCase())
+        .filter((a) => a !== sender && !/mailer-daemon|postmaster/i.test(a)),
+    );
+    if (addrs.size === 1) add([...addrs][0], '5.0.0');
   }
   return [...found.values()];
 }
