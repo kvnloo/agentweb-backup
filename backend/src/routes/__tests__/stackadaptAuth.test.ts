@@ -10,9 +10,11 @@ jest.mock('../../middleware/auth', () => ({
 
 const mockCreateAccount = jest.fn();
 const mockDeleteAccountById = jest.fn();
+const mockGetAccountsByUserId = jest.fn();
 jest.mock('../../services/connectedAccountsDb', () => ({
   createAccount: (...args: any[]) => mockCreateAccount(...args),
   deleteAccountById: (...args: any[]) => mockDeleteAccountById(...args),
+  getAccountsByUserId: (...args: any[]) => mockGetAccountsByUserId(...args),
 }));
 
 const mockResolve = jest.fn();
@@ -54,6 +56,7 @@ beforeEach(() => {
   jest.spyOn(console, 'error').mockImplementation(() => {});
   fetchSpy = jest.spyOn(global, 'fetch' as any);
   mockTeammates.mockResolvedValue([]);
+  mockGetAccountsByUserId.mockResolvedValue([]);
   mockCreateAccount.mockImplementation(async (_u: string, platform: string, input: any, opts: any) => ({
     platform, account_id: input.account_id, account_name: input.account_name, config: input.config, sharedWithOrg: opts?.shareWithOrg === true,
   }));
@@ -163,23 +166,32 @@ describe('POST /api/oauth/stackadapt/validate', () => {
 describe('DELETE /api/oauth/stackadapt/disconnect', () => {
   it("removes the caller's own connection", async () => {
     const u = user();
-    mockResolve.mockResolvedValue({ ok: true, token: TOKEN, ownerUserId: u, accountId: `stackadapt-${u}` });
+    mockGetAccountsByUserId.mockResolvedValue([{ platform: 'stackadapt', account_id: `stackadapt-${u}` }]);
     const res = await request(app()).delete('/api/oauth/stackadapt/disconnect').set('x-test-user', u);
     expect(res.status).toBe(200);
     expect(mockDeleteAccountById).toHaveBeenCalledWith(u, 'stackadapt', `stackadapt-${u}`);
   });
 
   it("refuses to remove a teammate's connection", async () => {
-    mockResolve.mockResolvedValue({ ok: true, token: TOKEN, ownerUserId: 'teammate', accountId: 'stackadapt-teammate' });
-    const res = await request(app()).delete('/api/oauth/stackadapt/disconnect').set('x-test-user', user());
+    const u = user();
+    mockUsers[u] = { userId: u, orgId: 'org-x', orgRole: 'member' };
+    mockTeammates.mockResolvedValue([{ platform: 'stackadapt', account_id: 'stackadapt-teammate', userId: 'teammate' }]);
+    const res = await request(app()).delete('/api/oauth/stackadapt/disconnect').set('x-test-user', u);
     expect(res.status).toBe(403);
+    expect(mockDeleteAccountById).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 when there is nothing to remove', async () => {
+    const res = await request(app()).delete('/api/oauth/stackadapt/disconnect').set('x-test-user', user());
+    expect(res.status).toBe(404);
     expect(mockDeleteAccountById).not.toHaveBeenCalled();
   });
 });
 
 describe('DELETE /api/oauth/stackadapt/disconnect — org owner/admin offboarding', () => {
-  // A stateful fake: one org-shared connection, resolved for any member of the connector's org, removed by delete.
-  let connection: { ownerUserId: string; accountId: string } | null;
+  // A stateful fake of the stored rows: teammates are rows owned by someone else in the caller's org (what connect
+  // refuses on), removed by delete.
+  let rows: Array<{ userId: string; account_id: string }>;
 
   beforeEach(() => {
     for (const k of Object.keys(mockUsers)) delete mockUsers[k];
@@ -187,19 +199,27 @@ describe('DELETE /api/oauth/stackadapt/disconnect — org owner/admin offboardin
     mockOrgs['org-a'] = { orgId: 'org-a', ownerUserId: 'owner-a' };
     mockOrgs['org-b'] = { orgId: 'org-b', ownerUserId: 'owner-b' };
     mockUsers['connector'] = { userId: 'connector', orgId: 'org-a', orgRole: 'member' };
+    mockUsers['connector-2'] = { userId: 'connector-2', orgId: 'org-a', orgRole: 'member' };
     mockUsers['owner-a'] = { userId: 'owner-a', orgId: 'org-a', orgRole: 'owner' };
     mockUsers['admin-a'] = { userId: 'admin-a', orgId: 'org-a', orgRole: 'admin' };
     mockUsers['member-a'] = { userId: 'member-a', orgId: 'org-a', orgRole: 'member' };
     mockUsers['owner-b'] = { userId: 'owner-b', orgId: 'org-b', orgRole: 'owner' };
-    connection = { ownerUserId: 'connector', accountId: 'stackadapt-connector' };
+    rows = [{ userId: 'connector', account_id: 'stackadapt-connector' }];
+    const teammatesOf = (caller: string) => {
+      const orgId = mockUsers[caller]?.orgId;
+      return orgId ? rows.filter((r) => r.userId !== caller && mockUsers[r.userId]?.orgId === orgId).map((r) => ({ platform: 'stackadapt', ...r })) : [];
+    };
+    mockTeammates.mockImplementation(async (caller: string) => teammatesOf(caller));
+    mockGetAccountsByUserId.mockImplementation(async (u: string) => rows.filter((r) => r.userId === u).map((r) => ({ platform: 'stackadapt', account_id: r.account_id })));
     mockResolve.mockImplementation(async (caller: string) => {
-      const sameOrg = connection && mockUsers[caller]?.orgId === mockUsers[connection.ownerUserId]?.orgId;
-      return sameOrg
-        ? { ok: true, token: TOKEN, ownerUserId: connection!.ownerUserId, accountId: connection!.accountId }
+      const usable = teammatesOf(caller);
+      if (usable.length > 1) return { ok: false, reason: 'ambiguous', message: 'ambiguous' };
+      return usable.length === 1
+        ? { ok: true, token: TOKEN, ownerUserId: usable[0].userId, accountId: usable[0].account_id }
         : { ok: false, reason: 'not_connected', message: 'not connected' };
     });
     mockDeleteAccountById.mockImplementation(async (owner: string, platform: string, accountId: string) => {
-      if (connection && platform === 'stackadapt' && owner === connection.ownerUserId && accountId === connection.accountId) connection = null;
+      if (platform === 'stackadapt') rows = rows.filter((r) => !(r.userId === owner && r.account_id === accountId));
     });
   });
 
@@ -208,40 +228,53 @@ describe('DELETE /api/oauth/stackadapt/disconnect — org owner/admin offboardin
   it('the connector can disconnect', async () => {
     const res = await disconnect('connector');
     expect(res.status).toBe(200);
-    expect(connection).toBeNull();
+    expect(rows).toEqual([]);
   });
 
   it.each(['owner-a', 'admin-a'])('%s (not the connector) can disconnect, and the connection is gone afterwards', async (who) => {
     const res = await disconnect(who);
     expect(res.status).toBe(200);
     expect(mockDeleteAccountById).toHaveBeenCalledWith('connector', 'stackadapt', 'stackadapt-connector');
-    expect(connection).toBeNull();
+    expect(rows).toEqual([]);
     expect(mockGetOrgById).toHaveBeenCalledWith('org-a', undefined, true);
     expect(mockGetUserByIdConsistent).toHaveBeenCalledWith(who);
     const after = await request(app()).post('/api/oauth/stackadapt/validate').set('x-test-user', 'member-a').send();
     expect(after.status).toBe(404);
   });
 
-  it('a plain member who did not connect it gets 403 and the connection stays', async () => {
+  it('an admin removes every teammate connection when the lookup is ambiguous, and a later connect is not refused', async () => {
+    rows.push({ userId: 'connector-2', account_id: 'stackadapt-connector-2' });
+    expect((await mockResolve('admin-a')).reason).toBe('ambiguous');
+    const res = await disconnect('admin-a');
+    expect(res.status).toBe(200);
+    expect(rows).toEqual([]);
+    fetchSpy.mockResolvedValue(reply(200, { data: { advertisers: { nodes: [{ id: '1' }] } } }));
+    const connect = await request(app()).post('/api/oauth/stackadapt/connect').set('x-test-user', 'admin-a').send({ api_token: TOKEN });
+    expect(connect.status).toBe(200);
+  });
+
+  it("an admin removes a teammate's connection whose token is unreadable, and a later connect is not refused", async () => {
+    mockResolve.mockResolvedValue({ ok: false, reason: 'key_unreadable', message: 'unreadable' });
+    const res = await disconnect('owner-a');
+    expect(res.status).toBe(200);
+    expect(rows).toEqual([]);
+    fetchSpy.mockResolvedValue(reply(200, { data: { advertisers: { nodes: [{ id: '1' }] } } }));
+    const connect = await request(app()).post('/api/oauth/stackadapt/connect').set('x-test-user', 'member-a').send({ api_token: TOKEN });
+    expect(connect.status).toBe(200);
+  });
+
+  it('a plain member who did not connect it gets 403 and the connection stays, even when the lookup is ambiguous', async () => {
+    rows.push({ userId: 'connector-2', account_id: 'stackadapt-connector-2' });
     const res = await disconnect('member-a');
     expect(res.status).toBe(403);
     expect(mockDeleteAccountById).not.toHaveBeenCalled();
-    expect(connection).not.toBeNull();
+    expect(rows).toHaveLength(2);
   });
 
-  it("an owner of a different org cannot touch it", async () => {
+  it('an owner of a different org has nothing to remove and cannot touch it', async () => {
     const res = await disconnect('owner-b');
-    expect(res.status).toBe(200); // nothing of theirs to remove
-    expect(mockDeleteAccountById).toHaveBeenCalledWith('owner-b', 'stackadapt', 'stackadapt-owner-b');
-    expect(mockDeleteAccountById).not.toHaveBeenCalledWith('connector', expect.anything(), expect.anything());
-    expect(connection).toEqual({ ownerUserId: 'connector', accountId: 'stackadapt-connector' });
-  });
-
-  it('an owner of a different org gets 403 even if the connection were resolved to them', async () => {
-    mockResolve.mockResolvedValue({ ok: true, token: TOKEN, ownerUserId: 'connector', accountId: 'stackadapt-connector' });
-    const res = await disconnect('owner-b');
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(404);
     expect(mockDeleteAccountById).not.toHaveBeenCalled();
-    expect(connection).not.toBeNull();
+    expect(rows).toEqual([{ userId: 'connector', account_id: 'stackadapt-connector' }]);
   });
 });

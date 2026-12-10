@@ -1,7 +1,7 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateToken } from '../middleware/auth';
-import { createAccount, deleteAccountById, StackAdaptConfig } from '../services/connectedAccountsDb';
+import { createAccount, deleteAccountById, getAccountsByUserId, StackAdaptConfig } from '../services/connectedAccountsDb';
 import { scrubStackAdaptSecrets, StackAdaptError } from '../services/stackadapt/stackadaptGraphqlClient';
 import { runStackAdaptAction } from '../services/stackadapt/stackadaptReporting';
 import {
@@ -21,7 +21,8 @@ import { NON_EXPIRING_TOKEN_TIMESTAMP } from '../utils/tokenUtils';
  *   POST   /api/oauth/stackadapt/connect     { api_token } -> validates by listing advertisers, stores it encrypted; with an
  *                                             org, shared with that org and bound to it (409 if a teammate already connected)
  *   POST   /api/oauth/stackadapt/validate    -> re-checks the org's saved token by listing advertisers
- *   DELETE /api/oauth/stackadapt/disconnect  -> removes the org's connection: its connector, or an org owner/admin
+ *   DELETE /api/oauth/stackadapt/disconnect  -> removes the caller's own connection; with none, an org owner/admin removes
+ *                                             every teammate connection in the org (403 anyone else, 404 nothing to remove)
  * The token is never returned or logged. Reporting itself is the read-only `call_stackadapt_reporting_api` tool.
  */
 const router = express.Router();
@@ -131,24 +132,26 @@ router.post('/validate', authenticateToken, outboundLimiter, async (req: any, re
 router.delete('/disconnect', authenticateToken, async (req: any, res) => {
   const userId = req.user.userId;
   try {
-    const resolved = await resolveStackAdapt(userId);
-    if (resolved.ok && resolved.ownerUserId !== userId) {
-      // Offboarding: an org owner or admin may remove a teammate's org-shared connection. Consistent reads so a
-      // just-demoted admin or a connector who just left the org is not judged on a stale row.
-      const [caller, connector] = await Promise.all([
-        userDb.getUserByIdConsistent(userId),
-        userDb.getUserByIdConsistent(resolved.ownerUserId),
-      ]);
-      const org = caller?.orgId ? await orgDb.getOrgById(caller.orgId, undefined, true) : null;
-      const mayManage = !!caller && !!org && connector?.orgId === org.orgId
-        && canInOrg({ userId, orgId: caller.orgId, orgRole: caller.orgRole }, org, 'org:accounts:manage');
-      if (!mayManage) {
-        return res.status(403).json({ error: 'This StackAdapt connection was added by a teammate; only they or an org owner or admin can disconnect it.' });
-      }
-      await deleteAccountById(resolved.ownerUserId, STACKADAPT_PLATFORM, resolved.accountId);
+    const own = (await getAccountsByUserId(userId)).find((a) => a.platform === STACKADAPT_PLATFORM);
+    if (own) {
+      await deleteAccountById(userId, STACKADAPT_PLATFORM, own.account_id);
       return res.json({ success: true });
     }
-    await deleteAccountById(userId, STACKADAPT_PLATFORM, stackAdaptAccountId(userId));
+    // Offboarding: an org owner or admin removes every teammate connection in the org — exactly the ones connect
+    // refuses on — whether or not the lookup could use them (ambiguous, unreadable). Consistent reads (here and in
+    // teammateStackAdaptConnections) so a just-demoted admin or a connector who just left is not judged on a stale row.
+    const teammates = await teammateStackAdaptConnections(userId);
+    const caller = await userDb.getUserByIdConsistent(userId);
+    const org = caller?.orgId ? await orgDb.getOrgById(caller.orgId, undefined, true) : null;
+    const mayManage = !!caller && !!org
+      && canInOrg({ userId, orgId: caller.orgId, orgRole: caller.orgRole }, org, 'org:accounts:manage');
+    if (teammates.length === 0) return res.status(404).json({ error: 'StackAdapt is not connected.' });
+    if (!mayManage) {
+      return res.status(403).json({ error: 'This StackAdapt connection was added by a teammate; only they or an org owner or admin can disconnect it.' });
+    }
+    for (const account of teammates) {
+      await deleteAccountById(account.userId, STACKADAPT_PLATFORM, account.account_id);
+    }
     return res.json({ success: true });
   } catch (error) {
     console.error('[StackAdapt] failed to disconnect:', error instanceof Error ? error.message : String(error));
