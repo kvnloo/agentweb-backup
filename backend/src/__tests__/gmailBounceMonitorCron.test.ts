@@ -4,7 +4,7 @@
  * address are ignored.
  */
 jest.mock('../services/db', () => ({
-  userDb: { getAllUsers: jest.fn() },
+  userDb: { getAllUsers: jest.fn(), getUsersByEmailDomain: jest.fn() },
   crmDb: { getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
 }));
 jest.mock('../services/connectedAccountsDb', () => ({ updateAccountConfig: jest.fn() }));
@@ -98,6 +98,25 @@ describe('runGmailBounceMonitor', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (gmailService.hasMessages as jest.Mock).mockResolvedValue(true);
+    (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+  });
+
+  it('flags the bounced lead in a teammate list on the same tenant domain (Opslane 2882 P1)', async () => {
+    (userDb.getAllUsers as jest.Mock).mockResolvedValue([user('2026-11-01T00:00:00.000Z')]);
+    (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([{ userId: 'u1' }, { userId: 'u2' }]);
+    (gmailService.listRawMessages as jest.Mock).mockResolvedValue([
+      { id: 'mt', receivedAt: '2026-11-02T00:00:00.000Z', raw: hardDsn('gone@example.com') },
+    ]);
+    (crmDb.getLeadListsByUserId as jest.Mock).mockImplementation(async (id: string) =>
+      id === 'u2' ? [{ listId: 'LB' }] : [],
+    );
+    (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) =>
+      listId === 'LB' ? { leadId: 'leadB' } : null,
+    );
+    const s = await runGmailBounceMonitor();
+    expect(userDb.getUsersByEmailDomain).toHaveBeenCalledWith('nuerraa.com');
+    expect(crmDb.updateLead).toHaveBeenCalledWith('LB', 'leadB', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }));
+    expect(s.leadsFlagged).toBe(1);
   });
   const user = (cursor?: string) => ({
     userId: 'u1',

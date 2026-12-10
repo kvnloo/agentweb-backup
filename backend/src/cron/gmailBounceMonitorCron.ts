@@ -219,10 +219,34 @@ async function hasOutboundCorrelation(
   return gmailService.hasMessages(userId, accountId, `in:sent to:${recipient}`);
 }
 
-async function flagLeadIfMatched(userId: string, candidateEmail: string, status: string): Promise<number> {
-  const lists = await crmDb.getLeadListsByUserId(userId);
+/**
+ * Mark the bounced address do-not-contact in every list the tenant owns — the mailbox
+ * owner's lists plus every teammate on the same tenant email domain (mirrors the Resend
+ * bounce path in routes/webhooks.ts). Without a tenant domain only the owner's lists apply.
+ */
+async function flagLeadIfMatched(
+  userId: string,
+  emailDomain: string,
+  candidateEmail: string,
+  status: string,
+): Promise<number> {
+  const userIds = new Set<string>([userId]);
+  if (emailDomain) {
+    try {
+      for (const teammate of (await userDb.getUsersByEmailDomain(emailDomain)) || []) {
+        if (teammate?.userId) userIds.add(teammate.userId);
+      }
+    } catch (error) {
+      console.error(`${TAG} Failed to resolve tenant users for ${emailDomain}; flagging owner lists only:`, error);
+    }
+  }
+  const lists: any[] = [];
+  for (const id of userIds) lists.push(...((await crmDb.getLeadListsByUserId(id)) || []));
+  const seen = new Set<string>();
   let flagged = 0;
-  for (const list of lists || []) {
+  for (const list of lists) {
+    if (!list?.listId || seen.has(list.listId)) continue;
+    seen.add(list.listId);
     const lead = await crmDb.getLeadByEmail(list.listId, candidateEmail);
     if (lead && !isDoNotContact(lead)) {
       const now = new Date().toISOString();
@@ -345,7 +369,7 @@ export async function runGmailBounceMonitor(): Promise<GmailBounceMonitorSummary
               continue;
             }
             summary.hardBouncesFound++;
-            summary.leadsFlagged += await flagLeadIfMatched(user.userId, bounce.recipient, bounce.status);
+            summary.leadsFlagged += await flagLeadIfMatched(user.userId, emailDomain, bounce.recipient, bounce.status);
             if (emailDomain && (await recordBounceEvent(emailDomain, senderEmail, message.id, receivedAt, bounce))) {
               summary.eventsRecorded++;
             }
