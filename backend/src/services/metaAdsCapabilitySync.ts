@@ -305,7 +305,13 @@ export const syncMetaAdsCapability = async (
       // month apart would combine into a "confirmation" that never happened.
       const hasSuspicion = !!config.ads_scope_denied_seen_at;
       const wasRefusing = recordedState === 'missing';
-      if (!wasRefusing && !hasSuspicion) return { outcome: 'unchanged' };
+      // ENG-3247: a connect-time permissions-probe failure is recorded as
+      // meta_oauth_health_error, which describeMetaAdsCapability reads as
+      // "Reconnect required". It only ever meant "we could not check"; a
+      // successful ad-account read with this same token is the check
+      // succeeding, so it settles that error the way it settles a refusal.
+      const hadHealthError = !!config.meta_oauth_health_error;
+      if (!wasRefusing && !hasSuspicion && !hadHealthError) return { outcome: 'unchanged' };
 
       // Retract the refusal.
       //
@@ -323,6 +329,7 @@ export const syncMetaAdsCapability = async (
       // what we know: the read works; what was granted, we would have to re-ask.
       const unset = ['ads_scope_denied_seen_at'];
       if (wasRefusing) unset.push('ads_scope_revoked_at', 'granted_scopes', 'ads_scope_tier');
+      if (hadHealthError) unset.push('meta_oauth_health_error');
 
       // Function form (Greptile P1): a CAS retry must decide what to unset from
       // THIS attempt's fresh read, not the read from before the conflict — a
@@ -347,6 +354,11 @@ export const syncMetaAdsCapability = async (
         if (getMetaAdsScopeState(freshConfig) === 'missing') {
           freshUnset.push('ads_scope_revoked_at', 'granted_scopes', 'ads_scope_tier');
         }
+        // Only clear the health error if it was set against THIS token: a
+        // reconnect that landed meanwhile owns its own connect-time verdict.
+        if (freshConfig.meta_oauth_health_error && freshConfig.access_token === config.access_token) {
+          freshUnset.push('meta_oauth_health_error');
+        }
         return { updates: { ads_capability_probed_at: probedAt }, unset: freshUnset };
       });
       for (const key of unset) delete config[key];
@@ -354,6 +366,12 @@ export const syncMetaAdsCapability = async (
       // A cleared suspicion is not a recovery: nothing user-visible was ever
       // wrong. Counting it as one would make a transient blip read in monitoring
       // as a customer outage that resolved.
+      if (!wasRefusing && hadHealthError) {
+        console.log(
+          `[MetaAdsCapabilitySync] Ads access confirmed for user ${userId} account ${account.account_id} — cleared a stale connect-time permissions-check error`
+        );
+        return { outcome: 'recovered' };
+      }
       if (!wasRefusing) {
         console.log(
           `[MetaAdsCapabilitySync] Ads access confirmed for user ${userId} account ${account.account_id} — cleared an unconfirmed refusal`
