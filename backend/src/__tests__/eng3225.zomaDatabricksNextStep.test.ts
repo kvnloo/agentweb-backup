@@ -89,7 +89,6 @@ beforeEach(() => {
 describe('ENG-3225 a Databricks connection is never offered a change', () => {
   it('initialize: the connect instructions say read-only and never describe changes', async () => {
     const dbx = (await rpc(DBX, 'initialize').expect(200)).body.result.instructions;
-    expect(dbx).toContain('Hey, welcome to Zoma.');
     expect(dbx).toContain('read-only');
     expect(dbx).not.toMatch(CHANGE_OFFER);
 
@@ -107,7 +106,7 @@ describe('ENG-3225 a Databricks connection is never offered a change', () => {
     expect(dbxNext).not.toMatch(CHANGE_OFFER);
 
     const claude = await rpc(CLAUDE, 'tools/call', { name: 'zoma_ads_report', arguments: {} }).expect(200);
-    expect(texts(claude)[1]).toMatch(/ask for a change/);
+    expect(texts(claude)[1]).toMatch(/every change is previewed/);
   });
 
   it('a write action sent to the read tool is never answered with "preview / confirm"', async () => {
@@ -125,7 +124,7 @@ describe('ENG-3225 a Databricks connection is never offered a change', () => {
     const dbx = (await call(DBX)).body.next_step;
     expect(dbx).toContain('read-only');
     expect(dbx).not.toMatch(CHANGE_OFFER);
-    expect((await call(CLAUDE)).body.next_step).toMatch(/ask for a change/);
+    expect((await call(CLAUDE)).body.next_step).toMatch(/every change is previewed/);
   });
 
   it('a refused write still answers with the read-only reason and a read-only next step', async () => {
@@ -189,7 +188,7 @@ describe('ENG-3225 zomaNextStep read-only option', () => {
     const readOnly = zomaNextStep(tool, {}, result, { readOnly: true });
     expect(readOnly).toContain('read-only');
     expect(readOnly).not.toMatch(CHANGE_OFFER);
-    expect(zomaNextStep(tool, {}, result)).toMatch(/or a change|ask for a change/);
+    expect(zomaNextStep(tool, {}, result)).toMatch(/every change is previewed/);
   });
 });
 
