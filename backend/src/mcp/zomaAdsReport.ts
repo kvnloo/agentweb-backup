@@ -99,7 +99,19 @@ const defaultDeps = (): ZomaAdsReportDeps => ({
 });
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const validDate = (v: string) => DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+export const validDate = (v: string) => DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+
+/** ENG-3336: a supplied argument must already be a string; String() would turn ['last_7d'] into a valid value. */
+export function optionalString(a: Record<string, unknown>, key: string): string | undefined {
+  const v = a[key];
+  if (v !== undefined && typeof v !== 'string') throw new MetaToolkitRefusal(`${key} must be a string.`);
+  return v;
+}
+
+/** ENG-3336: the account id is interpolated into the Graph path, so it must be the bare numeric id. */
+function assertAccountId(accountId: string): void {
+  if (!/^\d{1,32}$/.test(accountId)) throw new MetaToolkitRefusal('The selected Meta ad account id is not valid.');
+}
 
 interface ParsedArgs {
   range: { preset: string } | { since: string; until: string };
@@ -110,8 +122,8 @@ interface ParsedArgs {
 
 export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   const a = args && typeof args === 'object' ? args : {};
-  const since = a.since === undefined ? undefined : String(a.since);
-  const until = a.until === undefined ? undefined : String(a.until);
+  const since = optionalString(a, 'since');
+  const until = optionalString(a, 'until');
   let range: ParsedArgs['range'];
   if (since !== undefined || until !== undefined) {
     if (!since || !until || !validDate(since) || !validDate(until)) {
@@ -120,13 +132,13 @@ export function parseZomaAdsReportArgs(args: any): ParsedArgs {
     if (since > until) throw new MetaToolkitRefusal('since must be on or before until.');
     range = { since, until };
   } else {
-    const preset = a.date_preset === undefined ? 'last_7d' : String(a.date_preset);
+    const preset = optionalString(a, 'date_preset') ?? 'last_7d';
     if (!(ZOMA_REPORT_DATE_PRESETS as readonly string[]).includes(preset)) {
       throw new MetaToolkitRefusal(`date_preset must be one of: ${ZOMA_REPORT_DATE_PRESETS.join(', ')}.`);
     }
     range = { preset };
   }
-  const level = a.level === undefined ? 'campaign' : String(a.level);
+  const level = optionalString(a, 'level') ?? 'campaign';
   if (!(LEVELS as readonly string[]).includes(level)) throw new MetaToolkitRefusal('level must be campaign or account.');
   let campaignIds: string[] = [];
   if (a.campaign_ids !== undefined) {
@@ -216,6 +228,7 @@ export async function runZomaAdsReport(
   options: { kpi?: ConversionKpi } = {},
 ): Promise<ZomaAdsReport> {
   const parsed = parseZomaAdsReportArgs(args);
+  assertAccountId(accountId);
   const token = (account.config as any)?.access_token;
   if (typeof token !== 'string' || !token) {
     throw new MetaToolkitRefusal('This Meta connection has no usable access token, so no report was read. Reconnect Meta with a fresh Zoma connect link (call zoma_status).');
@@ -319,6 +332,7 @@ export async function runZomaAdsDaily(
   if (!validDate(range.since) || !validDate(range.until) || range.since > range.until) {
     throw new MetaToolkitRefusal('since and until must be dates in YYYY-MM-DD form, with since on or before until.');
   }
+  assertAccountId(accountId);
   const days = (Date.parse(`${range.until}T00:00:00Z`) - Date.parse(`${range.since}T00:00:00Z`)) / 86_400_000 + 1;
   if (days > MAX_DAILY_SPAN_DAYS) throw new MetaToolkitRefusal(`A daily report covers at most ${MAX_DAILY_SPAN_DAYS} days.`);
   const token = (account.config as any)?.access_token;
