@@ -612,7 +612,7 @@
   {
     "name": "call_stackadapt_reporting_api",
     "listed": false,
-    "description": "Read-only reporting from the organization's connected StackAdapt account. Nothing in StackAdapt is changed. Actions: list_advertisers; list_campaigns (optionally for one advertiser_id); campaign_stats, line_item_stats and creative_stats for a start_date..end_date range (YYYY-MM-DD), optionally narrowed by advertiser_id or campaign_ids. Stats return spend, impressions, clicks, ctr (a fraction), conversions and cpa per row plus totals. Lists page with first and the returned next_cursor (pass it as after).",
+    "description": "Read-only reporting from the organization's connected StackAdapt account. Nothing in StackAdapt is changed. Actions: list_advertisers; list_campaigns (optionally for one advertiser_id); campaign_stats, line_item_stats and creative_stats for a start_date..end_date range (YYYY-MM-DD), optionally narrowed by advertiser_id or campaign_ids. Stats return spend, impressions, clicks, ctr (a fraction), conversions and cpa per row plus totals; truncated: true means only the first rows were read, so narrow the range or filters. Lists page with first and the returned next_cursor (pass it as after).",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -13,7 +13,7 @@
  *   - delivery:      roots `campaignDelivery`, `lineItemDelivery`, `adDelivery`, each taking
  *                    `date: { from, to }` (YYYY-MM-DD), `filterBy: { advertiserIds, campaignIds }`,
  *                    `granularity: TOTAL`, `dataType: TABLE`, and answering
- *                    `... on <X>DeliveryOutcome { records { nodes { ... } } }`
+ *                    `... on <X>DeliveryOutcome { records(first, after) { nodes { ... } pageInfo } }`
  *   - record keys:   `campaign { id name }`, `lineItem { id name }`, `ad { id name }`
  *   - metrics:       `metrics { cost impressions clicks ctr conversions cpa }`
  * Every name lives in this file only, so a correction after introspection is local. Normalization below accepts
@@ -29,6 +29,10 @@ const DEFAULT_PAGE = 50;
 const MAX_PAGE = 100;
 const MAX_IDS = 50;
 const MAX_RANGE_DAYS = 366;
+// Stats records are read in pages of STATS_PAGE, at most MAX_STATS_PAGES pages per call; past that the answer says
+// truncated: true (rows and totals then cover only what was read).
+const STATS_PAGE = 100;
+export const MAX_STATS_PAGES = 10;
 
 const PAGE_INFO = 'pageInfo { hasNextPage endCursor }';
 const METRICS = 'metrics { cost impressions clicks ctr conversions cpa }';
@@ -45,9 +49,9 @@ export const CAMPAIGNS_QUERY = `query StackAdaptCampaigns($first: Int, $after: S
 }`;
 
 function deliveryQuery(root: string, outcome: string, entity: string): string {
-  return `query StackAdapt_${root}($from: Date!, $to: Date!, $advertiserIds: [ID!], $campaignIds: [ID!]) {
+  return `query StackAdapt_${root}($from: Date!, $to: Date!, $advertiserIds: [ID!], $campaignIds: [ID!], $first: Int, $after: String) {
   ${root}(date: { from: $from, to: $to }, filterBy: { advertiserIds: $advertiserIds, campaignIds: $campaignIds }, granularity: TOTAL, dataType: TABLE) {
-    ... on ${outcome} { records { nodes { ${entity} { id name } ${METRICS} } } }
+    ... on ${outcome} { records(first: $first, after: $after) { nodes { ${entity} { id name } ${METRICS} } ${PAGE_INFO} } }
   }
 }`;
 }
@@ -199,8 +203,18 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
   const { from, to } = dateRange(args);
   const campaignIds = idsArg(args.campaign_ids) ?? null;
   const advertiserIds = args.advertiser_id === undefined || args.advertiser_id === null ? null : [idArg(args.advertiser_id, 'advertiser_id')];
-  const data = await stackAdaptQuery(token, spec.query, { from, to, advertiserIds, campaignIds }, opts);
-  const rows = nodesOf(data?.[spec.root]?.records).map((r) => {
+  const records: any[] = [];
+  let after: string | null = null;
+  let truncated = false;
+  for (let page = 0; ; page++) {
+    if (page === MAX_STATS_PAGES) { truncated = true; break; }
+    const data: any = await stackAdaptQuery(token, spec.query, { from, to, advertiserIds, campaignIds, first: STATS_PAGE, after }, opts);
+    const conn = data?.[spec.root]?.records;
+    records.push(...nodesOf(conn));
+    after = nextCursor(conn);
+    if (!after) break;
+  }
+  const rows = records.map((r) => {
     const entity = r?.[spec.entity] ?? {};
     return { id: entity?.id != null ? String(entity.id) : null, name: entity?.name ?? null, ...normalizeMetrics(r?.metrics) };
   });
@@ -210,6 +224,12 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
     metric_notes: 'spend is in the account currency; ctr is a fraction (0.01 = 1%); cpa = spend / conversions, null when there are no conversions.',
     rows,
     totals: totals(rows),
+    ...(truncated
+      ? {
+        truncated: true,
+        truncation_note: `Only the first ${MAX_STATS_PAGES * STATS_PAGE} ${spec.label} were read; rows and totals cover those only. Narrow the range or filter by advertiser_id or campaign_ids for complete numbers.`,
+      }
+      : {}),
     ...(rows.length === 0 ? { note: `No delivery for these ${spec.label} between ${from} and ${to}.` } : {}),
   };
 }
