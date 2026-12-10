@@ -19,6 +19,8 @@
  *   POST /api/zoma/token/revoke       Authorization: Bearer zoma_... -> revoked (idempotent)
  *   GET  /api/zoma/billing/checkout/:id  ENG-3131 pay link: records checkout_started, then -> Stripe Checkout
  *   GET  /api/zoma/billing/done       Stripe Checkout return for the $1 trial -> plain result page
+ *   GET  /api/zoma/plan/start         "Start your plan" on zomamcp.com -> Zoma sign-in (mcp/zomaPlanStart.ts)
+ *   GET  /api/zoma/plan/callback      sign-in result -> the same Stripe Checkout, or a page saying no plan is needed
  *
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
@@ -47,6 +49,15 @@ import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInA
 import { logZomaSetup } from '../mcp/zomaSetupLog';
 import { linkedInAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling';
+import {
+  beginZomaPlanStart,
+  completeZomaPlanStart,
+  defaultZomaPlanStartDeps,
+  readZomaPlanCookie,
+  ZOMA_PLAN_STATE_TTL_SEC,
+  zomaPlanCookie,
+  type ZomaPlanStartDeps,
+} from '../mcp/zomaPlanStart';
 import { recordWeeklyReportOptOut, verifyUnsubscribeToken } from '../mcp/zomaWeeklyReport';
 import { MEASUREMENT_UNSUBSCRIBE_CONTEXT, stopAllReportSchedules } from '../mcp/zomaReportSchedule';
 
@@ -187,6 +198,7 @@ export function createZomaRouter(
   googleDeps: ZomaGoogleDeps = defaultZomaGoogleDeps,
   billingDeps?: Parameters<typeof openZomaCheckout>[1],
   linkedInDeps: ZomaLinkedInAdsDeps = defaultZomaLinkedInAdsDeps,
+  planDeps: ZomaPlanStartDeps = defaultZomaPlanStartDeps,
 ): Router {
   const router = Router();
 
@@ -335,6 +347,37 @@ export function createZomaRouter(
     // Funnel only (ENG-3131 R5): a failed write must never change what the user sees.
     await recordZomaCheckoutCanceled(req.query, billingDeps).catch((e) => console.error('[zoma-billing] cancel record failed:', e));
     return page(res, 200, 'Zoma plan', '<p>Checkout was canceled and nothing was charged. Reads and drafts still work. Ask your agent for the link again whenever you want to go live.</p>');
+  });
+
+  // Start a plan from the website (ChatGPT callers get no checkout link in the chat).
+  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (_req: Request, res: Response) => {
+    try {
+      const { redirect, state } = await beginZomaPlanStart(planDeps);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', zomaPlanCookie(state, ZOMA_PLAN_STATE_TTL_SEC, planDeps));
+      return res.redirect(302, redirect);
+    } catch (error) {
+      return failPage(res, 'plan_start', error);
+    }
+  });
+
+  router.get('/plan/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const q = req.query;
+      const result = await completeZomaPlanStart(
+        { code: q.code, state: q.state, error: q.error, cookieState: readZomaPlanCookie(req.headers.cookie) },
+        planDeps,
+      );
+      // One use per sign-in: the state cookie is cleared whatever the outcome.
+      res.setHeader('Set-Cookie', zomaPlanCookie('', 0, planDeps));
+      if (result.kind === 'redirect') {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.redirect(302, result.url);
+      }
+      return page(res, result.status, result.title, `<p>${linkifyHttps(result.text)}</p>`);
+    } catch (error) {
+      return failPage(res, 'plan_callback', error);
+    }
   });
 
   // ENG-3133: opt out of the weekly Zoma email. GET only shows a confirm button (a mail scanner that
