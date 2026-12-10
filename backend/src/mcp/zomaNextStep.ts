@@ -55,6 +55,12 @@ const META_FIX_READ_NEXT =
   "Meta rejected a value in this request; the setup is not the problem. Read Meta's error_user_title / error_user_msg and the code / subcode in the error above, " +
   'correct the field they name (ads_get_errors explains a code), then retry the corrected read. Do not retry it unchanged.';
 
+/** ENG-3246: asset-tier Meta refusal (metaAdsScope.ts META_ADS_ASSET_ACCESS_MESSAGE). */
+const META_ASSET_ACCESS_REFUSAL = /ad account itself has not granted this person access/i;
+const META_ASSET_ACCESS_NEXT =
+  'Tell the user whoever manages this ad account in Meta Business Settings must add them with Ads permissions. ' +
+  'Do not suggest reconnecting and do not call zoma_status for a reconnect link: reconnecting cannot fix this. Retry once they confirm access was added.';
+
 /** ENG-3226: next step after a refusal for a tool that is not available in Zoma yet. */
 const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
@@ -90,6 +96,9 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  // ENG-3246: the ad account was never shared with this person. Reconnecting cannot fix it, and zoma_status
+  // would only offer a reconnect link, so name the human who can.
+  if (META_ASSET_ACCESS_REFUSAL.test(message)) return META_ASSET_ACCESS_NEXT;
   // A catalog tool on a connection that did not grant the catalog permissions (zomaCatalogAccess.ts): the fix is
   // the reconnect link in the message, not zoma_status or Meta Business settings.
   if (isMetaCatalogReconnectRefusal(message)) {

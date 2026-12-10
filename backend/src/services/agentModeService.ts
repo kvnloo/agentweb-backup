@@ -12101,7 +12101,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
 
     const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({ accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined });
+    throw buildMetaAdsScopeError({
+      accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined,
+      tier: selected?.config?.ads_scope_tier,
+    });
   }
 
   /**
