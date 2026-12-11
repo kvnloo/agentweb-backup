@@ -554,7 +554,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   const trackingLines = !tracking ? [] : 'waived' in tracking
     ? [
       'TRACKING CHECK WILL BE WAIVED: the Meta tracking pre-flight blocks this launch. Approving this preview launches it ' +
-        'anyway without that check, so Meta may not be able to measure conversions from it. Why the check blocks it:',
+        'anyway without that check, so Meta may not be able to measure conversions from it. Approving it is the ' +
+        'tracking-check override the reason below may mention; nothing else is needed. Why the check blocks it:',
       tracking.reason,
     ]
     : tracking.notes;
