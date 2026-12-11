@@ -67,3 +67,5 @@ Out-of-office live result (Gmail vacation auto-reply, exact replying address, 20
 13. Is the webhook's `_id` equal to the `_id` of the same activity in `GET /activities` (the processed-event memory and the dedupe rest on it), and what format is the activity's date (we read an ISO string, or epoch seconds or milliseconds on inbox messages; the webhook path reads `createdAt` as a string)?
 
 **Not done in this MVP (follow-ups):** no push-runs table; no withdrawal sweep pushing CRM opt-outs to Lemlist; no release-from-Lemlist tool; the portal card ships in the customer-portal PR.
+
+- Production settings: Elastic Beanstalk's environment is full, so `LEMLIST_INTEGRATION_ENABLED`, `LEMLIST_PUSH_ENABLED` and `LEMLIST_MARKER_SECRET` are read from the Secrets Manager secret `prod/AgentWeb/Lemlist` (a JSON object), falling back to the environment. The secret wins; it is re-read every 5 minutes.
