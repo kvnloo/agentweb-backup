@@ -192,6 +192,7 @@ import { skillService, Skill } from './skillService';
 import { resolveUserSkillAccess } from './userSkillAccessService';
 import { renderHtmlToPdf } from './pdfRenderService';
 import { getAllowedSkills, getPublicAllowedSkills, resolveSkillsToToolNames, filterFunctionCalls } from './subscriptionService';
+import { LEMLIST_EMMA_TOOL_NAMES, isLemlistEmmaTool, lemlistEnabled } from './lemlistFlags';
 import type { LLMUsageData, LLMUsageContext } from '../utils/llmService';
 import { meterUserUsage } from './usageRecorderService';
 import { meterUsageFromResponse } from '../utils/llmClients';
@@ -7034,6 +7035,16 @@ export class AgentModeService {
     'cancel_smartlead_push',
     'release_leads_from_smartlead',
 
+    // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED): the user's own Lemlist account; starting a push and changing a campaign are approval-card gated
+    'list_lemlist_campaigns',
+    'get_lemlist_campaign_sequence',
+    'list_lemlist_senders',
+    'get_lemlist_campaign_stats',
+    'get_lemlist_campaign_reply_settings',
+    'update_lemlist_campaign_reply_settings',
+    'preview_lemlist_push',
+    'start_lemlist_push',
+
     // Scheduled Chat Management
     'list_scheduled_chats',
     'manage_scheduled_chat',
@@ -8166,6 +8177,10 @@ export class AgentModeService {
 
     addCompanionTools(allowedToolNames);
 
+    // The Lemlist tools are foundation tools, but the model is offered them only while the integration is switched on (read on every turn, so a
+    // flag flip takes effect on the next one). Dropped last so that no skill, catch-all or companion list can bring them back.
+    if (!lemlistEnabled()) LEMLIST_EMMA_TOOL_NAMES.forEach(name => allowedToolNames.delete(name));
+
     let installedSkillContextMsg = '';
     const skillLines: string[] = [];
     if (associatedSkills.length) {
@@ -8291,8 +8306,10 @@ export class AgentModeService {
         ? allInternalTools.filter(tool => precomputedAllowedSkillToolNames.has(tool.name))
         : allInternalTools;
 
-      // 3. Map back to wire-format definitions for the LLM
-      const definitions = contextAwareTools.map(t => t.definition);
+      // 3. Map back to wire-format definitions for the LLM. Lemlist's tools are offered only while the integration is on (see buildSkillContext);
+      // this is the last gate before the model, so it also covers sessions with no skill filter and subscriptions that allow every tool.
+      const lemlistOn = lemlistEnabled();
+      const definitions = contextAwareTools.filter(t => lemlistOn || !isLemlistEmmaTool(t.name)).map(t => t.definition);
 
       // 4. Apply Subscription Filtering
       // Resolve skill IDs to tool names for the subscription filter step.

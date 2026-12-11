@@ -865,6 +865,30 @@ createTestAccount().then(async () => {
         console.error('[SmartleadPush] Failed to initialize the resumer:', error);
       }
 
+      // Lemlist: the hourly event poll behind the Lemlist webhooks (replies, bounces, unsubscribes; a real reply also stops the lead in the
+      // customer's other Lemlist campaigns). A no-op unless LEMLIST_INTEGRATION_ENABLED=true; NOT behind the push kill switch.
+      try {
+        const { pollLemlistEvents } = await import('./services/lemlistRuntime');
+        const { lemlistMarkerSecretWarning } = await import('./services/lemlistMarkers');
+        const markerWarning = lemlistMarkerSecretWarning();
+        if (markerWarning) console.error(markerWarning);
+        setTimeout(() => {
+          let polling = false; // never overlap two passes
+          const poll = () => {
+            if (!isCronEnabled() || polling) return;
+            polling = true;
+            cronJobRegistry.track('LemlistEventPoll', pollLemlistEvents())
+              .catch(e => console.error('[LemlistPoll] Poll error:', e))
+              .finally(() => { polling = false; });
+          };
+          poll();
+          setInterval(poll, 60 * 60 * 1000);
+        }, 25 * 60 * 1000);
+        console.log('[LemlistPoll] Event poll initialized — hourly, first pass in 25 minutes (active only when LEMLIST_INTEGRATION_ENABLED=true)');
+      } catch (error) {
+        console.error('[LemlistPoll] Failed to initialize:', error);
+      }
+
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
       // ZOMA_BILLING_ENABLED=true. The marker lives on the Stripe subscription (no new table).
       setTimeout(() => {

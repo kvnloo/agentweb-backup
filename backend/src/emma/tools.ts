@@ -4,6 +4,7 @@ import { MODIFY_WORK_PLAN_INPUT_SCHEMA, validateModifyWorkPlanArgs } from './imp
 import { agentModeService } from '../services/agentModeService';
 import { APPROVAL_KIND_RESERVED_PREFIX } from '../services/voice/hotLeadCallApprovalGate';
 import { SMARTLEAD_APPROVAL_KIND_PREFIX } from '../services/smartleadPushApprovalGate';
+import { LEMLIST_APPROVAL_KIND_PREFIX } from '../services/lemlistApprovalGate';
 import { getAccessToken as getClickUpAccessToken, createTaskInList as createClickUpTaskInList, getListCustomFields as getClickUpListCustomFields, updateTask as updateClickUpTask, ClickUpTaskError } from '../services/clickupService';
 import { emmaToolRegistry } from './registry';
 import { auditCampaigns } from '../services/adUtmAuditService';
@@ -136,6 +137,7 @@ import './hotLeadCallSetupTools';
 import './smartleadPushTools';
 // ENG-2491: StackAdapt read-only reporting (offered only when the org has a token)
 import './stackadaptTools';
+import './lemlistTools';
 
 // Register email lookup / find tool (provider-agnostic)
 import './emailLookupTool';
@@ -260,7 +262,7 @@ emmaToolRegistry.register({
 // only widens Emma's OWN judgment-based use of the card within Meta; it does
 // not add a new hard-enforced gate for other Meta entities — that requires its
 // own dedicated gate, built the same way ENG-400 was, per irreversible action.
-const RESERVED_QUESTION_KIND_PREFIXES = [APPROVAL_KIND_RESERVED_PREFIX, SMARTLEAD_APPROVAL_KIND_PREFIX];
+const RESERVED_QUESTION_KIND_PREFIXES = [APPROVAL_KIND_RESERVED_PREFIX, SMARTLEAD_APPROVAL_KIND_PREFIX, LEMLIST_APPROVAL_KIND_PREFIX];
 
 emmaToolRegistry.register({
   name: 'ask_user_question',

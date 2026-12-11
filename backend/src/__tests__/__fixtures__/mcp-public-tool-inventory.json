@@ -2779,6 +2779,87 @@
     }
   },
   {
+    "name": "get_lemlist_campaign_reply_settings",
+    "listed": false,
+    "description": "How one of the user's Lemlist campaigns handles replies (continue, pause or stop the contact), whether out-of-office detection is on, and whether the emails carry an unsubscribe link. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "get_lemlist_campaign_sequence",
+    "listed": false,
+    "description": "The steps of one of the user's Lemlist campaigns: type, delay, subject and the start of each message. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "get_lemlist_campaign_stats",
+    "listed": false,
+    "description": "How one of the user's Lemlist campaigns is doing since it was created, as Lemlist counts it (leads, sent, delivered, opened, clicked, replied, bounced, unsubscribed, interested, meetings). Read only; counts can lag a few minutes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "get_post_analytics",
     "listed": false,
     "description": "Engagement numbers (likes, comments, shares, impressions, clicks) for specific posts of one connected social account. account_id comes from list_connected_accounts; post_ids (1 to 5, no repeats; a LinkedIn urn, an Instagram media number or a YouTube video id) come from list_connected_account_posts. A post that could not be read comes back with an error text instead of numbers, or is left out (LinkedIn company-page posts the provider does not return are omitted). A personal LinkedIn post can cost five provider calls. The platform's quota is shared by every customer, so an answer is kept for 60 seconds and each caller has an allowance of 30 provider-call units a minute per account across the three social tools (posts 1, plus 5 per post with include_metrics; account metrics 4; post analytics 5 per post); a read can refresh and store the account owner's sign-in token and cache what it fetched. Any other argument is refused by name (userId, sessionId and llmModel are ignored by the server).",
@@ -3507,6 +3588,50 @@
     "gating": {
       "internalOnly": false,
       "requiresUserAccount": false
+    }
+  },
+  {
+    "name": "list_lemlist_campaigns",
+    "listed": false,
+    "description": "List the campaigns in the user's own connected Lemlist account, with their status and whether contacts can be added. Read only. Lemlist does the sending; AgentWeb never sends these emails.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "list_lemlist_senders",
+    "listed": false,
+    "description": "The email mailboxes the user's Lemlist team sends from (with Lemlist's health issues) and which team member sends which campaign. Give campaignId to see that campaign's sender pool. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
     }
   },
   {
@@ -5221,6 +5346,44 @@
       ]
     },
     "sideEffect": "write",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "preview_lemlist_push",
+    "listed": false,
+    "description": "Check what adding a CRM list's contacts to one of the user's Lemlist campaigns would do, without changing anything: how many can be added, why others are skipped, and the campaign's warnings. Read only. Adding the contacts is done by the account owner (in Emma's chat), not over MCP.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "listId": {
+          "type": "string",
+          "description": "The CRM list (from list_lead_lists)."
+        },
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        },
+        "includeUnverified": {
+          "type": "boolean"
+        },
+        "cohort": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "listId",
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
     "gating": {
       "internalOnly": false,
       "requiresUserAccount": true
