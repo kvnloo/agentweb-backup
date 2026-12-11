@@ -117,6 +117,12 @@ export function userHasProduct(user: { signupProduct?: unknown; products?: unkno
   return !!products && typeof products === 'object' && Object.prototype.hasOwnProperty.call(products, product);
 }
 
+/** Answers to "how did the assistant pick Zoma?"; anything else is dropped, never rejected. */
+export const SIGNUP_CHOICES = ['user_named', 'searched', 'memory', 'in_project', 'unsure'] as const;
+export function validateChoice(raw: unknown): string | undefined {
+  return typeof raw === 'string' && (SIGNUP_CHOICES as readonly string[]).includes(raw) ? raw : undefined;
+}
+
 export function validateRef(raw: unknown): string | undefined {
   return typeof raw === 'string' && REF_PATTERN.test(raw) ? raw : undefined;
 }
@@ -176,6 +182,8 @@ export interface SignupAttribution {
   path: SignupPath;
   client: string;
   ref?: string;
+  /** Attribution PDF 23-27: how the caller says the assistant chose Zoma (validateChoice). */
+  choice?: string;
   confidence: AttributionConfidence;
 }
 
@@ -225,6 +233,8 @@ export function createJourneyAttribution(deps: JourneyAttributionDeps): JourneyA
       if (confidence) fields.attributionConfidence = confidence;
       const ref = validateRef(attribution.ref);
       if (ref) fields.signupRef = ref;
+      const choice = validateChoice(attribution.choice);
+      if (choice) fields.signupChoice = choice;
       const names: Record<string, string> = { '#email': 'email' };
       const values: Record<string, string> = {};
       const sets = Object.entries(fields).map(([k, v]) => {
