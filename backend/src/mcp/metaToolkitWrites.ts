@@ -99,6 +99,12 @@ export interface MetaToolkitWriteDeps {
   /** ENG-2931: outcome per consumed preview token, replayed on a repeat confirm. */
   /** requestKey binds a recorded CREATE outcome to its exact request (see createRequestKey). */
   tokenOutcomes?: Map<string, { exp: number; outcome: any; requestKey?: string }>;
+  /**
+   * ENG-3358: the tracking pre-flight this write would hit, decided at preview time (no ledger
+   * row, nothing sent). Absent → the preview says nothing about tracking, and the dispatch runs
+   * the gate with no waiver, so a block still stops the launch.
+   */
+  trackingCheck?: (userId: string, dispatch: any) => Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }>;
   /** ENG-3267: shadow-only risk telemetry on PREVIEW. Never affects the response. */
   shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
 }
@@ -173,6 +179,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
+  trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages.
   connectLink: async (userId) =>
     (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
@@ -521,6 +528,37 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
   }
 
+  /*
+   * ENG-3358: run the launch's tracking check now, so the preview states its outcome. A blocked
+   * launch is previewed as WAIVED, with the reason; approving that preview is the waiver. It is
+   * bound into the fingerprint, so a confirm whose fresh check differs from what was previewed
+   * (a waiver that was not shown, or one that no longer applies) gets PREVIEW_MISMATCH. The
+   * waiver never comes from caller params: those flags stay forbidden above.
+   */
+  let tracking: { waived: true; reason: string } | { notes: string[] } | undefined;
+  const dispatchCall = preview.metaWriteDispatch;
+  // trackingCheck itself reports `gated: false` (no I/O) for a write that starts no delivery.
+  if (deps.trackingCheck) {
+    let check: Awaited<ReturnType<NonNullable<MetaToolkitWriteDeps['trackingCheck']>>>;
+    try {
+      check = await deps.trackingCheck(userId, dispatchCall);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (check.gated) {
+      tracking = check.proceed
+        ? { notes: check.notes ?? [] }
+        : { waived: true, reason: check.reason || 'The tracking pre-flight blocked this launch.' };
+    }
+  }
+  const trackingLines = !tracking ? [] : 'waived' in tracking
+    ? [
+      'TRACKING CHECK WILL BE WAIVED: the Meta tracking pre-flight blocks this launch. Approving this preview launches it ' +
+        'anyway without that check, so Meta may not be able to measure conversions from it. Why the check blocks it:',
+      tracking.reason,
+    ]
+    : tracking.notes;
+
   const fingerprint = previewFingerprint({
     userId, entity, action, accountId,
     campaign_id: args.campaign_id, ad_set_id: args.ad_set_id, ad_id: args.ad_id, params,
@@ -533,6 +571,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     // Bind the entity's configured state (not delivery state), so an approval does not apply
     // to an ad set someone else changed after the preview (targeting, status, bidding, …).
     ...(action === 'UPDATE' ? { priorState: priorStateForBinding(prior) } : {}),
+    // ENG-3358: a waiver is approved only if the previewed call carried it (the reason text can
+    // vary between fetches, so the fact of the waiver is bound, not its wording).
+    ...(tracking ? { tracking: 'waived' in tracking ? { waived: true } : { notes: tracking.notes } } : {}),
   });
   const now = deps.now();
   const secret = deps.secret();
@@ -544,6 +585,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
     params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
+    ...trackingLines,
     statusLine(action, params),
   ].filter(Boolean).join('\n');
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
@@ -584,7 +626,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     // Meta may have applied it, so it is UNCONFIRMED, never success and never "did not apply".
     let dispatched: { result: any; createdId?: string | null };
     try {
-      dispatched = await deps.dispatch(userId, preview.metaWriteDispatch);
+      // ENG-3358: the waiver token is minted only here — after the confirm matched a preview that
+      // stated the waiver — and the dispatcher re-verifies it against this exact write.
+      // metaLaunchGate is loaded lazily for the same reason agentModeService is (see ams above).
+      const waiverToken = tracking && 'waived' in tracking
+        ? (await import('../services/metaLaunchGate')).computeToolkitTrackingWaiverDigest(secret, dispatchCall)
+        : undefined;
+      dispatched = await deps.dispatch(userId, waiverToken ? { ...dispatchCall, tracking_waiver_token: waiverToken } : dispatchCall);
     } catch (error: unknown) {
       return {
         success: false,

@@ -676,3 +676,6 @@ function buildMessage(blocked: MetaUrlTrackingResult[], ownedPixels: Set<string>
     `Fix the tracking, or relaunch with an explicit tracking-check override if this destination is measured in a way this check cannot see (e.g. a client-side-only install).`
   );
 }
+
+/** ENG-3358: the launch gate rebuilds the block text for the destinations still blocked after its goal checks. */
+export const buildMetaPreflightMessage = buildMessage;

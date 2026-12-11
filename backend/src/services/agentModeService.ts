@@ -541,6 +541,7 @@ import {
   collectPendingCreativeIds,
   computeMetaWriteManifestDigest,
   computeTrackingOverrideDigest,
+  computeToolkitTrackingWaiverDigest,
   trackingOverrideTokenMatches,
 } from './metaLaunchGate';
 import { buildSandboxFetchHtml } from './sandboxTrackingPreflight';
@@ -16249,13 +16250,37 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
 
   public async dispatchToolkitConfirmedMetaWrite(
     userId: string,
-    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+    dispatchIn: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any; tracking_waiver_token?: string },
   ): Promise<{ result: MetaApiResult; createdId?: string }> {
+    // ENG-3358: a tracking waiver counts only when its HMAC matches this exact write. The toolkit
+    // mints it solely for a confirm whose preview stated the waiver; anything else runs the gate.
+    const { tracking_waiver_token: waiverToken, ...dispatch } = dispatchIn;
+    const waiverApproved = waiverToken !== undefined &&
+      trackingOverrideTokenMatches(waiverToken, computeToolkitTrackingWaiverDigest(getJwtSecret(), dispatch));
     const result = await this.dispatchAuthorizedMetaWrite(
       userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
-      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, waiverApproved, undefined,
     );
     return { result, createdId: AgentModeService.extractDispatchedObjectId(result) };
+  }
+
+  /**
+   * ENG-3358: the tracking gate a Meta Toolkit write would hit, run at PREVIEW time so the preview
+   * can state the outcome (notes, or that the check will be waived and why). Decides only: no
+   * ledger row, nothing sent to Meta. `gated: false` when the write starts no delivery.
+   */
+  public async toolkitMetaTrackingCheck(
+    userId: string,
+    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+  ): Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }> {
+    const gate = await this.runLaunchTrackingGate(
+      userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined, true,
+    );
+    if (!gate) return { gated: false, proceed: true, notes: [] };
+    return gate.proceed
+      ? { gated: true, proceed: true, notes: gate.notes ?? [] }
+      : { gated: true, proceed: false, reason: String(gate.blockResult?.error ?? 'The tracking pre-flight blocked this launch.'), notes: [] };
   }
 
   /** Read-only signals tools reuse the same account-bound credential resolver as other toolkit reads. */
@@ -16734,53 +16759,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       params = { ...params };
       delete (params as any).override_tracking_check;
     }
-    if (isMetaSpendStartingWrite(entity_type, action, params)) {
-      const gateCreds = await this.getMetaCredentials(userId, account_id);
-      // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
-      // the parent campaign to scope its tracking checks — and blocked such calls with
-      // "no campaign was identified" even though Meta carries campaign_id on the ad
-      // object. Resolve the parent instead of refusing a call whose campaign is one
-      // read away. A failed lookup falls through with the campaign still unset, so the
-      // gate blocks loudly exactly as before: failure to verify is never permission to
-      // proceed.
-      const gateCampaignId = await resolveMetaActivationCampaignId({
-        entityType: entity_type,
-        campaignId: campaign_id,
-        adId: ad_id,
-        adSetId: ad_set_id,
-        accessToken: gateCreds.accessToken,
-        accountId: gateCreds.accountId,
-        resolver: metaService,
-      });
-      // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
-      // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
-      // real fetcher); for a sandbox account, answers destination checks from its own frozen
-      // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
-      const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
-      const gate = await runMetaTrackingGate(
-        gateCreds,
-        gateCampaignId,
-        `${entity_type}_${action}`,
-        overrideTrackingCheck,
-        sessionId,
-        { fetchHtml: sandboxFetchHtml },
-        // Activating one ad is judged on that ad's own destination, not its siblings'.
-        entity_type === 'AD' ? ad_id : undefined,
-        /*
-         * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
-         * has to come from the request itself or it ships unchecked. Meta carries the
-         * destination on the creative, which is why several shapes are possible here.
-         */
-        collectPendingDestinations(entity_type, action, params),
-        /*
-         * And when the ad references an existing creative by id instead of inlining one —
-         * the documented path — the destination is on that creative, so the gate resolves
-         * it through Graph rather than checking nothing.
-         */
-        collectPendingCreativeIds(entity_type, action, params),
-      );
-      if (!gate.proceed) return gate.blockResult as MetaApiResult;
-    }
+    const gate = await this.runLaunchTrackingGate(
+      userId, entity_type, action, account_id, campaign_id, ad_set_id, ad_id, params, overrideTrackingCheck, sessionId, false,
+    );
+    if (gate && !gate.proceed) return gate.blockResult as MetaApiResult;
 
     // ENG-1635: wrapped in an IIFE (rather than each case returning directly, as
     // before) purely so an authorized write's outcome can be recorded right after
@@ -16847,7 +16829,88 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (isWrite && shapedResult && (shapedResult as any).success === false) {
       metaWriteRateShaper.releaseBudgetEdit(entity_type, shapedObjectId);
     }
+    // ENG-3358: what the goal-aware gate decided without blocking (e.g. only clicks measured).
+    if (gate?.notes?.length && shapedResult && typeof shapedResult === 'object') {
+      return { ...shapedResult, trackingNotes: gate.notes } as MetaApiResult;
+    }
     return shapedResult;
+  }
+
+  /**
+   * ENG-941/ENG-3358: the deterministic tracking pre-flight for one authorized write. Returns
+   * undefined when the write starts no delivery (nothing to check). `dryRun` (Meta Toolkit
+   * preview) decides without writing a ledger row. Shared by dispatch and the toolkit preview so
+   * both see the same verdict.
+   */
+  private async runLaunchTrackingGate(
+    userId: string,
+    entity_type: string,
+    action: string,
+    account_id: string,
+    campaign_id: string | undefined,
+    ad_set_id: string | undefined,
+    ad_id: string | undefined,
+    params: any,
+    overrideTrackingCheck: boolean,
+    sessionId: string | undefined,
+    dryRun: boolean,
+  ): Promise<{ proceed: boolean; blockResult?: any; notes?: string[] } | undefined> {
+    /*
+     * ENG-3358: an ad set changing its optimization goal while it delivers is gated against the
+     * NEW goal, like an activation (the gate skips the check when the ad set is not delivering).
+     * Same test as metaLaunchGate.isMetaOptimizationGoalChange, inlined because several suites mock
+     * that module with only the names they use.
+     */
+    const goalChange = entity_type === 'AD_SET' && action === 'UPDATE' &&
+      typeof params?.optimization_goal === 'string' && params.optimization_goal.trim() !== '';
+    if (!isMetaSpendStartingWrite(entity_type, action, params) && !goalChange) return undefined;
+    const gateCreds = await this.getMetaCredentials(userId, account_id);
+    // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
+    // the parent campaign to scope its tracking checks — and blocked such calls with
+    // "no campaign was identified" even though Meta carries campaign_id on the ad
+    // object. Resolve the parent instead of refusing a call whose campaign is one
+    // read away. A failed lookup falls through with the campaign still unset, so the
+    // gate blocks loudly exactly as before: failure to verify is never permission to
+    // proceed.
+    const gateCampaignId = await resolveMetaActivationCampaignId({
+      entityType: entity_type,
+      campaignId: campaign_id,
+      adId: ad_id,
+      adSetId: ad_set_id,
+      accessToken: gateCreds.accessToken,
+      accountId: gateCreds.accountId,
+      resolver: metaService,
+    });
+    // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
+    // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
+    // real fetcher); for a sandbox account, answers destination checks from its own frozen
+    // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
+    const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
+    const gate = await runMetaTrackingGate(
+      gateCreds,
+      gateCampaignId,
+      `${entity_type}_${action}`,
+      overrideTrackingCheck,
+      sessionId,
+      { fetchHtml: sandboxFetchHtml },
+      // Activating one ad is judged on that ad's own destination, not its siblings'.
+      entity_type === 'AD' ? ad_id : undefined,
+      /*
+       * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
+       * has to come from the request itself or it ships unchecked. Meta carries the
+       * destination on the creative, which is why several shapes are possible here.
+       */
+      collectPendingDestinations(entity_type, action, params),
+      /*
+       * And when the ad references an existing creative by id instead of inlining one —
+       * the documented path — the destination is on that creative, so the gate resolves
+       * it through Graph rather than checking nothing.
+       */
+      collectPendingCreativeIds(entity_type, action, params),
+      // ENG-3358: lets the gate read the ad sets this write puts live and decide per optimization goal.
+      { entityType: entity_type, action, adSetId: ad_set_id, adId: ad_id, params, dryRun },
+    );
+    return gate;
   }
 
   /**

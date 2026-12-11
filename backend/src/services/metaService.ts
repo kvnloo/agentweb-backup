@@ -2919,7 +2919,7 @@ export class MetaService {
     campaignId?: string,
     options: { maxPages?: number; maxMs?: number } = {},
   ): Promise<{
-    items: Array<{ adId: string; campaignId: string; destinationUrls: string[]; urlTags?: string }>;
+    items: Array<{ adId: string; campaignId: string; adSetId?: string; destinationUrls: string[]; urlTags?: string }>;
     truncated: boolean;
     pagesFetched: number;
   }> {
@@ -2929,6 +2929,8 @@ export class MetaService {
       const fields = [
         'id',
         'campaign_id',
+        // ENG-3358: the launch gate decides per ad set (optimization goal), so it needs each ad's ad set.
+        'adset_id',
         'creative{id,link_url,url_tags,object_story_spec,asset_feed_spec}',
       ];
       const params: Record<string, any> = {
@@ -2968,6 +2970,7 @@ export class MetaService {
         return {
           adId: String(data.id),
           campaignId: data.campaign_id != null ? String(data.campaign_id) : '',
+          ...(data.adset_id != null ? { adSetId: String(data.adset_id) } : {}),
           destinationUrls: MetaService.extractCreativeDestinationUrls(creative),
           urlTags: typeof urlTags === 'string' && urlTags.trim() ? urlTags : undefined,
         };
