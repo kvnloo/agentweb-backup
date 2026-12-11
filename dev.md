@@ -1,3 +1,160 @@
+## ENG-3323: Pilot fallback-to-Emma-MCP config validator (2026-12-10)
+
+Pure fail-closed validator for pilot fallback-to-Emma-MCP config (`backend/src/services/pilotMcpFallbackValidator.ts`): client/org scope, https-only endpoint, same-client credential ref, explicit fallback mode. Not wired into runtime yet.
+
+## Zoma: billing text for ChatGPT, starting a plan from the website, and server instructions (2026-12-10)
+
+- **Who counts as a store caller:** an OAuth client whose registered redirect URI is Claude's hosted callback (`https://claude.ai/api/mcp/auth_callback`) or ChatGPT's connector callback (`https://chatgpt.com/connector/oauth/...` or `/connector_platform_oauth_redirect`). Detection is exact: https only, exact host and path (`zomaDirectoryClients.ts`). Claude Code (loopback redirect), Cursor, Codex, Databricks, `aw_` keys and device tokens are not tagged.
+- **Only ChatGPT callers get the neutral billing text** (`restrictsInChatSelling` in `zomaBilling.ts`): no price, trial, checkout or Stripe link, and no Checkout session is created. A write that makes ads live without a plan gets "This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at https://zomamcp.com/pricing." OpenAI's app guidelines §5.1 forbid showing plans, starting subscriptions or linking to checkout from inside the app, but allow linking an informational plans page. Claude's directory rules say nothing about prices or checkout links in tool results, so Claude callers keep today's text and the in-chat checkout link (Manan, 2026-12-10).
+- **Starting a plan from the website:** `GET /api/zoma/plan/start` -> Zoma sign-in (first-party client `zoma-plan-start`) -> `GET /api/zoma/plan/callback` -> the same checkout redirect the chat link uses (`/api/zoma/billing/checkout/:id`). The "Start your plan" page on zomamcp.com links to it; the chat never does. The state is held in an HttpOnly cookie on api.agentweb.pro and must match on the callback, so a callback link cannot be sent to someone else to make them pay for the wrong account. The PKCE verifier is an HMAC of the state, so nothing new is stored. Users with a plan, or who need none, get a page saying so instead of a checkout. Funnel: `paywall_shown` with `surface: web_plan_page`.
+- **Release order:** this backend first, then the lp-zoma PR with `/pricing` and `/start`. Until lp-zoma ships, `zomamcp.com/pricing` (named in ChatGPT's text) is a 404.
+- **All clients:** the server instructions no longer carry the scripted greeting or the broad "use Zoma whenever…" trigger, and `serverInfo.title` is `Zoma`. OpenAI does not allow "MCP" in a product name.
+
+## ENG-3322: Per-work-type Slack comfort survey schema & aggregation (2026-12-10)
+
+Added `backend/src/observability/slackComfortSurvey.ts`: fail-closed validator for pilot Slack-comfort responses (strategy, asset_creation_review, reporting, debugging; integer 1-5) and a non-mutating per-account/overall per-work-type aggregator. Pure, jest-covered, not yet wired.
+
+## ENG-3318: Remy proactive CSM post-approval policy evaluator (2026-12-10)
+
+Added pure `evaluateRemyCsmAction` (`backend/src/services/remyCsmActionPolicy.ts`). Fail-closed: non-pilot channels, missing config, tenant mismatch, or no post-approval grant require approval; destructive/billing/spend classes are always denied. Not wired into Remy yet (follow-up under ENG-3166).
+
+## ENG-3317: Principal-policy tenant-binding validator (2026-12-10)
+
+Pure `validateTenantBindings` in `backend/src/observability/tenantBindingValidator.ts` rejects missing/empty/wildcard client orgId/accountId and conflicting duplicate principals.
+
+## ENG-3316: Pure tenant-binding evaluator for principal-policy (2026-12-10)
+
+Added `backend/src/observability/tenantBindingEvaluator.ts`: client principals may act only on their bound org/account; missing/blank/wildcard/cross-tenant fails closed; internal/admin defer to existing role capability. Pure, jest-covered, not yet wired.
+
+## ENG-3314: Zoma offer display/checkout pricing contract (2026-12-10)
+
+Pure `backend/src/mcp/zomaOffer.ts` resolver shared by display and checkout discount projection; fail-closed to list price. Dark: not wired into live checkout.
+
+## ENG-3312: Client-scoped Hermes profile & API-key fallback validator (2026-12-10)
+
+Pure `validateClientProfile` in `backend/src/observability/clientProfileValidator.ts` fails closed on missing/wildcard/multi-org scope, cross-client or shared-admin credential scopes, and missing API-key fallback provider (ENG-2850 pilot). No runtime wiring yet.
+
+## ENG-3311: Pilot outcome & human-intervention telemetry aggregator (2026-12-10)
+
+Pure `backend/src/observability/pilotTelemetry.ts` folds Emma→Hermes pilot events into per-client/per-workType completion, intervention and median/p90 time-to-complete metrics, flagging malformed events. Not wired to runtime yet; no DB or copy change.
+
+## ENG-3310: Zoma first-ad failure-classification contract tests (2026-12-10)
+
+Mock-only jest suite pinning structured, deterministic classification of first-ad upstream failures (expired token, missing Page permission, billing rejection, invalid creative, rate-limit/5xx). No runtime change.
+
+## ENG-3309: Zoma first-ad step-coverage contract harness (2026-12-10)
+
+Mock-only Jest suite mapping the fresh-account first-ad journey tools (zoma_status, list_meta_ads_campaigns, ads_get_ad_account_pages, zoma_prepare_upload, meta_ads_read, meta_ads_write): registration + schema, preview->confirm gating (PREVIEW_MISMATCH, nothing dispatched), and campaign->ad set->ad id chaining. Test-only.
+
+## ENG-3305: Zoma ad-launch PAUSED-default and read-back contract tests (2026-12-10)
+
+- Contract tests: Meta CAMPAIGN/AD_SET/AD creates are sent PAUSED, ACTIVE-on-create is refused, activation is a separate guarded UPDATE.
+- Read-back is classified CONFIRMED / MISMATCH / UNCONFIRMED; when a status is expected (every CREATE, and an UPDATE that sets `status`), a read-back without a status field is now UNCONFIRMED (was MISMATCH).
+
+## ENG-3250: narrow-key list_knowledge_bases wording follow-up (2026-12-10)
+
+Text-only follow-up to #4387. The narrow-key `list_knowledge_bases` message no longer says "(the ones it may write)", and the comment above `isNarrowKnowledgeKey` now says writes are checked by owner, not type: a knowledge key lists only its own private knowledge bases but may also write its own public ones by `kb_id`. Matches `backend/docs/skill.md`. No behaviour change.
+
+## ENG-3246: Asset-tier Meta refusals no longer say "reconnect" (2026-12-10)
+
+`buildMetaAdsScopeError` takes the recorded `ads_scope_tier`; asset tier gets the account-access message and `needsReconnect: false` (agentModeService pre-flight + adsApis read failure). Zoma `resolveProviderAccount` uses the same message for asset-tier Meta connections.
+
+## ENG-2491: StackAdapt read-only reporting tool (2026-12-10)
+
+**What shipped (dark).** `call_stackadapt_reporting_api` (readOnly) with actions `list_advertisers`, `list_campaigns`,
+`campaign_stats`, `line_item_stats`, `creative_stats`. One body (`backend/src/services/stackadapt/stackadaptTool.ts`),
+registered for Emma (`emma/stackadaptTools.ts`) and MCP (`mcp/server/stackadaptReportingTool.ts`).
+
+**Read-only by construction.** `stackadaptGraphqlClient.ts` only POSTs to `https://api.stackadapt.com/graphql`, and
+`assertQueryOnly` refuses any document that is not made only of `query` operations and fragments (mutation,
+subscription, SDL, unparseable) before `fetch` is called. The model never writes GraphQL: it picks an action enum,
+and the documents are fixed strings in `stackadaptReporting.ts`.
+
+**Token storage and scope.** Stored like Smartlead: a `connected_accounts` row (`platform: 'stackadapt'`,
+`account_id: stackadapt-<userId>`), token encrypted in `config.access_token` (covered by `redactAccountSecrets`),
+org-bound: when the connector has an org, connect saves `sharedWithOrg: true` (new `createAccount` option
+`shareWithOrg`) and records `config.org_id`; with no org the row is private (`resetSharing`). `resolveStackAdapt`
+uses the caller's own row only when its `org_id` equals the caller's current org (or both are empty: no org on the
+row and none on the caller), read consistently (`getUserByIdConsistent`); an own row bound to another org, or one
+with no `org_id` while the caller now has an org, is skipped, including for its owner. A teammate's row (from
+`getAccountsWithOwnerIncludingOrgShared`) is used only when its `org_id` equals both the caller's and the
+connector's current org, so leaving or switching org cuts off the connector and former teammates alike, with no
+write. A skipped row stays stored until its connector disconnects it. Several usable teammate rows are refused as ambiguous; the ciphertext must decrypt to its owner. Token is never
+logged (`scrubStackAdaptSecrets`) or returned.
+
+**Ships dark.** Offered only when `hasStackAdaptConnection(userId)`: Emma via `agentModeService.getFilteredTools`
+(`applyConnectionGatedTools` adds or removes it by `function.name`, the wire-format definition, and keeps the turn's
+`allowedToolNames` in step; it is also in `SKILL_ONLY_TOOL_NAMES` so the `__other_skills__` pool never offers it); MCP via
+`toolDiscovery.connectedToolNamesFor` in `tools/list` and `emma_search_tools`. Calling it by name without a
+connection returns `not_connected` with no request made. Blocked for share-link visitors.
+
+**Endpoints (for a future portal Settings card; no UI in this repo).**
+- `POST /api/oauth/stackadapt/connect` body `{ "api_token": "..." }` → lists advertisers, then stores. 200
+  `{ success, account (redacted), advertiser_count, warning? }`; 400 bad input; 409 a teammate already connected
+  StackAdapt for the org (checked before any outbound call, nothing stored); 422 rejected token; 429; 502.
+- `POST /api/oauth/stackadapt/validate` → re-lists advertisers with the org's saved token. 200
+  `{ valid, advertiser_count?, shared_by_teammate? }`; 404 not connected; 409 ambiguous/unreadable.
+- `DELETE /api/oauth/stackadapt/disconnect` → removes the org's connection when the caller is its connector or an
+  org owner/admin (`org:accounts:manage`, consistent reads); otherwise 403.
+- Connection status for the card: the existing connected-accounts list (`platform: 'stackadapt'`).
+
+**UNVERIFIED until a real token.** StackAdapt's GraphQL reference is behind a login, so every schema name is
+assumed (listed in the header of `stackadaptReporting.ts`): Bearer auth; `first`/`after`/`nodes`/`pageInfo`;
+`advertisers`; `campaigns(filterBy: { advertiserIds })` with `campaignStatus { state }`, `advertiser`;
+`campaignDelivery` / `lineItemDelivery` / `adDelivery` with `date: { from, to }`, `filterBy`, `granularity: TOTAL`,
+`dataType: TABLE`, `... on <X>DeliveryOutcome { records(first, after) { nodes { ... } pageInfo } }` (stats read 100
+records per page, at most 10 pages; past that the answer has `truncated: true`); entity keys `campaign`/`lineItem`/`ad`;
+`metrics { cost impressions clicks ctr conversions cpa }`; GraphQL error codes `UNAUTHENTICATED`/throttling. First
+step with a token: run an introspection query and correct that file. "Line item" may be StackAdapt's "campaign group".
+
+## ENG-3308: Zoma fresh-account first-ad preflight contract tests (2026-12-09)
+
+Mock-only Jest suite (backend/src/mcp/__tests__/eng3308.zomaFirstAdPreflight.test.ts) walking unlinked -> missing prerequisites -> valid preflight -> first-ad preview/confirm through the real readiness and write gates; asserts typed refusals with next actions, no dispatch on preview, PAUSED-only first create, zero network calls.
+
+## ENG-3304: Meta launch failure-reporting contract tests (2026-12-09)
+
+Mocked contract tests prove failed Meta CREATE dispatches (4xx, rejected creative, 5xx, timeout, partial creation with failed read-back) never return success. No handler change needed.
+
+## ENG-3297: AgentSuite spend/publish approval gate (2026-12-09)
+
+Added `backend/src/services/agentSuiteApprovalGate.ts`: task-scoped approval records (requester, action class, payload hash, channel, expiry), Approve/Reject Block Kit builders (placeholder text), and request/decision/execution audit via the existing `recordAdminAudit` log pattern. Store is injected; durable store held at the database gate.
+
+## ENG-3296: AgentSuite slack-start funnel events + internal daily line (2026-12-09)
+
+Added `backend/src/services/slackStartFunnelEvents.ts`: seven typed slack-start funnel events on the existing loop-events table (loop `slack-start-funnel`, no new tables), each with product=agentsuite, org id and ms since submitted; plus pure `buildSlackStartDailyLine` for the internal ops channel. Call-site wiring follows ENG-3294/3295 flows.
+
+## ENG-3293: AgentSuite Slack Connect provisioning decoupled from Emma (2026-12-09)
+
+New `agentSuiteSlackProvision.ts`: own flag `SLACK_START_PROVISION_ENABLED` (default off), allowlist `SLACK_START_PROVISION_ALLOWLIST`, own token `AGENTSUITE_SLACK_BOT_TOKEN`; typed errors disabled/not_allowlisted/token_missing. Emma path unchanged. Dark: no caller yet.
+
+## ENG-3292: Signup intent carries a product enum (zoma | agentsuite) (2026-12-09)
+
+`zomaSignupIntent.ts` now mints/reads `<expiry>.as.<mac>` AgentSuite intents. Zoma intents are byte-identical; an AgentSuite intent is never a Zoma intent, so it cannot reach Zoma admission or the brand build. No caller wired yet.
+
+## ENG-3290: Shadow risk classification on Meta AD_CREATIVE CREATE (2026-12-09)
+
+AD_CREATIVE CREATE now logs a shadow `campaign_change_risk_shadow` classification (creative_copy_edit, reversible) after the creative is prepared and before dispatch. Telemetry only; no behavior change.
+
+## ENG-3289: Shadow risk classification on Meta event-source connect/disconnect previews (2026-12-09)
+
+`meta_event_source_connect`/`disconnect` previews now log a shadow `campaign_change_risk_shadow` classification (conversion_definition, reversible). Telemetry only; no behavior change.
+
+## ENG-3285: Re-fire escalated serial-read nudge (2026-12-09)
+
+The ENG-2863 batch-lookups nudge fired once per turn; prod session 022db146 ignored it and spent 30 one-search steps into the 40-step cap before its required `update_lead_status`. It now re-fires every further `SERIAL_READ_THRESHOLD` single-read steps (max 3 per turn) with an escalated stop-researching message that names the scheduled run's uncalled required tools.
+
+## ENG-3247: Healthy capability sweep clears stale Meta connect-time permissions error (2026-12-09)
+
+A successful ad-account read in `metaAdsCapabilitySync` now unsets `meta_oauth_health_error` (only when set against the same token), so Settings stops showing "Reconnect required" after a transient connect-time `/me/permissions` failure.
+
+## ENG-3245: Org connected-accounts list reports Meta ads capability status (2026-12-09)
+
+`GET /api/org/:orgId/connected-accounts` now returns the same `ads_capable`, `capability_warning`, `status`, `expiry_message` and `ad_account_access_needed` as the personal list for Meta ad accounts, via the shared `utils/metaAdsConnectionStatus.ts`. Portal follow-up (use these on org-only rows) is separate.
+
+## ENG-3221: Second consecutive drain-ceiling kill of a scheduled chat stays silent (2026-12-09)
+
+Zero-output scheduled runs killed by the deploy drain ceiling now get two silent requeues (was one) before an oncall issue is filed; filed issues carry `Failure Cause: drain-ceiling shutdown, N consecutive`.
+
 ## ENG-3276: YouTube Ads write tool `youtube_ads_write` behind ZOMA_YOUTUBE_ADS_ENABLED=true (2026-12-09)
 
 - New tool `youtube_ads_write`, listed and routed only when `ZOMA_YOUTUBE_ADS_ENABLED=true` (and `ZOMA_GOOGLE_ENABLED=true`). In `read` it is not listed and is refused at call time, before the scope check, the paywall and any lookup. Same two-call preview -> `confirm` + `preview_token` -> apply once -> read-back flow as the other Zoma writes; metered on platform `google_ads` with the tool name; write scope required; refused on Databricks.

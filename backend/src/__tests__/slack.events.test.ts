@@ -325,7 +325,7 @@ describe('Slack Events API', () => {
         expect.objectContaining({
           channel: 'C12345',
           thread_ts: '1234567890.123456',
-          text: expect.stringContaining('Continue chat by simply reply or click to chat in AgentWeb portal'),
+          text: expect.stringContaining('Reply in this thread to keep chatting, or continue in the AgentWeb portal'),
         })
       );
     });
