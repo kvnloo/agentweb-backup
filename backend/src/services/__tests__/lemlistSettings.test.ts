@@ -64,4 +64,27 @@ describe("the Lemlist settings secret", () => {
   it.each(["server.ts", "workers/generateMarketingResponseWorker.ts"])("%s starts the refresh: each process has its own copy of the values", file => {
     expect(readFileSync(join(__dirname, "../..", file), "utf8")).toContain("startLemlistSettingsRefresh()");
   });
+
+  it("gives up on a stalled read after three seconds, so startup is not held", async () => {
+    jest.useFakeTimers();
+    const done = loadLemlistSettings(() => new Promise<string>(() => {}), exists);
+    await jest.advanceTimersByTimeAsync(3_000);
+    await expect(done).resolves.toBe(false);
+    jest.useRealTimers();
+  });
+
+  it("retries soon until the first successful read, then only on the normal refresh", async () => {
+    jest.useFakeTimers();
+    await jest.isolateModulesAsync(async () => {
+      const { startLemlistSettingsRefresh } = await import("../lemlistSettings");
+      const load = jest.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true);
+      await startLemlistSettingsRefresh(load);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(load).toHaveBeenCalledTimes(3);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(load).toHaveBeenCalledTimes(3);
+    });
+    jest.useRealTimers();
+  });
 });
