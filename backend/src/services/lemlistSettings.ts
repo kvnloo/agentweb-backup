@@ -8,6 +8,16 @@ import { getSecret, secretExists } from "../utils/secretsManager";
 export const LEMLIST_SETTING_KEYS = ["LEMLIST_INTEGRATION_ENABLED", "LEMLIST_PUSH_ENABLED", "LEMLIST_MARKER_SECRET"] as const;
 type LemlistSettingKey = (typeof LEMLIST_SETTING_KEYS)[number];
 export const LEMLIST_SETTINGS_REFRESH_MS = 5 * 60_000;
+/** Until the first successful read: the marker secret may be in it, and without it AgentWeb's own senders cannot recognise a Lemlist contact. */
+export const LEMLIST_SETTINGS_RETRY_MS = [5_000, 15_000, 45_000, 60_000];
+/** A stalled Secrets Manager must not hold up startup (the chat worker has to report ready). */
+export const LEMLIST_SETTINGS_READ_TIMEOUT_MS = 3_000;
+
+const bounded = <T>(work: Promise<T>): Promise<T> =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timeout")), LEMLIST_SETTINGS_READ_TIMEOUT_MS);
+    work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 
 let fromSecret: Partial<Record<LemlistSettingKey, string>> = {};
 
@@ -24,15 +34,16 @@ const secretName = (): string | undefined =>
 
 /**
  * Reads the secret once. Never throws. A secret that is missing or cannot be read keeps what was read before: at startup that is
- * nothing, so the environment decides and the integration stays off unless the environment says otherwise.
+ * nothing, so the environment decides and the integration stays off unless the environment says otherwise. Returns false only when a
+ * secret is expected and was not read.
  */
-export async function loadLemlistSettings(read: typeof getSecret = getSecret, exists: typeof secretExists = secretExists): Promise<void> {
+export async function loadLemlistSettings(read: typeof getSecret = getSecret, exists: typeof secretExists = secretExists): Promise<boolean> {
   const name = secretName();
-  if (!name) return;
+  if (!name) return true;
   try {
     // Asked first so that a secret that has not been created yet is not logged as an error on every refresh.
-    if (!(await exists(name))) return;
-    const parsed = JSON.parse(await read(name)) as Record<string, unknown>;
+    if (!(await bounded(exists(name)))) return false;
+    const parsed = JSON.parse(await bounded(read(name))) as Record<string, unknown>;
     const next: Partial<Record<LemlistSettingKey, string>> = {};
     for (const key of LEMLIST_SETTING_KEYS) {
       const value = parsed?.[key];
@@ -40,9 +51,11 @@ export async function loadLemlistSettings(read: typeof getSecret = getSecret, ex
       else if (typeof value === "string" && value.trim()) next[key] = value.trim();
     }
     fromSecret = next;
+    return true;
   } catch {
     // Never the error itself: a parse error quotes the secret.
     console.warn(`[Lemlist] The settings secret ${name} could not be read; keeping the last values.`);
+    return false;
   }
 }
 
@@ -52,10 +65,14 @@ let started: Promise<void> | undefined;
  * Loads at startup, then keeps the values fresh. Every process that reads the switches calls it: the server and the forked chat worker,
  * which does not share this module's memory. Safe to call again.
  */
-export function startLemlistSettingsRefresh(): Promise<void> {
+export function startLemlistSettingsRefresh(load: () => Promise<boolean> = loadLemlistSettings): Promise<void> {
   if (!started) {
-    setInterval(() => void loadLemlistSettings(), LEMLIST_SETTINGS_REFRESH_MS).unref();
-    started = loadLemlistSettings();
+    const retry = (attempt: number): void => {
+      if (attempt >= LEMLIST_SETTINGS_RETRY_MS.length) return;
+      setTimeout(() => void load().then(ok => { if (!ok) retry(attempt + 1); }), LEMLIST_SETTINGS_RETRY_MS[attempt]).unref();
+    };
+    setInterval(() => void load(), LEMLIST_SETTINGS_REFRESH_MS).unref();
+    started = load().then(ok => { if (!ok) retry(0); });
   }
   return started;
 }
