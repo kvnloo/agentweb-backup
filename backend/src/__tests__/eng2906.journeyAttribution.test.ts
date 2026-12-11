@@ -72,6 +72,17 @@ describe('ENG-2906 ref validation', () => {
 });
 
 describe('ENG-2906 signup attribution (write-once)', () => {
+  it('writes signupChoice write-once when a valid choice is given, and drops an invalid one', async () => {
+    const d = deps();
+    await recordSignupAttribution('user-1', { product: 'zoma', path: 'zoma_device', client: 'zoma_device', choice: 'searched', confidence: 'explicit' }, {}, d);
+    const params = d.update.mock.calls[0][0];
+    expect(params.UpdateExpression).toContain('#signupChoice = if_not_exists(#signupChoice, :signupChoice)');
+    expect(params.ExpressionAttributeValues[':signupChoice']).toBe('searched');
+    const d2 = deps();
+    await recordSignupAttribution('user-1', { product: 'zoma', path: 'zoma_device', client: 'zoma_device', choice: 'because', confidence: 'explicit' }, {}, d2);
+    expect(d2.update.mock.calls[0][0].UpdateExpression).not.toContain('signupChoice');
+  });
+
   it('writes every signup field with if_not_exists under attribute_not_exists(signupPath), keyed by EMAIL', async () => {
     const d = deps();
     const wrote = await recordSignupAttribution(
