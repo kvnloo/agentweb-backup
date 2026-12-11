@@ -19,7 +19,7 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { metaService } from './metaService';
 import { chatbotDb } from './chatbotService';
-import { buildMetaPreflightMessage, preflightMetaTrackingGate } from './metaTrackingPreflight';
+import { buildMetaPreflightMessage, isUnmeasurableByDesign, preflightMetaTrackingGate } from './metaTrackingPreflight';
 
 /** Entity types whose activation actually starts (or resumes) paid delivery. */
 const SPEND_ENTITIES = new Set(['CAMPAIGN', 'AD_SET', 'AD']);
@@ -892,16 +892,17 @@ export async function runMetaTrackingGate(
   // launch budget above; running out of it falls back to the full pixel check.
   const goalPlan = await planGoalCheck(scope, campaignId, creds, deps, gateDeadlineAt);
   if (goalPlan.kind === 'not_delivering') return { proceed: true };
+  /*
+   * Every ad set this write puts live is a verified app ad set. Its ads may carry only an app store
+   * link or no web URL at all, so "no destination" is not a failure to verify for them. It is NOT an
+   * exemption from reading the ads: an app ad set's ad can still link to a web page, and that page is
+   * checked like any other below. Ad list and creative read failures still block.
+   */
+  const live = goalPlan.kind === 'goals' ? adSetsInScope(goalPlan) : [];
+  const allLiveAreApp = live.length > 0 && live.every(isAppDestination);
   if (goalPlan.kind === 'goals' && goalPlan.adSets.length > 0) {
-    const live = adSetsInScope(goalPlan);
-    /*
-     * Decided before any destination is read, because neither needs one:
-     * - a complete read in which every ad set is off means the campaign activation starts nothing;
-     * - an ad set Meta reports as an app destination is measured by the app SDK, and its ads may
-     *   carry only an app store URL, so the web-destination requirements below do not apply.
-     * Web or unknown ad sets still go through every check below.
-     */
-    if (live.length === 0 || live.every(isAppDestination)) {
+    // A complete read in which every ad set is off means the campaign activation starts nothing.
+    if (live.length === 0) {
       await record(sessionId, {
         accountId, campaignId, ...(adId && { adId }), action, outcome: 'passed',
         urlResults: [], checkedAt: new Date().toISOString(),
@@ -970,6 +971,8 @@ export async function runMetaTrackingGate(
           failure = metaErr?.error_user_msg || metaErr?.message || err?.message || String(err);
         }
       }
+      // An app ad set's creative may have no web destination at all; a read FAILURE still blocks.
+      if (!failure && urls.length === 0 && allLiveAreApp) continue;
       if (failure || urls.length === 0) {
         const message =
           // No raw id: same rule as the sibling blocks in this function, which had theirs
@@ -1037,6 +1040,8 @@ export async function runMetaTrackingGate(
   // ENG-3358: the ads in scope (with their ad set) and the request's own destinations, for the goal check.
   let scopedAds: any[] = [];
   let requestUrls: string[] = [];
+  // Whether the ad this write names was actually read from Meta (it may have no web URL).
+  let namedAdFound = false;
   try {
     const [{ items: ads, truncated: adsListTruncated }, { pixels }] = await Promise.all([
       /*
@@ -1060,6 +1065,7 @@ export async function runMetaTrackingGate(
      * level still check the campaign, since either can put several ads live at once.
      */
     const scoped = adId ? (ads ?? []).filter((a: any) => String(a?.adId) === String(adId)) : (ads ?? []);
+    namedAdFound = !!adId && scoped.length > 0;
     /*
      * `pendingDestinations` carries the destination of an ad being CREATED. It cannot come
      * from the ad list — the ad does not exist yet — so an ad created directly as ACTIVE
@@ -1121,6 +1127,7 @@ export async function runMetaTrackingGate(
         await metaService.listAdsForUtmAudit(accountId, accessToken, undefined as any, { maxMs: remainingLaunchBudgetMs() });
       accountWideTruncated = !!accountWideListTruncated;
       const named = (accountWide ?? []).filter((a: any) => String(a?.adId) === String(adId));
+      namedAdFound = namedAdFound || named.length > 0;
       const found = named.flatMap((a: any) => a?.destinationUrls ?? []).filter(Boolean);
       if (found.length > 0) {
         destinationUrls = found;
@@ -1128,6 +1135,16 @@ export async function runMetaTrackingGate(
     } catch {
       // Fall through to the block below: a lookup that failed is not a lookup that passed.
     }
+  }
+  /*
+   * The ad was read and has no web URL, and its ad set is a verified app ad set: an app store link
+   * or deep link only, measured by the app SDK. An ad that was NOT found still blocks below.
+   */
+  if (adId && destinationUrls.length === 0 && namedAdFound && allLiveAreApp) {
+    await record(sessionId, {
+      accountId, campaignId, adId, action, outcome: 'passed', urlResults: [], checkedAt: new Date().toISOString(),
+    });
+    return { proceed: true, notes: [] };
   }
   if (adId && destinationUrls.length === 0) {
     /*
@@ -1290,7 +1307,8 @@ export async function runMetaTrackingGate(
 /**
  * ENG-3358: decide a launch per ad set from its optimization goal.
  *
- * - App ad sets skip the web pixel check.
+ * - App ad sets skip the web pixel check only for app store links, deep links and other non-web
+ *   destinations. A web page an app ad set's ad links to is checked by that ad set's goal, like any other.
  * - Ad sets on an allowlisted goal (META_GOALS_WITHOUT_PIXEL) are never blocked by a missing
  *   pixel; the decision says so for each page without one.
  * - Every other ad set keeps the pixel check. A page with no pixel in its HTML still passes for an
@@ -1317,8 +1335,11 @@ async function decideWithGoals(input: {
   const inScopeIds = new Set(inScope.map(a => a.id));
   const known = new Map(plan.adSets.map(a => [a.id, a]));
   const goalOf = (a: MetaGateAdSet) => (plan.newGoal && a.id === plan.targetAdSetId ? plan.newGoal : a.optimizationGoal);
-  const kindOf = (a: MetaGateAdSet): 'app' | 'clicks' | 'gated' =>
-    isAppDestination(a) ? 'app' : META_GOALS_WITHOUT_PIXEL.has(goalOf(a) ?? '') ? 'clicks' : 'gated';
+  const goalKind = (a: MetaGateAdSet): 'clicks' | 'gated' =>
+    META_GOALS_WITHOUT_PIXEL.has(goalOf(a) ?? '') ? 'clicks' : 'gated';
+  // How one ad set's traffic to one destination is judged.
+  const kindOf = (a: MetaGateAdSet, url: string): 'app' | 'clicks' | 'gated' =>
+    isAppDestination(a) && isUnmeasurableByDesign(url) ? 'app' : goalKind(a);
 
   // Destination -> the ad sets that send traffic to it; null = an ad set we could not identify (gated).
   const owners = new Map<string, Array<MetaGateAdSet | null>>();
@@ -1344,8 +1365,8 @@ async function decideWithGoals(input: {
   }
   const urlKind = (url: string): 'app' | 'clicks' | 'gated' => {
     const os = owners.get(url) ?? [null];
-    if (os.some(o => !o || kindOf(o) === 'gated')) return 'gated';
-    return os.every(o => kindOf(o!) === 'app') ? 'app' : 'clicks';
+    if (os.some(o => !o || kindOf(o, url) === 'gated')) return 'gated';
+    return os.every(o => kindOf(o!, url) === 'app') ? 'app' : 'clicks';
   };
 
   const toCheck = [...owners.keys()].filter(u => urlKind(u) !== 'app');
@@ -1382,7 +1403,7 @@ async function decideWithGoals(input: {
       );
       continue;
     }
-    const gatedOwners = (owners.get(r.url) ?? [null]).filter(o => !o || kindOf(o) === 'gated');
+    const gatedOwners = (owners.get(r.url) ?? [null]).filter(o => !o || kindOf(o, r.url) === 'gated');
     if (r.status !== 'unmeasured') {
       failing.set(r.url, gatedOwners);
       blocked.push(r);
@@ -1426,7 +1447,7 @@ async function decideWithGoals(input: {
   const named = blockingAdSets
     .map(a => `ad set "${a.name || a.id}" (optimizing for ${goalOf(a) || 'an unreadable goal'})`)
     .join(', ');
-  const others = inScope.some(a => kindOf(a) !== 'gated')
+  const others = inScope.some(a => goalKind(a) !== 'gated')
     ? ' Other ad sets in this launch optimize for clicks, reach or similar goals and do not need the pixel.'
     : '';
   const head = named

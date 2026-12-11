@@ -200,15 +200,85 @@ describe('ad set and ad activation scope (req 1)', () => {
   });
 });
 
-describe('app destinations skip the web pixel check (req 3)', () => {
-  it.each([
-    ['destination_type APP', { destinationType: 'APP' }],
-    ['promoted_object.application_id', { promotedObject: { application_id: '123', object_store_url: 'x' } }],
-  ])('%s', async (_label, over) => {
-    ads([['a1', 's1', UNTRACKED]]);
+describe('app ad sets skip the web pixel check only for non-web destinations (req 3)', () => {
+  const APP_STORE = 'https://apps.apple.com/us/app/example/id123';
+  const appOver = {
+    'destination_type APP': { destinationType: 'APP' },
+    'promoted_object.application_id': { promotedObject: { application_id: '123', object_store_url: APP_STORE } },
+  };
+
+  it.each(Object.entries(appOver))('%s with an app store link proceeds without fetching it', async (_label, over) => {
+    ads([['a1', 's1', APP_STORE]]);
     const out = await run(campaignScope, { readAdSets: async () => [adSet('s1', { optimizationGoal: 'APP_INSTALLS', ...over })] });
     expect(out).toEqual({ proceed: true, notes: [] });
     expect(fetchHtml).not.toHaveBeenCalled();
+  });
+
+  it('proceeds for a deep link and a Google Play link', async () => {
+    ads([['a1', 's1', 'myapp://open/promo'], ['a2', 's1', 'https://play.google.com/store/apps/details?id=x']]);
+    const out = await run(campaignScope, { readAdSets: async () => [adSet('s1', { optimizationGoal: 'APP_INSTALLS', ...appOver['destination_type APP'] })] });
+    expect(out).toEqual({ proceed: true, notes: [] });
+    expect(fetchHtml).not.toHaveBeenCalled();
+  });
+
+  it.each(Object.entries(appOver))(
+    '%s: OFFSITE_CONVERSIONS ad linking to a web page with no pixel blocks (Opslane P1)', async (_label, over) => {
+      ads([['a1', 's1', UNTRACKED]]);
+      const out = await run(campaignScope, {
+        readAdSets: async () => [adSet('s1', { name: 'App conv', optimizationGoal: 'OFFSITE_CONVERSIONS', ...over })],
+      });
+      expect(out.proceed).toBe(false);
+      expect(out.blockResult.reason).toBe('tracking_preflight');
+      expect(out.blockResult.error).toContain('ad set "App conv" (optimizing for OFFSITE_CONVERSIONS)');
+      expect(out.blockResult.error).not.toContain('Other ad sets in this launch');
+      expect(fetchHtml).toHaveBeenCalledWith(UNTRACKED, expect.anything());
+      expect(mockRecord).toHaveBeenCalledWith('sess', expect.objectContaining({ outcome: 'blocked' }));
+    },
+  );
+
+  it('checks the web page and lets the app store link through in the same app ad set', async () => {
+    ads([['a1', 's1', APP_STORE], ['a2', 's1', UNTRACKED]]);
+    const out = await run(campaignScope, {
+      readAdSets: async () => [adSet('s1', { optimizationGoal: 'APP_INSTALLS', ...appOver['destination_type APP'] })],
+    });
+    expect(out.proceed).toBe(false);
+    expect(out.blockResult.trackingCheck.urlResults.map((r: any) => r.url)).toEqual([UNTRACKED]);
+  });
+
+  it('passes an app ad set whose web page has the pixel', async () => {
+    ads([['a1', 's1', TRACKED]]);
+    const out = await run(campaignScope, {
+      readAdSets: async () => [adSet('s1', { optimizationGoal: 'OFFSITE_CONVERSIONS', ...appOver['destination_type APP'] })],
+    });
+    expect(out).toEqual({ proceed: true, notes: [] });
+  });
+
+  it('judges an app ad set\'s web page by its goal: LINK_CLICKS gets the note, not a block', async () => {
+    ads([['a1', 's1', UNTRACKED]]);
+    const out = await run(campaignScope, {
+      readAdSets: async () => [adSet('s1', { optimizationGoal: 'LINK_CLICKS', ...appOver['destination_type APP'] })],
+    });
+    expect(out).toEqual({ proceed: true, notes: [noPixelNote(UNTRACKED)] });
+  });
+
+  it('reads the ad list for an all-app launch, and a failed read blocks', async () => {
+    mockListAds.mockRejectedValue(new Error('Graph 500'));
+    const out = await run(campaignScope, {
+      readAdSets: async () => [adSet('s1', { optimizationGoal: 'APP_INSTALLS', ...appOver['destination_type APP'] })],
+    });
+    expect(out.proceed).toBe(false);
+    expect(out.blockResult.error).toContain('could not verify Meta tracking');
+  });
+
+  it('a truncated ad list blocks an all-app campaign activation', async () => {
+    mockListAds.mockResolvedValue({
+      items: [{ adId: 'a1', adSetId: 's1', campaignId: CAMPAIGN, destinationUrls: [APP_STORE] }], truncated: true, pagesFetched: 10,
+    });
+    const out = await run(campaignScope, {
+      readAdSets: async () => [adSet('s1', { optimizationGoal: 'APP_INSTALLS', ...appOver['destination_type APP'] })],
+    });
+    expect(out.proceed).toBe(false);
+    expect(out.blockResult.error).toContain('could not be read completely');
   });
 });
 
@@ -531,7 +601,7 @@ describe('review fixes', () => {
       items: [{ adId: 'a1', adSetId: 's1', campaignId: CAMPAIGN, destinationUrls: [] }], truncated: false, pagesFetched: 1,
     });
 
-    it('activates an app ad whose only destination is an app store URL', async () => {
+    it('activates an app ad that has no web URL at all', async () => {
       noUrlAd();
       const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
         { readAdSets: async () => [app('s1')] }, { adId: 'a1' });
@@ -545,7 +615,49 @@ describe('review fixes', () => {
         { fetchHtml, resolveCreativeDestinations, readAdSets: async () => [app('s1')] }, undefined, [], ['cr1'],
         { entityType: 'AD', action: 'CREATE', adSetId: 's1', params: { status: 'ACTIVE', adset_id: 's1' } });
       expect(out.proceed).toBe(true);
-      expect(resolveCreativeDestinations).not.toHaveBeenCalled();
+      expect(resolveCreativeDestinations).toHaveBeenCalledWith('cr1', 'tok');
+    });
+
+    it('activates an app ad whose only destination is an app store URL', async () => {
+      mockListAds.mockResolvedValue({
+        items: [{ adId: 'a1', adSetId: 's1', campaignId: CAMPAIGN, destinationUrls: ['https://apps.apple.com/app/id1'] }],
+        truncated: false, pagesFetched: 1,
+      });
+      const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
+        { readAdSets: async () => [app('s1')] }, { adId: 'a1' });
+      expect(out).toEqual({ proceed: true, notes: [] });
+      expect(fetchHtml).not.toHaveBeenCalled();
+    });
+
+    it('blocks an app ad linking to a web page with no pixel', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
+        { readAdSets: async () => [app('s1')] }, { adId: 'a1' });
+      expect(out.proceed).toBe(false);
+    });
+
+    it('blocks an app ad create whose creative links to a web page with no pixel', async () => {
+      ads([]);
+      const out = await gate(creds, CAMPAIGN, 'AD_CREATE', false, 'sess',
+        { fetchHtml, resolveCreativeDestinations: async () => [UNTRACKED], readAdSets: async () => [app('s1')] },
+        undefined, [], ['cr1'], { entityType: 'AD', action: 'CREATE', adSetId: 's1', params: { status: 'ACTIVE', adset_id: 's1' } });
+      expect(out.proceed).toBe(false);
+    });
+
+    it('still blocks an app ad create whose creative cannot be read', async () => {
+      ads([]);
+      const out = await gate(creds, CAMPAIGN, 'AD_CREATE', false, 'sess',
+        { fetchHtml, resolveCreativeDestinations: async () => { throw new Error('Graph 400'); }, readAdSets: async () => [app('s1')] },
+        undefined, [], ['cr1'], { entityType: 'AD', action: 'CREATE', adSetId: 's1', params: { status: 'ACTIVE', adset_id: 's1' } });
+      expect(out.proceed).toBe(false);
+      expect(out.blockResult.error).toContain('could not verify where the requested ad creative sends people');
+    });
+
+    it('still blocks an app ad that is not in the ad list', async () => {
+      ads([]);
+      const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
+        { readAdSets: async () => [app('s1')] }, { adId: 'a1' });
+      expect(out.proceed).toBe(false);
     });
 
     it('still blocks a web ad set ad with no readable destination', async () => {

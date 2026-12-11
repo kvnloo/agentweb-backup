@@ -409,7 +409,7 @@ const FETCH_CONCURRENCY = 5;
  * gate can speak about. Campaigns whose ONLY destinations are these end up with nothing to
  * check, which is the same "nothing serving" case the gate already lets through.
  */
-function isUnmeasurableByDesign(rawUrl: string): boolean {
+export function isUnmeasurableByDesign(rawUrl: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
