@@ -125,6 +125,8 @@ describe('callMetaMarketingApi — ENG-941 gate wiring', () => {
     // Last arg is the ad id, scoped only for AD writes — undefined for a campaign write.
     expect(runMetaTrackingGate).toHaveBeenCalledWith(
       expect.anything(), CAMPAIGN, 'CAMPAIGN_UPDATE', true, 'sess-1', {}, undefined, [], [],
+      // ENG-3358: the write's scope, so the gate can decide per ad-set optimization goal.
+      expect.objectContaining({ entityType: 'CAMPAIGN', action: 'UPDATE', dryRun: false }),
     );
     // ...and never reached Meta, which would reject an unknown field.
     const paramsSent = manageCampaignsSpy.mock.calls[0][4];
@@ -143,6 +145,7 @@ describe('callMetaMarketingApi — ENG-941 gate wiring', () => {
 
     expect(runMetaTrackingGate).toHaveBeenCalledWith(
       expect.anything(), CAMPAIGN, 'CAMPAIGN_UPDATE', false, 'sess-1', {}, undefined, [], [],
+      expect.objectContaining({ entityType: 'CAMPAIGN', action: 'UPDATE', dryRun: false }),
     );
   });
 
@@ -232,6 +235,7 @@ it('scopes an AD activation to that ad, so a sibling\'s untracked page cannot bl
 
   expect(runMetaTrackingGate).toHaveBeenCalledWith(
     expect.anything(), CAMPAIGN, 'AD_UPDATE', false, 'sess-1', {}, 'ad-42', [], [],
+    expect.objectContaining({ entityType: 'AD', action: 'UPDATE', adSetId: 'adset-1', adId: 'ad-42', dryRun: false }),
   );
 });
 
