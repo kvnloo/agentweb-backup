@@ -50,7 +50,7 @@ function onboardingDeps(w: World): ZomaOnboardingDeps & Record<string, jest.Mock
   } as any;
 }
 
-function writeDeps(w: World) {
+function writeDeps(w: World): MetaToolkitWriteDeps & { dispatch: jest.MockedFunction<MetaToolkitWriteDeps['dispatch']> } {
   const od = onboardingDeps(w);
   return {
     assertReady: jest.fn((userId: string) => assertZomaWriteReady(userId, od)),
@@ -72,7 +72,7 @@ function writeDeps(w: World) {
     secret: () => 'eng-3308-secret',
     now: () => NOW,
     consumedTokens: new Map(),
-  } satisfies MetaToolkitWriteDeps;
+  };
 }
 
 const firstCampaign = { entity_type: 'CAMPAIGN', action: 'CREATE', account_id: '111', params: { name: 'First Ad Campaign', objective: 'OUTCOME_TRAFFIC' } };
