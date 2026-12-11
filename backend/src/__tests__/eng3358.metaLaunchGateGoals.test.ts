@@ -90,7 +90,7 @@ describe('allowlisted goals skip the pixel block (req 2)', () => {
 
     expect(out.proceed).toBe(true);
     expect(out.notes).toEqual([noPixelNote(UNTRACKED)]);
-    expect(readAdSets).toHaveBeenCalledWith({ campaignId: CAMPAIGN }, creds);
+    expect(readAdSets).toHaveBeenCalledWith({ campaignId: CAMPAIGN }, creds, expect.any(Number));
   });
 
   it('is exactly the fifteen goals in the spec', () => {
@@ -167,7 +167,7 @@ describe('ad set and ad activation scope (req 1)', () => {
     ads([['a1', 's1', TRACKED], ['a2', 'sibling', UNTRACKED]]);
     const readAdSets = jest.fn(async () => [adSet('s1', { optimizationGoal: 'OFFSITE_CONVERSIONS' })]);
     const out = await run({ entityType: 'AD_SET', action: 'UPDATE', adSetId: 's1', params: { status: 'ACTIVE' } }, { readAdSets });
-    expect(readAdSets).toHaveBeenCalledWith({ adSetId: 's1' }, creds);
+    expect(readAdSets).toHaveBeenCalledWith({ adSetId: 's1' }, creds, expect.any(Number));
     expect(out.proceed).toBe(true);
   });
 
@@ -175,7 +175,7 @@ describe('ad set and ad activation scope (req 1)', () => {
     ads([['a1', 's1', UNTRACKED]]);
     const readAdSets = jest.fn(async () => [adSet('s1', { optimizationGoal: 'REACH' })]);
     const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } }, { readAdSets }, { adId: 'a1' });
-    expect(readAdSets).toHaveBeenCalledWith({ adId: 'a1' }, creds);
+    expect(readAdSets).toHaveBeenCalledWith({ adId: 'a1' }, creds, expect.any(Number));
     expect(out).toEqual({ proceed: true, notes: [noPixelNote(UNTRACKED)] });
   });
 
@@ -185,7 +185,7 @@ describe('ad set and ad activation scope (req 1)', () => {
     const out = await run(
       { entityType: 'AD', action: 'COPY_AD', adId: 'src', params: { status: 'ACTIVE', adset_id: 'target' } }, { readAdSets }, { adId: 'src' },
     );
-    expect(readAdSets).toHaveBeenCalledWith({ adSetId: 'target' }, creds);
+    expect(readAdSets).toHaveBeenCalledWith({ adSetId: 'target' }, creds, expect.any(Number));
     expect(out.proceed).toBe(false);
   });
 
@@ -223,8 +223,8 @@ describe('pixel stats can stand in for a page check the HTML cannot see (req 4)'
       proceed: true,
       notes: ['Pixel 777 received events from site.example in the last 7 days, so it is installed in a way the page check cannot see.'],
     });
-    expect(pixelEventHosts).toHaveBeenCalledWith('777', 'tok', expect.any(Number));
-    expect(pixelEventHosts).not.toHaveBeenCalledWith(PIXEL, expect.anything(), expect.anything());
+    expect(pixelEventHosts).toHaveBeenCalledWith('777', 'tok', expect.any(Number), expect.any(Function));
+    expect(pixelEventHosts).not.toHaveBeenCalledWith(PIXEL, expect.anything(), expect.anything(), expect.anything());
   });
 
   it('falls back to the account pixels when the ad set promotes none', async () => {
@@ -232,7 +232,7 @@ describe('pixel stats can stand in for a page check the HTML cannot see (req 4)'
     const pixelEventHosts = jest.fn(async () => [{ host: 'site.example', count: 3 }]);
     const out = await run(campaignScope, { readAdSets: conv(), pixelEventHosts });
     expect(out.proceed).toBe(true);
-    expect(pixelEventHosts).toHaveBeenCalledWith(PIXEL, 'tok', expect.any(Number));
+    expect(pixelEventHosts).toHaveBeenCalledWith(PIXEL, 'tok', expect.any(Number), expect.any(Function));
   });
 
   it.each([
@@ -370,5 +370,229 @@ describe('default ad set reader (mocked Graph)', () => {
     const out = await gate(creds, CAMPAIGN, 'AD_SET_UPDATE', false, 'sess', { fetchHtml }, undefined, [], [],
       { entityType: 'AD_SET', action: 'UPDATE', adSetId: 's1', params: { status: 'ACTIVE' } });
     expect(out.proceed).toBe(false);
+  });
+});
+
+describe('review fixes', () => {
+  const FOREIGN = 'https://foreign.example/lp';
+  const BROKEN = 'https://broken.example/lp';
+  const conv = (id: string, over: Partial<MetaGateAdSet> = {}) => adSet(id, { optimizationGoal: 'OFFSITE_CONVERSIONS', ...over });
+  let clock = 0;
+  const realNow = Date.now;
+
+  beforeAll(() => { pages[FOREIGN] = `<html><script>fbq('init', '999999999999');</script></html>`; });
+  beforeEach(() => {
+    clock = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => realNow() + clock);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  describe('1. campaign activation treats a missing ad set status as in scope', () => {
+    it('gates the ads of an ad set whose status Meta did not report', async () => {
+      ads([['a1', 'live', TRACKED], ['a2', 'nostatus', UNTRACKED]]);
+      const out = await run(campaignScope, {
+        readAdSets: async () => [adSet('live'), conv('nostatus', { name: 'No status', status: undefined })],
+      });
+      expect(out.proceed).toBe(false);
+      expect(out.blockResult.error).toContain('ad set "No status" (optimizing for OFFSITE_CONVERSIONS)');
+      expect(fetchHtml).toHaveBeenCalledWith(UNTRACKED, expect.anything());
+    });
+
+    it('still skips an ad set Meta reports as off', async () => {
+      ads([['a1', 'live', TRACKED], ['a2', 'off', UNTRACKED]]);
+      const out = await run(campaignScope, { readAdSets: async () => [adSet('live'), conv('off', { status: 'ARCHIVED' })] });
+      expect(out).toEqual({ proceed: true, notes: [] });
+    });
+  });
+
+  describe('2. pixel evidence is per ad set', () => {
+    const hosts = (seenBy: string[]) => jest.fn(async (pixelId: string) =>
+      (seenBy.includes(pixelId) ? [{ host: 'site.example', count: 5 }] : []));
+
+    it('names only the ad set whose own pixel never saw the domain', async () => {
+      ads([['a1', 's1', UNTRACKED], ['a2', 's2', UNTRACKED]]);
+      const pixelEventHosts = hosts(['777']);
+      const out = await run(campaignScope, {
+        readAdSets: async () => [
+          conv('s1', { name: 'Seen', promotedObject: { pixel_id: '777' } }),
+          conv('s2', { name: 'Unseen', promotedObject: { pixel_id: '888' } }),
+        ],
+        pixelEventHosts,
+      });
+      expect(out.proceed).toBe(false);
+      expect(out.blockResult.error).toContain('ad set "Unseen"');
+      expect(out.blockResult.error).not.toContain('ad set "Seen"');
+      expect(pixelEventHosts).toHaveBeenCalledWith('777', 'tok', expect.any(Number), expect.any(Function));
+      expect(pixelEventHosts).toHaveBeenCalledWith('888', 'tok', expect.any(Number), expect.any(Function));
+    });
+
+    it('checks an ad set that promotes no pixel against the account pixels only', async () => {
+      ads([['a1', 's1', UNTRACKED], ['a2', 's2', UNTRACKED]]);
+      const pixelEventHosts = hosts(['777']);
+      const out = await run(campaignScope, {
+        readAdSets: async () => [conv('s1', { promotedObject: { pixel_id: '777' } }), conv('s2', { name: 'Account pixel' })],
+        pixelEventHosts,
+      });
+      expect(out.proceed).toBe(false);
+      expect(out.blockResult.error).toContain('ad set "Account pixel"');
+      expect(pixelEventHosts).toHaveBeenCalledWith(PIXEL, 'tok', expect.any(Number), expect.any(Function));
+    });
+
+    it('passes when every gated ad set has its own evidence', async () => {
+      ads([['a1', 's1', UNTRACKED], ['a2', 's2', UNTRACKED]]);
+      const out = await run(campaignScope, {
+        readAdSets: async () => [conv('s1', { promotedObject: { pixel_id: '777' } }), conv('s2', { promotedObject: { pixel_id: '888' } })],
+        pixelEventHosts: hosts(['777', '888']),
+      });
+      expect(out.proceed).toBe(true);
+      expect(out.notes).toHaveLength(2);
+    });
+  });
+
+  describe('3. the default pixel stats read follows paging', () => {
+    const stats = (pagesByCursor: Record<string, any>, onCall?: () => void) =>
+      mockAxiosGet.mockImplementation(async (url: string, cfg: any) => {
+        if (!url.endsWith(`/${PIXEL}/stats`)) throw new Error(`unexpected Graph call ${url}`);
+        onCall?.();
+        const page = pagesByCursor[cfg?.params?.after ?? ''];
+        if (!page) throw new Error(`unexpected cursor ${cfg?.params?.after}`);
+        return { data: page };
+      });
+    const page = (hostList: string[], after?: string) => ({
+      data: [{ data: hostList.map(value => ({ value, count: 2 })) }],
+      ...(after ? { paging: { next: 'n', cursors: { after } } } : {}),
+    });
+    const readConv = async () => [conv('s1')];
+
+    it('finds the domain on a later page', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      stats({ '': page(['other.example'], 'c1'), c1: page(['site.example']) });
+      const out = await run(campaignScope, { readAdSets: readConv, pixelEventHosts: undefined });
+      expect(out.proceed).toBe(true);
+      expect(mockAxiosGet).toHaveBeenCalledTimes(2);
+      expect(mockAxiosGet.mock.calls[0][1].params.aggregation).toBe('host');
+    });
+
+    it('stops at the first page with a match', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      stats({ '': page(['site.example'], 'c1'), c1: page(['x.example']) });
+      const out = await run(campaignScope, { readAdSets: readConv, pixelEventHosts: undefined });
+      expect(out.proceed).toBe(true);
+      expect(mockAxiosGet).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops paging when the lift deadline passes, and blocks', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      stats({ '': page(['other.example'], 'c1'), c1: page(['site.example']) }, () => { clock += 61_000; });
+      const out = await run(campaignScope, {
+        readAdSets: readConv, pixelEventHosts: undefined, pixelHasRecentActivity: async () => false,
+      });
+      expect(out.proceed).toBe(false);
+      expect(mockAxiosGet).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('4. ad set reads share the launch deadline', () => {
+    it('passes the launch deadline to the ad set reader', async () => {
+      ads([['a1', 's1', TRACKED]]);
+      const start = Date.now();
+      const readAdSets = jest.fn(async () => [adSet('s1')]);
+      await run(campaignScope, { readAdSets });
+      const deadline = (readAdSets.mock.calls[0] as any[])[2];
+      expect(deadline).toBeGreaterThan(start);
+      expect(deadline).toBeLessThanOrEqual(start + 240_000 + 1_000);
+    });
+
+    it('falls back to the full pixel check when the budget runs out mid-read', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      mockAxiosGet.mockImplementation(async (url: string, cfg: any) => {
+        if (!url.endsWith(`${CAMPAIGN}/adsets`) || cfg?.params?.after) throw new Error(`unexpected Graph call ${url}`);
+        expect(cfg.timeout).toBeLessThanOrEqual(30_000);
+        clock += 241_000;
+        return {
+          data: {
+            data: [{ id: 's1', status: 'ACTIVE', optimization_goal: 'LINK_CLICKS', account_id: ACCOUNT }],
+            paging: { next: 'n', cursors: { after: 'c1' } },
+          },
+        };
+      });
+      const out = await gate(creds, CAMPAIGN, 'CAMPAIGN_UPDATE', false, 'sess',
+        { fetchHtml, pixelHasRecentActivity: async () => false }, undefined, [], [], campaignScope);
+      expect(out.proceed).toBe(false);           // LINK_CLICKS would have exempted it
+      expect(mockAxiosGet).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('5. verified app ad sets skip the web-destination requirement', () => {
+    const app = (id: string) => adSet(id, {
+      optimizationGoal: 'APP_INSTALLS', promotedObject: { application_id: '1', object_store_url: 'https://apps.apple.com/app/id1' },
+    });
+    const noUrlAd = () => mockListAds.mockResolvedValue({
+      items: [{ adId: 'a1', adSetId: 's1', campaignId: CAMPAIGN, destinationUrls: [] }], truncated: false, pagesFetched: 1,
+    });
+
+    it('activates an app ad whose only destination is an app store URL', async () => {
+      noUrlAd();
+      const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
+        { readAdSets: async () => [app('s1')] }, { adId: 'a1' });
+      expect(out).toEqual({ proceed: true, notes: [] });
+    });
+
+    it('creates an app ad whose creative has no web destination', async () => {
+      ads([]);
+      const resolveCreativeDestinations = jest.fn(async () => []);
+      const out = await gate(creds, CAMPAIGN, 'AD_CREATE', false, 'sess',
+        { fetchHtml, resolveCreativeDestinations, readAdSets: async () => [app('s1')] }, undefined, [], ['cr1'],
+        { entityType: 'AD', action: 'CREATE', adSetId: 's1', params: { status: 'ACTIVE', adset_id: 's1' } });
+      expect(out.proceed).toBe(true);
+      expect(resolveCreativeDestinations).not.toHaveBeenCalled();
+    });
+
+    it('still blocks a web ad set ad with no readable destination', async () => {
+      noUrlAd();
+      const out = await run({ entityType: 'AD', action: 'UPDATE', adId: 'a1', params: { status: 'ACTIVE' } },
+        { readAdSets: async () => [adSet('s1')] }, { adId: 'a1' });
+      expect(out.proceed).toBe(false);
+    });
+  });
+
+  describe('6. a campaign whose ad sets are all off starts nothing', () => {
+    it('proceeds without checking any page when every ad set is known off', async () => {
+      mockListAds.mockResolvedValue({
+        items: [{ adId: 'a1', adSetId: 's1', campaignId: CAMPAIGN, destinationUrls: [UNTRACKED] }], truncated: true, pagesFetched: 10,
+      });
+      const out = await run(campaignScope, {
+        readAdSets: async () => [conv('s1', { status: 'PAUSED' }), conv('s2', { status: 'CAMPAIGN_PAUSED' })],
+      });
+      expect(out).toEqual({ proceed: true, notes: [] });
+      expect(fetchHtml).not.toHaveBeenCalled();
+      expect(mockRecord).toHaveBeenCalledWith('sess', expect.objectContaining({ outcome: 'passed' }));
+    });
+
+    it('keeps the full check when the ad set read failed', async () => {
+      ads([['a1', 's1', UNTRACKED]]);
+      const out = await run(campaignScope, { readAdSets: async () => { throw new Error('page 3 failed'); } });
+      expect(out.proceed).toBe(false);
+    });
+  });
+
+  describe('7. clicks-goal notes say what actually happened', () => {
+    it('says the page could not be checked when the fetch failed', async () => {
+      ads([['a1', 's1', BROKEN]]);
+      const out = await run(campaignScope, { readAdSets: async () => [adSet('s1')] });
+      expect(out).toEqual({
+        proceed: true,
+        notes: [`Could not check ${BROKEN} for a Meta pixel, so only clicks and impressions are sure to be measured.`],
+      });
+    });
+
+    it('says the pixel is not this account\'s for a foreign pixel', async () => {
+      ads([['a1', 's1', FOREIGN]]);
+      const out = await run(campaignScope, { readAdSets: async () => [adSet('s1')] });
+      expect(out).toEqual({
+        proceed: true,
+        notes: [`The pixel on ${FOREIGN} is not this account's, so only clicks and impressions will be measured.`],
+      });
+    });
   });
 });
