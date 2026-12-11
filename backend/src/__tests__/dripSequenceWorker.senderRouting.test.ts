@@ -55,6 +55,7 @@ import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 const mockDripSequenceDb = dripSequenceDb as jest.Mocked<typeof dripSequenceDb>;
 const mockCrmDb = crmDb as jest.Mocked<typeof crmDb>;
@@ -241,5 +242,50 @@ describe('dripSequenceWorker — leads pushed to Smartlead (ENG-673)', () => {
     await processDueEnrollments();
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(mockDripSequenceDb.advanceEnrollment).toHaveBeenCalledWith('enroll-1', 1, expect.any(String), 'email', false);
+  });
+});
+
+// The same for a lead pushed to a customer's Lemlist campaign, where only a validly signed marker counts.
+describe('dripSequenceWorker — leads pushed to Lemlist', () => {
+  const CAMPAIGN = 'cam_abcd1234';
+  const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+  // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+  const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+    ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+    ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+    ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+    ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+    ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+  ];
+  const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+  beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+  afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+  beforeEach(() => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+    senderConfigWith([{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], 's1');
+    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'resend-1' });
+    mockDripSequenceDb.advanceEnrollment.mockResolvedValue(undefined as any);
+    mockDripSequenceDb.getSequence.mockResolvedValue(sequenceWithStep as any);
+  });
+  const withSystem = (system: Record<string, unknown>) => mockCrmDb.getLeadById.mockResolvedValue({ ...lead, system } as any);
+
+  it('does not email a lead with a signed marker, and skips the step', async () => {
+    withSystem({ [`lemlist_${CAMPAIGN}`]: signed(lead.email) });
+    const stats = await processDueEnrollments();
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(stats).toMatchObject({ sent: 0, skipped: 1 });
+    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false);
+  });
+
+  it('emails a lead whose marker was released', async () => {
+    withSystem({ [`lemlist_${CAMPAIGN}`]: signed(lead.email, 'released') });
+    expect((await processDueEnrollments()).sent).toBe(1);
+  });
+
+  it.each(forged(lead.email))('emails a lead whose marker is %s: it suppresses nothing', async (_what, system) => {
+    withSystem(system);
+    expect((await processDueEnrollments()).sent).toBe(1);
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
   });
 });

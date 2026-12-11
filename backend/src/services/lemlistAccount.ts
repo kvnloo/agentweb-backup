@@ -1,6 +1,7 @@
 import { connectionOf, fail, lemlistFailure, resolveOrFail, type Fail, type LemlistFailureVerdict, type Resolved, type ResolvedLemlist } from "./lemlistResult";
 import type { EnsureHooksResult } from "./lemlistEventRegistration";
 import { LemlistApiError } from "./lemlistService";
+import { isLooseningReplyChange, LEMLIST_LOOSENING_BLOCKED_MESSAGE } from "./lemlistFlags";
 import type {
   LemlistCampaignStats, LemlistCampaignSummary, LemlistMailbox, LemlistReplySettings, LemlistSequenceStep, LemlistTeamSender, ReplyProgress,
 } from "./lemlistService";
@@ -23,6 +24,8 @@ export interface LemlistAccountDeps {
     updateReplySettings(apiKey: string, campaignId: string, change: { campaignProgress?: ReplyProgress; disableOutOfOffice?: boolean }): Promise<LemlistReplySettings>;
   };
   syncWebhooks(resolved: Resolved): Promise<EnsureHooksResult>;
+  /** The push kill switch (LEMLIST_PUSH_ENABLED): a change that loosens reply handling needs it, a protective one does not. */
+  pushEnabled(): boolean;
   now(): Date;
 }
 
@@ -90,6 +93,8 @@ export class LemlistAccountService {
     if (change.campaignProgress === undefined && change.disableOutOfOffice === undefined) return fail(400, "invalid_request", "Say what to change: campaignProgress and/or disableOutOfOffice.");
     if (change.campaignProgress !== undefined && !["continue", "pause", "stop"].includes(change.campaignProgress)) return fail(400, "invalid_request", "campaignProgress must be continue, pause or stop.");
     if (change.disableOutOfOffice !== undefined && typeof change.disableOutOfOffice !== "boolean") return fail(400, "invalid_request", "disableOutOfOffice must be true or false.");
+    // Protective changes (stop, pause, detection on) only ever reduce email and are never blocked by the push kill switch; loosening ones (continue, detection off) need it.
+    if (isLooseningReplyChange(change) && !this.deps.pushEnabled()) return fail(503, "push_disabled", LEMLIST_LOOSENING_BLOCKED_MESSAGE);
     return this.withKey(userId, accountId, "the campaign's settings", async r => ({ campaignId, settings: await this.deps.lemlist.updateReplySettings(r.apiKey, campaignId, change) }));
   }
 

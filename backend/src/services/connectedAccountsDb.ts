@@ -320,6 +320,12 @@ export interface LemlistConfig extends BaseOAuthConfig {
   team_id: string;
   /** Set when Lemlist rejected the key on a probe; cleared by a reconnect. See services/lemlistConnection.ts. */
   needs_reconnect?: boolean;
+  /**
+   * The replies this connection has already settled, so a restart or another instance does not count an auto-reply or pause a resumed lead again
+   * (`k` the Lemlist activity id, `o` "done" or "ignored", `t` epoch ms). At most 300, none older than 72 hours. See services/lemlistSettledEvents.ts.
+   * Old records simply lack it.
+   */
+  recentEvents?: Array<{ k: string; o: 'done' | 'ignored'; t: number }>;
 }
 
 /**

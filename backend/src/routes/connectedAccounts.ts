@@ -18,7 +18,6 @@ import { can } from "../services/orgAuthz";
 import { assertOwnedMetaPixel } from '../services/metaAccountCredentials';
 import { DEFAULT_DAILY_INVITE_CAP } from '../services/linkedInWritePacer';
 import { prepareSmartleadEventCleanup } from '../services/smartleadEventCleanup';
-import { prepareLemlistWebhookCleanup } from '../services/lemlistRuntime';
 import { cronJobRegistry } from '../utils/cronJobRegistry';
 
 /**
@@ -516,11 +515,12 @@ router.delete('/connected-accounts/:platform', authenticateToken, async (req: an
     // ENG-673: take AgentWeb's event webhook off the customer's Smartlead campaigns, with the key found while it is still stored. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' ? await prepareSmartleadEventCleanup(userId, `smartlead-${userId}`) : null;
     // Lemlist: take AgentWeb's webhooks off the customer's Lemlist team, with the key read while it is still stored. Best effort.
-    const lemlistCleanup = platform === 'lemlist' ? await prepareLemlistWebhookCleanup(userId, `lemlist-${userId}`) : null;
+    // lemlistRuntime pulls in the CRM, alert and e-mail services, so it is loaded only when a Lemlist connection is removed.
+    // The webhooks come off first (waited for, at most 10 seconds in all, key read before the record is deleted); the record is removed whatever happens there.
+    if (platform === 'lemlist') await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, `lemlist-${userId}`);
 
     await deleteAccount(userId, platform);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
-    if (lemlistCleanup) void cronJobRegistry.track('LemlistWebhookCleanup', lemlistCleanup.run());
     res.json({ success: true, message: `${platform} account(s) disconnected` });
   } catch (error) {
     console.error('Delete Account Error:', error);
@@ -571,11 +571,11 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // ENG-673: only the caller's OWN Smartlead connection (id smartlead-<userId>): an admin whose delete of a teammate's id removes nothing must not
     // strip that teammate's webhooks. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' && accountId === `smartlead-${userId}` ? await prepareSmartleadEventCleanup(userId, accountId) : null;
-    const lemlistCleanup = platform === 'lemlist' && accountId === `lemlist-${userId}` ? await prepareLemlistWebhookCleanup(userId, accountId) : null;
+    // Same for Lemlist: only the caller's OWN connection, and the Lemlist code is loaded only then.
+    if (platform === 'lemlist' && accountId === `lemlist-${userId}`) await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, accountId);
 
     await deleteAccountById(userId, platform, storedAccountId);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
-    if (lemlistCleanup) void cronJobRegistry.track('LemlistWebhookCleanup', lemlistCleanup.run());
     res.json({ success: true, message: `${platform} account ${accountId} disconnected` });
   } catch (error) {
     console.error('Delete Account By ID Error:', error);

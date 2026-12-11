@@ -1,4 +1,5 @@
-import { getAccountsWithOwnerIncludingOrgShared, updateAccountConfig } from './connectedAccountsDb';
+import { getAccountByIdConsistent, getAccountsWithOwnerIncludingOrgShared, updateAccountConfig } from './connectedAccountsDb';
+import { mergeSettled, readSettled, sameDecisions, type SettledEntry } from './lemlistSettledEvents';
 import { getTeam, LemlistApiError, scrubLemlistSecrets } from './lemlistService';
 import { decryptPassword } from '../utils/crypto';
 
@@ -90,6 +91,15 @@ export async function resolveLemlist(userId: string, accountId?: string): Promis
   return { ok: true, apiKey, ownerUserId, accountId: account.account_id, accountName: account.account_name, ...(typeof teamId === 'string' ? { teamId } : {}) };
 }
 
+/**
+ * Is there a stored Lemlist connection with this id, owned by this user? Existence only: no key is read or probed, so it is cheap enough for
+ * every webhook delivery. A connection whose key was rejected still exists (its events are still wanted); a removed one does not.
+ */
+export async function lemlistConnectionExists(ownerUserId: string, accountId: string): Promise<boolean> {
+  const all = await getAccountsWithOwnerIncludingOrgShared(ownerUserId);
+  return all.some(a => a.platform === 'lemlist' && a.account_id === accountId && (a.userId ?? ownerUserId) === ownerUserId);
+}
+
 /** Call after a Lemlist request failed. A 401/403 is checked with an independent probe before the key is flagged dead. */
 export async function reportLemlistFailure(resolved: Extract<ResolvedLemlist, { ok: true }>, error: unknown): Promise<LemlistFailureVerdict> {
   if (!(error instanceof LemlistApiError) || (error.status !== 401 && error.status !== 403)) return 'not_an_auth_error';
@@ -99,4 +109,27 @@ export async function reportLemlistFailure(resolved: Extract<ResolvedLemlist, { 
     return 'key_rejected';
   }
   return error.status === 403 && probe === 'ok' ? 'forbidden_resource' : 'transient_auth_error';
+}
+
+/**
+ * The replies this connection has already settled (lemlistSettledEvents.ts), read fresh from the owner's record. Empty for a record that has none (an old
+ * one) and when the record cannot be read: the caller then relies on its own memory and the reply is handled as it always was.
+ */
+export async function readLemlistSettledEvents(ownerUserId: string, accountId: string): Promise<SettledEntry[]> {
+  const account = await getAccountByIdConsistent(accountId, ownerUserId, 'lemlist');
+  return readSettled((account?.config as { recentEvents?: unknown } | undefined)?.recentEvents);
+}
+
+/**
+ * Adds settled replies to the connection's record as a UNION with whatever is stored now, pruned and bounded. updateAccountConfig re-reads the record and
+ * calls this mutation again on a collision (a compare-and-swap on the stored accounts, at most three tries), so two instances writing at once keep each
+ * other's entries. A write that would change nothing is skipped. Throws when the write cannot be made: the caller logs it and carries on.
+ */
+export async function writeLemlistSettledEvents(ownerUserId: string, accountId: string, entries: ReadonlyArray<SettledEntry>, nowMs: number): Promise<void> {
+  await updateAccountConfig(ownerUserId, 'lemlist', accountId, fresh => {
+    const stored = readSettled(fresh.recentEvents);
+    const merged = mergeSettled([stored, entries], nowMs);
+    if (sameDecisions(stored, merged)) return { updates: {}, skip: true };
+    return { updates: { recentEvents: merged } };
+  });
 }

@@ -1,4 +1,5 @@
 import { LemlistApiError } from "./lemlistService";
+import { cardText } from "./smartleadPushApprovalGate";
 
 export interface LemlistCandidate {
   accountId: string;
@@ -24,7 +25,7 @@ export const fail = (status: number, code: string, message: string, details?: un
 export async function resolveOrFail(resolveKey: (userId: string, accountId?: string) => Promise<ResolvedLemlist>, userId: string, accountId?: string): Promise<Resolved | Fail> {
   const r = await resolveKey(userId, accountId);
   if (r.ok) return r;
-  if (r.reason === "choose") return fail(409, "choose_connection", r.message, r.candidates.map(c => ({ accountId: c.accountId, accountName: c.accountName, shared: c.ownerUserId !== userId })));
+  if (r.reason === "choose") return fail(409, "choose_connection", r.message, r.candidates.map(c => ({ accountId: c.accountId, accountName: c.accountName === undefined ? undefined : lemlistDisplayName(c.accountName), shared: c.ownerUserId !== userId })));
   return fail(r.reason === "not_connected" ? 404 : 422, r.reason, r.message);
 }
 
@@ -46,4 +47,14 @@ export async function lemlistFailure(
   return fail(502, "lemlist_error", `Could not reach Lemlist to read ${what}. Try again shortly.`);
 }
 
-export const connectionOf = (userId: string, r: Resolved) => ({ accountId: r.accountId, name: r.accountName, shared: r.ownerUserId !== userId });
+/**
+ * A connection or team name as it is shown or echoed (cards, previews, connection lists, tool errors). The name comes from Lemlist's team name, which a team owner types
+ * freely: markup, line breaks, direction overrides and any length. Made safe once, here: tags and the characters that start one are removed, control and direction
+ * characters become a space, and it is cut at `max` characters (60 by default), as the card text is.
+ */
+export function lemlistDisplayName(value: unknown, max = 60): string {
+  const plain = String(value ?? "").replace(/<[^<>]{0,500}>/g, " ").replace(/[<>{}]/g, " ");
+  return cardText(plain, max);
+}
+
+export const connectionOf = (userId: string, r: Resolved) => ({ accountId: r.accountId, name: lemlistDisplayName(r.accountName), shared: r.ownerUserId !== userId });

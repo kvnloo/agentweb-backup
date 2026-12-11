@@ -1,6 +1,6 @@
 jest.mock("../../config/jwt", () => ({ getJwtSecret: () => "jwt-secret" }));
 import { lemlistWebhookSecret, signLemlistWebhookToken, verifyLemlistWebhookToken } from "../lemlistWebhookToken";
-import { lemlistEnabled, lemlistPushEnabled } from "../lemlistFlags";
+import { isLooseningReplyChange, lemlistEnabled, lemlistPushEnabled } from "../lemlistFlags";
 
 describe("Lemlist webhook token", () => {
   it("verifies only the exact connection and event type it was made for", () => {
@@ -30,5 +30,12 @@ describe("Lemlist flags", () => {
     expect(lemlistEnabled({ LEMLIST_INTEGRATION_ENABLED: "true" })).toBe(true);
     expect(lemlistPushEnabled({ LEMLIST_PUSH_ENABLED: "true" })).toBe(false);
     expect(lemlistPushEnabled({ LEMLIST_INTEGRATION_ENABLED: "true", LEMLIST_PUSH_ENABLED: "true" })).toBe(true);
+  });
+});
+
+describe("which reply-settings changes loosen (and so need the push kill switch)", () => {
+  it("continue, and detection OFF, loosen; stop, pause and detection ON never do", () => {
+    for (const change of [{ campaignProgress: "continue" }, { disableOutOfOffice: true }, { campaignProgress: "stop", disableOutOfOffice: true }, { campaignProgress: "continue", disableOutOfOffice: false }]) expect(isLooseningReplyChange(change)).toBe(true);
+    for (const change of [{ campaignProgress: "stop" }, { campaignProgress: "pause" }, { disableOutOfOffice: false }, { campaignProgress: "pause", disableOutOfOffice: false }, {}]) expect(isLooseningReplyChange(change)).toBe(false);
   });
 });

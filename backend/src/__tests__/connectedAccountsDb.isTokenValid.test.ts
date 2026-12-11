@@ -163,3 +163,26 @@ describe('isTokenValid and a dead credential', () => {
     ).resolves.toBe(false);
   });
 });
+
+/**
+ * Lemlist stores its API key the way Smartlead does: it never expires, and `needs_reconnect` is set only after Lemlist rejected the key. A
+ * flagged key must not be handed to Emma as an active account while Settings shows "Reconnect required" (services/lemlistConnection.ts).
+ */
+describe('isTokenValid and a Lemlist key', () => {
+  const lemlist = (config: Record<string, unknown> = {}): any => ({
+    platform: 'lemlist',
+    account_id: 'lemlist-u1',
+    account_name: 'Lemlist',
+    // A key never expires: the stored expiry is far in the future, and there is no refresh_token.
+    config: { account_type: 'api_key', access_token: 'ciphertext', token_expires_at: Date.now() + 10 * 365 * 24 * 3_600_000, team_id: 'tea_1', ...config },
+  });
+
+  it('reports a key Lemlist rejected as invalid', async () => {
+    await expect(isTokenValid(lemlist({ needs_reconnect: true }))).resolves.toBe(false);
+  });
+
+  it('reports a working key as valid, flagged false or not at all', async () => {
+    await expect(isTokenValid(lemlist())).resolves.toBe(true);
+    await expect(isTokenValid(lemlist({ needs_reconnect: false }))).resolves.toBe(true);
+  });
+});

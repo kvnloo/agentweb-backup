@@ -869,6 +869,9 @@ createTestAccount().then(async () => {
       // customer's other Lemlist campaigns). A no-op unless LEMLIST_INTEGRATION_ENABLED=true; NOT behind the push kill switch.
       try {
         const { pollLemlistEvents } = await import('./services/lemlistRuntime');
+        const { lemlistMarkerSecretWarning } = await import('./services/lemlistMarkers');
+        const markerWarning = lemlistMarkerSecretWarning();
+        if (markerWarning) console.error(markerWarning);
         setTimeout(() => {
           let polling = false; // never overlap two passes
           const poll = () => {

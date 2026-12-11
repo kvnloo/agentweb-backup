@@ -1,6 +1,7 @@
 import { LEMLIST_EVENT_TYPES, parseLemlistEvent } from "./lemlistEvents";
 import type { LemlistEventOutcome } from "./lemlistEventService";
 import type { LemlistEvent } from "./lemlistEvents";
+import { logSafe, redactEmails } from "./lemlistLogSafe";
 
 /**
  * The polling fallback behind the Lemlist webhooks: reads the team's recent activities (`GET /activities`) of every type we subscribe to and
@@ -14,6 +15,8 @@ export interface PollDeps {
   listActivities(type: string, minDate: string, offset: number, limit: number): Promise<Record<string, unknown>[]>;
   handle(event: LemlistEvent): Promise<LemlistEventOutcome>;
   log(line: string): void;
+  /** Failures (a read that failed, an event that could not be handled, a reply that could not be stopped); falls back to `log`. */
+  error?(line: string): void;
 }
 
 export interface AccountPollResult {
@@ -29,9 +32,12 @@ const MAX_PAGES = 10;
 
 export async function pollLemlistAccount(deps: PollDeps, args: { since: Date }): Promise<AccountPollResult> {
   const out: AccountPollResult = { read: 0, handled: 0, changed: 0, failed: 0 };
+  const fail = (line: string): void => (deps.error ?? deps.log)(line);
   const minDate = args.since.toISOString();
   const seen = new Set<string>();
   for (const type of LEMLIST_EVENT_TYPES) {
+    let pagesRead = 0;
+    let lastPageFull = false;
     for (let page = 0; page < MAX_PAGES; page++) {
       let rows: Record<string, unknown>[];
       try {
@@ -42,9 +48,11 @@ export async function pollLemlistAccount(deps: PollDeps, args: { since: Date }):
         if (status === 401 || status === 403) throw e;
         // One type Lemlist refuses (or a blip) must not cost the other types their pass; the next run reads the window again.
         out.failed++;
-        deps.log(`[LemlistPoll] reading ${type} failed: ${e instanceof Error ? e.message : String(e)}`);
+        fail(`[LemlistPoll] reading ${type} failed: ${logSafe(redactEmails(e instanceof Error ? e.message : String(e)), 300)}`);
         break;
       }
+      pagesRead++;
+      lastPageFull = rows.length >= PAGE;
       out.read += rows.length;
       for (const row of rows) {
         const parsed = parseLemlistEvent(row, { polled: true });
@@ -54,13 +62,22 @@ export async function pollLemlistAccount(deps: PollDeps, args: { since: Date }):
           const r = await deps.handle(parsed.event);
           out.handled++;
           out.changed += r.changed;
+          // The reply is recorded in the CRM, but the lead could not be stopped in the customer's other campaigns: counted, and the next run (the
+          // window overlaps) tries the stop again. The event service has already logged which campaigns, at error level.
+          if ((r.stopFailures ?? 0) > 0 || r.keyUnavailable) {
+            out.failed++;
+            fail(`[LemlistPoll] reply ${logSafe(parsed.event.eventKey)}: the lead was not stopped in all other campaigns (failed=${r.stopFailures ?? 0}${r.keyUnavailable ? ", key unavailable" : ""}); the next run tries again`);
+          }
         } catch (e) {
           out.failed++;
-          deps.log(`[LemlistPoll] event ${parsed.event.eventKey} failed: ${e instanceof Error ? e.message : String(e)}`);
+          fail(`[LemlistPoll] event ${logSafe(parsed.event.eventKey)} failed: ${logSafe(redactEmails(e instanceof Error ? e.message : String(e)), 300)}`);
         }
       }
-      if (rows.length < PAGE) break;
+      if (!lastPageFull) break;
     }
+    // Every one of the MAX_PAGES pages was full: there may be more activities in the window than were read. Said out loud, because the next run reads
+    // the same window (so an unread reply is retried), but a backlog bigger than the cap would otherwise be dropped without a trace.
+    if (pagesRead === MAX_PAGES && lastPageFull) deps.log(`[LemlistPoll] ${type}: read the maximum ${MAX_PAGES * PAGE} activities (${MAX_PAGES} pages) in the window; older ones in it were not read this run`);
   }
   return out;
 }
