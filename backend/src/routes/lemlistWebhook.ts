@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import { lemlistWebhookSecret, verifyLemlistWebhookToken } from "../services/lemlistWebhookToken";
 import { LEMLIST_EVENT_TYPES, ignoredReplyEventKey, parseLemlistEvent } from "../services/lemlistEvents";
 import { lemlistEnabled } from "../services/lemlistFlags";
+import { lemlistSettingsReady } from "../services/lemlistSettings";
 import { getLemlistEventService } from "../services/lemlistRuntime";
 import { logIds, logSafe, redactEmails } from "../services/lemlistLogSafe";
 
@@ -35,7 +36,7 @@ const decodeId = (raw: string): string | null => {
   }
 };
 
-const gate: express.RequestHandler = (req, res, next) => {
+const gate: express.RequestHandler = async (req, res, next) => {
   const m = PATH.exec(req.path);
   let ok = false;
   try {
@@ -47,6 +48,8 @@ const gate: express.RequestHandler = (req, res, next) => {
     return res.status(500).json({}); // the secret could not be read: nothing can be verified
   }
   if (!ok) return res.status(401).json({});
+  // A delivery at boot waits for the first read of the settings secret: answering "disabled" would lose it (Lemlist does not resend a 200).
+  await lemlistSettingsReady();
   if (!lemlistEnabled()) return res.status(200).json({ ok: true, ignored: "disabled" });
   next();
 };
