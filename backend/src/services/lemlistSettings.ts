@@ -46,8 +46,19 @@ export async function loadLemlistSettings(read: typeof getSecret = getSecret, ex
   }
 }
 
-/** Loads at startup, then keeps the values fresh. */
-export async function startLemlistSettingsRefresh(): Promise<void> {
-  setInterval(() => void loadLemlistSettings(), LEMLIST_SETTINGS_REFRESH_MS).unref();
-  await loadLemlistSettings();
+let started: Promise<void> | undefined;
+
+/**
+ * Loads at startup, then keeps the values fresh. Every process that reads the switches calls it: the server and the forked chat worker,
+ * which does not share this module's memory. Safe to call again.
+ */
+export function startLemlistSettingsRefresh(): Promise<void> {
+  if (!started) {
+    setInterval(() => void loadLemlistSettings(), LEMLIST_SETTINGS_REFRESH_MS).unref();
+    started = loadLemlistSettings();
+  }
+  return started;
 }
+
+/** Resolves once the first read has finished; at once when nothing started one. */
+export const lemlistSettingsReady = (): Promise<void> => started ?? Promise.resolve();
