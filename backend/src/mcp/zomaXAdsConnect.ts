@@ -21,6 +21,7 @@ import { xAccessToken, xAdsListAll, xAuthorizeUrl, xRequestToken, type XFetch } 
 import type { XAdsCredentials } from '../utils/secretsManager';
 import { xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 
 export const X_ADS_START_PATH = '/api/oauth/x-ads/start';
 export const X_ADS_CALLBACK_PATH = '/api/oauth/x-ads/callback';
@@ -73,6 +74,8 @@ export interface ZomaXAdsConnectDeps {
   pending: PendingXConnects;
   now: () => number;
   fetchImpl?: XFetch;
+  /** Where a failed connect is recorded for the waiting agent (zoma_status). Absent: not recorded. */
+  connectFailures?: ZomaConnectFailureStore;
 }
 
 export type XConnectStep =
@@ -98,8 +101,11 @@ export async function startXAdsConnect(t: unknown, deps: ZomaXAdsConnectDeps): P
 export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_verifier?: unknown; denied?: unknown }, deps: ZomaXAdsConnectDeps): Promise<XConnectStep> {
   if (!deps.enabled()) return page(404, 'Not found', 'Not found.');
   if (typeof query.denied === 'string') {
-    deps.pending.take(query.denied, deps.now());
-    return page(200, 'X Ads not connected', `You declined access on X, so nothing was connected.\n\n${BACK}`);
+    const declined = deps.pending.take(query.denied, deps.now());
+    const title = 'X Ads not connected';
+    const message = 'You declined access on X, so nothing was connected.';
+    if (declined) await noteZomaConnectFailure(deps.connectFailures, declined.userId, 'x_ads', { title, message }, deps.now());
+    return page(200, title, `${message}\n\n${BACK}`);
   }
   if (typeof query.oauth_token !== 'string' || typeof query.oauth_verifier !== 'string') {
     return page(400, 'Missing parameters', `X did not return the expected parameters.\n\n${BACK}`);
@@ -116,7 +122,10 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
   });
   const usable = accounts.filter((a) => a && a.id && !a.deleted);
   if (!usable.length) {
-    return page(200, 'No X Ads account', `This X login (@${access.screenName ?? 'unknown'}) cannot manage any X Ads account. Create one at https://ads.x.com (or ask its owner to add you).\n\n${BACK}`);
+    const title = 'No X Ads account';
+    const message = `This X login (@${access.screenName ?? 'unknown'}) cannot manage any X Ads account. Create one at https://ads.x.com (or ask its owner to add you).`;
+    await noteZomaConnectFailure(deps.connectFailures, pending.userId, 'x_ads', { title, message }, deps.now());
+    return page(200, title, `${message}\n\n${BACK}`);
   }
   for (const a of usable) {
     await deps.saveAccount(pending.userId, 'x_ads', {
@@ -135,6 +144,7 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
       },
     });
   }
+  await clearZomaConnectFailure(deps.connectFailures, pending.userId);
   return page(200, 'X Ads connected', `Thank you. Your X Ads ${usable.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${usable.map((a) => a.name ?? a.id).join(', ')}.\n\n${ZOMA_AGENT_CONTINUES}`);
 }
 
@@ -149,6 +159,7 @@ export function defaultZomaXAdsConnectDeps(): ZomaXAdsConnectDeps {
     saveAccount: async (userId, platform, input) => (await import('../services/connectedAccountsDb')).createAccount(userId, platform, input, { resetSharing: true }),
     pending: defaultPendingXConnects,
     now: () => Date.now(),
+    connectFailures: defaultZomaConnectFailureStore,
   };
 }
 

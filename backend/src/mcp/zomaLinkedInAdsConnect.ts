@@ -36,6 +36,7 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import type { LinkedInAdsAccountChoice, LinkedInAdsConnectResult, LinkedInAdsFinalizeResult } from '../services/linkedInAdsOAuthFinalize';
@@ -58,6 +59,8 @@ export interface ZomaLinkedInAdsDeps {
   getUserEmail?: (userId: string) => Promise<string | undefined>;
   /** ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true"; defaults to linkedInAdsToolkitEnabled(). Off: these pages are not offered. */
   enabled?: () => boolean;
+  /** Where a failed connect is recorded for the waiting agent (zoma_status). Absent: not recorded. */
+  connectFailures?: ZomaConnectFailureStore;
 }
 
 /** The scopes Zoma asks for now for this user (the same call the connect link uses): the mode's plus those already stored. */
@@ -87,6 +90,7 @@ export const defaultZomaLinkedInAdsDeps: ZomaLinkedInAdsDeps = {
     const user = await (await import('../services/db')).userDb.getUserById(userId);
     return typeof user?.email === 'string' ? user.email : undefined;
   },
+  connectFailures: defaultZomaConnectFailureStore,
 };
 
 /** LinkedIn off: a Zoma LinkedIn page names nothing LinkedIn-specific and answers like an unknown route. */
@@ -130,9 +134,12 @@ interface FailedPage {
   title: string;
   message: string;
   steps?: readonly string[];
+  /** False when this page can also follow a connect that already succeeded (a reloaded page): not reported as a failure. */
+  record?: boolean;
 }
 
-async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaLinkedInAdsDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
+async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaLinkedInAdsDeps, { status, title, message, steps, record = true }: FailedPage): Promise<PageStep> {
+  if (record) await noteZomaConnectFailure(deps.connectFailures, userId, 'linkedin_ads', { title, message });
   const retryUrl = await retryLink(userId, chainIat, deps);
   return {
     kind: 'page',
@@ -222,6 +229,8 @@ export async function completeLinkedInAdsConnect(
       status: 502,
       title: 'LinkedIn Ads not connected',
       message: 'We could not finish connecting LinkedIn Ads. Please try again. (If this page was reloaded after it said "LinkedIn Ads connected", you are already done.)',
+      // A reloaded "connected" page lands here too (its code is spent): not reported as a failure.
+      record: false,
     });
   }
 
@@ -304,9 +313,10 @@ async function connectAccounts(
   }
   if (!result.ok) {
     logZomaSetup({ userId, step: 'linkedin_connect', outcome: 'rejected', reason: result.reason });
-    return failedPage(userId, chainIat, deps, { status: 400, title: 'LinkedIn Ads not connected', message: 'This connection expired before it finished. (If it already said "LinkedIn Ads connected", you are already done.)' });
+    return failedPage(userId, chainIat, deps, { status: 400, title: 'LinkedIn Ads not connected', message: 'This connection expired before it finished. (If it already said "LinkedIn Ads connected", you are already done.)', record: false });
   }
   logZomaSetup({ userId, step: 'linkedin_connect', outcome: 'ok', reason: `${result.accounts.length}_ad_accounts${result.kept.length ? `_${result.kept.length}_kept` : ''}${result.replaced.length ? `_${result.replaced.length}_replaced_dead` : ''}` });
+  await clearZomaConnectFailure(deps.connectFailures, userId);
   return connectedPage(result.accounts.length, result.kept.length, result.replaced.length);
 }
 

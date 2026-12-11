@@ -29,6 +29,7 @@ import {
 } from './zomaSetupLinks';
 import { ZOMA_GOOGLE_NEW_ACCOUNT_STEPS } from './zomaAdsExperience';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { GoogleAdsInsufficientScopesError, googleAdsErrorCodes } from '../services/googleAdsOAuthErrors';
@@ -46,6 +47,8 @@ export interface ZomaGoogleDeps {
   mintLink: (userId: string, chainIat?: number) => Promise<string>;
   /** ZOMA_GOOGLE_ENABLED; defaults to googleToolkitEnabled(). Off: these pages are not offered. */
   enabled?: () => boolean;
+  /** Where a failed connect is recorded for the waiting agent (zoma_status). Absent: not recorded. */
+  connectFailures?: ZomaConnectFailureStore;
 }
 
 export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
@@ -64,6 +67,7 @@ export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
     (await import('../services/googleAdsOAuthFinalize')).connectGoogleAdsAccounts({ userId, tokenSessionId, customerIds }),
   mintLink: async (userId, chainIat) =>
     (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims('google_ads', chainIat)),
+  connectFailures: defaultZomaConnectFailureStore,
 };
 
 /** ZOMA_GOOGLE_ENABLED off: a Zoma Google page names nothing Google-specific. */
@@ -118,9 +122,12 @@ interface FailedPage {
   title: string;
   message: string;
   steps?: readonly string[];
+  /** False when this page can also follow a connect that already succeeded (a reloaded page): not reported as a failure. */
+  record?: boolean;
 }
 
-async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaGoogleDeps, { status, title, message, steps }: FailedPage): Promise<PageStep> {
+async function failedPage(userId: string, chainIat: number | undefined, deps: ZomaGoogleDeps, { status, title, message, steps, record = true }: FailedPage): Promise<PageStep> {
+  if (record) await noteZomaConnectFailure(deps.connectFailures, userId, 'google_ads', { title, message });
   const retryUrl = await retryLink(userId, chainIat, deps);
   return {
     kind: 'page',
@@ -222,6 +229,8 @@ export async function completeGoogleConnect(
       message: scopes
         ? 'Google Ads permission was not granted. Try again and allow all requested permissions (a Google Workspace admin can also restrict third-party apps).'
         : 'We could not finish connecting Google Ads. Please try again. (If this page was reloaded after it said "Google Ads connected", you are already done.)',
+      // A reloaded "connected" page lands here too (its code is spent), so only the missing permission is reported.
+      record: scopes,
     });
   }
 
@@ -263,8 +272,9 @@ async function connectAccounts(userId: string, chainIat: number | undefined, tok
   }
   if (!result.ok) {
     logZomaSetup({ userId, step: 'google_connect', outcome: 'rejected', reason: result.reason });
-    return failedPage(userId, chainIat, deps, { status: 400, title: 'Google Ads not connected', message: 'This connection expired before it finished. (If it already said "Google Ads connected", you are already done.)' });
+    return failedPage(userId, chainIat, deps, { status: 400, title: 'Google Ads not connected', message: 'This connection expired before it finished. (If it already said "Google Ads connected", you are already done.)', record: false });
   }
+  await clearZomaConnectFailure(deps.connectFailures, userId);
   logZomaSetup({ userId, step: 'google_connect', outcome: 'ok', reason: `${result.connected}_ad_accounts` });
   return connectedPage(result.connected);
 }

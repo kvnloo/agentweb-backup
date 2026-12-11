@@ -296,6 +296,8 @@ export interface User {
   /** ENG-3128: answer to the Zoma "How familiar are you with ads?" question (see mcp/zomaAdsExperience.ts). */
   zomaAdsExperience?: string;
   zomaAdsExperienceAt?: string;
+  /** The last Zoma browser connect that ended on a failure page; cleared by the next successful connect (see mcp/zomaConnectFailure.ts). */
+  zomaLastConnectFailure?: { platform: string; title: string; message: string; at: string } | null;
   signupSource?: "password" | "oauth" | "waitlist" | "admin" | string; // How the account was created. Set at signup; do not mutate.
   funnelStatus?: string | null; // Admin-owned business funnel status for triage/prioritization.
   supportNote?: string;

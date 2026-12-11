@@ -43,6 +43,7 @@ import {
 } from './zomaBilling';
 
 import { ZomaNotReadyError } from './zomaErrors';
+import { parseZomaConnectFailure, zomaConnectFailureText, type ZomaConnectFailure } from './zomaConnectFailure';
 
 export { ZomaNotReadyError };
 
@@ -174,6 +175,11 @@ export interface ZomaReadiness {
    * and nothing that only matters for changes (payment method, Facebook Page, plan) is a step.
    */
   read_only?: true;
+  /**
+   * The last browser connect that ended on a failure page (declined, no ad account on that login, a platform
+   * error), until a later connect succeeds. A new one ends a zoma_status wait like any other change.
+   */
+  connect_failure?: ZomaConnectFailure;
 }
 
 export interface ZomaOnboardingDeps {
@@ -505,6 +511,8 @@ export async function getZomaReadiness(
     email: user.email, payment, meta, writes_enabled, ads_experience: adsExperience, blocker, next_step: null,
     google_ads: { available: false, ready: false, accounts: [], writes_enabled: false, reason: 'google_ads_provider_disabled' },
   };
+  const connectFailure = parseZomaConnectFailure(user.zomaLastConnectFailure);
+  if (connectFailure) readiness.connect_failure = connectFailure;
 
   // ENG-2823: Google Ads is provider #2. Connecting either platform is enough to use Zoma;
   // a missing one is offered with its own connect link but is not a required next step.
@@ -738,6 +746,7 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
       : []),
     ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig(), audience)] : []),
     ...(r.read_only ? ['', ZOMA_READ_ONLY_STATUS_NOTE] : []),
+    ...(r.connect_failure ? ['', zomaConnectFailureText(r.connect_failure)] : []),
     '',
     r.next_step ?? zomaAllSetText(
       r.docs_url ?? zomaDocsUrl(),
@@ -791,7 +800,7 @@ export const ZOMA_STATUS_WAIT_POLL_MS = 3_000;
 
 /** What the user can finish in a browser. A change in any of these ends the wait. */
 function setupSignature(r: ZomaReadiness, planPart?: string): string {
-  return JSON.stringify([
+  const parts: unknown[] = [
     r.ads_experience,
     r.payment.ready,
     r.meta.ready,
@@ -808,7 +817,11 @@ function setupSignature(r: ZomaReadiness, planPart?: string): string {
     // Only a plan step still open counts (absent, or publish allowed, read the same with or without the plan).
     // A plan that could not be read is unknown, never a state of its own.
     planPart ?? (r.plan?.check_failed ? 'plan:?' : r.plan && !r.plan.publish_enabled ? `plan:${r.plan.status}` : 'plan:ok'),
-  ]);
+  ];
+  // A failed browser connect is a change the waiting agent must hear about. Added only when present, so a
+  // setup_state minted without one reads the same as before this field existed.
+  if (r.connect_failure) parts.push(`connect_failure:${r.connect_failure.platform}:${r.connect_failure.at}`);
+  return JSON.stringify(parts);
 }
 
 /** Every plan part a setup signature can carry (Stripe subscription statuses, no plan, plan ok, unknown). */
@@ -854,7 +867,7 @@ async function readMetaSideStep(userId: string, deps: ZomaOnboardingDeps, step: 
 const PLAN_POLL_EVERY = 3;
 
 type SetupWait =
-  | { changed: boolean; seconds: number; baseline: string; already?: true }
+  | { changed: boolean; seconds: number; baseline: string; startedAt: number; already?: true }
   | { skipped: 'meta_read_failed' };
 
 async function waitForSetupChange(
@@ -863,6 +876,7 @@ async function waitForSetupChange(
 ): Promise<SetupWait> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const ro = readOnly ? { readOnly: true } : {};
+  const startedAt = deps.now();
   const first = await getZomaReadiness(userId, deps, { mintLinks: false, planState: true, ...ro });
   // Watch the plan only while a plan step is open and it could be read; otherwise it cannot change by itself.
   const watchPlan = Boolean(first.plan && !first.plan.publish_enabled && !first.plan.check_failed);
@@ -874,8 +888,8 @@ async function waitForSetupChange(
   if (metaSide && !watchMeta && since === undefined) return { skipped: 'meta_read_failed' };
   const baseline = since ?? setupStateToken(setupSignature(first));
   // The Meta-side step already shows as done on the ad account: nothing to wait for.
-  if (watchMeta && (metaBefore === 'accepted' || metaBefore === 'set')) return { changed: true, seconds: 0, baseline, already: true };
-  if (since !== undefined && !matchesSetupState(first, since)) return { changed: true, seconds: 0, baseline };
+  if (watchMeta && (metaBefore === 'accepted' || metaBefore === 'set')) return { changed: true, seconds: 0, baseline, startedAt, already: true };
+  if (since !== undefined && !matchesSetupState(first, since)) return { changed: true, seconds: 0, baseline, startedAt };
   let lastPlan = watchPlan ? first.plan : undefined;
   const signatureOf = (r: ZomaReadiness) => setupSignature({ ...r, plan: lastPlan });
   const before = `${signatureOf(first)}|${watchMeta ? metaBefore : ''}`;
@@ -893,9 +907,9 @@ async function waitForSetupChange(
     } catch {
       continue; // a transient read failure is not a change; the final zoma_status read reports any real error
     }
-    if (now !== before) return { changed: true, seconds: Math.round((i * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline };
+    if (now !== before) return { changed: true, seconds: Math.round((i * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline, startedAt };
   }
-  return { changed: false, seconds: Math.round((polls * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline };
+  return { changed: false, seconds: Math.round((polls * ZOMA_STATUS_WAIT_POLL_MS) / 1000), baseline, startedAt };
 }
 
 /** True when this status hands the user a setup link to open in a browser. */
@@ -978,13 +992,20 @@ export async function runZomaTool(
       // A wait that could not start is an idle wait (waited.changed false): the gateway does not meter it.
       return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState, ...(metaReadFailed ? { waited: { changed: false, seconds: 0 } } : {}) };
     }
+    // The change is a failure page the user is looking at: shown during this wait, or the only difference from since.
+    const failure = readiness.connect_failure;
+    const failedConnect = waited.changed && waiting !== undefined && !waiting.already && failure !== undefined
+      && (Date.parse(failure.at) >= waiting.startedAt || matchesSetupState({ ...readiness, connect_failure: undefined }, waiting.baseline));
     const lead = waiting?.already
       ? (metaSide!.step === 'meta_payment_method'
         ? `Meta already shows a payment method on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with the payment-method error, tell the user the card on that ad account is not working (expired or declined) and needs fixing in Meta's billing. Current setup:`
         : `Meta already shows the Custom Audience terms as accepted on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with a terms error, give the user the terms link from that refusal (it may be different terms). Current setup:`)
+      : failedConnect
+      ? 'The user\'s browser connect did not finish (what the page told them is below). Tell them what went wrong and how to fix it; if they want to try again, give them the fresh link below.'
       : waited.changed
       ? 'The user just finished a setup step. Here is where setup stands now:'
-      : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
+      : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.${
+        metaSide?.step === 'meta_custom_audience_terms' ? ' If Meta told them they lack permission, only someone with full control of that ad account can accept the terms: tell them that and stop waiting.' : ''}`;
     return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
   }
   if (name === 'zoma_usage') {
