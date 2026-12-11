@@ -68,4 +68,4 @@ Out-of-office live result (Gmail vacation auto-reply, exact replying address, 20
 
 **Not done in this MVP (follow-ups):** no push-runs table; no withdrawal sweep pushing CRM opt-outs to Lemlist; no release-from-Lemlist tool; the portal card ships in the customer-portal PR.
 
-- Production settings: Elastic Beanstalk's environment is full, so `LEMLIST_INTEGRATION_ENABLED`, `LEMLIST_PUSH_ENABLED` and `LEMLIST_MARKER_SECRET` are read from the Secrets Manager secret `prod/AgentWeb/Lemlist` (a JSON object), falling back to the environment. The secret wins; it is re-read every 5 minutes.
+- Production settings: Elastic Beanstalk's environment is full, so `LEMLIST_INTEGRATION_ENABLED`, `LEMLIST_PUSH_ENABLED` and `LEMLIST_MARKER_SECRET` are read from the Secrets Manager secret `prod/AgentWeb/Lemlist` (a JSON object), falling back to the environment. The secret wins; it is re-read every 5 minutes. To switch off, set the value to `false`: deleting the secret only takes effect at the next restart.

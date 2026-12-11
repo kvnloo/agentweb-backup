@@ -1,4 +1,6 @@
-import { lemlistEnv, loadLemlistSettings } from "../lemlistSettings";
+import { readFileSync } from "fs";
+import { join } from "path";
+import { lemlistEnv, lemlistSettingsReady, loadLemlistSettings } from "../lemlistSettings";
 import { lemlistEnabled, lemlistPushEnabled } from "../lemlistFlags";
 
 describe("the Lemlist settings secret", () => {
@@ -53,5 +55,13 @@ describe("the Lemlist settings secret", () => {
     const read = jest.fn();
     await loadLemlistSettings(read, exists);
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it("is ready at once when nothing started a refresh", async () => {
+    await expect(lemlistSettingsReady()).resolves.toBeUndefined();
+  });
+
+  it.each(["server.ts", "workers/generateMarketingResponseWorker.ts"])("%s starts the refresh: each process has its own copy of the values", file => {
+    expect(readFileSync(join(__dirname, "../..", file), "utf8")).toContain("startLemlistSettingsRefresh()");
   });
 });
