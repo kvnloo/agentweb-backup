@@ -152,7 +152,27 @@ export function endpointPriceReport(id: string, bookBlendedPerM: number, payload
 /** A refresh may move an existing model's score by at most this many points without a human. */
 export const MAX_SCORE_DELTA = 3;
 
-export interface ExistingChanges { changed: number; blockers: string[] }
+export interface ExistingChanges { changed: number; blockers: string[]; rebaselined?: string[] }
+
+/**
+ * Artificial Analysis Intelligence Index v5 went live on 2026-10-27; scores are only
+ * comparable within one major version.
+ * Source: https://artificialanalysis.ai/articles/artificial-analysis-intelligence-index-v5
+ */
+export const AA_INDEX_V5_LAUNCH = '2026-10-27';
+
+/**
+ * Major index version a score source was measured on. Prefer the explicit label; an
+ * unlabelled API-v2 snapshot taken before v5 launched can only have been v4. Anything
+ * else is unknown, and unknown never counts as a version change.
+ */
+export function aaIndexMajor(source: unknown): number | undefined {
+  if (typeof source !== 'string' || !source.includes('Artificial Analysis Intelligence Index')) return undefined;
+  const labelled = /Intelligence Index v(\d+)/.exec(source)?.[1];
+  if (labelled) return Number(labelled);
+  const snapshot = /snapshot (\d{4}-\d{2}-\d{2})/.exec(source)?.[1];
+  return snapshot && snapshot < AA_INDEX_V5_LAUNCH ? 4 : undefined;
+}
 
 const aaSlug = (source: unknown): string | undefined =>
   typeof source === 'string' ? /API v2, snapshot [\d-]+, ([^\s(,]+)/.exec(source)?.[1] : undefined;
@@ -162,6 +182,11 @@ const aaSlug = (source: unknown): string | undefined =>
  * included). A small score move on the same Artificial Analysis slug is tolerated;
  * anything else (big jump, a different slug, a first-ever score, any other field)
  * is a blocker, because a wrong score re-tiers and re-ranks the live picker.
+ *
+ * Exception: a big move that comes with a move to a NEWER, explicitly labelled index
+ * major version is a rebaseline, not a regression: the old number is on a scale the
+ * live picker can no longer compare against. It is listed, never silent, and the slug
+ * check still applies.
  */
 export function classifyExistingChanges(
   registry: Readonly<Record<string, Record<string, unknown>>>,
@@ -169,7 +194,7 @@ export function classifyExistingChanges(
   additionIds: readonly string[],
 ): ExistingChanges {
   const added = new Set(additionIds);
-  const blockers: string[] = [];
+  const blockers: string[] = [], rebaselined: string[] = [];
   let changed = 0;
   for (const [id, patch] of Object.entries(registryChanges)) {
     if (added.has(id)) continue;
@@ -182,11 +207,19 @@ export function classifyExistingChanges(
     const before = current.qualityScore, after = patch.qualityScore;
     if (typeof after !== 'number') { blockers.push(`${id}: score source changed without a score`); continue; }
     if (typeof before !== 'number') { blockers.push(`${id}: first-ever score ${after}`); continue; }
-    if (Math.abs(after - before) > MAX_SCORE_DELTA) { blockers.push(`${id}: score ${before} -> ${after} (more than ${MAX_SCORE_DELTA} points)`); continue; }
     const was = aaSlug(current.qualityScoreSource), now = aaSlug(patch.qualityScoreSource);
-    if (was && now && was !== now) blockers.push(`${id}: Artificial Analysis slug ${was} -> ${now}`);
+    if (was && now && was !== now) { blockers.push(`${id}: Artificial Analysis slug ${was} -> ${now}`); continue; }
+    if (Math.abs(after - before) > MAX_SCORE_DELTA) {
+      const fromMajor = aaIndexMajor(current.qualityScoreSource);
+      const toLabel = /Intelligence Index v(\d+)/.exec(String(patch.qualityScoreSource ?? ''))?.[1];
+      if (fromMajor !== undefined && toLabel !== undefined && Number(toLabel) > fromMajor) {
+        rebaselined.push(`${id}: ${before} (v${fromMajor}) -> ${after} (v${toLabel})`);
+      } else {
+        blockers.push(`${id}: score ${before} -> ${after} (more than ${MAX_SCORE_DELTA} points)`);
+      }
+    }
   }
-  return { changed, blockers };
+  return rebaselined.length ? { changed, blockers, rebaselined } : { changed, blockers };
 }
 
 /* ------------------------------------------------------------------ capability guard result */
@@ -319,13 +352,16 @@ export function evaluateAutoMerge(input: {
   const smokeLine = (r: string) => /^\W*LIVE SMOKE TEST/.test(r.trim());
   const flagged = input.reports.filter(r => !smokeLine(r) && ['warning', 'unrecognized'].includes(classifyReport(r)));
   const notSmoked = additions.filter(a => (input.smoke[a.id] ?? 'pending') !== 'passed').map(a => `${a.id} (${input.smoke[a.id] ?? 'pending'})`);
-  const { changed, blockers: existingBlockers } = input.existingChanges;
+  const { changed, blockers: existingBlockers, rebaselined = [] } = input.existingChanges;
+  const rebaseNote = rebaselined.length
+    ? `; ${rebaselined.length} rebaselined to a newer Artificial Analysis index version: ${rebaselined.slice(0, 5).join('; ')}${rebaselined.length > 5 ? ` (+${rebaselined.length - 5} more)` : ''}`
+    : '';
   const checks: AutoMergeCheck[] = [
     { name: 'Every new model is admin-only', ok: notAdminOnly.length === 0, detail: notAdminOnly.length ? notAdminOnly.join(', ') : `${additions.length} new model(s)` },
     { name: 'No review items raised (warnings or unrecognised report lines)', ok: flagged.length === 0, detail: flagged.length ? `${flagged.length} item(s) below` : 'none' },
     { name: 'Live smoke test passed for every new model', ok: notSmoked.length === 0, detail: additions.length ? (notSmoked.length ? notSmoked.join(', ') : `${additions.length} passed`) : 'no new models' },
-    { name: `Existing models unchanged or within tolerance (score moves ≤ ${MAX_SCORE_DELTA} points, same Artificial Analysis slug)`, ok: existingBlockers.length === 0,
-      detail: existingBlockers.length ? existingBlockers.slice(0, 5).join('; ') + (existingBlockers.length > 5 ? ` (+${existingBlockers.length - 5} more)` : '') : (changed ? `${changed} score refresh(es) within tolerance` : 'none changed') },
+    { name: `Existing models unchanged or within tolerance (score moves ≤ ${MAX_SCORE_DELTA} points or an index-version rebaseline, same Artificial Analysis slug)`, ok: existingBlockers.length === 0,
+      detail: existingBlockers.length ? existingBlockers.slice(0, 5).join('; ') + (existingBlockers.length > 5 ? ` (+${existingBlockers.length - 5} more)` : '') : (changed ? `${changed} score refresh(es) within tolerance${rebaseNote}` : 'none changed') },
     { name: 'Upstream data fully observed (Artificial Analysis, endpoint coverage)', ok: !input.observationDegraded, detail: input.observationDegraded ? 'degraded; see the workflow log' : 'complete' },
   ];
   return { eligible: checks.every(c => c.ok), checks, blockers: checks.filter(c => !c.ok).map(c => `${c.name}: ${c.detail}`) };
