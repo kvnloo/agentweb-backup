@@ -22,6 +22,7 @@ const sha = (material: unknown): string => createHash('sha256').update(JSON.stri
 export function computePushDigest(input: {
   userId: string; sessionId: string; listId: string; campaignId: string; campaignStatus: string; fingerprint: string; cohort: number;
   includeUnverified: boolean; requiresActiveConfirmation: boolean; requiresUnsubscribeAcknowledgement: boolean;
+  requiresBlankAcknowledgement: boolean; warnings: string[];
 }): string {
   return sha({ v: 1, action: 'push', ...input });
 }
@@ -36,18 +37,46 @@ export const consumedKeyOf = (kind: string): string => `${LEMLIST_CONSUMED_KEY_P
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
+/** Why contacts of the list are left out, in words (a missing field has its own sentence on the card). */
+const SKIP_WORDS: Record<string, string> = {
+  no_email: 'with no email address',
+  invalid_email: 'with an email address that is not valid',
+  do_not_contact: 'marked do-not-contact or opted out',
+  undeliverable: 'with an undeliverable email address',
+  unverified: 'with an email address that is not verified',
+  already_pushed: 'already added to this campaign',
+  duplicate: 'repeating an address already counted',
+  unsafe_text: 'with text in a field that cannot safely go into an email',
+};
+const MISSING = 'missing_';
+
 export function buildPushQuestion(input: {
   kind: string; listName: string; campaignName: string; campaignStatus: string; cohort: number; eligible: number; listTotal: number;
   includeUnverified: boolean; requiresActiveConfirmation: boolean; requiresUnsubscribeAcknowledgement: boolean; connection: { name: string; shared: boolean };
+  /** The preview's counts of contacts left out, by reason. */
+  skipped?: Partial<Record<string, number>>;
+  /** Everything the preview warns about, said on the card in the same words. */
+  warnings?: string[];
+  requiresBlankAcknowledgement?: boolean;
 }): QuestionDeckQuestionInput {
   const account = input.connection.shared ? `a teammate's shared Lemlist account "${cardText(input.connection.name)}"` : `your Lemlist account "${cardText(input.connection.name)}"`;
   const parts = [
     `Add ${plural(input.cohort, 'contact')} from "${cardText(input.listName)}" to the Lemlist campaign "${cardText(input.campaignName)}" in ${account}?`,
     `Lemlist sends the emails, from that account's own mailboxes and with the campaign's own sequence; AgentWeb only adds the contacts. ${input.eligible.toLocaleString('en-US')} of ${input.listTotal.toLocaleString('en-US')} contacts in the list can be added${input.cohort < input.eligible ? `, and this adds the first ${input.cohort.toLocaleString('en-US')}` : ''}.`,
   ];
+  parts.push('Contacts that are already in another Lemlist campaign are skipped, not added a second time.');
+  const skipped = Object.entries(input.skipped ?? {}).map(([reason, count]) => ({ reason, count: Number(count) })).filter(s => s.count > 0);
+  for (const s of skipped.filter(x => x.reason.startsWith(MISSING))) {
+    const field = cardText(s.reason.slice(MISSING.length), 30);
+    parts.push(`${plural(s.count, 'contact')} ${s.count === 1 ? 'is' : 'are'} left out because ${s.count === 1 ? 'it has' : 'they have'} no ${field} and the campaign's emails use {{${field}}} (the email would show an empty gap there).`);
+  }
+  const others = skipped.filter(x => !x.reason.startsWith(MISSING));
+  if (others.length) parts.push(`Left out of this list: ${others.map(s => `${s.count.toLocaleString('en-US')} ${SKIP_WORDS[s.reason] ?? cardText(s.reason, 30)}`).join(', ')}.`);
   if (input.includeUnverified) parts.push('This includes contacts whose email address is not verified.');
   if (input.requiresActiveConfirmation) parts.push(`This campaign is ALREADY SENDING (${cardText(input.campaignStatus, 20).toLowerCase()}): contacts start receiving email as soon as they are added.`);
   if (input.requiresUnsubscribeAcknowledgement) parts.push('These emails have NO UNSUBSCRIBE LINK, and the campaign is already sending: recipients get them with no way to opt out. Approving accepts that. Declining and turning the unsubscribe link on in Lemlist first is safer.');
+  for (const warning of input.warnings ?? []) parts.push(`Warning: ${cardText(warning, 700)}`);
+  if (input.requiresBlankAcknowledgement) parts.push('Approving accepts that these emails may go out with an EMPTY GAP where a value is missing. Declining and fixing the campaign in Lemlist first is safer.');
   parts.push('By approving you confirm that you have a lawful basis to email these contacts.');
   const options: AskUserQuestionOption[] = [
     { id: DECLINE_OPTION_ID, label: 'Decline', consequence: 'Nothing is added to Lemlist.', recommended: true, why: 'Nothing is sent unless you approve.' },
@@ -62,7 +91,7 @@ const PROGRESS_WORDS: Record<string, string> = {
   continue: 'keep sending the rest of the sequence',
 };
 
-export function buildSettingsQuestion(input: { kind: string; campaignName: string; campaignProgress?: string; disableOutOfOffice?: boolean; current: { campaignProgress?: string; disableOutOfOffice?: boolean } }): QuestionDeckQuestionInput {
+export function buildSettingsQuestion(input: { kind: string; campaignName: string; campaignProgress?: string; disableOutOfOffice?: boolean; current: { campaignProgress?: string; disableOutOfOffice?: boolean }; connection: { name: string; shared: boolean } }): QuestionDeckQuestionInput {
   const changes: string[] = [];
   if (input.campaignProgress !== undefined) {
     changes.push(`when a contact replies, ${PROGRESS_WORDS[input.campaignProgress] ?? cardText(input.campaignProgress, 20)} (now: ${input.current.campaignProgress ? PROGRESS_WORDS[input.current.campaignProgress] ?? cardText(input.current.campaignProgress, 20) : 'unknown'})`);
@@ -70,7 +99,9 @@ export function buildSettingsQuestion(input: { kind: string; campaignName: strin
   if (input.disableOutOfOffice !== undefined) {
     changes.push(`${input.disableOutOfOffice ? 'turn OFF' : 'turn on'} Lemlist's out-of-office detection${input.disableOutOfOffice ? ', so an out-of-office reply counts as a reply' : ', so an out-of-office reply does not count as a reply'}`);
   }
-  const question = `Change the Lemlist campaign "${cardText(input.campaignName)}" to ${changes.join(', and ')}? This changes the campaign in Lemlist for every contact in it.`;
+  // Which Lemlist account is changed, as on the push card: a teammate's shared account is said to be one.
+  const account = input.connection.shared ? `a teammate's shared Lemlist account "${cardText(input.connection.name)}"` : `your Lemlist account "${cardText(input.connection.name)}"`;
+  const question = `Change the Lemlist campaign "${cardText(input.campaignName)}" in ${account} to ${changes.join(', and ')}? This changes the campaign in Lemlist for every contact in it.`;
   const options: AskUserQuestionOption[] = [
     { id: DECLINE_OPTION_ID, label: 'Decline', consequence: 'The campaign is not changed.', recommended: true, why: 'Nothing changes unless you approve.' },
     { id: APPROVE_OPTION_ID, label: 'Change the campaign', consequence: 'Updates the campaign settings in Lemlist now.' },

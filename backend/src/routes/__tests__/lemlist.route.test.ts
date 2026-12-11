@@ -61,6 +61,14 @@ describe("/api/lemlist routes", () => {
     expect(account.updateReplySettings).toHaveBeenCalledTimes(1);
   });
 
+  it("settings update: a loosening change the service refuses because the kill switch is off is answered 503 with the service's message", async () => {
+    account.updateReplySettings.mockResolvedValue({ ok: false, status: 503, code: "push_disabled", message: "Changing a campaign so that contacts who reply keep being emailed ... Nothing was changed." });
+    const res = await request(app).patch(`/api/lemlist/campaigns/${C}/settings`).send({ campaignProgress: "continue" });
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ code: "push_disabled", error: expect.stringContaining("Nothing was changed") });
+    expect(account.updateReplySettings).toHaveBeenCalledWith("u1", C, { campaignProgress: "continue" }, undefined);
+  });
+
   it("push: the portal gets the token; an agent's preview never does, and an agent cannot start", async () => {
     push.preview.mockResolvedValue({ ok: true, preview: { token: "SIGNED", canStart: true } });
     expect((await request(app).post("/api/lemlist/push/preview").send({ listId: "l1", campaignId: C })).body.preview.token).toBe("SIGNED");
@@ -71,6 +79,13 @@ describe("/api/lemlist routes", () => {
     expect(agentPreview.body.preview.token).toBeUndefined();
     expect((await request(app).post("/api/lemlist/push/start").send({ token: "SIGNED" })).status).toBe(403);
     expect(push.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("push start: a push that stopped on our side is a 200 with its counts and the warning, never 'Nothing was changed'", async () => {
+    push.start.mockResolvedValue({ ok: true, added: 3, notRecorded: 1, stopped: "not_recorded", warning: "1 contact is in the Lemlist campaign but could not be recorded in AgentWeb." });
+    const res = await request(app).post("/api/lemlist/push/start").send({ token: "SIGNED", acknowledgements: { lawfulBasis: true } });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ added: 3, notRecorded: 1, stopped: "not_recorded", warning: expect.stringContaining("could not be recorded") });
   });
 
   it("an unexpected error is a generic 500", async () => {

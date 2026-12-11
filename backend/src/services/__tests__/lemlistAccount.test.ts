@@ -15,7 +15,8 @@ function setup(lemlist: Partial<LemlistAccountDeps["lemlist"]> = {}, over: Parti
       updateReplySettings: jest.fn(async (_k, _c, change) => ({ campaignProgress: change.campaignProgress, disableOutOfOffice: false })),
       ...lemlist,
     },
-    syncWebhooks: jest.fn(async () => ({ status: "ok" as const, created: ["emailsReplied"], present: [], removed: 0 })),
+    syncWebhooks: jest.fn(async () => ({ status: "ok" as const, created: ["emailsReplied"], present: [], removed: 0, repaired: 0 })),
+    pushEnabled: jest.fn(() => false),
     now: () => new Date("2026-12-09T12:00:00.000Z"),
     ...over,
   } as any;
@@ -52,6 +53,40 @@ describe("LemlistAccountService", () => {
     expect(await svc.updateReplySettings("u1", "cam_abcd1234", {})).toMatchObject({ ok: false, status: 400 });
     expect(await svc.updateReplySettings("u1", "cam_abcd1234", { campaignProgress: "boom" as any })).toMatchObject({ ok: false, status: 400 });
     expect(deps.lemlist.updateReplySettings).toHaveBeenCalledTimes(1);
+  });
+
+  describe("updating reply settings and the push kill switch", () => {
+    const protective: Array<[string, any]> = [["stop", { campaignProgress: "stop" }], ["pause", { campaignProgress: "pause" }], ["detection on", { disableOutOfOffice: false }], ["stop and detection on", { campaignProgress: "stop", disableOutOfOffice: false }]];
+    const loosening: Array<[string, any]> = [["continue", { campaignProgress: "continue" }], ["detection off", { disableOutOfOffice: true }], ["stop but detection off", { campaignProgress: "stop", disableOutOfOffice: true }], ["continue and detection on", { campaignProgress: "continue", disableOutOfOffice: false }]];
+
+    it.each(protective)("%s needs only the integration: it goes through with the kill switch off or on", async (_n, change) => {
+      for (const on of [false, true]) {
+        const { svc, deps } = setup({}, { pushEnabled: jest.fn(() => on) });
+        expect(await svc.updateReplySettings("u1", "cam_abcd1234", change)).toMatchObject({ ok: true });
+        expect(deps.lemlist.updateReplySettings).toHaveBeenCalledWith("k", "cam_abcd1234", change);
+      }
+    });
+
+    it.each(loosening)("%s is refused with 503 push_disabled while the kill switch is off, before any key is read or Lemlist is asked", async (_n, change) => {
+      const { svc, deps } = setup({}, { pushEnabled: jest.fn(() => false) });
+      const r = await svc.updateReplySettings("u1", "cam_abcd1234", change);
+      expect(r).toMatchObject({ ok: false, status: 503, code: "push_disabled" });
+      expect((r as any).message).toMatch(/Making replies stop a contact is still allowed/);
+      expect(deps.resolveKey).not.toHaveBeenCalled();
+      expect(deps.lemlist.updateReplySettings).not.toHaveBeenCalled();
+    });
+
+    it.each(loosening)("%s goes through once the kill switch is on", async (_n, change) => {
+      const { svc, deps } = setup({}, { pushEnabled: jest.fn(() => true) });
+      expect(await svc.updateReplySettings("u1", "cam_abcd1234", change)).toMatchObject({ ok: true });
+      expect(deps.lemlist.updateReplySettings).toHaveBeenCalledWith("k", "cam_abcd1234", change);
+    });
+
+    it("an invalid change is still a 400 whatever the switch says", async () => {
+      const { svc } = setup({}, { pushEnabled: jest.fn(() => false) });
+      expect(await svc.updateReplySettings("u1", "cam_abcd1234", {})).toMatchObject({ ok: false, status: 400 });
+      expect(await svc.updateReplySettings("u1", "cam_abcd1234", { campaignProgress: "boom" as any })).toMatchObject({ ok: false, status: 400 });
+    });
   });
 
   it("campaignForSettings returns the name, current settings and the connection used", async () => {

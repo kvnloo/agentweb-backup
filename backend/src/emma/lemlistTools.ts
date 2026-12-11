@@ -2,7 +2,7 @@ import { emmaToolRegistry } from './registry';
 import type { ToolContext } from './orgCaller';
 import { getLemlistAccountService, getLemlistPushService } from '../services/lemlistRuntime';
 import * as gate from '../services/lemlistApprovalGate';
-import { LEMLIST_DISABLED_MESSAGE, lemlistEnabled } from '../services/lemlistFlags';
+import { isLooseningReplyChange, LEMLIST_DISABLED_MESSAGE, LEMLIST_LOOSENING_BLOCKED_MESSAGE, lemlistEnabled, lemlistPushEnabled } from '../services/lemlistFlags';
 import {
   lemlistCampaignArg, lemlistPreviewSummary, lemlistPushArgs, onlyKeys, optionalAccountId, replySettingsChangeArg, unwrapLemlist,
 } from '../services/lemlistToolShared';
@@ -177,13 +177,15 @@ emmaToolRegistry.register({
     const accountId = optionalAccountId(a.accountId);
     const userId = userIdOf(context);
     await attendedSession(context);
+    // Said before any card: a change that loosens reply handling needs the push kill switch on (a protective one never does).
+    if (isLooseningReplyChange(change) && !lemlistPushEnabled()) throw new Error(LEMLIST_LOOSENING_BLOCKED_MESSAGE);
     const svc = getLemlistAccountService();
     const current = unwrapLemlist(await svc.campaignForSettings(userId, campaignId, accountId));
     const halt = await requireApproval({
       context,
       action: 'settings',
       digestFor: sessionId => gate.computeSettingsDigest({ userId, sessionId, accountId: current.accountId, campaignId, ...change }),
-      question: kind => gate.buildSettingsQuestion({ kind, campaignName: current.campaign.name, ...change, current: current.settings }),
+      question: kind => gate.buildSettingsQuestion({ kind, campaignName: current.campaign.name, ...change, current: current.settings, connection: { name: current.connection.name, shared: current.connection.shared } }),
     });
     if (halt) return halt;
     const r = unwrapLemlist(await svc.updateReplySettings(userId, campaignId, change, current.accountId));
@@ -203,7 +205,7 @@ emmaToolRegistry.register({
   name: 'preview_lemlist_push',
   definition: {
     name: 'preview_lemlist_push',
-    description: "Check what adding a CRM list's contacts to one of the user's Lemlist campaigns would do, without changing anything: how many contacts can be added, why others are skipped (no email, unverified, do not contact, already pushed, duplicate), and the campaign's warnings (reply handling, unsubscribe link). Always do this before start_lemlist_push, and tell the user the numbers.",
+    description: "Check what adding a CRM list's contacts to one of the user's Lemlist campaigns would do, without changing anything: how many contacts can be added, why others are skipped (no email, unverified, do not contact, already pushed, duplicate; contacts already in another Lemlist campaign are skipped when they are added), and the campaign's warnings and blocks (reply handling, unsubscribe link, merge variables that would render empty). Always do this before start_lemlist_push, and tell the user the numbers.",
     inputSchema: { type: 'object', properties: PUSH_PROPERTIES, required: ['listId', 'campaignId'], additionalProperties: false },
   },
   execute: async (args: unknown, context?: ToolContext) => {
@@ -217,7 +219,7 @@ emmaToolRegistry.register({
   name: 'start_lemlist_push',
   definition: {
     name: 'start_lemlist_push',
-    description: "Add contacts from a CRM list to one of the user's Lemlist campaigns. Lemlist then emails them from the customer's own mailboxes; this only adds the contacts. Real people are emailed, so the user approves on a card built from the live numbers: this tool first stops and shows that card, and adds nothing until the user clicks approve. Then call it again with the same arguments (it previews again; if anything changed, a new card is shown). Run preview_lemlist_push first. Contacts already pushed to the campaign are never added twice.",
+    description: "Add contacts from a CRM list to one of the user's Lemlist campaigns. Lemlist then emails them from the customer's own mailboxes; this only adds the contacts. Real people are emailed, so the user approves on a card built from the live numbers: this tool first stops and shows that card, and adds nothing until the user clicks approve. Then call it again with the same arguments (it previews again; if anything changed, a new card is shown). Run preview_lemlist_push first. Contacts already pushed to the campaign are never added twice, contacts already in another Lemlist campaign are skipped (the result counts them as alreadyInOtherCampaign), and contacts with no value for a variable the campaign's emails use are left out (skipped as missing_<field>).",
     inputSchema: {
       type: 'object',
       properties: { ...PUSH_PROPERTIES, confirm: { type: 'boolean', description: 'Ignored. The user approves on the approval card, not through this argument.' } },
@@ -240,17 +242,19 @@ emmaToolRegistry.register({
       digestFor: sessionId => gate.computePushDigest({
         userId, sessionId, listId: p.listId, campaignId: p.campaignId, campaignStatus: preview.campaign.status, fingerprint: preview.fingerprint, cohort: preview.cohort.chosen,
         includeUnverified: p.includeUnverified, requiresActiveConfirmation: preview.requiresActiveConfirmation, requiresUnsubscribeAcknowledgement: preview.requiresUnsubscribeAcknowledgement,
+        requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement, warnings: preview.warnings,
       }),
       question: kind => gate.buildPushQuestion({
         kind, listName, campaignName: preview.campaign.name, campaignStatus: preview.campaign.status, cohort: preview.cohort.chosen, eligible: preview.list.eligible, listTotal: preview.list.total,
         includeUnverified: p.includeUnverified, requiresActiveConfirmation: preview.requiresActiveConfirmation, requiresUnsubscribeAcknowledgement: preview.requiresUnsubscribeAcknowledgement,
         connection: { name: preview.connection.name, shared: preview.connection.shared },
+        skipped: preview.list.skipped, warnings: preview.warnings, requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement,
       }),
     });
     if (halt) return halt;
     const result = unwrapLemlist(await svc.start(userId, {
       token: preview.token,
-      acknowledgements: { lawfulBasis: true, ...(preview.requiresActiveConfirmation ? { activeConfirmed: true } : {}), ...(preview.requiresUnsubscribeAcknowledgement ? { noUnsubscribeAccepted: true } : {}) },
+      acknowledgements: { lawfulBasis: true, ...(preview.requiresActiveConfirmation ? { activeConfirmed: true } : {}), ...(preview.requiresUnsubscribeAcknowledgement ? { noUnsubscribeAccepted: true } : {}), ...(preview.requiresBlankAcknowledgement ? { blankFieldsAccepted: true } : {}) },
     }));
     const { ok: _ok, ...outcome } = result;
     return { success: true, campaign: preview.campaign, ...outcome };

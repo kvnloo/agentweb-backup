@@ -26,25 +26,36 @@ export interface EnsureHooksResult {
   created: string[];
   present: string[];
   removed: number;
+  /** Event types whose webhook Lemlist had switched off (`disabled`); each was deleted and registered again, and is also listed in `created`. */
+  repaired: number;
 }
 
 const isDuplicateUrl = (e: unknown): boolean => !!e && typeof e === "object" && (e as { status?: number }).status === 409 && /already exists/i.test(String((e as { message?: string }).message));
 
-/** Makes sure the team has exactly one AgentWeb webhook per event type we read. Idempotent: safe on every connect and every sync. */
+/**
+ * Makes sure the team has exactly one WORKING AgentWeb webhook per event type we read. Idempotent: safe on every connect, every sync and every
+ * hourly poll. A webhook Lemlist has disabled (it answered 404 or 410 once) is as good as missing: it is deleted and registered again, because
+ * Lemlist never re-enables it and it would otherwise silently stop every reply, bounce and opt-out until someone noticed.
+ */
 export async function ensureLemlistWebhooks(api: HookApi, args: { apiKey: string; accountId: string; baseUrl: string | null; secret: string }): Promise<EnsureHooksResult> {
-  const out: EnsureHooksResult = { status: "ok", created: [], present: [], removed: 0 };
+  const out: EnsureHooksResult = { status: "ok", created: [], present: [], removed: 0, repaired: 0 };
   if (!args.baseUrl) return { ...out, status: "no_public_url" };
   const wanted = new Map(LEMLIST_EVENT_TYPES.map(t => [lemlistWebhookUrlFor(args.baseUrl!, args.secret, args.accountId, t), t]));
-  const ours = (await api.list(args.apiKey)).filter(h => isOurs(h, args.accountId, args.baseUrl!));
+  // Working webhooks first, so a working one is kept and a disabled twin of it is only removed.
+  const ours = (await api.list(args.apiKey)).filter(h => isOurs(h, args.accountId, args.baseUrl!)).sort((a, b) => Number(a.disabled === true) - Number(b.disabled === true));
   const kept = new Set<string>();
+  const repaired = new Set<string>();
   for (const h of ours) {
-    // An old token (the secret changed) or a type we no longer read: removed, so no event arrives at a URL that answers 404.
-    if (wanted.has(h.targetUrl) && !kept.has(h.targetUrl)) kept.add(h.targetUrl);
-    else {
-      await api.del(args.apiKey, h.id);
-      out.removed++;
+    if (h.disabled !== true && wanted.has(h.targetUrl) && !kept.has(h.targetUrl)) {
+      kept.add(h.targetUrl);
+      continue;
     }
+    // A disabled webhook, an old token (the secret changed) or a type we no longer read: removed, so no event is lost to an address that does not deliver.
+    await api.del(args.apiKey, h.id);
+    if (h.disabled === true && wanted.has(h.targetUrl) && !kept.has(h.targetUrl)) repaired.add(h.targetUrl);
+    else out.removed++;
   }
+  out.repaired = repaired.size;
   for (const [targetUrl, type] of wanted) {
     if (kept.has(targetUrl)) {
       out.present.push(type);

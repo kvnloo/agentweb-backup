@@ -15,6 +15,7 @@ import { ctx, jsonResult } from './toolHelpers';
 import { API_KEY_SCOPE_LEMLIST_READ } from './apiKeyScopes';
 import { withConnectionChoices } from './smartleadTools';
 import { lemlistCampaignArg, lemlistPreviewSummary, lemlistPushArgs, onlyKeys, optionalAccountId } from '../../services/lemlistToolShared';
+import { redactEmails } from '../../services/lemlistLogSafe';
 
 const BASE = '/api/lemlist';
 
@@ -41,7 +42,7 @@ function register(p: { name: string; description: string; inputSchema: Record<st
         audit('ok');
         return jsonResult(result);
       } catch (err: any) {
-        audit('error', String(err?.message ?? err).slice(0, 300));
+        audit('error', redactEmails(String(err?.message ?? err)).slice(0, 300));
         throw err;
       }
     },

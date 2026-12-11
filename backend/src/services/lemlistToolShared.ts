@@ -4,6 +4,7 @@
  */
 import { idArg } from './smartleadPushToolShared';
 import { LEMLIST_ID } from './lemlistService';
+import { lemlistDisplayName } from './lemlistResult';
 
 export { idArg };
 
@@ -32,7 +33,7 @@ export function unwrapLemlist<T extends { ok: boolean }>(result: T): Extract<T, 
   if (result.ok) return result as Extract<T, { ok: true }>;
   const f = result as unknown as { message?: string; code?: string; details?: unknown };
   const choices = Array.isArray(f.details) ? (f.details as Array<{ accountId?: string; accountName?: string; shared?: boolean }>).filter(c => typeof c?.accountId === 'string') : [];
-  const suffix = choices.length ? ` Available connections: ${choices.map(c => `${c.accountId}${c.accountName ? ` (${String(c.accountName).slice(0, 60)})` : ''}${c.shared ? ', shared by a teammate' : ''}`).join('; ')}. Call again with accountId set to one of them.` : '';
+  const suffix = choices.length ? ` Available connections: ${choices.map(c => `${c.accountId}${c.accountName ? ` (${lemlistDisplayName(c.accountName)})` : ''}${c.shared ? ', shared by a teammate' : ''}`).join('; ')}. Call again with accountId set to one of them.` : '';
   throw new Error(`${f.message || f.code || 'The Lemlist request failed'}${suffix}`);
 }
 
@@ -87,9 +88,12 @@ export function lemlistPreviewSummary(p: any) {
     cohort: p.cohort,
     blocks: p.blocks,
     warnings: p.warnings,
+    notes: p.notes,
+    sequence: p.sequence,
     replySettings: p.replySettings,
     campaignAlreadySending: p.requiresActiveConfirmation === true,
     sendingWithNoUnsubscribeLink: p.requiresUnsubscribeAcknowledgement === true,
+    emailsMayRenderBlank: p.requiresBlankAcknowledgement === true,
     canStart: p.canStart === true,
   };
 }

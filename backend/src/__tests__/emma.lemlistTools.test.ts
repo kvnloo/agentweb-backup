@@ -71,9 +71,11 @@ describe("Emma's Lemlist tools", () => {
     await expect(run('get_lemlist_campaign_sequence', { campaignId: 'nope' })).rejects.toThrow(/campaignId/);
   });
 
-  it('the preview never hands the model the signed token', async () => {
+  it('the preview never hands the model the signed token, and passes on the notes the preview carries', async () => {
+    push.preview.mockResolvedValue(preview({ notes: ['Contacts that are already in another Lemlist campaign are skipped: they are not added a second time.'] }));
     const r = await run('preview_lemlist_push', { listId: 'l1', campaignId: C });
     expect(JSON.stringify(r)).not.toContain('SIGNED-TOKEN');
+    expect(r.preview.notes).toEqual(['Contacts that are already in another Lemlist campaign are skipped: they are not added a second time.']);
     expect(r.preview).toMatchObject({ canStart: true, list: { eligible: 8 } });
   });
 
@@ -82,7 +84,16 @@ describe("Emma's Lemlist tools", () => {
     expect(r).toMatchObject({ awaitingUserConfirmation: true, type: 'ask_user_question' });
     expect(r.questionDeckPayload[0].kind.startsWith(LEMLIST_APPROVAL_KIND_PREFIX)).toBe(true);
     expect(r.questionDeckPayload[0].question).toMatch(/Add 8 contacts from "KeenSight targets"/);
+    expect(r.questionDeckPayload[0].question).toMatch(/already in another Lemlist campaign are skipped/);
     expect(push.start).not.toHaveBeenCalled();
+  });
+
+  it('the card says how many contacts are left out for a missing variable (from the preview) and which one', async () => {
+    push.preview.mockResolvedValue(preview({ list: { name: 'L', total: 12, eligible: 8, scanned: 12, skipped: { missing_firstName: 3, do_not_contact: 1 } } }));
+    const r = await run('start_lemlist_push', { listId: 'l1', campaignId: C });
+    const q = r.questionDeckPayload[0].question;
+    expect(q).toContain("3 contacts are left out because they have no firstName and the campaign's emails use {{firstName}}");
+    expect(q).not.toMatch(/do_not_contact/);
   });
 
   it('after the person approves, it starts with the token the tool previewed itself, exactly once', async () => {
@@ -94,6 +105,13 @@ describe("Emma's Lemlist tools", () => {
     const again = await run('start_lemlist_push', { listId: 'l1', campaignId: C });
     expect(again.awaitingUserConfirmation).toBe(true);
     expect(push.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('after approval, a push that stopped on our side is reported with its counts and the warning, not as an error', async () => {
+    const warning = '1 contact is in the Lemlist campaign but could not be recorded in AgentWeb.';
+    push.start.mockResolvedValue({ ok: true, added: 3, alreadyInCampaign: 0, skipped: {}, failed: 0, notRecorded: 1, stopped: 'not_recorded', warning });
+    approve(await run('start_lemlist_push', { listId: 'l1', campaignId: C }));
+    expect(await run('start_lemlist_push', { listId: 'l1', campaignId: C })).toMatchObject({ success: true, added: 3, notRecorded: 1, stopped: 'not_recorded', warning });
   });
 
   it('an approval stops matching when what the card showed changed', async () => {
@@ -118,6 +136,26 @@ describe("Emma's Lemlist tools", () => {
     expect(push.start.mock.calls[0][1].acknowledgements).toEqual({ lawfulBasis: true, activeConfirmed: true, noUnsubscribeAccepted: true });
   });
 
+  it('the card repeats the preview\'s warnings and the other reasons contacts are left out, and approving it accepts an empty gap', async () => {
+    const warning = 'The campaign\'s emails use {{icebreaker}}, which AgentWeb does not send: it renders blank for every contact.';
+    push.preview.mockResolvedValue(preview({ requiresBlankAcknowledgement: true, warnings: [warning], list: { name: 'L', total: 12, eligible: 8, scanned: 12, skipped: { unverified: 4 } } }));
+    const card = await run('start_lemlist_push', { listId: 'l1', campaignId: C });
+    const q = card.questionDeckPayload[0].question;
+    expect(q).toContain(`Warning: ${warning}`);
+    expect(q).toContain('Left out of this list: 4 with an email address that is not verified.');
+    expect(q).toContain('EMPTY GAP');
+    approve(card);
+    await run('start_lemlist_push', { listId: 'l1', campaignId: C });
+    expect(push.start.mock.calls[0][1].acknowledgements).toEqual({ lawfulBasis: true, blankFieldsAccepted: true });
+  });
+
+  it('an approval given before the emails gained a blank field does not cover it: a new card is shown and nothing is added', async () => {
+    approve(await run('start_lemlist_push', { listId: 'l1', campaignId: C }));
+    push.preview.mockResolvedValue(preview({ requiresBlankAcknowledgement: true, warnings: ['The campaign\'s emails use {{icebreaker}}.'] }));
+    expect((await run('start_lemlist_push', { listId: 'l1', campaignId: C })).awaitingUserConfirmation).toBe(true);
+    expect(push.start).not.toHaveBeenCalled();
+  });
+
   it('refuses unattended, scheduled and delegated runs before previewing', async () => {
     await expect(run('start_lemlist_push', { listId: 'l1', campaignId: C }, ctx({ isUnattendedRun: true }))).rejects.toThrow(/interactive chat/);
     await expect(run('start_lemlist_push', { listId: 'l1', campaignId: C }, ctx({ isDelegatedAccess: true }))).rejects.toThrow(/on their behalf/);
@@ -132,20 +170,93 @@ describe("Emma's Lemlist tools", () => {
   });
 
   it('settings: card first, then only the reply fields change, on the connection the card named', async () => {
-    account.campaignForSettings.mockResolvedValue({ ok: true, campaign: { id: C, name: 'Q1' }, settings: { campaignProgress: 'continue' }, accountId: 'lemlist-owner' });
+    account.campaignForSettings.mockResolvedValue({ ok: true, campaign: { id: C, name: 'Q1' }, settings: { campaignProgress: 'continue' }, accountId: 'lemlist-owner', connection: { accountId: 'lemlist-owner', name: 'Lemlist (KeenSight)', shared: false } });
     account.updateReplySettings.mockResolvedValue({ ok: true, settings: { campaignProgress: 'stop' } });
     const halt = await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'stop', disableOutOfOffice: false });
     expect(halt.questionDeckPayload[0].question).toMatch(/stop the contact in this campaign/);
+    expect(halt.questionDeckPayload[0].question).toContain('in your Lemlist account "Lemlist (KeenSight)"');
     expect(account.updateReplySettings).not.toHaveBeenCalled();
     approve(halt);
     expect(await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'stop', disableOutOfOffice: false })).toMatchObject({ success: true, settings: { campaignProgress: 'stop' } });
     expect(account.updateReplySettings).toHaveBeenCalledWith('owner', C, { campaignProgress: 'stop', disableOutOfOffice: false }, 'lemlist-owner');
   });
 
-  it('every tool is dark while the integration flag is off', async () => {
-    delete process.env.LEMLIST_INTEGRATION_ENABLED;
-    await expect(run('list_lemlist_campaigns', {})).rejects.toThrow(/not enabled/);
-    await expect(run('start_lemlist_push', { listId: 'l1', campaignId: C })).rejects.toThrow(/not enabled/);
-    expect(push.campaigns).not.toHaveBeenCalled();
+  describe('reply settings and the push kill switch (LEMLIST_PUSH_ENABLED)', () => {
+    const connection = { accountId: 'lemlist-owner', name: 'Lemlist (KeenSight)', shared: false };
+    beforeEach(() => {
+      delete process.env.LEMLIST_PUSH_ENABLED;
+      account.campaignForSettings.mockResolvedValue({ ok: true, campaign: { id: C, name: 'Q1' }, settings: { campaignProgress: 'continue' }, accountId: 'lemlist-owner', connection });
+      account.updateReplySettings.mockResolvedValue({ ok: true, settings: { campaignProgress: 'stop' } });
+    });
+    afterEach(() => { delete process.env.LEMLIST_PUSH_ENABLED; });
+
+    it.each([
+      ['stop', { campaignProgress: 'stop' }],
+      ['pause', { campaignProgress: 'pause' }],
+      ['detection on', { disableOutOfOffice: false }],
+      ['stop with detection on', { campaignProgress: 'stop', disableOutOfOffice: false }],
+    ])('a protective change (%s) is offered, approved and made with the kill switch OFF: stopping a contact who replied must never wait for it', async (_n, change) => {
+      const halt = await run('update_lemlist_campaign_reply_settings', { campaignId: C, ...change });
+      expect(halt.awaitingUserConfirmation).toBe(true);
+      approve(halt);
+      expect(await run('update_lemlist_campaign_reply_settings', { campaignId: C, ...change })).toMatchObject({ success: true });
+      expect(account.updateReplySettings).toHaveBeenCalledWith('owner', C, change, 'lemlist-owner');
+    });
+
+    it.each([
+      ['continue', { campaignProgress: 'continue' }],
+      ['detection off', { disableOutOfOffice: true }],
+      ['stop but detection off', { campaignProgress: 'stop', disableOutOfOffice: true }],
+      ['continue with detection on', { campaignProgress: 'continue', disableOutOfOffice: false }],
+    ])('a loosening change (%s) is refused with the kill switch OFF, before any card is shown and before Lemlist is asked anything', async (_n, change) => {
+      await expect(run('update_lemlist_campaign_reply_settings', { campaignId: C, ...change })).rejects.toThrow(/switched off right now.*Making replies stop a contact is still allowed/);
+      expect(account.campaignForSettings).not.toHaveBeenCalled();
+      expect(account.updateReplySettings).not.toHaveBeenCalled();
+      expect(chatbotDb.claimMetaWriteManifestDigest).not.toHaveBeenCalled();
+    });
+
+    it('a loosening change is offered and made once the kill switch is ON', async () => {
+      process.env.LEMLIST_PUSH_ENABLED = 'true';
+      const halt = await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'continue' });
+      expect(halt.awaitingUserConfirmation).toBe(true);
+      approve(halt);
+      expect(await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'continue' })).toMatchObject({ success: true });
+      expect(account.updateReplySettings).toHaveBeenCalledWith('owner', C, { campaignProgress: 'continue' }, 'lemlist-owner');
+    });
+
+    it('the kill switch needs the integration flag too (push enabled alone is not enough)', async () => {
+      delete process.env.LEMLIST_INTEGRATION_ENABLED;
+      process.env.LEMLIST_PUSH_ENABLED = 'true';
+      await expect(run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'stop' })).rejects.toThrow(/not enabled/);
+    });
+
+    it("the card names the Lemlist account being changed, and says it when it is a teammate's shared one", async () => {
+      const own = await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'stop' });
+      expect(own.questionDeckPayload[0].question).toContain('in your Lemlist account "Lemlist (KeenSight)"');
+      account.campaignForSettings.mockResolvedValue({ ok: true, campaign: { id: C, name: 'Q1' }, settings: {}, accountId: 'lemlist-mate', connection: { accountId: 'lemlist-mate', name: 'Team Lemlist', shared: true } });
+      const shared = await run('update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'pause' });
+      expect(shared.questionDeckPayload[0].question).toContain("in a teammate's shared Lemlist account \"Team Lemlist\"");
+    });
   });
+
+  it('each of the eight tools refuses on its own while the flag is off, before it touches a service, a session or the approval gate', async () => {
+    delete process.env.LEMLIST_INTEGRATION_ENABLED;
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['list_lemlist_campaigns', {}],
+      ['get_lemlist_campaign_sequence', { campaignId: C }],
+      ['list_lemlist_senders', {}],
+      ['get_lemlist_campaign_stats', { campaignId: C }],
+      ['get_lemlist_campaign_reply_settings', { campaignId: C }],
+      ['update_lemlist_campaign_reply_settings', { campaignId: C, campaignProgress: 'stop' }],
+      ['preview_lemlist_push', { listId: 'l1', campaignId: C }],
+      ['start_lemlist_push', { listId: 'l1', campaignId: C }],
+    ];
+    // the table covers every registered Lemlist tool, so a ninth one cannot be added without a refusal test
+    expect(calls.map(([name]) => name).sort()).toEqual([...handlers.keys()].filter(n => n.includes('lemlist')).sort());
+    for (const [name, args] of calls) {
+      await expect(run(name, args)).rejects.toThrow(/not enabled/);
+    }
+    for (const f of [...Object.values(push), ...Object.values(account), chatbotDb.getChatSession, chatbotDb.claimMetaWriteManifestDigest]) expect(f).not.toHaveBeenCalled();
+  });
+
 });
