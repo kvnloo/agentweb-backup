@@ -259,7 +259,8 @@ export async function runZomaAdsReport(
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
     if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
-    raw.push(...body.data);
+    // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
+    raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
   }
 
@@ -360,7 +361,8 @@ export async function runZomaAdsDaily(
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
     if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
-    raw.push(...body.data);
+    // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
+    raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
   }
   const conversionEvent = chooseConversionEvent(raw, null);
