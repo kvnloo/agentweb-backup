@@ -7,7 +7,8 @@ MCP server: `https://api.agentweb.pro/api/meta-toolkit/mcp` (Streamable HTTP). I
 ## "Get set up with Zoma" — do the whole setup yourself
 When the user asks to get set up with Zoma, run this flow. Only relay links; never ask the user to copy tokens or edit config.
 
-1. `curl -s -X POST https://api.agentweb.pro/api/zoma/setup`
+1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
+   Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
@@ -27,8 +28,8 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 To revoke a token: `curl -s -X POST https://api.agentweb.pro/api/zoma/token/revoke -H "Authorization: Bearer <access_token>"`.
 
-Alternative (no token): `claude mcp add --transport http zoma https://api.agentweb.pro/api/meta-toolkit/mcp` or
-`codex mcp add zoma --url https://api.agentweb.pro/api/meta-toolkit/mcp`; the first connection opens the Zoma login in the browser.
+Alternative (no token): `claude mcp add --transport http zoma 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'` or
+`codex mcp add zoma --url 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'`; the first connection opens the Zoma login in the browser.
 
 ## Setup status (each step is verified by a tool — never assume)
 1. Call `zoma_status`. The first time, it returns "Hey, welcome to Zoma." and one question: "How familiar are you with ads?". Say the welcome, ask the question, and call `zoma_status` again with `ads_experience` set to the answer (`runs_ads`, `new_to_ads` or `not_interested`).
