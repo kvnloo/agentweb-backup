@@ -288,6 +288,20 @@ describe('handleSessionResponse — SUCCESS', () => {
     expect(adapter.fetchAttachments).toHaveBeenCalledWith([{ name: 'a.png' }], 'u1');
     expect(generateSessionResponse).toHaveBeenCalledWith('s1', 'John: hello there', 'u1', 'gpt-4o', [attachment]);
   });
+
+  const supportOpened = { sessionId: 's1', llmModel: 'gpt-4o', delegateInfo: { isDelegated: true, adminUserId: 'admin' } };
+
+  it('gives support access to an admin-channel message in a chat opened for support', async () => {
+    ensureGtmWorkItemForSlackSession.mockResolvedValue(null);
+    await handleSessionResponse(baseParams({ session: supportOpened, isAdminChannel: true }), makeAdapter());
+    expect(generateSessionResponse).toHaveBeenCalledWith('s1', 'John: hello there', 'u1', 'gpt-4o', [], undefined, undefined, true);
+  });
+
+  it('gives no support access outside the admin channel, even in a chat opened for support', async () => {
+    ensureGtmWorkItemForSlackSession.mockResolvedValue(null);
+    await handleSessionResponse(baseParams({ session: supportOpened, isAdminChannel: false }), makeAdapter());
+    expect(generateSessionResponse).toHaveBeenCalledWith('s1', 'John: hello there', 'u1', 'gpt-4o', []);
+  });
 });
 
 describe('slackChannelAdapter', () => {

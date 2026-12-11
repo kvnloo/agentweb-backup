@@ -74,7 +74,7 @@ import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
 import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
-import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
+import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
 import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
@@ -112,6 +112,7 @@ import { reconcileModelMentionAck, buildModelMentionIndex, type ModelMentionInde
 import { resolveTurnModelCorrection } from '../utils/modelCorrectionStamp';
 import type { MessageModelRouting } from './agentMode/agentWebModelRouter';
 import { taskDb, taskTemplateDb, accountMemoryDb, userDb, scheduleDb } from './db';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import { boundToolsForModel } from '../utils/boundToolsForModel';
 // ENG-2103 (F2, Pattern A): resolveOrgProfileField's only 5 callers
 // (readBrandGuidelines/readMarketStrategy and friends) moved to
@@ -3131,7 +3132,7 @@ export class AgentModeService {
     humanPacedTurn: boolean;
     loopBreakerActive: boolean;
   }> {
-    const { messageContent, sessionHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
+    const { messageContent, sessionHistory: storedHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
     // 1. Initial Data Fetching (Pre-Loop) - Parallel fetch for performance
     const { userDb: userDbForAdmin } = await import('./db');
     // Lazy-imported for the same reason usageRecorderService lazy-requires it:
@@ -3211,6 +3212,7 @@ export class AgentModeService {
     // Admin tools are available to real admins OR to messages arriving via admin delegated access.
     // iShare sessions always block admin tools even if somehow isDelegatedAccess is set.
     const hasAdminAccess = (isAdmin || isDelegatedAccess) && !isInteractiveShare;
+    const sessionHistory = hasAdminAccess ? storedHistory : omitAdminTurns(storedHistory, ADMIN_SKILL_TOOL_NAMES);
 
     const workPlan = currentSession?.workPlan;
     const openResearchRequests = currentSession?.openResearchRequests;
@@ -5511,8 +5513,14 @@ export class AgentModeService {
 
         // ENG-2863: serial-read spiral — one independent read per step burns the step cap.
         if (recordSerialReadStep(serialReadState, responseMessage.tool_calls)) {
-          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge`);
-          (messages as any[]).push({ role: 'system', content: SERIAL_READ_BATCH_MESSAGE });
+          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge #${serialReadState.nudges}`);
+          (messages as any[]).push({
+            role: 'system',
+            content: serialReadNudgeMessage(
+              serialReadState,
+              requiredToolsBudgetNote(uncalledRequiredTools(requiredToolNamesForTurn, toolCalls)),
+            ),
+          });
         }
 
         // Do not append an assistant message; tool messages above are sufficient for model continuation
@@ -8149,8 +8157,9 @@ export class AgentModeService {
       unassociatedTools.forEach(t => allowedToolNames.add(t.name));
     }
 
-    // Handle virtual admin_tools skill — always available to admin users regardless of session install
-    if (hasAdminAccess || sessionAssociatedSkillIds.includes(ADMIN_SKILL_VIRTUAL_ID)) {
+    // Handle virtual admin_tools skill — always available to admin users regardless of session install. Only to them:
+    // the skill stays installed on a chat support used, and that chat is the customer's too.
+    if (hasAdminAccess) {
       ADMIN_SKILL_TOOL_NAMES.forEach(t => allowedToolNames.add(t));
     }
 
@@ -8244,6 +8253,27 @@ export class AgentModeService {
     return installSkillsTool ? [installSkillsTool.definition] : [];
   }
 
+  /**
+   * ENG-2491: a connection-gated tool (StackAdapt reporting) is offered exactly when the user's org has the
+   * connection, whatever the plan or installed skills say: removed otherwise, added when connected. Any failure
+   * to check hides it (hasStackAdaptConnection answers false). `allowedToolNames` is the turn's dispatch allow-set
+   * (the same Set the caller passes as the skill filter); it is kept in step so an offered tool is also callable,
+   * the way applyEvaluationWorkspaceListing keeps it in step for evaluation_workspace.
+   */
+  private async applyConnectionGatedTools(tools: any[], userId: string, allowedToolNames?: Set<string>): Promise<any[]> {
+    const name = 'call_stackadapt_reporting_api';
+    // Definitions here are wire format ({ type: 'function', function: { name } }); `name` covers a flat definition.
+    const without = tools.filter(t => (t?.function?.name ?? t?.name) !== name);
+    const { hasStackAdaptConnection } = await import('./stackadapt/stackadaptConnection');
+    const definition = this.toolRegistry.getTool(name)?.definition;
+    if (!definition || !(await hasStackAdaptConnection(userId))) {
+      allowedToolNames?.delete(name);
+      return without;
+    }
+    allowedToolNames?.add(name);
+    return [...without, definition];
+  }
+
   public async getFilteredTools(
     userId: string,
     precomputedAllowedSkillToolNames?: Set<string>,
@@ -8310,7 +8340,7 @@ export class AgentModeService {
         });
       }
 
-      return filterFunctionCalls(definitions, allowedFunctionCalls);
+      return await this.applyConnectionGatedTools(filterFunctionCalls(definitions, allowedFunctionCalls), userId, precomputedAllowedSkillToolNames);
     } catch (error) {
       console.error('Error filtering tools:', error);
       // Fallback: return only install_skills to be safe, or empty array
@@ -12092,7 +12122,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
 
     const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({ accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined });
+    throw buildMetaAdsScopeError({
+      accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined,
+      tier: selected?.config?.ads_scope_tier,
+    });
   }
 
   /**
@@ -16501,6 +16534,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
       throw wrapped;
     }
+  }
+
+  /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
   }
 
   /**

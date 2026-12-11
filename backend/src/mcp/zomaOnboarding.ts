@@ -38,8 +38,8 @@ import {
   ZOMA_ADS_EXPERIENCE_VALUES, ZOMA_META_LOGIN_NOTE, ZOMA_NOT_INTERESTED_MESSAGE, type ZomaAdsExperience,
 } from './zomaAdsExperience';
 import {
-  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary,
-  type ZomaBillingUsage, type ZomaPlanSummary,
+  formatZomaBillingUsage, formatZomaPlanLine, getZomaBillingConfig, getZomaBillingUsage, getZomaPlanSummary, ZOMA_PRICING_URL, restrictsInChatSelling, zomaBillingUsageFor,
+  type ZomaBillingAudience, type ZomaBillingUsage, type ZomaPlanSummary,
 } from './zomaBilling';
 
 import { ZomaNotReadyError } from './zomaErrors';
@@ -52,6 +52,8 @@ export interface ZomaMetaAccountSummary {
   currency?: string;
   /** D4: only `granted_scopes` (from Meta's debug_token) is authoritative. */
   ads_management: 'granted' | 'missing' | 'unknown';
+  /** Both catalog permissions (business_management, catalog_management) are in granted_scopes. */
+  catalog_access?: 'granted';
   /**
    * ENG-3078: present only when the stored Page probe (`has_meta_pages`) says no Facebook
    * Page is accessible. Absent for granted and for never-probed, which must change nothing.
@@ -204,8 +206,10 @@ export interface ZomaOnboardingDeps {
   getUsage: (userId: string, range: { start: string; end: string }) => Promise<McpUserUsage>;
   /** ENG-3128: persist the ads-experience answer on the user row. */
   saveAdsExperience?: (userId: string, answer: ZomaAdsExperience) => Promise<void>;
-  /** ENG-3131 plan section of zoma_status; undefined while billing is off. */
-  getPlan?: (userId: string) => Promise<ZomaPlanSummary | undefined>;
+  /** ENG-3131 plan section of zoma_status; undefined while billing is off. A directory caller gets no checkout link. */
+  getPlan?: (userId: string, opts?: { mintLink?: boolean } & ZomaBillingAudience) => Promise<ZomaPlanSummary | undefined>;
+  /** zoma_status wait for a Meta-side step: reads fields of the user's own ad account node (act_X). */
+  readMetaAccount?: (userId: string, accountId: string, fields: string) => Promise<any>;
   /** ENG-3130 included/used/overage block of zoma_usage; undefined while billing is off. */
   getBillingUsage?: (userId: string) => Promise<ZomaBillingUsage | undefined>;
 }
@@ -223,7 +227,9 @@ const defaultDeps: ZomaOnboardingDeps = {
   now: () => Date.now(),
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   saveAdsExperience: (userId, answer) => defaultAdsExperienceStore.save(userId, answer, new Date().toISOString()),
-  getPlan: (userId) => getZomaPlanSummary(userId),
+  getPlan: (userId, opts) => getZomaPlanSummary(userId, undefined, opts),
+  readMetaAccount: async (userId, accountId, fields) =>
+    (await import('../services/agentModeService')).agentModeService.readToolkitMetaCatalogGraph(userId, accountId, `act_${accountId}`, { fields }),
   getBillingUsage: (userId) => getZomaBillingUsage(userId),
 };
 
@@ -236,6 +242,11 @@ export function adsManagementScopeState(account: ConnectedAccount): ZomaMetaAcco
   return granted.includes('ads_management') ? 'granted' : 'missing';
 }
 
+function catalogScopesGranted(cfg: any): boolean {
+  const granted: unknown = cfg?.granted_scopes;
+  return Array.isArray(granted) && granted.includes('business_management') && granted.includes('catalog_management');
+}
+
 function summarize(account: ConnectedAccount): ZomaMetaAccountSummary {
   const cfg: any = account.config;
   return {
@@ -244,6 +255,7 @@ function summarize(account: ConnectedAccount): ZomaMetaAccountSummary {
     currency: cfg?.currency,
     ads_management: adsManagementScopeState(account),
     ...(getMetaPagesAccessState(cfg) === 'missing' ? { page_access: 'missing' as const } : {}),
+    ...(catalogScopesGranted(cfg) ? { catalog_access: 'granted' as const } : {}),
   };
 }
 
@@ -427,9 +439,11 @@ export async function createZomaPaymentSetupLink(
 export async function getZomaReadiness(
   userId: string,
   deps: ZomaOnboardingDeps = defaultDeps,
-  opts: { mintLinks?: boolean; readOnly?: boolean } = {},
+  opts: { mintLinks?: boolean; readOnly?: boolean; planState?: boolean } & ZomaBillingAudience = {},
 ): Promise<ZomaReadiness> {
   const readOnly = opts.readOnly === true;
+  // A ChatGPT caller is never sent a Stripe link (zomaBilling.ts ZomaBillingAudience).
+  const audience: ZomaBillingAudience = opts.directoryClient ? { directoryClient: opts.directoryClient } : {};
   const user = await deps.getUser(userId);
   if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const adsExperience = parseZomaAdsExperience(user.zomaAdsExperience);
@@ -439,7 +453,7 @@ export async function getZomaReadiness(
   const payment: ZomaReadiness['payment'] = zomaPaymentMethodRequired() ? { ready: false } : { ready: false, required: false };
   try {
     payment.ready = await hasPaymentMethod(user, userId, deps);
-    if (!payment.ready && mintLinks && !readOnly) payment.link = await paymentSetupLink(user, userId, deps);
+    if (!payment.ready && mintLinks && !readOnly && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
   } catch (error) {
     // Fail closed: an unreadable payment state never enables writes.
     payment.ready = false;
@@ -461,7 +475,10 @@ export async function getZomaReadiness(
   // A connection without a recorded ads_management grant reads fine, but the write gate refuses every
   // change on it and tells the user to get a reconnect link from zoma_status, so offer that link here.
   // Read-only callers never change ads, so it does not apply to them.
-  const lackingAdsPermission = meta.accounts.filter((a) => a.ads_management !== 'granted').map((a) => a.account_id);
+  // ENG-3246: an asset-tier refusal (ad account not shared with this person) is not fixed by reconnecting.
+  const lackingAdsPermission = meta.accounts
+    .filter((a, i) => a.ads_management !== 'granted' && (accounts[i]?.config as any)?.ads_scope_tier !== 'asset')
+    .map((a) => a.account_id);
   if (!readOnly && meta.ready && lackingAdsPermission.length > 0) {
     meta.reason = 'meta_reconnect_for_changes';
     meta.reconnect_account_ids = lackingAdsPermission;
@@ -552,11 +569,16 @@ export async function getZomaReadiness(
     readiness.linkedin_ads = li;
   }
   if (mintLinks && deps.getPlan && !readOnly) {
-    const plan = await deps.getPlan(userId);
+    const plan = await deps.getPlan(userId, audience);
+    if (plan) readiness.plan = plan;
+  } else if (opts.planState && deps.getPlan && !readOnly && adsExperience !== null && adsExperience !== 'not_interested') {
+    // Same rule as the minting read above, so a wait never sees a plan step the plain status does not show.
+    // zoma_status wait: plan state only (no Checkout session), to see a plan the user just started.
+    const plan = await deps.getPlan(userId, { mintLink: false });
     if (plan) readiness.plan = plan;
   }
   // A read-only caller never needs a payment method: reads work without one.
-  readiness.next_step = nextStep(adsExperience, readOnly ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads)
+  readiness.next_step = nextStep(adsExperience, readOnly ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
     ?? (blocker ? formatMetaPageBlocker(blocker) : null)
     ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested'
       ? metaReconnectForChangesText(meta.link, meta.reconnect_account_ids, meta.accounts.length)
@@ -609,6 +631,7 @@ function nextStep(
   googleAds: ZomaReadiness['google_ads'],
   xAds?: ZomaReadiness['x_ads'],
   linkedInAds?: ZomaReadiness['linkedin_ads'],
+  audience: ZomaBillingAudience = {},
 ): string | null {
   if (adsExperience === null) return adsExperienceQuestionText('zoma_status { "ads_experience": "<value>" }');
   if (adsExperience === 'not_interested') return ZOMA_NOT_INTERESTED_MESSAGE;
@@ -642,6 +665,10 @@ function nextStep(
   }
   if (!payment.ready) {
     if (payment.error) return payment.error;
+    if (restrictsInChatSelling(audience)) {
+      // No Stripe link for a ChatGPT caller (zomaBilling.ts ZomaBillingAudience).
+      return `Changes to ads need a payment method on your Zoma account; reads work without one. Payment details are handled outside this chat (${ZOMA_PRICING_URL}).`;
+    }
     return [
       `Add a payment method → ${payment.link}`,
       'Reads work without one; Zoma needs a payment method on file before it changes anything in an ad account. Nothing is charged by adding it.',
@@ -662,7 +689,7 @@ function linkedInAdsStatusNote(li: NonNullable<ZomaReadiness['linkedin_ads']>): 
   return 'Reading and reporting work. Creating or editing only works on ad accounts LinkedIn has enabled for the app; for any other it says so and changes nothing.';
 }
 
-export function formatZomaStatus(r: ZomaReadiness): string {
+export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience = {}): string {
   // ENG-3134: first contact is the welcome and one question — no checklist yet. A friend gets
   // exactly the thank-you, nothing else.
   if (r.ads_experience === null && r.next_step) return r.next_step;
@@ -709,7 +736,7 @@ export function formatZomaStatus(r: ZomaReadiness): string {
         ...(r.linkedin_ads.ready ? [`      ${r.read_only ? 'Reading and reporting work.' : linkedInAdsStatusNote(r.linkedin_ads)}`] : []),
       ]
       : []),
-    ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig())] : []),
+    ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig(), audience)] : []),
     ...(r.read_only ? ['', ZOMA_READ_ONLY_STATUS_NOTE] : []),
     '',
     r.next_step ?? zomaAllSetText(
@@ -730,14 +757,19 @@ export function currentUsageMonth(now: number): { start: string; end: string } {
   };
 }
 
-export function formatZomaUsage(u: McpUserUsage, billing?: ZomaBillingUsage, google: boolean = googleToolkitEnabled()): string {
+export function formatZomaUsage(
+  u: McpUserUsage,
+  billing?: ZomaBillingUsage,
+  google: boolean = googleToolkitEnabled(),
+  audience: ZomaBillingAudience = {},
+): string {
   const lines = [
     `Zoma usage ${u.start.slice(0, 7)} (UTC month):`,
     `  Tool calls: ${u.toolCalls}`,
     `  Writes sent to Meta: ${u.writes.total} (confirmed ${u.writes.confirmed}, mismatch ${u.writes.mismatch}, unconfirmed ${u.writes.unconfirmed})`,
     // Google writes are listed (and labelled) only while ZOMA_GOOGLE_ENABLED is on.
     ...u.recentWrites.filter((w) => (google || w.platform !== 'google_ads') && (xAdsToolkitEnabled() || w.platform !== 'x_ads') && (linkedInAdsToolkitEnabled() || w.platform !== 'linkedin_ads')).map((w) => `  • ${w.ts.slice(0, 16).replace('T', ' ')}  ${w.platform === 'google_ads' ? '[Google Ads] ' : w.platform === 'x_ads' ? '[X Ads] ' : w.platform === 'linkedin_ads' ? '[LinkedIn Ads] ' : ''}${w.action ?? ''} ${w.entityType ?? ''}${w.objectId ? ` ${w.objectId}` : ''} → ${w.verification ?? 'unknown'}`),
-    ...(billing ? formatZomaBillingUsage(billing) : ['Billing is not enabled yet; usage is only recorded.']),
+    ...(billing ? formatZomaBillingUsage(billing, audience) : ['Billing is not enabled yet; usage is only recorded.']),
   ];
   return lines.join('\n');
 }
@@ -758,12 +790,12 @@ export const ZOMA_STATUS_WAIT_MS = 45_000;
 export const ZOMA_STATUS_WAIT_POLL_MS = 3_000;
 
 /** What the user can finish in a browser. A change in any of these ends the wait. */
-function setupSignature(r: ZomaReadiness): string {
+function setupSignature(r: ZomaReadiness, planPart?: string): string {
   return JSON.stringify([
     r.ads_experience,
     r.payment.ready,
     r.meta.ready,
-    r.meta.accounts.map((a) => `${a.account_id}:${a.ads_management}`).sort(),
+    r.meta.accounts.map((a) => `${a.account_id}:${a.ads_management}:${a.catalog_access ?? '-'}`).sort(),
     r.meta.reason ?? null,
     r.blocker ? JSON.stringify(r.blocker) : null,
     r.google_ads.ready,
@@ -773,7 +805,26 @@ function setupSignature(r: ZomaReadiness): string {
     r.linkedin_ads?.ready ?? null,
     r.linkedin_ads?.reason ?? null,
     r.linkedin_ads?.accounts.map((a) => a.account_id).sort() ?? null,
+    // Only a plan step still open counts (absent, or publish allowed, read the same with or without the plan).
+    // A plan that could not be read is unknown, never a state of its own.
+    planPart ?? (r.plan?.check_failed ? 'plan:?' : r.plan && !r.plan.publish_enabled ? `plan:${r.plan.status}` : 'plan:ok'),
   ]);
+}
+
+/** Every plan part a setup signature can carry (Stripe subscription statuses, no plan, plan ok, unknown). */
+const PLAN_PARTS = ['plan:?', 'plan:ok', 'plan:none', 'plan:incomplete', 'plan:incomplete_expired', 'plan:trialing', 'plan:active',
+  'plan:past_due', 'plan:canceled', 'plan:unpaid', 'plan:paused'];
+
+/**
+ * Does the setup in `r` match the setup_state `token`? A token minted while the plan could not be read
+ * ('plan:?') matches on everything else; a read whose plan failed is not evidence of a change either.
+ */
+function matchesSetupState(r: ZomaReadiness, token: string): boolean {
+  if (setupStateToken(setupSignature(r)) === token) return true;
+  // The token was minted while the plan could not be read: compare everything but the plan.
+  if (setupStateToken(setupSignature(r, 'plan:?')) === token) return true;
+  // This read could not see the plan: any plan state with the same everything-else is a match.
+  return Boolean(r.plan?.check_failed) && PLAN_PARTS.some((part) => setupStateToken(setupSignature(r, part)) === token);
 }
 
 /** Short, stable token for a setup signature: returned as setup_state, passed back as wait's `since`. */
@@ -785,21 +836,60 @@ function setupStateToken(signature: string): string {
  * `since` is the setup_state the agent last saw: a step finished between two calls (a client approval
  * prompt, a slow model) differs from it and returns at once, instead of becoming the new baseline.
  */
+/** Steps the user finishes on Meta's side, which Zoma's own records do not show: read from the ad account. */
+export const ZOMA_META_SIDE_STEPS = ['meta_custom_audience_terms', 'meta_payment_method'] as const;
+export type ZomaMetaSideStep = (typeof ZOMA_META_SIDE_STEPS)[number];
+
+async function readMetaSideStep(userId: string, deps: ZomaOnboardingDeps, step: ZomaMetaSideStep, accountId: string): Promise<string> {
+  const read = deps.readMetaAccount ?? defaultDeps.readMetaAccount!;
+  if (step === 'meta_custom_audience_terms') {
+    const node = await read(userId, accountId, 'tos_accepted');
+    return node?.tos_accepted?.custom_audience_tos ? 'accepted' : 'pending';
+  }
+  const node = await read(userId, accountId, 'funding_source');
+  return node?.funding_source ? 'set' : 'none';
+}
+
+/** Read the plan (Stripe) on every PLAN_POLL_EVERY-th poll only: a Checkout takes longer than that, and Stripe's search is rate-limited. */
+const PLAN_POLL_EVERY = 3;
+
+type SetupWait =
+  | { changed: boolean; seconds: number; baseline: string; already?: true }
+  | { skipped: 'meta_read_failed' };
+
 async function waitForSetupChange(
   userId: string, deps: ZomaOnboardingDeps, readOnly: boolean, since?: string,
-): Promise<{ changed: boolean; seconds: number; baseline: string }> {
+  metaSide?: { step: ZomaMetaSideStep; accountId: string },
+): Promise<SetupWait> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const read = async () => setupSignature(await getZomaReadiness(userId, deps, { mintLinks: false, ...(readOnly ? { readOnly: true } : {}) }));
-  const before = await read();
-  const baseline = since ?? setupStateToken(before);
-  if (since !== undefined && setupStateToken(before) !== since) return { changed: true, seconds: 0, baseline };
+  const ro = readOnly ? { readOnly: true } : {};
+  const first = await getZomaReadiness(userId, deps, { mintLinks: false, planState: true, ...ro });
+  // Watch the plan only while a plan step is open and it could be read; otherwise it cannot change by itself.
+  const watchPlan = Boolean(first.plan && !first.plan.publish_enabled && !first.plan.check_failed);
+  // The Meta-side step is watched only if its first read works; a failed read must not look like a change later.
+  let metaBefore: string | null = null;
+  if (metaSide) metaBefore = await readMetaSideStep(userId, deps, metaSide.step, metaSide.accountId).catch(() => null);
+  const watchMeta = metaSide !== undefined && metaBefore !== null;
+  // Nothing else to compare against: say so now instead of a silent 45s wait on an account Meta would not read.
+  if (metaSide && !watchMeta && since === undefined) return { skipped: 'meta_read_failed' };
+  const baseline = since ?? setupStateToken(setupSignature(first));
+  // The Meta-side step already shows as done on the ad account: nothing to wait for.
+  if (watchMeta && (metaBefore === 'accepted' || metaBefore === 'set')) return { changed: true, seconds: 0, baseline, already: true };
+  if (since !== undefined && !matchesSetupState(first, since)) return { changed: true, seconds: 0, baseline };
+  let lastPlan = watchPlan ? first.plan : undefined;
+  const signatureOf = (r: ZomaReadiness) => setupSignature({ ...r, plan: lastPlan });
+  const before = `${signatureOf(first)}|${watchMeta ? metaBefore : ''}`;
   const start = deps.now();
   const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
   for (let i = 1; i <= polls && deps.now() - start < ZOMA_STATUS_WAIT_MS; i++) {
     await sleep(ZOMA_STATUS_WAIT_POLL_MS);
     let now: string;
     try {
-      now = await read();
+      const readPlan = watchPlan && i % PLAN_POLL_EVERY === 0;
+      const r = await getZomaReadiness(userId, deps, { mintLinks: false, planState: readPlan, ...ro });
+      // A plan read that failed keeps the last known plan: a Stripe error is not a change.
+      if (readPlan && r.plan && !r.plan.check_failed) lastPlan = r.plan;
+      now = `${signatureOf(r)}|${watchMeta ? await readMetaSideStep(userId, deps, metaSide!.step, metaSide!.accountId) : ''}`;
     } catch {
       continue; // a transient read failure is not a change; the final zoma_status read reports any real error
     }
@@ -826,14 +916,23 @@ function withWaitHint(summary: string, r: ZomaReadiness, setupState: string): st
 export async function runZomaTool(
   name: ZomaToolName,
   args: unknown,
-  context: { userId: string; readOnly?: boolean },
+  context: { userId: string; readOnly?: boolean } & ZomaBillingAudience,
   deps: ZomaOnboardingDeps = defaultDeps,
 ) {
+  const audience: ZomaBillingAudience = context.directoryClient ? { directoryClient: context.directoryClient } : {};
   if (name === 'zoma_status') {
     // Lenient on purpose: models send optional fields as null or "true". Only true / "true" waits; anything
     // else is a plain status call, never an error. A since that is not a setup_state is ignored.
     const rawWait = (args as { wait?: unknown } | null | undefined)?.wait;
     const wantsWait = rawWait === true || rawWait === 'true';
+    const rawStep = (args as { waiting_for?: unknown } | null | undefined)?.waiting_for;
+    const accountArg = (args as { account_id?: unknown } | null | undefined)?.account_id;
+    // A number above 2^53 was already rounded when the request was parsed: its digits name another account.
+    const rawAccount = typeof accountArg === 'string' ? accountArg.trim().replace(/^act_/, '')
+      : typeof accountArg === 'number' && Number.isSafeInteger(accountArg) && accountArg > 0 ? String(accountArg) : '';
+    const metaSide = (ZOMA_META_SIDE_STEPS as readonly unknown[]).includes(rawStep) && /^\d+$/.test(rawAccount)
+      ? { step: rawStep as ZomaMetaSideStep, accountId: rawAccount }
+      : undefined;
     const rawSince = (args as { since?: unknown } | null | undefined)?.since;
     const since = typeof rawSince === 'string' && /^[0-9a-f]{12}$/.test(rawSince) ? rawSince : undefined;
     // ENG-3128: an agent that asked "How familiar are you with ads?" in chat records the answer here.
@@ -849,29 +948,41 @@ export async function runZomaTool(
     // A new answer is what produces the first setup link, which the user has not seen yet: nothing to wait for.
     // Without since there is no state to compare against: a step the user finished before this call would become
     // the starting point and be missed, so answer with the current status at once and ask for since next time.
-    const waiting = wantsWait && !newAnswer && since !== undefined
-      ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since)
+    // A Meta-side wait (waiting_for) needs no since: it returns at once when that step is already done.
+    const waitResult = wantsWait && !newAnswer && (since !== undefined || metaSide !== undefined)
+      ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since, metaSide)
       : undefined;
+    const metaReadFailed = waitResult !== undefined && 'skipped' in waitResult;
+    const waiting = waitResult && !('skipped' in waitResult) ? waitResult : undefined;
     const skippedWait = wantsWait && newAnswer;
-    const needsSince = wantsWait && !newAnswer && since === undefined;
-    const readiness = await getZomaReadiness(context.userId, deps, context.readOnly ? { readOnly: true } : {});
+    const needsSince = wantsWait && !newAnswer && since === undefined && metaSide === undefined;
+    const readiness = await getZomaReadiness(context.userId, deps, { ...(context.readOnly ? { readOnly: true } : {}), ...audience });
     const setupState = setupStateToken(setupSignature(readiness));
     // A change between the last poll and this final read still counts.
-    const waited = waiting ? { changed: waiting.changed || setupState !== waiting.baseline, seconds: waiting.seconds } : undefined;
+    const waited = waiting ? { changed: waiting.changed || !matchesSetupState(readiness, waiting.baseline), seconds: waiting.seconds } : undefined;
     // ENG-3134: a friend's whole answer is the thank-you — no checklist, links or setup state.
     if (readiness.ads_experience === 'not_interested') {
       return { summary: ZOMA_NOT_INTERESTED_MESSAGE, ads_experience: readiness.ads_experience, next_step: null, ...(waited ? { waited } : {}) };
     }
-    const summary = formatZomaStatus(readiness);
+    const summary = formatZomaStatus(readiness, audience);
     if (!waited) {
       const note = skippedWait
         ? 'Answer recorded, so no wait this time: give the user the link below first.\n\n'
-        : needsSince
+        : metaReadFailed
+          ? (readiness.meta.accounts.some((a) => a.account_id === metaSide!.accountId)
+            ? `Meta did not answer a read of ad account act_${metaSide!.accountId} (it is connected), so there is nothing to wait on. Retry the action; if Meta refuses again, give the user the step from that refusal. Current setup state: ${setupState}.\n\n`
+            : `Could not read ad account act_${metaSide!.accountId} from Meta, and it is not one of the connected ad accounts below, so there is nothing to wait on. Retry the action with a connected account_id; if Meta refuses again, give the user the step from that refusal. Current setup state: ${setupState}.\n\n`)
+          : needsSince
           ? `Current setup state below (setup_state ${setupState}). To wait for the user, call zoma_status with wait=true and since=${setupState}.\n\n`
           : '';
-      return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState };
+      // A wait that could not start is an idle wait (waited.changed false): the gateway does not meter it.
+      return { summary: `${note}${withWaitHint(summary, readiness, setupState)}`, ...readiness, setup_state: setupState, ...(metaReadFailed ? { waited: { changed: false, seconds: 0 } } : {}) };
     }
-    const lead = waited.changed
+    const lead = waiting?.already
+      ? (metaSide!.step === 'meta_payment_method'
+        ? `Meta already shows a payment method on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with the payment-method error, tell the user the card on that ad account is not working (expired or declined) and needs fixing in Meta's billing. Current setup:`
+        : `Meta already shows the Custom Audience terms as accepted on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with a terms error, give the user the terms link from that refusal (it may be different terms). Current setup:`)
+      : waited.changed
       ? 'The user just finished a setup step. Here is where setup stands now:'
       : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.`;
     return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
@@ -879,7 +990,11 @@ export async function runZomaTool(
   if (name === 'zoma_usage') {
     const usage = await deps.getUsage(context.userId, currentUsageMonth(deps.now()));
     const billing = deps.getBillingUsage ? await deps.getBillingUsage(context.userId) : undefined;
-    return { summary: formatZomaUsage(usage, billing), ...usage, ...(billing ? { billing } : {}) };
+    return {
+      summary: formatZomaUsage(usage, billing, googleToolkitEnabled(), audience),
+      ...usage,
+      ...(billing ? { billing: zomaBillingUsageFor(billing, audience) } : {}),
+    };
   }
   throw new ZomaNotReadyError(`Unknown Zoma tool ${name}.`);
 }

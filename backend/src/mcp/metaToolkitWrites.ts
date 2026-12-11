@@ -36,6 +36,7 @@ import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import { flattenNestedCampaignCreate } from '../services/agentMode/metaCampaignCreateParams';
 import { metaPageAccessRefusalText } from './metaPageAccessRefusal';
 import { getAccessiblePageIds, getMetaPagesAccessState } from '../utils/metaAdsScope';
@@ -98,6 +99,50 @@ export interface MetaToolkitWriteDeps {
   /** ENG-2931: outcome per consumed preview token, replayed on a repeat confirm. */
   /** requestKey binds a recorded CREATE outcome to its exact request (see createRequestKey). */
   tokenOutcomes?: Map<string, { exp: number; outcome: any; requestKey?: string }>;
+  /** ENG-3267: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3267 (child of ENG-1970): map a Meta UPDATE to risk-policy changes. CREATE (always PAUSED)
+ * is not classified. `params` are the minor-unit params; `prior` is the read-back (may be null).
+ */
+export function metaWriteToCampaignChanges(
+  userId: string, accountId: string, entity: string, action: string, id: string | undefined,
+  params: Record<string, any>, prior: Record<string, any> | null,
+): CampaignChange[] {
+  if (action !== 'UPDATE' || !id) return [];
+  const base = { orgId: userId, provider: 'meta', objectId: `${accountId}:${entity}:${id}` };
+  const out: CampaignChange[] = [];
+  if (params.status === 'PAUSED') out.push({ ...base, kind: 'pause', field: 'status', value: 'PAUSED', reversible: true });
+  if (params.status === 'ACTIVE') out.push({ ...base, kind: 'activation', field: 'status', value: 'ACTIVE', reversible: true });
+  for (const field of ['daily_budget', 'lifetime_budget', 'spend_cap']) {
+    if (params[field] === undefined) continue;
+    const proposed = Number(params[field]);
+    const was = prior?.[field] == null ? NaN : Number(prior[field]);
+    // Unreadable prior counts as an increase (conservative).
+    const decrease = Number.isFinite(proposed) && Number.isFinite(was) && proposed <= was;
+    out.push({ ...base, kind: decrease ? 'budget_decrease' : 'budget_increase', field, value: params[field], reversible: true });
+  }
+  for (const field of ['bid_amount', 'bid_strategy']) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'bid_adjustment', field, value: params[field], reversible: true });
+  }
+  if (params.targeting !== undefined) out.push({ ...base, kind: 'targeting', field: 'targeting', value: null, reversible: true });
+  for (const field of ['creative_id', 'name']) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'creative_copy_edit', field, value: null, reversible: true });
+  }
+  // A schedule change can start or extend delivery.
+  for (const field of TIME_FIELDS) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'activation', field, value: params[field], reversible: true });
+  }
+  return out;
+}
+
+function defaultMetaShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 /**
@@ -503,7 +548,22 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   ].filter(Boolean).join('\n');
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaWriteToCampaignChanges(userId, accountId, entity, action, priorId, money.params, prior)) {
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
@@ -558,8 +618,15 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     }
 
     const id = action === 'CREATE' ? createdId : targetId(entity, args);
-    const readBack = id ? await deps.readBack(userId, accountId, entity, id).catch(() => null) : null;
-    const verification = verify(action, params, money.params, readBack);
+    let readError: string | null = id ? null : 'Meta returned no id to read back';
+    const readBack = id
+      ? await deps.readBack(userId, accountId, entity, id).catch((error: unknown) => {
+        readError = `read-back failed: ${error instanceof Error ? error.message : String(error)}`;
+        return null;
+      })
+      : null;
+    // ENG-3337: MISMATCH carries the diverging field; UNCONFIRMED carries why the read could not confirm.
+    const { verification, delta, reason } = verify(action, params, money.params, readBack);
     const base = {
       success: verification === 'CONFIRMED',
       verification,
@@ -567,6 +634,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       status: readBack?.status ?? null,
       effective_status: readBack?.effective_status ?? null,
       meta_message: String(result.message ?? ''),
+      ...(delta ? { mismatch: delta } : {}),
+      ...(verification === 'UNCONFIRMED' ? { read_back_error: readError ?? reason } : {}),
     };
     if (verification === 'CONFIRMED') {
       return { ...base, message: `${action} ${entity} confirmed by read-back: id ${id}, status ${readBack!.status}${readBack!.effective_status ? ` (effective ${readBack!.effective_status})` : ''}.` };
@@ -585,38 +654,52 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   return outcome;
 }
 
-function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): WriteVerification {
-  if (!readBack) return 'UNCONFIRMED';
+interface ReadBackVerdict {
+  verification: WriteVerification;
+  delta?: { field: string; requested: unknown; actual: unknown };
+  reason?: string;
+}
+
+function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): ReadBackVerdict {
+  const unconfirmed = (reason: string): ReadBackVerdict => ({ verification: 'UNCONFIRMED', reason });
+  const mismatch = (field: string, requested: unknown, actual: unknown): ReadBackVerdict =>
+    ({ verification: 'MISMATCH', delta: { field, requested, actual } });
+  const absent = (field: string) => unconfirmed(`${field} was absent on read-back`);
+  if (!readBack) return unconfirmed('read-back returned no object');
   const expectedStatus = action === 'CREATE' ? 'PAUSED' : params.status;
-  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return 'MISMATCH';
+  // ENG-3305: an unreadable status is unverified, not a divergence.
+  if (expectedStatus !== undefined && (readBack.status === undefined || readBack.status === null)) return absent('status');
+  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return mismatch('status', expectedStatus, readBack.status);
   for (const field of ['daily_budget', 'lifetime_budget', 'bid_amount', 'spend_cap'] as const) {
     if (minor?.[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (Number(readBack[field]) !== Number(minor[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (Number(readBack[field]) !== Number(minor[field])) return mismatch(field, minor[field], readBack[field]);
   }
-  if (action !== 'UPDATE') return 'CONFIRMED';
+  if (action !== 'UPDATE') return { verification: 'CONFIRMED' };
   for (const field of ['bid_strategy', 'name', 'creative_id'] as const) {
     if (params[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (String(readBack[field]) !== String(params[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (String(readBack[field]) !== String(params[field])) return mismatch(field, params[field], readBack[field]);
   }
   for (const field of TIME_FIELDS) {
     if (params[field] === undefined) continue;
-    if (!readBack[field]) return 'UNCONFIRMED';
+    if (!readBack[field]) return absent(field);
     const got = Date.parse(readBack[field]);
     const want = Date.parse(params[field]);
-    if (Number.isNaN(got) || Number.isNaN(want)) return 'UNCONFIRMED';
-    if (got !== want) return 'MISMATCH';
+    if (Number.isNaN(got) || Number.isNaN(want)) return unconfirmed(`${field} could not be parsed on read-back`);
+    if (got !== want) return mismatch(field, params[field], readBack[field]);
   }
   if (params.targeting !== undefined) {
-    if (!readBack.targeting || typeof readBack.targeting !== 'object') return 'UNCONFIRMED';
-    if (!targetingApplied(params.targeting, readBack.targeting)) return 'MISMATCH';
+    if (!readBack.targeting || typeof readBack.targeting !== 'object') return absent('targeting');
+    if (!targetingApplied(params.targeting, readBack.targeting)) return mismatch('targeting', params.targeting, readBack.targeting);
     // A full replacement that leaves out a list (e.g. drops all exclusions) must remove it.
     for (const key of REMOVABLE_TARGETING_LISTS) {
-      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) return 'MISMATCH';
+      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) {
+        return mismatch(`targeting.${key}`, null, readBack.targeting[key]);
+      }
     }
   }
-  return 'CONFIRMED';
+  return { verification: 'CONFIRMED' };
 }
 
 /**

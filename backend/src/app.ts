@@ -14,6 +14,7 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
 import adminVendorRatesRoutes from "./routes/adminVendorRates";
@@ -31,6 +32,7 @@ import stripeConnectRoutes from "./routes/stripeConnect";
 import brandRoutes from "./routes/brand";
 import marketStrategyRoutes from "./routes/marketStrategy";
 import slackRoutes from "./routes/slack";
+import agentSuiteClaimRoutes from "./routes/agentSuiteClaim";
 import teamsRoutes from "./routes/teamsMessages";
 import approvalDeskRoutes from "./routes/approvalDesk";
 import metaRoutes from "./routes/meta";
@@ -58,6 +60,7 @@ import outlookAuthRoutes from "./routes/outlookAuth";
 import calendlyAuthRoutes from "./routes/calendlyAuth";
 import lumaAuthRoutes from "./routes/lumaAuth";
 import smartleadAuthRoutes from "./routes/smartleadAuth";
+import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
 import googleDriveAuthRoutes from "./routes/googleDriveAuth";
@@ -461,6 +464,7 @@ app.use("/api/schedules", scheduleRoutes);
 app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRoutes));
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
 app.use("/api/admin", mcpUsageAdminRoutes);
@@ -495,6 +499,8 @@ app.use("/api/html-templates", authenticateToken, htmlTemplatesRoutes);
 app.use("/api/domains", domainRoutes);
 app.use("/api/market-strategy", marketStrategyRoutes);
 app.use("/api/slack", slackRoutes);
+// ENG-3295: AgentSuite agent reply claim lock (service secret, dark behind SLACK_START_PROVISION_ENABLED).
+app.use("/api/agentsuite", agentSuiteClaimRoutes);
 // ENG-272: Teams' Bot Framework endpoint authenticates with a bearer JWT, not an HMAC over the
 // raw bytes, and CloudAdapter reads the parsed body — so this belongs here, after
 // express.json(), and NOT in the raw-body block above with Slack and WhatsApp.
@@ -555,6 +561,7 @@ app.use("/api/oauth/outlook", outlookAuthRoutes);
 app.use("/api/oauth/calendly", calendlyAuthRoutes);
 app.use("/api/oauth/luma", lumaAuthRoutes);
 app.use("/api/oauth/smartlead", smartleadAuthRoutes);
+app.use("/api/oauth/stackadapt", stackadaptAuthRoutes); // ENG-2491: connect/validate/disconnect for read-only reporting
 app.use("/api/oauth/google-drive", googleDriveAuthRoutes);
 app.use("/api/oauth/twitter", twitterAuthRoutes);
 app.use("/api/oauth/meta", metaAuthRoutes);

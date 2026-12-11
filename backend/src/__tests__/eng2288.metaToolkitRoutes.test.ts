@@ -46,7 +46,8 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
     const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer aw_x').expect(200);
     expect(mockAuthenticate).toHaveBeenCalledWith('Bearer aw_x');
     // ENG-2747: an unclassified tool is advertised with the conservative (destructive) annotations.
-    expect(res.body.tools).toEqual([{ name: 'meta_get_insights', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } }]);
+    // A tool with no table title gets one derived from its name (the table test catches the gap).
+    expect(res.body.tools).toEqual([{ name: 'meta_get_insights', title: 'Meta Get Insights', annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } }]);
   });
 
   it('GET /tools shows a Databricks-origin caller only the tools it may call (ENG-2747)', async () => {

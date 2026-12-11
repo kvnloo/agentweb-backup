@@ -270,7 +270,7 @@ import {
   normalizeSender,
 } from '../services/crmSenderService';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
-import { sendAsSender, SenderDailyLimitExceededError } from '../services/sendAsSender';
+import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError } from '../services/emailDomainClaimService';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
@@ -7343,6 +7343,14 @@ function isLiveBackgroundRun(batch: GroupEmailPendingBatch | null, now = Date.no
   return now - new Date(batch.backgroundHeartbeatAt).getTime() < BACKGROUND_RUN_STALE_MS;
 }
 
+// ENG-3236: what the pending-batch API reports about a background run. 'stalled' = the run
+// still claims the record but stopped writing heartbeats (crashed/hung instance); a new
+// send or resume may supersede it.
+function backgroundRunStatus(batch: GroupEmailPendingBatch | null, now = Date.now()): 'running' | 'stalled' | null {
+  if (!batch?.backgroundRunId) return null;
+  return isLiveBackgroundRun(batch, now) ? 'running' : 'stalled';
+}
+
 /**
  * Claims the list's pending-batch record for a new background run (CAS on updatedAt), then
  * sends in the background. At-most-once per lead: before each send the lead is removed from
@@ -7411,78 +7419,95 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
   const total = leads.length;
   let sent = 0;
   let failed = 0;
-  let unrecordedSent = 0;
-  let stoppedEarlyReason: string | null = null;
-  // Leads whose send failed (not a daily-limit stop): never sent, so they stay owed for resume.
-  const failedIds: string[] = [];
-  const failedEmails: string[] = [];
+  let timedOut = 0;
+  // ENG-3236: every exit of a background run is logged with its reason, so a run can never
+  // again end (or hang) without a trace.
+  const logStop = (reason: 'completed' | 'completed_with_failures' | 'daily_limit' | 'cancelled') =>
+    console.log('[ENG-3236] background group email stopped', { listId, runId, reason, sent, failed, timedOut, total });
+  try {
+    const result = await runMailboxGroupEmailLoop();
+    logStop(result.aborted ? 'cancelled' : result.stoppedEarlyReason ? 'daily_limit' : result.failed > 0 ? 'completed_with_failures' : 'completed');
+    return result;
+  } catch (err: any) {
+    console.error('[ENG-3236] background group email stopped', { listId, runId, reason: 'error', sent, failed, timedOut, total, error: err?.message || String(err) });
+    throw err;
+  }
 
-  // Writes the remaining set + folded sent count, only while this run still owns the record.
-  // Returns false when ownership was lost (another run superseded us, or the user dismissed it).
-  const persist = async (remaining: string[]): Promise<boolean> => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = await getPendingBatch(userId, listId);
-      if (!current || current.backgroundRunId !== runId) return false;
+  async function runMailboxGroupEmailLoop(): Promise<{ sent: number; failed: number; stoppedEarlyReason: string | null; aborted: boolean }> {
+    let unrecordedSent = 0;
+    let stoppedEarlyReason: string | null = null;
+    // Leads whose send failed (not a daily-limit stop): never sent, so they stay owed for resume.
+    const failedIds: string[] = [];
+    const failedEmails: string[] = [];
+
+    // Writes the remaining set + folded sent count, only while this run still owns the record.
+    // Returns false when ownership was lost (another run superseded us, or the user dismissed it).
+    const persist = async (remaining: string[]): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = await getPendingBatch(userId, listId);
+        if (!current || current.backgroundRunId !== runId) return false;
+        try {
+          await upsertPendingBatch(userId, {
+            ...current,
+            skippedLeadIds: remaining,
+            sentSoFar: (current.sentSoFar ?? 0) + unrecordedSent,
+            backgroundHeartbeatAt: new Date().toISOString(),
+          }, current.updatedAt);
+          unrecordedSent = 0;
+          return true;
+        } catch (err) {
+          if (!(err instanceof PendingBatchConflictError)) throw err;
+        }
+      }
+      return false;
+    };
+
+    for (let i = 0; i < leads.length; i++) {
+      const lead = leads[i];
+      // Mark attempted BEFORE sending: never re-send on resume, even after a crash here.
+      if (!(await persist([...failedIds, ...leads.slice(i + 1).map((l: any) => l.leadId)]))) {
+        console.error(`[ENG-2929] background group email ${listId} run ${runId} stopped: pending record no longer owned`);
+        if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason: 'Send stopped: its saved progress was replaced or dismissed.', aborted: true, failedEmails });
+        return { sent, failed, stoppedEarlyReason, aborted: true };
+      }
       try {
-        await upsertPendingBatch(userId, {
-          ...current,
-          skippedLeadIds: remaining,
-          sentSoFar: (current.sentSoFar ?? 0) + unrecordedSent,
-          backgroundHeartbeatAt: new Date().toISOString(),
-        }, current.updatedAt);
-        unrecordedSent = 0;
-        return true;
-      } catch (err) {
-        if (!(err instanceof PendingBatchConflictError)) throw err;
+        await sendAsSender(userId, input.sender, input.buildMessage(lead));
+        sent++;
+        unrecordedSent++;
+      } catch (err: any) {
+        if (err instanceof SenderDailyLimitExceededError) {
+          stoppedEarlyReason = err.message;
+          // Not sent — put it (and everyone after it) back for the next resume.
+          await persist([...failedIds, ...leads.slice(i).map((l: any) => l.leadId)]);
+          break;
+        }
+        failed++;
+        if (err instanceof SenderSendTimeoutError) timedOut++;
+        failedIds.push(lead.leadId);
+        failedEmails.push(lead.email);
+        console.error(`[ENG-2929] Failed to send group email to ${lead.email}:`, err?.message || err);
       }
+      if (socketId) io.to(socketId).emit('group-email-progress', { sent, failed, total });
     }
-    return false;
-  };
 
-  for (let i = 0; i < leads.length; i++) {
-    const lead = leads[i];
-    // Mark attempted BEFORE sending: never re-send on resume, even after a crash here.
-    if (!(await persist([...failedIds, ...leads.slice(i + 1).map((l: any) => l.leadId)]))) {
-      console.error(`[ENG-2929] background group email ${listId} run ${runId} stopped: pending record no longer owned`);
-      if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason: 'Send stopped: its saved progress was replaced or dismissed.', aborted: true, failedEmails });
-      return { sent, failed, stoppedEarlyReason, aborted: true };
-    }
-    try {
-      await sendAsSender(userId, input.sender, input.buildMessage(lead));
-      sent++;
-      unrecordedSent++;
-    } catch (err: any) {
-      if (err instanceof SenderDailyLimitExceededError) {
-        stoppedEarlyReason = err.message;
-        // Not sent — put it (and everyone after it) back for the next resume.
-        await persist([...failedIds, ...leads.slice(i).map((l: any) => l.leadId)]);
-        break;
+    if (stoppedEarlyReason || failedIds.length > 0) {
+      // Release ownership so the customer can resume (after the daily cap resets, or to retry
+      // the failed leads), keeping every unsent lead in the remaining set.
+      const current = await getPendingBatch(userId, listId).catch(() => null);
+      if (current?.backgroundRunId === runId) {
+        const { backgroundRunId: _r, backgroundHeartbeatAt: _h, ...rest } = current;
+        if (!stoppedEarlyReason) rest.skippedLeadIds = failedIds;
+        await upsertPendingBatch(userId, { ...rest, sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
+          console.error('[ENG-2929] Failed to release pending batch:', e),
+        );
       }
-      failed++;
-      failedIds.push(lead.leadId);
-      failedEmails.push(lead.email);
-      console.error(`[ENG-2929] Failed to send group email to ${lead.email}:`, err?.message || err);
+    } else {
+      const current = await getPendingBatch(userId, listId).catch(() => null);
+      if (current?.backgroundRunId === runId) await deletePendingBatch(userId, listId).catch(() => {});
     }
-    if (socketId) io.to(socketId).emit('group-email-progress', { sent, failed, total });
+    if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason, failedEmails });
+    return { sent, failed, stoppedEarlyReason, aborted: false };
   }
-
-  if (stoppedEarlyReason || failedIds.length > 0) {
-    // Release ownership so the customer can resume (after the daily cap resets, or to retry
-    // the failed leads), keeping every unsent lead in the remaining set.
-    const current = await getPendingBatch(userId, listId).catch(() => null);
-    if (current?.backgroundRunId === runId) {
-      const { backgroundRunId: _r, backgroundHeartbeatAt: _h, ...rest } = current;
-      if (!stoppedEarlyReason) rest.skippedLeadIds = failedIds;
-      await upsertPendingBatch(userId, { ...rest, sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
-        console.error('[ENG-2929] Failed to release pending batch:', e),
-      );
-    }
-  } else {
-    const current = await getPendingBatch(userId, listId).catch(() => null);
-    if (current?.backgroundRunId === runId) await deletePendingBatch(userId, listId).catch(() => {});
-  }
-  if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason, failedEmails });
-  return { sent, failed, stoppedEarlyReason, aborted: false };
 }
 
 /**
@@ -7803,7 +7828,12 @@ router.get('/lists/:listId/group-email/pending', async (req: Request, res: Respo
     }
 
     const batch = await getPendingBatch(userId, listId);
-    res.json({ batch });
+    const backgroundStatus = backgroundRunStatus(batch);
+    if (!backgroundStatus) return res.json({ batch });
+    if (backgroundStatus === 'stalled') {
+      console.warn('[ENG-3236] background group email run is stalled', { userId, listId, runId: batch!.backgroundRunId, lastHeartbeatAt: batch!.backgroundHeartbeatAt });
+    }
+    res.json({ batch, backgroundStatus });
   } catch (error: any) {
     console.error('Error getting pending group email batch:', error);
     res.status(500).json({ message: error.message || 'Failed to get pending group email batch' });

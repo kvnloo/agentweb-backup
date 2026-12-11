@@ -243,7 +243,7 @@ async function resolveGoogleAdsCredentialScope(
  * Returns `{ proceed: false, blockResult }` when the launch must be blocked
  * (caller returns blockResult verbatim), or `{ proceed: true }` to continue.
  */
-async function enforceGoogleAdsLaunchGate(
+export async function enforceGoogleAdsLaunchGate(
   userId: string,
   customerId: string,
   campaignResourceName: string,

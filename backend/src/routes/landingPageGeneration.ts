@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { emitLanderLifecycle, landerChannelFromRequest } from "../services/landerLifecycleEvents";
 import axios from "axios";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
+import { requireUsageAdmission } from "../middleware/emmaTokenBudget";
 import { settingsService } from "../services/settingsService";
 import { userDb, orgDb, crmDb } from "../services/db";
 import { resolveOrgProfileField } from "../services/orgProfileResolver";
@@ -485,7 +486,7 @@ async function resolveOriginatingSessionId(
  * POST /api/landing-pages/v0/generate
  * Generate a new landing page using v0 Platform API + brand guidelines
  */
-router.post("/generate", rateLimiter, async (req, res: Response) => {
+router.post("/generate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {
@@ -804,7 +805,7 @@ router.post("/generated/:id/deploy", rateLimiter, async (req, res: Response) => 
  * POST /api/landing-pages/v0/generated/:id/iterate
  * Refine a landing page with follow-up instructions
  */
-router.post("/generated/:id/iterate", rateLimiter, async (req, res: Response) => {
+router.post("/generated/:id/iterate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {
@@ -1115,7 +1116,7 @@ router.delete("/generated/:id", async (req, res: Response) => {
 // expensive as /generate and is gated identically — the shared `rateLimiter`
 // (same quota as generate/deploy/iterate, so it cannot be used to bypass them)
 // and "edit" access, matching /iterate rather than the old "view".
-router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) => {
+router.post("/generated/:id/duplicate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {

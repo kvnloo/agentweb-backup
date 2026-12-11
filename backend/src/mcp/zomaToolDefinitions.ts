@@ -63,6 +63,39 @@ export function linkedInAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): 
   return linkedInAdsMode(env) === 'full';
 }
 
+/**
+ * Zoma's YouTube Ads switch. YouTube ads are Demand Gen and Video campaigns on the Google Ads connection the
+ * user already has, so it adds no connection of its own and needs ZOMA_GOOGLE_ENABLED=true. One env var, three
+ * states (strict, case-sensitive), a single variable on purpose because the production environment is near its
+ * size limit:
+ *   - unset, or anything but "read" / "true" (the default): OFF. youtube_ads_read is not listed or routed and every
+ *     other Zoma surface behaves exactly as it did before YouTube existed.
+ *   - "read": youtube_ads_read is on (lists, reports, delivery diagnosis; nothing changes).
+ *   - "true": FULL. "read" plus youtube_ads_write (create a Demand Gen campaign limited to YouTube, enable, pause, change budget).
+ *     In "read" the write tool is not listed, not routed and refused at call time.
+ */
+export const ZOMA_YOUTUBE_ADS_FLAG = 'ZOMA_YOUTUBE_ADS_ENABLED';
+
+export type YouTubeAdsMode = 'off' | 'read' | 'full';
+
+export function youtubeAdsMode(env: NodeJS.ProcessEnv = process.env): YouTubeAdsMode {
+  if (!googleToolkitEnabled(env)) return 'off';
+  const value = env[ZOMA_YOUTUBE_ADS_FLAG];
+  if (value === 'true') return 'full';
+  if (value === 'read') return 'read';
+  return 'off';
+}
+
+/** YouTube Ads is offered at all: read mode or full, and only while Google is on. */
+export function youtubeAdsToolkitEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return youtubeAdsMode(env) !== 'off';
+}
+
+/** YouTube Ads writes are offered: full mode only (the value "true", with Google on). */
+export function youtubeAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return youtubeAdsMode(env) === 'full';
+}
+
 export const ZOMA_TOOL_NAMES = ['zoma_status', 'zoma_usage', 'zoma_prepare_upload', 'zoma_custom_audiences'] as const;
 export type ZomaToolName = (typeof ZOMA_TOOL_NAMES)[number];
 
@@ -86,14 +119,14 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_status',
       description:
-        "Start here. Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
+        "Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
       inputSchema: {
         type: 'object',
         properties: {
           ads_experience: {
             type: 'string',
             enum: ['runs_ads', 'new_to_ads', 'not_interested'],
-            description: `The user's answer to "How familiar are you with ads?": runs_ads = already runs ads or uses the ${google ? 'Meta/Google' : 'Meta'} MCP; new_to_ads = interested but never ran ads; not_interested = not interested, just a friend. Omit to only check status.`,
+            description: `The user's answer to "How familiar are you with ads?": runs_ads = already runs ads on ${google ? 'Meta or Google' : 'Meta'}; new_to_ads = interested but never ran ads; not_interested = not interested, just a friend. Omit to only check status.`,
           },
           wait: {
             type: 'boolean',
@@ -103,6 +136,15 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
             type: 'string',
             description: 'Required for wait=true: the setup_state from the zoma_status result that gave the link, so a step finished in between is not missed. Without it the call returns the current status at once.',
           },
+          waiting_for: {
+            type: 'string',
+            enum: ['meta_custom_audience_terms', 'meta_payment_method'],
+            description: "With wait=true, for a step the user finishes on Meta's side (accepting the Custom Audience Terms, adding a payment method to the ad account): also watch that on the ad account named by account_id.",
+          },
+          account_id: {
+            type: 'string',
+            description: 'With waiting_for: the Meta ad account id the step is for.',
+          },
         },
         additionalProperties: false,
       },
@@ -110,7 +152,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_usage',
       description:
-        "Shows this month's Zoma usage for the logged-in user: tool calls, and writes sent to Meta with their read-back result (confirmed, mismatch, unconfirmed). Call when the user asks what they have used. When billing is on, also shows the plan's included calls, calls used, overage and billing period.",
+        "Shows this month's Zoma usage for the logged-in user: tool calls, and writes sent to Meta with their read-back result (confirmed, mismatch, unconfirmed). Call when the user asks what they have used. When billing is on, also shows the plan's included calls and calls used for the billing period.",
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {

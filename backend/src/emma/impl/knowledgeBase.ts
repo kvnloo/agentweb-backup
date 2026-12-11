@@ -1186,7 +1186,24 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
     // and has a circular import back to agentModeService.ts — lazy `await
     // import()`'d here rather than a static top-level import.
     const { searchPlatformKnowledgeBase } = await import('../../services/chatbotService');
-    const searchResults = await searchPlatformKnowledgeBase(query, limitedMaxResults, userId);
+    // ENG-3258: searchPlatformKnowledgeBase rejects with KNOWLEDGE_BASE_SEARCH_TIMEOUT after
+    // 10s. Awaiting it bare failed the whole tool (21% of calls) even when Drive/ClickUp
+    // would still answer. Retry a timeout once (Vertex slowness is usually transient), then
+    // degrade: keep searching the other sources and say the platform KB was not searched.
+    // Any other platform error still fails the search as before.
+    let platformSearchTimedOut = false;
+    let searchResults: Awaited<ReturnType<typeof searchPlatformKnowledgeBase>> | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        searchResults = await searchPlatformKnowledgeBase(query, limitedMaxResults, userId);
+        platformSearchTimedOut = false;
+        break;
+      } catch (err: any) {
+        if (err?.code !== 'KNOWLEDGE_BASE_SEARCH_TIMEOUT') throw err;
+        platformSearchTimedOut = true;
+        console.log(`AgentMode: platform knowledge base search timed out (attempt ${attempt + 1}/2)`);
+      }
+    }
 
     const results: Array<{ content: string; source: string; fileName?: string }> = (searchResults || []).map(result => ({
       // ENG-1057: unlike the Drive/ClickUp sources below, Vertex results were
@@ -1343,6 +1360,17 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
       }
     }
 
+    if (results.length === 0 && platformSearchTimedOut) {
+      // Never report a confident "no results" when the main source was never searched.
+      return {
+        success: false,
+        retryable: true,
+        message: `The knowledge base search for "${query}" timed out and returned nothing, so absence is NOT confirmed. Retry once, or use a shorter, more specific query.`,
+        query,
+        error: 'KNOWLEDGE_BASE_SEARCH_TIMEOUT',
+      };
+    }
+
     if (results.length === 0) {
       return {
         success: true,
@@ -1377,9 +1405,12 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
     // more exists upstream, which is why the message says "raise max_results"
     // rather than promising a specific remainder.
     const hasMore = results.length > boundedResults.length;
-    const scanIncompleteNote = driveScanIncomplete
+    const scanIncompleteNote = (platformSearchTimedOut
+      ? ' The main knowledge base search timed out, so these come from connected sources only (Drive/ClickUp) and are not exhaustive.'
+      : '') + (driveScanIncomplete
       ? ' Some Google Drive folders could not be fully scanned, so this is not confirmed exhaustive.'
-      : '';
+      : '');
+    const scanIncomplete = driveScanIncomplete || platformSearchTimedOut;
     return {
       success: true,
       message: (hasMore
@@ -1394,7 +1425,8 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
       // structured flags are what a future consumer will key on.
       returnedResults: boundedResults.length,
       hasMore,
-      ...(driveScanIncomplete && { scanIncomplete: true }),
+      ...(scanIncomplete && { scanIncomplete: true }),
+      ...(platformSearchTimedOut && { platformSearchTimedOut: true }),
       results: boundedResults,
     };
   } catch (error) {

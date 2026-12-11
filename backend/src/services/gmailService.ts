@@ -541,7 +541,7 @@ export class GmailService implements IEmailService {
           id: params.replyToMessageId!,
           format: 'metadata',
           metadataHeaders: ['Message-ID', 'References'],
-        })
+        }, { signal: params.signal })
       );
       threadId = original.data.threadId || undefined;
       const origHeaders = (original.data.payload?.headers || []) as Array<{ name?: string | null; value?: string | null }>;
@@ -586,7 +586,7 @@ export class GmailService implements IEmailService {
           raw: encoded,
           ...(threadId ? { threadId } : {}),
         },
-      })
+      }, { signal: params.signal })
     );
 
     return {

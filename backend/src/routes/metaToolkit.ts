@@ -16,7 +16,7 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -25,7 +25,6 @@ import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
-import { ZOMA_ADS_EXPERIENCE_QUESTION, ZOMA_WELCOME } from '../mcp/zomaAdsExperience';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
@@ -75,6 +74,13 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
     const { getGoogleToolkitManifest } = require('../mcp/googleToolkitManifest') as typeof import('../mcp/googleToolkitManifest');
     tools.push(...getGoogleToolkitManifest());
   }
+  // YouTube Ads tools only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" (and Google is on).
+  if (youtubeAdsToolkitEnabled()) {
+    // toolkitManifest is synchronous and exported, so the lazy load stays a require (the YouTube stack must not load with the flag off).
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getYouTubeAdsToolkitManifest } = require('../mcp/youtubeAdsToolkitManifest') as typeof import('../mcp/youtubeAdsToolkitManifest');
+    tools.push(...getYouTubeAdsToolkitManifest());
+  }
   // ENG-3142: X Ads tools only while ZOMA_X_ADS_ENABLED is on.
   if (xAdsToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -115,18 +121,45 @@ const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-link
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
+/** The YouTube Ads section (between zoma-youtube markers) is served only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true". */
+const YOUTUBE_DOC_SECTION = /<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g;
+const YOUTUBE_DOC_MARKERS = /<!-- zoma-youtube:(start|end) -->\n?/g;
+/** The part of it about changes (between zoma-youtube-writes markers) only while ZOMA_YOUTUBE_ADS_ENABLED is "true". */
+const YOUTUBE_WRITES_DOC_SECTION = /<!-- zoma-youtube-writes:start -->[\s\S]*?<!-- zoma-youtube-writes:end -->\n?/g;
+const YOUTUBE_WRITES_DOC_MARKERS = /<!-- zoma-youtube-writes:(start|end) -->\n?/g;
 export function zomaSkillDoc(
   doc: string,
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
   linkedinWrites: boolean = linkedInAdsWritesEnabled(),
   x: boolean = xAdsToolkitEnabled(),
+  youtube: boolean = youtubeAdsToolkitEnabled(),
+  youtubeWrites: boolean = youtubeAdsWritesEnabled(),
 ): string {
-  const withX = x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, '');
+  const withX = (x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, ''))
+    .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
+    .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
-  if (!linkedin) return withGoogle.replace(LINKEDIN_DOC_SECTION, '');
-  const withWrites = linkedinWrites ? withGoogle.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : withGoogle.replace(LINKEDIN_WRITES_DOC_SECTION, '');
+  const titled = zomaSkillDocTitle(withGoogle, google, x);
+  if (!linkedin) return titled.replace(LINKEDIN_DOC_SECTION, '');
+  const withWrites = linkedinWrites ? titled.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : titled.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
+}
+
+const META_ONLY_GUIDE_INTRO = '# Zoma — Meta ads tools for your agent\n\nZoma lets your agent read and change Meta ads safely. Route Meta ad work through these tools; do not call the Marketing API directly.';
+
+/**
+ * Pick-rate report fix 7: the guide's title and intro name every platform that is enabled, so an agent
+ * reading it for a Google or X job does not conclude Zoma is Meta only. Meta only when neither is on.
+ */
+function zomaSkillDocTitle(doc: string, google: boolean, x: boolean): string {
+  if (!google && !x) return doc;
+  const names = ['Meta', ...(google ? ['Google'] : []), ...(x ? ['X'] : [])];
+  const list = names.length === 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(x ? ['the X Ads API'] : [])];
+  const apiList = apis.length === 2 ? apis.join(' or ') : `${apis.slice(0, -1).join(', ')} or ${apis[apis.length - 1]}`;
+  const intro = `# Zoma — ${list} ads tools for your agent\n\nZoma lets your agent read and change ${list} ads safely, in one connection. Route ad work on these platforms through these tools; do not call ${apiList} directly.`;
+  return doc.replace(META_ONLY_GUIDE_INTRO, () => intro);
 }
 
 const router = Router();
@@ -213,8 +246,10 @@ function toolResultContent(result: unknown, nextStep: string | null) {
 }
 
 /**
- * ENG-3134: MCP `instructions` (shown to the agent on connect). The first thing the user hears is
- * the welcome, then one question; zoma_status records the answer and returns the Meta connect link.
+ * MCP `instructions` (shown to the agent on connect): a plain description of what Zoma does and how
+ * to start. ENG-3134's scripted greeting and the broad "use Zoma whenever…" trigger were removed for
+ * the Claude and ChatGPT directories (no steering beyond the tools' own function). The first-contact
+ * question still comes from zoma_status itself.
  */
 export function zomaMcpInstructions(
   google: boolean = googleToolkitEnabled(),
@@ -223,17 +258,16 @@ export function zomaMcpInstructions(
   readOnly = false,
 ): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
-  const platforms = others.length ? `Meta (and ${others.join(' and ')})` : 'Meta';
+  const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
     readOnly
-      ? `${ZOMA_WELCOME} Zoma lets you report on the user's ${platforms} ads from this chat. This connection is read-only.`
-      : `${ZOMA_WELCOME} Zoma lets you run the user's ${platforms} ads safely from this chat.`,
-    `Use Zoma whenever the user talks about their Facebook or Instagram${others.length ? `, ${others.join(' or ')}` : ''} ads in their own words: ` +
-      'how the ads are doing or what they spent, why ads aren\'t spending, delivering or got rejected, ' +
+      ? `Zoma reports on the user's ${names} ads. This connection is read-only.`
+      : `Zoma connects to the user's ${names} ads.`,
+    'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
-      (readOnly ? 'or their audiences.' : 'pausing or changing ads, budgets or targeting, or audiences and retargeting.'),
-    `On first connect, greet the user with exactly "${ZOMA_WELCOME}" and ask one question: "${ZOMA_ADS_EXPERIENCE_QUESTION}". ` +
-      'Call zoma_status to get the answer options, then call zoma_status again with ads_experience set to their answer; it returns the next step (usually the Meta connect link). Relay it as given.',
+      (readOnly ? 'and their audiences.' : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
+    'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
+      'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
       (readOnly
         ? 'Never offer to pause, activate, re-budget, edit or delete anything: changes are not available on this connection. If the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
@@ -277,7 +311,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               ? params.protocolVersion
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'agentweb-meta-toolkit', title: 'ZomaMCP', version: '1.0.0' },
+          serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
           instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
         });
       }
