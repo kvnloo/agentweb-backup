@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { lemlistEnabled } from "./lemlistFlags";
+import { lemlistEnv } from "./lemlistSettings";
 import { lemlistWebhookSecret } from "./lemlistWebhookToken";
 import { logSafe } from "./lemlistLogSafe";
 import { LEMLIST_ID } from "./lemlistService";
@@ -55,12 +56,12 @@ export class LemlistMarkerKeyUnavailableError extends Error {
  * webhook secret is ever rotated (see dev/pending/lemlist-integration-mvp.md), and from then on the two move independently.
  */
 export function lemlistMarkerSecret(): string {
-  const dedicated = process.env.LEMLIST_MARKER_SECRET;
+  const dedicated = lemlistEnv().LEMLIST_MARKER_SECRET;
   return dedicated ? dedicated : lemlistWebhookSecret();
 }
 
 /** The one line to log as an error at startup when the integration is on and the markers have no secret of their own; null when there is nothing to say. */
-export function lemlistMarkerSecretWarning(env: Record<string, string | undefined> = process.env): string | null {
+export function lemlistMarkerSecretWarning(env: Record<string, string | undefined> = lemlistEnv()): string | null {
   if (!lemlistEnabled(env) || env.LEMLIST_MARKER_SECRET) return null;
   return "[Lemlist] LEMLIST_MARKER_SECRET is not set: Lemlist push markers will be orphaned if the webhook or JWT secret ever rotates (set it to the current secret's value before rotating).";
 }
