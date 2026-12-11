@@ -1,3 +1,4 @@
+import { recordZomaSignup } from '../services/csuiteSignup';
 import { Request, Response } from "express";
 import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
@@ -282,6 +283,8 @@ export const register = async (req: Request, res: Response) => {
         code: "registration_persistence_failed",
       });
     }
+
+    if (zomaSignup) void recordZomaSignup({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body.aim_code, cookies: req.headers?.cookie });
 
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
     const freeTierConfig = await getTierConfig("Free");
@@ -636,6 +639,8 @@ export const googleCallback = async (
             null
           );
         }
+
+        if (zomaSignup) void recordZomaSignup({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).aimCode });
 
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
         // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).
