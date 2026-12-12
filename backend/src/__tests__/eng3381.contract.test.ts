@@ -1,6 +1,15 @@
-import { ctx, pageBuildCtx, jsonResult } from '../mcp/server/toolHelpers';
+import { CLIENT_ID_SCHEMA_PROPERTY, ctx, pageBuildCtx, jsonResult } from '../mcp/server/toolHelpers';
 import { sessionForExternalAgent as project } from '../mcp/server/sessionForAgent';
 import { PUBLIC_NODE_BUDGET } from '../mcp/server/publicResponseSanitizer';
+
+test('client_id is a string argument, not an authenticated identity override', () => {
+  expect(CLIENT_ID_SCHEMA_PROPERTY.type).toBe('string');
+  for (const client_id of ['another-client', null, { userId: 'other' }]) {
+    const projected = ctx({ userId: 'caller', client_id });
+    expect(projected.userId).toBe('caller');
+    expect(projected).not.toHaveProperty('client_id');
+  }
+});
 
 test('delegation stays request-local; only page builds receive externalMcp', () => {
   const request = { userId: 'client', agentUserId: 'agent', sessionId: 'one', isDelegatedAccess: true, externalMcp: true, secret: 'private' };
