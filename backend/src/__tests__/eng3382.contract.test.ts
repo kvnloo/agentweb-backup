@@ -4,6 +4,22 @@ import { buildMcpToolTelemetry, redactSensitive } from '../mcp/client/mcpToolTel
 jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn() }));
 jest.mock('../utils/scheduledPublishConsentGuard', () => ({}));
 
+test('call records omit stale errors and clamp malformed attempts', () => {
+  const event = buildMcpToolTelemetry({ serverName: 'fixture', toolName: 'read', transport: 'stdio',
+    phase: 'call', attempt: 0, maxAttempts: 3, error: new Error('stale') });
+  expect(JSON.parse(JSON.stringify(event))).toEqual({ event: 'mcp_tool_call', serverName: 'fixture',
+    toolName: 'read', transport: 'stdio', phase: 'call', retryCount: 0, maxAttempts: 3,
+    chatSessionId: 'NO_SESSION_ID', mcpSessionId: 'NO_SESSION_ID' });
+});
+
+test('retry records redact credentials before serialization', () => {
+  const event = buildMcpToolTelemetry({ serverName: 'fixture', toolName: 'read', transport: 'stdio',
+    phase: 'retry', attempt: 2, maxAttempts: 3, error: 'password=private', mcpSessionId: '12345678-private' });
+  expect(event).toMatchObject({ phase: 'retry', retryCount: 1, mcpSessionId: '12345678',
+    errorMessage: 'password=[REDACTED]' });
+  expect(JSON.stringify(event)).not.toContain('private');
+});
+
 test('failure events preserve retries without exposing credentials or full sessions', () => {
   const event = buildMcpToolTelemetry({ serverName: 'fixture', toolName: 'read', transport: 'stdio',
     chatSessionId: 'abcdefgh-private', phase: 'final_failure', attempt: 3, maxAttempts: 3,
