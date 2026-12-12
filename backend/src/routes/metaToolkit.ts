@@ -266,6 +266,7 @@ export function zomaMcpInstructions(
     'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
       (readOnly ? 'and their audiences.' : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
+    ...(readOnly ? [] : ['For suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.']),
     'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
       'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
