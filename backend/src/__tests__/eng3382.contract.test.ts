@@ -14,17 +14,17 @@ test('call records omit stale errors and clamp malformed attempts', () => {
 
 test('retry records redact credentials before serialization', () => {
   const event = buildMcpToolTelemetry({ serverName: 'fixture', toolName: 'read', transport: 'stdio',
-    phase: 'retry', attempt: 2, maxAttempts: 3, error: 'password=private', mcpSessionId: '12345678-private' });
-  expect(event).toMatchObject({ phase: 'retry', retryCount: 1, mcpSessionId: '12345678',
+    phase: 'retry', attempt: 2, durationMs: 37, maxAttempts: 3, error: 'password=private', mcpSessionId: '12345678-private' });
+  expect(event).toMatchObject({ phase: 'retry', retryCount: 1, durationMs: 37, mcpSessionId: '12345678',
     errorMessage: 'password=[REDACTED]' });
   expect(JSON.stringify(event)).not.toContain('private');
 });
 
 test('failure events preserve retries without exposing credentials or full sessions', () => {
   const event = buildMcpToolTelemetry({ serverName: 'fixture', toolName: 'read', transport: 'stdio',
-    chatSessionId: 'abcdefgh-private', phase: 'final_failure', attempt: 3, maxAttempts: 3,
+    chatSessionId: 'abcdefgh-private', phase: 'final_failure', attempt: 3, durationMs: 37, maxAttempts: 3,
     error: new Error('timeout Bearer private-token') });
-  expect(event).toMatchObject({ event: 'mcp_tool_call', retryCount: 2, chatSessionId: 'abcdefgh',
+  expect(event).toMatchObject({ event: 'mcp_tool_call', retryCount: 2, durationMs: 37, chatSessionId: 'abcdefgh',
     errorClass: expect.any(String), errorMessage: 'timeout Bearer [REDACTED]' });
   expect(redactSensitive(null)).toBe('');
   expect(redactSensitive(42)).toBe('42');
