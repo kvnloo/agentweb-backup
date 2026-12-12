@@ -79,6 +79,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   ads_boost_ig_post: 'wants to boost or promote an Instagram post',
   // Zoma account, uploads, audiences, reports
   zoma_status: 'is getting started, wants to connect their ad account, or asks why Zoma can\'t make changes yet',
+  zoma_support_ticket: 'encounters a Zoma bug or needs help with a persistent tool failure',
   zoma_usage: 'asks how much Zoma they have used this month or about their plan, overage or bill',
   zoma_prepare_upload: 'wants to use an image or video file on their computer in an ad',
   zoma_audiences_read: 'asks which Facebook or Instagram custom audiences they have, or which ad sets use an audience',
