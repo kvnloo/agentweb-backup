@@ -2646,6 +2646,11 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       if (isPushedToSmartlead(lead)) {
         return { success: false, message: 'Lead is in a Smartlead campaign', error: "This lead is being emailed through the customer's Smartlead campaign, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
       }
+      // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only).
+      const { isPushedToLemlist } = await import('../../services/lemlistMarkers');
+      if (isPushedToLemlist(lead)) {
+        return { success: false, message: 'Lead is in a Lemlist campaign', error: "This lead is being emailed through the customer's Lemlist campaign, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
+      }
 
       if (!lead.emailDraft) {
         return { success: false, message: 'No email draft', error: 'This lead does not have an email draft. Use update_email_draft_for_lead to create one first.' };

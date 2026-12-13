@@ -82,6 +82,7 @@ import { LEAD_IMPORT_WRITE_BUDGET_MS } from '../utils/leadImportLedger';
 // sources getCrmSenders from this shared module directly (not `this.`), so
 // its own tests below mock it here instead of on `service`.
 import * as sharedCrmSenders from '../emma/impl/shared/crmSenders';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 const mockCrmDb = crmDb as jest.Mocked<typeof crmDb>;
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
@@ -2263,6 +2264,45 @@ describe('AgentModeService - CRM Tools', () => {
       jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales' }], defaultSenderId: 'sender-1' });
       mockResend.sendEmail.mockResolvedValue({ id: 'email-9' } as any);
       expect((await service.sendEmailToLead(listId, leadId, userId)).success).toBe(true);
+    });
+
+    describe('a lead in a Lemlist campaign', () => {
+      const CAMPAIGN = 'cam_abcd1234';
+      const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+      // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+      const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+        ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+        ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+        ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+        ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+        ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+      ];
+      const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+      beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+      afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+      const emmaSends = async (system: Record<string, unknown>) => {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue({ ...leadWithDraft, system } as any);
+        mockCrmDb.updateLead.mockResolvedValue({} as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales' }], defaultSenderId: 'sender-1' });
+        mockResend.sendEmail.mockReset().mockResolvedValue({ id: 'email-9' } as any);
+        return service.sendEmailToLead(listId, leadId, userId);
+      };
+
+      it('is refused, with the reason, when its marker is signed', async () => {
+        const result = await emmaSends({ [`lemlist_${CAMPAIGN}`]: signed(leadWithDraft.email!) });
+        expect(result).toMatchObject({ success: false, message: 'Lead is in a Lemlist campaign', error: expect.stringContaining("the customer's Lemlist campaign") });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('is emailed when the marker is released or forged', async () => {
+        const email = leadWithDraft.email!;
+        for (const [what, system] of [['released', { [`lemlist_${CAMPAIGN}`]: signed(email, 'released') }], ...forged(email)] as Array<[string, Record<string, unknown>]>) {
+          expect([what, (await emmaSends(system)).success]).toEqual([what, true]);
+          expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
+        }
+      });
     });
 
     it('should fall back to list sender when lead has no selected sender', async () => {

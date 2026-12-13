@@ -28,6 +28,7 @@ import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError } from '../services/groupEmailPendingBatchService';
 import router, { runMailboxGroupEmailBackground } from '../routes/crm';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 import * as sendAsSenderModule from '../services/sendAsSender';
 
 // Mirrors crm.ts BACKGROUND_RUN_STALE_MS (ENG-2929).
@@ -204,6 +205,7 @@ describe('CRM Group Email Endpoints', () => {
         unsubscribedCount: 1,
         doNotContactCount: 1,
         smartleadCount: 0,
+        lemlistCount: 0,
         noEmailCount: 1,
         undeliverableCount: 0,
         riskyCount: 0,
@@ -238,6 +240,7 @@ describe('CRM Group Email Endpoints', () => {
         unsubscribedCount: 0,
         doNotContactCount: 0,
         smartleadCount: 0,
+        lemlistCount: 0,
         noEmailCount: 0,
         undeliverableCount: 0,
         riskyCount: 0,
@@ -373,6 +376,70 @@ describe('CRM Group Email Endpoints', () => {
       expect(response.skippedSmartlead).toBe(2);
       expect(response.sent).toBe(2);
       expect(response.total).toBe(2);
+    });
+  });
+
+  describe('leads pushed to a customer\'s Lemlist campaign', () => {
+    const CAMPAIGN = 'cam_abcd1234';
+    const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+    // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+    const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+      ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+      ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+      ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+      ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+      ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+    ];
+    const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+    beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+    afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+    const SMARTLEAD = { state: 'pushed', pushedAt: 'x', runId: 'r', payloadHash: 'h' };
+    // 1 plain, 2 in Lemlist, 3 released, then one per forged marker, then one in both Smartlead and Lemlist.
+    const items = () => {
+      const rows: Array<Record<string, unknown>> = [
+        { leadId: '1', email: 'plain@agentweb.pro' },
+        { leadId: '2', email: 'pushed@agentweb.pro', system: { [`lemlist_${CAMPAIGN}`]: signed('pushed@agentweb.pro') } },
+        { leadId: '3', email: 'released@agentweb.pro', system: { [`lemlist_${CAMPAIGN}`]: signed('released@agentweb.pro', 'released') } },
+      ];
+      forged('x@agentweb.pro').forEach((_f, i) => {
+        const email = `forged${i}@agentweb.pro`;
+        rows.push({ leadId: `f${i}`, email, system: forged(email)[i][1] });
+      });
+      rows.push({ leadId: 'both', email: 'both@agentweb.pro', system: { smartlead_77: SMARTLEAD, [`lemlist_${CAMPAIGN}`]: signed('both@agentweb.pro') } });
+      return rows;
+    };
+    const sendableEmails = () => ['plain@agentweb.pro', 'released@agentweb.pro', ...forged('x@agentweb.pro').map((_f, i) => `forged${i}@agentweb.pro`)].sort();
+    const run = async (path: string, body?: Record<string, unknown>) => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+      (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: items(), lastEvaluatedKey: undefined });
+      (resendService.sendEmail as jest.Mock).mockReset().mockResolvedValue({ id: 'msg-1' });
+      if (body) mockReq.body = body;
+      await findHandler(path, 'post')!(mockReq, mockRes);
+      return (mockRes.json as jest.Mock).mock.calls[0][0];
+    };
+    const MESSAGE = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+
+    it('preview leaves them out and counts them, a lead in both under Smartlead only', async () => {
+      const response = await run('/lists/:listId/group-email/preview');
+      expect(response).toMatchObject({ totalLeads: 9, smartleadCount: 1, lemlistCount: 1, eligibleLeads: sendableEmails().length });
+    });
+
+    it('prepare counts the same recipients as preview', async () => {
+      const response = await run('/lists/:listId/group-email/prepare', { subject: 'Hello', htmlContent: '<p>No variables here</p>' });
+      expect(response).toMatchObject({ eligibleCount: sendableEmails().length, readyCount: sendableEmails().length });
+    });
+
+    it('send never emails them, emails every released or forged one, and reports how many it left out', async () => {
+      const response = await run('/lists/:listId/group-email/send', MESSAGE);
+      expect((resendService.sendEmail as jest.Mock).mock.calls.map(c => c[0].to).sort()).toEqual(sendableEmails());
+      expect(response).toMatchObject({ skippedLemlist: 1, skippedSmartlead: 1, sent: sendableEmails().length, total: sendableEmails().length });
+    });
+
+    it('send to an explicit selection still leaves a selected one out', async () => {
+      const response = await run('/lists/:listId/group-email/send', { ...MESSAGE, leadIds: ['1', '2'] });
+      expect((resendService.sendEmail as jest.Mock).mock.calls.map(c => c[0].to)).toEqual(['plain@agentweb.pro']);
+      expect(response).toMatchObject({ skippedLemlist: 1, total: 1 });
     });
   });
 

@@ -23,6 +23,8 @@ import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
 import './smartleadTools';
 import './stackadaptReportingTool';
+// Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
+import './lemlistTools';
 import './conversionSummaryTool';
 import './memoryTools';
 import './gtmTools';

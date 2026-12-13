@@ -31,6 +31,11 @@ export const API_KEY_SCOPE_EMAIL_READ = 'email:read';
 export const API_KEY_SCOPE_SMARTLEAD_READ = 'smartlead:read';
 export const API_KEY_SCOPE_SMARTLEAD_CONTROL = 'smartlead:control';
 /**
+ * Lemlist over MCP. Opt-in like the Smartlead scopes, and for `aw_` keys only. `lemlist:read` reads the user's own Lemlist campaigns,
+ * sequences, mailboxes, numbers and reply settings, and previews a push. Adding contacts and changing a campaign are never offered over MCP.
+ */
+export const API_KEY_SCOPE_LEMLIST_READ = 'lemlist:read';
+/**
  * Org memory writes over MCP (ENG-2840 wave 2, W2-2). Opt-in like the others, and for `aw_` keys only: what an org memory says is put into
  * EVERY member's Emma prompt, so the person who owns the account decides which keys may call `save_org_memory` and `delete_org_memory` by
  * minting a scoped key. A signed-in OAuth client does not get it. Reading org memory (`list_memories`, scope org) and the user's own

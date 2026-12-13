@@ -184,6 +184,7 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
   ads_get_help_article: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   ads_get_errors: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   // Reads this user's own usage record; talks to no outside service.
+  zoma_support_ticket: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   zoma_usage: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   // Mints a Stripe setup link when payment is missing (can create a Stripe customer and Checkout session).
   zoma_status: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -278,6 +279,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   ads_boost_ig_post: 'Boost an Instagram Post',
   // Zoma account, uploads, audiences, reports
   zoma_status: 'Zoma Setup Status',
+  zoma_support_ticket: 'File a Zoma Support Ticket',
   zoma_usage: 'Zoma Usage',
   zoma_prepare_upload: 'Prepare a File Upload',
   zoma_audiences_read: 'Read Meta Audiences',

@@ -24,6 +24,7 @@ import { emmaEmailService } from '../services/emmaEmailService';
 import { TEMP_EMAIL_PREFIX, TEMP_EMAIL_DOMAIN } from '../config';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
+import { isPushedToLemlist } from '../services/lemlistMarkers';
 import { pruneClickIds } from '../utils/leadSchema';
 import { resolveClientIdentityWithForwarded } from '../utils/clientIdentity';
 import { normalizeAttribution, promoteAttributionFromCustomFields } from '../types/attribution';
@@ -1545,6 +1546,11 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                     if (!autoSendStatus && isPushedToSmartlead(freshLead ?? lead)) {
                       console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Smartlead`);
                       autoSendStatus = 'skipped_smartlead';
+                    }
+
+                    if (!autoSendStatus && isPushedToLemlist(freshLead ?? lead)) {
+                      console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Lemlist`);
+                      autoSendStatus = 'skipped_lemlist';
                     }
 
                     if (!autoSendStatus) {

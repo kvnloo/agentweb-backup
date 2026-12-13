@@ -636,7 +636,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // ENG-2303: onboarding tools must work before Meta is connected, so they skip account resolution.
   if (isZomaTool(request.toolName) && !audienceTool) {
-    assertMetaToolkitScope(caller, request.toolName, false);
+    assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
       // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).

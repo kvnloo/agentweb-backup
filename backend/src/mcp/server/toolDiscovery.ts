@@ -56,6 +56,7 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'smartlead:read': ['list_smartlead_campaigns', 'get_smartlead_campaign_stats', 'preview_smartlead_push', 'get_smartlead_push_status'],
   // A runId comes from get_smartlead_push_status, which needs smartlead:read: agents get both scopes.
   'smartlead:control': ['pause_smartlead_push', 'cancel_smartlead_push'],
+  'lemlist:read': ['list_lemlist_campaigns', 'get_lemlist_campaign_sequence', 'list_lemlist_senders', 'get_lemlist_campaign_stats', 'get_lemlist_campaign_reply_settings', 'preview_lemlist_push'],
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
@@ -104,8 +105,8 @@ export function getListedToolDefinitions(grantedScopes?: string[], connectedTool
       listed.add(name);
     }
   }
-  // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
-  if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
+  // A Smartlead or Lemlist agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
+  if (((grantedScopes ?? []).includes('smartlead:read') || (grantedScopes ?? []).includes('lemlist:read')) && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_lead_lists');
   }
   // ENG-3250: a knowledge key needs a kb_id: list_knowledge_bases admits it through its knowledge scope (narrowScope). Reading a file is a

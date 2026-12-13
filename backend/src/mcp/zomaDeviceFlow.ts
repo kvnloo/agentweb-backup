@@ -71,7 +71,7 @@ import {
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
-import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
+import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
@@ -229,9 +229,10 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 
 // ─── 1. Start ─────────────────────────────────────────────────────────────────
 
-export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown } = {}) {
+export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
+  const chose = validateChoice(opts.chose);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     const userCode = newUserCode();
@@ -246,6 +247,7 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
       createdAt: new Date(now).toISOString(),
       events: [],
       ...(ref ? { ref } : {}),
+      ...(chose ? { chose } : {}),
     });
     if (!created) continue; // user_code collision
     await track(deps, deviceId, undefined, 'setup_started', 'ok');
@@ -350,7 +352,7 @@ async function journeyOnApproval(userId: string, device: ZomaDeviceRecord): Prom
   await aliasJourney(userId, anonymousSetupId(device.deviceId));
   await noteSignup(
     userId,
-    { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: validateRef(device.ref), confidence: 'explicit' },
+    { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: validateRef(device.ref), choice: validateChoice(device.chose), confidence: 'explicit' },
     { requireSignupSource: MCP_CONSENT_SIGNUP_SOURCE },
   );
   await noteProductUse(userId, 'zoma');
