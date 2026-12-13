@@ -65,6 +65,17 @@ it.each([
   expect(get.mock.calls[2][0]).toMatch(/\/42$/);
 });
 
+it.each([
+  ['ads_experiment_abtest_get_test', 'SPLIT_TEST'],
+  ['ads_experiment_lift_get_test', 'LIFT'],
+] as const)('preserves the study schedule for %s after ownership verification', async (tool, type) => {
+  const study = { id: '42', type, start_time: '2026-12-01T00:00:00+0000', end_time: '2026-12-15T00:00:00+0000' };
+  const get = jest.fn().mockResolvedValueOnce({ data: { data: [{ id: '42' }] } }).mockResolvedValueOnce({ data: study });
+  await expect(executeExperimentRead(tool, { study_id: '42' }, credentials, { get })).resolves.toEqual(study);
+  expect(get.mock.calls[1][0]).toMatch(/\/42$/);
+  expect(get.mock.calls[1][1].params.fields.split(',')).toEqual(expect.arrayContaining(['start_time', 'end_time']));
+});
+
 it('never fetches details for a study outside the account', async () => {
   const get = jest.fn().mockResolvedValue({ data: { data: [{ id: '43' }] } });
   await expect(executeExperimentRead('ads_experiment_lift_get_test', { study_id: '42' }, credentials, { get }))
