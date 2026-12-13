@@ -43,3 +43,23 @@ it('never fetches details for a study outside the account', async () => {
     .rejects.toThrow(/not in the selected ad account/);
   expect(get).toHaveBeenCalledTimes(1);
 });
+
+it('lists split and lift studies on the selected account with the requested cursor', async () => {
+  const data = [{ id: '42', type: 'SPLIT_TEST' }, { id: '43', type: 'LIFT' }];
+  const get = jest.fn().mockResolvedValue({ data: { data } });
+  const args = { limit: 2, after: 'page-one' };
+  await expect(executeExperimentRead('ads_experiment_list_tests', args, credentials, { get }))
+    .resolves.toEqual({ data });
+  expect(get.mock.calls[0][0]).toMatch(/\/act_123\/ad_studies$/);
+  expect(get.mock.calls[0][1].params).toMatchObject(args);
+});
+
+it('stops on a repeated cursor without requesting unverified study details', async () => {
+  const get = jest.fn().mockResolvedValue({ data: {
+    data: [], paging: { next: 'private', cursors: { after: 'same' } },
+  } });
+  await expect(executeExperimentRead('ads_experiment_abtest_get_test', { study_id: '42' }, credentials, { get }))
+    .rejects.toThrow(/not in the selected ad account/);
+  expect(get).toHaveBeenCalledTimes(2);
+  for (const [url] of get.mock.calls) expect(url).toMatch(/\/act_123\/ad_studies$/);
+});
