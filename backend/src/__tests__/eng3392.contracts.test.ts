@@ -71,7 +71,10 @@ it.each([
 ] as const)('preserves the study schedule for %s after ownership verification', async (tool, type) => {
   const study = { id: '42', type, start_time: '2026-12-01T00:00:00+0000', end_time: '2026-12-15T00:00:00+0000' };
   const get = jest.fn().mockResolvedValueOnce({ data: { data: [{ id: '42' }] } }).mockResolvedValueOnce({ data: study });
-  await expect(executeExperimentRead(tool, { study_id: '42' }, credentials, { get })).resolves.toEqual(study);
+  const result = await executeExperimentRead(tool, { study_id: '42' }, credentials, { get });
+  expect(result).toEqual(study);
+  // A schedule alone cannot establish whether Meta actually activated the study.
+  expect(result).not.toHaveProperty('status');
   expect(get.mock.calls[1][0]).toMatch(/\/42$/);
   expect(get.mock.calls[1][1].params.fields.split(',')).toEqual(expect.arrayContaining(['start_time', 'end_time']));
 });
