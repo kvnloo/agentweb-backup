@@ -3,6 +3,27 @@ import { executeExperimentRead } from '../mcp/metaToolkitExperiments';
 
 const credentials = { accountId: '123', accessToken: 'fixture-only' };
 
+it('returns event counts only after checking pixel ownership', async () => {
+  const data = [{ aggregation: 'event', data: [{ value: 'Purchase', count: 7 }] }];
+  const get = jest.fn()
+    .mockResolvedValueOnce({ data: { data: [{ id: '42' }] } })
+    .mockResolvedValueOnce({ data: { data, paging: { next: credentials.accessToken } } });
+  const args = { pixel_id: '42', aggregation: 'event' };
+  const result = await executeSignalsRead('ads_get_dataset_stats', args, credentials, { get });
+  expect(get.mock.calls[0][0]).toMatch(/\/act_123\/adspixels$/);
+  expect(get.mock.calls[1][0]).toMatch(/\/42\/stats$/);
+  expect(get.mock.calls[1][1].params.aggregation).toBe('event');
+  expect(result).toMatchObject({ data });
+  expect(JSON.stringify(result)).not.toContain(credentials.accessToken);
+});
+
+it.each([{}, { data: null }, { data: [{}] }])('refuses incomplete pixel membership %j', async body => {
+  const get = jest.fn().mockResolvedValue({ data: body });
+  await expect(executeSignalsRead('ads_get_dataset_stats', { pixel_id: '42' }, credentials, { get }))
+    .rejects.toThrow(/not in the selected ad account/);
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
 it.each([403, 429, 503])('does not return transport credentials on signals error %i', async status => {
   const get = jest.fn().mockRejectedValue({ response: { status, data: { error: { message: 'unavailable' } } }, config: credentials });
   const result = await executeSignalsRead('ads_get_datasets', {}, credentials, { get });
