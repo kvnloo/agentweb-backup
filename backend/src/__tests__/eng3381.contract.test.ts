@@ -1,6 +1,17 @@
+import { resolveClientScopedContext } from '../mcp/server/adminClientScope';
 import { CLIENT_ID_SCHEMA_PROPERTY, ctx, pageBuildCtx, jsonResult } from '../mcp/server/toolHelpers';
 import { sessionForExternalAgent as project } from '../mcp/server/sessionForAgent';
 import { PUBLIC_NODE_BUDGET } from '../mcp/server/publicResponseSanitizer';
+
+test('malformed client_id never silently runs as the caller', async () => {
+  const caller = { userId: 'caller', sessionId: 'one' };
+  for (const id of [undefined, null]) {
+    await expect(resolveClientScopedContext(caller, id, 'list_tasks')).resolves.toMatchObject(caller);
+  }
+  for (const id of ['   ', false, 0, { userId: 'other' }]) {
+    await expect(resolveClientScopedContext(caller, id, 'list_tasks')).rejects.toThrow(/client_id must be a non-blank string/);
+  }
+});
 
 test('client_id is a string argument, not an authenticated identity override', () => {
   expect(CLIENT_ID_SCHEMA_PROPERTY.type).toBe('string');
