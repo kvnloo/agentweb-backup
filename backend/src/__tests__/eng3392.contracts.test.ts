@@ -31,6 +31,13 @@ it.each([403, 429, 503])('does not return transport credentials on signals error
   expect(JSON.stringify(result)).not.toContain(credentials.accessToken);
 });
 
+it.each([403, 503])('normalizes experiment list failures without credentials: %i', async status => {
+  const get = jest.fn().mockRejectedValue({ response: { status, data: { error: { message: 'study unavailable' } } }, config: credentials });
+  const result = await executeExperimentRead('ads_experiment_list_tests', {}, credentials, { get });
+  expect(result).toMatchObject({ success: false, error: 'study unavailable' });
+  expect(JSON.stringify(result)).not.toContain(credentials.accessToken);
+});
+
 it('strips signed paging links from empty pixel results', async () => {
   const get = jest.fn().mockResolvedValue({ data: { data: [], paging: { next: credentials.accessToken } } });
   const result = await executeSignalsRead('ads_get_datasets', {}, credentials, { get });
