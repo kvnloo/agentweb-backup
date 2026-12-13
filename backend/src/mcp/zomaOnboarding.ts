@@ -990,8 +990,8 @@ export async function runZomaTool(
   if (name === 'zoma_support_ticket') {
     if (context.readOnly) throw new ZomaNotReadyError('Support tickets require write access.');
     const text = args && typeof args === 'object' && 'description' in args ? args.description : null;
-    if (typeof text !== 'string' || !text.trim() || text.length > 2000 ||
-        /bearer\s+|(?:access_token|password|api[_-]?key|authorization|cookie)\s*[:=]|sk-[\w-]{16,}/i.test(text)) {
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 2000 ||
+        /\bbearer\s+[\w.+/~=-]{12,}|(?:access_token|password|api[_-]?key|cookie)\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(text)) {
       throw new ZomaNotReadyError('Provide a description of 1–2000 characters without credentials.');
     }
     const user = await deps.getUser(context.userId);
