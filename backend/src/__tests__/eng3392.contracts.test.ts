@@ -54,8 +54,8 @@ it.each(['ads_experiment_abtest_get_test', 'ads_experiment_lift_get_test'])('rej
 it.each([
   ['ads_experiment_abtest_get_test', 'SPLIT_TEST'],
   ['ads_experiment_lift_get_test', 'LIFT'],
-])('checks membership across pages before returning status for %s', async (name, type) => {
-  const study = { id: '42', type, status: 'ACTIVE' };
+])('checks membership across pages before returning details for %s', async (name, type) => {
+  const study = { id: '42', type, name: 'Owned study' };
   const get = jest.fn()
     .mockResolvedValueOnce({ data: { data: [], paging: { next: 'private', cursors: { after: 'cursor' } } } })
     .mockResolvedValueOnce({ data: { data: [{ id: '42' }] } })
@@ -63,6 +63,7 @@ it.each([
   await expect(executeExperimentRead(name, { study_id: '42' }, credentials, { get })).resolves.toMatchObject(study);
   expect(get.mock.calls[1][1].params.after).toBe('cursor');
   expect(get.mock.calls[2][0]).toMatch(/\/42$/);
+  expect(get.mock.calls[2][1].params.fields.split(',')).toEqual(expect.arrayContaining(Object.keys(study)));
 });
 
 it.each([
