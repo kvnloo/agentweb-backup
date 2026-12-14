@@ -118,8 +118,18 @@ describe('isEnigmaEnrichmentEnabledForUser', () => {
     ['missing allowlist means nobody', { ENIGMA_ENRICHMENT_ENABLED: 'true' }, false],
     ['user not listed', { ENIGMA_ENRICHMENT_ENABLED: 'true', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u2, u3' }, false],
     ['user listed', { ENIGMA_ENRICHMENT_ENABLED: 'true', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u2, u1' }, true],
+    ['production, list not in the environment: the built-in team list applies', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production' }, false],
+    ['production, an empty list still means nobody', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production', ENIGMA_ENRICHMENT_USER_ALLOWLIST: '' }, false],
+    ['production, a list in the environment wins over the built-in one', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u1' }, true],
   ])('%s', (_label, env, expected) => {
     expect(isEnigmaEnrichmentEnabledForUser('u1', env)).toBe(expected);
+  });
+  it('in production with no list in the environment, the built-in team accounts may use it and nobody else', () => {
+    const prod = { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production' };
+    for (const id of ['b7c829c6-3df7-4c1e-b37a-78d811d92294', '1d2547e7-b5b8-4f89-8dd1-740e0a07b8f5']) expect(isEnigmaEnrichmentEnabledForUser(id, prod)).toBe(true);
+    expect(isEnigmaEnrichmentEnabledForUser('someone-else', prod)).toBe(false);
+    expect(isEnigmaEnrichmentEnabledForUser('b7c829c6-3df7-4c1e-b37a-78d811d92294', { ENIGMA_ENRICHMENT_ENABLED: 'true' })).toBe(false); // not production
+    expect(isEnigmaEnrichmentEnabledForUser('b7c829c6-3df7-4c1e-b37a-78d811d92294', { NODE_ENV: 'production' })).toBe(false); // switched off
   });
 });
 
