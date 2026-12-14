@@ -36,7 +36,7 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
-import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import type { LinkedInAdsAccountChoice, LinkedInAdsConnectResult, LinkedInAdsFinalizeResult } from '../services/linkedInAdsOAuthFinalize';
@@ -224,14 +224,12 @@ export async function completeLinkedInAdsConnect(
   try {
     result = await deps.finalize(userId, params.code);
   } catch (error) {
-    logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'failed', reason: error });
-    return failedPage(userId, chainIat, deps, {
-      status: 502,
-      title: 'LinkedIn Ads not connected',
-      message: 'We could not finish connecting LinkedIn Ads. Please try again. (If this page was reloaded after it said "LinkedIn Ads connected", you are already done.)',
-      // A reloaded "connected" page lands here too (its code is spent): not reported as a failure.
-      record: false,
-    });
+    const spent = isSpentAuthorizationCode(error);
+    logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'failed', reason: spent ? 'authorization_code_already_used' : error });
+    // Only a spent code (a reloaded page, which may follow a connect that succeeded) goes unreported.
+    return failedPage(userId, chainIat, deps, spent
+      ? { status: 502, title: 'LinkedIn Ads not connected', message: 'We could not finish connecting LinkedIn Ads. Please try again. (If this page was reloaded after it said "LinkedIn Ads connected", you are already done.)', record: false }
+      : { status: 502, title: 'LinkedIn Ads not connected', message: 'We could not finish connecting LinkedIn Ads. Please try again.' });
   }
 
   if (result.listFailed) {

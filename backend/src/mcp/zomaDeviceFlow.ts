@@ -75,7 +75,7 @@ import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAU
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
-import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 
 export const ZOMA_DEVICE_CLIENT_ID = ZOMA_DEVICE_OAUTH_CLIENT_ID;
 export const ZOMA_DEVICE_CLIENT_NAME = 'Zoma (agent setup)';
@@ -728,9 +728,11 @@ async function completeMcpMetaConnect(
   try {
     result = await deps.finalizeMeta(userId, params.code);
   } catch (error) {
-    logZomaSetup({ userId, step: 'meta_callback', outcome: 'failed', reason: error });
-    // A reloaded "connected" page lands here too (its code is spent): not reported as a failure.
-    return failed(502, 'Meta not connected', 'We could not finish connecting Meta. Please try again.', false);
+    const spent = isSpentAuthorizationCode(error);
+    logZomaSetup({ userId, step: 'meta_callback', outcome: 'failed', reason: spent ? 'authorization_code_already_used' : error });
+    // Only a spent code (a reloaded page, which may follow a connect that succeeded) goes unreported.
+    if (spent) return failed(502, 'Meta not connected', 'We could not finish connecting Meta. Please try again. (If this page was reloaded after it said "Meta connected", you are already done.)', false);
+    return failed(502, 'Meta not connected', 'We could not finish connecting Meta. Please try again.');
   }
   const accounts = result.flow === 'marketing' ? result.adAccounts ?? [] : [];
   if (accounts.length === 0) {

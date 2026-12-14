@@ -154,6 +154,32 @@ type MockStore = ZomaConnectFailureStore & { record: jest.Mock; clear: jest.Mock
 const store = (): MockStore => ({ record: jest.fn(async () => undefined), clear: jest.fn(async () => undefined) });
 const text = (body: unknown) => ({ ok: true, status: 200, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)), json: async () => body });
 
+/**
+ * Provider answers as axios surfaces them (the finalize services call axios without catching the token exchange).
+ * Google token endpoint, code already exchanged: 400 {"error":"invalid_grant","error_description":"Bad Request"}.
+ * Meta Graph oauth/access_token: 400 OAuthException code 100, subcode 36009 "This authorization code has been used."
+ * (36007 "has expired" is a different, real failure). LinkedIn accessToken, bad/expired code: 400 invalid_request.
+ */
+const httpError = (status: number, data: unknown) =>
+  Object.assign(new Error(`Request failed with status code ${status}`), { isAxiosError: true, response: { status, data } });
+const oauthInvalidGrant = () => httpError(400, { error: 'invalid_grant', error_description: 'Bad Request' });
+const metaGraphError = (subcode: number, message: string) =>
+  httpError(400, { error: { message, type: 'OAuthException', code: 100, error_subcode: subcode, fbtrace_id: 'Atrace' } });
+const metaCodeUsed = () => metaGraphError(36009, 'This authorization code has been used.');
+const metaCodeExpired = () => metaGraphError(36007, 'This authorization code has expired.');
+const linkedInBadCode = () => httpError(400, {
+  error: 'invalid_request',
+  error_description: 'Unable to retrieve access token: appid/redirect uri/code verifier does not match authorization code. Or authorization code expired. Or external member binding exists',
+});
+const noResponse = () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+
+/** The failure recorded for the agent is the page the user is looking at: same title, same message. */
+const expectRecordedPage = (s: MockStore, page: { title: string; message: string }) => {
+  expect(s.record).toHaveBeenCalledTimes(1);
+  const [, f] = s.record.mock.calls[0];
+  expect({ title: f.title, message: f.message }).toEqual({ title: page.title, message: page.message });
+};
+
 describe('X Ads callback', () => {
   const xDeps = (fetchImpl: jest.Mock, connectFailures = store()): ZomaXAdsConnectDeps & { connectFailures: ReturnType<typeof store> } => ({
     enabled: () => true,
@@ -212,6 +238,81 @@ describe('X Ads callback', () => {
     d.pending.add('rt', 'u1', 'rts', NOW);
     expect(await completeXAdsConnect({ denied: 'rt' }, d)).toMatchObject({ status: 200, title: 'X Ads not connected' });
   });
+
+  const BACK_LINE = '\n\nYou can now go back to your agent and ask it to check your Zoma status.';
+  const xStatusError = (status: number, body: string) => ({ ok: false, status, text: async () => body, json: async () => ({}) });
+  const recordedIsPage = (d: { connectFailures: MockStore }, page: any) => {
+    expect(d.connectFailures.record).toHaveBeenCalledTimes(1);
+    const [uid, f] = d.connectFailures.record.mock.calls[0];
+    expect(uid).toBe('u1');
+    expect(f.platform).toBe('x_ads');
+    expect(page.title).toBe(f.title);
+    expect(page.body).toBe(`${f.message}${BACK_LINE}`);
+  };
+
+  it('the token exchange throws (X answers 401): a safe page, recorded as shown, nothing saved', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(xStatusError(401, 'Error processing your OAuth request: Invalid oauth_verifier parameter'));
+    const d = xDeps(fetchImpl);
+    d.pending.add('rt', 'u1', 'rts', NOW);
+    const page: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(page).toMatchObject({ kind: 'page', status: 502, title: 'X Ads not connected' });
+    expect(page.body).not.toMatch(/oauth_verifier|401|Invalid/);
+    recordedIsPage(d, page);
+    expect(d.saveAccount).not.toHaveBeenCalled();
+    expect(d.connectFailures.clear).not.toHaveBeenCalled();
+  });
+
+  it('the token exchange gets no response: same safe page, recorded', async () => {
+    const d = xDeps(jest.fn().mockRejectedValueOnce(noResponse()));
+    d.pending.add('rt', 'u1', 'rts', NOW);
+    const page: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(page).toMatchObject({ status: 502, title: 'X Ads not connected' });
+    expect(page.body).not.toMatch(/socket|ECONNRESET/);
+    recordedIsPage(d, page);
+  });
+
+  it('listing the ad accounts throws: its own safe page, recorded, nothing saved', async () => {
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(text('oauth_token=at&oauth_token_secret=ats&user_id=42&screen_name=acme'))
+      .mockResolvedValueOnce(xStatusError(503, JSON.stringify({ errors: [{ code: 'SERVICE_UNAVAILABLE', message: 'Over capacity at internal-host-7' }] })));
+    const d = xDeps(fetchImpl);
+    d.pending.add('rt', 'u1', 'rts', NOW);
+    const page: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(page).toMatchObject({ status: 502, title: 'X Ads not connected' });
+    expect(page.body).toContain('X did not share your X Ads accounts');
+    expect(page.body).not.toMatch(/SERVICE_UNAVAILABLE|internal-host|503/);
+    recordedIsPage(d, page);
+    expect(d.saveAccount).not.toHaveBeenCalled();
+  });
+
+  it('saving the connection throws: its own safe page, recorded, not cleared', async () => {
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(text('oauth_token=at&oauth_token_secret=ats&user_id=42&screen_name=acme'))
+      .mockResolvedValueOnce(text({ data: [{ id: 'acc1', name: 'Acme', currency: 'USD' }] }));
+    const d = xDeps(fetchImpl);
+    (d.saveAccount as jest.Mock).mockRejectedValueOnce(new Error('ConditionalCheckFailedException on Dev-AW-ConnectedAccounts'));
+    d.pending.add('rt', 'u1', 'rts', NOW);
+    const page: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(page).toMatchObject({ status: 502, title: 'X Ads not connected' });
+    expect(page.body).toContain('Zoma could not save your X Ads connection');
+    expect(page.body).not.toMatch(/Conditional|Dev-AW/);
+    recordedIsPage(d, page);
+    expect(d.connectFailures.clear).not.toHaveBeenCalled();
+  });
+
+  it('a reloaded callback (request token already taken) is neither a failure nor a clear', async () => {
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(text('oauth_token=at&oauth_token_secret=ats&user_id=42&screen_name=acme'))
+      .mockResolvedValueOnce(text({ data: [{ id: 'acc1', name: 'Acme', currency: 'USD' }] }));
+    const d = xDeps(fetchImpl);
+    d.pending.add('rt', 'u1', 'rts', NOW);
+    expect(await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d)).toMatchObject({ title: 'X Ads connected' });
+    const reload: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(reload.title).toBe('Link expired');
+    expect(d.connectFailures.record).not.toHaveBeenCalled();
+    expect(d.connectFailures.clear).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('Meta callback (link from zoma_status)', () => {
@@ -247,11 +348,47 @@ describe('Meta callback (link from zoma_status)', () => {
     expect(connectFailures.record).toHaveBeenCalledWith('u1', expect.objectContaining({ platform: 'meta', title: 'No ad account found', message: expect.stringContaining('Meta did not share any ad accounts') }));
   });
 
-  it('a spent code (a reloaded "connected" page) is not reported as a failure', async () => {
-    const { d, connectFailures } = metaDeps({ finalizeMeta: jest.fn().mockRejectedValue(new Error('code already used')) } as any);
+  it('a spent code (Meta subcode 36009, a reloaded "connected" page) is not reported as a failure', async () => {
+    const { d, connectFailures } = metaDeps({ finalizeMeta: jest.fn().mockRejectedValue(metaCodeUsed()) } as any);
     const page: any = await completeMetaConnect({ state: 's', code: 'c' }, d);
     expect(page.title).toBe('Meta not connected');
+    expect(page.message).toContain('you are already done');
     expect(connectFailures.record).not.toHaveBeenCalled();
+    expect(connectFailures.clear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an expired code (subcode 36007)', metaCodeExpired],
+    ['a redirect-domain error (subcode 191)', () => metaGraphError(191, 'Can\'t load URL: The domain of this URL isn\'t included in the app\'s domains.')],
+    ['no response from Meta', noResponse],
+    ['a Graph 500', () => httpError(500, { error: { message: 'An unknown error has occurred.', type: 'OAuthException', code: 1 } })],
+  ])('any other finalize error (%s) records exactly the page shown', async (_label, err) => {
+    const { d, connectFailures } = metaDeps({ finalizeMeta: jest.fn().mockRejectedValue(err()) } as any);
+    const page: any = await completeMetaConnect({ state: 's', code: 'c' }, d);
+    expect(page).toMatchObject({ kind: 'page', status: 502, title: 'Meta not connected' });
+    expect(page.message).not.toContain('already done');
+    expect(page.message).not.toMatch(/36007|OAuthException|socket|domain/);
+    expectRecordedPage(connectFailures, page);
+    expect(connectFailures.record.mock.calls[0][1]).toMatchObject({ platform: 'meta', at: new Date(NOW).toISOString() });
+  });
+
+  it('reloads: connected, then the reloaded page (code spent) neither records nor re-clears', async () => {
+    const finalizeMeta = jest.fn()
+      .mockResolvedValueOnce({ flow: 'marketing', adAccounts: [{ account_id: '111', name: 'Shop', currency: 'USD', account_status: 1 }], tokenSessionId: 't' })
+      .mockRejectedValue(metaCodeUsed());
+    const { d, connectFailures } = metaDeps({ finalizeMeta } as any);
+    expect((await completeMetaConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Meta connected');
+    expect((await completeMetaConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Meta not connected');
+    expect(connectFailures.record).not.toHaveBeenCalled();
+    expect(connectFailures.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads: a real failure, then its reload (code spent), records once', async () => {
+    const finalizeMeta = jest.fn().mockRejectedValueOnce(noResponse()).mockRejectedValue(metaCodeUsed());
+    const { d, connectFailures } = metaDeps({ finalizeMeta } as any);
+    const first: any = await completeMetaConnect({ state: 's', code: 'c' }, d);
+    await completeMetaConnect({ state: 's', code: 'c' }, d);
+    expectRecordedPage(connectFailures, first);
   });
 
   it('connected: an earlier failure is cleared', async () => {
@@ -294,10 +431,12 @@ describe('Google Ads callback (link from zoma_status)', () => {
     expect(connectFailures.record).toHaveBeenCalledWith('u1', expect.objectContaining({ platform: 'google_ads', title: 'No Google Ads account found' }));
   });
 
-  it('a spent code or an expired picker session (a reloaded page) is not reported', async () => {
-    const spent = googleDeps({ finalize: jest.fn().mockRejectedValue(new Error('invalid_grant')) });
-    await completeGoogleConnect({ state: 's', code: 'c' }, spent.d);
+  it('a spent code (Google 400 invalid_grant) or an expired picker session (a reloaded page) is not reported', async () => {
+    const spent = googleDeps({ finalize: jest.fn().mockRejectedValue(oauthInvalidGrant()) });
+    const spentPage: any = await completeGoogleConnect({ state: 's', code: 'c' }, spent.d);
+    expect(spentPage.message).toContain('you are already done');
     expect(spent.connectFailures.record).not.toHaveBeenCalled();
+    expect(spent.connectFailures.clear).not.toHaveBeenCalled();
     const expired = googleDeps({
       finalize: jest.fn().mockResolvedValue(finalized([{ customerId: '123', name: 'A', currency: 'USD' }])),
       connect: jest.fn().mockResolvedValue({ ok: false, reason: 'token_session_missing' }),
@@ -311,6 +450,38 @@ describe('Google Ads callback (link from zoma_status)', () => {
     const page: any = await completeGoogleConnect({ state: 's', code: 'c' }, d);
     expect(page.title).toBe('Google Ads connected');
     expect(connectFailures.clear).toHaveBeenCalledWith('u1');
+  });
+
+  it.each([
+    ['invalid_client from the token endpoint', () => httpError(401, { error: 'invalid_client', error_description: 'Unauthorized' })],
+    ['redirect_uri_mismatch', () => httpError(400, { error: 'redirect_uri_mismatch', error_description: 'Bad Request' })],
+    ['no response from Google', noResponse],
+    ['a Google Ads API 500 while listing accounts', () => httpError(500, { error: { code: 500, message: 'Internal error encountered.', status: 'INTERNAL' } })],
+  ])('any other finalize error (%s) records exactly the page shown', async (_label, err) => {
+    const { d, connectFailures } = googleDeps({ finalize: jest.fn().mockRejectedValue(err()) });
+    const page: any = await completeGoogleConnect({ state: 's', code: 'c' }, d);
+    expect(page).toMatchObject({ kind: 'page', status: 502, title: 'Google Ads not connected' });
+    expect(page.message).not.toContain('already done');
+    expect(page.message).not.toMatch(/invalid_client|redirect_uri|socket|INTERNAL/);
+    expectRecordedPage(connectFailures, page);
+    expect(connectFailures.record.mock.calls[0][1].platform).toBe('google_ads');
+  });
+
+  it('reloads: connected, then the reloaded page (code spent) neither records nor re-clears', async () => {
+    const finalize = jest.fn().mockResolvedValueOnce(finalized([{ customerId: '123', name: 'A', currency: 'USD' }])).mockRejectedValue(oauthInvalidGrant());
+    const { d, connectFailures } = googleDeps({ finalize });
+    expect((await completeGoogleConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Google Ads connected');
+    expect((await completeGoogleConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Google Ads not connected');
+    expect(connectFailures.record).not.toHaveBeenCalled();
+    expect(connectFailures.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads: a real failure, then its reload (code spent), records once', async () => {
+    const finalize = jest.fn().mockRejectedValueOnce(noResponse()).mockRejectedValue(oauthInvalidGrant());
+    const { d, connectFailures } = googleDeps({ finalize });
+    const first: any = await completeGoogleConnect({ state: 's', code: 'c' }, d);
+    await completeGoogleConnect({ state: 's', code: 'c' }, d);
+    expectRecordedPage(connectFailures, first);
   });
 });
 
@@ -345,10 +516,46 @@ describe('LinkedIn Ads callback (link from zoma_status)', () => {
     expect(connectFailures.record).toHaveBeenCalledWith('u1', expect.objectContaining({ platform: 'linkedin_ads', title: page.title, message: expect.stringContaining('LinkedIn did not share any ad accounts') }));
   });
 
-  it('a spent code (a reloaded "connected" page) is not reported as a failure', async () => {
-    const { d, connectFailures } = liDeps({ finalize: jest.fn().mockRejectedValue(new Error('invalid_grant')) });
-    await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+  it('a spent code (400 invalid_grant, a reloaded page) is not reported as a failure', async () => {
+    const { d, connectFailures } = liDeps({ finalize: jest.fn().mockRejectedValue(oauthInvalidGrant()) });
+    const page: any = await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+    expect(page.message).toContain('you are already done');
     expect(connectFailures.record).not.toHaveBeenCalled();
+    expect(connectFailures.clear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['LinkedIn\'s bad/expired-code invalid_request (not explicitly "already used")', linkedInBadCode],
+    ['invalid_client', () => httpError(401, { error: 'invalid_client', error_description: 'Client authentication failed' })],
+    ['no response from LinkedIn', noResponse],
+    ['a LinkedIn 500', () => httpError(500, { status: 500, serviceErrorCode: 0, message: 'Internal Server Error' })],
+  ])('any other finalize error (%s) records exactly the page shown', async (_label, err) => {
+    const { d, connectFailures } = liDeps({ finalize: jest.fn().mockRejectedValue(err()) });
+    const page: any = await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+    expect(page).toMatchObject({ kind: 'page', status: 502, title: 'LinkedIn Ads not connected' });
+    expect(page.message).not.toContain('already done');
+    expect(page.message).not.toMatch(/invalid_|Unable to retrieve|socket|Internal Server/);
+    expectRecordedPage(connectFailures, page);
+    expect(connectFailures.record.mock.calls[0][1].platform).toBe('linkedin_ads');
+  });
+
+  it('reloads: connected via the picker, then the reloaded callback (code spent) neither records nor re-clears', async () => {
+    const finalize = jest.fn().mockResolvedValueOnce(finalized([{ id: '501', name: 'A', currency: 'USD', status: 'ACTIVE' }])).mockRejectedValue(oauthInvalidGrant());
+    const { d, connectFailures } = liDeps({ finalize });
+    await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+    await selectLinkedInAdsAccounts({ t: 'picker-token', account_id: '501' }, d);
+    expect(connectFailures.clear).toHaveBeenCalledTimes(1);
+    expect((await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d) as any).title).toBe('LinkedIn Ads not connected');
+    expect(connectFailures.record).not.toHaveBeenCalled();
+    expect(connectFailures.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads: a real failure, then its reload (code spent), records once', async () => {
+    const finalize = jest.fn().mockRejectedValueOnce(noResponse()).mockRejectedValue(oauthInvalidGrant());
+    const { d, connectFailures } = liDeps({ finalize });
+    const first: any = await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+    await completeLinkedInAdsConnect({ state: 's', code: 'c' }, d);
+    expectRecordedPage(connectFailures, first);
   });
 
   it('connected: an earlier failure is cleared', async () => {

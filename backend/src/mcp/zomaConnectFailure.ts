@@ -61,6 +61,29 @@ export const defaultZomaConnectFailureStore: ZomaConnectFailureStore = {
   },
 };
 
+/** Meta Graph `error_subcode` for "This authorization code has been used." (code 100, OAuthException). */
+const META_CODE_ALREADY_USED = 36009;
+
+/**
+ * True only when the provider says the authorization code was already exchanged: what a reloaded callback page
+ * sends after its first visit spent the code, so the page may follow a connect that succeeded and is not reported.
+ * Reads the provider's answer as axios surfaces it (`response.data`):
+ *   - OAuth 2 `invalid_grant` (RFC 6749 §5.2; Google's token endpoint answers 400 {"error":"invalid_grant"}),
+ *   - Meta's OAuthException subcode 36009 "This authorization code has been used."
+ * Everything else is a real failure the agent must hear about, including Meta's expired code (subcode 36007),
+ * LinkedIn's `invalid_request` for a bad or expired code, client/redirect errors, 5xx and no response.
+ */
+export function isSpentAuthorizationCode(error: unknown): boolean {
+  const data = (error as { response?: { data?: unknown } } | null)?.response?.data;
+  if (!data || typeof data !== 'object') return false;
+  const e = (data as { error?: unknown }).error;
+  if (e === 'invalid_grant') return true;
+  if (!e || typeof e !== 'object') return false;
+  const meta = e as { error_subcode?: unknown; message?: unknown };
+  return meta.error_subcode === META_CODE_ALREADY_USED
+    || (typeof meta.message === 'string' && /^This authorization code has been used\.?$/i.test(meta.message.trim()));
+}
+
 /** Record the failure page the user is looking at. Never throws. */
 export async function noteZomaConnectFailure(
   store: ZomaConnectFailureStore | undefined,
