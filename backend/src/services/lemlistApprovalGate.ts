@@ -58,6 +58,8 @@ export function buildPushQuestion(input: {
   /** Everything the preview warns about, said on the card in the same words. */
   warnings?: string[];
   requiresBlankAcknowledgement?: boolean;
+  /** Added contacts wait in Lemlist until someone launches them (auto-launch off, or it takes only checked contacts). */
+  launchWait?: 'all' | 'some';
 }): QuestionDeckQuestionInput {
   const account = input.connection.shared ? `a teammate's shared Lemlist account "${cardText(input.connection.name)}"` : `your Lemlist account "${cardText(input.connection.name)}"`;
   const parts = [
@@ -73,7 +75,11 @@ export function buildPushQuestion(input: {
   const others = skipped.filter(x => !x.reason.startsWith(MISSING));
   if (others.length) parts.push(`Left out of this list: ${others.map(s => `${s.count.toLocaleString('en-US')} ${SKIP_WORDS[s.reason] ?? cardText(s.reason, 30)}`).join(', ')}.`);
   if (input.includeUnverified) parts.push('This includes contacts whose email address is not verified.');
-  if (input.requiresActiveConfirmation) parts.push(`This campaign is ALREADY SENDING (${cardText(input.campaignStatus, 20).toLowerCase()}): contacts start receiving email as soon as they are added.`);
+  if (input.requiresActiveConfirmation) {
+    if (input.launchWait === 'all') parts.push('This campaign is running, but its auto-launch is off: the contacts will wait in Lemlist until someone launches them there, and get no email before that.');
+    else if (input.launchWait === 'some') parts.push('This campaign is running, but its auto-launch only takes contacts Lemlist has checked: some may wait in Lemlist until someone launches them there.');
+    else parts.push(`This campaign is ALREADY SENDING (${cardText(input.campaignStatus, 20).toLowerCase()}): contacts start receiving email as soon as they are added.`);
+  }
   if (input.requiresUnsubscribeAcknowledgement) parts.push('These emails have NO UNSUBSCRIBE LINK, and the campaign is already sending: recipients get them with no way to opt out. Approving accepts that. Declining and turning the unsubscribe link on in Lemlist first is safer.');
   for (const warning of input.warnings ?? []) parts.push(`Warning: ${cardText(warning, 700)}`);
   if (input.requiresBlankAcknowledgement) parts.push('Approving accepts that these emails may go out with an EMPTY GAP where a value is missing. Declining and fixing the campaign in Lemlist first is safer.');
