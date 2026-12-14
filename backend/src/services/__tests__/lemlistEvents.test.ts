@@ -395,7 +395,7 @@ describe("verifyReplyAgainstInbox (a polled reply read back from the contact's t
   const msg = (over: Record<string, unknown> = {}) => ({ type: "emailsReplied", subject: "Re: Quick question", body: "<p>Yes, call me.</p>", at: AT, ...over });
 
   it("a person's reply is real; an automatic one is an auto_reply (subject, or the text in `body`, which here is the HTML of Lemlist's `message`)", () => {
-    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real", body: "Yes, call me." });
+    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real", raw: "<p>Yes, call me.</p>" });
     expect(verifyReplyAgainstInbox([msg({ subject: "Automatic reply: Quick question" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "<div>I am out of the office until Monday.</div>" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "Thanks. I am currently out of the office and will return on January 5." })], AT)).toEqual({ verdict: "auto_reply" });
@@ -408,7 +408,7 @@ describe("verifyReplyAgainstInbox (a polled reply read back from the contact's t
       msg({ subject: "Re: Quick question", body: "Yes please.", at: AT + 60_000 }),
       msg({ subject: "Automatic reply: newer", at: AT + 25 * 60_000 }),
     ];
-    expect(verifyReplyAgainstInbox(messages, AT)).toEqual({ verdict: "real", body: "Yes please." });
+    expect(verifyReplyAgainstInbox(messages, AT)).toEqual({ verdict: "real" });
     expect(verifyReplyAgainstInbox([msg({ subject: "Automatic reply: far", at: AT + INBOX_MATCH_WINDOW_MS + 1 })], AT)).toEqual({ verdict: "unusable" });
     expect(verifyReplyAgainstInbox([msg({ subject: "Automatic reply: edge", at: AT + INBOX_MATCH_WINDOW_MS })], AT)).toEqual({ verdict: "auto_reply" });
   });
