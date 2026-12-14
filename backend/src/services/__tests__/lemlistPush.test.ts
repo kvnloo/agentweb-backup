@@ -434,13 +434,34 @@ describe("LemlistPushService.start", () => {
     ["off", { autoReview: false }, "all"],
     ["on but only for checked contacts", { autoReview: true, autoReviewConditions: ["deliverable"] }, "some"],
     ["on and taking unchecked contacts", { autoReview: true, autoReviewConditions: ["unverified"] }, undefined],
-    ["not reported", {}, undefined],
+    ["not reported", {}, "unknown"],
   ])("running campaign, auto-launch %s: the preview says whether added contacts wait in Lemlist", async (_n, auto, expected) => {
     const running = { ...CAMPAIGN, status: "running" };
     const { svc } = setup([lead(1)], {}, { listCampaigns: jest.fn(async () => [running]), getReplySettings: jest.fn(async () => ({ campaignProgress: "stop" as const, addUnsubscribeLink: true, ...(auto as object) })) });
     const r = await svc.preview("u1", { listId: "l1", campaignId: running.id });
     expect((r as any).preview.requiresActiveConfirmation).toBe(true);
     expect((r as any).preview.launchWait).toBe(expected);
+  });
+
+  it("refuses to start when the auto-launch setting moved since the preview, so the card never says one thing and Lemlist does another", async () => {
+    const getReplySettings = jest.fn()
+      .mockResolvedValueOnce({ campaignProgress: "stop" as const, addUnsubscribeLink: true, autoReview: false })
+      .mockResolvedValue({ campaignProgress: "stop" as const, addUnsubscribeLink: true, autoReview: true });
+    const addLead = jest.fn();
+    const { svc } = setup([lead(1)], {}, { listCampaigns: jest.fn(async () => [{ ...CAMPAIGN, status: "running" }]), getReplySettings, addLead });
+    const r = await svc.start("u1", { token: await previewToken(svc), acknowledgements: { ...ACK, activeConfirmed: true } });
+    expect(r).toMatchObject({ ok: false, status: 409, code: "campaign_changed" });
+    expect(addLead).not.toHaveBeenCalled();
+  });
+
+  it("contacts held by another campaign go to the end of the cohort, so they never keep new ones out of it", async () => {
+    const addLead = jest.fn().mockResolvedValueOnce({ result: "already_in_other_campaign" as const }).mockResolvedValue({ result: "added" as const, leadId: "lea_nxxxxxxx" });
+    const { svc } = setup([lead(1), lead(2)], {}, { addLead });
+    const first = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id, cohort: 1 });
+    await svc.start("u1", { token: (first as any).preview.token, acknowledgements: ACK });
+    const second = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id, cohort: 1 });
+    await svc.start("u1", { token: (second as any).preview.token, acknowledgements: ACK });
+    expect(addLead.mock.calls.map(c => c[2].email)).toEqual([lead(1).email, lead(2).email]);
   });
 
   it("a contact skipped for being in another campaign is tried again by the next push, once it is free", async () => {

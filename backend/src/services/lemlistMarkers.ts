@@ -191,7 +191,7 @@ export function buildLemlistElsewhere(input: { accountId: string; email: string;
   return { ...record, sig: elsewhereSignature(record) };
 }
 
-function isHeldByAnotherLemlistCampaign(lead: WithSystem): boolean {
+export function isHeldByAnotherLemlistCampaign(lead: WithSystem): boolean {
   const value = lead?.system?.[LEMLIST_ELSEWHERE_KEY] as LemlistElsewhere | undefined;
   if (!value || typeof value.sig !== "string" || !HEX_SHA256.test(value.sig) || value.email !== addressOf(lead)) return false;
   try {
