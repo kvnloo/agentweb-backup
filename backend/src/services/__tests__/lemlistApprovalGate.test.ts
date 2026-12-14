@@ -52,7 +52,7 @@ describe("lemlistApprovalGate", () => {
     expect(q.question).toMatch(/ALREADY SENDING/);
     expect(q.question).toMatch(/NO UNSUBSCRIBE LINK/);
     expect(q.question).toMatch(/teammate's shared Lemlist account/);
-    expect(q.question).toMatch(/first 5/);
+    expect(q.question).toMatch(/this adds 5 of them/);
     expect(q.question).not.toContain("‮");
   });
 
@@ -79,7 +79,7 @@ describe("lemlistApprovalGate", () => {
 
   it("every push card says that contacts already in another Lemlist campaign are skipped", () => {
     const q = gate.buildPushQuestion({ kind: "k", listName: "List", campaignName: "Q1", campaignStatus: "draft", cohort: 5, eligible: 10, listTotal: 12, includeUnverified: false, requiresActiveConfirmation: false, requiresUnsubscribeAcknowledgement: false, connection: { name: "Team", shared: false } });
-    expect(q.question).toContain("Contacts already in another Lemlist campaign are skipped, and AgentWeb will not email them itself.");
+    expect(q.question).toContain("Any this push finds already in another Lemlist campaign are skipped, and AgentWeb then stops emailing them itself.");
   });
 
   it("the push card says how many contacts are left out for a missing variable, and which", () => {
