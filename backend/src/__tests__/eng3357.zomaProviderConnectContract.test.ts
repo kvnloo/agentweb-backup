@@ -205,10 +205,14 @@ describe('Zoma X Ads connect contract', () => {
     expect(saved).not.toContain('SECRET2');
   });
 
-  it('rejected access_token exchange surfaces as XAdsApiError and saves nothing', async () => {
+  // ENG-3371: a rejected exchange ends on its own failure page (recorded for the waiting agent, see
+  // zomaConnectFailure.test.ts) instead of throwing to the route's generic page; X's error text stays off the page.
+  it('rejected access_token exchange ends on a safe failure page and saves nothing', async () => {
     const d = deps({ fetchImpl: okFetch([{ status: 401, text: 'nope' }]) });
     d.pending.add('rt', 'u1', 'rs', 1_000_000);
-    await expect(completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d)).rejects.toMatchObject({ status: 401 });
+    const step: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(step).toMatchObject({ kind: 'page', status: 502, title: 'X Ads not connected' });
+    expect(step.body).not.toMatch(/nope|401/);
     expect(d.saveAccount).not.toHaveBeenCalled();
   });
 });
