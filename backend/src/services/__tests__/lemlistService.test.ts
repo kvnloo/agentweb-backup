@@ -175,6 +175,8 @@ describe("lemlistService", () => {
     expect(cfg.data).toEqual({ onReplied: { campaignProgress: "stop" } });
     await expect(updateCampaignReplySettings(KEY, "cam_abcd1234", {})).rejects.toThrow("Nothing to change");
     await expect(updateCampaignReplySettings(KEY, "cam_abcd1234", { campaignProgress: "explode" as any })).rejects.toThrow("campaignProgress");
+    mockedAxios.request.mockResolvedValueOnce(ok({ onReplied: {}, automation: { autoReview: false, autoReviewConditions: ["unverified", 7] } }));
+    expect(await getCampaignReplySettings(KEY, "cam_abcd1234")).toEqual({ autoReview: false, autoReviewConditions: ["unverified"] });
   });
 
   it("listMailboxes keeps only email channels with their health codes", async () => {
