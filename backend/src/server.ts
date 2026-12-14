@@ -497,6 +497,9 @@ const runDrain = async (reason: string): Promise<void> => {
   // 6.5. Flush OTel spans (ENG-141) — best-effort, never rejects, no-op when
   //      tracing is off. Deploy-killed runs are exactly the traces we need.
   await (await import('./observability/tracing')).flushTelemetry();
+
+  // 6.6. A Zoma sign-up record still being sent (ENG-3386): a deploy throws this server's disk away.
+  await (await import('./services/csuiteSignup')).settleZomaSignupSends();
 };
 
 // Graceful shutdown handler
