@@ -56,6 +56,17 @@ describe("lemlistApprovalGate", () => {
     expect(q.question).not.toContain("‮");
   });
 
+  // Seen live 2026-12-14: with auto-launch off, contacts added to a running campaign wait in Lemlist, while the card said they start receiving email.
+  it("a running campaign whose contacts wait for a launch in Lemlist is not described as already sending", () => {
+    const base = { kind: "k", listName: "List", campaignName: "Q1", campaignStatus: "running", cohort: 2, eligible: 2, listTotal: 2, includeUnverified: false, requiresActiveConfirmation: true, requiresUnsubscribeAcknowledgement: false, connection: { name: "Team", shared: false } };
+    const all = gate.buildPushQuestion({ ...base, launchWait: "all" }).question;
+    expect(all).toMatch(/auto-launch is off: the contacts will wait in Lemlist until someone launches them there, and get no email before that/);
+    expect(all).not.toMatch(/ALREADY SENDING|start receiving email/);
+    const some = gate.buildPushQuestion({ ...base, launchWait: "some" }).question;
+    expect(some).toMatch(/only takes contacts Lemlist has checked: some may wait/);
+    expect(some).not.toMatch(/ALREADY SENDING/);
+  });
+
   it("every push card says that contacts already in another Lemlist campaign are skipped", () => {
     const q = gate.buildPushQuestion({ kind: "k", listName: "List", campaignName: "Q1", campaignStatus: "draft", cohort: 5, eligible: 10, listTotal: 12, includeUnverified: false, requiresActiveConfirmation: false, requiresUnsubscribeAcknowledgement: false, connection: { name: "Team", shared: false } });
     expect(q.question).toContain("Contacts that are already in another Lemlist campaign are skipped, not added a second time.");

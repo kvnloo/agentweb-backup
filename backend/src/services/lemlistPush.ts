@@ -1,7 +1,9 @@
 import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { isDoNotContact } from "../utils/leadContactStatus";
 import { isAcceptableEmail, sanitizeValue } from "./smartleadPayload";
-import { buildLemlistMarker, isMarkedForLemlistCampaign, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistMarker } from "./lemlistMarkers";
+import {
+  buildLemlistElsewhere, buildLemlistMarker, isMarkedForLemlistCampaign, LEMLIST_ELSEWHERE_KEY, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistElsewhere, type LemlistMarker,
+} from "./lemlistMarkers";
 import { logSafe, redactEmails } from "./lemlistLogSafe";
 import { connectionOf, fail, lemlistFailure, resolveOrFail, type Fail, type LemlistFailureVerdict, type Resolved, type ResolvedLemlist } from "./lemlistResult";
 import { LemlistApiError, type AddLeadOutcome, type LemlistCampaignSummary, type LemlistLeadInput, type LemlistReplySettings, type LemlistSequenceStep } from "./lemlistService";
@@ -17,7 +19,8 @@ import { isLemlistLeadField, lemlistFieldFor, readSequenceVariables, type Lemlis
  *    in the list are pushed once, and Lemlist's own "already in this campaign" (409) is recorded as pushed rather than as a failure.
  *  - ONE SEQUENCE AT A TIME: contacts are added with deduplicate=true, so Lemlist refuses one that is already in ANOTHER campaign of the customer's
  *    team (409 LEAD_ALREADY_IN_OTHER_CAMPAIGN). That contact is skipped and counted (`alreadyInOtherCampaign`): not a failure, and no marker, so a
- *    later push can add them once they have left the other campaign. The preview and the approval card say so.
+ *    later push can add them once they have left the other campaign. The preview and the approval card say so. It is recorded as held by Lemlist
+ *    (LemlistElsewhere), so AgentWeb's own senders do not email them as well.
  *  - HONEST COUNTS: once a start has begun it answers with what reached Lemlist, never with an error. A contact that was added but whose record could not
  *    be written stops the push (nobody else is added unrecorded) and the answer says that AgentWeb's own senders are not blocked for it.
  *  - THE KILL SWITCH (LEMLIST_PUSH_ENABLED) is checked before the start and before every contact, so turning it off stops a push mid-way.
@@ -47,7 +50,7 @@ export interface LemlistPushDeps {
   /** Up to `max` leads of a list. */
   readLeads(listId: string, max: number): Promise<Lead[]>;
   readLeadConsistent(listId: string, leadId: string): Promise<Lead | null>;
-  writeMarker(listId: string, leadId: string, key: string, marker: LemlistMarker): Promise<void>;
+  writeMarker(listId: string, leadId: string, key: string, marker: LemlistMarker | LemlistElsewhere): Promise<void>;
   lemlist: {
     listCampaigns(apiKey: string): Promise<LemlistCampaignSummary[]>;
     getReplySettings(apiKey: string, campaignId: string): Promise<LemlistReplySettings>;
@@ -74,8 +77,10 @@ export interface PushPreview {
   notes: string[];
   /** What the campaign's emails use, read from its steps; absent when they could not be read. `required` are the lead fields a contact must have (the others are left out as missing_<field>). */
   sequence?: { variables: string[]; required: LemlistLeadField[]; unchecked: string[] };
-  /** The campaign is running: contacts start receiving email as soon as they are added. */
+  /** The campaign is running: contacts start receiving email as soon as they are added, unless `launchWait` says they wait. */
   requiresActiveConfirmation: boolean;
+  /** Running campaign whose added contacts wait in Lemlist for someone to launch them: all of them, or those Lemlist has not checked. */
+  launchWait?: LaunchWait;
   /** The campaign's emails carry no unsubscribe link and it is running. */
   requiresUnsubscribeAcknowledgement: boolean;
   /** The emails use a variable AgentWeb sends no value for, or could not be read: they may render with an empty gap for every contact (see warnings). */
@@ -211,6 +216,15 @@ const nearMissMessage = (names: string[]): string =>
 const SIGNING_UNAVAILABLE = fail(503, "secret_unavailable", "Adding contacts to Lemlist is unavailable right now: the server cannot sign its push records. Nothing was sent.");
 
 const SENDING = new Set(["running"]);
+
+export type LaunchWait = "all" | "some";
+
+/** What Lemlist's auto-launch setting does with a contact added to a running campaign. Unknown (not read) says nothing: the card keeps its usual line. */
+function launchWaitOf(settings: LemlistReplySettings | undefined): LaunchWait | undefined {
+  if (settings?.autoReview === false) return "all";
+  const takes = settings?.autoReviewConditions;
+  return settings?.autoReview === true && takes?.length && !takes.includes("unverified") ? "some" : undefined;
+}
 const CLOSED = new Set(["archived", "ended"]);
 
 export class LemlistPushService {
@@ -343,6 +357,7 @@ export class LemlistPushService {
         notes: [OTHER_CAMPAIGN_NOTE],
         ...(sequence ? { sequence } : {}),
         requiresActiveConfirmation: payload.requiresActiveConfirmation,
+        ...(sending && launchWaitOf(replySettings) ? { launchWait: launchWaitOf(replySettings) } : {}),
         requiresUnsubscribeAcknowledgement: payload.requiresUnsubscribeAcknowledgement,
         requiresBlankAcknowledgement,
         ...(replySettings ? { replySettings } : {}),
@@ -452,8 +467,17 @@ export class LemlistPushService {
         out.failed++;
         continue;
       }
-      // Already in another of the customer's campaigns: skipped on purpose, not marked (the marker means "pushed to THIS campaign").
-      if (result.result === "already_in_other_campaign") { out.alreadyInOtherCampaign++; continue; }
+      // Already in another of the customer's campaigns: skipped on purpose, not marked (the marker means "pushed to THIS campaign"). Lemlist is emailing
+      // them there, so it is recorded that AgentWeb's own senders should not. Best effort: nothing was added, so a failed write does not stop the push.
+      if (result.result === "already_in_other_campaign") {
+        out.alreadyInOtherCampaign++;
+        try {
+          await this.deps.writeMarker(p.listId, leadId, LEMLIST_ELSEWHERE_KEY, buildLemlistElsewhere({ accountId: p.accountId, email: built.input.email, now: this.deps.now() }));
+        } catch (error) {
+          logFailure(`lead ${logSafe(p.listId)}/${logSafe(leadId)} is in another Lemlist campaign but could not be recorded`, error);
+        }
+        continue;
+      }
       // The contact is in the campaign from here on, so it is counted whether or not the record can be written.
       if (result.result === "added") out.added++;
       else out.alreadyInCampaign++;

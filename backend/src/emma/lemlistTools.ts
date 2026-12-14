@@ -248,7 +248,7 @@ emmaToolRegistry.register({
         kind, listName, campaignName: preview.campaign.name, campaignStatus: preview.campaign.status, cohort: preview.cohort.chosen, eligible: preview.list.eligible, listTotal: preview.list.total,
         includeUnverified: p.includeUnverified, requiresActiveConfirmation: preview.requiresActiveConfirmation, requiresUnsubscribeAcknowledgement: preview.requiresUnsubscribeAcknowledgement,
         connection: { name: preview.connection.name, shared: preview.connection.shared },
-        skipped: preview.list.skipped, warnings: preview.warnings, requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement,
+        skipped: preview.list.skipped, warnings: preview.warnings, requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement, launchWait: preview.launchWait,
       }),
     });
     if (halt) return halt;

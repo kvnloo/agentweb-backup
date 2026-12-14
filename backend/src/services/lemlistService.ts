@@ -329,17 +329,24 @@ export interface LemlistReplySettings {
   disableOutOfOffice?: boolean;
   /** Whether the campaign's emails carry an unsubscribe link. */
   addUnsubscribeLink?: boolean;
+  /** Lemlist's auto-launch: when off, a contact added to a running campaign waits until someone launches it in Lemlist. */
+  autoReview?: boolean;
+  /** The email-check results auto-launch takes, when it is on. A contact added by API has not been checked ("unverified"). */
+  autoReviewConditions?: string[];
 }
 
 function readReplySettings(data: unknown): LemlistReplySettings {
   if (!isObj(data)) throw new LemlistUnexpectedResponseError("Lemlist campaign settings returned an unexpected response");
   const onReplied = isObj(data.onReplied) ? data.onReplied : {};
   const general = isObj(data.general) ? data.general : {};
+  const automation = isObj(data.automation) ? data.automation : {};
   const progress = str(onReplied.campaignProgress);
   return {
     ...(progress === "continue" || progress === "pause" || progress === "stop" ? { campaignProgress: progress } : {}),
     ...(typeof onReplied.disableOutOfOffice === "boolean" ? { disableOutOfOffice: onReplied.disableOutOfOffice } : {}),
     ...(typeof general.addUnsubscribeLink === "boolean" ? { addUnsubscribeLink: general.addUnsubscribeLink } : {}),
+    ...(typeof automation.autoReview === "boolean" ? { autoReview: automation.autoReview } : {}),
+    ...(Array.isArray(automation.autoReviewConditions) ? { autoReviewConditions: automation.autoReviewConditions.filter((c): c is string => typeof c === "string") } : {}),
   };
 }
 
