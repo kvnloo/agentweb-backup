@@ -22,7 +22,19 @@ it('rejects duplicate registration', () => {
   expect(() => registry.register({ ...scan })).toThrow(/duplicate/i);
 });
 
+it('returns only public lookup fields and cache metadata on a hit', async () => {
+  jest.mocked(mcpFetch).mockResolvedValueOnce({
+    found: true, fromCache: true, draft: { firstName: 'Ada', privateNotes: 'internal' },
+  });
+  const email = 'ada@example.org';
+  const result = await lookup.execute({ email }, context);
+  expect(JSON.parse(result.content[0].text)).toEqual({
+    found: true, email, first_name: 'Ada', from_cache: true,
+  });
+});
+
 it('rejects invalid inputs before dispatch and strips upstream details', async () => {
+  jest.mocked(mcpFetch).mockClear();
   const crawl = jest.spyOn(siteScanDeps, 'crawl').mockRejectedValue(new Error('upstream secret'));
   jest.mocked(mcpFetch).mockRejectedValue(new Error('API error (503) secret'));
   await expect(scan.execute({ url: 'ftp://example.org' }, context)).rejects.toThrow(/http/i);
