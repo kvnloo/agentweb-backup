@@ -434,14 +434,19 @@ const cutWrappedAttribution = (body: string): string => {
  */
 const ownWords = (body: string): string => stripQuotedText(cutWrappedAttribution(body)) || belowQuote(body);
 
+/** Where a mail client starts the earlier message in an HTML reply: a quote block, or the wrapper Gmail, Thunderbird, Yahoo or Outlook put around it. */
+const HTML_QUOTE = /<blockquote|<[^<>]{0,300}(?:gmail_quote|moz-cite-prefix|yahoo_quoted|divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|border-top:\s*solid\s+#)/i;
+
 /**
- * What the list owner's alert quotes: the person's own words. Everything from the first HTML quote block on is left out, then the quote headers
+ * What the list owner's alert quotes: the person's own words. Everything from the first quoted part on is left out, then the quote headers
  * Smartlead's excerpt knows (several languages). Undefined when nothing stands above the quote: better no words than our own email shown as theirs.
  */
 export const replyForAlert = (raw: unknown): string | undefined => {
   if (typeof raw !== "string") return undefined;
-  const quote = raw.toLowerCase().indexOf("<blockquote");
-  const body = replyBody(quote < 0 ? raw : raw.slice(0, quote));
+  const at = raw.search(HTML_QUOTE);
+  const top = at < 0 ? raw : raw.slice(0, at);
+  // Plain text keeps its "<" and ">": only HTML has its tags taken out.
+  const body = /<\/?[a-z!]/i.test(top) ? replyBody(top) : top;
   return body ? replyExcerpt({ preview_text: body }) : undefined;
 };
 
