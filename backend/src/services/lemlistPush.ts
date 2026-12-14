@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { isDoNotContact } from "../utils/leadContactStatus";
 import { isAcceptableEmail, sanitizeValue } from "./smartleadPayload";
 import {
-  buildLemlistElsewhere, buildLemlistMarker, isMarkedForLemlistCampaign, LEMLIST_ELSEWHERE_KEY, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistElsewhere, type LemlistMarker,
+  buildLemlistElsewhere, buildLemlistMarker, isHeldByAnotherLemlistCampaign, isMarkedForLemlistCampaign, LEMLIST_ELSEWHERE_KEY, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistElsewhere, type LemlistMarker,
 } from "./lemlistMarkers";
 import { logSafe, redactEmails } from "./lemlistLogSafe";
 import { connectionOf, fail, lemlistFailure, resolveOrFail, type Fail, type LemlistFailureVerdict, type Resolved, type ResolvedLemlist } from "./lemlistResult";
@@ -38,7 +38,7 @@ export const DEFAULT_COHORT = 50;
 export const MAX_LIST_SCAN = 5000;
 export const PUSH_TOKEN_TTL_MS = 30 * 60 * 1000;
 /** Said in every preview and on the approval card: Lemlist's own rule (deduplicate=true) that a contact cannot be in two campaigns at once. */
-export const OTHER_CAMPAIGN_NOTE = "Contacts that are already in another Lemlist campaign are skipped: they are not added a second time.";
+export const OTHER_CAMPAIGN_NOTE = "Contacts that are already in another Lemlist campaign are skipped: they are not added a second time, and AgentWeb does not email them either.";
 
 type Lead = Record<string, any>;
 
@@ -79,7 +79,7 @@ export interface PushPreview {
   sequence?: { variables: string[]; required: LemlistLeadField[]; unchecked: string[] };
   /** The campaign is running: contacts start receiving email as soon as they are added, unless `launchWait` says they wait. */
   requiresActiveConfirmation: boolean;
-  /** Running campaign whose added contacts wait in Lemlist for someone to launch them: all of them, or those Lemlist has not checked. */
+  /** Running campaign whose added contacts may not be emailed until someone launches them in Lemlist. Absent: they are sent to as soon as they are added. */
   launchWait?: LaunchWait;
   /** The campaign's emails carry no unsubscribe link and it is running. */
   requiresUnsubscribeAcknowledgement: boolean;
@@ -118,6 +118,8 @@ interface TokenPayload {
   requiresBlankAcknowledgement: boolean;
   /** sha256 of the variables with no value that the approval covered. */
   blankHash: string;
+  /** What the card said about added contacts waiting for a launch: start refuses if that no longer holds. */
+  launchWait?: LaunchWait;
   exp: number;
 }
 
@@ -217,13 +219,14 @@ const SIGNING_UNAVAILABLE = fail(503, "secret_unavailable", "Adding contacts to 
 
 const SENDING = new Set(["running"]);
 
-export type LaunchWait = "all" | "some";
+export type LaunchWait = "all" | "some" | "unknown";
 
-/** What Lemlist's auto-launch setting does with a contact added to a running campaign. Unknown (not read) says nothing: the card keeps its usual line. */
+/** What Lemlist's auto-launch setting does with a contact added to a running campaign; undefined means it is sent to at once. Not read: "unknown". */
 function launchWaitOf(settings: LemlistReplySettings | undefined): LaunchWait | undefined {
-  if (settings?.autoReview === false) return "all";
-  const takes = settings?.autoReviewConditions;
-  return settings?.autoReview === true && takes?.length && !takes.includes("unverified") ? "some" : undefined;
+  if (settings?.autoReview === undefined) return "unknown";
+  if (!settings.autoReview) return "all";
+  const takes = settings.autoReviewConditions;
+  return takes?.length && !takes.includes("unverified") ? "some" : undefined;
 }
 const CLOSED = new Set(["archived", "ended"]);
 
@@ -338,11 +341,13 @@ export class LemlistPushService {
     if (eligible.length === 0) blocks.push("No contact in this list can be added (see the skipped counts).");
 
     const requested = args.cohort !== undefined && Number.isSafeInteger(args.cohort) && args.cohort > 0 ? args.cohort : DEFAULT_COHORT;
-    const chosen = eligible.slice(0, Math.min(requested, MAX_COHORT));
+    // Contacts Lemlist refused before (held by another campaign) go last: they are still tried again, but never fill the cohort ahead of new ones.
+    const held = new Set(leads.filter(l => isHeldByAnotherLemlistCampaign(l)).map(l => l.leadId));
+    const chosen = [...eligible.filter(id => !held.has(id)), ...eligible.filter(id => held.has(id))].slice(0, Math.min(requested, MAX_COHORT));
     const payload: TokenPayload = {
       v: 1, userId, accountId: resolved.accountId, listId: args.listId, campaignId: campaign.id, campaignStatus: campaign.status, includeUnverified, requiredFields: required,
       leadIds: chosen, requiresActiveConfirmation: sending, requiresUnsubscribeAcknowledgement: sending && noUnsubscribe,
-      requiresBlankAcknowledgement, blankHash: blankHashOf(blankFields),
+      requiresBlankAcknowledgement, blankHash: blankHashOf(blankFields), ...(sending && launchWaitOf(replySettings) ? { launchWait: launchWaitOf(replySettings) } : {}),
       exp: this.deps.now().getTime() + PUSH_TOKEN_TTL_MS,
     };
     return {
@@ -357,7 +362,7 @@ export class LemlistPushService {
         notes: [OTHER_CAMPAIGN_NOTE],
         ...(sequence ? { sequence } : {}),
         requiresActiveConfirmation: payload.requiresActiveConfirmation,
-        ...(sending && launchWaitOf(replySettings) ? { launchWait: launchWaitOf(replySettings) } : {}),
+        ...(payload.launchWait ? { launchWait: payload.launchWait } : {}),
         requiresUnsubscribeAcknowledgement: payload.requiresUnsubscribeAcknowledgement,
         requiresBlankAcknowledgement,
         ...(replySettings ? { replySettings } : {}),
@@ -414,6 +419,9 @@ export class LemlistPushService {
     const nowSending = SENDING.has(campaign.status);
     const nowNeedsActive = nowSending;
     const nowNeedsUnsubscribe = nowSending && replySettings?.addUnsubscribeLink === false;
+    if (campaign.status === p.campaignStatus && nowSending && launchWaitOf(replySettings) !== p.launchWait) {
+      return fail(409, "campaign_changed", "The campaign's auto-launch setting changed since the preview, or could not be read again. Nothing was added. Preview again.", { was: p.campaignStatus, now: campaign.status });
+    }
     if (campaign.status !== p.campaignStatus || CLOSED.has(campaign.status) || (nowNeedsActive && !p.requiresActiveConfirmation) || (nowNeedsUnsubscribe && !p.requiresUnsubscribeAcknowledgement)) {
       return fail(409, "campaign_changed", `The campaign changed since the preview (it was ${p.campaignStatus}, it is ${campaign.status}${nowNeedsUnsubscribe && !p.requiresUnsubscribeAcknowledgement ? ", and its emails now have no unsubscribe link" : ""}). Nothing was added. Preview again.`, {
         was: p.campaignStatus, now: campaign.status,
