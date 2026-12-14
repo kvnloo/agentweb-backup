@@ -18,6 +18,7 @@
  * This file is pure: no IO. The store, the dispatch guard and the round orchestrator are separate.
  */
 import { createHash } from 'crypto';
+import { extractToolResponseHeader } from '../../utils/toolResponseS3Ref';
 import { isWriteToolCall } from '../../utils/toolWriteClassification';
 import { stableStringify } from './core/toolDispatch';
 
@@ -417,7 +418,7 @@ function parseArgs(raw: unknown): any {
 function looksLikeToolError(content: unknown): boolean {
   const text = typeof content === 'string' ? content.trim() : '';
   if (!text) return true;
-  if (/^(err(or)?\b|failed\b)/i.test(text)) return true;
+  if (/^(?:⚠[️\s]*|warning:\s*)?(?:tool\s+)?(?:err(or)?\b|failed\b)/i.test(text)) return true;
   try {
     const parsed = JSON.parse(text);
     return !!parsed && typeof parsed === 'object' && (parsed.error !== undefined || parsed.success === false);
@@ -426,8 +427,11 @@ function looksLikeToolError(content: unknown): boolean {
   }
 }
 
-/** No-list progress is new result data, not a new spelling of the same query. */
+/** Strip dispatch storage metadata before checking result errors, emptiness and canonical content. */
 function readResultKey(content: unknown): string | null {
+  const text = typeof content === 'string' ? content.trim() : '';
+  content = text.slice(extractToolResponseHeader(text)?.length ?? 0);
+  if (looksLikeToolError(content)) return null;
   let data: unknown;
   try { data = JSON.parse(content as string); } catch { data = (content as string).trim(); }
   if (typeof data === 'string' && looksLikeToolError(data)) return null;
@@ -504,7 +508,7 @@ export function summarizeChainProgress(
       if (tc?.id && typeof tool === 'string' && tool) callsById.set(tc.id, { tool, args });
     }
   }
-  const reads: Array<{ key: string; at: number; tool: string; content: string }> = [];
+  const reads: Array<{ key: string; callKey: string; at: number; tool: string; content: string }> = [];
   sinceRoot.forEach((m, idx) => {
     if (m?.role !== 'tool') return;
     const call = callsById.get(m.tool_call_id);
@@ -513,7 +517,7 @@ export function summarizeChainProgress(
     if (looksLikeToolError(m.content)) return;
     const key = items ? readCallKey(call.tool, call.args) : readResultKey(m.content);
     if (key === null) return;
-    reads.push({ key, at: times[idx], tool: call.tool, content: String(m.content) });
+    reads.push({ key, callKey: readCallKey(call.tool, call.args), at: times[idx], tool: call.tool, content: String(m.content) });
   });
 
   // completed items: a create names its item; other done writes are matched by their entities.
@@ -578,8 +582,19 @@ export function summarizeChainProgress(
     unmatchedWrites: writesDone.filter((w, idx) => w.item === undefined && done[idx].k !== 'create').length,
     retrieved,
     novelReadsSince: (ms) => {
-      const before = new Set(reads.filter((r) => r.at < ms).map((r) => r.key));
-      return new Set(reads.filter((r) => r.at >= ms && !before.has(r.key)).map((r) => r.key)).size;
+      if (items) {
+        const before = new Set(reads.filter((r) => r.at < ms).map((r) => r.key));
+        return new Set(reads.filter((r) => r.at >= ms && !before.has(r.key)).map((r) => r.key)).size;
+      }
+      const calls = new Set<string>();
+      const contents = new Set<string>();
+      let count = 0;
+      for (const r of reads) {
+        if (r.at >= ms && !calls.has(r.callKey) && !contents.has(r.key)) count++;
+        calls.add(r.callKey);
+        contents.add(r.key);
+      }
+      return count;
     },
     completedInRound: (round) => completed.filter((c) => c.round === round).length,
     doneWritesInRound: (round) => done.filter((w) => w.r === round).length,
@@ -652,8 +667,7 @@ export function responseAsksUser(response: any): boolean {
   const kind = response.workPlanTurnDisposition?.kind;
   if (typeof kind === 'string' && /input|question|approval/i.test(kind)) return true;
   const text = typeof response.content === 'string' ? response.content.trim() : '';
-  const lastLine = text.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean).pop() || '';
-  return lastLine.endsWith('?');
+  return /[?？]/.test(text);
 }
 
 export interface DecideNextRoundInput {

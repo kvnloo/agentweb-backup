@@ -103,6 +103,8 @@ import { isUnusableSynthesis, buildExecutedActionsFallback, buildExecutedActions
 // ENG-2103 (F2 design-decision-list follow-up, Pattern A): agentMode/brandLogo's
 // 4 exports and agentMode/dataFabricationGuard's 5 exports were used only by
 // generateImage, which moved to emma/impl/mediaVideo.ts (imports them there directly).
+import { timeoutResumeMayContinue } from './agentMode/timeoutResumeChain';
+import { responseAsksUser } from './agentMode/timeoutResume';
 import { createTimeoutResumeGuard, currentTimeoutResumeScope, productionTimeoutResumeStore } from './agentMode/timeoutResumeGuard';
 import { executePreparedTools, mediaGenProducedAsset, seedMediaCallKeysFromHistory, seedSearchCallCountFromHistory, type ToolDispatchPorts } from './agentMode/core/toolDispatch';
 import { computeCheckpointBatch, isPersistedResponseMessage } from './agentMode/incrementalPersist';
@@ -3820,9 +3822,14 @@ export class AgentModeService {
           history: sessionHistory as any[],
         })
         : undefined;
-      // ENG-3394: inside a chain the rest continues by itself, so the time-limit wording never asks for "continue".
-      const timeoutResumeAutoContinues = timeoutResumeWriteGuard !== undefined;
-      const timeBudgetFallbackContent = timeoutResumeAutoContinues ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+      // Decide at each output boundary, after this round's reads/writes/questions, not at scope creation.
+      const timeoutResumeAutoContinues = () => timeoutResumeMayContinue(
+        timeoutResumeScope, sessionId, userId, [...sessionHistory, ...messages.slice(initialMessageCount)],
+        { timeout: 'soft', cancelled: isCancelled?.() === true, pausedBySessionLimit: sessionLimit?.reached() === true,
+          asksUser: responseAsksUser({ content, toolCalls }) },
+      );
+      const timeBudgetFallbackContent = async () => await timeoutResumeAutoContinues()
+        ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
 
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
@@ -4079,7 +4086,7 @@ export class AgentModeService {
             );
             (messages as any[]).push({
               role: 'system',
-              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: timeoutResumeAutoContinues }),
+              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: await timeoutResumeAutoContinues() }),
             });
           } else if (timeBudget.phase === 'wrap_up' && !timeBudgetWrapUpWarned) {
             timeBudgetWrapUpWarned = true;
@@ -4405,7 +4412,7 @@ export class AgentModeService {
                   longestLlmCallMs: Math.max(longestLlmCallMsThisRun, longestToolDispatchMsThisRun),
                 }),
                 'final_synthesis',
-                { autoContinue: timeoutResumeAutoContinues },
+                { autoContinue: await timeoutResumeAutoContinues() },
               ),
             });
             continue;
@@ -4439,7 +4446,7 @@ export class AgentModeService {
         if (synthesisRetryUnaffordable) {
           // ENG-2778 (CodeRabbit): a failed step-budget synthesis has no time-budget cause;
           // clear stale narration so the post-loop step-limit fallback applies instead.
-          content = stepBudgetSynthesis ? '' : timeBudgetFallbackContent;
+          content = stepBudgetSynthesis ? '' : await timeBudgetFallbackContent();
           break;
         }
         const llmDurationMs = Date.now() - llmStart;
@@ -4681,7 +4688,7 @@ export class AgentModeService {
           ) {
             plainSynthesisTried = true;
             const plainStart = Date.now();
-            const plainMessages = toPlainSynthesisMessages(trimmedMessages, { autoContinue: timeoutResumeAutoContinues });
+            const plainMessages = toPlainSynthesisMessages(trimmedMessages, { autoContinue: await timeoutResumeAutoContinues() });
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
@@ -5567,7 +5574,7 @@ export class AgentModeService {
       // normally writes the partial deliverable itself; if it came back empty, say the
       // time limit was hit rather than returning nothing at all.
       if (truncatedByTimeBudget && !content) {
-        content = timeBudgetFallbackContent;
+        content = await timeBudgetFallbackContent();
       }
 
       // Finalize guard (ENG-143/135/124): claimed-vs-executed truthfulness check at

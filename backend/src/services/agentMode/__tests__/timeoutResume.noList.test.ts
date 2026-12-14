@@ -1,4 +1,4 @@
-import { afterTimeoutResumeRound, ChainDeps, RoundResult } from '../timeoutResumeChain';
+import { afterTimeoutResumeRound, runTimeoutResumeRound, ChainDeps, RoundResult } from '../timeoutResumeChain';
 import { createTimeoutResumeGuard, createDynamoTimeoutResumeStore, InMemoryTimeoutResumeStore } from '../timeoutResumeGuard';
 import { reconcileTimeoutResumeChains } from '../timeoutResumeRecovery';
 import { TimeoutResumeIntent } from '../timeoutResume';
@@ -81,10 +81,10 @@ it.each([
   expect(h.store.peek('s')!.stopReason).toBe('no_progress');
 });
 
-it('no-list accepts changed results from the same read call', async () => {
+it('no-list rejects volatile results from the same read call', async () => {
   const h = harness({ round: 3 }); h.read('old'); h.read('changed', undefined, ROOT + 2100);
   await h.after({ timeout: 'soft' }, ROOT + 2000);
-  expect(h.queue).toHaveLength(1);
+  expect(h.queue).toHaveLength(0);
 });
 
 it('no-list does not count an earlier read as current-round progress', async () => {
@@ -99,17 +99,16 @@ it.each([
   ['unclassified', 'frobnicate_things', '{}', undefined],
   ['malformed arguments', 'linkedin_outreach', '{', undefined],
   ['missing name', '', '{}', undefined],
-])('no-list stops visibly after a history-only %s write attempt', async (_label, name, args, result) => {
+])('no-list stops without a second note after a history-only %s write attempt', async (_label, name, args, result) => {
   const h = harness(); h.attempt(name, args, result); h.read(); await h.after(); await h.after();
   expect(h.queue).toHaveLength(0);
   expect(h.store.peek('s')!.status).toBe('stopped');
-  expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
-  expect((h.deps.appendWarning as jest.Mock).mock.calls[0][0]).toContain('Tell me how you would like to continue');
+  expect(h.deps.appendWarning).not.toHaveBeenCalled();
 });
 
 it.each(['d', 'p', 'u'] as const)('no-list stops after ledger-only write status %s', async s => {
   const h = harness({ writes: { w: { s, t: 'create_lead_list', k: 'create', e: ['market'], r: 1 } } });
-  h.read(); await h.after(); expect(h.queue).toHaveLength(0); expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+  h.read(); await h.after(); expect(h.queue).toHaveLength(0); expect(h.deps.appendWarning).not.toHaveBeenCalled();
 });
 
 it('no-list taint alone prevents continuing even after a failed write was released', async () => {
@@ -126,7 +125,7 @@ it.each([1, 2])('no-list first write can finish round %s, but its first timeout 
   expect(h.store.peek('s')!.tainted).toBe(true);
   expect(h.store.peek('s')!.status).toBe('active');
   h.read(); await h.after(); await h.flush();
-  expect(h.deps.runRound).not.toHaveBeenCalled(); expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+  expect(h.deps.runRound).not.toHaveBeenCalled(); expect(h.deps.appendWarning).not.toHaveBeenCalled();
 });
 
 it('no-list guard refuses a write if durable taint fails', async () => {
@@ -189,6 +188,14 @@ it.each(['history', 'ledger', 'taint', 'no progress', 'missing root'] as const)(
   expect(h.deps.runRound).not.toHaveBeenCalled(); expect(h.store.peek('s')!.status).toBe('stopped');
   expect(h.store.peek('s')!.stopReason).toBe(kind === 'missing root' ? 'unknown_state' : kind === 'no progress' ? 'no_progress' : 'unresolved_target');
   expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+});
+
+it('adopting a dead running no-list writer warns once instead of treating it as a delivered timeout', async () => {
+  const h = harness({ round: 2, phase: 'running', tainted: true, fence: 1, run: { userId: 'u', model: 'm' } });
+  await recover(h); await h.flush();
+  expect(h.deps.runRound).not.toHaveBeenCalled();
+  expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+  expect(h.deps.appendWarning).toHaveBeenCalledWith(expect.stringMatching(/check it first/));
 });
 
 async function recover(h: ReturnType<typeof harness>) {
@@ -272,4 +279,139 @@ it('no-list pending recovery requires progress in the just-finished round, not m
   expect(h.deps.runRound).not.toHaveBeenCalled();
   expect(h.store.peek('s')!.stopReason).toBe('no_progress');
   expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+});
+
+// #4516 handover: each regression is exercised before implementation.
+import { responseAsksUser } from '../timeoutResume';
+import { buildToolResponseS3Header } from '../../../utils/toolResponseS3Ref';
+
+it.each(['web_search', 'get_current_time'])('handover 1 canonical arguments defeat volatile %s results', async name => {
+  const h = harness({ round: 4 });
+  h.read('old', { q: 'a', options: { x: 1, y: 2 } }, ROOT + 1, name);
+  h.read('middle', { q: 'b' }, ROOT + 1100);
+  h.read('new timestamp', { options: { y: 2, x: 1 }, q: 'a' }, ROOT + 2100, name);
+  await h.after({ timeout: 'hard' }, ROOT + 2000);
+  expect(h.queue).toHaveLength(0);
+});
+it('handover 1 actual S3 per-call headers are not new data', async () => {
+  const h = harness({ round: 3 });
+  h.read(buildToolResponseS3Header('tool-responses/s/old.txt', 10000) + '{"b":2,"a":1}', { q: 'old' });
+  h.read(buildToolResponseS3Header('tool-responses/s/new.txt', 10000) + '{"a":1,"b":2}', { q: 'new' }, ROOT + 2100);
+  await h.after({ timeout: 'soft' }, ROOT + 2000);
+  expect(h.queue).toHaveLength(0);
+});
+it.each(['⚠️ Tool Error: search failed', 'Tool Error: timeout', '⚠️ Error: unavailable',
+  JSON.stringify('⚠️ Tool Error: unavailable'), buildToolResponseS3Header('tool-responses/s/e.txt', 10000) + '⚠️ Tool Error: failed'])
+('handover 1 error result never advances: %s', async content => {
+  const h = harness(); h.read(content); await h.after(); expect(h.queue).toHaveLength(0);
+});
+it.each(['Which region?\nThe remaining items continue automatically.', 'Should I send it? Here are the findings.', 'Ready？\nPartial results saved.'])
+('handover 2 question anywhere stops: %s', async content => {
+  expect(responseAsksUser({ content })).toBe(true);
+  const h = harness(); h.read(); h.messages.push({ role: 'assistant', content });
+  await h.after({ timeout: 'hard' }); expect(h.queue).toHaveLength(0);
+  expect(h.store.peek('s')!.stopReason).toBe('question_or_approval');
+});
+it.each([false, true])('handover 3 own round 1 writes survive user_input stop, list=%s', async list => {
+  const h = harness({ status: 'stopped', stopReason: 'user_input', fence: 1, owner: 'mine' });
+  if (list) h.messages[0].content = '1. Create a market list\n2. Create a summary doc';
+  const guard = createTimeoutResumeGuard({ store: h.store, sessionId: 's', scope: { chainId: 'c', round: 1, chainStartMs: ROOT, fence: 1, owner: 'mine' }, history: h.messages, log: () => {} });
+  for (const tool of ['create_lead_list', 'unknown_action']) expect((await guard.admit(tool, { name: 'market' })).allow).toBe(true);
+  await h.after(); expect(h.queue).toHaveLength(0);
+});
+it.each(['round', 'reason', 'chain', 'fence', 'owner', 'intentRound'])('handover 3 stopped initial turn exception preserves %s protection', async mismatch => {
+  const h = harness({ status: 'stopped', stopReason: 'user_input', fence: 1, owner: 'mine',
+    ...(mismatch === 'reason' ? { stopReason: 'cancelled' } : {}),
+    ...(mismatch === 'chain' ? { chainId: 'other' } : {}),
+    ...(mismatch === 'fence' ? { fence: 2 } : {}),
+    ...(mismatch === 'owner' ? { owner: 'other' } : {}),
+    ...(mismatch === 'intentRound' ? { round: 2 } : {}),
+  });
+  const guard = createTimeoutResumeGuard({ store: h.store, sessionId: 's', scope: { chainId: 'c', round: mismatch === 'round' ? 2 : 1, chainStartMs: ROOT, fence: 1, owner: 'mine' }, history: h.messages, log: () => {} });
+  expect((await guard.admit('send_email', {})).allow).toBe(false);
+});
+it.each([false, true])('handover 3 stop racing taint permits only own first turn, resumed=%s', async resumed => {
+  const h = harness({ round: resumed ? 2 : 1, owner: 'mine', fence: 1 });
+  const taint = h.store.taint.bind(h.store);
+  jest.spyOn(h.store, 'taint').mockImplementation(async (...args) => {
+    await h.store.stop('s', 'c', 'user_input', ROOT + 10); return taint(...args);
+  });
+  const guard = createTimeoutResumeGuard({ store: h.store, sessionId: 's', scope: { chainId: 'c', round: resumed ? 2 : 1, chainStartMs: ROOT, owner: 'mine', fence: 1 }, history: h.messages, log: () => {} });
+  const admission = await guard.admit('send_email', {});
+  expect(admission.allow).toBe(!resumed);
+  if (!admission.allow) expect(admission.message).toMatch(/user.*(?:message|input)/i);
+});
+it('handover 5 resumed write refusal explains user input without a continuation token', async () => {
+  const h = harness({ round: 2, status: 'stopped', stopReason: 'user_input' });
+  const guard = createTimeoutResumeGuard({ store: h.store, sessionId: 's', scope: { chainId: 'c', round: 2, chainStartMs: ROOT }, history: h.messages, log: () => {} });
+  const admission = await guard.admit('send_email', {});
+  expect(admission.allow).toBe(false);
+  if (!admission.allow) { expect(admission.message).toMatch(/user.*(?:message|input)/i); expect(admission.message).not.toMatch(/reply.*continue/i); }
+});
+it.each(['crash', 'hard'] as const)('handover 6/addendum tainted no-list %s warns only on actual crash', async mode => {
+  const h = harness({ round: 2, tainted: true });
+  await h.after(mode === 'crash' ? { timeout: null, errored: true } : { timeout: 'hard' });
+  if (mode === 'crash') {
+    expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+    expect((h.deps.appendWarning as jest.Mock).mock.calls[0][0]).toMatch(/check it first/);
+  } else expect(h.deps.appendWarning).not.toHaveBeenCalled();
+});
+
+it('handover 2 persisted hard-timeout footer cannot hide the question in the reply', async () => {
+  const h = harness(); h.read();
+  h.messages.push({ role: 'assistant', content: 'Which region? I have some findings.' },
+    { role: 'assistant', content: 'Partial results saved. Some parts are still unfinished.' });
+  await h.after({ timeout: 'hard' });
+  expect(h.queue).toHaveLength(0);
+  expect(h.store.peek('s')!.stopReason).toBe('question_or_approval');
+});
+
+it('handover 5 lease heartbeat startup failure releases the acquired lock', async () => {
+  const h = harness({ round: 2, phase: 'pending', owner: 'mine', fence: 1 }); h.read();
+  h.deps.instanceId = 'mine'; h.deps.startHeartbeat = () => { throw new Error('heartbeat unavailable'); };
+  h.deps.releaseLock = jest.fn();
+  await runTimeoutResumeRound(ctx, 2, 'directive', h.deps);
+  expect(h.deps.releaseLock).toHaveBeenCalledTimes(1);
+  expect(h.deps.runRound).not.toHaveBeenCalled();
+  expect(h.store.peek('s')!.stopReason).toBe('error');
+});
+it('handover 5 stop while shared claim waits is rechecked before dispatch and releases the lock', async () => {
+  const h = harness({ round: 2, phase: 'pending', owner: 'mine', fence: 1 }); h.read();
+  h.deps.instanceId = 'mine';
+  h.deps.claimLock = async () => { await h.store.stop('s', 'c', 'user_input', ROOT + 10); return true; };
+  h.deps.releaseLock = jest.fn();
+  await runTimeoutResumeRound(ctx, 2, 'directive', h.deps);
+  expect(h.deps.runRound).not.toHaveBeenCalled();
+  expect(h.deps.releaseLock).toHaveBeenCalledTimes(1);
+});
+it('handover 2 hard-timeout question check ignores questions from an earlier turn', async () => {
+  const h = harness(); h.read();
+  h.messages.unshift({ role: 'assistant', content: 'What should I do?' });
+  await h.after({ timeout: 'hard' }); expect(h.queue).toHaveLength(1);
+});
+
+it.each(['{"error":"unavailable"}', '{"success":false,"data":"failure"}', '{"isError":true,"content":[{"text":"failed"}]}'])
+('handover 1 actual S3 header cannot hide structured errors: %s', async content => {
+  const h = harness(); h.read(buildToolResponseS3Header('tool-responses/s/error.txt', 10000) + content);
+  await h.after(); expect(h.queue).toHaveLength(0);
+});
+it('handover 1 a new tool with identical arguments and new content is progress', async () => {
+  const h = harness({ round: 3 }); h.read('search evidence', {}, ROOT + 1, 'web_search');
+  h.read('report evidence', {}, ROOT + 2100, 'get_report');
+  await h.after({ timeout: 'soft' }, ROOT + 2000); expect(h.queue).toHaveLength(1);
+});
+
+// Manan addendum: a normal ineligible timeout is already the manual hand-back.
+it.each([1, 2])('addendum round %s rejects post-write/no-progress/question without a second note', async round => {
+  for (const kind of ['write', 'no_progress', 'question']) {
+    for (const timeout of ['soft', 'hard'] as const) {
+      const h = harness({ round });
+      if (kind !== 'no_progress') h.read();
+      if (kind === 'write') h.attempt('create_lead_list', '{"name":"First"}', '{"id":"L-1"}');
+      if (kind === 'question') h.messages.push({ role: 'assistant', content: 'Which region?' });
+      await h.after({ timeout });
+      expect(h.queue).toHaveLength(0);
+      expect(h.deps.appendWarning).not.toHaveBeenCalled();
+    }
+  }
 });

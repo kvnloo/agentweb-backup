@@ -306,7 +306,7 @@ const MAX_LISTED_TOOLS = 6;
  */
 export function buildTimeoutPartialWorkMessage(
   work: SalvagedTurnWork | undefined | null,
-  /** ENG-3394: a timeout-resume chain picks the rest up itself, so the user is not asked to reply. */
+  /** ENG-3394: an armed chain decides later; do not promise continuation in this reply. */
   opts: { autoContinue?: boolean } = {},
 ): string | null {
   if (!work) return null;
@@ -324,8 +324,7 @@ export function buildTimeoutPartialWorkMessage(
     `⚠️ **Partial results — I hit the time limit for this request before I could write the final answer.**\n\n` +
     `What I did finish is saved in this conversation and is not lost.${toolSentence}\n\n` +
     (opts.autoContinue
-      ? `I'm continuing automatically from there with the parts that are still missing — ` +
-        `you don't need to reply, and I won't redo the work that's already done.`
+      ? `Some parts are still unfinished.`
       : `Reply "continue" and I'll pick up from there and produce the parts that are still ` +
         `missing — I won't redo the research that's already done.`)
   );

@@ -470,6 +470,24 @@ export function createTimeoutResumeGuard(input: {
     };
   };
 
+  // Stopping continuation must not cancel the user's own initial turn. This exception is
+  // only for its exact chain and lease, stopped by a later user message (never Stop/takeover).
+  const stoppedAdmission = (tool: string, intent: TimeoutResumeIntent | undefined): GuardAdmission | undefined => {
+    if (!intent || intent.chainId !== scope.chainId) return refuse(tool, 'this request is no longer current.');
+    if (isFenced(intent, lease)) return fencedOut(tool);
+    if (intent.status === 'active') return undefined;
+    if (scope.round === 1 && intent.round === 1 && intent.stopReason === 'user_input') return { allow: true };
+    if (intent.stopReason === 'user_input') return {
+      allow: false, deniedBy: 'timeout_resume_user_input',
+      message: `Tool "${tool}" was not run because a new user message stopped this automatic continuation. Do not retry it. An earlier action may still finish; do not claim it was not done.`,
+    };
+    return refuse(tool, 'this automatic continuation has stopped.');
+  };
+  const recheckStop = async (tool: string): Promise<GuardAdmission | undefined> => {
+    try { return stoppedAdmission(tool, (await store.read(sessionId)).intent); }
+    catch { return refuse(tool, 'the record of this request could not be read.'); }
+  };
+
   /** True only once the chain is durably marked as not resumable. */
   const markTainted = async (reason: string, tool: string): Promise<boolean> => {
     if (!tainted) log(JSON.stringify({ event: 'timeout_resume_guard', sessionId, chainId: scope.chainId, round: scope.round, action: 'taint', reason, tool }));
@@ -503,12 +521,14 @@ export function createTimeoutResumeGuard(input: {
       if (target.kind === 'exempt') return { allow: true };
       // Reads are never refused: a continuation may legitimately re-read to verify a change.
       if (target.kind === 'read') return { allow: true, ticket: { kind: 'read' } };
+      const stopped = await recheckStop(tool);
+      if (stopped) return stopped;
       if (noList) {
         // A write ends eligibility at the next timeout, not this ordinary attended round. Persist
         // that fact before dispatch, including unknown tools and attempts that fail or defer.
         return await markTainted('no_list_write', tool)
           ? { allow: true }
-          : refuse(tool, 'the record of work already done in this request could not be updated.');
+          : (await recheckStop(tool)) ?? refuse(tool, 'the record of work already done in this request could not be updated.');
       }
       if (target.kind === 'unresolved') {
         const why = target.reason === 'ambiguous'
@@ -533,10 +553,9 @@ export function createTimeoutResumeGuard(input: {
         } catch {
           return storeFailed(tool, 'store_read_failed', 'the record of work already done in this request could not be read.');
         }
-        if (!intent || intent.chainId !== scope.chainId || intent.status !== 'active') {
-          return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
-        }
-        if (isFenced(intent, lease)) return fencedOut(tool);
+        const stopped = stoppedAdmission(tool, intent);
+        if (stopped) return stopped;
+        if (!intent) return refuse(tool, 'this request is no longer current.');
         // Only earlier work is enforced: this run's own writes in this round are not repeats of
         // finished work. Under a lease "this run" means this round AND this fence, so a takeover of
         // the same round number still sees the superseded owner's writes (no replay after takeover).
@@ -568,7 +587,7 @@ export function createTimeoutResumeGuard(input: {
         }
         if (claimed === 'claimed') return { allow: true, ticket: { kind: 'write', key } };
         if (claimed === 'fenced') return fencedOut(tool);
-        if (claimed === 'gone') return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
+        if (claimed === 'gone') return (await recheckStop(tool)) ?? refuse(tool, 'this automatic continuation is no longer current.');
         // 'conflict': another write moved the ledger; re-read and re-check.
       }
       return unknown(tool, 'claim_contended', 'the record of work already done in this request kept changing.');

@@ -1,3 +1,5 @@
+import { TURN_TIME_BUDGET_FALLBACK_CONTENT, TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE } from '../utils/turnTimeBudget';
+import { timeoutResumeMayContinue, isTimeoutResumeEnabledForUser } from '../services/agentMode/timeoutResumeChain';
 import { scheduleBackupModels } from '../services/agentMode/modelSupersession';
 import { personOnlyApprovalsIn, personOnlyRefusal } from '../services/personOnlyApprovals';
 
@@ -29,7 +31,7 @@ import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
 import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
-import { hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
 import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import {
   afterTimeoutResumeRound,
@@ -2291,14 +2293,6 @@ async function scheduleAutoMediaContinuation(
 // logic lives in services/agentMode/timeoutResumeChain.ts; this is only its adapter onto the
 // controller's lock, cap, cancel and socket plumbing. Nothing here runs for a caller not opted in.
 
-async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
-  // The default-off static owner allowlist is checked before any read.
-  if (!isTimeoutResumeAllowlisted(userId)) return false;
-  const owner = await userDb.getUserById(userId);
-  if (!owner?.orgId) return false;
-  return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
-}
-
 /**
  * Arm a chain for this /generate turn (round 1). Undefined = not opted in or the arm failed: the turn runs as today.
  * Round 1 is leased to this instance (fence 1) and carries what another instance needs to continue it after a deploy.
@@ -2373,6 +2367,7 @@ function timeoutResumeChainDeps(
   isDelegatedAccess: boolean,
 ): TimeoutResumeChainDeps {
   const { sessionId, userId } = ctx;
+  let releaseActiveRun: (() => Promise<void>) | undefined;
   return {
     // Deploy recovery: rounds are leased to this instance, admitted only while it is not draining,
     // and tracked by the graceful drain (same shared deadline as every other in-flight job).
@@ -2387,13 +2382,23 @@ function timeoutResumeChainDeps(
     readMessages: async (sid) => (await chatbotDb.getChatSession(sid, true))?.messages ?? [],
     isEnabled: isTimeoutResumeEnabledForUser,
     creditsAllowed: async (uid) => (await checkTokenUsage(uid, TURN_ADMISSION)).allowed === true,
-    claimLock: (sid, uid) => {
+    claimLock: async (sid, uid) => {
       if (!tryClaimSessionGeneration(sid, uid)) return false;
+      // Same shared claim/heartbeat as /generate, after the local lock and before dispatch.
+      const claim = await sessionActiveRunGuard.claim(sid).catch(() => ({ status: 'skipped' as const }));
+      if (claim.status === 'busy') {
+        releaseSessionGeneration(sid);
+        return false;
+      }
+      releaseActiveRun = claim.status === 'claimed' ? claim.release : undefined;
       // Preemptable by a genuine customer message, exactly like the media continuation.
       autoContinuationSessions.add(sid);
       return true;
     },
     releaseLock: (sid) => {
+      // release() stops the shared heartbeat synchronously, including failure/lease-loss exits.
+      if (releaseActiveRun) void releaseActiveRun().catch(() => undefined);
+      releaseActiveRun = undefined;
       markProgressComplete(sid);
       autoContinuationSessions.delete(sid);
       releaseSessionGeneration(sid);
@@ -2443,6 +2448,19 @@ function timeoutResumeChainDeps(
         // Hard timeout: stop the orphaned worker before the lock is released, same as the /generate path.
         requestCancel(sessionId);
         generateMarketingResponseWorkerService.cancelSession(sessionId);
+        const timedOut = await chatbotDb.getChatSession(sessionId, true);
+        const autoContinue = await timeoutResumeMayContinue(
+          { chainId, round, chainStartMs: ctx.rootAtMs, roundStartMs: turnStartMs, fence, owner },
+          sessionId, userId, timedOut?.messages ?? [], { timeout: 'hard' },
+        );
+        const content = buildTimeoutPartialWorkMessage(collectTurnWorkSince(timedOut?.messages, turnStartMs), { autoContinue })
+          ?? (autoContinue ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT);
+        await chatbotDb.addMessageToSession(sessionId, {
+          role: 'assistant', content, timestamp: new Date().toISOString(),
+          metadata: { timestamp: new Date().toISOString(), kind: 'generation-timeout-continuation' },
+        });
+        const { io } = await import('../server');
+        io.to(`user:${userId}`).emit('session-message-appended', { sessionId, message: { role: 'assistant', content } });
         return { timeout: 'hard' };
       }
       if (resolved?.content) {
@@ -11998,6 +12016,22 @@ export const agentModeController = {
         answerAck = answerAck ? `${answerAck}\n\n${cancelDirective}` : cancelDirective;
       }
 
+      // ENG-3394 (#4516): every genuine follow-up ends a live timeout-resume chain, durably, so no
+      // resumed round on any instance starts or writes after it. The initial session snapshot may be
+      // stale across instances: use the strongly consistent intent read for potentially armed owners.
+      // Disabled owners without an existing chain retain the zero-read fast path.
+      const checkTimeoutResume = (req as AuthenticatedRequest).isSelfCall !== true
+        && (isTimeoutResumeAllowlisted(session.userId) || (session as any).timeoutResume?.status === 'active');
+      const liveTimeoutResumeChain = checkTimeoutResume
+        ? (await (await productionTimeoutResumeStore()).read(sessionId)).intent
+        : undefined;
+      if ((req as AuthenticatedRequest).isSelfCall !== true && liveTimeoutResumeChain?.status === 'active' && typeof liveTimeoutResumeChain.chainId === 'string') {
+        await stopTimeoutResumeChain(sessionId, 'user_input', liveTimeoutResumeChain.chainId);
+        const interruptedAction = '[SYSTEM] A new user message stopped automatic continuation. An earlier action may still finish; do not claim it was not done or did not run without checking its result. This interruption is not consent or approval for any action. Follow the actual user message.';
+        answerAck = answerAck ? `${answerAck}\n\n${interruptedAction}` : interruptedAction;
+      }
+
+
       // Cross-restart duplicate-submit lock (ENG-147: one question spawned ~30
       // sessions). Claimed BEFORE the in-process Set: two layers, ONE concept —
       // the conditional idem#sha256(sessionId+userMessage+llmModel) put dedupes
@@ -12026,13 +12060,6 @@ export const agentModeController = {
         idemKeyHeld = idemKey;
       }
 
-      // ENG-3394 (#4516): every genuine follow-up ends a live timeout-resume chain, durably, so no
-      // round on any instance starts or writes after it. Uses the session already read; a turn with
-      // no live chain touches nothing.
-      const liveTimeoutResumeChain = (session as any).timeoutResume;
-      if ((req as AuthenticatedRequest).isSelfCall !== true && liveTimeoutResumeChain?.status === 'active' && typeof liveTimeoutResumeChain.chainId === 'string') {
-        await stopTimeoutResumeChain(sessionId, 'user_input', liveTimeoutResumeChain.chainId);
-      }
 
       // Reject concurrent requests for the same session. The claim is atomic
       // (check-and-set in one call) so two near-simultaneous requests can never
@@ -12377,7 +12404,7 @@ export const agentModeController = {
         // ENG-3394 (#4516): a round 1 that failed (not a timeout) ends its chain. While draining the
         // chain is left for deploy recovery, which rebuilds it from settled history.
         if (timeoutResumeScope && !genErr?.isGenerationTimeout && isCronEnabled()) {
-          void stopTimeoutResumeChain(sessionId, 'error', timeoutResumeScope.chainId);
+          continueTimeoutResumeChain(timeoutResumeScope, sessionId, session.userId, selectedModel, isDelegatedAccessForMessage, { timeout: null, errored: true });
         }
         // ENG-2113: a plan turn that hits the whole-turn cap is stopped (this reaches the Claude run registry) and reported as the timeout it is.
         // None of the salvage below applies: it would schedule automatic continuations, which run on AgentWeb's models.
@@ -12497,6 +12524,8 @@ export const agentModeController = {
               timedOutSession?.workPlan?.autocomplete === true &&
               workPlanHasUnfinishedAutocompleteWork(timedOutSession.workPlan, timedOutSession.calledFunctions);
             // ENG-3394: the existing schedulers win; otherwise the chain decides whether to resume.
+            const timeoutResumeEligible = !mediaContinuationWillFire && !workPlanContinuationWillFire
+              && await timeoutResumeMayContinue(timeoutResumeScope, sessionId, session.userId, timedOutSession?.messages ?? [], { timeout: 'hard' });
             if (timeoutResumeScope) {
               if (mediaContinuationWillFire || workPlanContinuationWillFire) void stopTimeoutResumeChain(sessionId, 'other_scheduler', timeoutResumeScope.chainId);
               else continueTimeoutResumeChain(timeoutResumeScope, sessionId, session.userId, selectedModel, isDelegatedAccessForMessage, { timeout: 'hard' });
@@ -12550,9 +12579,9 @@ export const agentModeController = {
             // "continue" instead of putting a red error on top of it. Still returns null —
             // and so still 504s — when the turn genuinely produced nothing.
             const salvagedWork = collectTurnWorkSince(timedOutSession?.messages, turnStartMs);
-            // ENG-3394: when the chain took this turn over, the rest continues without a "continue" reply.
+            // ENG-3394: ineligible chains use the ordinary manual timeout reply.
             const partialWorkMsg = buildTimeoutPartialWorkMessage(salvagedWork, {
-              autoContinue: Boolean(timeoutResumeScope) && !mediaContinuationWillFire && !workPlanContinuationWillFire,
+              autoContinue: timeoutResumeEligible,
             });
             if (partialWorkMsg) {
               markProgressComplete(sessionId);

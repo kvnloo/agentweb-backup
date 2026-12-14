@@ -166,7 +166,8 @@ async function recoverOne(deps: RecoveryDeps, sessionId: string, staleMs: number
     // The round died mid-run with every write settled: it ended like a hard timeout. The normal
     // decision step re-checks Stop, user input, flag, credits, progress and the fuse, and claims
     // the next round under this instance's lease.
-    await afterTimeoutResumeRound(ctx, after.round, { timeout: 'hard' }, chainDeps, after.rs ?? after.rootAt);
+    // A tainted writer died without delivering a normal timeout reply. Warn instead of silently stopping.
+    await afterTimeoutResumeRound(ctx, after.round, { timeout: 'hard', errored: after.tainted === true }, chainDeps, after.rs ?? after.rootAt);
     return true;
   }
   const messages = await chainDeps.readMessages(sessionId);

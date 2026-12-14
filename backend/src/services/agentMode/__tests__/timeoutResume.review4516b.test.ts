@@ -201,13 +201,11 @@ describe('issue 3: one social_post family and normalized LinkedIn profile URLs',
 describe('issue 6: a short visible note when the chain stops silently after promising to continue', () => {
   const REQUEST = 'Create these lead lists:\n1. Fintech CFOs\n2. Healthcare CIOs\n3. Retail CMOs';
 
-  it('round 1 tainted by an unlisted write: the stop is announced once', async () => {
+  it('addendum round 1 tainted by an unlisted write: no second timeout note', async () => {
     const h = harness(REQUEST, { intent: { tainted: true } });
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
     expect(h.store.peek('s1')!.status).toBe('stopped');
-    expect(h.notes).toHaveLength(1);
-    expect(h.notes[0]).toMatch(/stopped/i);
-    expect(h.notes[0]).not.toMatch(/reply "continue"/i);
+    expect(h.notes).toEqual([]);
   });
 
   it('a resume round whose worker crashed: the stop is announced', async () => {
@@ -229,15 +227,15 @@ describe('issue 6: a short visible note when the chain stops silently after prom
     expect(h.store.peek('s1')!.status).toBe('stopped');
     await h.flush();
     expect(h.rounds).toEqual([]);
-    expect(h.notes[0]).toMatch(/confirm|uncertain|not sure/i);
+    expect(h.notes).toEqual([]);
   });
 
-  it('a write still pending when it stopped: the note says its outcome is uncertain', async () => {
+  it('a write still pending when the worker crashes: the note says its outcome is uncertain', async () => {
     const h = harness(REQUEST, {
       intent: { writes: { a: { s: 'p', t: 'create_lead_list', k: 'create', e: ['fintech', 'cfo'], r: 1, i: 1 } } },
     });
-    await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT + 1_000_000);
-    expect(h.store.peek('s1')!.stopReason).toBe('inflight_unknown');
+    await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT + 1_000_000);
+    expect(h.store.peek('s1')!.stopReason).toBe('error');
     expect(h.notes).toHaveLength(1);
     expect(h.notes[0]).toMatch(/confirm|uncertain|not sure/i);
   });
@@ -251,8 +249,8 @@ describe('issue 6: a short visible note when the chain stops silently after prom
 
   it('no duplicate note: a second decision for the same finished round adds nothing', async () => {
     const h = harness(REQUEST, { intent: { tainted: true } });
-    await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
-    await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
+    await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT);
+    await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT);
     expect(h.notes).toHaveLength(1);
   });
 
@@ -278,7 +276,7 @@ describe('issue 6: a short visible note when the chain stops silently after prom
       intent: { tainted: true },
       readMessages: (hh) => (++reads > 1 ? [...hh.messages, { role: 'user', content: 'new ask', timestamp: at(900) }] : hh.messages),
     });
-    await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
+    await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT);
     expect(h.store.peek('s1')!.status).toBe('stopped');
     expect(h.notes).toEqual([]);
   });

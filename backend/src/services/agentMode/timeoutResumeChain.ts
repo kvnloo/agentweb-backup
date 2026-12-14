@@ -13,15 +13,18 @@
  */
 import {
   SILENT_STOP_REASONS,
+  isTimeoutResumeAllowlisted,
+  isTimeoutResumeEnabledForOrg,
   buildHandoffDirective,
   buildTimeoutResumeStopNote,
   decideNextRound,
   summarizeChainProgress,
+  responseAsksUser,
   type RoundDecision,
   type StopReason,
   type TimeoutResumeIntent,
 } from './timeoutResume';
-import type { TimeoutResumeStore } from './timeoutResumeGuard';
+import type { TimeoutResumeStore, TimeoutResumeScope } from './timeoutResumeGuard';
 
 export interface ChainContext {
   sessionId: string;
@@ -50,7 +53,7 @@ export interface ChainDeps {
   /** org opt-in, re-read every round (the switch can be turned off mid-chain) */
   isEnabled(userId: string): Promise<boolean>;
   creditsAllowed(userId: string): Promise<boolean>;
-  claimLock(sessionId: string, userId: string): boolean;
+  claimLock(sessionId: string, userId: string): boolean | Promise<boolean>;
   releaseLock(sessionId: string): void;
   /** Run one round. Persists the directive as a hidden auto-continuation message. */
   runRound(input: { directive: string; turnStartMs: number; deadlineMs: number; chainId: string; round: number; fence?: number; owner?: string }): Promise<RoundResult>;
@@ -89,8 +92,10 @@ async function announceStop(ctx: ChainContext, reason: StopReason, deps: ChainDe
   try {
     const [messages, { intent }] = await Promise.all([deps.readMessages(ctx.sessionId), deps.store.read(ctx.sessionId)]);
     if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return;
-    const writes = intent?.chainId === ctx.chainId ? Object.values(intent.writes || {}) : [];
-    await deps.appendWarning(buildTimeoutResumeStopNote(writes.some((w) => w.s !== 'd')));
+    const current = intent?.chainId === ctx.chainId ? intent : undefined;
+    const writes = Object.values(current?.writes || {});
+    const noList = summarizeChainProgress(messages, current, ctx.rootAtMs).items === null;
+    await deps.appendWarning(buildTimeoutResumeStopNote(writes.some((w) => w.s !== 'd') || (noList && current?.tainted === true)));
   } catch (error) {
     deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, action: 'note_failed', reason, error: (error as Error)?.name ?? 'Error' }));
   }
@@ -98,6 +103,84 @@ async function announceStop(ctx: ChainContext, reason: StopReason, deps: ChainDe
 
 async function safely<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   try { return await fn(); } catch { return fallback; }
+}
+
+/** Shared read-only decision for timeout wording and the subsequent round claim. */
+async function evaluateTimeoutResumeRound(
+  ctx: ChainContext, round: number, result: RoundResult,
+  deps: Pick<ChainDeps, 'store' | 'readMessages' | 'isEnabled' | 'creditsAllowed'>, roundStartMs: number,
+) {
+  const [state, messages, enabled, creditsAllowed] = await Promise.all([
+    deps.store.read(ctx.sessionId),
+    deps.readMessages(ctx.sessionId),
+    safely(() => deps.isEnabled(ctx.userId), false),
+    safely(() => deps.creditsAllowed(ctx.userId), false),
+  ]);
+  const intent = state.intent;
+  const intentState = !intent ? 'missing' : intent.chainId !== ctx.chainId ? 'superseded' : intent.status !== 'active' ? 'stopped' : 'ok';
+  const progress = summarizeChainProgress(messages, intent, ctx.rootAtMs);
+  // A hard-timeout salvage footer may follow the reply. Check every assistant part of
+  // this turn, stopping at its user/directive boundary so an older question is irrelevant.
+  const turnStart = messages.map((m) => m?.role).lastIndexOf('user');
+  const asksUser = messages.slice(turnStart + 1).some((m) => m?.role === 'assistant' && responseAsksUser(m));
+  const decision: RoundDecision = result.handedOff
+    ? { action: 'stop', reason: 'other_scheduler' }
+    : decideNextRound({
+    enabled,
+    round,
+    timeout: result.timeout,
+    cancelled: result.cancelled === true,
+    userInputSinceRoot: progress.userInputSinceRoot,
+    pausedBySessionLimit: result.pausedBySessionLimit === true,
+    asksUser: result.asksUser === true || asksUser,
+    intent: intentState,
+    tainted: intent?.tainted === true,
+    unfinishedWrite: Object.values(intent?.writes || {}).some((w) => w.s !== 'd'),
+    unmatchedWrites: progress.unmatchedWrites > 0,
+    itemsKnown: progress.items !== null,
+    noList: progress.items === null && !!progress.originalRequest?.trim(),
+    hasWriteAttempt: progress.hasWriteAttempt,
+    remaining: progress.remaining.length,
+    // List mode retains its two-read-round cap. No-list mode requires novel read data every round.
+    novelProgress: progress.items === null
+      ? progress.novelReadsSince(roundStartMs) > 0
+      : progress.doneWritesInRound(round) > 0
+        || (progress.novelReadsSince(roundStartMs) > 0 && round - progress.lastDoneWriteRound < 2),
+    creditsAllowed,
+    errored: result.errored === true,
+  });
+  return { state, intentState, progress, decision };
+}
+
+export async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
+  if (!isTimeoutResumeAllowlisted(userId)) return false;
+  const { userDb, orgDb } = await import('../db');
+  const owner = await userDb.getUserById(userId);
+  if (!owner?.orgId) return false;
+  return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
+}
+
+/** Select the existing manual reply unless the current evidence permits another round.
+ * This is not a claim or a promise: eligibility is checked again after the reply and before dispatch.
+ */
+export async function timeoutResumeMayContinue(
+  scope: TimeoutResumeScope | undefined, sessionId: string | undefined, userId: string,
+  messages: any[], result: RoundResult = { timeout: 'soft' },
+): Promise<boolean> {
+  if (!scope || !sessionId) return false;
+  try {
+    const { productionTimeoutResumeStore } = await import('./timeoutResumeGuard');
+    const { checkTokenUsage, TURN_ADMISSION } = await import('../tokenUsageService');
+    const { decision } = await evaluateTimeoutResumeRound(
+      { sessionId, userId, chainId: scope.chainId, rootAtMs: scope.chainStartMs, fence: scope.fence },
+      scope.round, result, {
+        store: await productionTimeoutResumeStore(), readMessages: async () => messages,
+        isEnabled: isTimeoutResumeEnabledForUser,
+        creditsAllowed: async (uid) => (await checkTokenUsage(uid, TURN_ADMISSION)).allowed === true,
+      }, scope.roundStartMs ?? scope.chainStartMs,
+    );
+    return decision.action === 'continue';
+  } catch { return false; }
 }
 
 /**
@@ -113,41 +196,8 @@ export async function afterTimeoutResumeRound(
 ): Promise<void> {
   const base: Logged = { event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, timeout: result.timeout };
   try {
-    const [state, messages, enabled, creditsAllowed] = await Promise.all([
-      deps.store.read(ctx.sessionId),
-      deps.readMessages(ctx.sessionId),
-      safely(() => deps.isEnabled(ctx.userId), false),
-      safely(() => deps.creditsAllowed(ctx.userId), false),
-    ]);
+    const { state, intentState, progress, decision } = await evaluateTimeoutResumeRound(ctx, round, result, deps, roundStartMs);
     const intent = state.intent;
-    const intentState = !intent ? 'missing' : intent.chainId !== ctx.chainId ? 'superseded' : intent.status !== 'active' ? 'stopped' : 'ok';
-    const progress = summarizeChainProgress(messages, intent, ctx.rootAtMs);
-    const decision: RoundDecision = result.handedOff
-      ? { action: 'stop', reason: 'other_scheduler' }
-      : decideNextRound({
-      enabled,
-      round,
-      timeout: result.timeout,
-      cancelled: result.cancelled === true,
-      userInputSinceRoot: progress.userInputSinceRoot,
-      pausedBySessionLimit: result.pausedBySessionLimit === true,
-      asksUser: result.asksUser === true,
-      intent: intentState,
-      tainted: intent?.tainted === true,
-      unfinishedWrite: Object.values(intent?.writes || {}).some((w) => w.s !== 'd'),
-      unmatchedWrites: progress.unmatchedWrites > 0,
-      itemsKnown: progress.items !== null,
-      noList: progress.items === null && !!progress.originalRequest?.trim(),
-      hasWriteAttempt: progress.hasWriteAttempt,
-      remaining: progress.remaining.length,
-      // List mode retains its two-read-round cap. No-list mode requires novel read data every round.
-      novelProgress: progress.items === null
-        ? progress.novelReadsSince(roundStartMs) > 0
-        : progress.doneWritesInRound(round) > 0
-          || (progress.novelReadsSince(roundStartMs) > 0 && round - progress.lastDoneWriteRound < 2),
-      creditsAllowed,
-      errored: result.errored === true,
-    });
     const counts: Logged = {
       completed: progress.completed.length,
       remaining: progress.remaining.length,
@@ -159,8 +209,8 @@ export async function afterTimeoutResumeRound(
       const stopped = intentState === 'ok'
         && await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now(), ctx.fence).catch(() => false);
       deps.log(JSON.stringify({ ...base, action: 'stop', reason: decision.reason, ...counts }));
-      // The round's reply promised that the rest continues on its own (a timeout), or the round died.
-      if (stopped && (result.timeout !== null || result.errored === true)) await announceStop(ctx, decision.reason, deps);
+      // Ineligible timeouts already use the ordinary manual response. Only an actual failure needs a second note.
+      if (stopped && result.errored === true) await announceStop(ctx, decision.reason, deps);
       return;
     }
     // The next round is persisted (pending, with its lease) BEFORE anything is scheduled. While
@@ -234,7 +284,7 @@ export async function runTimeoutResumeRound(ctx: ChainContext, round: number, di
       deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'released_for_drain' }));
       return;
     }
-    if (!deps.claimLock(ctx.sessionId, ctx.userId)) return stopChain(ctx, round, 'busy', deps);
+    if (!(await deps.claimLock(ctx.sessionId, ctx.userId))) return stopChain(ctx, round, 'busy', deps);
     if (owner !== undefined && !(await deps.store.startRound(ctx.sessionId, ctx.chainId, round, owner, fence!, deps.now()).catch(() => false))) {
       deps.releaseLock(ctx.sessionId);
       deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'skip', reason: 'lease_lost' }));
@@ -246,13 +296,14 @@ export async function runTimeoutResumeRound(ctx: ChainContext, round: number, di
 
   const turnStartMs = deps.now();
   let result: RoundResult;
-  const stopHeartbeat = owner !== undefined && deps.startHeartbeat
-    ? deps.startHeartbeat({ sessionId: ctx.sessionId, chainId: ctx.chainId, owner, fence: fence! }, () => {
-      deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'lease_lost' }));
-      deps.cancelRound?.(ctx.sessionId);
-    })
-    : undefined;
+  let stopHeartbeat: (() => void) | undefined;
   try {
+    stopHeartbeat = owner !== undefined && deps.startHeartbeat
+      ? deps.startHeartbeat({ sessionId: ctx.sessionId, chainId: ctx.chainId, owner, fence: fence! }, () => {
+        deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'lease_lost' }));
+        deps.cancelRound?.(ctx.sessionId);
+      })
+      : undefined;
     result = await deps.runRound({
       directive, turnStartMs, deadlineMs: turnStartMs + deps.roundTimeoutMs, chainId: ctx.chainId, round,
       ...(owner !== undefined ? { fence, owner } : {}),

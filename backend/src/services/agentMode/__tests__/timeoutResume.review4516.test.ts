@@ -268,13 +268,14 @@ describe('M3: wording inside a chain never asks the user to reply "continue"', (
     // never invites a "continue" reply (it may forbid asking for one)
     const invites = /(can|may|please|just) reply "continue"|reply "continue" (and|to)/i;
     expect(nudge).not.toMatch(invites);
-    expect(nudge).toMatch(/continue automatically/);
+    expect(nudge).not.toMatch(/remaining parts continue automatically/);
     const fallback = (turnTimeBudget as any).TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE;
     expect(typeof fallback).toBe('string');
     expect(fallback).not.toMatch(/reply "continue"/);
+    expect(fallback).not.toMatch(/continue automatically/);
     const plain = (toPlainSynthesisMessages as any)([{ role: 'user', content: 'x' }], { autoContinue: true });
     expect(plain[plain.length - 1].content).not.toMatch(invites);
-    expect(plain[plain.length - 1].content).toMatch(/continue automatically/);
+    expect(plain[plain.length - 1].content).not.toMatch(/they continue automatically/);
   });
   it('outside a chain the wording is unchanged', () => {
     expect(turnTimeBudget.buildTurnTimeBudgetNudge(state, 'final_synthesis')).toMatch(/reply "continue"/);

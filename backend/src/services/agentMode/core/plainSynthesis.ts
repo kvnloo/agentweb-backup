@@ -19,12 +19,12 @@ export const PLAIN_SYNTHESIS_INSTRUCTION =
   '"Verified:" (confirmed by a tool result above) and "Unverified / not checked:". Say which parts are ' +
   'still missing and that I can reply "continue".';
 
-/** Inside a timeout-resume chain the rest continues automatically: never ask for a "continue" reply. */
+/** An armed chain is not yet eligible/claimed: keep the wrap-up neutral. */
 export const PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE =
   'The time limit for this turn is reached and no tools are available now. Do not ask for or ' +
   'describe further tool calls. Write the answer to my request now from the work above, split into ' +
   '"Verified:" (confirmed by a tool result above) and "Unverified / not checked:". Say which parts are ' +
-  'still missing; they continue automatically, so do not ask me to reply "continue".';
+  'still missing. Continuation has not been decided: do not promise automatic continuation or ask for a "continue" reply.';
 
 /** Time kept back from the hard cap for saving and sending the reply. */
 export const PLAIN_SYNTHESIS_MARGIN_MS = 15_000;

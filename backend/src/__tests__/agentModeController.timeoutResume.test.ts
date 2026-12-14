@@ -83,6 +83,12 @@ jest.mock('../utils/instanceState', () => ({
   isCronEnabled: () => mockCron.enabled,
 }));
 
+jest.mock('../services/agentMode/sessionActiveRunGuardInstance', () => ({
+  sessionActiveRunGuard: { claim: jest.fn(async () => ({ status: 'skipped' })), hasLiveRunElsewhere: jest.fn(async () => false) },
+}));
+import { sessionActiveRunGuard } from '../services/agentMode/sessionActiveRunGuardInstance';
+import { createSessionActiveRunGuard } from '../services/agentMode/sessionActiveRunGuard';
+
 const mockStoreBox: { store: any } = { store: undefined };
 jest.mock('../services/agentMode/timeoutResumeGuard', () => {
   const actual = jest.requireActual('../services/agentMode/timeoutResumeGuard');
@@ -147,6 +153,8 @@ function setOrgOptIn(enabled: boolean | undefined) {
 describe('ENG-3394: portal /generate timeout resume', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockWorker.runInWorker.mockReset();
+    (sessionActiveRunGuard.claim as jest.Mock).mockReset().mockResolvedValue({ status: 'skipped' });
     ownerAllowlist.add(ownerId); // M1: the cheap default-off gate
     activeSessionGenerations.clear();
     mockCron.enabled = true;
@@ -362,6 +370,8 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockWorker.runInWorker.mockReset();
+    (sessionActiveRunGuard.claim as jest.Mock).mockReset().mockResolvedValue({ status: 'skipped' });
     delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
     delete process.env.PORTAL_TIMEOUT_RESUME;
     activeSessionGenerations.clear();
@@ -406,7 +416,7 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body?.partialWorkDelivery).toBe(true);
     expect(res.body.content).not.toMatch(/Reply "continue"/);
-    expect(res.body.content).toMatch(/automatically/i);
+    expect(res.body.content).not.toMatch(/continuing automatically/i);
   });
 
   it('issue 1: without a chain the hard-timeout salvage still invites "continue" (unchanged)', async () => {
@@ -416,6 +426,56 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
     await agentModeController.generateResponse(makeReq(), res);
     expect(res.body?.partialWorkDelivery).toBe(true);
     expect(res.body.content).toMatch(/Reply "continue"/);
+  });
+
+  it.each(['write', 'no_progress', 'question'])('addendum original hard timeout %s uses ordinary manual salvage without a second note', async kind => {
+    enableOwner(); setOrgOptIn(true);
+    const req = makeReq(); req.body.userMessage = 'Research companies and create useful lists.';
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      const ts = new Date().toISOString();
+      if (kind === 'write') mockStoreBox.store.peek(sessionId).tainted = true;
+      messages.push({ role: 'assistant', content: kind === 'question' ? 'Which region?' : 'Work so far.', timestamp: ts });
+      throw Object.assign(new Error('timeout'), { isGenerationTimeout: true });
+    });
+    const res = makeRes(); await agentModeController.generateResponse(req, res);
+    await cronJobRegistry.drain(1000);
+    expect(res.body.partialWorkDelivery).toBe(true);
+    expect(res.body.content).toMatch(/Reply "continue"/);
+    expect(res.body.content).not.toMatch(/automatically/);
+    expect(messages.filter(m => /I stopped continuing/.test(m.content || ''))).toEqual([]);
+  });
+
+  it.each(['write', 'no_progress', 'question', 'read'])('addendum resumed hard timeout %s saves the appropriate timeout reply', async kind => {
+    enableOwner(); setOrgOptIn(true);
+    const req = makeReq(); req.body.userMessage = 'Research companies and create useful lists.';
+    let count = 0;
+    mockWorker.runInWorker.mockImplementation(async () => {
+      count++;
+      const ts = new Date().toISOString();
+      if (count === 1 || kind === 'read') messages.push(
+        { role: 'assistant', timestamp: ts, tool_calls: [{ id: `r${count}`, function: { name: 'web_search', arguments: JSON.stringify({ query: count }) } }] },
+        { role: 'tool', tool_call_id: `r${count}`, content: `Evidence ${count}`, timestamp: ts },
+      );
+      if (count === 1) {
+        // Distinct round timestamps: an earlier read is not progress in round 2.
+        await new Promise(resolve => setTimeout(resolve, 5));
+        return result({ truncatedByTimeBudget: true }) as any;
+      }
+      if (count > 2) return result() as any;
+      if (kind === 'write') mockStoreBox.store.peek(sessionId).tainted = true;
+      messages.push({ role: 'assistant', content: kind === 'question' ? 'Which region?' : 'Work this round.', timestamp: ts });
+      throw Object.assign(new Error('timeout'), { isGenerationTimeout: true });
+    });
+    await agentModeController.generateResponse(req, makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    await cronJobRegistry.drain(1000);
+    const replies = messages.filter(m => m.metadata?.kind === 'generation-timeout-continuation');
+    expect(replies).toHaveLength(1);
+    if (kind === 'read') expect(replies[0].content).not.toMatch(/Reply "continue"/);
+    else expect(replies[0].content).toMatch(/Reply "continue"/);
+    expect(replies[0].content).not.toMatch(/automatically/);
+    expect(messages.filter(m => /I stopped continuing/.test(m.content || ''))).toEqual([]);
+    expect(count).toBe(kind === 'read' ? 3 : 2);
   });
 
   it('issue 4: a round-1 error that is not a timeout stops the chain', async () => {
@@ -448,6 +508,150 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
     await agentModeController.generateResponse(req, makeRes());
     expect(statusSeenByWorker).toBe('stopped');
     expect(mockStoreBox.store.peek(sessionId)).toEqual(expect.objectContaining({ chainId: 'c-live', status: 'stopped', stopReason: 'user_input' }));
+  });
+
+  it('handover 5 accepted followup tells model an earlier action may still finish without inventing consent', async () => {
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
+      chainId: 'prior', round: 2, status: 'active', rootAt: t - 1000, startedAt: t - 1000, updatedAt: t, v: 0,
+      tainted: true, phase: 'running', owner: 'other', fence: 1,
+    } });
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    const req = makeReq() as any; req.body.userMessage = 'Actually stop sending';
+    await agentModeController.generateResponse(req, makeRes());
+    const content = (mockWorker.runInWorker.mock.calls[0][0] as any).messageContent;
+    expect(content).toMatch(/earlier action may still finish/i);
+    expect(content).toMatch(/do not claim.*(?:not done|not run|did not)/i);
+    expect(content).toMatch(/not.*(?:consent|approval)/i);
+  });
+
+  it.each(['success', 'failure', 'hard', 'lease_lost'] as const)('handover 5 resumed shared guard owns heartbeat and releases after %s', async outcome => {
+    enableOwner(); setOrgOptIn(true);
+    let active: any;
+    let sequence = 0;
+    const timers = new Map<any, () => void>();
+    const cleared: any[] = [];
+    let now = Date.now();
+    const makeGuard = (instanceId: string) => createSessionActiveRunGuard({
+      instanceId, newRunId: () => `${instanceId}-${++sequence}`, now: () => now,
+      tableName: () => 'fake', getSetting: async () => ({ settingValue: 'true' } as any), log: () => {},
+      setInterval: fn => { const timer = {} as any; timers.set(timer, fn); return timer; },
+      clearInterval: timer => { cleared.push(timer); timers.delete(timer); },
+      update: async (p: any) => {
+        const v = p.ExpressionAttributeValues;
+        const lost = () => { throw Object.assign(new Error('busy'), { code: 'ConditionalCheckFailedException' }); };
+        if (p.UpdateExpression === 'SET activeRun = :r') {
+          if (active && active.instanceId !== v[':instanceId'] && active.heartbeatAt >= v[':staleBefore']) lost();
+          active = v[':r'];
+        } else {
+          if (active?.runId !== v[':me']) lost();
+          if (p.UpdateExpression === 'REMOVE activeRun') active = undefined;
+          else active.heartbeatAt = v[':now'];
+        }
+      },
+    });
+    const a = makeGuard('A'), b = makeGuard('B');
+    (sessionActiveRunGuard.claim as jest.Mock).mockImplementation(a.claim);
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    mockWorker.runInWorker.mockImplementationOnce(async () => { recordDone(0, 1); return result({ truncatedByTimeBudget: true }) as any; })
+      .mockImplementationOnce(async () => {
+        await blocked;
+        if (outcome === 'failure' || outcome === 'hard') throw Object.assign(new Error('failed'), { isGenerationTimeout: outcome === 'hard' });
+        return result() as any;
+      });
+    if (outcome === 'lease_lost') jest.spyOn(mockStoreBox.store, 'startRound').mockResolvedValue(false);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    if (outcome === 'lease_lost') {
+      await until(() => (sessionActiveRunGuard.claim as jest.Mock).mock.calls.length === 2 && timers.size === 0);
+      expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    } else {
+      await until(() => mockWorker.runInWorker.mock.calls.length === 2);
+      expect(active?.instanceId).toBe('A');
+      expect(timers.size).toBe(1);
+      now += 100;
+      for (const beat of timers.values()) beat();
+      await Promise.resolve(); expect(active.heartbeatAt).toBe(now);
+      expect((await b.claim(sessionId)).status).toBe('busy');
+      finish();
+      await until(() => timers.size === 0);
+    }
+    expect(cleared).toHaveLength(2);
+    expect(activeSessionGenerations.has(sessionId)).toBe(false);
+    const next = await b.claim(sessionId); expect(next.status).toBe('claimed');
+    if (next.status === 'claimed') await next.release();
+  });
+
+  it('handover 5 user stop is durable before idempotency busy refusal', async () => {
+    const runStore = require('../services/agentMode/runStore');
+    jest.spyOn(runStore, 'isRunStoreEnabled').mockReturnValue(true);
+    jest.spyOn(runStore, 'claimIdempotency').mockImplementation(async () => {
+      expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('user_input');
+      return { claimed: false };
+    });
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: { chainId: 'A', round: 2, status: 'active', rootAt: t, startedAt: t, updatedAt: t, v: 0 } });
+    const res = makeRes(); await agentModeController.generateResponse(makeReq(), res);
+    expect(res.statusCode).toBe(409);
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('user_input');
+  });
+
+  it('handover 6 initial no-list worker crash after taint warns to check unfinished action', async () => {
+    enableOwner(); setOrgOptIn(true);
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      mockStoreBox.store.peek(sessionId).tainted = true;
+      throw new Error('worker died during write');
+    });
+    const req = makeReq() as any; req.body.userMessage = 'Send an email';
+    await agentModeController.generateResponse(req, makeRes());
+    await until(() => messages.some(m => /check it first/.test(m.content)));
+    expect(mockStoreBox.store.peek(sessionId).status).toBe('stopped');
+  });
+
+  it('handover 5 stale session snapshot cannot hide the other server chain before busy refusal', async () => {
+    enableOwner(); setOrgOptIn(true);
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
+      chainId: 'fresh-A', round: 2, status: 'active', rootAt: t - 1000, startedAt: t - 1000, updatedAt: t, v: 0,
+      owner: 'A', fence: 1, phase: 'running',
+    } });
+    const readSession = mockChatbotDb.getChatSession.getMockImplementation()!;
+    mockChatbotDb.getChatSession.mockImplementation(async (...args: any[]) => ({ ...await (readSession as any)(...args), timeoutResume: undefined }));
+    (sessionActiveRunGuard.claim as jest.Mock).mockResolvedValue({ status: 'busy' });
+    const req = makeReq() as any; req.body.userMessage = 'Stop'; const res = makeRes();
+    await agentModeController.generateResponse(req, res);
+    expect(res.statusCode).toBe(409);
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('user_input');
+  });
+
+  it('handover 5 second server stop precedes shared busy refusal', async () => {
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
+      chainId: 'A', round: 2, status: 'active', rootAt: t - 1000, startedAt: t - 1000, updatedAt: t, v: 0,
+      owner: 'A', fence: 1, phase: 'running',
+    } });
+    (sessionActiveRunGuard.claim as jest.Mock).mockImplementation(async () => {
+      expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('user_input');
+      return { status: 'busy' };
+    });
+    const req = makeReq() as any; req.body.userMessage = 'Stop'; const res = makeRes();
+    await agentModeController.generateResponse(req, res);
+    expect(res.statusCode).toBe(409); expect(res.body.userMessageSaved).toBe(false);
+    expect(mockWorker.runInWorker).not.toHaveBeenCalled();
+    expect(activeSessionGenerations.has(sessionId)).toBe(false);
+  });
+
+  it('handover 5 resumed round cannot enter while another server owns the shared guard', async () => {
+    enableOwner(); setOrgOptIn(true);
+    const release = jest.fn(async () => {});
+    (sessionActiveRunGuard.claim as jest.Mock).mockResolvedValueOnce({ status: 'claimed', release }).mockResolvedValue({ status: 'busy' });
+    mockWorker.runInWorker.mockImplementationOnce(async () => { recordDone(0, 1); return result({ truncatedByTimeBudget: true }) as any; }).mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('busy');
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(activeSessionGenerations.has(sessionId)).toBe(false);
   });
 
   it('issue 5: a turn with no live chain touches no chain state', async () => {
