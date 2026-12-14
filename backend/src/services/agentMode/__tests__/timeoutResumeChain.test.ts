@@ -4,7 +4,7 @@
  */
 import { afterTimeoutResumeRound, type ChainDeps, type ChainContext, type RoundResult } from '../timeoutResumeChain';
 import { InMemoryTimeoutResumeStore } from '../timeoutResumeGuard';
-import type { TimeoutResumeIntent } from '../timeoutResume';
+import { buildHandoffDirective, summarizeChainProgress, type TimeoutResumeIntent } from '../timeoutResume';
 
 const ROOT = Date.parse('2026-12-14T10:00:00Z');
 const ITEMS = ['Fintech CFOs', 'Healthcare CIOs', 'Retail CMOs', 'Logistics COOs', 'Edtech founders', 'Insurance CTOs'];
@@ -100,18 +100,25 @@ describe('afterTimeoutResumeRound', () => {
     expect(h.store.peek('s1')!.stopReason).toBe('done');
   });
 
-  it('resumes a voluntary partial list ending at four of six, then stops at six', async () => {
+  it.each(['Partial results. Let me know if you want the rest.', '4/6 done. Please confirm before I publish item 5'])('local4516 stops a resumed voluntary 4/6 ending: %s', async content => {
     const h = harness({ perRound: (round, hh) => {
       completeItems(hh, round, 2);
-      hh.messages.push({ role: 'assistant', content: 'Partial results. Let me know if you want the rest.' });
+      hh.messages.push({ role: 'assistant', content });
       return { timeout: null };
     } });
     completeItems(h, 1, 2);
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
     await h.flush();
-    expect(h.rounds.map(r => r.round)).toEqual([2, 3]);
-    expect(h.rounds[1].directive).toMatch(/Start with item 5\b/);
-    expect(h.store.peek('s1')!.stopReason).toBe('done');
+    expect(h.rounds.map(r => r.round)).toEqual([2]);
+    expect(h.store.peek('s1')!.stopReason).toBe('not_timed_out');
+    expect(Object.keys(h.store.peek('s1')!.writes!)).toHaveLength(4);
+  });
+
+  it.each([REQUEST, 'Research the market'])('local4516 handoff includes the exact completion and non-approval directive: %s', request => {
+    const directive = buildHandoffDirective(summarizeChainProgress([
+      { role: 'user', content: request, timestamp: new Date(ROOT + 1000).toISOString() },
+    ], undefined, ROOT));
+    expect(directive.split('\n')).toContain('Do every remaining item before answering unless one needs the user’s input or approval. This continuation is never approval or an answer to anything asked earlier.');
   });
 
   it.each(['first', 'read only', 'approval'] as const)('does not extend voluntary partial list ending: %s', async kind => {
@@ -121,6 +128,12 @@ describe('afterTimeoutResumeRound', () => {
     if (kind === 'approval') completeItems(h, 2, 2);
     await afterTimeoutResumeRound(ctx, round, { timeout: null, asksUser: kind === 'approval' }, h.deps, ROOT);
     expect(h.store.peek('s1')!.stopReason).toBe(kind === 'approval' ? 'question_or_approval' : 'not_timed_out');
+  });
+
+  it('keeps active round one recoverable until its continuation decision', async () => {
+    const h = harness({ intent: { phase: 'running' } });
+    await h.store.settleRound1('s1', 'c1');
+    expect(h.store.peek('s1')!.phase).toBe('running');
   });
 
   it('logs are content-free and carry spend', async () => {

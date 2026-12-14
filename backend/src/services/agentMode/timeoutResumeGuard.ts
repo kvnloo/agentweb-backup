@@ -59,6 +59,8 @@ export interface TimeoutResumeStore {
    * superseded chain is left as it is). `fence` given = only while that fence still holds.
    */
   stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<boolean>;
+  /** Clear round 1's running marker only after its generation settles; never touch a later chain/round. */
+  settleRound1(sessionId: string, chainId: string): Promise<boolean>;
   /** A supplied lease (even empty) requires an active chain; a lost condition rejects. */
   taint(sessionId: string, chainId: string, lease?: WriteLease): Promise<void>;
   /** Claim a write target, conditional on the chain being active, the ledger version unchanged and (when given) the lease. */
@@ -116,6 +118,12 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
     const i = this.live(sessionId, chainId);
     if (!i || i.status !== 'active' || (fence !== undefined && i.fence !== fence)) return false;
     i.status = 'stopped'; i.stopReason = reason; i.updatedAt = now;
+    return true;
+  }
+  async settleRound1(sessionId: string, chainId: string) {
+    const i = this.live(sessionId, chainId);
+    if (!i || i.status !== 'stopped' || i.round !== 1 || i.phase !== 'running') return false;
+    delete i.phase;
     return true;
   }
   private leased(sessionId: string, chainId: string, owner: string, fence: number) {
@@ -264,6 +272,13 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
       ExpressionAttributeValues: {
         ':c': chainId, ':active': 'active', ':stopped': 'stopped', ':reason': reason, ':now': now, ...(fence !== undefined ? { ':f': fence } : {}),
       },
+    }),
+    settleRound1: (sessionId, chainId) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'REMOVE #tr.#ph',
+      ConditionExpression: '#tr.#c = :c AND #tr.#r = :one AND #tr.#ph = :running AND #tr.#st = :stopped',
+      ExpressionAttributeNames: { ...N, '#r': 'round', '#ph': 'phase', '#st': 'status' },
+      ExpressionAttributeValues: { ':c': chainId, ':one': 1, ':running': 'running', ':stopped': 'stopped' },
     }),
     startRound: (sessionId, chainId, round, owner, fence, now) => tryUpdate({
       Key: { sessionId },

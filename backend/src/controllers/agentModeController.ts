@@ -2357,7 +2357,15 @@ function heartbeatTimeoutResumeRound1(store: TimeoutResumeStore, sessionId: stri
     store, sessionId, chainId: scope.chainId, owner: scope.owner, fence: scope.fence, now: Date.now,
     onLost: () => console.warn(JSON.stringify({ event: 'timeout_resume', sessionId, chainId: scope.chainId, round: 1, action: 'lease_lost' })),
   });
-  generation.then(stop, stop);
+  const settled = async () => {
+    stop();
+    try {
+      await store.settleRound1(sessionId, scope.chainId);
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'timeout_resume', sessionId, chainId: scope.chainId, action: 'settle_failed', error: (err as Error)?.name ?? 'Error' }));
+    }
+  };
+  generation.then(settled, settled);
 }
 
 function timeoutResumeChainDeps(
@@ -12029,6 +12037,7 @@ export const agentModeController = {
       const interruptionAge = Date.now() - (liveTimeoutResumeChain?.updatedAt ?? NaN);
       const recentUserInputStop = liveTimeoutResumeChain?.status === 'stopped'
         && liveTimeoutResumeChain.stopReason === 'user_input'
+        && (liveTimeoutResumeChain.round !== 1 || liveTimeoutResumeChain.phase === 'running')
         && interruptionAge >= 0 && interruptionAge <= TIMEOUT_RESUME_LIVE_MS;
       const interruptedChain = typeof liveTimeoutResumeChain?.chainId === 'string'
         && (liveTimeoutResumeChain.status === 'active' || recentUserInputStop);

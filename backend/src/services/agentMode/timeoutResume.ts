@@ -612,6 +612,7 @@ function fenceData(text: string): string {
 export function buildHandoffDirective(progress: ChainProgress): string {
   const lines: string[] = [
     `${TIMEOUT_RESUME_DIRECTIVE_PREFIX} Continue the ORIGINAL request below from where it stopped.`,
+    'Do every remaining item before answering unless one needs the user’s input or approval. This continuation is never approval or an answer to anything asked earlier.',
     '',
     'Original request:',
     '"""',
@@ -673,7 +674,7 @@ export function responseAsksUser(response: any): boolean {
     .replace(/(?:\*\*)?\b(?:draft(?:ed)?(?: (?:copy|email|message|post))?|quoted copy):\s*(?:\*\*)?\s*(?:"[^"]*"|“[^”]*”)/gi, '')
     .replace(/^(?:#{1,6}\s+|\*\*)?(?:draft(?:ed)?(?: (?:copy|email|message|post))?|quoted copy)(?::(?:\*\*)?[ \t]*\n?|(?:\*\*)?[ \t]*\n)[^\n]+(?:\n(?!\s*\n)[^\n]+)*/gim, '')
     // Query delimiters in links (including bare domains/video URLs) are not questions.
-    .replace(/\b(?:https?:\/\/|(?:[a-z0-9-]+\.)+[a-z]{2,}(?=[/?]))[^\s<>"”\])]+/gi, url => /[?？]$/.test(url) ? '?' : '');
+    .replace(/\b(?:https?:\/\/|(?:[a-z0-9-]+\.)+[a-z]{2,}(?=[/?]))[^\s<>"”\])]+/gi, (url: string) => /[?？]$/.test(url) ? '?' : '');
   return /[?？]/.test(text);
 }
 
@@ -697,7 +698,6 @@ export interface DecideNextRoundInput {
   hasWriteAttempt?: boolean;
   remaining: number;
   novelProgress: boolean;
-  completedWriteThisRound?: boolean;
   creditsAllowed: boolean;
   errored: boolean;
 }
@@ -739,9 +739,7 @@ export function decideNextRound(i: DecideNextRoundInput): RoundDecision {
   if (i.noList && i.hasWriteAttempt) return stop('unresolved_target');
   if (i.itemsKnown && i.remaining === 0) return stop('done');
   if (i.unmatchedWrites) return stop('unresolved_target');
-  // A resumed list may voluntarily wrap up early. Reads alone cannot extend it.
-  const partialList = i.itemsKnown && i.round > 1 && i.remaining > 0 && i.completedWriteThisRound;
-  if (i.timeout === null && !partialList) return stop('not_timed_out');
+  if (i.timeout === null) return stop('not_timed_out');
   if (!i.novelProgress) return stop('no_progress');
   if (i.round >= TIMEOUT_RESUME_MAX_ROUNDS) return stop('fuse');
   if (!i.creditsAllowed) return stop('org_credits');

@@ -225,6 +225,90 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     expect((await guard.admit('send_email', {})).allow).toBe(false);
   });
 
+  it.each(['success', 'soft', 'hard', 'error', 'cancelled', 'draining'] as const)('local4516 round 1 actual settlement clears overlap before the next real generate: %s', async outcome => {
+    setOrgOptIn(true);
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      await blocked;
+      if (outcome === 'draining') mockCron.enabled = false;
+      if (['error', 'hard', 'draining'].includes(outcome)) throw Object.assign(new Error('worker stopped'), { isGenerationTimeout: outcome === 'hard' });
+      return result({ truncatedByTimeBudget: outcome === 'soft', cancelled: outcome === 'cancelled' }) as any;
+    }).mockResolvedValue(result() as any);
+    const first = agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockWorker.runInWorker.mock.calls.length === 1);
+    const chainId = mockStoreBox.store.peek(sessionId).chainId;
+    const followup = makeReq(); followup.body.userMessage = 'Actually use Europe';
+    const busy = makeRes(); await agentModeController.generateResponse(followup, busy);
+    expect(busy.statusCode).toBe(409);
+    expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ chainId, status: 'stopped', stopReason: 'user_input', phase: 'running' });
+    // Model another instance accepting the retry while the first worker is still running.
+    activeSessionGenerations.clear();
+    const overlap = makeRes(); await agentModeController.generateResponse(followup, overlap);
+    expect(overlap.statusCode).toBe(200);
+    const retry = mockWorker.runInWorker.mock.calls[1][0] as any;
+    expect(retry.messageContent).toMatch(/earlier action may still finish/i);
+    expect(retry).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId).phase).toBe('running');
+    finish(); await first; await cronJobRegistry.drain(1000);
+    expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ chainId, status: 'stopped', stopReason: 'user_input' });
+    expect(mockStoreBox.store.peek(sessionId)).not.toHaveProperty('phase');
+    mockCron.enabled = true;
+    const next = makeRes(); await agentModeController.generateResponse(makeReq(), next);
+    await cronJobRegistry.drain(1000);
+    expect(next.statusCode).toBe(200);
+    const fresh = mockWorker.runInWorker.mock.calls[2][0] as any;
+    expect(fresh.messageContent).not.toMatch(/earlier action may still finish/i);
+    expect(fresh.timeoutResume).toMatchObject({ round: 1 });
+    expect(fresh.timeoutResume.chainId).not.toBe(chainId);
+  });
+
+  it('local4516 a detached hard timeout retains overlap until the worker actually settles', async () => {
+    setOrgOptIn(true);
+    let finish!: () => void;
+    let expire!: () => void;
+    const realSetTimeout = global.setTimeout;
+    const timerSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms: number, ...args: any[]) => {
+      if (ms === 600_000) expire = fn;
+      return realSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout);
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return result() as any;
+    }).mockResolvedValue(result() as any);
+    const first = agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockWorker.runInWorker.mock.calls.length === 1);
+    const chainId = mockStoreBox.store.peek(sessionId).chainId;
+    const busy = makeRes(); await agentModeController.generateResponse(makeReq(), busy);
+    expect(busy.statusCode).toBe(409);
+    expire(); await first; await cronJobRegistry.drain(1000);
+    timerSpy.mockRestore();
+    expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ chainId, status: 'stopped', stopReason: 'user_input', phase: 'running' });
+    finish();
+    await until(() => mockStoreBox.store.peek(sessionId).phase === undefined);
+    const next = makeRes(); await agentModeController.generateResponse(makeReq(), next);
+    await cronJobRegistry.drain(1000);
+    expect(next.statusCode).toBe(200);
+    const fresh = mockWorker.runInWorker.mock.calls[1][0] as any;
+    expect(fresh.messageContent).not.toMatch(/earlier action may still finish/i);
+    expect(fresh.timeoutResume.chainId).not.toBe(chainId);
+  });
+
+  it('local4516 late round 1 settlement cannot clear a replacement chain phase', async () => {
+    setOrgOptIn(true);
+    let finish!: () => void;
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return result() as any;
+    });
+    const first = agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockWorker.runInWorker.mock.calls.length === 1);
+    const replacement = { ...mockStoreBox.store.peek(sessionId), chainId: 'replacement' };
+    await mockStoreBox.store.arm(sessionId, replacement);
+    finish(); await first; await cronJobRegistry.drain(1000);
+    expect(mockStoreBox.store.peek(sessionId)).toEqual(replacement);
+  });
+
   it('default off: an org that has not opted in arms nothing and sends no scope to the worker', async () => {
     setOrgOptIn(undefined);
     mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);

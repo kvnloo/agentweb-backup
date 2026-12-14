@@ -147,7 +147,6 @@ async function evaluateTimeoutResumeRound(
     hasWriteAttempt: progress.hasWriteAttempt,
     remaining: progress.remaining.length,
     // List mode retains its two-read-round cap. No-list mode requires novel read data every round.
-    completedWriteThisRound: progress.doneWritesInRound(round) > 0,
     novelProgress: progress.items === null
       ? progress.novelReadsSince(roundStartMs) > 0
       : progress.doneWritesInRound(round) > 0
