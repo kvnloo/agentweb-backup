@@ -90,6 +90,9 @@ describe('zoma_status and a failed browser connect', () => {
     expect(r.summary).toMatch(/^The user's browser connect did not finish/);
     expect(r.summary).toContain('The last X Ads connect did not finish. The page told the user: "No X Ads account. This X login (@someone) cannot manage any X Ads account.');
     expect(r.summary).not.toContain('No change yet');
+    // A retry link is offered only if the checklist shows one: a declined reconnect leaves a working connection.
+    expect(r.summary).toContain('shows a link for that platform, give them that link');
+    expect(r.summary).toContain('that connection still works');
     expect(r.connect_failure).toMatchObject({ platform: 'x_ads', title: 'No X Ads account' });
     expect(r.setup_state).not.toBe(since);
   });
