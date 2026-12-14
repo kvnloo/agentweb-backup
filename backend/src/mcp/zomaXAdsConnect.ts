@@ -20,6 +20,7 @@ import type { CreateAccountInput, PlatformType } from '../services/connectedAcco
 import { xAccessToken, xAdsListAll, xAuthorizeUrl, xRequestToken, type XFetch } from '../services/xAdsClient';
 import type { XAdsCredentials } from '../utils/secretsManager';
 import { xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 
 export const X_ADS_START_PATH = '/api/oauth/x-ads/start';
 export const X_ADS_CALLBACK_PATH = '/api/oauth/x-ads/callback';
@@ -134,7 +135,7 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
       },
     });
   }
-  return page(200, 'X Ads connected', `Thank you. Your X Ads ${usable.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${usable.map((a) => a.name ?? a.id).join(', ')}.\n\n${BACK}`);
+  return page(200, 'X Ads connected', `Thank you. Your X Ads ${usable.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${usable.map((a) => a.name ?? a.id).join(', ')}.\n\n${ZOMA_AGENT_CONTINUES}`);
 }
 
 export function defaultZomaXAdsConnectDeps(): ZomaXAdsConnectDeps {

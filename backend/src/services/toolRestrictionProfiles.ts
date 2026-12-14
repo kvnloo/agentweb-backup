@@ -45,10 +45,21 @@ export const SHARE_VISITOR_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'resume_smartlead_push',
   'cancel_smartlead_push',
   'release_leads_from_smartlead',
+  // Lemlist: the owner's own Lemlist account (a visitor runs as the owner); adding contacts and changing a campaign are approval-card gated too.
+  'list_lemlist_campaigns',
+  'get_lemlist_campaign_sequence',
+  'list_lemlist_senders',
+  'get_lemlist_campaign_stats',
+  'get_lemlist_campaign_reply_settings',
+  'update_lemlist_campaign_reply_settings',
+  'preview_lemlist_push',
+  'start_lemlist_push',
   // A Luma key can be shared with the whole org (ENG-2737). A share-link visitor runs as the link's owner, so these would reach
   // every org-shared key, guests' registration answers and phone numbers included.
   'luma_list_events',
   'luma_get_guests',
+  // ENG-2491: the StackAdapt token is org-shared, so a visitor running as the owner would read the org's ad account.
+  'call_stackadapt_reporting_api',
   'save_org_memory',
   'delete_org_memory',
   'save_memory',

@@ -35,7 +35,7 @@ import {
   type ZomaLinkCodec,
   type ZomaStateClaims,
 } from './zomaSetupLinks';
-import { ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
 import { logZomaSetup } from './zomaSetupLog';
 import { linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import type { LinkedInAdsAccountChoice, LinkedInAdsConnectResult, LinkedInAdsFinalizeResult } from '../services/linkedInAdsOAuthFinalize';
@@ -158,7 +158,7 @@ const connectedPage = (savedCount: number, keptCount = 0, replacedCount = 0): Pa
   if (keptCount > 0) {
     parts.push(`${keptCount} ${plural(keptCount, 'account was', 'accounts were')} already connected with wider access that still works, so ${plural(keptCount, 'it was', 'they were')} left exactly as ${plural(keptCount, 'it was', 'they were')}.`);
   }
-  return { kind: 'page', status: 200, title: 'LinkedIn Ads connected', message: `Thank you. ${parts.join(' ')} ${NOTHING_CHANGED}\n\n${ZOMA_BACK_TO_AGENT}`, done: true };
+  return { kind: 'page', status: 200, title: 'LinkedIn Ads connected', message: `Thank you. ${parts.join(' ')} ${NOTHING_CHANGED}\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
 };
 
 /**

@@ -276,7 +276,7 @@ describe('ENG-2747 Databricks tools/list view', () => {
     const names = view.map((t) => t.name);
     const known = all.map((t) => t.name);
     // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
-    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(33); // 32 + meta_catalog_delete
     for (const name of ZOMA_UNAVAILABLE_TOOLS) {
       expect(known).toContain(name); // a renamed tool must not silently come back
       expect(names).not.toContain(name);

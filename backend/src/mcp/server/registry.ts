@@ -84,6 +84,12 @@ export interface McpToolHandler {
    * third-party account (Smartlead), where the customer decides which agent may do so by minting a scoped key.
    */
   apiKeyOnly?: boolean;
+  /**
+   * ENG-3250: an opt-in scope that is an extra, narrower way in. The tool stays callable exactly as without it (`tools:execute`, OAuth,
+   * in process); an `aw_` key that holds this scope (or, for a list, any one of them) but not `tools:execute` may call it too. Unlike
+   * `requiredScope`, it takes nothing away.
+   */
+  narrowScope?: string | readonly string[];
 }
 
 export { isAnonymousUserId } from '../anonymousToolAccess';

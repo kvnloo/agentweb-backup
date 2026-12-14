@@ -165,6 +165,16 @@ describe('content:publish (ENG-2840, publishing directly over MCP)', () => {
   it('keeps it out of the default list for every other key and caller', () => {
     for (const scopes of [undefined, ['tools:read', 'tools:execute'], ['tools:read', 'tools:execute', 'gtm:email', 'memory:org', 'email:read']]) {
       expect(names(scopes)).not.toContain('publish_landing_page_changes');
+      expect(names(scopes)).not.toContain('update_landing_page_files');
+    }
+  });
+
+  it('lists what it takes to change a landing page, only for a key that can call it', () => {
+    const tools = ['publish_landing_page_changes', 'list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files'];
+    for (const name of tools) {
+      expect(names(PUBLISHER)).toContain(name);
+      expect(names(['tools:read', 'content:publish'])).not.toContain(name);
+      expect(names(['content:publish'])).not.toContain(name);
     }
   });
 });

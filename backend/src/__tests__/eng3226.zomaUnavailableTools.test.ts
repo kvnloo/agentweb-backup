@@ -47,6 +47,8 @@ function makeDeps(redirectUris: string[] = ['https://claude.ai/api/mcp/auth_call
     runZomaTool: jest.fn().mockResolvedValue({ ok: true }),
     // Claude's redirect: not a Databricks caller, so only the new gate can refuse.
     getOAuthClientRedirectUris: jest.fn().mockResolvedValue(redirectUris),
+    // A customer: catalogs are not on for this caller (zomaCatalogAccess.ts), and no user read is made.
+    metaCatalogsEnabledFor: jest.fn().mockResolvedValue(false),
   };
   return { deps: raw as unknown as MetaToolkitGatewayDeps, raw };
 }
@@ -60,8 +62,8 @@ describe('ENG-3226 tools no customer can use are listed to no client', () => {
     for (const k of Object.keys(PLATFORM_FLAGS)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   });
 
-  it('pins the 32 names, each a real Meta toolkit tool, so a rename cannot bring one back', () => {
-    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+  it('pins the 33 names (32 + meta_catalog_delete), each a real Meta toolkit tool, so a rename cannot bring one back', () => {
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(33);
     const known = getMetaToolkitManifest(undefined, { measurementReports: true }).map((t: any) => t.name);
     for (const name of ZOMA_UNAVAILABLE_TOOLS) expect(known).toContain(name);
   });

@@ -107,6 +107,7 @@ export interface SendEmailParams {
   replyToMessageId?: string; // provider-native message handle (NOT an RFC Message-ID)
   isHtml?: boolean;          // true = text/html body, false (default) = text/plain
   headers?: Record<string, string>; // ENG-2367: extra headers; Gmail honours, Outlook (Graph) ignores non-x- headers
+  signal?: AbortSignal;              // ENG-3236: aborts the provider HTTP request (sendAsSender's per-send timeout)
 }
 
 export interface SentEmailResult {

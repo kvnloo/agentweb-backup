@@ -28,7 +28,7 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { ZOMA_GOOGLE_NEW_ACCOUNT_STEPS } from './zomaAdsExperience';
-import { ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
 import { logZomaSetup } from './zomaSetupLog';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { GoogleAdsInsufficientScopesError, googleAdsErrorCodes } from '../services/googleAdsOAuthErrors';
@@ -136,7 +136,7 @@ const connectedPage = (count: number): PageStep => ({
   kind: 'page',
   status: 200,
   title: 'Google Ads connected',
-  message: `Thank you. Your Google Ads ${count === 1 ? 'account is' : 'accounts are'} connected to Zoma. ${NOTHING_CHANGED}\n\n${ZOMA_BACK_TO_AGENT}`,
+  message: `Thank you. Your Google Ads ${count === 1 ? 'account is' : 'accounts are'} connected to Zoma. ${NOTHING_CHANGED}\n\n${ZOMA_AGENT_CONTINUES}`,
   done: true,
 });
 

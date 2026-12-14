@@ -100,6 +100,50 @@ describe('syncMetaAdsCapability (ENG-1158)', () => {
     mockClassifyAdsRefusalTier.mockResolvedValue('unknown');
   });
 
+  describe('ENG-3247 — stale connect-time permissions-check error', () => {
+    const failedConnect = () =>
+      metaAccount({ granted_scopes: ['ads_read', 'ads_management'], meta_oauth_health_error: 'Meta /me/permissions timed out' });
+
+    it('a healthy sweep clears meta_oauth_health_error and the account reads ads-capable', async () => {
+      const account = failedConnect();
+      expect(describeMetaAdsCapability(account).ads_capable).toBe(false);
+      mockProbeAdsAccountAccess.mockResolvedValue('accessible');
+      const configSnapshot = { ...account.config };
+
+      const result = await syncMetaAdsCapability(account, 'user1');
+
+      expect(result.outcome).toBe('recovered');
+      const { unset } = resolveMutation(mockUpdateAccountConfig.mock.calls[0], configSnapshot);
+      expect(unset).toContain('meta_oauth_health_error');
+      expect(account.config.meta_oauth_health_error).toBeUndefined();
+      expect(describeMetaAdsCapability(account).ads_capable).not.toBe(false);
+    });
+
+    it('does not clear a health error recorded by a newer reconnect (different token)', async () => {
+      const account = failedConnect();
+      mockProbeAdsAccountAccess.mockResolvedValue('accessible');
+      const fresh = { ...account.config, access_token: 'EAA-newer-token' };
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      const { unset } = resolveMutation(mockUpdateAccountConfig.mock.calls[0], fresh);
+      expect(unset).not.toContain('meta_oauth_health_error');
+    });
+
+    it.each(['unknown', 'denied'])('keeps the error when the sweep probe is %s', async (answer) => {
+      const account = failedConnect();
+      mockProbeAdsAccountAccess.mockResolvedValue(answer);
+
+      await syncMetaAdsCapability(account, 'user1');
+
+      for (const call of mockUpdateAccountConfig.mock.calls) {
+        const { unset } = resolveMutation(call, { ...account.config, meta_oauth_health_error: 'x' });
+        expect(unset || []).not.toContain('meta_oauth_health_error');
+      }
+      expect(describeMetaAdsCapability(account).ads_capable).toBe(false);
+    });
+  });
+
   describe('recovery — the owner re-granted the permission outside our OAuth flow', () => {
     it('retracts the revocation when the ad account actually serves a read', async () => {
       mockProbeAdsAccountAccess.mockResolvedValue('accessible');

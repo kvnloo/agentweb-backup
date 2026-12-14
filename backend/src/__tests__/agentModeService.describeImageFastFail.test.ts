@@ -103,4 +103,33 @@ describe('describeImage — fast-fail on an undecodable upload (ENG-370)', () =>
     const imgBlock = (messages[1].content as any[]).find((c: any) => c.type === 'image_url');
     expect(imgBlock.image_url.url).toMatch(/^data:image\/png;base64,/);
   });
+
+  it.each(['text/html', 'application/json', 'application/pdf'])(
+    'tells the agent a %s URL is not an image instead of asking for a re-upload (ENG-3255)',
+    async (ct) => {
+      mockAxiosGet.mockResolvedValue({ status: 200, data: Buffer.from('<!doctype html><html></html>'), headers: { 'content-type': `${ct}; charset=utf-8` } });
+      const consoleWarn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const callLLMSpy = jest.spyOn(service, 'callLLM');
+      const result = await service.describeImage('anthropic.claude-opus-4-8', 'https://example.com/some-page');
+      expect(result.success).toBe(false);
+      expect(result.retryable).toBe(false);
+      expect(result.error).toBe('URL is not an image');
+      expect(result.message).toContain(ct);
+      expect(result.message).toMatch(/direct link to the image file/i);
+      expect(result.message).not.toMatch(/re-upload/i);
+      expect(callLLMSpy).not.toHaveBeenCalled();
+      consoleWarn.mockRestore();
+    },
+  );
+
+  it('keeps re-upload guidance for undecodable image/* bytes (ENG-3255 negative)', async () => {
+    mockAxiosGet.mockResolvedValue({ status: 200, data: Buffer.from('not really an svg'), headers: { 'content-type': 'image/svg+xml' } });
+    const consoleWarn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const result = await service.describeImage('anthropic.claude-opus-4-8', 'https://example.com/logo.svg');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Image could not be decoded');
+    expect(result.message).toMatch(/re-upload/i);
+    consoleWarn.mockRestore();
+  });
 });

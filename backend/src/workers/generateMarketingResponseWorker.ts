@@ -4,6 +4,7 @@
  */
 
 import { agentModeService } from '../services/agentModeService';
+import { startLemlistSettingsRefresh } from '../services/lemlistSettings';
 import { installWorkerShutdownGuards } from './workerShutdownGuards';
 import { installSandboxMetaInterceptorAtBoot } from '../services/sandbox/bootstrap';
 import { shouldBootstrapBackgroundJobs } from '../utils/instanceState';
@@ -51,6 +52,9 @@ async function ensureInitialized() {
   // Start initialization
   console.log('[Worker-DEBUG] Starting AgentModeService initialization...');
   initializationPromise = (async () => {
+    // Lemlist's switches may come from Secrets Manager (see lemlistSettings.ts); the server's copy is not shared with this process. Never throws.
+    await startLemlistSettingsRefresh();
+
     // ENG-1912: this worker is a SEPARATE forked process (child_process.fork in
     // generateMarketingResponseWorkerService.ts) with its own V8 isolate and its own
     // globalThis — server.ts's installSandboxMetaInterceptorAtBoot() call in the main

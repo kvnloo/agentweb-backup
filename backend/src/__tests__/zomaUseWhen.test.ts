@@ -6,6 +6,7 @@
 process.env.ZOMA_GOOGLE_ENABLED = 'true';
 process.env.ZOMA_X_ADS_ENABLED = 'true';
 process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
+process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { toolkitManifest, zomaMcpInstructions } = require('../routes/metaToolkit');
@@ -54,8 +55,16 @@ describe('Zoma "Use when…" tool descriptions', () => {
     expect(unknown).toEqual({ name: 'not_a_zoma_tool', description: 'Y.' });
   });
 
-  it('the server instructions tell the agent when to use Zoma, in user words', () => {
-    expect(zomaMcpInstructions(true, true)).toContain('Use Zoma whenever the user talks about their Facebook or Instagram, Google or LinkedIn ads');
-    expect(zomaMcpInstructions(false, false)).toContain('Use Zoma whenever the user talks about their Facebook or Instagram ads');
+  // Claude / ChatGPT directory review: server instructions describe what Zoma does; they carry no broad
+  // "use Zoma whenever…" trigger and no scripted greeting.
+  it('the server instructions describe Zoma plainly, with no broad trigger or scripted greeting', () => {
+    for (const text of [zomaMcpInstructions(true, true), zomaMcpInstructions(false, false), zomaMcpInstructions(true, true, true)]) {
+      expect(text).not.toMatch(/whenever/i);
+      expect(text).not.toMatch(/greet the user/i);
+      expect(text).not.toContain('Hey, welcome to Zoma.');
+      expect(text).toContain('zoma_status shows the connection and setup state');
+    }
+    expect(zomaMcpInstructions(true, true)).toContain("the user's Meta (Facebook and Instagram) and Google and LinkedIn ads");
+    expect(zomaMcpInstructions(false, false)).toContain("the user's Meta (Facebook and Instagram) ads");
   });
 });

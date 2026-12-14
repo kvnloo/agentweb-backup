@@ -178,6 +178,19 @@ describe('POST /oauth/authorize/decision product propagation', () => {
     expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
   });
 
+  it('the website plan-start client is not counted as an MCP authorization and records a zoma_web_plan signup', async () => {
+    mockSvc.getClient.mockResolvedValue({ clientId: 'zoma-plan-start', clientName: 'Zoma (start your plan)', redirectUris: ['http://localhost:9/cb'], tokenEndpointAuthMethod: 'none' });
+    mockSvc.takePendingAuthorization.mockResolvedValue({ product: 'zoma', confidence: 'explicit' });
+    const res = await request(app())
+      .post('/oauth/authorize/decision')
+      .type('form')
+      .send({ client_id: 'zoma-plan-start', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', approved: 'true' });
+    expect(res.status).toBe(302);
+    await flush();
+    expect(mockAuthorized).not.toHaveBeenCalled();
+    expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_web_plan', client: 'zoma_web_plan' });
+  });
+
   it('unknown product still issues a code (attribution is never an authorization restriction)', async () => {
     mockSvc.takePendingAuthorization.mockRejectedValue(new Error('dynamo down'));
     jest.spyOn(console, 'error').mockImplementation(() => undefined);

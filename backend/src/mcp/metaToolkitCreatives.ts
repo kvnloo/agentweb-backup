@@ -46,6 +46,7 @@ import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const CREATIVE_ASSET_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE', 'BULK_CREATE'] as const;
 /** ENG-2915: most creatives one BULK_CREATE call may build. */
@@ -96,6 +97,34 @@ export interface MetaToolkitCreativeDeps {
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   videoWaitMs: number;
+  /** ENG-3290: shadow risk telemetry for AD_CREATIVE CREATE; never changes the outcome. */
+  shadowClassify?: (change: CampaignChange, c: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/** ENG-3290: the creative a CREATE is about to send, as a CampaignChange for the risk policy. */
+export function metaCreativeCreateToCampaignChange(userId: string, accountId: string, params: any): CampaignChange {
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${String(accountId).replace(/^act_/, '')}:creative:new`,
+    kind: 'creative_copy_edit', field: 'creative',
+    value: { name: params?.name ?? null }, reversible: true,
+  };
+}
+
+function defaultMetaCreativeShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
+
+function shadowClassifyCreative(userId: string, accountId: string, params: any, deps: MetaToolkitCreativeDeps): void {
+  try {
+    const change = metaCreativeCreateToCampaignChange(userId, accountId, params);
+    const pending = (deps.shadowClassify ?? defaultMetaCreativeShadowClassify)(change, classifyCampaignChange(change, null));
+    if (pending) pending.catch(() => undefined);
+  } catch {
+    /* telemetry must never break a create */
+  }
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -611,6 +640,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     return { success: false, status: 'FAILED', message: `Not created, nothing was sent to Meta: ${String(preview?.error || preview?.message || 'the creative could not be prepared.')}` };
   }
+  shadowClassifyCreative(userId, accountId, params, deps);
   // ENG-2931: a transport throw, or an accepted request with no id, may still have created the
   // creative at Meta: UNCONFIRMED (check before retrying), never success and never "not created".
   let dispatched: { result: any; createdId?: string | null };
