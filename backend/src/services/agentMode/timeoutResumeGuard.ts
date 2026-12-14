@@ -13,9 +13,9 @@
  *    claimed (optimistic version) before dispatch and settled after;
  *  - write with no resolvable target: in the initial turn it runs (today's behaviour) but taints the
  *    chain so it is never resumed; in a resume round it is refused with stop-and-ask;
- *  - read: in a resume round, a read already answered earlier in the chain is refused (its data is
- *    carried in the handoff); within a round reads are never refused.
- * Any store failure fails toward "do not resume": taint, and in a resume round refuse with ask.
+ *  - read: never refused (a continuation may re-read to verify, e.g. poll a job it started);
+ *  - only writes settled in EARLIER rounds are enforced (see the per-tool table in timeoutResume.ts).
+ * Any store or taint failure fails closed: the write is refused with stop-and-ask.
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { classifyToolErrorClass } from '../../utils/toolErrorClassifier';
@@ -24,7 +24,6 @@ import {
   extractResultId,
   findWriteConflict,
   ledgerIsFull,
-  readCallKey,
   resolveWriteTarget,
   summarizeChainProgress,
   type TimeoutResumeIntent,
@@ -290,78 +289,84 @@ export function createTimeoutResumeGuard(input: {
   const resumeRound = scope.round > 1;
   const log = input.log ?? ((line: string) => console.log(line));
   let tainted = false;
-  const priorReads = resumeRound
-    ? summarizeChainProgress(input.history, undefined, scope.chainStartMs).readKeysBefore(scope.roundStartMs ?? Number.POSITIVE_INFINITY)
-    : new Set<string>();
+  let claimSeq = 0;
+  // The request's enumerated items: a create must name exactly one of them.
+  const items = summarizeChainProgress(input.history, undefined, scope.chainStartMs).items;
 
-  const markTainted = async (reason: string, tool: string) => {
-    if (!tainted) {
+  /** True only once the chain is durably marked as not resumable. */
+  const markTainted = async (reason: string, tool: string): Promise<boolean> => {
+    if (!tainted) log(JSON.stringify({ event: 'timeout_resume_guard', sessionId, chainId: scope.chainId, round: scope.round, action: 'taint', reason, tool }));
+    try {
+      await store.taint(sessionId, scope.chainId);
       tainted = true;
-      log(JSON.stringify({ event: 'timeout_resume_guard', sessionId, chainId: scope.chainId, round: scope.round, action: 'taint', reason, tool }));
+      return true;
+    } catch {
+      return false;
     }
-    await store.taint(sessionId, scope.chainId).catch(() => undefined);
   };
-  /** Cannot establish the target safely: the initial turn proceeds as today, a resume round stops and asks. */
+  const refuse = (tool: string, why: string): GuardAdmission =>
+    ({ allow: false, deniedBy: 'timeout_resume_unresolved_target', message: ASK_MESSAGE(tool, why) });
+  /**
+   * Cannot establish the target safely: the initial turn proceeds as today once the chain is tainted
+   * (so it never resumes); a resume round stops and asks. If the taint itself fails, refuse (fail closed).
+   */
   const unknown = async (tool: string, reason: string, why: string): Promise<GuardAdmission> => {
+    const taintedNow = await markTainted(reason, tool);
+    return resumeRound || !taintedNow ? refuse(tool, why) : { allow: true };
+  };
+  /** The ledger could not be read or written: never run a write we cannot account for. */
+  const storeFailed = async (tool: string, reason: string, why: string): Promise<GuardAdmission> => {
     await markTainted(reason, tool);
-    return resumeRound
-      ? { allow: false, deniedBy: 'timeout_resume_unresolved_target', message: ASK_MESSAGE(tool, why) }
-      : { allow: true };
+    return refuse(tool, why);
   };
 
   return {
     async admit(tool, args) {
-      const target = resolveWriteTarget(tool, args);
+      const target = resolveWriteTarget(tool, args, items);
       if (target.kind === 'exempt') return { allow: true };
-      if (target.kind === 'read') {
-        if (resumeRound && priorReads.has(readCallKey(tool, args))) {
-          return {
-            allow: false,
-            deniedBy: 'timeout_resume_repeat_read',
-            message: `Tool "${tool}" was not run: this exact read was already retrieved earlier in this request. Use the retrieved data carried in the continuation context instead of reading it again.`,
-          };
-        }
-        return { allow: true, ticket: { kind: 'read' } };
-      }
+      // Reads are never refused: a continuation may legitimately re-read to verify a change.
+      if (target.kind === 'read') return { allow: true, ticket: { kind: 'read' } };
       if (target.kind === 'unresolved') {
-        return unknown(tool, 'unresolved_target', 'its target (what it would create, change or send to) could not be identified, so it cannot be checked against work already done in this request.');
+        return unknown(tool, `unresolved_target:${target.reason}`, target.reason === 'ambiguous'
+          ? 'it could not be matched to exactly one item of the request, so it cannot be checked against work already done.'
+          : 'its target (what it would create, change or send to) could not be identified, so it cannot be checked against work already done in this request.');
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         let intent: TimeoutResumeIntent | undefined;
         try {
           intent = (await store.read(sessionId)).intent;
         } catch {
-          return unknown(tool, 'store_read_failed', 'the record of work already done in this request could not be read.');
+          return storeFailed(tool, 'store_read_failed', 'the record of work already done in this request could not be read.');
         }
         if (!intent || intent.chainId !== scope.chainId || intent.status !== 'active') {
           return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
         }
-        const conflict = findWriteConflict(target, intent.writes);
+        // Only earlier rounds are enforced: this round's own writes are not repeats of finished work.
+        const conflict = findWriteConflict(target, intent.writes, { beforeRound: scope.round, items });
         if (conflict?.entry.s === 'd') {
           return {
             allow: false,
             deniedBy: 'timeout_resume_repeat_target',
-            message: `Tool "${tool}" was not run: this target was already completed earlier in this request${conflict.entry.id ? ` (id ${conflict.entry.id})` : ''}. Do not repeat it; continue with the next remaining item.`,
+            message: `Tool "${tool}" was not run: this target was already completed earlier in this request${conflict.entry.id ? ` (id ${conflict.entry.id})` : ''}. Do not repeat it; continue with the next remaining item, or stop and ask the user if they really want it done again.`,
           };
         }
         if (conflict) {
           await markTainted('unresolved_outcome', tool);
-          return {
-            allow: false,
-            deniedBy: 'timeout_resume_unresolved_target',
-            message: ASK_MESSAGE(tool, 'an earlier attempt at this same target is still in progress or its outcome is unknown, so running it again could duplicate it.'),
-          };
+          return refuse(tool, 'an earlier attempt at this same target is still in progress or its outcome is unknown, so running it again could duplicate it.');
         }
         if (ledgerIsFull(intent.writes)) return unknown(tool, 'ledger_full', 'this request has too many writes to track safely.');
+        // Each claim gets its own ledger slot, so a round may write one target more than once.
+        const key = `${target.key}.${scope.round}.${claimSeq++}`;
+        const entry: WriteEntry = { s: 'p', t: tool, k: target.kind, e: target.entities, r: scope.round, f: target.family, ...(target.item !== undefined ? { i: target.item } : {}) };
         let claimed: ClaimWriteResult;
         try {
-          claimed = await store.claimWrite(sessionId, scope.chainId, target.key, { s: 'p', t: tool, k: target.kind, e: target.entities, r: scope.round }, intent.v);
+          claimed = await store.claimWrite(sessionId, scope.chainId, key, entry, intent.v);
         } catch {
-          return unknown(tool, 'store_write_failed', 'the record of work already done in this request could not be updated.');
+          return storeFailed(tool, 'store_write_failed', 'the record of work already done in this request could not be updated.');
         }
-        if (claimed === 'claimed') return { allow: true, ticket: { kind: 'write', key: target.key } };
+        if (claimed === 'claimed') return { allow: true, ticket: { kind: 'write', key } };
         if (claimed === 'gone') return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
-        // 'conflict': another write moved the ledger; re-read and re-check (it may be this very target).
+        // 'conflict': another write moved the ledger; re-read and re-check.
       }
       return unknown(tool, 'claim_contended', 'the record of work already done in this request kept changing.');
     },

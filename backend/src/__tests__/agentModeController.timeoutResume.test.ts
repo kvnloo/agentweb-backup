@@ -137,6 +137,7 @@ function setOrgOptIn(enabled: boolean | undefined) {
 describe('ENG-3394: portal /generate timeout resume', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId; // M1: the cheap default-off gate
     activeSessionGenerations.clear();
     mockStoreBox.store = new InMemoryTimeoutResumeStore();
     messages = [];
@@ -199,6 +200,38 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
     expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
     expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('not_timed_out');
+  });
+
+  // #4516 review regressions
+  it('M1: without the default-off allowlist, nothing is read and nothing is armed (org opted in)', async () => {
+    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    expect(userDb.getUserById).not.toHaveBeenCalledWith(ownerId, expect.anything());
+    expect(orgDb.getOrgById).not.toHaveBeenCalled();
+    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it('M2: an MCP self-call never arms a chain', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+    const req = makeReq() as any;
+    req.isSelfCall = true;
+    await agentModeController.generateResponse(req, makeRes());
+    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it('B2: a request with no enumerable items never arms a chain', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+    const req = makeReq() as any;
+    req.body.userMessage = 'Research our competitors and write a summary';
+    await agentModeController.generateResponse(req, makeRes());
+    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
   });
 
   it('Stop ends a live chain', async () => {

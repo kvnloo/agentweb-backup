@@ -104,7 +104,10 @@ export async function afterTimeoutResumeRound(
       tainted: intent?.tainted === true,
       itemsKnown: progress.items !== null,
       remaining: progress.remaining.length,
-      novelProgress: progress.completedInRound(round) > 0 || progress.novelReadsSince(roundStartMs) > 0,
+      // New reads count only while a write landed in the last two rounds: two rounds in a row without
+      // a new done write is no progress, however much was read.
+      novelProgress: progress.doneWritesInRound(round) > 0
+        || (progress.novelReadsSince(roundStartMs) > 0 && round - progress.lastDoneWriteRound < 2),
       creditsAllowed,
       errored: result.errored === true,
     });

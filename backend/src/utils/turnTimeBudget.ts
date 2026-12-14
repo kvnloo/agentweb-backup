@@ -101,6 +101,8 @@ export function evaluateTurnTimeBudget(input: TurnTimeBudgetInput): TurnTimeBudg
 export function buildTurnTimeBudgetNudge(
   state: TurnTimeBudgetState,
   kind: 'wrap_up' | 'final_synthesis',
+  /** autoContinue: the turn belongs to a timeout-resume chain, which picks the rest up itself. */
+  opts: { autoContinue?: boolean } = {},
 ): string {
   const remainingSeconds = Math.max(0, Math.round(state.remainingMs / 1000));
   if (kind === 'wrap_up') {
@@ -125,7 +127,9 @@ export function buildTurnTimeBudgetNudge(
     `figures and parts you did not get to. Never assert an item from the unverified section as fact. ` +
     `Lead with a short "Partial results" note stating which parts are done and which are missing, ` +
     `then give the actual content you have (lists, findings, links) under the right section, and ` +
-    `finish by telling the user they can reply "continue" to pick up the rest. Never reply with only ` +
+    (opts.autoContinue
+      ? `finish by saying the remaining parts continue automatically — do NOT ask the user to reply "continue". Never reply with only `
+      : `finish by telling the user they can reply "continue" to pick up the rest. Never reply with only `) +
     `an apology or a request to try again — a labeled partial answer is far more useful than none.`
   );
 }
@@ -138,3 +142,8 @@ export function buildTurnTimeBudgetNudge(
 export const TURN_TIME_BUDGET_FALLBACK_CONTENT =
   "I hit the time limit for this request before I could finish everything. The research I completed " +
   'so far is in the steps above — reply "continue" and I\'ll pick up from there instead of starting over.';
+
+/** The fallback inside a timeout-resume chain, which continues by itself: no "reply continue". */
+export const TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE =
+  'I hit the time limit for this part of the request. The work completed so far is in the steps above, ' +
+  'and the remaining items continue automatically from there.';

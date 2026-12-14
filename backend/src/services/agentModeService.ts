@@ -68,6 +68,7 @@ import {
   evaluateTurnTimeBudget,
   buildTurnTimeBudgetNudge,
   TURN_TIME_BUDGET_FALLBACK_CONTENT,
+  TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE,
 } from '../utils/turnTimeBudget';
 import { isBookkeepingTool, reconcileFalseFailureReport } from '../utils/falseFailureReport';
 import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
@@ -3819,6 +3820,9 @@ export class AgentModeService {
           history: sessionHistory as any[],
         })
         : undefined;
+      // ENG-3394: inside a chain the rest continues by itself, so the time-limit wording never asks for "continue".
+      const timeoutResumeAutoContinues = timeoutResumeWriteGuard !== undefined;
+      const timeBudgetFallbackContent = timeoutResumeAutoContinues ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
 
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
@@ -4075,7 +4079,7 @@ export class AgentModeService {
             );
             (messages as any[]).push({
               role: 'system',
-              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis'),
+              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: timeoutResumeAutoContinues }),
             });
           } else if (timeBudget.phase === 'wrap_up' && !timeBudgetWrapUpWarned) {
             timeBudgetWrapUpWarned = true;
@@ -4401,6 +4405,7 @@ export class AgentModeService {
                   longestLlmCallMs: Math.max(longestLlmCallMsThisRun, longestToolDispatchMsThisRun),
                 }),
                 'final_synthesis',
+                { autoContinue: timeoutResumeAutoContinues },
               ),
             });
             continue;
@@ -4434,7 +4439,7 @@ export class AgentModeService {
         if (synthesisRetryUnaffordable) {
           // ENG-2778 (CodeRabbit): a failed step-budget synthesis has no time-budget cause;
           // clear stale narration so the post-loop step-limit fallback applies instead.
-          content = stepBudgetSynthesis ? '' : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+          content = stepBudgetSynthesis ? '' : timeBudgetFallbackContent;
           break;
         }
         const llmDurationMs = Date.now() - llmStart;
@@ -4676,7 +4681,7 @@ export class AgentModeService {
           ) {
             plainSynthesisTried = true;
             const plainStart = Date.now();
-            const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            const plainMessages = toPlainSynthesisMessages(trimmedMessages, { autoContinue: timeoutResumeAutoContinues });
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
@@ -5562,7 +5567,7 @@ export class AgentModeService {
       // normally writes the partial deliverable itself; if it came back empty, say the
       // time limit was hit rather than returning nothing at all.
       if (truncatedByTimeBudget && !content) {
-        content = TURN_TIME_BUDGET_FALLBACK_CONTENT;
+        content = timeBudgetFallbackContent;
       }
 
       // Finalize guard (ENG-143/135/124): claimed-vs-executed truthfulness check at

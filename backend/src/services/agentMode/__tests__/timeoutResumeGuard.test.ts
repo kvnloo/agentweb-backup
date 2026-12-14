@@ -69,7 +69,7 @@ function armedAfterTwo(): TimeoutResumeIntent {
 }
 
 describe('timeout-resume guard at the dispatch boundary', () => {
-  it('handoff after two of six: no replay of items 1–2 (even paraphrased), no repeated read, first actual dispatch is item three', async () => {
+  it('handoff after two of six: no replay of items 1–2 (even paraphrased); reads may run again (M4); the first write is item three', async () => {
     const store = new InMemoryTimeoutResumeStore({ s1: armedAfterTwo() });
     const guard = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 2, chainStartMs: ROOT }, history: HISTORY });
     const executed: any[] = [];
@@ -81,12 +81,11 @@ describe('timeout-resume guard at the dispatch boundary', () => {
       call('x3', 'get_lead_lists', { limit: 50 }),
       call('x4', 'create_lead_list', { name: 'Retail CMOs' }),
     ], p, msgs));
-    expect(executed.map((e) => e.args?.name ?? e.name)).toEqual(['Retail CMOs']);
+    expect(executed.map((e) => e.args?.name ?? e.name)).toEqual(['get_lead_lists', 'Retail CMOs']);
     const byId = Object.fromEntries(msgs.map((m) => [m.tool_call_id, String(m.content)]));
     expect(byId.x1).toMatch(/already completed/i);
     expect(byId.x1).toContain('L-101');
     expect(byId.x2).toContain('L-102');
-    expect(byId.x3).toMatch(/already retrieved/i);
     const after = await store.read('s1');
     const done = Object.values(after.intent!.writes!).filter((w) => w.r === 2 && w.s === 'd');
     expect(done).toHaveLength(1);
@@ -94,16 +93,15 @@ describe('timeout-resume guard at the dispatch boundary', () => {
     expect(done[0].id).toMatch(/^L-/);
   });
 
-  it('two workers racing the same paraphrased create: exactly one dispatches', async () => {
+  // #4516 B2: only earlier rounds are enforced (rounds are single-claimed, so two workers never share one).
+  it('a create done in round 2 is refused in round 3, even paraphrased', async () => {
     const store = new InMemoryTimeoutResumeStore({ s1: armedAfterTwo() });
-    const scope = { chainId: 'c1', round: 2, chainStartMs: ROOT };
-    const g1 = createTimeoutResumeGuard({ store, sessionId: 's1', scope, history: HISTORY });
-    const g2 = createTimeoutResumeGuard({ store, sessionId: 's1', scope, history: HISTORY });
+    const g2 = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 2, chainStartMs: ROOT }, history: HISTORY });
     const executed: any[] = [];
-    await Promise.all([
-      executePreparedTools(input([call('a', 'create_lead_list', { name: 'Retail CMOs' })], { ...ports(executed), writeTargetGuard: g1 })),
-      executePreparedTools(input([call('b', 'create_lead_list', { name: 'CMOs for retail' })], { ...ports(executed), writeTargetGuard: g2 })),
-    ]);
+    await executePreparedTools(input([call('a', 'create_lead_list', { name: 'Retail CMOs' })], { ...ports(executed), writeTargetGuard: g2 }));
+    await store.claimRound('s1', 'c1', 2, ROOT);
+    const g3 = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 3, chainStartMs: ROOT }, history: HISTORY });
+    await executePreparedTools(input([call('b', 'create_lead_list', { name: 'CMOs for retail' })], { ...ports(executed), writeTargetGuard: g3 }));
     expect(executed).toHaveLength(1);
   });
 
@@ -111,7 +109,7 @@ describe('timeout-resume guard at the dispatch boundary', () => {
     const store = new InMemoryTimeoutResumeStore({ s1: { ...armedAfterTwo(), writes: { m: { s: 'd', t: 'send_email', k: 'send', e: ['jane@acme.com'], r: 1, id: 'msg-1' } } } });
     const guard = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 2, chainStartMs: ROOT }, history: HISTORY });
     const executed: any[] = [];
-    await executePreparedTools(input([call('s', 'send_email', { to: 'JANE@acme.com', body: 'Following up, new words' })], { ...ports(executed), writeTargetGuard: guard }));
+    await executePreparedTools(input([call('s', 'send_email', { action: 'send', to: 'JANE@acme.com', body: 'Following up, new words' })], { ...ports(executed), writeTargetGuard: guard }));
     expect(executed).toHaveLength(0);
   });
 
@@ -153,7 +151,7 @@ describe('timeout-resume guard at the dispatch boundary', () => {
 
   it('a clean write failure releases the target; an ambiguous one marks it unknown', async () => {
     const store = new InMemoryTimeoutResumeStore({ s1: { ...armedAfterTwo(), round: 1, writes: {} } });
-    const guard = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 1, chainStartMs: ROOT }, history: [] });
+    const guard = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round: 1, chainStartMs: ROOT }, history: [{ role: 'user', content: 'Create:\n1. Alpha one\n2. Beta two', timestamp: at(1) }] });
     const invalid = Object.assign(new Error('bad args'), { status: 400 });
     const timeout = Object.assign(new Error('socket hang up'), { name: 'TimeoutError' });
     await executePreparedTools(input([call('a', 'create_lead_list', { name: 'Alpha one' })], { ...ports([], { create_lead_list: invalid }), writeTargetGuard: guard }));

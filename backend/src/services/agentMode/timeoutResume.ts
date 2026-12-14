@@ -17,13 +17,16 @@
  * This file is pure: no IO. The store, the dispatch guard and the round orchestrator are separate.
  */
 import { createHash } from 'crypto';
-import { isReadOnlyToolName } from '../../utils/toolWriteClassification';
-import { MEDIA_GEN_TOOLS, stableStringify } from './core/toolDispatch';
+import { isWriteToolCall } from '../../utils/toolWriteClassification';
+import { stableStringify } from './core/toolDispatch';
 
 export const TIMEOUT_RESUME_ATTRIBUTE = 'timeoutResume';
 /** The existing server marker: the portal renders it as a divider, never as a user bubble. */
 export const TIMEOUT_RESUME_MESSAGE_KIND = 'auto-continuation';
 export const TIMEOUT_RESUME_MAX_ROUNDS = 100;
+/** Opening of every handoff directive; tells this chain's tail apart from other auto-continuations. */
+export const TIMEOUT_RESUME_DIRECTIVE_PREFIX =
+  '[SYSTEM] This is an automatic continuation, not a message from the user. The previous turn reached its time limit before finishing.';
 /** An intent not touched for this long no longer counts as a running chain. */
 export const TIMEOUT_RESUME_LIVE_MS = 30 * 60 * 1000;
 const MAX_LEDGER_ENTRIES = 200;
@@ -44,6 +47,10 @@ export interface WriteEntry {
   r: number;
   /** id the tool returned, when it returned one */
   id?: string;
+  /** target family (sibling tools that reach the same target share one), absent on older entries */
+  f?: string;
+  /** create only: the 1-based request item it fulfils */
+  i?: number;
 }
 
 export interface TimeoutResumeIntent {
@@ -75,6 +82,15 @@ export function isTimeoutResumeEnabledForOrg(org: OrgLike | null | undefined, en
   return org?.portalTimeoutResumeEnabled === true;
 }
 
+/**
+ * Cheap default-off gate checked before any user/org read: the session owner must be listed in
+ * `PORTAL_TIMEOUT_RESUME_ALLOWLIST` (comma-separated user ids). Unset = nobody, no reads.
+ */
+export function isTimeoutResumeAllowlisted(userId: string | null | undefined, env: Env = process.env): boolean {
+  if (!userId) return false;
+  return (env.PORTAL_TIMEOUT_RESUME_ALLOWLIST ?? '').split(',').map((v) => v.trim()).filter(Boolean).includes(userId);
+}
+
 export function isTimeoutResumeIntentLive(intent: TimeoutResumeIntent | null | undefined, now: number): boolean {
   return !!intent && intent.status === 'active' && typeof intent.updatedAt === 'number' && now - intent.updatedAt < TIMEOUT_RESUME_LIVE_MS;
 }
@@ -88,6 +104,8 @@ export function timeoutResumeOwnsTail(intent: TimeoutResumeIntent | null | undef
   if (!intent || !Array.isArray(messages) || messages.length === 0) return false;
   const last = messages[messages.length - 1];
   if (last?.role !== 'user' || last?.metadata?.kind !== TIMEOUT_RESUME_MESSAGE_KIND) return false;
+  // Other schedulers (the media continuation) use the same hidden kind: only our own directive is ours.
+  if (typeof last.content !== 'string' || !last.content.startsWith(TIMEOUT_RESUME_DIRECTIVE_PREFIX)) return false;
   return messageTime(last) >= intent.rootAt;
 }
 
@@ -140,17 +158,16 @@ export function extractRequestItems(text: unknown): string[] | null {
 const EXEMPT_TOOLS = new Set([
   'ask_user_question', 'present_question_deck', 'wait_seconds', 'install_skills', 'set_work_plan_status',
 ]);
-const SEND_TOOL = /(^|_)(send|email|message|reply|dm|invite|outreach|post|publish|tweet|notify|sms|call)(_|$)/;
-const EDIT_TOOL = /^(update|edit|modify|set|patch|rename|delete|remove|archive|pause|resume|unpause|move|assign|change|enable|disable|toggle|mark|approve|reject|cancel|complete)(_|$)/;
-const CREATE_TOOL = /^(create|add|new|make|build|schedule|upload|import|save|insert|register|write|draft|duplicate|clone|launch|start)(_|$)/;
-const IDENTITY_FIELD = /^(name|title|subject|headline|label|display_?name|file_?name|filename|(campaign|list|page|post|ad|audience|segment|template|report|document|doc|file|folder|project|task|skill|schedule)_?(name|title))$/i;
-const RECIPIENT_FIELD = /^(to|cc|email|emails|recipient|recipients|recipient_?emails?|lead_?emails?|phone|phone_?number|channel|channel_?id|thread_?id|conversation_?id|lead_?ids?|contact_?ids?|profile_?url|linkedin_?url|username|handle|user_?handle)$/i;
-const ID_FIELD = /^(id|ids|.+_id|.+_ids|.+Id|.+Ids)$/;
-const SCOPE_ID_FIELD = /^(user|session|org|organization|workspace|team|account|ad_?account|tenant|run)_?ids?$/i;
+
+/** Action verbs: ignored when matching a create to a request item; two in one item make it compound. */
+const ACTION_VERBS = new Set([
+  'create', 'add', 'send', 'email', 'post', 'publish', 'write', 'draft', 'share', 'update', 'make', 'build',
+  'message', 'dm', 'invite', 'schedule', 'upload', 'edit', 'import', 'enrich', 'assign', 'tag', 'launch',
+]);
 
 export type WriteTarget =
-  | { kind: WriteKind; tool: string; entities: string[]; key: string }
-  | { kind: 'unresolved'; tool: string }
+  | { kind: WriteKind; tool: string; family: string; entities: string[]; key: string; item?: number }
+  | { kind: 'unresolved'; tool: string; reason: 'unlisted' | 'no_target' | 'ambiguous' }
   | { kind: 'read'; tool: string }
   | { kind: 'exempt'; tool: string };
 
@@ -160,54 +177,159 @@ function stringsOf(v: unknown): string[] {
   return [];
 }
 
-function fieldValues(args: any, field: RegExp, exclude?: RegExp): string[] {
-  if (!args || typeof args !== 'object') return [];
-  return Object.entries(args).flatMap(([k, v]) => (field.test(k) && !(exclude && exclude.test(k)) ? stringsOf(v) : []));
-}
-
 function hashKey(parts: string[]): string {
   return createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 24);
 }
 
-/** Resolve a tool call to the target it acts on. Unresolved means "cannot say what this writes". */
-export function resolveWriteTarget(tool: string, args: any): WriteTarget {
+function itemTokens(text: string): string[] {
+  return contentTokens(text).filter((t) => !ACTION_VERBS.has(t));
+}
+
+/** Two or more distinct actions in one item ("create a list and add leads"): one write cannot finish it. */
+export function isCompoundItem(text: string): boolean {
+  return new Set(contentTokens(text).filter((t) => ACTION_VERBS.has(t))).size >= 2;
+}
+
+/** The single request item (1-based) these identity tokens name, or 'ambiguous'. */
+export function matchRequestItem(identity: string[], items: string[] | null | undefined): number | 'ambiguous' {
+  const id = identity.filter((t) => !ACTION_VERBS.has(t));
+  if (!items || items.length === 0 || id.length === 0) return 'ambiguous';
+  const ids = new Set(id);
+  const scores = items.map((text) => {
+    const tokens = itemTokens(text);
+    const shared = tokens.filter((t) => ids.has(t)).length;
+    return tokens.length ? shared / Math.min(id.length, tokens.length) : 0;
+  });
+  const best = Math.max(...scores);
+  if (best < 0.75 || scores.filter((x) => x === best).length !== 1) return 'ambiguous';
+  return scores.indexOf(best) + 1;
+}
+
+type Resolution = WriteTarget | null; // null = no target could be named
+type ToolSpec = (args: any, items: string[] | null) => Resolution;
+
+/** The tool name is filled in by resolveWriteTarget. */
+const finish = (kind: WriteKind, family: string, entities: string[], item?: number): Resolution => {
+  const e = [...new Set(entities.filter(Boolean))].sort();
+  if (e.length === 0) return null;
+  const key = hashKey([kind, family, ...(item !== undefined ? [`#${item}`] : e)]);
+  return { kind, tool: '', family, entities: e, key, ...(item !== undefined ? { item } : {}) };
+};
+
+/** Create: family + the unique request item it fulfils (identity words of `fields` matched to the items). */
+const create = (family: string | ((args: any) => string), fields: string[]): ToolSpec => (args, items) => {
+  const identity = [...new Set(fields.flatMap((f) => stringsOf(args?.[f])).flatMap(contentTokens))];
+  if (identity.length === 0) return null;
+  const item = matchRequestItem(identity, items);
+  if (item === 'ambiguous') return { kind: 'unresolved', tool: '', reason: 'ambiguous' };
+  return finish('create', typeof family === 'function' ? family(args) : family, identity, item);
+};
+
+/** Send: family + each recipient in `fields` (cc/bcc deliberately ignored). */
+const send = (family: string, fields: string[]): ToolSpec => (args) =>
+  finish('send', family, fields.flatMap((f) => stringsOf(args?.[f])).map((v) => v.trim().toLowerCase()));
+
+/** Edit: family + every target id (file, range, object) + the names of the fields it changes. */
+const edit = (family: string, idFields: string[]): ToolSpec => (args) => {
+  if (!args || typeof args !== 'object') return null;
+  const ids = idFields.flatMap((f) => stringsOf(args[f]).map((v) => `${f}=${v.trim()}`));
+  if (ids.length !== idFields.length) return null; // every target id is required
+  const changed = Object.entries(args).filter(([k]) => !idFields.includes(k)).flatMap(([k, v]) =>
+    v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v).map((sub) => `field:${k}.${sub}`) : [`field:${k}`]);
+  return finish('edit', family, [...ids, ...changed]);
+};
+
+const actionOf = (args: any): string => (typeof args?.action === 'string' ? args.action.trim().toLowerCase().replace(/_/g, '-') : '');
+const MAIL_READ_ACTIONS = new Set(['search', 'list', 'get']);
+const mailbox: ToolSpec = (args, items) => {
+  const action = actionOf(args);
+  if (MAIL_READ_ACTIONS.has(action)) return { kind: 'read', tool: '' };
+  return action === 'send' ? send('email', ['to'])(args, items) : null;
+};
+const LINKEDIN_SENDS = new Set(['send-invite', 'send-message', 'send-inmail']);
+
+/**
+ * The explicit per-tool table. A write tool that is not listed here cannot be checked against work
+ * already done, so on a continuation it stops and asks (and in the initial turn it taints the chain).
+ */
+const WRITE_TOOL_TABLE: Record<string, ToolSpec> = {
+  create_lead_list: create('lead_list', ['name']),
+  create_google_doc: create('google_doc', ['title']),
+  create_google_sheet: create('google_sheet', ['title']),
+  publish_blog_article: create('blog_article', ['title']),
+  post_on_connected_account: create(
+    (a) => `social_post:${String(a?.account_id ?? a?.platform ?? '').toLowerCase()}`,
+    ['content', 'platform'],
+  ),
+  slack_send_message: create('slack_message', ['text']),
+  add_leads_to_list: (args) => {
+    const list = stringsOf(args?.list_id)[0]?.trim();
+    const leads: any[] = Array.isArray(args?.leads) ? args.leads : [];
+    const who = leads.map((l) => stringsOf(l?.email)[0] ?? stringsOf(l?.linkedin_url)[0] ?? stringsOf(l?.linkedinUrl)[0] ?? stringsOf(l?.name)[0] ?? '');
+    if (!list || who.some((w) => !w.trim())) return null;
+    return finish('send', `lead_list_add:${list}`, who.map((w) => w.trim().toLowerCase()));
+  },
+  send_email_from_sender: send('email', ['to']),
+  email: mailbox,
+  send_email: mailbox,
+  send_email_to_lead: (args) => {
+    const list = stringsOf(args?.list_id)[0];
+    const lead = stringsOf(args?.lead_id)[0];
+    return list && lead ? finish('send', 'email', [`lead:${list}/${lead}`]) : null;
+  },
+  linkedin_outreach: (args, items) => {
+    const action = actionOf(args);
+    if (!LINKEDIN_SENDS.has(action)) return null;
+    return send(`linkedin:${action}`, ['profile_url', 'provider_id'])(args, items);
+  },
+  update_lead: edit('lead', ['list_id', 'lead_id']),
+  update_google_doc: edit('google_doc', ['url_or_id']),
+  update_google_sheet: edit('google_sheet', ['url_or_id', 'range']),
+  update_html_file: edit('html_file', ['file_url']),
+  update_knowledge_base_file: edit('kb_file', ['taskId', 'fileName']),
+};
+
+/**
+ * Resolve a tool call to the target it acts on, per action (a read action of a multiplexed tool is a
+ * read). `items` are the request's enumerated items: a create must name exactly one of them.
+ */
+export function resolveWriteTarget(tool: string, args: any, items?: string[] | null): WriteTarget {
   if (EXEMPT_TOOLS.has(tool)) return { kind: 'exempt', tool };
-  if (isReadOnlyToolName(tool)) return { kind: 'read', tool };
-  if (MEDIA_GEN_TOOLS.has(tool)) return { kind: 'unresolved', tool };
-  let kind: WriteKind | undefined;
-  let entities: string[] = [];
-  if (SEND_TOOL.test(tool)) {
-    kind = 'send';
-    entities = [...new Set(fieldValues(args, RECIPIENT_FIELD).map((v) => v.trim().toLowerCase()).filter(Boolean))];
-  } else if (EDIT_TOOL.test(tool)) {
-    kind = 'edit';
-    entities = [...new Set(fieldValues(args, ID_FIELD, SCOPE_ID_FIELD).map((v) => v.trim()).filter(Boolean))];
-  } else if (CREATE_TOOL.test(tool)) {
-    kind = 'create';
-    entities = [...new Set(fieldValues(args, IDENTITY_FIELD).flatMap(contentTokens))];
-  }
-  if (!kind || entities.length === 0) return { kind: 'unresolved', tool };
-  const sorted = [...entities].sort();
-  return { kind, tool, entities: sorted, key: hashKey([kind, tool, ...sorted]) };
+  if (!isWriteToolCall({ name: tool, arguments: args })) return { kind: 'read', tool };
+  const spec = WRITE_TOOL_TABLE[tool];
+  if (!spec) return { kind: 'unresolved', tool, reason: 'unlisted' };
+  const resolved = spec(args, items ?? null);
+  if (!resolved) return { kind: 'unresolved', tool, reason: 'no_target' };
+  return { ...resolved, tool } as WriteTarget;
 }
 
-function overlaps(kind: WriteKind, a: string[], b: string[]): boolean {
-  if (a.length === 0 || b.length === 0) return false;
-  const bs = new Set(b);
-  const shared = a.filter((x) => bs.has(x)).length;
-  if (kind !== 'create') return shared > 0; // same recipient / same object id
-  // A paraphrased create names the same thing with the same content words in any order.
-  return shared / Math.min(a.length, b.length) >= 0.75 && shared / Math.max(a.length, b.length) >= 0.5;
+function entryItem(entry: WriteEntry, items: string[] | null | undefined): number | undefined {
+  if (typeof entry.i === 'number') return entry.i;
+  const m = matchRequestItem(entry.e, items); // older entries carry only their identity words
+  return m === 'ambiguous' ? undefined : m;
 }
 
-/** An existing ledger entry the target repeats, if any. */
+/**
+ * An existing ledger entry the target repeats, if any. Only entries from rounds before `beforeRound`
+ * are enforced: a round's own writes are its business (and same-turn dedupe already collapses exact repeats).
+ */
 export function findWriteConflict(
   target: WriteTarget,
   writes: Record<string, WriteEntry> | undefined,
+  opts: { beforeRound?: number; items?: string[] | null } = {},
 ): { key: string; entry: WriteEntry } | null {
   if (target.kind !== 'create' && target.kind !== 'edit' && target.kind !== 'send') return null;
   for (const [key, entry] of Object.entries(writes || {})) {
-    if (entry.t === target.tool && entry.k === target.kind && overlaps(target.kind, target.entities, entry.e)) return { key, entry };
+    if (opts.beforeRound !== undefined && !(entry.r < opts.beforeRound)) continue;
+    if (entry.k !== target.kind || (entry.f ? entry.f !== target.family : entry.t !== target.tool)) continue;
+    if (target.kind === 'create') {
+      if (target.item !== undefined && entryItem(entry, opts.items) === target.item) return { key, entry };
+    } else if (target.kind === 'send') {
+      const mine = new Set(target.entities);
+      if (entry.e.some((x) => mine.has(x))) return { key, entry };
+    } else if (entry.e.length === target.entities.length && [...entry.e].sort().join('\u0000') === target.entities.join('\u0000')) {
+      return { key, entry };
+    }
   }
   return null;
 }
@@ -219,6 +341,8 @@ export function ledgerIsFull(writes: Record<string, WriteEntry> | undefined): bo
 export function readCallKey(tool: string, args: any): string {
   return hashKey(['read', tool, stableStringify(args ?? {})]);
 }
+
+const SCOPE_ID_FIELD = /^(user|session|org|organization|workspace|team|account|ad_?account|tenant|run)_?ids?$/i;
 
 /** Common places a write tool reports the id of what it created or changed. */
 export function extractResultId(result: any): string | undefined {
@@ -270,13 +394,17 @@ export interface ChainProgress {
   items: string[] | null;
   userInputSinceRoot: boolean;
   completed: Array<{ index: number; text: string; tool: string; id?: string; round: number }>;
-  remaining: Array<{ index: number; text: string }>;
+  remaining: Array<{ index: number; text: string; partial?: boolean }>;
+  /** every settled-done write of the chain, matched to an item or not */
+  writesDone: Array<{ tool: string; target: string; id?: string; round: number; item?: number }>;
   retrieved: Array<{ tool: string; excerpt: string }>;
-  /** successful read call keys whose results were persisted before `ms` */
-  readKeysBefore(ms: number): Set<string>;
   /** successful reads first made at or after `ms` */
   novelReadsSince(ms: number): number;
   completedInRound(round: number): number;
+  /** done writes (any, matched or not) settled by `round` */
+  doneWritesInRound(round: number): number;
+  /** the latest round with a done write, 0 if none */
+  lastDoneWriteRound: number;
 }
 
 const EXCERPT_CHARS = 600;
@@ -288,7 +416,18 @@ export function summarizeChainProgress(
   rootAtMs: number,
 ): ChainProgress {
   const list = Array.isArray(messages) ? messages : [];
-  const sinceRoot = list.filter((m) => messageTime(m) >= rootAtMs);
+  // By position from the root user message: assistant tool-call turns (and some tool results) carry
+  // no timestamp, so a time filter would silently drop them.
+  const rootIdx = list.findIndex((m) => isRealUserMessage(m) && messageTime(m) >= rootAtMs);
+  const sinceRoot = rootIdx >= 0 ? list.slice(rootIdx) : [];
+  // An untimestamped message happened no earlier than the last timestamped one before it.
+  const times: number[] = [];
+  let last = rootAtMs;
+  for (const m of sinceRoot) {
+    const t = messageTime(m);
+    if (Number.isFinite(t)) last = Math.max(last, t);
+    times.push(last);
+  }
   const realUsers = sinceRoot.filter(isRealUserMessage);
   const root = realUsers[0];
   const originalRequest = typeof root?.content === 'string' ? root.content : null;
@@ -303,38 +442,56 @@ export function summarizeChainProgress(
     }
   }
   const reads: Array<{ key: string; at: number; tool: string; content: string }> = [];
-  for (const m of sinceRoot) {
-    if (m?.role !== 'tool') continue;
+  sinceRoot.forEach((m, idx) => {
+    if (m?.role !== 'tool') return;
     const call = callsById.get(m.tool_call_id);
-    if (!call || call.args === undefined || !isReadOnlyToolName(call.tool)) continue;
-    if (looksLikeToolError(m.content)) continue;
-    reads.push({ key: readCallKey(call.tool, call.args), at: messageTime(m), tool: call.tool, content: String(m.content) });
-  }
+    if (!call || call.args === undefined || resolveWriteTarget(call.tool, call.args).kind !== 'read') return;
+    if (looksLikeToolError(m.content)) return;
+    reads.push({ key: readCallKey(call.tool, call.args), at: times[idx], tool: call.tool, content: String(m.content) });
+  });
 
-  // completed items: done ledger entries matched to items in order, each entry used once
-  const done = Object.values(intent?.writes || {}).filter((w) => w.s === 'd');
+  // completed items: a create names its item; other done writes are matched by their entities.
+  // A compound item ("create a list and add leads") is never completed by one write.
+  const done = Object.values(intent?.writes || {}).filter((w) => w.s === 'd').sort((a, b) => a.r - b.r);
   const completed: ChainProgress['completed'] = [];
+  const touched = new Set<number>();
   const matchedItem = new Set<number>();
-  if (items) {
-    const itemTokens = items.map((t) => new Set(contentTokens(t)));
-    for (const entry of done) {
-      const entities = entry.k === 'create' ? entry.e : entry.e.flatMap(contentTokens);
-      let best = -1;
-      let bestScore = 0;
-      itemTokens.forEach((tokens, i) => {
-        if (matchedItem.has(i)) return;
-        const shared = entities.filter((x) => tokens.has(x)).length;
-        const score = entities.length ? shared / entities.length : 0;
-        if (score >= 0.75 && score > bestScore) { best = i; bestScore = score; }
-      });
-      if (best >= 0) {
-        matchedItem.add(best);
-        completed.push({ index: best + 1, text: items[best], tool: entry.t, id: entry.id, round: entry.r });
+  const writesDone: ChainProgress['writesDone'] = [];
+  const itemTokens = items ? items.map((t) => new Set(contentTokens(t))) : [];
+  for (const entry of done) {
+    let best = -1;
+    if (items) {
+      if (entry.k === 'create' || typeof entry.i === 'number') {
+        const i = entryItem(entry, items);
+        if (i !== undefined && i >= 1 && i <= items.length) best = i - 1;
+      } else {
+        const entities = entry.e.flatMap(contentTokens);
+        let bestScore = 0;
+        itemTokens.forEach((tokens, i) => {
+          if (matchedItem.has(i)) return;
+          const shared = entities.filter((x) => tokens.has(x)).length;
+          const score = entities.length ? shared / entities.length : 0;
+          if (score >= 0.75 && score > bestScore) { best = i; bestScore = score; }
+        });
       }
     }
-    completed.sort((a, b) => a.index - b.index);
+    writesDone.push({
+      tool: entry.t,
+      target: entry.k === 'create' ? entry.e.join(' ') : entry.e.join(', '),
+      ...(entry.id !== undefined ? { id: entry.id } : {}),
+      round: entry.r,
+      ...(best >= 0 ? { item: best + 1 } : {}),
+    });
+    if (best < 0) continue;
+    touched.add(best);
+    if (matchedItem.has(best) || isCompoundItem(items![best])) continue;
+    matchedItem.add(best);
+    completed.push({ index: best + 1, text: items![best], tool: entry.t, id: entry.id, round: entry.r });
   }
-  const remaining = items ? items.map((text, i) => ({ index: i + 1, text })).filter((it) => !matchedItem.has(it.index - 1)) : [];
+  completed.sort((a, b) => a.index - b.index);
+  const remaining = items
+    ? items.map((text, i) => ({ index: i + 1, text, ...(touched.has(i) ? { partial: true } : {}) })).filter((it) => !matchedItem.has(it.index - 1))
+    : [];
 
   const retrieved: ChainProgress['retrieved'] = [];
   const seen = new Set<string>();
@@ -350,13 +507,15 @@ export function summarizeChainProgress(
     userInputSinceRoot: realUsers.length > 1,
     completed,
     remaining,
+    writesDone,
     retrieved,
-    readKeysBefore: (ms) => new Set(reads.filter((r) => r.at < ms).map((r) => r.key)),
     novelReadsSince: (ms) => {
       const before = new Set(reads.filter((r) => r.at < ms).map((r) => r.key));
       return new Set(reads.filter((r) => r.at >= ms && !before.has(r.key)).map((r) => r.key)).size;
     },
     completedInRound: (round) => completed.filter((c) => c.round === round).length,
+    doneWritesInRound: (round) => done.filter((w) => w.r === round).length,
+    lastDoneWriteRound: done.reduce((max, w) => Math.max(max, w.r), 0),
   };
 }
 
@@ -365,7 +524,7 @@ export function summarizeChainProgress(
 
 export function buildHandoffDirective(progress: ChainProgress): string {
   const lines: string[] = [
-    '[SYSTEM] This is an automatic continuation, not a message from the user. The previous turn reached its time limit before finishing. Continue the ORIGINAL request below from where it stopped.',
+    `${TIMEOUT_RESUME_DIRECTIVE_PREFIX} Continue the ORIGINAL request below from where it stopped.`,
     '',
     'Original request:',
     '"""',
@@ -376,12 +535,18 @@ export function buildHandoffDirective(progress: ChainProgress): string {
     lines.push('', 'Already completed — do NOT repeat, re-create, re-edit or re-send any of these:');
     for (const c of progress.completed) lines.push(`${c.index}. ${c.text} — ${c.tool}${c.id ? ` id ${c.id}` : ''}`);
   }
+  if (progress.writesDone.length) {
+    lines.push('', 'Every write already done in this request — do NOT repeat any of them:');
+    for (const w of progress.writesDone) {
+      lines.push(`- ${w.tool}: ${w.target}${w.id ? ` (id ${w.id})` : ''}${w.item ? ` [item ${w.item}]` : ''}`);
+    }
+  }
   if (progress.retrieved.length) {
-    lines.push('', 'Data already retrieved — reuse it; do NOT call these reads again:');
+    lines.push('', 'Data already retrieved — reuse it instead of reading it again unless you need to verify a change:');
     for (const r of progress.retrieved) lines.push(`- ${r.tool}: ${r.excerpt}`);
   }
   lines.push('', 'Remaining items, in order:');
-  for (const r of progress.remaining) lines.push(`${r.index}. ${r.text}`);
+  for (const r of progress.remaining) lines.push(`${r.index}. ${r.text}${r.partial ? ' (partly done — finish only the missing part)' : ''}`);
   const next = progress.remaining[0];
   lines.push(
     '',

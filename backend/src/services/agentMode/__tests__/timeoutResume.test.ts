@@ -12,6 +12,7 @@ import {
   isTimeoutResumeEnabledForOrg,
   isTimeoutResumeIntentLive,
   readCallKey,
+  TIMEOUT_RESUME_DIRECTIVE_PREFIX,
   resolveWriteTarget,
   responseAsksUser,
   summarizeChainProgress,
@@ -100,25 +101,29 @@ describe('extractRequestItems', () => {
 });
 
 describe('resolveWriteTarget', () => {
-  it('keys a create by its identity words, so a paraphrase resolves to the same target', () => {
-    const a = resolveWriteTarget('create_lead_list', { name: 'Healthcare CIOs' });
-    const b = resolveWriteTarget('create_lead_list', { name: 'CIOs in healthcare' });
+  it('keys a create by the request item it names, so a paraphrase resolves to the same target', () => {
+    const items = extractRequestItems(SIX);
+    const a = resolveWriteTarget('create_lead_list', { name: 'Healthcare CIOs' }, items);
+    const b = resolveWriteTarget('create_lead_list', { name: 'CIOs in healthcare' }, items);
     expect(a.kind).toBe('create');
-    expect(b.kind).toBe('create');
-    expect(findWriteConflict(b, { x: { s: 'd', t: 'create_lead_list', k: 'create', e: (a as any).entities, r: 1 } })?.entry.s).toBe('d');
+    expect((b as any).item).toBe(2);
+    expect(findWriteConflict(b, { x: { s: 'd', t: 'create_lead_list', k: 'create', e: (a as any).entities, r: 1, f: 'lead_list', i: 2 } })?.entry.s).toBe('d');
   });
   it('keys a send by its recipient regardless of the message body', () => {
-    const a = resolveWriteTarget('send_email', { to: 'Jane@Acme.com', subject: 'Hi', body: 'v1' });
-    const b = resolveWriteTarget('send_email', { to: 'jane@acme.com', subject: 'Hello there', body: 'totally different' });
+    const a = resolveWriteTarget('send_email', { action: 'send', to: 'Jane@Acme.com', subject: 'Hi', body: 'v1' });
+    const b = resolveWriteTarget('send_email', { action: 'send', to: 'jane@acme.com', subject: 'Hello there', body: 'totally different' });
     expect(a.kind).toBe('send');
     expect(findWriteConflict(b, { x: { s: 'd', t: 'send_email', k: 'send', e: (a as any).entities, r: 1 } })).not.toBeNull();
   });
-  it('keys an edit by the object id', () => {
-    const a = resolveWriteTarget('update_lead', { lead_id: 'L-9', status: 'won' });
-    const b = resolveWriteTarget('update_lead', { lead_id: 'L-9', notes: 'reworded' });
+  it('keys an edit by every target id and the fields it changes (#4516 B2)', () => {
+    const a = resolveWriteTarget('update_lead', { list_id: 'LL', lead_id: 'L-9', updates: { status: 'won' } });
+    const same = resolveWriteTarget('update_lead', { list_id: 'LL', lead_id: 'L-9', updates: { status: 'lost' } });
+    const otherField = resolveWriteTarget('update_lead', { list_id: 'LL', lead_id: 'L-9', updates: { notes: 'reworded' } });
+    const ledger = { x: { s: 'd' as const, t: 'update_lead', k: 'edit' as const, e: (a as any).entities, r: 1, f: 'lead' } };
     expect(a.kind).toBe('edit');
-    expect(findWriteConflict(b, { x: { s: 'd', t: 'update_lead', k: 'edit', e: (a as any).entities, r: 1 } })).not.toBeNull();
-    expect(findWriteConflict(resolveWriteTarget('update_lead', { lead_id: 'L-10' }), { x: { s: 'd', t: 'update_lead', k: 'edit', e: (a as any).entities, r: 1 } })).toBeNull();
+    expect(findWriteConflict(same, ledger)).not.toBeNull();
+    expect(findWriteConflict(otherField, ledger)).toBeNull();
+    expect(findWriteConflict(resolveWriteTarget('update_lead', { list_id: 'LL', lead_id: 'L-10', updates: { status: 'won' } }), ledger)).toBeNull();
   });
   it('is unresolved when the target cannot be named, or for an unclassified write', () => {
     expect(resolveWriteTarget('send_email', { body: 'hi' }).kind).toBe('unresolved');
@@ -152,7 +157,8 @@ describe('summarizeChainProgress — handoff after two of six', () => {
   });
   it('carries retrieved read data', () => {
     expect(progress.retrieved).toEqual([expect.objectContaining({ tool: 'get_lead_lists', excerpt: expect.stringContaining('L-old') })]);
-    expect(progress.readKeysBefore(ROOT + 60_000).has(readCallKey('get_lead_lists', { limit: 50 }))).toBe(true);
+    expect(progress.novelReadsSince(ROOT)).toBe(1);
+    expect(progress.novelReadsSince(ROOT + 60_000)).toBe(0);
   });
   it('flags a real user message after the root as user input', () => {
     const h = [...historyAfterTwoOfSix(), { role: 'user', content: 'actually stop', timestamp: at(40) }];
@@ -231,7 +237,7 @@ describe('responseAsksUser', () => {
 
 describe('intent liveness and tail ownership', () => {
   it('a live active intent owns a dangling auto-continuation tail; stale or stopped intents do not', () => {
-    const tail = [{ role: 'user', content: '[SYSTEM]', timestamp: at(50), metadata: { kind: 'auto-continuation' } }];
+    const tail = [{ role: 'user', content: `${TIMEOUT_RESUME_DIRECTIVE_PREFIX} ...`, timestamp: at(50), metadata: { kind: 'auto-continuation' } }];
     expect(isTimeoutResumeIntentLive(intent(), ROOT + 60_000)).toBe(true);
     expect(isTimeoutResumeIntentLive(intent({ status: 'stopped' }), ROOT + 60_000)).toBe(false);
     expect(isTimeoutResumeIntentLive(intent(), ROOT + 31 * 60_000)).toBe(false);

@@ -29,7 +29,7 @@ import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
 import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
-import { isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { extractRequestItems, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
 import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import {
   afterTimeoutResumeRound,
@@ -2287,8 +2287,8 @@ async function scheduleAutoMediaContinuation(
 // controller's lock, cap, cancel and socket plumbing. Nothing here runs for a caller not opted in.
 
 async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
-  // The env kill switch is checked before any read.
-  if (!isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true })) return false;
+  // The env kill switch and the default-off owner allowlist are checked before any read.
+  if (!isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }) || !isTimeoutResumeAllowlisted(userId)) return false;
   const owner = await userDb.getUserById(userId);
   if (!owner?.orgId) return false;
   return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
@@ -12233,9 +12233,12 @@ export const agentModeController = {
       // ENG-907: this is also the base of the cap itself (withGenerationTimeout starts
       // in the same tick, just below), so it is threaded into the run as the anchor for
       // the loop's own wall-clock budget.
-      // ENG-3394: an opted-in org's plain new request (not a plan turn, an answer, a deck reply or a
-      // continue) arms a timeout-resume chain. Undefined for everyone else, who runs exactly as before.
+      // ENG-3394: an opted-in org's plain new request (not a plan turn, an answer, a deck reply, a
+      // continue or an MCP self-call) with enumerable items arms a timeout-resume chain. Undefined for
+      // everyone else, who runs exactly as before.
       const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
+        && (req as AuthenticatedRequest).isSelfCall !== true
+        && extractRequestItems(userMessage) !== null
         ? await armTimeoutResumeChain(sessionId, session.userId, Date.now())
         : undefined;
 
