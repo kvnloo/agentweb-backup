@@ -87,15 +87,20 @@ function spendUsd(intent: TimeoutResumeIntent | undefined, spendMicroUsd: number
  * otherwise never hear about. Not when they have written since the chain began: their own message
  * moved on, and a note would interrupt it. Never rejects.
  */
-async function announceStop(ctx: ChainContext, reason: StopReason, deps: ChainDeps): Promise<void> {
-  if (!deps.appendWarning || !SILENT_STOP_REASONS.has(reason)) return;
+async function announceStop(ctx: ChainContext, reason: StopReason, deps: ChainDeps, round?: number): Promise<void> {
+  if (!deps.appendWarning || (!SILENT_STOP_REASONS.has(reason) && reason !== 'question_or_approval')) return;
   try {
     const [messages, { intent }] = await Promise.all([deps.readMessages(ctx.sessionId), deps.store.read(ctx.sessionId)]);
     if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return;
     const current = intent?.chainId === ctx.chainId ? intent : undefined;
     const writes = Object.values(current?.writes || {});
     const noList = summarizeChainProgress(messages, current, ctx.rootAtMs).items === null;
-    await deps.appendWarning(buildTimeoutResumeStopNote(writes.some((w) => w.s !== 'd') || (noList && current?.tainted === true)));
+    const uncertainWrite = writes.some((w) => w.s !== 'd') || (noList && current?.tainted === true);
+    if (reason === 'question_or_approval') {
+      await deps.appendWarning("I've paused here. Please reply to the question or approval request above.");
+    } else if (round !== 1 || uncertainWrite) {
+      await deps.appendWarning(buildTimeoutResumeStopNote(uncertainWrite));
+    }
   } catch (error) {
     deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, action: 'note_failed', reason, error: (error as Error)?.name ?? 'Error' }));
   }
@@ -142,6 +147,7 @@ async function evaluateTimeoutResumeRound(
     hasWriteAttempt: progress.hasWriteAttempt,
     remaining: progress.remaining.length,
     // List mode retains its two-read-round cap. No-list mode requires novel read data every round.
+    completedWriteThisRound: progress.doneWritesInRound(round) > 0,
     novelProgress: progress.items === null
       ? progress.novelReadsSince(roundStartMs) > 0
       : progress.doneWritesInRound(round) > 0
@@ -209,8 +215,10 @@ export async function afterTimeoutResumeRound(
       const stopped = intentState === 'ok'
         && await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now(), ctx.fence).catch(() => false);
       deps.log(JSON.stringify({ ...base, action: 'stop', reason: decision.reason, ...counts }));
-      // Ineligible timeouts already use the ordinary manual response. Only an actual failure needs a second note.
-      if (stopped && result.errored === true) await announceStop(ctx, decision.reason, deps);
+      // Ordinary timeouts already have a manual response; a question needs an explicit hand-back.
+      if (stopped && (result.errored === true || (result.timeout !== null && decision.reason === 'question_or_approval'))) {
+        await announceStop(ctx, decision.reason, deps, round);
+      }
       return;
     }
     // The next round is persisted (pending, with its lease) BEFORE anything is scheduled. While
@@ -233,7 +241,7 @@ export async function afterTimeoutResumeRound(
   } catch (error) {
     deps.log(JSON.stringify({ ...base, action: 'stop', reason: 'error', error: (error as Error)?.name ?? 'Error' }));
     const stopped = await deps.store.stop(ctx.sessionId, ctx.chainId, 'error', deps.now()).catch(() => false);
-    if (stopped && (result.timeout !== null || result.errored === true)) await announceStop(ctx, 'error', deps);
+    if (stopped && (result.timeout !== null || result.errored === true)) await announceStop(ctx, 'error', deps, round);
   }
 }
 

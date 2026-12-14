@@ -31,7 +31,7 @@ import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
 import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
-import { hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, responseAsksUser, timeoutResumeOwnsTail, TIMEOUT_RESUME_LIVE_MS } from '../services/agentMode/timeoutResume';
 import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import {
   afterTimeoutResumeRound,
@@ -12021,12 +12021,25 @@ export const agentModeController = {
       // stale across instances: use the strongly consistent intent read for potentially armed owners.
       // Disabled owners without an existing chain retain the zero-read fast path.
       const checkTimeoutResume = (req as AuthenticatedRequest).isSelfCall !== true
-        && (isTimeoutResumeAllowlisted(session.userId) || (session as any).timeoutResume?.status === 'active');
+        && (isTimeoutResumeAllowlisted(session.userId) || (session as any).timeoutResume?.status === 'active'
+          || (session as any).timeoutResume?.stopReason === 'user_input');
       const liveTimeoutResumeChain = checkTimeoutResume
         ? (await (await productionTimeoutResumeStore()).read(sessionId)).intent
         : undefined;
-      if ((req as AuthenticatedRequest).isSelfCall !== true && liveTimeoutResumeChain?.status === 'active' && typeof liveTimeoutResumeChain.chainId === 'string') {
+      const interruptionAge = Date.now() - (liveTimeoutResumeChain?.updatedAt ?? NaN);
+      const recentUserInputStop = liveTimeoutResumeChain?.status === 'stopped'
+        && liveTimeoutResumeChain.stopReason === 'user_input'
+        && interruptionAge >= 0 && interruptionAge <= TIMEOUT_RESUME_LIVE_MS;
+      const interruptedChain = typeof liveTimeoutResumeChain?.chainId === 'string'
+        && (liveTimeoutResumeChain.status === 'active' || recentUserInputStop);
+      // Preserve the first turn's exact chain/lease so its remaining writes can finish,
+      // including a retry after a busy refusal when the shared guard is off or fails open.
+      const overlapsFirstRound = interruptedChain && liveTimeoutResumeChain?.round === 1
+        && liveTimeoutResumeChain.phase === 'running';
+      if (liveTimeoutResumeChain?.status === 'active' && typeof liveTimeoutResumeChain.chainId === 'string') {
         await stopTimeoutResumeChain(sessionId, 'user_input', liveTimeoutResumeChain.chainId);
+      }
+      if (interruptedChain) {
         const interruptedAction = '[SYSTEM] A new user message stopped automatic continuation. An earlier action may still finish; do not claim it was not done or did not run without checking its result. This interruption is not consent or approval for any action. Follow the actual user message.';
         answerAck = answerAck ? `${answerAck}\n\n${interruptedAction}` : interruptedAction;
       }
@@ -12347,6 +12360,7 @@ export const agentModeController = {
       // continue or an MCP self-call) arms a timeout-resume chain. Undefined for
       // everyone else, who runs exactly as before.
       const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
+        && !overlapsFirstRound
         && (req as AuthenticatedRequest).isSelfCall !== true
         && isTimeoutResumeAllowlisted(session.userId)
         ? await armTimeoutResumeChain(sessionId, session.userId, Date.now(), selectedModel, isDelegatedAccessForMessage)

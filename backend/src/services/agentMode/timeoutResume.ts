@@ -418,7 +418,7 @@ function parseArgs(raw: unknown): any {
 function looksLikeToolError(content: unknown): boolean {
   const text = typeof content === 'string' ? content.trim() : '';
   if (!text) return true;
-  if (/^(?:⚠[️\s]*|warning:\s*)?(?:tool\s+)?(?:err(or)?\b|failed\b)/i.test(text)) return true;
+  if (/^(?:⚠[️\s]*|warning:\s*)?(?:tool\s+)?(?:err(or)?\b|failed\b|External Service Unavailable:|Research\/Lookup Timeout:)/i.test(text)) return true;
   try {
     const parsed = JSON.parse(text);
     return !!parsed && typeof parsed === 'object' && (parsed.error !== undefined || parsed.success === false);
@@ -666,7 +666,14 @@ export function responseAsksUser(response: any): boolean {
   if (calls.some((tc) => QUESTION_TOOLS.has(tc?.name) || tc?.result?.requiresApproval === true || tc?.result?.halt === true || tc?.result?.awaitingApproval === true)) return true;
   const kind = response.workPlanTurnDisposition?.kind;
   if (typeof kind === 'string' && /input|question|approval/i.test(kind)) return true;
-  const text = typeof response.content === 'string' ? response.content.trim() : '';
+  const text = (typeof response.content === 'string' ? response.content.trim() : '')
+    // Ignore clearly delimited copy, preserving questions outside those delimiters.
+    .replace(/```[^\n]*\n[\s\S]*?```|~~~[^\n]*\n[\s\S]*?~~~/g, '')
+    .replace(/^\s*>[^\n]*(?:\n|$)/gm, '')
+    .replace(/(?:\*\*)?\b(?:draft(?:ed)?(?: (?:copy|email|message|post))?|quoted copy):\s*(?:\*\*)?\s*(?:"[^"]*"|“[^”]*”)/gi, '')
+    .replace(/^(?:#{1,6}\s+|\*\*)?(?:draft(?:ed)?(?: (?:copy|email|message|post))?|quoted copy)(?::(?:\*\*)?[ \t]*\n?|(?:\*\*)?[ \t]*\n)[^\n]+(?:\n(?!\s*\n)[^\n]+)*/gim, '')
+    // Query delimiters in links (including bare domains/video URLs) are not questions.
+    .replace(/\b(?:https?:\/\/|(?:[a-z0-9-]+\.)+[a-z]{2,}(?=[/?]))[^\s<>"”\])]+/gi, url => /[?？]$/.test(url) ? '?' : '');
   return /[?？]/.test(text);
 }
 
@@ -690,6 +697,7 @@ export interface DecideNextRoundInput {
   hasWriteAttempt?: boolean;
   remaining: number;
   novelProgress: boolean;
+  completedWriteThisRound?: boolean;
   creditsAllowed: boolean;
   errored: boolean;
 }
@@ -731,7 +739,9 @@ export function decideNextRound(i: DecideNextRoundInput): RoundDecision {
   if (i.noList && i.hasWriteAttempt) return stop('unresolved_target');
   if (i.itemsKnown && i.remaining === 0) return stop('done');
   if (i.unmatchedWrites) return stop('unresolved_target');
-  if (i.timeout === null) return stop('not_timed_out');
+  // A resumed list may voluntarily wrap up early. Reads alone cannot extend it.
+  const partialList = i.itemsKnown && i.round > 1 && i.remaining > 0 && i.completedWriteThisRound;
+  if (i.timeout === null && !partialList) return stop('not_timed_out');
   if (!i.novelProgress) return stop('no_progress');
   if (i.round >= TIMEOUT_RESUME_MAX_ROUNDS) return stop('fuse');
   if (!i.creditsAllowed) return stop('org_credits');

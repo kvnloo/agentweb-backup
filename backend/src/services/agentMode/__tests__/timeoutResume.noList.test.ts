@@ -402,8 +402,8 @@ it('handover 1 a new tool with identical arguments and new content is progress',
 });
 
 // Manan addendum: a normal ineligible timeout is already the manual hand-back.
-it.each([1, 2])('addendum round %s rejects post-write/no-progress/question without a second note', async round => {
-  for (const kind of ['write', 'no_progress', 'question']) {
+it.each([1, 2])('addendum round %s rejects post-write/no-progress without a second note', async round => {
+  for (const kind of ['write', 'no_progress']) {
     for (const timeout of ['soft', 'hard'] as const) {
       const h = harness({ round });
       if (kind !== 'no_progress') h.read();
@@ -414,4 +414,96 @@ it.each([1, 2])('addendum round %s rejects post-write/no-progress/question witho
       expect(h.deps.appendWarning).not.toHaveBeenCalled();
     }
   }
+});
+
+
+// #4516 minimal review fixes: behavioral regressions, written before implementation.
+it.each([
+  'Found https://www.youtube.com/watch?v=abc&t=42 and https://example.com/?q=market.',
+  'See [video](https://www.youtube.com/watch?v=abc) and [evidence](https://example.com/?q=market).',
+  'Found youtube.com/watch?v=abc and example.com?q=market.',
+  '> Would you buy this?\n\nResearch is saved.',
+  'Draft: "Would you buy this?"\n\nResearch is saved.',
+  'Draft copy:\nWould you buy this?\n\nResearch is saved.',
+  '**Draft copy:** Would you buy this?\n\nResearch is saved.',
+  '### Draft email\nWould you buy this?\n\nResearch is saved.',
+  'Quoted copy: “Would you buy this?”\n\nResearch is saved.',
+  '```draft\nWould you buy this?\n```\nResearch is saved.',
+])('small fix1 ignores non-question copy: %s', content => {
+  expect(responseAsksUser({ content })).toBe(false);
+});
+it.each([
+  'See [video](https://youtube.com/watch?v=x). Which region?\nPartial results saved.',
+  'Which region?\n\nDraft copy:\nWould you buy this?',
+  'Draft: "Would you buy this?" Should I send it?',
+  '> Would you buy this?\n\nShould I send it?',
+  'Which region？\nhttps://example.com/?q=x',
+  'Should I open https://example.com?',
+  'Should I open example.com?',
+])('small fix1 retains actual question: %s', content => {
+  expect(responseAsksUser({ content })).toBe(true);
+});
+it.each([
+  { pendingApprovalDeck: { deckId: 'd' } },
+  { toolCalls: [{ name: 'ask_user_question' }] },
+  { toolCalls: [{ name: 'present_question_deck' }] },
+  ...['requiresApproval', 'halt', 'awaitingApproval'].map(key => ({ toolCalls: [{ result: { [key]: true } }] })),
+  { workPlanTurnDisposition: { kind: 'awaiting_input' } },
+])('small fix1 retains approval guards %#', fields => {
+  expect(responseAsksUser({ content: 'Draft: "Ready?"', ...fields })).toBe(true);
+});
+it.each(['soft', 'hard'] as const)('small fix1 %s question posts one paused/reply note even before footer', async timeout => {
+  const h = harness(); h.read();
+  h.messages.push({ role: 'assistant', content: 'Which region?' }, { role: 'assistant', content: 'Partial work saved.' });
+  await h.after({ timeout }); await h.after({ timeout });
+  expect(h.store.peek('s')!.stopReason).toBe('question_or_approval');
+  expect(h.queue).toHaveLength(0);
+  expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+  expect((h.deps.appendWarning as jest.Mock).mock.calls[0][0]).toMatch(/paused.*reply/i);
+});
+it('small fix1 does not post the question note after newer input races the stop', async () => {
+  const h = harness(); h.read(); h.messages.push({ role: 'assistant', content: 'Which region?' });
+  const stop = h.store.stop.bind(h.store);
+  jest.spyOn(h.store, 'stop').mockImplementation(async (...args) => {
+    const stopped = await stop(...args);
+    h.messages.push({ role: 'user', content: 'Europe', timestamp: at(ROOT + 500) });
+    return stopped;
+  });
+  await h.after(); expect(h.deps.appendWarning).not.toHaveBeenCalled();
+});
+it.each(['empty', 'done', 'pending', 'unsettled', 'tainted'] as const)('small fix2 first-round crash warning only for uncertainty: %s', async kind => {
+  const h = harness({ tainted: kind === 'tainted', writes: kind === 'empty' || kind === 'tainted' ? {} : {
+    k: { s: kind === 'done' ? 'd' : kind === 'pending' ? 'p' : 'u', t: 'send_email', k: 'send', e: [], r: 1 },
+  } });
+  await h.after({ timeout: null, errored: true });
+  expect(h.deps.appendWarning).toHaveBeenCalledTimes(['pending', 'unsettled', 'tainted'].includes(kind) ? 1 : 0);
+});
+it('small fix2 first-round decision read failure stays silent without uncertain writes', async () => {
+  const h = harness();
+  jest.spyOn(h.store, 'read').mockRejectedValueOnce(new Error('read failed'));
+  await h.after({ timeout: null, errored: true });
+  expect(h.deps.appendWarning).not.toHaveBeenCalled();
+});
+it('small fix2 resumed crash still warns without writes', async () => {
+  const h = harness({ round: 2 });
+  await h.after({ timeout: null, errored: true });
+  expect(h.deps.appendWarning).toHaveBeenCalledTimes(1);
+});
+it.each(['External Service Unavailable', 'Research/Lookup Timeout'])('small fix4 real %s formats never advance', async label => {
+  // These are the warning headers emitted by AgentModeService.formatToolError.
+  for (const prefix of ['', '⚠️ ', 'Warning: ']) {
+    const text = `${prefix}${label}: web_search\nReason: timeout\nIMPORTANT: Keep partial results.`;
+    for (const content of [text, JSON.stringify(text), buildToolResponseS3Header('tool-responses/s/error.txt', 10000) + text]) {
+      const h = harness(); h.read(content); await h.after();
+      expect(h.queue).toHaveLength(0);
+      expect(h.store.peek('s')!.stopReason).toBe('no_progress');
+    }
+  }
+});
+
+it('small fix2 list taint alone does not imply an unfinished action on first-round failure', async () => {
+  const h = harness({ tainted: true });
+  h.messages[0].content = '1. Create a market list\n2. Create a summary doc';
+  await h.after({ timeout: null, errored: true });
+  expect(h.deps.appendWarning).not.toHaveBeenCalled();
 });

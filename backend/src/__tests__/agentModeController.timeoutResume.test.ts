@@ -101,7 +101,7 @@ import { TIMEOUT_RESUME_INSTANCE_ID } from '../services/agentMode/timeoutResumeR
 import { chatbotDb } from '../services/chatbotService';
 import { generateMarketingResponseWorkerService } from '../services/generateMarketingResponseWorkerService';
 import { userDb, orgDb } from '../services/db';
-import { InMemoryTimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
+import { createTimeoutResumeGuard, InMemoryTimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import { contentTokens, TIMEOUT_RESUME_OWNER_ALLOWLIST } from '../services/agentMode/timeoutResume';
 
 /** the static owner allowlist (#4516: no env gate) */
@@ -174,6 +174,56 @@ describe('ENG-3394: portal /generate timeout resume', () => {
   });
 
   afterEach(() => { ownerAllowlist.delete(ownerId); jest.restoreAllMocks(); });
+
+
+  it.each(['recent', 'expired', 'future', 'missing', 'done'] as const)('small fix3 stored stopped user_input context has bounded lifetime: %s', async age => {
+    setOrgOptIn(false); ownerAllowlist.delete(ownerId);
+    const now = Date.now(); jest.spyOn(Date, 'now').mockReturnValue(now);
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
+      chainId: 'prior', round: 2, status: 'stopped', stopReason: age === 'done' ? 'done' : 'user_input',
+      rootAt: now - 1000, startedAt: now - 1000, v: 0,
+      updatedAt: age === 'missing' ? undefined : now + (age === 'future' ? 1 : age === 'expired' ? -30 * 60 * 1000 - 1 : -30 * 60 * 1000),
+    } as any });
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    const content = (mockWorker.runInWorker.mock.calls[0][0] as any).messageContent;
+    if (age === 'recent') {
+      expect(content).toMatch(/earlier action may still finish/i);
+      expect(content).toMatch(/not.*(?:consent|approval)/i);
+    } else expect(content).not.toMatch(/earlier action may still finish/i);
+  });
+
+  it.each(['off', 'fail-open', 'busy-retry'] as const)('small fix5 actual first-send/followup/next-send sequence: %s', async mode => {
+    setOrgOptIn(true);
+    const t = Date.now();
+    const scope = { chainId: 'first', round: 1, chainStartMs: t - 1000, owner: 'first-server', fence: 1 };
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
+      chainId: scope.chainId, round: 1, status: 'active', rootAt: scope.chainStartMs,
+      startedAt: scope.chainStartMs, updatedAt: t, v: 0, phase: 'running', owner: scope.owner, fence: 1,
+    } });
+    messages.push({ role: 'user', content: 'Send the requested emails', timestamp: new Date(scope.chainStartMs).toISOString() });
+    const guard = createTimeoutResumeGuard({ store: mockStoreBox.store, sessionId, scope, history: messages, log: () => {} });
+    expect((await guard.admit('send_email', { to: 'first@example.com' })).allow).toBe(true);
+    if (mode === 'busy-retry') {
+      (sessionActiveRunGuard.claim as jest.Mock).mockResolvedValueOnce({ status: 'busy' });
+      const busy = makeRes(); await agentModeController.generateResponse(makeReq(), busy);
+      expect(busy.statusCode).toBe(409);
+      expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('user_input');
+    }
+    if (mode === 'fail-open') (sessionActiveRunGuard.claim as jest.Mock).mockRejectedValueOnce(new Error('guard unavailable'));
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    await cronJobRegistry.drain(1000);
+    const followup = mockWorker.runInWorker.mock.calls[0][0] as any;
+    expect((await guard.admit('send_email', { to: 'next@example.com' })).allow).toBe(true);
+    expect(followup.messageContent).toMatch(/earlier action may still finish/i);
+    expect(followup).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ chainId: 'first', status: 'stopped', stopReason: 'user_input' });
+    const resumed = createTimeoutResumeGuard({ store: mockStoreBox.store, sessionId, scope: { ...scope, round: 2 }, history: messages, log: () => {} });
+    expect((await resumed.admit('send_email', {})).allow).toBe(false);
+    mockStoreBox.store.peek(sessionId).fence = 2;
+    expect((await guard.admit('send_email', {})).allow).toBe(false);
+  });
 
   it('default off: an org that has not opted in arms nothing and sends no scope to the worker', async () => {
     setOrgOptIn(undefined);

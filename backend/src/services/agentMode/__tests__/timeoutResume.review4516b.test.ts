@@ -248,13 +248,13 @@ describe('issue 6: a short visible note when the chain stops silently after prom
   });
 
   it('no duplicate note: a second decision for the same finished round adds nothing', async () => {
-    const h = harness(REQUEST, { intent: { tainted: true } });
+    const h = harness('Research this topic', { intent: { tainted: true } });
     await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT);
     await afterTimeoutResumeRound(ctx, 1, { timeout: null, errored: true }, h.deps, ROOT);
     expect(h.notes).toHaveLength(1);
   });
 
-  it('no note when the user took over, asked to stop, was asked a question, or the turn ended normally', async () => {
+  it('only the timed-out question gets a reply prompt, not takeover, cancellation or a normal end', async () => {
     const userMsg = harness(REQUEST);
     userMsg.messages.push({ role: 'user', content: 'actually stop', timestamp: at(500) });
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, userMsg.deps, ROOT);
@@ -264,7 +264,8 @@ describe('issue 6: a short visible note when the chain stops silently after prom
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft', asksUser: true }, asked.deps, ROOT);
     const normal = harness(REQUEST);
     await afterTimeoutResumeRound(ctx, 1, { timeout: null }, normal.deps, ROOT);
-    for (const h of [userMsg, cancelled, asked, normal]) {
+    expect(asked.notes).toEqual([expect.stringMatching(/paused.*reply/i)]);
+    for (const h of [userMsg, cancelled, normal]) {
       expect(h.store.peek('s1')!.status).toBe('stopped');
       expect(h.notes).toEqual([]);
     }

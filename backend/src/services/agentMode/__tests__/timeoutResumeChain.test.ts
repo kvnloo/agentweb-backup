@@ -100,6 +100,29 @@ describe('afterTimeoutResumeRound', () => {
     expect(h.store.peek('s1')!.stopReason).toBe('done');
   });
 
+  it('resumes a voluntary partial list ending at four of six, then stops at six', async () => {
+    const h = harness({ perRound: (round, hh) => {
+      completeItems(hh, round, 2);
+      hh.messages.push({ role: 'assistant', content: 'Partial results. Let me know if you want the rest.' });
+      return { timeout: null };
+    } });
+    completeItems(h, 1, 2);
+    await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT);
+    await h.flush();
+    expect(h.rounds.map(r => r.round)).toEqual([2, 3]);
+    expect(h.rounds[1].directive).toMatch(/Start with item 5\b/);
+    expect(h.store.peek('s1')!.stopReason).toBe('done');
+  });
+
+  it.each(['first', 'read only', 'approval'] as const)('does not extend voluntary partial list ending: %s', async kind => {
+    const round = kind === 'first' ? 1 : 2;
+    const h = harness({ intent: { round } });
+    completeItems(h, 1, 2);
+    if (kind === 'approval') completeItems(h, 2, 2);
+    await afterTimeoutResumeRound(ctx, round, { timeout: null, asksUser: kind === 'approval' }, h.deps, ROOT);
+    expect(h.store.peek('s1')!.stopReason).toBe(kind === 'approval' ? 'question_or_approval' : 'not_timed_out');
+  });
+
   it('logs are content-free and carry spend', async () => {
     const h = harness({ perRound: (round, hh) => { completeItems(hh, round, 4); return { timeout: null }; } });
     completeItems(h, 1, 2);
