@@ -511,8 +511,7 @@ export async function getZomaReadiness(
     email: user.email, payment, meta, writes_enabled, ads_experience: adsExperience, blocker, next_step: null,
     google_ads: { available: false, ready: false, accounts: [], writes_enabled: false, reason: 'google_ads_provider_disabled' },
   };
-  const connectFailure = parseZomaConnectFailure(user.zomaLastConnectFailure);
-  if (connectFailure) readiness.connect_failure = connectFailure;
+
 
   // ENG-2823: Google Ads is provider #2. Connecting either platform is enough to use Zoma;
   // a missing one is offered with its own connect link but is not a required next step.
@@ -575,6 +574,11 @@ export async function getZomaReadiness(
       }
     }
     readiness.linkedin_ads = li;
+  }
+
+  const failure = parseZomaConnectFailure(user.zomaLastConnectFailure);
+  if (failure && (failure.platform === 'meta' || readiness[failure.platform]?.available)) {
+    readiness.connect_failure = failure;
   }
   if (mintLinks && deps.getPlan && !readOnly) {
     const plan = await deps.getPlan(userId, audience);
@@ -818,10 +822,18 @@ function setupSignature(r: ZomaReadiness, planPart?: string): string {
     // A plan that could not be read is unknown, never a state of its own.
     planPart ?? (r.plan?.check_failed ? 'plan:?' : r.plan && !r.plan.publish_enabled ? `plan:${r.plan.status}` : 'plan:ok'),
   ];
-  // A failed browser connect is a change the waiting agent must hear about. Added only when present, so a
-  // setup_state minted without one reads the same as before this field existed.
-  if (r.connect_failure) parts.push(`connect_failure:${r.connect_failure.platform}:${r.connect_failure.at}`);
   return JSON.stringify(parts);
+}
+
+function failureTag(r: ZomaReadiness): string | undefined {
+  const f = r.connect_failure;
+  return f && setupStateToken(`${f.platform}:${f.at}`);
+}
+
+function setupStateFor(r: ZomaReadiness): string {
+  const base = setupStateToken(setupSignature(r));
+  const tag = failureTag(r);
+  return tag ? `${base}.${tag}` : base;
 }
 
 /** Every plan part a setup signature can carry (Stripe subscription statuses, no plan, plan ok, unknown). */
@@ -832,7 +844,12 @@ const PLAN_PARTS = ['plan:?', 'plan:ok', 'plan:none', 'plan:incomplete', 'plan:i
  * Does the setup in `r` match the setup_state `token`? A token minted while the plan could not be read
  * ('plan:?') matches on everything else; a read whose plan failed is not evidence of a change either.
  */
-function matchesSetupState(r: ZomaReadiness, token: string): boolean {
+function matchesSetupState(r: ZomaReadiness, token: string, tagChanged = false): boolean {
+  const [base, tag] = token.split('.');
+  return (tag !== failureTag(r)) === tagChanged && matchesSetupBase(r, base);
+}
+
+function matchesSetupBase(r: ZomaReadiness, token: string): boolean {
   if (setupStateToken(setupSignature(r)) === token) return true;
   // The token was minted while the plan could not be read: compare everything but the plan.
   if (setupStateToken(setupSignature(r, 'plan:?')) === token) return true;
@@ -886,12 +903,12 @@ async function waitForSetupChange(
   const watchMeta = metaSide !== undefined && metaBefore !== null;
   // Nothing else to compare against: say so now instead of a silent 45s wait on an account Meta would not read.
   if (metaSide && !watchMeta && since === undefined) return { skipped: 'meta_read_failed' };
-  const baseline = since ?? setupStateToken(setupSignature(first));
+  const baseline = since ?? setupStateFor(first);
   // The Meta-side step already shows as done on the ad account: nothing to wait for.
   if (watchMeta && (metaBefore === 'accepted' || metaBefore === 'set')) return { changed: true, seconds: 0, baseline, startedAt, already: true };
   if (since !== undefined && !matchesSetupState(first, since)) return { changed: true, seconds: 0, baseline, startedAt };
   let lastPlan = watchPlan ? first.plan : undefined;
-  const signatureOf = (r: ZomaReadiness) => setupSignature({ ...r, plan: lastPlan });
+  const signatureOf = (r: ZomaReadiness) => setupStateFor({ ...r, plan: lastPlan });
   const before = `${signatureOf(first)}|${watchMeta ? metaBefore : ''}`;
   const start = deps.now();
   const polls = Math.floor(ZOMA_STATUS_WAIT_MS / ZOMA_STATUS_WAIT_POLL_MS);
@@ -948,7 +965,7 @@ export async function runZomaTool(
       ? { step: rawStep as ZomaMetaSideStep, accountId: rawAccount }
       : undefined;
     const rawSince = (args as { since?: unknown } | null | undefined)?.since;
-    const since = typeof rawSince === 'string' && /^[0-9a-f]{12}$/.test(rawSince) ? rawSince : undefined;
+    const since = typeof rawSince === 'string' && /^[0-9a-f]{12}(?:\.[0-9a-f]{12})?$/.test(rawSince) ? rawSince : undefined;
     // ENG-3128: an agent that asked "How familiar are you with ads?" in chat records the answer here.
     const raw = (args as { ads_experience?: unknown } | null | undefined)?.ads_experience;
     let newAnswer = false;
@@ -971,7 +988,7 @@ export async function runZomaTool(
     const skippedWait = wantsWait && newAnswer;
     const needsSince = wantsWait && !newAnswer && since === undefined && metaSide === undefined;
     const readiness = await getZomaReadiness(context.userId, deps, { ...(context.readOnly ? { readOnly: true } : {}), ...audience });
-    const setupState = setupStateToken(setupSignature(readiness));
+    const setupState = setupStateFor(readiness);
     // A change between the last poll and this final read still counts.
     const waited = waiting ? { changed: waiting.changed || !matchesSetupState(readiness, waiting.baseline), seconds: waiting.seconds } : undefined;
     // ENG-3134: a friend's whole answer is the thank-you — no checklist, links or setup state.
@@ -995,7 +1012,7 @@ export async function runZomaTool(
     // The change is a failure page the user is looking at: shown during this wait, or the only difference from since.
     const failure = readiness.connect_failure;
     const failedConnect = waited.changed && waiting !== undefined && !waiting.already && failure !== undefined
-      && (Date.parse(failure.at) >= waiting.startedAt || matchesSetupState({ ...readiness, connect_failure: undefined }, waiting.baseline));
+      && (Date.parse(failure.at) >= waiting.startedAt || matchesSetupState(readiness, waiting.baseline, true));
     const lead = waiting?.already
       ? (metaSide!.step === 'meta_payment_method'
         ? `Meta already shows a payment method on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with the payment-method error, tell the user the card on that ad account is not working (expired or declined) and needs fixing in Meta's billing. Current setup:`

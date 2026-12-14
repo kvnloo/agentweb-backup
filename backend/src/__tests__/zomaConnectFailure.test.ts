@@ -65,7 +65,8 @@ function deps(over: Record<string, unknown> = {}) {
     createPaymentMethodSetupSession: jest.fn(),
     buildMetaConnectUrl: jest.fn().mockResolvedValue(CONNECT),
     googleEnabled: () => false,
-    xAdsEnabled: () => false,
+    xAdsEnabled: () => true,
+    buildXAdsConnectUrl: jest.fn().mockResolvedValue(CONNECT),
     linkedInAdsEnabled: () => false,
     pagesUrl: () => 'https://api.agentweb.pro',
     now: () => NOW,
@@ -101,6 +102,18 @@ describe('zoma_status and a failed browser connect', () => {
     expect(r.summary).toMatch(/^The user's browser connect did not finish/);
   });
 
+  it('a second failure between calls leads with the failure, not a finished step', async () => {
+    const attempt = (ms: number) => deps({ getUser: jest.fn().mockResolvedValue(user({
+      zomaLastConnectFailure: xFailure(new Date(NOW - ms).toISOString()),
+    })) });
+    const since = (await status(attempt(120_000))).setup_state;
+    const r = await status(attempt(60_000), { wait: true, since });
+    expect(r.waited).toEqual({ changed: true, seconds: 0 });
+    expect(r.summary).toMatch(/^The user's browser connect did not finish/);
+    expect(r.setup_state.split('.')[0]).toBe(since.split('.')[0]);
+    expect(r.setup_state).not.toBe(since);
+  });
+
   it('an old failure next to a step the user did finish: the finished step leads', async () => {
     const old = xFailure(new Date(NOW - 3_600_000).toISOString());
     const since = (await status(deps({ getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure: old, zomaAdsExperience: 'new_to_ads' })) }))).setup_state;
@@ -119,13 +132,21 @@ describe('zoma_status and a failed browser connect', () => {
   });
 
   it('without a stored failure the setup_state is what it was before this field existed', async () => {
-    const plain = (await status(deps())).setup_state;
-    const junk = (await status(deps({ getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure: { platform: 'toString', title: 't', message: 'm', at: 'x' } })) }))).setup_state;
+    const plain = (await status(deps({ xAdsEnabled: () => false }))).setup_state;
+    const junk = (await status(deps({ xAdsEnabled: () => false, getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure: { platform: 'toString', title: 't', message: 'm', at: 'x' } })) }))).setup_state;
     const withOne = (await status(deps({ getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure: xFailure() })) }))).setup_state;
     expect(junk).toBe(plain);
-    expect(withOne).not.toBe(plain);
+    expect(withOne.split('.')[0]).toBe((await status(deps())).setup_state);
     // The pre-change token for this exact setup (computed on origin/main before this change).
     expect(plain).toBe(EXPECTED_PLAIN_STATE);
+  });
+
+  it('hides a stored LinkedIn failure when LinkedIn is not offered', async () => {
+    const stored = { ...xFailure(), platform: 'linkedin_ads', title: 'LinkedIn Ads not connected' };
+    const r = await status(deps({ xAdsEnabled: () => false, getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure: stored })) }));
+    expect(r.connect_failure).toBeUndefined();
+    expect(r.summary).not.toContain('LinkedIn');
+    expect(r.setup_state).toBe(EXPECTED_PLAIN_STATE);
   });
 
   it('a plain status shows the last failure on the checklist', async () => {
@@ -339,6 +360,14 @@ describe('Meta callback (link from zoma_status)', () => {
     expect(connectFailures.record).toHaveBeenCalledWith('u1', expect.objectContaining({
       platform: 'meta', title: 'Meta not connected', message: 'Meta was not connected. Zoma needs access to your ad account to continue.',
     }));
+  });
+
+  it('includes the full Meta decline page in the status summary', async () => {
+    const { d, connectFailures } = metaDeps();
+    await completeMetaConnect({ state: 's', error: 'access_denied', error_reason: 'user_denied' }, d);
+    const zomaLastConnectFailure = connectFailures.record.mock.calls[0][1];
+    const r = await status(deps({ getUser: jest.fn().mockResolvedValue(user({ zomaLastConnectFailure })) }));
+    expect(r.summary).toContain('The last Meta connect did not finish. The page told the user: "Meta not connected. Meta was not connected. Zoma needs access to your ad account to continue."');
   });
 
   it('no ad account on that Facebook login: recorded with the page\'s words', async () => {
