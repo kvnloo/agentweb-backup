@@ -34,7 +34,7 @@ import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
 import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
-import { isMetaAssetLibraryTool, runMetaAssetLibraryTool } from './metaToolkitAssetLibrary';
+import { isMetaAssetLibraryTool, parseAssetLibraryArgs, runMetaAssetLibraryTool } from './metaToolkitAssetLibrary';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
 import { EXPERIMENT_WRITE_KIND, isMetaExperimentWrite, isMetaExperimentWriteTool, runMetaExperimentWriteTool } from './metaToolkitExperimentWrites';
 import { EVENT_SOURCE_WRITE_KIND, isMetaEventSourceTool, isMetaEventSourceWrite, runMetaEventSourceTool } from './metaToolkitEventSources';
@@ -791,6 +791,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
+  // Account selection itself can read Graph insights on a cold cache.
+  if (isMetaAssetLibraryTool(request.toolName)) parseAssetLibraryArgs(args);
   return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
