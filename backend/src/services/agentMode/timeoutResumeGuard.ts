@@ -36,20 +36,41 @@ export interface TimeoutResumeRead {
   spendMicroUsd?: number;
 }
 
-export type ClaimWriteResult = 'claimed' | 'conflict' | 'gone';
+export type ClaimWriteResult = 'claimed' | 'conflict' | 'gone' | 'fenced';
+
+/** Ownership of a round: `owner: null` persists it released (adoptable at once by any instance). */
+export interface RoundLease { owner: string | null; fence?: number }
+/** The fence a write is made under; a write from a superseded owner is refused. */
+export interface WriteLease { owner?: string; fence?: number }
 
 export interface TimeoutResumeStore {
   read(sessionId: string): Promise<TimeoutResumeRead>;
   /** Start a new chain, replacing any earlier one on the session. */
   arm(sessionId: string, intent: TimeoutResumeIntent): Promise<boolean>;
-  /** Single claim of the next round: true for exactly one caller per finished round. */
-  claimRound(sessionId: string, chainId: string, fromRound: number, now: number): Promise<boolean>;
-  stop(sessionId: string, chainId: string, reason: string, now: number): Promise<void>;
+  /**
+   * Single claim of the next round: true for exactly one caller per finished round. Persists the
+   * round as `pending` (with its lease, when given) BEFORE the caller schedules anything, so a death
+   * between here and the round starting leaves a durable round another instance can pick up.
+   */
+  claimRound(sessionId: string, chainId: string, fromRound: number, now: number, lease?: RoundLease): Promise<boolean>;
+  /** `fence` given = only while that fence still holds (a superseded owner cannot stop the chain). */
+  stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<void>;
   taint(sessionId: string, chainId: string): Promise<void>;
-  /** Claim a write target, conditional on the chain being active and the ledger version unchanged. */
-  claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number): Promise<ClaimWriteResult>;
+  /** Claim a write target, conditional on the chain being active, the ledger version unchanged and (when given) the lease. */
+  claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number, lease?: WriteLease): Promise<ClaimWriteResult>;
   settleWrite(sessionId: string, chainId: string, key: string, status: 'd' | 'u', id?: string): Promise<void>;
   releaseWrite(sessionId: string, chainId: string, key: string): Promise<void>;
+  // Deploy recovery (the ENG-324 lease, on this same attribute).
+  /** pending -> running, by the round's owner under its fence */
+  startRound(sessionId: string, chainId: string, round: number, owner: string, fence: number, now: number): Promise<boolean>;
+  /** refresh the owner's heartbeat; false = the lease is no longer ours (adopted, superseded or stopped) */
+  heartbeat(sessionId: string, chainId: string, owner: string, fence: number, now: number): Promise<boolean>;
+  /** give a pending round back (draining): any instance may adopt it at once */
+  release(sessionId: string, chainId: string, round: number, owner: string, fence: number, now: number): Promise<boolean>;
+  /** single-winner takeover of an orphaned round, conditional on the fence observed; bumps the fence */
+  adopt(sessionId: string, chainId: string, observedFence: number | undefined, owner: string, now: number): Promise<boolean>;
+  /** sessions with an active chain whose session changed since `sinceMs` */
+  listActive(sinceMs: number): Promise<string[]>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -75,21 +96,58 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
     return { intent: i ? structuredClone(i) : undefined, spendMicroUsd: this.spend.get(sessionId) };
   }
   async arm(sessionId: string, intent: TimeoutResumeIntent) { this.intents.set(sessionId, structuredClone({ writes: {}, ...intent })); return true; }
-  async claimRound(sessionId: string, chainId: string, fromRound: number, now: number) {
+  async claimRound(sessionId: string, chainId: string, fromRound: number, now: number, lease?: RoundLease) {
     const i = this.live(sessionId, chainId);
     if (!i || i.status !== 'active' || i.round !== fromRound) return false;
-    i.round = fromRound + 1; i.updatedAt = now; i.v += 1;
+    if (lease?.fence !== undefined && i.fence !== lease.fence) return false;
+    i.round = fromRound + 1; i.updatedAt = now; i.v += 1; i.phase = 'pending';
+    if (lease) {
+      i.hb = now;
+      if (lease.owner === null) delete i.owner; else i.owner = lease.owner;
+    }
     return true;
   }
-  async stop(sessionId: string, chainId: string, reason: string, now: number) {
+  async stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number) {
     const i = this.live(sessionId, chainId);
-    if (!i) return;
+    if (!i || (fence !== undefined && i.fence !== fence)) return;
     i.status = 'stopped'; i.stopReason = reason; i.updatedAt = now;
   }
+  private leased(sessionId: string, chainId: string, owner: string, fence: number) {
+    const i = this.live(sessionId, chainId);
+    return i && i.status === 'active' && i.owner === owner && i.fence === fence ? i : undefined;
+  }
+  async startRound(sessionId: string, chainId: string, round: number, owner: string, fence: number, now: number) {
+    const i = this.leased(sessionId, chainId, owner, fence);
+    if (!i || i.round !== round || i.phase !== 'pending') return false;
+    i.phase = 'running'; i.hb = now; i.rs = now; i.updatedAt = now;
+    return true;
+  }
+  async heartbeat(sessionId: string, chainId: string, owner: string, fence: number, now: number) {
+    const i = this.leased(sessionId, chainId, owner, fence);
+    if (!i) return false;
+    i.hb = now;
+    return true;
+  }
+  async release(sessionId: string, chainId: string, round: number, owner: string, fence: number, _now: number) {
+    const i = this.leased(sessionId, chainId, owner, fence);
+    if (!i || i.round !== round || i.phase !== 'pending') return false;
+    delete i.owner;
+    return true;
+  }
+  async adopt(sessionId: string, chainId: string, observedFence: number | undefined, owner: string, now: number) {
+    const i = this.live(sessionId, chainId);
+    if (!i || i.status !== 'active' || i.fence !== observedFence) return false;
+    i.owner = owner; i.fence = (observedFence ?? 0) + 1; i.hb = now;
+    return true;
+  }
+  async listActive(_sinceMs: number) {
+    return [...this.intents.entries()].filter(([, i]) => i.status === 'active').map(([k]) => k);
+  }
   async taint(sessionId: string, chainId: string) { const i = this.live(sessionId, chainId); if (i) i.tainted = true; }
-  async claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number): Promise<ClaimWriteResult> {
+  async claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number, lease?: WriteLease): Promise<ClaimWriteResult> {
     const i = this.live(sessionId, chainId);
     if (!i || i.status !== 'active') return 'gone';
+    if (isFenced(i, lease)) return 'fenced';
     if (i.v !== expectedV || i.writes?.[key]) return 'conflict';
     i.writes = { ...(i.writes || {}), [key]: { ...entry } };
     i.v += 1;
@@ -114,13 +172,26 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
 export interface DynamoDeps {
   get(params: Record<string, unknown>): Promise<{ Item?: Record<string, unknown> }>;
   update(params: Record<string, unknown>): Promise<unknown>;
+  /** the existing AdminUpdatedAtIndex query; absent = recovery has nothing to list */
+  query?(params: Record<string, unknown>): Promise<{ Items?: Array<Record<string, unknown>>; LastEvaluatedKey?: unknown }>;
   tableName: string;
 }
+
+/** Whether a write lease no longer matches the chain's current owner/fence. */
+export function isFenced(intent: Pick<TimeoutResumeIntent, 'fence' | 'owner'> | undefined, lease: WriteLease | undefined): boolean {
+  if (!lease || lease.fence === undefined) return false;
+  return intent?.fence !== lease.fence || (lease.owner !== undefined && intent?.owner !== lease.owner);
+}
+
+const LIST_MAX_PAGES = 20;
 
 const isConditionFailed = (e: unknown) =>
   (e as any)?.code === 'ConditionalCheckFailedException' || (e as any)?.name === 'ConditionalCheckFailedException';
 
 const N = { '#tr': TIMEOUT_RESUME_ATTRIBUTE, '#c': 'chainId' } as const;
+const LEASE_N = { ...N, '#st': 'status', '#o': 'owner', '#f': 'fence' } as const;
+const LEASED = '#tr.#c = :c AND #tr.#st = :active AND #tr.#o = :o AND #tr.#f = :f';
+const leaseValues = (chainId: string, owner: string, fence: number) => ({ ':c': chainId, ':active': 'active', ':o': owner, ':f': fence });
 
 export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeStore {
   const update = (params: Record<string, unknown>) => deps.update({ TableName: deps.tableName, ...params });
@@ -155,21 +226,87 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
       ExpressionAttributeNames: { '#tr': TIMEOUT_RESUME_ATTRIBUTE },
       ExpressionAttributeValues: { ':i': { writes: {}, ...intent } },
     }),
-    claimRound: (sessionId, chainId, fromRound, now) => tryUpdate({
-      Key: { sessionId },
-      UpdateExpression: 'SET #tr.#r = :next, #tr.#u = :now, #tr.#v = #tr.#v + :one',
-      ConditionExpression: '#tr.#c = :c AND #tr.#st = :active AND #tr.#r = :from',
-      ExpressionAttributeNames: { ...N, '#r': 'round', '#u': 'updatedAt', '#v': 'v', '#st': 'status' },
-      ExpressionAttributeValues: { ':c': chainId, ':active': 'active', ':from': fromRound, ':next': fromRound + 1, ':now': now, ':one': 1 },
-    }),
-    async stop(sessionId, chainId, reason, now) {
+    claimRound: (sessionId, chainId, fromRound, now, lease) => {
+      const fenced = lease?.fence !== undefined;
+      const owned = !!lease && lease.owner !== null;
+      return tryUpdate({
+        Key: { sessionId },
+        UpdateExpression: 'SET #tr.#r = :next, #tr.#u = :now, #tr.#v = #tr.#v + :one, #tr.#ph = :pending'
+          + (lease ? ', #tr.#hb = :now' : '')
+          + (owned ? ', #tr.#o = :o' : '')
+          + (lease && !owned ? ' REMOVE #tr.#o' : ''),
+        ConditionExpression: '#tr.#c = :c AND #tr.#st = :active AND #tr.#r = :from' + (fenced ? ' AND #tr.#f = :f' : ''),
+        ExpressionAttributeNames: {
+          ...N, '#r': 'round', '#u': 'updatedAt', '#v': 'v', '#st': 'status', '#ph': 'phase',
+          ...(lease ? { '#hb': 'hb', '#o': 'owner' } : {}), ...(fenced ? { '#f': 'fence' } : {}),
+        },
+        ExpressionAttributeValues: {
+          ':c': chainId, ':active': 'active', ':from': fromRound, ':next': fromRound + 1, ':now': now, ':one': 1, ':pending': 'pending',
+          ...(owned ? { ':o': lease!.owner } : {}), ...(fenced ? { ':f': lease!.fence } : {}),
+        },
+      });
+    },
+    async stop(sessionId, chainId, reason, now, fence) {
       await tryUpdate({
         Key: { sessionId },
         UpdateExpression: 'SET #tr.#st = :stopped, #tr.#sr = :reason, #tr.#u = :now',
-        ConditionExpression: '#tr.#c = :c',
-        ExpressionAttributeNames: { ...N, '#st': 'status', '#sr': 'stopReason', '#u': 'updatedAt' },
-        ExpressionAttributeValues: { ':c': chainId, ':stopped': 'stopped', ':reason': reason, ':now': now },
+        ConditionExpression: '#tr.#c = :c' + (fence !== undefined ? ' AND #tr.#f = :f' : ''),
+        ExpressionAttributeNames: { ...N, '#st': 'status', '#sr': 'stopReason', '#u': 'updatedAt', ...(fence !== undefined ? { '#f': 'fence' } : {}) },
+        ExpressionAttributeValues: { ':c': chainId, ':stopped': 'stopped', ':reason': reason, ':now': now, ...(fence !== undefined ? { ':f': fence } : {}) },
       });
+    },
+    startRound: (sessionId, chainId, round, owner, fence, now) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'SET #tr.#ph = :running, #tr.#hb = :now, #tr.#rs = :now, #tr.#u = :now',
+      ConditionExpression: `${LEASED} AND #tr.#r = :r AND #tr.#ph = :pending`,
+      ExpressionAttributeNames: { ...LEASE_N, '#ph': 'phase', '#hb': 'hb', '#rs': 'rs', '#u': 'updatedAt', '#r': 'round' },
+      ExpressionAttributeValues: { ...leaseValues(chainId, owner, fence), ':r': round, ':pending': 'pending', ':running': 'running', ':now': now },
+    }),
+    heartbeat: (sessionId, chainId, owner, fence, now) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'SET #tr.#hb = :now',
+      ConditionExpression: LEASED,
+      ExpressionAttributeNames: { ...LEASE_N, '#hb': 'hb' },
+      ExpressionAttributeValues: { ...leaseValues(chainId, owner, fence), ':now': now },
+    }),
+    release: (sessionId, chainId, round, owner, fence) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'REMOVE #tr.#o',
+      ConditionExpression: `${LEASED} AND #tr.#r = :r AND #tr.#ph = :pending`,
+      ExpressionAttributeNames: { ...LEASE_N, '#ph': 'phase', '#r': 'round' },
+      ExpressionAttributeValues: { ...leaseValues(chainId, owner, fence), ':r': round, ':pending': 'pending' },
+    }),
+    adopt: (sessionId, chainId, observedFence, owner, now) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'SET #tr.#o = :o, #tr.#f = :nf, #tr.#hb = :now',
+      ConditionExpression: '#tr.#c = :c AND #tr.#st = :active AND '
+        + (observedFence === undefined ? 'attribute_not_exists(#tr.#f)' : '#tr.#f = :f'),
+      ExpressionAttributeNames: { ...N, '#st': 'status', '#o': 'owner', '#f': 'fence', '#hb': 'hb' },
+      ExpressionAttributeValues: {
+        ':c': chainId, ':active': 'active', ':o': owner, ':nf': (observedFence ?? 0) + 1, ':now': now,
+        ...(observedFence === undefined ? {} : { ':f': observedFence }),
+      },
+    }),
+    async listActive(sinceMs) {
+      if (!deps.query) return [];
+      const ids: string[] = [];
+      let start: unknown;
+      for (let page = 0; page < LIST_MAX_PAGES; page++) {
+        const out = await deps.query({
+          TableName: deps.tableName,
+          IndexName: 'AdminUpdatedAtIndex',
+          KeyConditionExpression: 'adminListPartition = :p AND updatedAt >= :since',
+          FilterExpression: '#tr.#st = :active',
+          ProjectionExpression: 'sessionId',
+          ExpressionAttributeNames: { '#tr': TIMEOUT_RESUME_ATTRIBUTE, '#st': 'status' },
+          ExpressionAttributeValues: { ':p': 'all', ':since': new Date(sinceMs).toISOString(), ':active': 'active' },
+          ...(start ? { ExclusiveStartKey: start } : {}),
+        });
+        for (const item of out.Items || []) if (typeof item.sessionId === 'string') ids.push(item.sessionId);
+        start = out.LastEvaluatedKey;
+        if (!start) break;
+      }
+      return ids;
     },
     async taint(sessionId, chainId) {
       await tryUpdate({
@@ -180,21 +317,30 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
         ExpressionAttributeValues: { ':c': chainId, ':true': true },
       });
     },
-    async claimWrite(sessionId, chainId, key, entry, expectedV) {
+    async claimWrite(sessionId, chainId, key, entry, expectedV, lease) {
+      const fenced = lease?.fence !== undefined;
+      const owned = fenced && lease!.owner !== undefined;
       try {
         await update({
           Key: { sessionId },
           UpdateExpression: 'SET #tr.#w.#k = :e, #tr.#v = :nextV',
-          ConditionExpression: '#tr.#c = :c AND #tr.#st = :active AND #tr.#v = :v AND attribute_not_exists(#tr.#w.#k)',
-          ExpressionAttributeNames: { ...N, '#w': 'writes', '#k': key, '#v': 'v', '#st': 'status' },
-          ExpressionAttributeValues: { ':c': chainId, ':active': 'active', ':v': expectedV, ':nextV': expectedV + 1, ':e': entry },
+          ConditionExpression: '#tr.#c = :c AND #tr.#st = :active AND #tr.#v = :v AND attribute_not_exists(#tr.#w.#k)'
+            + (fenced ? ' AND #tr.#f = :f' : '') + (owned ? ' AND #tr.#o = :o' : ''),
+          ExpressionAttributeNames: {
+            ...N, '#w': 'writes', '#k': key, '#v': 'v', '#st': 'status', ...(fenced ? { '#f': 'fence' } : {}), ...(owned ? { '#o': 'owner' } : {}),
+          },
+          ExpressionAttributeValues: {
+            ':c': chainId, ':active': 'active', ':v': expectedV, ':nextV': expectedV + 1, ':e': entry,
+            ...(fenced ? { ':f': lease!.fence } : {}), ...(owned ? { ':o': lease!.owner } : {}),
+          },
         });
         return 'claimed';
       } catch (e) {
         if (!isConditionFailed(e)) throw e;
-        // Tell a moved version (retry) apart from a chain that is gone (never retry).
+        // Tell a moved version (retry) apart from a chain that is gone or a lease that moved (never retry).
         const now = await this.read(sessionId);
-        return now.intent?.chainId === chainId && now.intent.status === 'active' ? 'conflict' : 'gone';
+        if (now.intent?.chainId !== chainId || now.intent.status !== 'active') return 'gone';
+        return isFenced(now.intent, lease) ? 'fenced' : 'conflict';
       }
     },
     async settleWrite(sessionId, chainId, key, status, id) {
@@ -224,6 +370,7 @@ export async function productionTimeoutResumeStore(): Promise<TimeoutResumeStore
   return createDynamoTimeoutResumeStore({
     get: (p) => dynamodb.get(p as any).promise() as any,
     update: (p) => dynamodb.update(p as any).promise(),
+    query: (p) => dynamodb.query(p as any).promise() as any,
     tableName: CHAT_SESSIONS_TABLE_NAME,
   });
 }
@@ -238,6 +385,9 @@ export interface TimeoutResumeScope {
   chainStartMs: number;
   /** epoch ms this round started (reads persisted before it are "earlier in the chain") */
   roundStartMs?: number;
+  /** deploy recovery: the lease this round runs under; writes are refused once it is superseded */
+  fence?: number;
+  owner?: string;
 }
 
 /**
@@ -292,6 +442,17 @@ export function createTimeoutResumeGuard(input: {
   let claimSeq = 0;
   // The request's enumerated items: a create must name exactly one of them.
   const items = summarizeChainProgress(input.history, undefined, scope.chainStartMs).items;
+  // Deploy recovery: the lease this run writes under. Once another instance adopts the chain (fence
+  // bumped), every claim from this run is refused.
+  const lease: WriteLease | undefined = scope.fence !== undefined ? { fence: scope.fence, owner: scope.owner } : undefined;
+  const fencedOut = (tool: string): GuardAdmission => {
+    log(JSON.stringify({ event: 'timeout_resume_guard', sessionId, chainId: scope.chainId, round: scope.round, action: 'fenced', tool }));
+    return {
+      allow: false,
+      deniedBy: 'timeout_resume_fenced',
+      message: `Tool "${tool}" was not run: this run no longer owns this request (another server took it over). Do not retry it. Stop here.`,
+    };
+  };
 
   /** True only once the chain is durably marked as not resumable. */
   const markTainted = async (reason: string, tool: string): Promise<boolean> => {
@@ -327,9 +488,20 @@ export function createTimeoutResumeGuard(input: {
       // Reads are never refused: a continuation may legitimately re-read to verify a change.
       if (target.kind === 'read') return { allow: true, ticket: { kind: 'read' } };
       if (target.kind === 'unresolved') {
-        return unknown(tool, `unresolved_target:${target.reason}`, target.reason === 'ambiguous'
+        const why = target.reason === 'ambiguous'
           ? 'it could not be matched to exactly one item of the request, so it cannot be checked against work already done.'
-          : 'its target (what it would create, change or send to) could not be identified, so it cannot be checked against work already done in this request.');
+          : 'its target (what it would create, change or send to) could not be identified, so it cannot be checked against work already done in this request.';
+        if (lease) {
+          // A superseded run must not run even an untracked write: check the lease first.
+          let current: TimeoutResumeIntent | undefined;
+          try {
+            current = (await store.read(sessionId)).intent;
+          } catch {
+            return storeFailed(tool, 'store_read_failed', 'the record of work already done in this request could not be read.');
+          }
+          if (current?.chainId === scope.chainId && isFenced(current, lease)) return fencedOut(tool);
+        }
+        return unknown(tool, `unresolved_target:${target.reason}`, why);
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         let intent: TimeoutResumeIntent | undefined;
@@ -341,8 +513,11 @@ export function createTimeoutResumeGuard(input: {
         if (!intent || intent.chainId !== scope.chainId || intent.status !== 'active') {
           return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
         }
-        // Only earlier rounds are enforced: this round's own writes are not repeats of finished work.
-        const conflict = findWriteConflict(target, intent.writes, { beforeRound: scope.round, items });
+        if (isFenced(intent, lease)) return fencedOut(tool);
+        // Only earlier work is enforced: this run's own writes in this round are not repeats of
+        // finished work. Under a lease "this run" means this round AND this fence, so a takeover of
+        // the same round number still sees the superseded owner's writes (no replay after takeover).
+        const conflict = findWriteConflict(target, intent.writes, { beforeRound: scope.round, items, fence: scope.fence });
         if (conflict?.entry.s === 'd') {
           return {
             allow: false,
@@ -356,15 +531,20 @@ export function createTimeoutResumeGuard(input: {
         }
         if (ledgerIsFull(intent.writes)) return unknown(tool, 'ledger_full', 'this request has too many writes to track safely.');
         // Each claim gets its own ledger slot, so a round may write one target more than once.
-        const key = `${target.key}.${scope.round}.${claimSeq++}`;
-        const entry: WriteEntry = { s: 'p', t: tool, k: target.kind, e: target.entities, r: scope.round, f: target.family, ...(target.item !== undefined ? { i: target.item } : {}) };
+        // The fence is part of the slot, so a takeover of the same round never collides with the old owner's slots.
+        const key = `${target.key}.${scope.round}${scope.fence !== undefined ? `.f${scope.fence}` : ''}.${claimSeq++}`;
+        const entry: WriteEntry = {
+          s: 'p', t: tool, k: target.kind, e: target.entities, r: scope.round, f: target.family,
+          ...(target.item !== undefined ? { i: target.item } : {}), ...(scope.fence !== undefined ? { fc: scope.fence } : {}),
+        };
         let claimed: ClaimWriteResult;
         try {
-          claimed = await store.claimWrite(sessionId, scope.chainId, key, entry, intent.v);
+          claimed = await store.claimWrite(sessionId, scope.chainId, key, entry, intent.v, lease);
         } catch {
           return storeFailed(tool, 'store_write_failed', 'the record of work already done in this request could not be updated.');
         }
         if (claimed === 'claimed') return { allow: true, ticket: { kind: 'write', key } };
+        if (claimed === 'fenced') return fencedOut(tool);
         if (claimed === 'gone') return unknown(tool, 'chain_gone', 'this automatic continuation is no longer current.');
         // 'conflict': another write moved the ledger; re-read and re-check.
       }

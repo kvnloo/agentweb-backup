@@ -51,6 +51,8 @@ export interface WriteEntry {
   f?: string;
   /** create only: the 1-based request item it fulfils */
   i?: number;
+  /** deploy recovery: the lease fence the claim was made under (absent on unleased chains) */
+  fc?: number;
 }
 
 export interface TimeoutResumeIntent {
@@ -69,6 +71,20 @@ export interface TimeoutResumeIntent {
   /** set when a write could not be resolved to a target: the chain cannot be resumed safely */
   tainted?: boolean;
   writes?: Record<string, WriteEntry>;
+  // Deploy recovery (ENG-324 lease pattern on this same attribute). Absent on a chain armed before
+  // recovery existed; such a chain is never adopted (no run context) and is stopped visibly instead.
+  /** the current round: claimed and not yet started, or running */
+  phase?: 'pending' | 'running';
+  /** instance that holds the current round; absent = released (drain), adoptable at once */
+  owner?: string;
+  /** owner heartbeat, epoch ms; stale => the owner died and the round may be adopted */
+  hb?: number;
+  /** ownership fence, bumped on every adoption; a stale owner's fenced writes are refused */
+  fence?: number;
+  /** epoch ms the current round started running */
+  rs?: number;
+  /** what another instance needs to run a round of this chain */
+  run?: { userId: string; model: string; delegated?: boolean };
 }
 
 export interface OrgLike {
@@ -86,6 +102,11 @@ export function isTimeoutResumeEnabledForOrg(org: OrgLike | null | undefined, en
  * Cheap default-off gate checked before any user/org read: the session owner must be listed in
  * `PORTAL_TIMEOUT_RESUME_ALLOWLIST` (comma-separated user ids). Unset = nobody, no reads.
  */
+/** Whether anyone is allowlisted at all. False = the feature is off: no per-user reads and no global sweep. */
+export function hasTimeoutResumeAllowlist(env: Env = process.env): boolean {
+  return (env.PORTAL_TIMEOUT_RESUME_ALLOWLIST ?? '').split(',').some((v) => v.trim().length > 0);
+}
+
 export function isTimeoutResumeAllowlisted(userId: string | null | undefined, env: Env = process.env): boolean {
   if (!userId) return false;
   return (env.PORTAL_TIMEOUT_RESUME_ALLOWLIST ?? '').split(',').map((v) => v.trim()).filter(Boolean).includes(userId);
@@ -312,15 +333,18 @@ function entryItem(entry: WriteEntry, items: string[] | null | undefined): numbe
 /**
  * An existing ledger entry the target repeats, if any. Only entries from rounds before `beforeRound`
  * are enforced: a round's own writes are its business (and same-turn dedupe already collapses exact repeats).
+ * With `fence` (a leased run), "its own" also requires the same fence: a takeover that runs the same round
+ * number still enforces the superseded owner's entries, and a same-round entry with no fence is enforced.
  */
 export function findWriteConflict(
   target: WriteTarget,
   writes: Record<string, WriteEntry> | undefined,
-  opts: { beforeRound?: number; items?: string[] | null } = {},
+  opts: { beforeRound?: number; items?: string[] | null; fence?: number } = {},
 ): { key: string; entry: WriteEntry } | null {
   if (target.kind !== 'create' && target.kind !== 'edit' && target.kind !== 'send') return null;
   for (const [key, entry] of Object.entries(writes || {})) {
-    if (opts.beforeRound !== undefined && !(entry.r < opts.beforeRound)) continue;
+    const ownRound = opts.beforeRound !== undefined && !(entry.r < opts.beforeRound);
+    if (ownRound && (opts.fence === undefined || entry.fc === opts.fence)) continue;
     if (entry.k !== target.kind || (entry.f ? entry.f !== target.family : entry.t !== target.tool)) continue;
     if (target.kind === 'create') {
       if (target.item !== undefined && entryItem(entry, opts.items) === target.item) return { key, entry };
@@ -594,7 +618,7 @@ export interface DecideNextRoundInput {
 export type StopReason =
   | 'disabled' | 'unknown_state' | 'user_input' | 'cancelled' | 'session_limit' | 'question_or_approval'
   | 'unresolved_target' | 'done' | 'not_timed_out' | 'no_progress' | 'fuse' | 'org_credits' | 'error'
-  | 'busy' | 'other_scheduler';
+  | 'busy' | 'other_scheduler' | 'inflight_unknown' | 'expired';
 
 export type RoundDecision = { action: 'continue' } | { action: 'stop'; reason: StopReason };
 

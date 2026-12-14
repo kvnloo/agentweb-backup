@@ -77,6 +77,11 @@ jest.mock('../utils/agentModeErrors', () => ({
   isProviderNoEndpointsError: jest.fn().mockReturnValue(false),
 }));
 jest.mock('../server', () => ({ io: { to: jest.fn(() => ({ emit: jest.fn() })) } }));
+const mockCron = { enabled: true };
+jest.mock('../utils/instanceState', () => ({
+  ...jest.requireActual('../utils/instanceState'),
+  isCronEnabled: () => mockCron.enabled,
+}));
 
 const mockStoreBox: { store: any } = { store: undefined };
 jest.mock('../services/agentMode/timeoutResumeGuard', () => {
@@ -84,7 +89,9 @@ jest.mock('../services/agentMode/timeoutResumeGuard', () => {
   return { ...actual, productionTimeoutResumeStore: jest.fn(async () => mockStoreBox.store) };
 });
 
-import { agentModeController, activeSessionGenerations } from '../controllers/agentModeController';
+import { agentModeController, activeSessionGenerations, reconcileTimeoutResumeRounds } from '../controllers/agentModeController';
+import { cronJobRegistry } from '../utils/cronJobRegistry';
+import { TIMEOUT_RESUME_INSTANCE_ID } from '../services/agentMode/timeoutResumeRecovery';
 import { chatbotDb } from '../services/chatbotService';
 import { generateMarketingResponseWorkerService } from '../services/generateMarketingResponseWorkerService';
 import { userDb, orgDb } from '../services/db';
@@ -139,6 +146,7 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     jest.clearAllMocks();
     process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId; // M1: the cheap default-off gate
     activeSessionGenerations.clear();
+    mockCron.enabled = true;
     mockStoreBox.store = new InMemoryTimeoutResumeStore();
     messages = [];
     const session = () => ({
@@ -242,5 +250,82 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     await agentModeController.stopGeneration({ user: { userId: ownerId }, body: { sessionId }, params: { sessionId } } as any, res);
     await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
     expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('cancelled');
+  });
+
+  it('arming leases round 1 to this instance with the context another instance needs, and the scope carries the fence', async () => {
+    setOrgOptIn(true);
+    let seen: any;
+    mockWorker.runInWorker.mockImplementationOnce(async (params: any) => { seen = { ...mockStoreBox.store.peek(sessionId) }; void params; return result() as any; });
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    expect(seen).toEqual(expect.objectContaining({
+      phase: 'running', owner: TIMEOUT_RESUME_INSTANCE_ID, fence: 1, run: expect.objectContaining({ userId: ownerId, model: 'gpt-5-chat-2' }),
+    }));
+    expect((mockWorker.runInWorker.mock.calls[0][0] as any).timeoutResume).toEqual(expect.objectContaining({ fence: 1, owner: TIMEOUT_RESUME_INSTANCE_ID }));
+  });
+
+  it('draining: a soft-timed-out turn persists round 2 released and runs nothing; recovery then runs it from settled history', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker
+      .mockImplementationOnce(async () => { recordDone(0, 1); recordDone(1, 1); mockCron.enabled = false; return result({ truncatedByTimeBudget: true }) as any; })
+      .mockImplementationOnce(async () => {
+        await round2Gate;
+        for (let i = 2; i < 6; i++) recordDone(i, 2);
+        return result({ content: 'All six lists are done.' }) as any;
+      });
+    let openRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => { openRound2 = r; });
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    // the round-1 handoff is drain-tracked from the moment the handler returns (no untracked tick)
+    expect(cronJobRegistry.snapshot().timeoutResumeRound).toBeGreaterThanOrEqual(1);
+    await until(() => mockStoreBox.store.peek(sessionId)?.round === 2);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(mockStoreBox.store.peek(sessionId)).toEqual(expect.objectContaining({ status: 'active', phase: 'pending' }));
+    expect(mockStoreBox.store.peek(sessionId).owner).toBeUndefined();
+
+    // while draining, this instance adopts nothing
+    expect(await reconcileTimeoutResumeRounds([sessionId])).toEqual({ scanned: 0, adopted: 0 });
+
+    // the next instance (simulated: drain over) adopts and runs it, tracked by the drain registry
+    mockCron.enabled = true;
+    expect((await reconcileTimeoutResumeRounds([sessionId])).adopted).toBe(1);
+    await until(() => mockWorker.runInWorker.mock.calls.length === 2);
+    // the running round is in-flight work the graceful drain waits for
+    expect(cronJobRegistry.snapshot().timeoutResumeRound).toBeGreaterThanOrEqual(1);
+    expect(mockStoreBox.store.peek(sessionId).phase).toBe('running');
+    openRound2();
+    const round2 = mockWorker.runInWorker.mock.calls[1][0] as any;
+    expect(round2.timeoutResume).toEqual(expect.objectContaining({ round: 2, fence: 2, owner: TIMEOUT_RESUME_INSTANCE_ID }));
+    expect(round2.messageContent).toMatch(/Start with item 3\b/);
+    expect(round2.messageContent).toContain('L-101');
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('done');
+  });
+
+  it('M1 × recovery: with the allowlist unset the reconciler never runs the global listing query', async () => {
+    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    const list = jest.spyOn(mockStoreBox.store, 'listActive');
+    expect(await reconcileTimeoutResumeRounds()).toEqual({ scanned: 0, adopted: 0 });
+    expect(list).not.toHaveBeenCalled();
+    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId;
+    await reconcileTimeoutResumeRounds();
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovery of a round that died with a write in flight appends a visible warning and runs nothing', async () => {
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({
+      [sessionId]: {
+        chainId: 'c-dead', round: 2, status: 'active', rootAt: t - 600_000, startedAt: t - 600_000, updatedAt: t - 60_000, v: 1,
+        phase: 'running', owner: 'dead-instance', hb: t - 10 * 60_000, fence: 1, rs: t - 300_000, run: { userId: ownerId, model: 'gpt-5-chat-2' },
+        writes: { k2: { s: 'p', t: 'create_lead_list', k: 'create', e: contentTokens(ITEMS[2]), r: 2 } },
+      } as any,
+    });
+    messages.push({ role: 'user', content: REQUEST, timestamp: new Date(t - 599_000).toISOString() });
+    expect((await reconcileTimeoutResumeRounds([sessionId])).adopted).toBe(1);
+    expect(mockWorker.runInWorker).not.toHaveBeenCalled();
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('inflight_unknown');
+    const warning = messages.find((m) => m.role === 'assistant' && m.metadata?.isErrorMessage);
+    expect(warning?.content).toMatch(/did not repeat it/);
   });
 });

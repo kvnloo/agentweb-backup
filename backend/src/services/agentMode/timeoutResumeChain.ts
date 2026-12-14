@@ -27,6 +27,8 @@ export interface ChainContext {
   chainId: string;
   /** epoch ms the chain's root turn started */
   rootAtMs: number;
+  /** deploy recovery: the fence this caller holds; its round claims and stops are void once it moves */
+  fence?: number;
 }
 
 export interface RoundResult {
@@ -49,12 +51,21 @@ export interface ChainDeps {
   claimLock(sessionId: string, userId: string): boolean;
   releaseLock(sessionId: string): void;
   /** Run one round. Persists the directive as a hidden auto-continuation message. */
-  runRound(input: { directive: string; turnStartMs: number; deadlineMs: number; chainId: string; round: number }): Promise<RoundResult>;
+  runRound(input: { directive: string; turnStartMs: number; deadlineMs: number; chainId: string; round: number; fence?: number; owner?: string }): Promise<RoundResult>;
   /** the whole-turn cap every round gets (the interactive GENERATION_TIMEOUT_MS) */
   roundTimeoutMs: number;
   now(): number;
   schedule(fn: () => Promise<void>): void;
   log(line: string): void;
+  // Deploy recovery. All optional: without `instanceId` rounds are not leased (behaviour as before).
+  /** this process's lease identity */
+  instanceId?: string;
+  /** true once graceful drain began: no round is admitted; claimed rounds are persisted released */
+  isDraining?(): boolean;
+  /** keep the round's lease alive; `onLost` fires when it is no longer ours. Returns a stop function. */
+  startHeartbeat?(lease: { sessionId: string; chainId: string; owner: string; fence: number }, onLost: () => void): () => void;
+  /** cancel this process's run of a session (its lease was lost) */
+  cancelRound?(sessionId: string): void;
 }
 
 type Logged = Record<string, unknown>;
@@ -119,13 +130,22 @@ export async function afterTimeoutResumeRound(
     };
     if (decision.action === 'stop') {
       // Never write into a chain that is not ours (superseded by a newer user message).
-      if (intentState === 'ok') await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now()).catch(() => undefined);
+      if (intentState === 'ok') await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now(), ctx.fence).catch(() => undefined);
       deps.log(JSON.stringify({ ...base, action: 'stop', reason: decision.reason, ...counts }));
       return;
     }
-    const claimed = await deps.store.claimRound(ctx.sessionId, ctx.chainId, round, deps.now()).catch(() => false);
+    // The next round is persisted (pending, with its lease) BEFORE anything is scheduled. While
+    // draining it is persisted released, and nothing is scheduled here: another instance's
+    // reconciler adopts it at once and rebuilds it from settled history.
+    const draining = deps.isDraining?.() === true;
+    const lease = deps.instanceId ? { owner: draining ? null : deps.instanceId, fence: ctx.fence } : undefined;
+    const claimed = await deps.store.claimRound(ctx.sessionId, ctx.chainId, round, deps.now(), lease).catch(() => false);
     if (!claimed) {
       deps.log(JSON.stringify({ ...base, action: 'claim_lost', ...counts }));
+      return;
+    }
+    if (draining && lease) {
+      deps.log(JSON.stringify({ ...base, action: 'released_for_drain', nextRound: round + 1, ...counts }));
       return;
     }
     deps.log(JSON.stringify({ ...base, action: 'continue', nextRound: round + 1, nextItem: progress.remaining[0]?.index ?? null, ...counts }));
@@ -138,20 +158,27 @@ export async function afterTimeoutResumeRound(
 }
 
 async function stopChain(ctx: ChainContext, round: number, reason: StopReason, deps: ChainDeps): Promise<void> {
-  await deps.store.stop(ctx.sessionId, ctx.chainId, reason, deps.now()).catch(() => undefined);
+  await deps.store.stop(ctx.sessionId, ctx.chainId, reason, deps.now(), ctx.fence).catch(() => undefined);
   deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'stop', reason }));
 }
 
 /** Run one claimed round, then hand its outcome back to the decision step. Never rejects. */
 export async function runTimeoutResumeRound(ctx: ChainContext, round: number, directive: string, deps: ChainDeps): Promise<void> {
+  const owner = deps.instanceId;
+  let fence: number | undefined;
   try {
     // Pre-fire rechecks: the state may have moved while this round waited to start.
     // Stopped (customer pressed Stop) or superseded (a newer message armed a new chain) while this
     // round waited: do nothing — the newer owner of the session state decides.
     const { intent } = await deps.store.read(ctx.sessionId);
-    if (!intent || intent.chainId !== ctx.chainId || intent.status !== 'active' || intent.round !== round) {
+    if (!intent || intent.chainId !== ctx.chainId || intent.status !== 'active' || intent.round !== round
+      || (owner !== undefined && (intent.owner !== owner || intent.phase !== 'pending' || typeof intent.fence !== 'number'))) {
       deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'skip', reason: 'not_current' }));
       return;
+    }
+    if (owner !== undefined) {
+      fence = intent.fence;
+      ctx = { ...ctx, fence };
     }
     const [enabled, credits, messages] = await Promise.all([
       safely(() => deps.isEnabled(ctx.userId), false),
@@ -162,18 +189,39 @@ export async function runTimeoutResumeRound(ctx: ChainContext, round: number, di
     if (!credits) return stopChain(ctx, round, 'org_credits', deps);
     if (!messages) return stopChain(ctx, round, 'unknown_state', deps);
     if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return stopChain(ctx, round, 'user_input', deps);
+    // No admission while draining: hand the still-pending round back for another instance.
+    if (deps.isDraining?.() === true) {
+      if (owner !== undefined) await deps.store.release(ctx.sessionId, ctx.chainId, round, owner, fence!, deps.now()).catch(() => false);
+      deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'released_for_drain' }));
+      return;
+    }
     if (!deps.claimLock(ctx.sessionId, ctx.userId)) return stopChain(ctx, round, 'busy', deps);
+    if (owner !== undefined && !(await deps.store.startRound(ctx.sessionId, ctx.chainId, round, owner, fence!, deps.now()).catch(() => false))) {
+      deps.releaseLock(ctx.sessionId);
+      deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'skip', reason: 'lease_lost' }));
+      return;
+    }
   } catch {
     return stopChain(ctx, round, 'error', deps);
   }
 
   const turnStartMs = deps.now();
   let result: RoundResult;
+  const stopHeartbeat = owner !== undefined && deps.startHeartbeat
+    ? deps.startHeartbeat({ sessionId: ctx.sessionId, chainId: ctx.chainId, owner, fence: fence! }, () => {
+      deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'lease_lost' }));
+      deps.cancelRound?.(ctx.sessionId);
+    })
+    : undefined;
   try {
-    result = await deps.runRound({ directive, turnStartMs, deadlineMs: turnStartMs + deps.roundTimeoutMs, chainId: ctx.chainId, round });
+    result = await deps.runRound({
+      directive, turnStartMs, deadlineMs: turnStartMs + deps.roundTimeoutMs, chainId: ctx.chainId, round,
+      ...(owner !== undefined ? { fence, owner } : {}),
+    });
   } catch {
     result = { timeout: null, errored: true };
   } finally {
+    stopHeartbeat?.();
     deps.releaseLock(ctx.sessionId);
   }
   await afterTimeoutResumeRound(ctx, round, result, deps, turnStartMs);

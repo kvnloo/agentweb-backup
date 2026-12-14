@@ -29,7 +29,7 @@ import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
 import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
-import { extractRequestItems, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { extractRequestItems, hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
 import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import {
   afterTimeoutResumeRound,
@@ -37,6 +37,11 @@ import {
   type ChainDeps as TimeoutResumeChainDeps,
   type RoundResult as TimeoutResumeRoundResult,
 } from '../services/agentMode/timeoutResumeChain';
+import {
+  TIMEOUT_RESUME_INSTANCE_ID,
+  reconcileTimeoutResumeChains,
+  startLeaseHeartbeat,
+} from '../services/agentMode/timeoutResumeRecovery';
 import { User } from '../types/auth';
 import multer from 'multer';
 import crypto from 'crypto';
@@ -2294,18 +2299,32 @@ async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
   return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
 }
 
-/** Arm a chain for this /generate turn (round 1). Undefined = not opted in or the arm failed: the turn runs as today. */
-async function armTimeoutResumeChain(sessionId: string, ownerUserId: string, turnStartMs: number): Promise<TimeoutResumeScope | undefined> {
+/**
+ * Arm a chain for this /generate turn (round 1). Undefined = not opted in or the arm failed: the turn runs as today.
+ * Round 1 is leased to this instance (fence 1) and carries what another instance needs to continue it after a deploy.
+ */
+async function armTimeoutResumeChain(
+  sessionId: string,
+  ownerUserId: string,
+  turnStartMs: number,
+  model: string,
+  delegated: boolean,
+): Promise<TimeoutResumeScope | undefined> {
   try {
     if (!(await isTimeoutResumeEnabledForUser(ownerUserId))) return undefined;
     const store = await productionTimeoutResumeStore();
     const { spendMicroUsd } = await store.read(sessionId);
     const chainId = crypto.randomUUID();
+    const now = Date.now();
     const armed = await store.arm(sessionId, {
-      chainId, round: 1, status: 'active', rootAt: turnStartMs, startedAt: turnStartMs, updatedAt: Date.now(), v: 0,
+      chainId, round: 1, status: 'active', rootAt: turnStartMs, startedAt: turnStartMs, updatedAt: now, v: 0,
       ...(typeof spendMicroUsd === 'number' ? { spend0: spendMicroUsd } : {}),
+      phase: 'running', owner: TIMEOUT_RESUME_INSTANCE_ID, hb: now, fence: 1, rs: turnStartMs,
+      run: { userId: ownerUserId, model, ...(delegated ? { delegated: true } : {}) },
     });
-    return armed ? { chainId, round: 1, chainStartMs: turnStartMs, roundStartMs: turnStartMs } : undefined;
+    return armed
+      ? { chainId, round: 1, chainStartMs: turnStartMs, roundStartMs: turnStartMs, fence: 1, owner: TIMEOUT_RESUME_INSTANCE_ID }
+      : undefined;
   } catch (err) {
     console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'arm_failed', error: (err as Error)?.name ?? 'Error' }));
     return undefined;
@@ -2325,6 +2344,16 @@ async function stopTimeoutResumeChain(sessionId: string, reason: string, chainId
   }
 }
 
+/** Round 1's lease heartbeat, held while its generation runs. A lost lease only logs: the user's own turn is never cancelled. */
+function heartbeatTimeoutResumeRound1(store: TimeoutResumeStore, sessionId: string, scope: TimeoutResumeScope, generation: Promise<unknown>): void {
+  if (scope.fence === undefined || !scope.owner) return;
+  const stop = startLeaseHeartbeat({
+    store, sessionId, chainId: scope.chainId, owner: scope.owner, fence: scope.fence, now: Date.now,
+    onLost: () => console.warn(JSON.stringify({ event: 'timeout_resume', sessionId, chainId: scope.chainId, round: 1, action: 'lease_lost' })),
+  });
+  generation.then(stop, stop);
+}
+
 function timeoutResumeChainDeps(
   store: TimeoutResumeStore,
   ctx: TimeoutResumeChainContext,
@@ -2333,6 +2362,15 @@ function timeoutResumeChainDeps(
 ): TimeoutResumeChainDeps {
   const { sessionId, userId } = ctx;
   return {
+    // Deploy recovery: rounds are leased to this instance, admitted only while it is not draining,
+    // and tracked by the graceful drain (same shared deadline as every other in-flight job).
+    instanceId: TIMEOUT_RESUME_INSTANCE_ID,
+    isDraining: () => !isCronEnabled(),
+    startHeartbeat: (lease, onLost) => startLeaseHeartbeat({ store, ...lease, now: Date.now, onLost }),
+    cancelRound: (sid) => {
+      requestCancel(sid);
+      generateMarketingResponseWorkerService.cancelSession(sid);
+    },
     store,
     readMessages: async (sid) => (await chatbotDb.getChatSession(sid, true))?.messages ?? [],
     isEnabled: isTimeoutResumeEnabledForUser,
@@ -2350,13 +2388,13 @@ function timeoutResumeChainDeps(
     },
     roundTimeoutMs: GENERATION_TIMEOUT_MS,
     now: () => Date.now(),
+    // Tracked from the moment it is scheduled (not from when it fires), so the drain never sees a gap.
     schedule: (fn) => {
-      setImmediate(() => {
-        fn().catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'round_failed', error: (err as Error)?.name ?? 'Error' })));
-      });
+      cronJobRegistry.track('timeoutResumeRound', new Promise<void>((resolve) => setImmediate(resolve)).then(fn))
+        .catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'round_failed', error: (err as Error)?.name ?? 'Error' })));
     },
     log: (line) => console.log(line),
-    runRound: async ({ directive, turnStartMs, chainId, round }) => {
+    runRound: async ({ directive, turnStartMs, chainId, round, fence, owner }) => {
       const generation = generateSessionResponse(
         sessionId,
         directive,
@@ -2382,7 +2420,7 @@ function timeoutResumeChainDeps(
         undefined, // turnModelDecision
         undefined, // routerTaskType
         undefined, // planRoute — chains never start on the plan route
-        { chainId, round, chainStartMs: ctx.rootAtMs, roundStartMs: turnStartMs },
+        { chainId, round, chainStartMs: ctx.rootAtMs, roundStartMs: turnStartMs, ...(fence !== undefined ? { fence, owner } : {}) },
       );
       let resolved: Awaited<ReturnType<typeof generateSessionResponse>>;
       try {
@@ -2432,13 +2470,46 @@ function continueTimeoutResumeChain(
   isDelegatedAccess: boolean,
   result: TimeoutResumeRoundResult,
 ): void {
-  setImmediate(() => {
-    (async () => {
-      const store = await productionTimeoutResumeStore();
-      const ctx: TimeoutResumeChainContext = { sessionId, userId, chainId: scope.chainId, rootAtMs: scope.chainStartMs };
-      await afterTimeoutResumeRound(ctx, 1, result, timeoutResumeChainDeps(store, ctx, llmModel, isDelegatedAccess), scope.roundStartMs ?? scope.chainStartMs);
-    })().catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'continue_failed', error: (err as Error)?.name ?? 'Error' })));
-  });
+  // Tracked synchronously, while round 1 still holds the session lock: the drain cannot finish in between.
+  cronJobRegistry.track('timeoutResumeRound', new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+    const store = await productionTimeoutResumeStore();
+    const ctx: TimeoutResumeChainContext = { sessionId, userId, chainId: scope.chainId, rootAtMs: scope.chainStartMs, fence: scope.fence };
+    await afterTimeoutResumeRound(ctx, 1, result, timeoutResumeChainDeps(store, ctx, llmModel, isDelegatedAccess), scope.roundStartMs ?? scope.chainStartMs);
+  })).catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'continue_failed', error: (err as Error)?.name ?? 'Error' })));
+}
+
+/**
+ * ENG-3394 deploy recovery: adopt every timeout-resume round orphaned by a dead or draining
+ * instance and continue it from settled history (see timeoutResumeRecovery.ts). Run at boot and
+ * on the scheduled-run reconciler's cadence, on every instance. Never rejects.
+ */
+export async function reconcileTimeoutResumeRounds(sessionIds?: string[]): Promise<{ scanned: number; adopted: number }> {
+  try {
+    const store = await productionTimeoutResumeStore();
+    return await reconcileTimeoutResumeChains({
+      store,
+      instanceId: TIMEOUT_RESUME_INSTANCE_ID,
+      isDraining: () => !isCronEnabled(),
+      // M1: default off. With the kill switch off or nobody allowlisted, the sweep runs no global query.
+      enabled: () => isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }) && hasTimeoutResumeAllowlist(),
+      now: Date.now,
+      depsFor: (ctx, run) => timeoutResumeChainDeps(store, ctx, run.model, run.delegated === true),
+      appendWarning: async (sid, uid, text) => {
+        const nowIso = new Date().toISOString();
+        await chatbotDb.addMessageToSession(sid, {
+          role: 'assistant', content: text, timestamp: nowIso, metadata: { timestamp: nowIso, isErrorMessage: true },
+        } as any);
+        if (uid) {
+          const { io } = await import('../server');
+          io.to(`user:${uid}`).emit('session-message-appended', { sessionId: sid, message: { role: 'assistant', content: text } });
+        }
+      },
+      log: (line) => console.log(line),
+    }, sessionIds);
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'timeout_resume_recovery', action: 'sweep_failed', error: (err as Error)?.name ?? 'Error' }));
+    return { scanned: 0, adopted: 0 };
+  }
 }
 
 // ENG-1819: LLM-judge check for whether the user's most recent REAL message explicitly
@@ -12239,7 +12310,7 @@ export const agentModeController = {
       const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
         && (req as AuthenticatedRequest).isSelfCall !== true
         && extractRequestItems(userMessage) !== null
-        ? await armTimeoutResumeChain(sessionId, session.userId, Date.now())
+        ? await armTimeoutResumeChain(sessionId, session.userId, Date.now(), selectedModel, isDelegatedAccessForMessage)
         : undefined;
 
       const turnStartMs = Date.now();
@@ -12280,6 +12351,12 @@ export const agentModeController = {
         planRoute, // ENG-2113: set only when this turn runs on the user's own Claude plan
         timeoutResumeScope ? { ...timeoutResumeScope, roundStartMs: turnStartMs } : undefined, // ENG-3394
       );
+      // ENG-3394: keep round 1's lease alive while its generation runs, so no other instance adopts a live round.
+      if (timeoutResumeScope) {
+        void productionTimeoutResumeStore()
+          .then((store) => heartbeatTimeoutResumeRound1(store, sessionId, timeoutResumeScope, genPromise))
+          .catch(() => undefined);
+      }
 
       let response: Awaited<ReturnType<typeof generateSessionResponse>>;
       try {
