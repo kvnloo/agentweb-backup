@@ -21,6 +21,13 @@ it.each(['', 'http://example.org/image'])('refuses missing or insecure creative 
   await expect(resolveZomaImageUrl('u', raw, 'image_url')).rejects.toThrow(/required|https/i);
 });
 
+it('uses the provider message instead of exposing the signed request on page failure', async () => {
+  const error = Object.assign(new Error('private-url'), { metaError: { message: 'Rate limited' } });
+  const request = pages(jest.fn().mockRejectedValue(error));
+  await expect(request).rejects.toThrow(/Rate limited/);
+  await expect(request).rejects.not.toThrow(/private-url/);
+});
+
 function upload(reply: object) {
   return executeMetaToolkitCreative('u', {
     action: 'UPLOAD_IMAGE', account_id: '123',
