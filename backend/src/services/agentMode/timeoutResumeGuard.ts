@@ -59,7 +59,7 @@ export interface TimeoutResumeStore {
    * superseded chain is left as it is). `fence` given = only while that fence still holds.
    */
   stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<boolean>;
-  /** Clear round 1's running marker only after its generation settles; never touch a later chain/round. */
+  /** Record round 1's settlement regardless of status; never touch a later chain/round. */
   settleRound1(sessionId: string, chainId: string): Promise<boolean>;
   /** A supplied lease (even empty) requires an active chain; a lost condition rejects. */
   taint(sessionId: string, chainId: string, lease?: WriteLease): Promise<void>;
@@ -122,8 +122,9 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
   }
   async settleRound1(sessionId: string, chainId: string) {
     const i = this.live(sessionId, chainId);
-    if (!i || i.status !== 'stopped' || i.round !== 1 || i.phase !== 'running') return false;
-    delete i.phase;
+    if (!i || i.round !== 1) return false;
+    i.round1Finished = true;
+    if (i.status === 'stopped' && i.phase === 'running') delete i.phase;
     return true;
   }
   private leased(sessionId: string, chainId: string, owner: string, fence: number) {
@@ -273,13 +274,24 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
         ':c': chainId, ':active': 'active', ':stopped': 'stopped', ':reason': reason, ':now': now, ...(fence !== undefined ? { ':f': fence } : {}),
       },
     }),
-    settleRound1: (sessionId, chainId) => tryUpdate({
-      Key: { sessionId },
-      UpdateExpression: 'REMOVE #tr.#ph',
-      ConditionExpression: '#tr.#c = :c AND #tr.#r = :one AND #tr.#ph = :running AND #tr.#st = :stopped',
-      ExpressionAttributeNames: { ...N, '#r': 'round', '#ph': 'phase', '#st': 'status' },
-      ExpressionAttributeValues: { ':c': chainId, ':one': 1, ':running': 'running', ':stopped': 'stopped' },
-    }),
+    async settleRound1(sessionId, chainId) {
+      const finished = await tryUpdate({
+        Key: { sessionId },
+        UpdateExpression: 'SET #tr.#finished = :true',
+        ConditionExpression: '#tr.#c = :c AND #tr.#r = :one',
+        ExpressionAttributeNames: { ...N, '#r': 'round', '#finished': 'round1Finished' },
+        ExpressionAttributeValues: { ':c': chainId, ':one': 1, ':true': true },
+      });
+      // Keep active phase for recovery; preserve stopped-round cleanup when still current.
+      if (finished) await tryUpdate({
+        Key: { sessionId },
+        UpdateExpression: 'REMOVE #tr.#ph',
+        ConditionExpression: '#tr.#c = :c AND #tr.#r = :one AND #tr.#ph = :running AND #tr.#st = :stopped',
+        ExpressionAttributeNames: { ...N, '#r': 'round', '#ph': 'phase', '#st': 'status' },
+        ExpressionAttributeValues: { ':c': chainId, ':one': 1, ':running': 'running', ':stopped': 'stopped' },
+      });
+      return finished;
+    },
     startRound: (sessionId, chainId, round, owner, fence, now) => tryUpdate({
       Key: { sessionId },
       UpdateExpression: 'SET #tr.#ph = :running, #tr.#hb = :now, #tr.#rs = :now, #tr.#u = :now',

@@ -12039,7 +12039,9 @@ export const agentModeController = {
         && liveTimeoutResumeChain.stopReason === 'user_input'
         && (liveTimeoutResumeChain.round !== 1 || liveTimeoutResumeChain.phase === 'running')
         && interruptionAge >= 0 && interruptionAge <= TIMEOUT_RESUME_LIVE_MS;
+      const finishedFirstRound = liveTimeoutResumeChain?.round === 1 && liveTimeoutResumeChain.round1Finished === true;
       const interruptedChain = typeof liveTimeoutResumeChain?.chainId === 'string'
+        && !finishedFirstRound
         && (liveTimeoutResumeChain.status === 'active' || recentUserInputStop);
       // Preserve the first turn's exact chain/lease so its remaining writes can finish,
       // including a retry after a busy refusal when the shared guard is off or fails open.

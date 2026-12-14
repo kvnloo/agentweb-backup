@@ -75,6 +75,8 @@ export interface TimeoutResumeIntent {
   // recovery existed; such a chain is never adopted (no run context) and is stopped visibly instead.
   /** the current round: claimed and not yet started, or running */
   phase?: 'pending' | 'running';
+  /** Round 1's generation settled; independent of the phase retained for deploy recovery. */
+  round1Finished?: boolean;
   /** instance that holds the current round; absent = released (drain), adoptable at once */
   owner?: string;
   /** owner heartbeat, epoch ms; stale => the owner died and the round may be adopted */

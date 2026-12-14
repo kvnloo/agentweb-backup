@@ -263,6 +263,37 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     expect(fresh.timeoutResume.chainId).not.toBe(chainId);
   });
 
+  it.each(['active', 'stopped'] as const)('q4516 settled soft-limit turn admits queued generate before round 2 claim: %s', async state => {
+    setOrgOptIn(true);
+    const store: InMemoryTimeoutResumeStore = mockStoreBox.store;
+    const claim = jest.spyOn(store, 'claimRound');
+    const stop = jest.spyOn(store, 'stop');
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      recordDone(0, 1);
+      return result({ truncatedByTimeBudget: true }) as any;
+    }).mockResolvedValue(result() as any);
+    // continueTimeoutResumeChain yields to setImmediate. The next real generate is queued
+    // in this promise continuation, after generation settlement but before that round claim.
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    const old = store.peek(sessionId)!;
+    const chainId = old.chainId;
+    expect(old).toMatchObject({ round: 1, status: 'active', phase: 'running' });
+    expect(claim).not.toHaveBeenCalled();
+    if (state === 'stopped') await store.stop(sessionId, chainId, 'user_input', Date.now());
+    const followup = makeReq(); followup.body.userMessage = 'Actually use Europe';
+    const response = makeRes();
+    await agentModeController.generateResponse(followup, response);
+    await cronJobRegistry.drain(1000);
+    expect(response.statusCode).toBe(200);
+    expect(stop).toHaveBeenCalledWith(sessionId, chainId, 'user_input', expect.any(Number));
+    expect(old).toMatchObject({ round: 1, status: 'stopped', stopReason: 'user_input' });
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(2);
+    const fresh = mockWorker.runInWorker.mock.calls[1][0];
+    expect(fresh.messageContent).not.toMatch(/earlier action may still finish/i);
+    expect(fresh.timeoutResume).toMatchObject({ round: 1 });
+    expect(fresh.timeoutResume!.chainId).not.toBe(chainId);
+  });
+
   it('local4516 a detached hard timeout retains overlap until the worker actually settles', async () => {
     setOrgOptIn(true);
     let finish!: () => void;
@@ -644,11 +675,11 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
     expect(mockStoreBox.store.peek(sessionId)).toEqual(expect.objectContaining({ chainId: 'c-live', status: 'stopped', stopReason: 'user_input' }));
   });
 
-  it('handover 5 accepted followup tells model an earlier action may still finish without inventing consent', async () => {
+  it.each([undefined, true])('handover 5 accepted resumed followup preserves uncertainty with round1Finished=%s', async round1Finished => {
     const t = Date.now();
     mockStoreBox.store = new InMemoryTimeoutResumeStore({ [sessionId]: {
       chainId: 'prior', round: 2, status: 'active', rootAt: t - 1000, startedAt: t - 1000, updatedAt: t, v: 0,
-      tainted: true, phase: 'running', owner: 'other', fence: 1,
+      tainted: true, phase: 'running', owner: 'other', fence: 1, round1Finished,
     } });
     mockWorker.runInWorker.mockResolvedValue(result() as any);
     const req = makeReq() as any; req.body.userMessage = 'Actually stop sending';
