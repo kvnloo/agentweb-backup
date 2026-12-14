@@ -115,11 +115,8 @@ describe('no global query while the default-off allowlist is unset', () => {
     ...over,
   } as any);
 
-  it('hasTimeoutResumeAllowlist is false for unset, empty or blank values', () => {
-    expect(hasTimeoutResumeAllowlist({})).toBe(false);
-    expect(hasTimeoutResumeAllowlist({ PORTAL_TIMEOUT_RESUME_ALLOWLIST: '' })).toBe(false);
-    expect(hasTimeoutResumeAllowlist({ PORTAL_TIMEOUT_RESUME_ALLOWLIST: ' , ' })).toBe(false);
-    expect(hasTimeoutResumeAllowlist({ PORTAL_TIMEOUT_RESUME_ALLOWLIST: 'u1' })).toBe(true);
+  it('hasTimeoutResumeAllowlist is false while the shipped static owner allowlist is empty', () => {
+    expect(hasTimeoutResumeAllowlist()).toBe(false);
   });
 
   it('a disabled sweep lists nothing and adopts nothing', async () => {

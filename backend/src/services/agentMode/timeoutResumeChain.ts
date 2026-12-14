@@ -12,7 +12,9 @@
  * Logs are content-free: ids, counts, reasons, spend — never request text, item text or tool data.
  */
 import {
+  SILENT_STOP_REASONS,
   buildHandoffDirective,
+  buildTimeoutResumeStopNote,
   decideNextRound,
   summarizeChainProgress,
   type RoundDecision,
@@ -66,6 +68,8 @@ export interface ChainDeps {
   startHeartbeat?(lease: { sessionId: string; chainId: string; owner: string; fence: number }, onLost: () => void): () => void;
   /** cancel this process's run of a session (its lease was lost) */
   cancelRound?(sessionId: string): void;
+  /** a short visible assistant message in the session (the same append the recovery warning uses) */
+  appendWarning?(text: string): Promise<void>;
 }
 
 type Logged = Record<string, unknown>;
@@ -73,6 +77,23 @@ type Logged = Record<string, unknown>;
 function spendUsd(intent: TimeoutResumeIntent | undefined, spendMicroUsd: number | undefined): number | null {
   if (typeof spendMicroUsd !== 'number' || typeof intent?.spend0 !== 'number') return null;
   return Math.max(0, spendMicroUsd - intent.spend0) / 1_000_000;
+}
+
+/**
+ * After a stop this caller made (so at most once per chain), tell the user when it is one they would
+ * otherwise never hear about. Not when they have written since the chain began: their own message
+ * moved on, and a note would interrupt it. Never rejects.
+ */
+async function announceStop(ctx: ChainContext, reason: StopReason, deps: ChainDeps): Promise<void> {
+  if (!deps.appendWarning || !SILENT_STOP_REASONS.has(reason)) return;
+  try {
+    const [messages, { intent }] = await Promise.all([deps.readMessages(ctx.sessionId), deps.store.read(ctx.sessionId)]);
+    if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return;
+    const writes = intent?.chainId === ctx.chainId ? Object.values(intent.writes || {}) : [];
+    await deps.appendWarning(buildTimeoutResumeStopNote(writes.some((w) => w.s !== 'd')));
+  } catch (error) {
+    deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, action: 'note_failed', reason, error: (error as Error)?.name ?? 'Error' }));
+  }
 }
 
 async function safely<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
@@ -113,6 +134,7 @@ export async function afterTimeoutResumeRound(
       asksUser: result.asksUser === true,
       intent: intentState,
       tainted: intent?.tainted === true,
+      unmatchedWrites: progress.unmatchedWrites > 0,
       itemsKnown: progress.items !== null,
       remaining: progress.remaining.length,
       // New reads count only while a write landed in the last two rounds: two rounds in a row without
@@ -130,8 +152,11 @@ export async function afterTimeoutResumeRound(
     };
     if (decision.action === 'stop') {
       // Never write into a chain that is not ours (superseded by a newer user message).
-      if (intentState === 'ok') await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now(), ctx.fence).catch(() => undefined);
+      const stopped = intentState === 'ok'
+        && await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now(), ctx.fence).catch(() => false);
       deps.log(JSON.stringify({ ...base, action: 'stop', reason: decision.reason, ...counts }));
+      // The round's reply promised that the rest continues on its own (a timeout), or the round died.
+      if (stopped && (result.timeout !== null || result.errored === true)) await announceStop(ctx, decision.reason, deps);
       return;
     }
     // The next round is persisted (pending, with its lease) BEFORE anything is scheduled. While
@@ -153,13 +178,16 @@ export async function afterTimeoutResumeRound(
     deps.schedule(() => runTimeoutResumeRound(ctx, round + 1, directive, deps));
   } catch (error) {
     deps.log(JSON.stringify({ ...base, action: 'stop', reason: 'error', error: (error as Error)?.name ?? 'Error' }));
-    await deps.store.stop(ctx.sessionId, ctx.chainId, 'error', deps.now()).catch(() => undefined);
+    const stopped = await deps.store.stop(ctx.sessionId, ctx.chainId, 'error', deps.now()).catch(() => false);
+    if (stopped && (result.timeout !== null || result.errored === true)) await announceStop(ctx, 'error', deps);
   }
 }
 
+/** A stop before round `round` ran: the previous round already told the user the work continues. */
 async function stopChain(ctx: ChainContext, round: number, reason: StopReason, deps: ChainDeps): Promise<void> {
-  await deps.store.stop(ctx.sessionId, ctx.chainId, reason, deps.now(), ctx.fence).catch(() => undefined);
+  const stopped = await deps.store.stop(ctx.sessionId, ctx.chainId, reason, deps.now(), ctx.fence).catch(() => false);
   deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'stop', reason }));
+  if (stopped) await announceStop(ctx, reason, deps);
 }
 
 /** Run one claimed round, then hand its outcome back to the decision step. Never rejects. */

@@ -53,8 +53,11 @@ export interface TimeoutResumeStore {
    * between here and the round starting leaves a durable round another instance can pick up.
    */
   claimRound(sessionId: string, chainId: string, fromRound: number, now: number, lease?: RoundLease): Promise<boolean>;
-  /** `fence` given = only while that fence still holds (a superseded owner cannot stop the chain). */
-  stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<void>;
+  /**
+   * Active -> stopped. True only for the one caller that made the transition (a stopped or
+   * superseded chain is left as it is). `fence` given = only while that fence still holds.
+   */
+  stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<boolean>;
   taint(sessionId: string, chainId: string): Promise<void>;
   /** Claim a write target, conditional on the chain being active, the ledger version unchanged and (when given) the lease. */
   claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number, lease?: WriteLease): Promise<ClaimWriteResult>;
@@ -109,8 +112,9 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
   }
   async stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number) {
     const i = this.live(sessionId, chainId);
-    if (!i || (fence !== undefined && i.fence !== fence)) return;
+    if (!i || i.status !== 'active' || (fence !== undefined && i.fence !== fence)) return false;
     i.status = 'stopped'; i.stopReason = reason; i.updatedAt = now;
+    return true;
   }
   private leased(sessionId: string, chainId: string, owner: string, fence: number) {
     const i = this.live(sessionId, chainId);
@@ -246,15 +250,15 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
         },
       });
     },
-    async stop(sessionId, chainId, reason, now, fence) {
-      await tryUpdate({
-        Key: { sessionId },
-        UpdateExpression: 'SET #tr.#st = :stopped, #tr.#sr = :reason, #tr.#u = :now',
-        ConditionExpression: '#tr.#c = :c' + (fence !== undefined ? ' AND #tr.#f = :f' : ''),
-        ExpressionAttributeNames: { ...N, '#st': 'status', '#sr': 'stopReason', '#u': 'updatedAt', ...(fence !== undefined ? { '#f': 'fence' } : {}) },
-        ExpressionAttributeValues: { ':c': chainId, ':stopped': 'stopped', ':reason': reason, ':now': now, ...(fence !== undefined ? { ':f': fence } : {}) },
-      });
-    },
+    stop: (sessionId, chainId, reason, now, fence) => tryUpdate({
+      Key: { sessionId },
+      UpdateExpression: 'SET #tr.#st = :stopped, #tr.#sr = :reason, #tr.#u = :now',
+      ConditionExpression: '#tr.#c = :c AND #tr.#st = :active' + (fence !== undefined ? ' AND #tr.#f = :f' : ''),
+      ExpressionAttributeNames: { ...N, '#st': 'status', '#sr': 'stopReason', '#u': 'updatedAt', ...(fence !== undefined ? { '#f': 'fence' } : {}) },
+      ExpressionAttributeValues: {
+        ':c': chainId, ':active': 'active', ':stopped': 'stopped', ':reason': reason, ':now': now, ...(fence !== undefined ? { ':f': fence } : {}),
+      },
+    }),
     startRound: (sessionId, chainId, round, owner, fence, now) => tryUpdate({
       Key: { sessionId },
       UpdateExpression: 'SET #tr.#ph = :running, #tr.#hb = :now, #tr.#rs = :now, #tr.#u = :now',

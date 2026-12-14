@@ -84,7 +84,7 @@ export interface RecoveryDeps {
   store: TimeoutResumeStore;
   instanceId: string;
   isDraining(): boolean;
-  /** false = the feature is off for everyone (kill switch / empty allowlist): no listing, no reads, no adoption */
+  /** false = the feature is off for everyone (empty owner allowlist): no listing, no reads, no adoption */
   enabled?(): boolean;
   now(): number;
   staleMs?: number;
@@ -147,8 +147,8 @@ async function recoverOne(deps: RecoveryDeps, sessionId: string, staleMs: number
   deps.log(JSON.stringify({ ...base, action: 'adopt', round: after.round, phase: after.phase, deadOwner: intent.owner ? 'stale' : 'released' }));
 
   const stop = async (reason: StopReason, warning?: string): Promise<boolean> => {
-    await deps.store.stop(sessionId, chainId, reason, deps.now(), fence);
-    if (warning) {
+    const stopped = await deps.store.stop(sessionId, chainId, reason, deps.now(), fence);
+    if (warning && stopped) {
       await deps.appendWarning(sessionId, after.run?.userId, warning)
         .catch(() => deps.log(JSON.stringify({ ...base, action: 'warning_failed', reason })));
     }

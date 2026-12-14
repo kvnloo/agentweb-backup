@@ -2292,8 +2292,8 @@ async function scheduleAutoMediaContinuation(
 // controller's lock, cap, cancel and socket plumbing. Nothing here runs for a caller not opted in.
 
 async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
-  // The env kill switch and the default-off owner allowlist are checked before any read.
-  if (!isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }) || !isTimeoutResumeAllowlisted(userId)) return false;
+  // The default-off static owner allowlist is checked before any read.
+  if (!isTimeoutResumeAllowlisted(userId)) return false;
   const owner = await userDb.getUserById(userId);
   if (!owner?.orgId) return false;
   return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
@@ -2328,6 +2328,18 @@ async function armTimeoutResumeChain(
   } catch (err) {
     console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'arm_failed', error: (err as Error)?.name ?? 'Error' }));
     return undefined;
+  }
+}
+
+/** A visible assistant warning in the session, pushed to the open chat (recovery warnings and stop notes). */
+async function appendTimeoutResumeWarning(sessionId: string, userId: string | undefined, text: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await chatbotDb.addMessageToSession(sessionId, {
+    role: 'assistant', content: text, timestamp: nowIso, metadata: { timestamp: nowIso, isErrorMessage: true },
+  } as any);
+  if (userId) {
+    const { io } = await import('../server');
+    io.to(`user:${userId}`).emit('session-message-appended', { sessionId, message: { role: 'assistant', content: text } });
   }
 }
 
@@ -2394,6 +2406,7 @@ function timeoutResumeChainDeps(
         .catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'round_failed', error: (err as Error)?.name ?? 'Error' })));
     },
     log: (line) => console.log(line),
+    appendWarning: (text) => appendTimeoutResumeWarning(sessionId, userId, text),
     runRound: async ({ directive, turnStartMs, chainId, round, fence, owner }) => {
       const generation = generateSessionResponse(
         sessionId,
@@ -2490,20 +2503,11 @@ export async function reconcileTimeoutResumeRounds(sessionIds?: string[]): Promi
       store,
       instanceId: TIMEOUT_RESUME_INSTANCE_ID,
       isDraining: () => !isCronEnabled(),
-      // M1: default off. With the kill switch off or nobody allowlisted, the sweep runs no global query.
-      enabled: () => isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }) && hasTimeoutResumeAllowlist(),
+      // M1: default off. With nobody allowlisted, the sweep runs no global query.
+      enabled: hasTimeoutResumeAllowlist,
       now: Date.now,
       depsFor: (ctx, run) => timeoutResumeChainDeps(store, ctx, run.model, run.delegated === true),
-      appendWarning: async (sid, uid, text) => {
-        const nowIso = new Date().toISOString();
-        await chatbotDb.addMessageToSession(sid, {
-          role: 'assistant', content: text, timestamp: nowIso, metadata: { timestamp: nowIso, isErrorMessage: true },
-        } as any);
-        if (uid) {
-          const { io } = await import('../server');
-          io.to(`user:${uid}`).emit('session-message-appended', { sessionId: sid, message: { role: 'assistant', content: text } });
-        }
-      },
+      appendWarning: appendTimeoutResumeWarning,
       log: (line) => console.log(line),
     }, sessionIds);
   } catch (err) {
@@ -12022,6 +12026,14 @@ export const agentModeController = {
         idemKeyHeld = idemKey;
       }
 
+      // ENG-3394 (#4516): every genuine follow-up ends a live timeout-resume chain, durably, so no
+      // round on any instance starts or writes after it. Uses the session already read; a turn with
+      // no live chain touches nothing.
+      const liveTimeoutResumeChain = (session as any).timeoutResume;
+      if ((req as AuthenticatedRequest).isSelfCall !== true && liveTimeoutResumeChain?.status === 'active' && typeof liveTimeoutResumeChain.chainId === 'string') {
+        await stopTimeoutResumeChain(sessionId, 'user_input', liveTimeoutResumeChain.chainId);
+      }
+
       // Reject concurrent requests for the same session. The claim is atomic
       // (check-and-set in one call) so two near-simultaneous requests can never
       // both proceed — exactly one wins, the other gets 409 SESSION_BUSY.
@@ -12309,6 +12321,7 @@ export const agentModeController = {
       // everyone else, who runs exactly as before.
       const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
         && (req as AuthenticatedRequest).isSelfCall !== true
+        && isTimeoutResumeAllowlisted(session.userId)
         && extractRequestItems(userMessage) !== null
         ? await armTimeoutResumeChain(sessionId, session.userId, Date.now(), selectedModel, isDelegatedAccessForMessage)
         : undefined;
@@ -12362,6 +12375,11 @@ export const agentModeController = {
       try {
         response = await withGenerationTimeout(genPromise, sessionId);
       } catch (genErr: any) {
+        // ENG-3394 (#4516): a round 1 that failed (not a timeout) ends its chain. While draining the
+        // chain is left for deploy recovery, which rebuilds it from settled history.
+        if (timeoutResumeScope && !genErr?.isGenerationTimeout && isCronEnabled()) {
+          void stopTimeoutResumeChain(sessionId, 'error', timeoutResumeScope.chainId);
+        }
         // ENG-2113: a plan turn that hits the whole-turn cap is stopped (this reaches the Claude run registry) and reported as the timeout it is.
         // None of the salvage below applies: it would schedule automatic continuations, which run on AgentWeb's models.
         if (planRoute && genErr?.isGenerationTimeout) {
@@ -12533,7 +12551,10 @@ export const agentModeController = {
             // "continue" instead of putting a red error on top of it. Still returns null —
             // and so still 504s — when the turn genuinely produced nothing.
             const salvagedWork = collectTurnWorkSince(timedOutSession?.messages, turnStartMs);
-            const partialWorkMsg = buildTimeoutPartialWorkMessage(salvagedWork);
+            // ENG-3394: when the chain took this turn over, the rest continues without a "continue" reply.
+            const partialWorkMsg = buildTimeoutPartialWorkMessage(salvagedWork, {
+              autoContinue: Boolean(timeoutResumeScope) && !mediaContinuationWillFire && !workPlanContinuationWillFire,
+            });
             if (partialWorkMsg) {
               markProgressComplete(sessionId);
               await chatbotDb.addMessageToSession(sessionId, {

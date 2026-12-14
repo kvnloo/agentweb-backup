@@ -96,7 +96,10 @@ import { chatbotDb } from '../services/chatbotService';
 import { generateMarketingResponseWorkerService } from '../services/generateMarketingResponseWorkerService';
 import { userDb, orgDb } from '../services/db';
 import { InMemoryTimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
-import { contentTokens } from '../services/agentMode/timeoutResume';
+import { contentTokens, TIMEOUT_RESUME_OWNER_ALLOWLIST } from '../services/agentMode/timeoutResume';
+
+/** the static owner allowlist (#4516: no env gate) */
+const ownerAllowlist = TIMEOUT_RESUME_OWNER_ALLOWLIST as Set<string>;
 
 const mockChatbotDb = chatbotDb as jest.Mocked<typeof chatbotDb>;
 const mockWorker = generateMarketingResponseWorkerService as jest.Mocked<typeof generateMarketingResponseWorkerService>;
@@ -144,7 +147,7 @@ function setOrgOptIn(enabled: boolean | undefined) {
 describe('ENG-3394: portal /generate timeout resume', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId; // M1: the cheap default-off gate
+    ownerAllowlist.add(ownerId); // M1: the cheap default-off gate
     activeSessionGenerations.clear();
     mockCron.enabled = true;
     mockStoreBox.store = new InMemoryTimeoutResumeStore();
@@ -162,7 +165,7 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     mockChatbotDb.updateSessionLlmModel.mockResolvedValue(session() as any);
   });
 
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => { ownerAllowlist.delete(ownerId); jest.restoreAllMocks(); });
 
   it('default off: an org that has not opted in arms nothing and sends no scope to the worker', async () => {
     setOrgOptIn(undefined);
@@ -212,7 +215,7 @@ describe('ENG-3394: portal /generate timeout resume', () => {
 
   // #4516 review regressions
   it('M1: without the default-off allowlist, nothing is read and nothing is armed (org opted in)', async () => {
-    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    ownerAllowlist.delete(ownerId);
     setOrgOptIn(true);
     mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
     await agentModeController.generateResponse(makeReq(), makeRes());
@@ -303,11 +306,11 @@ describe('ENG-3394: portal /generate timeout resume', () => {
   });
 
   it('M1 × recovery: with the allowlist unset the reconciler never runs the global listing query', async () => {
-    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    ownerAllowlist.delete(ownerId);
     const list = jest.spyOn(mockStoreBox.store, 'listActive');
     expect(await reconcileTimeoutResumeRounds()).toEqual({ scanned: 0, adopted: 0 });
     expect(list).not.toHaveBeenCalled();
-    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId;
+    ownerAllowlist.add(ownerId);
     await reconcileTimeoutResumeRounds();
     expect(list).toHaveBeenCalledTimes(1);
   });
@@ -327,5 +330,153 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('inflight_unknown');
     const warning = messages.find((m) => m.role === 'assistant' && m.metadata?.isErrorMessage);
     expect(warning?.content).toMatch(/did not repeat it/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// #4516 second review (controller wiring)
+describe('ENG-3394 #4516 second review: /generate wiring', () => {
+  const allowSet = (): Set<string> | undefined => (require('../services/agentMode/timeoutResume') as any).TIMEOUT_RESUME_OWNER_ALLOWLIST;
+  /** opt the owner in through the static allowlist */
+  const enableOwner = () => { allowSet()!.add(ownerId); };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    delete process.env.PORTAL_TIMEOUT_RESUME;
+    activeSessionGenerations.clear();
+    mockCron.enabled = true;
+    mockStoreBox.store = new InMemoryTimeoutResumeStore();
+    messages = [];
+    const session = () => ({
+      sessionId, userId: ownerId, title: 'Lists', messages, timeoutResume: mockStoreBox.store.peek(sessionId),
+      createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', portalType: 'agent', pageIdentifier: 'agent-mode', llmModel: 'gpt-5-chat-2',
+    });
+    mockChatbotDb.getChatSession.mockImplementation(async () => session() as any);
+    (mockChatbotDb as any).getChatSessionRecord.mockImplementation(async () => session());
+    (mockChatbotDb as any).getMessagesFromMessagesTable.mockImplementation(async () => messages);
+    mockChatbotDb.addMessageToSession.mockImplementation(async (_sid: string, m: any) => { messages.push(m); return session() as any; });
+    mockChatbotDb.addMessagesToSession.mockResolvedValue(undefined as any);
+    mockChatbotDb.updateSessionTitle.mockResolvedValue(undefined as any);
+    mockChatbotDb.updateSessionLlmModel.mockResolvedValue(session() as any);
+  });
+
+  afterEach(() => {
+    allowSet()?.delete(ownerId);
+    delete process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST;
+    jest.restoreAllMocks();
+  });
+
+  const hardTimeoutAfterWork = () => async () => {
+    const ts = new Date().toISOString();
+    if (mockStoreBox.store.peek(sessionId)) recordDone(0, 1);
+    messages.push({ role: 'assistant', content: 'Creating the first list.', timestamp: ts, metadata: { timestamp: ts } });
+    messages.push({ role: 'tool', name: 'create_lead_list', content: '{"id":"L-101"}', timestamp: ts });
+    const err: any = new Error('Generation timed out');
+    err.isGenerationTimeout = true;
+    throw err;
+  };
+
+  it('issue 1: a hard timeout that hands off to the chain does not tell the user to reply "continue"', async () => {
+    enableOwner();
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockImplementationOnce(hardTimeoutAfterWork()).mockResolvedValue(result() as any);
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body?.partialWorkDelivery).toBe(true);
+    expect(res.body.content).not.toMatch(/Reply "continue"/);
+    expect(res.body.content).toMatch(/automatically/i);
+  });
+
+  it('issue 1: without a chain the hard-timeout salvage still invites "continue" (unchanged)', async () => {
+    setOrgOptIn(true); // org on, owner not allowlisted: no chain
+    mockWorker.runInWorker.mockImplementationOnce(hardTimeoutAfterWork());
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    expect(res.body?.partialWorkDelivery).toBe(true);
+    expect(res.body.content).toMatch(/Reply "continue"/);
+  });
+
+  it('issue 4: a round-1 error that is not a timeout stops the chain', async () => {
+    enableOwner();
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockRejectedValueOnce(new Error('provider exploded'));
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('error');
+  });
+
+  it('issue 4: while draining, a round-1 error leaves the chain for recovery', async () => {
+    enableOwner();
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockImplementationOnce(async () => { mockCron.enabled = false; throw new Error('worker shut down'); });
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(mockStoreBox.store.peek(sessionId)?.status).toBe('active');
+  });
+
+  it('issue 5: any genuine follow-up (not a list) stops a live chain persistently before it runs', async () => {
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({
+      [sessionId]: { chainId: 'c-live', round: 3, status: 'active', rootAt: t - 600_000, startedAt: t - 600_000, updatedAt: t, v: 0, writes: {}, phase: 'running', owner: 'other-instance', fence: 1, hb: t } as any,
+    });
+    let statusSeenByWorker: string | undefined;
+    mockWorker.runInWorker.mockImplementationOnce(async () => { statusSeenByWorker = mockStoreBox.store.peek(sessionId)?.status; return result() as any; });
+    const req = makeReq() as any;
+    req.body.userMessage = 'Actually, make them all for Europe only';
+    await agentModeController.generateResponse(req, makeRes());
+    expect(statusSeenByWorker).toBe('stopped');
+    expect(mockStoreBox.store.peek(sessionId)).toEqual(expect.objectContaining({ chainId: 'c-live', status: 'stopped', stopReason: 'user_input' }));
+  });
+
+  it('issue 5: a turn with no live chain touches no chain state', async () => {
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({
+      [sessionId]: { chainId: 'c-old', round: 2, status: 'stopped', stopReason: 'done', rootAt: t - 600_000, startedAt: t - 600_000, updatedAt: t - 1000, v: 0, writes: {} },
+    });
+    const stop = jest.spyOn(mockStoreBox.store, 'stop');
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    const req = makeReq() as any;
+    req.body.userMessage = 'Thanks!';
+    await agentModeController.generateResponse(req, makeRes());
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(stop).not.toHaveBeenCalled();
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('done');
+  });
+
+  it('skips request parsing entirely for disabled owners', async () => {
+    const parser = jest.spyOn(require('../services/agentMode/timeoutResume'), 'extractRequestItems');
+    try {
+      mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+      await agentModeController.generateResponse(makeReq(), makeRes());
+      expect(parser).not.toHaveBeenCalled();
+    } finally { parser.mockRestore(); }
+  });
+
+  it('issue 8: the env allowlist no longer enables anything, and a disabled turn reads nothing', async () => {
+    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId;
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    expect(orgDb.getOrgById).not.toHaveBeenCalled();
+    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it('issue 8: the env allowlist no longer makes the reconciler list chains', async () => {
+    process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = ownerId;
+    const list = jest.spyOn(mockStoreBox.store, 'listActive');
+    await reconcileTimeoutResumeRounds();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('issue 8: a statically allowlisted owner of an opted-in org arms a chain', async () => {
+    expect(allowSet()).toBeInstanceOf(Set);
+    allowSet()!.add(ownerId);
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    expect(mockWorker.runInWorker.mock.calls[0][0]).toHaveProperty('timeoutResume');
   });
 });

@@ -73,14 +73,13 @@ function ledgerAfterTwoOfSix(): TimeoutResumeIntent {
 
 describe('isTimeoutResumeEnabledForOrg — org opt-in, default off', () => {
   it('is off for a missing org, an org without the field, and an org that set it false', () => {
-    expect(isTimeoutResumeEnabledForOrg(undefined, {})).toBe(false);
-    expect(isTimeoutResumeEnabledForOrg({}, {})).toBe(false);
-    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: false }, {})).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg(undefined)).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg({})).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: false })).toBe(false);
   });
-  it('is on only for an explicit true, and the env kill switch overrides it', () => {
-    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }, {})).toBe(true);
-    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }, { PORTAL_TIMEOUT_RESUME: 'off' })).toBe(false);
-    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: 'true' as any }, {})).toBe(false);
+  it('is on only for an explicit true', () => {
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true })).toBe(true);
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: 'true' as any })).toBe(false);
   });
 });
 
