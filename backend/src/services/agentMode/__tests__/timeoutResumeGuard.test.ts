@@ -177,3 +177,19 @@ describe('timeout-resume guard at the dispatch boundary', () => {
     expect(executed.map((e) => e.name)).toEqual(['create_lead_list', 'get_lead_lists']);
   });
 });
+
+it.each([1, 2])('no-list real dispatch allows current-round writes including failed writes in round %s', async round => {
+  const store = new InMemoryTimeoutResumeStore({ s1: { ...armedAfterTwo(), round, writes: {} } });
+  const history = [{ role: 'user', content: 'Research and create a lead list', timestamp: at(1) }];
+  const guard = createTimeoutResumeGuard({ store, sessionId: 's1', scope: { chainId: 'c1', round, chainStartMs: ROOT }, history, log: () => {} });
+  const executed: any[] = [];
+  const failed = Object.assign(new Error('bad args'), { status: 400 });
+  await executePreparedTools(input([
+    call('a', 'send_email', { to: 'a@b.com' }),
+    call('b', 'create_lead_list', { name: 'Market' }),
+    call('c', 'unknown_action', {}),
+  ], { ...ports(executed, { send_email: failed }), writeTargetGuard: guard }));
+  expect(executed.map(e => e.name)).toEqual(['send_email', 'create_lead_list', 'unknown_action']);
+  expect(store.peek('s1')!.tainted).toBe(true);
+  expect(store.peek('s1')!.status).toBe('active');
+});

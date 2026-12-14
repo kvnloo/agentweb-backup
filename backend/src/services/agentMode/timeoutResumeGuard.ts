@@ -8,10 +8,11 @@
  *
  * The guard runs inside executePreparedTools (as the optional `writeTargetGuard` port) for every
  * tool call of a run that belongs to a chain, from the initial turn through every resume:
- *  - write with a resolvable target: refused if it repeats a done target ("already completed"),
+ *  - no-list request: every write taints eligibility atomically, but the current round may finish;
+ *  - list request, write with a resolvable target: refused if it repeats a done target ("already completed"),
  *    stop-and-ask if it repeats a target whose outcome is pending elsewhere or unknown; otherwise
  *    claimed (optimistic version) before dispatch and settled after;
- *  - write with no resolvable target: in the initial turn it runs (today's behaviour) but taints the
+ *  - list request, write with no resolvable target: in the initial turn it runs (today's behaviour) but taints the
  *    chain so it is never resumed; in a resume round it is refused with stop-and-ask;
  *  - read: never refused (a continuation may re-read to verify, e.g. poll a job it started);
  *  - only writes settled in EARLIER rounds are enforced (see the per-tool table in timeoutResume.ts).
@@ -58,7 +59,8 @@ export interface TimeoutResumeStore {
    * superseded chain is left as it is). `fence` given = only while that fence still holds.
    */
   stop(sessionId: string, chainId: string, reason: string, now: number, fence?: number): Promise<boolean>;
-  taint(sessionId: string, chainId: string): Promise<void>;
+  /** A supplied lease (even empty) requires an active chain; a lost condition rejects. */
+  taint(sessionId: string, chainId: string, lease?: WriteLease): Promise<void>;
   /** Claim a write target, conditional on the chain being active, the ledger version unchanged and (when given) the lease. */
   claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number, lease?: WriteLease): Promise<ClaimWriteResult>;
   settleWrite(sessionId: string, chainId: string, key: string, status: 'd' | 'u', id?: string): Promise<void>;
@@ -147,7 +149,11 @@ export class InMemoryTimeoutResumeStore implements TimeoutResumeStore {
   async listActive(_sinceMs: number) {
     return [...this.intents.entries()].filter(([, i]) => i.status === 'active').map(([k]) => k);
   }
-  async taint(sessionId: string, chainId: string) { const i = this.live(sessionId, chainId); if (i) i.tainted = true; }
+  async taint(sessionId: string, chainId: string, lease?: WriteLease) {
+    const i = this.live(sessionId, chainId);
+    if (lease && (!i || i.status !== 'active' || isFenced(i, lease))) throw new Error('Timeout resume taint lost ownership');
+    if (i) i.tainted = true;
+  }
   async claimWrite(sessionId: string, chainId: string, key: string, entry: WriteEntry, expectedV: number, lease?: WriteLease): Promise<ClaimWriteResult> {
     const i = this.live(sessionId, chainId);
     if (!i || i.status !== 'active') return 'gone';
@@ -312,14 +318,18 @@ export function createDynamoTimeoutResumeStore(deps: DynamoDeps): TimeoutResumeS
       }
       return ids;
     },
-    async taint(sessionId, chainId) {
-      await tryUpdate({
+    async taint(sessionId, chainId, lease) {
+      const fenced = lease?.fence !== undefined;
+      const owned = fenced && lease!.owner !== undefined;
+      const updated = await tryUpdate({
         Key: { sessionId },
         UpdateExpression: 'SET #tr.#t = :true',
-        ConditionExpression: '#tr.#c = :c',
-        ExpressionAttributeNames: { ...N, '#t': 'tainted' },
-        ExpressionAttributeValues: { ':c': chainId, ':true': true },
+        ConditionExpression: '#tr.#c = :c' + (lease ? ' AND #tr.#st = :active' : '')
+          + (fenced ? ' AND #tr.#f = :f' : '') + (owned ? ' AND #tr.#o = :o' : ''),
+        ExpressionAttributeNames: { ...N, '#t': 'tainted', ...(lease ? { '#st': 'status' } : {}), ...(fenced ? { '#f': 'fence' } : {}), ...(owned ? { '#o': 'owner' } : {}) },
+        ExpressionAttributeValues: { ':c': chainId, ':true': true, ...(lease ? { ':active': 'active' } : {}), ...(fenced ? { ':f': lease!.fence } : {}), ...(owned ? { ':o': lease!.owner } : {}) },
       });
+      if (lease && !updated) throw new Error('Timeout resume taint lost ownership');
     },
     async claimWrite(sessionId, chainId, key, entry, expectedV, lease) {
       const fenced = lease?.fence !== undefined;
@@ -445,7 +455,9 @@ export function createTimeoutResumeGuard(input: {
   let tainted = false;
   let claimSeq = 0;
   // The request's enumerated items: a create must name exactly one of them.
-  const items = summarizeChainProgress(input.history, undefined, scope.chainStartMs).items;
+  const progress = summarizeChainProgress(input.history, undefined, scope.chainStartMs);
+  const items = progress.items;
+  const noList = items === null && !!progress.originalRequest?.trim();
   // Deploy recovery: the lease this run writes under. Once another instance adopts the chain (fence
   // bumped), every claim from this run is refused.
   const lease: WriteLease | undefined = scope.fence !== undefined ? { fence: scope.fence, owner: scope.owner } : undefined;
@@ -462,7 +474,7 @@ export function createTimeoutResumeGuard(input: {
   const markTainted = async (reason: string, tool: string): Promise<boolean> => {
     if (!tainted) log(JSON.stringify({ event: 'timeout_resume_guard', sessionId, chainId: scope.chainId, round: scope.round, action: 'taint', reason, tool }));
     try {
-      await store.taint(sessionId, scope.chainId);
+      await store.taint(sessionId, scope.chainId, noList ? (lease ?? {}) : undefined);
       tainted = true;
       return true;
     } catch {
@@ -491,6 +503,13 @@ export function createTimeoutResumeGuard(input: {
       if (target.kind === 'exempt') return { allow: true };
       // Reads are never refused: a continuation may legitimately re-read to verify a change.
       if (target.kind === 'read') return { allow: true, ticket: { kind: 'read' } };
+      if (noList) {
+        // A write ends eligibility at the next timeout, not this ordinary attended round. Persist
+        // that fact before dispatch, including unknown tools and attempts that fail or defer.
+        return await markTainted('no_list_write', tool)
+          ? { allow: true }
+          : refuse(tool, 'the record of work already done in this request could not be updated.');
+      }
       if (target.kind === 'unresolved') {
         const why = target.reason === 'ambiguous'
           ? 'it could not be matched to exactly one item of the request, so it cannot be checked against work already done.'

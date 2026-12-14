@@ -171,8 +171,7 @@ async function recoverOne(deps: RecoveryDeps, sessionId: string, staleMs: number
   }
   const messages = await chainDeps.readMessages(sessionId);
   const progress = summarizeChainProgress(messages, after, after.rootAt);
-  if (!progress.items) return stop('unknown_state');
-  if (progress.remaining.length === 0) return stop('done');
+  if (progress.items && progress.remaining.length === 0) return stop('done');
   const directive = buildHandoffDirective(progress);
   chainDeps.schedule(() => runTimeoutResumeRound(ctx, after.round, directive, chainDeps));
   return true;

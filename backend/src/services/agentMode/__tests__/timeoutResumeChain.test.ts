@@ -184,7 +184,7 @@ describe('afterTimeoutResumeRound', () => {
     expect(h.store.peek('s1')!.stopReason).toBe('busy');
   });
 
-  it('stops on unknown state: missing intent, a superseded chain, a tainted chain, or a request with no enumerable items', async () => {
+  it('stops on unknown state: missing intent, a superseded chain, a tainted chain, or a no-list request with prior writes', async () => {
     const missing = harness();
     missing.store.clear('s1');
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, missing.deps, ROOT);
@@ -208,7 +208,7 @@ describe('afterTimeoutResumeRound', () => {
     completeItems(vague, 1, 2);
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, vague.deps, ROOT);
     await vague.flush();
-    expect(vague.store.peek('s1')!.stopReason).toBe('unknown_state');
+    expect(vague.store.peek('s1')!.stopReason).toBe('unresolved_target');
   });
 
   it('the 100-round fuse stops the chain', async () => {

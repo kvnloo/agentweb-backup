@@ -137,11 +137,14 @@ export async function afterTimeoutResumeRound(
       unfinishedWrite: Object.values(intent?.writes || {}).some((w) => w.s !== 'd'),
       unmatchedWrites: progress.unmatchedWrites > 0,
       itemsKnown: progress.items !== null,
+      noList: progress.items === null && !!progress.originalRequest?.trim(),
+      hasWriteAttempt: progress.hasWriteAttempt,
       remaining: progress.remaining.length,
-      // New reads count only while a write landed in the last two rounds: two rounds in a row without
-      // a new done write is no progress, however much was read.
-      novelProgress: progress.doneWritesInRound(round) > 0
-        || (progress.novelReadsSince(roundStartMs) > 0 && round - progress.lastDoneWriteRound < 2),
+      // List mode retains its two-read-round cap. No-list mode requires novel read data every round.
+      novelProgress: progress.items === null
+        ? progress.novelReadsSince(roundStartMs) > 0
+        : progress.doneWritesInRound(round) > 0
+          || (progress.novelReadsSince(roundStartMs) > 0 && round - progress.lastDoneWriteRound < 2),
       creditsAllowed,
       errored: result.errored === true,
     });
@@ -217,7 +220,14 @@ export async function runTimeoutResumeRound(ctx: ChainContext, round: number, di
     if (!enabled) return stopChain(ctx, round, 'disabled', deps);
     if (!credits) return stopChain(ctx, round, 'org_credits', deps);
     if (!messages) return stopChain(ctx, round, 'unknown_state', deps);
-    if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return stopChain(ctx, round, 'user_input', deps);
+    const progress = summarizeChainProgress(messages, intent, ctx.rootAtMs);
+    if (progress.userInputSinceRoot) return stopChain(ctx, round, 'user_input', deps);
+    // Pending recovery and a queued round use the same evidence; neither may restart a write chain.
+    if (!progress.items) {
+      if (!progress.originalRequest?.trim()) return stopChain(ctx, round, 'unknown_state', deps);
+      if (intent.tainted || progress.hasWriteAttempt) return stopChain(ctx, round, 'unresolved_target', deps);
+      if (progress.novelReadsSince(intent.rs ?? ctx.rootAtMs) === 0) return stopChain(ctx, round, 'no_progress', deps);
+    }
     // No admission while draining: hand the still-pending round back for another instance.
     if (deps.isDraining?.() === true) {
       if (owner !== undefined) await deps.store.release(ctx.sessionId, ctx.chainId, round, owner, fence!, deps.now()).catch(() => false);

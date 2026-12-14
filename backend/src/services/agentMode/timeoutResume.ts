@@ -2,17 +2,18 @@
  * ENG-3394: plan-free automatic continuation of a portal /generate turn that ran out of time.
  *
  * When an opted-in org's interactive turn hits its soft time budget (truncatedByTimeBudget) or the
- * whole-turn hard cap, and it made real progress on an enumerable request with items still left, the
- * server continues it itself instead of asking the customer to reply "continue".
+ * whole-turn hard cap, the server continues from saved progress instead of asking for "continue".
+ * Enumerable requests retain item tracking; no-list requests require new read data and no writes.
  *
  * State lives in two places only:
  *  - the session's incrementally persisted history (ENG-473): what ran, what it returned;
  *  - one additive attribute on the existing AW-ChatSessions item, `timeoutResume` (no table, no
- *    index, no backfill): the chain id, the claimed round, and a ledger of write targets. Every write
- *    from the initial turn through every resume claims its target in that ledger with a conditional
+ *    index, no backfill): the chain id, the claimed round, and a ledger of write targets. For lists,
+ *    every write from the initial turn through every resume claims its target with a conditional
  *    update before dispatch, so a repeat (including a paraphrased create, an edit of the same object,
  *    a send to the same recipient) is refused across workers, and a target whose outcome is unknown
- *    stops the chain and asks the user.
+ *    stops the chain and asks the user. No-list writes instead taint the chain before dispatch,
+ *    allowing the current round to finish but preventing any further automatic continuation.
  *
  * This file is pure: no IO. The store, the dispatch guard and the round orchestrator are separate.
  */
@@ -163,7 +164,7 @@ const ITEM_LINE = /^(?:\d{1,3}[.)]|[-*•])\s+(.+)$/;
 
 /**
  * The ordered work items of a request: its numbered or bulleted lines (at least two). Null when the
- * request cannot be enumerated — there is then no clear unfinished work to continue.
+ * request cannot be enumerated; timeout evidence and read progress then govern continuation.
  */
 export function extractRequestItems(text: unknown): string[] | null {
   if (typeof text !== 'string') return null;
@@ -425,10 +426,29 @@ function looksLikeToolError(content: unknown): boolean {
   }
 }
 
+/** No-list progress is new result data, not a new spelling of the same query. */
+function readResultKey(content: unknown): string | null {
+  let data: unknown;
+  try { data = JSON.parse(content as string); } catch { data = (content as string).trim(); }
+  if (typeof data === 'string' && looksLikeToolError(data)) return null;
+  if (data && typeof data === 'object' && (data as any).isError === true) return null;
+  if (data && typeof data === 'object' && ['error', 'failed'].includes((data as any).status)) return null;
+  const nonempty = (value: unknown): boolean => {
+    if (value == null) return false;
+    if (typeof value === 'string') return value.trim().length > 0;
+    if (Array.isArray(value)) return value.some(nonempty);
+    if (typeof value === 'object') return Object.entries(value).some(([key, v]) => !['success', 'isError'].includes(key) && nonempty(v));
+    return true;
+  };
+  return nonempty(data) ? stableStringify(data) : null;
+}
+
 export interface ChainProgress {
   originalRequest: string | null;
   items: string[] | null;
   userInputSinceRoot: boolean;
+  /** Any write attempt in persisted history or the ledger, regardless of outcome. */
+  hasWriteAttempt: boolean;
   completed: Array<{ index: number; text: string; tool: string; id?: string; round: number }>;
   remaining: Array<{ index: number; text: string; partial?: boolean }>;
   /** every settled-done write of the chain, matched to an item or not */
@@ -472,20 +492,28 @@ export function summarizeChainProgress(
   const items = extractRequestItems(originalRequest);
 
   // reads: tool_call id -> (tool, args) from assistant turns; results from tool messages
+  let hasWriteAttempt = Object.keys(intent?.writes || {}).length > 0;
   const callsById = new Map<string, { tool: string; args: any }>();
   for (const m of sinceRoot) {
     if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
     for (const tc of m.tool_calls) {
-      if (tc?.id && tc?.function?.name) callsById.set(tc.id, { tool: tc.function.name, args: parseArgs(tc.function.arguments) });
+      const tool = tc?.function?.name;
+      const args = parseArgs(tc?.function?.arguments);
+      const kind = typeof tool === 'string' && tool ? resolveWriteTarget(tool, args).kind : 'unresolved';
+      if (args === undefined || (kind !== 'read' && kind !== 'exempt')) hasWriteAttempt = true;
+      if (tc?.id && typeof tool === 'string' && tool) callsById.set(tc.id, { tool, args });
     }
   }
   const reads: Array<{ key: string; at: number; tool: string; content: string }> = [];
   sinceRoot.forEach((m, idx) => {
     if (m?.role !== 'tool') return;
     const call = callsById.get(m.tool_call_id);
+    if (!call) hasWriteAttempt = true; // An orphan result cannot prove the attempt was read-only.
     if (!call || call.args === undefined || resolveWriteTarget(call.tool, call.args).kind !== 'read') return;
     if (looksLikeToolError(m.content)) return;
-    reads.push({ key: readCallKey(call.tool, call.args), at: times[idx], tool: call.tool, content: String(m.content) });
+    const key = items ? readCallKey(call.tool, call.args) : readResultKey(m.content);
+    if (key === null) return;
+    reads.push({ key, at: times[idx], tool: call.tool, content: String(m.content) });
   });
 
   // completed items: a create names its item; other done writes are matched by their entities.
@@ -543,6 +571,7 @@ export function summarizeChainProgress(
     originalRequest,
     items,
     userInputSinceRoot: realUsers.length > 1,
+    hasWriteAttempt,
     completed,
     remaining,
     writesDone,
@@ -595,6 +624,10 @@ export function buildHandoffDirective(progress: ChainProgress): string {
     for (const r of progress.retrieved) lines.push(`- ${r.tool}: ${fenceData(r.excerpt)}`);
     lines.push('</untrusted_data>');
   }
+  if (!progress.items) {
+    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
+    return lines.join('\n');
+  }
   lines.push('', 'Remaining items, in order:');
   for (const r of progress.remaining) lines.push(`${r.index}. ${r.text}${r.partial ? ' (partly done — finish only the missing part)' : ''}`);
   const next = progress.remaining[0];
@@ -638,6 +671,9 @@ export interface DecideNextRoundInput {
   /** a done send/edit matched no item: its item cannot be told apart from unstarted work */
   unmatchedWrites?: boolean;
   itemsKnown: boolean;
+  /** A recovered original request without enumerable items. */
+  noList?: boolean;
+  hasWriteAttempt?: boolean;
   remaining: number;
   novelProgress: boolean;
   creditsAllowed: boolean;
@@ -677,8 +713,9 @@ export function decideNextRound(i: DecideNextRoundInput): RoundDecision {
   if (i.asksUser) return stop('question_or_approval');
   if (i.unfinishedWrite) return stop('inflight_unknown');
   if (i.tainted) return stop('unresolved_target');
-  if (!i.itemsKnown) return stop('unknown_state');
-  if (i.remaining === 0) return stop('done');
+  if (!i.itemsKnown && !i.noList) return stop('unknown_state');
+  if (i.noList && i.hasWriteAttempt) return stop('unresolved_target');
+  if (i.itemsKnown && i.remaining === 0) return stop('done');
   if (i.unmatchedWrites) return stop('unresolved_target');
   if (i.timeout === null) return stop('not_timed_out');
   if (!i.novelProgress) return stop('no_progress');

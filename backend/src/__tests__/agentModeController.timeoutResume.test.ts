@@ -235,14 +235,34 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
   });
 
-  it('B2: a request with no enumerable items never arms a chain', async () => {
+  it('no-list: an opted-in portal request arms the existing chain', async () => {
     setOrgOptIn(true);
     mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
     const req = makeReq() as any;
     req.body.userMessage = 'Research our competitors and write a summary';
     await agentModeController.generateResponse(req, makeRes());
-    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
-    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+    expect(mockWorker.runInWorker.mock.calls[0][0]).toHaveProperty('timeoutResume');
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('no_progress');
+  });
+
+  it('no-list portal soft timeout resumes saved reads, then normal completion stops', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      messages.push({ role: 'assistant', tool_calls: [{ id: 'read', function: { name: 'web_search', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'read', content: 'Market findings', timestamp: new Date().toISOString() });
+      return result({ truncatedByTimeBudget: true }) as any;
+    }).mockResolvedValue(result({ content: 'Research complete.' }) as any);
+    const req = makeReq() as any;
+    req.body.userMessage = 'Research the market';
+    await agentModeController.generateResponse(req, makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(2);
+    const resumed = mockWorker.runInWorker.mock.calls[1][0] as any;
+    expect(resumed.timeoutResume.round).toBe(2);
+    expect(resumed.messageContent).toContain('Market findings');
+    expect(resumed.messageContent).not.toContain('Remaining items');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('not_timed_out');
   });
 
   it('Stop ends a live chain', async () => {

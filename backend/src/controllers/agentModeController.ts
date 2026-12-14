@@ -29,7 +29,7 @@ import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
 import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
-import { extractRequestItems, hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { hasTimeoutResumeAllowlist, isTimeoutResumeAllowlisted, isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
 import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import {
   afterTimeoutResumeRound,
@@ -12317,12 +12317,11 @@ export const agentModeController = {
       // in the same tick, just below), so it is threaded into the run as the anchor for
       // the loop's own wall-clock budget.
       // ENG-3394: an opted-in org's plain new request (not a plan turn, an answer, a deck reply, a
-      // continue or an MCP self-call) with enumerable items arms a timeout-resume chain. Undefined for
+      // continue or an MCP self-call) arms a timeout-resume chain. Undefined for
       // everyone else, who runs exactly as before.
       const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
         && (req as AuthenticatedRequest).isSelfCall !== true
         && isTimeoutResumeAllowlisted(session.userId)
-        && extractRequestItems(userMessage) !== null
         ? await armTimeoutResumeChain(sessionId, session.userId, Date.now(), selectedModel, isDelegatedAccessForMessage)
         : undefined;
 
