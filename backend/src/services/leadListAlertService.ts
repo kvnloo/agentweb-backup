@@ -23,7 +23,7 @@ import {
   resolveDestination,
 } from './messagingChannelService';
 import { TEMPLATES } from './whatsappService';
-import { buildSmartleadReplyAlertEmail, isSmartleadReplyAlert, smartleadReplyHeadline } from './smartleadReplyAlertEmail';
+import { buildSmartleadReplyAlertEmail, replyAlertProduct, smartleadReplyHeadline } from './smartleadReplyAlertEmail';
 
 const normalizeEventType = (eventType: string) => eventType.trim().toLowerCase();
 
@@ -46,7 +46,7 @@ const getAlertEvents = (list: any) => {
 };
 
 /**
- * What a Smartlead reply alert calls the contact on every channel: their name, else nothing (the shared headline then falls back to the
+ * What a Smartlead or Lemlist reply alert calls the contact on every channel: their name, else nothing (the shared headline then falls back to the
  * address). Unlike formatLeadName it never falls back to a phone number or the lead's database id.
  */
 const smartleadReplyName = (lead: any): string =>
@@ -193,9 +193,11 @@ const sendAlertEmail = async ({
     ? `${crmUrl}?listId=${encodeURIComponent(listId)}&leadId=${encodeURIComponent(lead.leadId)}&openEngagement=1`
     : '';
 
-  // A reply that came back through Smartlead (ENG-673) gets its own plain-language email; every other alert keeps the generic one below.
-  if (isSmartleadReplyAlert(eventType, eventData)) {
+  // A reply that came back through Smartlead (ENG-673) or Lemlist (ENG-3286) gets its own plain-language email; every other alert keeps the generic one below.
+  const product = replyAlertProduct(eventType, eventData);
+  if (product) {
     const content = buildSmartleadReplyAlertEmail({
+      product,
       leadName: smartleadReplyName(lead),
       leadEmail,
       listName,
@@ -343,8 +345,8 @@ export const leadListAlertService = {
     const customerFrontendUrl = process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174';
     const crmUrl = `${customerFrontendUrl}/crm?listId=${encodeURIComponent(list.listId)}`;
     const listName = list.name || 'Lead List';
-    // Same test the email uses: only a reply that came back through Smartlead gets the plain-language wording below.
-    const smartleadReply = isSmartleadReplyAlert(normalizedEventType, eventData);
+    // Same test the email uses: only a reply that came back through Smartlead or Lemlist gets the plain-language wording below.
+    const outreachReply = !!replyAlertProduct(normalizedEventType, eventData);
 
     // Send Slack notification if the user has a slackChannel configured.
     // Deliberately still reading the deprecated singular `slackChannel` rather than
@@ -376,8 +378,8 @@ export const leadListAlertService = {
           eventType: normalizedEventType,
           timestamp: createdAt || new Date().toISOString(),
           compact: isCompactLeadNotificationUser(list.userId),
-          // A Smartlead reply reads as a sentence, not the raw event name. Every other event leaves this out.
-          ...(smartleadReply ? { headline: smartleadReplyHeadline(smartleadReplyName(lead), lead.email) } : {}),
+          // A Smartlead or Lemlist reply reads as a sentence, not the raw event name. Every other event leaves this out.
+          ...(outreachReply ? { headline: smartleadReplyHeadline(smartleadReplyName(lead), lead.email) } : {}),
         });
       } catch (slackError) {
         // Log but don't fail — email was already sent successfully
@@ -396,7 +398,7 @@ export const leadListAlertService = {
           [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim() ||
           lead.email ||
           'A lead';
-        if (smartleadReply) {
+        if (outreachReply) {
           // The same sentence the email subject and the Slack header use (the contact's name is their own words: it comes out as one safe
           // line), then the list and the CRM link, which Slack shows in its fields and button.
           const sentence = smartleadReplyHeadline(smartleadReplyName(lead), lead.email);

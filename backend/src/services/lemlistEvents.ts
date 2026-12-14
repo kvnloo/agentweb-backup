@@ -431,6 +431,9 @@ const cutWrappedAttribution = (body: string): string => {
  */
 const ownWords = (body: string): string => stripQuotedText(cutWrappedAttribution(body)) || belowQuote(body);
 
+/** What the list owner's alert quotes: the person's own words, without the quoted thread. Undefined when there are none. */
+export const replyForAlert = (body: string | undefined): string | undefined => (body ? ownWords(body).trim() || undefined : undefined);
+
 /** The unquoted lines after the first ">" line; nothing when there is none. Linear. */
 function belowQuote(body: string): string {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
@@ -479,7 +482,7 @@ export type InboxVerdict = "auto_reply" | "real" | "unusable";
  * through the same wording filter as a webhook reply. "unusable" (no reply message, none dated, none close enough, no activity time) means the caller
  * could not tell, and counts the reply: Lemlist itself classified it as a reply.
  */
-export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activityAtMs: number | undefined): { verdict: InboxVerdict } {
+export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activityAtMs: number | undefined): { verdict: InboxVerdict; body?: string } {
   if (activityAtMs === undefined || !Number.isFinite(activityAtMs)) return { verdict: "unusable" };
   let best: { message: LemlistInboxMessage; distance: number } | undefined;
   for (const m of messages) {
@@ -488,7 +491,8 @@ export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activit
     if (distance <= INBOX_MATCH_WINDOW_MS && (!best || distance < best.distance)) best = { message: m, distance };
   }
   if (!best) return { verdict: "unusable" };
-  return { verdict: looksLikeLemlistAutoReply(text(best.message.subject, 300), replyBody(best.message.body)) ? "auto_reply" : "real" };
+  const body = replyBody(best.message.body);
+  return looksLikeLemlistAutoReply(text(best.message.subject, 300), body) ? { verdict: "auto_reply" } : { verdict: "real", body };
 }
 
 /**
