@@ -1018,7 +1018,7 @@ export async function runZomaTool(
         ? `Meta already shows a payment method on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with the payment-method error, tell the user the card on that ad account is not working (expired or declined) and needs fixing in Meta's billing. Current setup:`
         : `Meta already shows the Custom Audience terms as accepted on ad account act_${metaSide!.accountId}. Retry the action now; if Meta refuses again with a terms error, give the user the terms link from that refusal (it may be different terms). Current setup:`)
       : failedConnect
-      ? 'The user\'s browser connect did not finish (what the page told them is below). Tell them what went wrong and how to fix it; if they want to try again, give them the fresh link below.'
+      ? 'The user\'s browser connect did not finish (what the page told them is below). Tell them what went wrong and how to fix it. If they want to try again and the setup below shows a link for that platform, give them that link; if it shows the platform as connected, that connection still works and nothing else is needed.'
       : waited.changed
       ? 'The user just finished a setup step. Here is where setup stands now:'
       : `No change yet: the user has not finished the step (waited ${waited.seconds}s). If they are still on the link, call zoma_status with wait=true and since=${setupState} again; stop after about 10 minutes in total and tell them to say "Check my Zoma setup" when done.${
