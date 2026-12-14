@@ -11,7 +11,7 @@ function sendNow(aim, sender) {
   if (!sender) return; // no connection key: the kit runs no sender
   const send = () => (Date.now() < quietUntil ? undefined : sender.send().then((r) => {
     // The platform asked us to wait: the row stays in the log for the hourly send.
-    if (r?.error === 'busy') quietUntil = Date.now() + (r.retry_after ?? 60) * 1000;
+    if (r?.error === 'busy') quietUntil = Date.now() + Math.min(r.retry_after ?? 60, 3600) * 1000; // capped: an hour at most
   }));
   sending = aim.flush().then(send).then(send).catch(() => {});
 }

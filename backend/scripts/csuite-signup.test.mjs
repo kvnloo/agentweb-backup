@@ -58,7 +58,7 @@ function runSignups(script) {
   `;
   try {
     return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', child], {
-      encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'],
       env: { PATH: process.env.PATH, AIM_LOG_DIR: logDir, AIM_SECRET: `aik_agentweb_${'k'.repeat(32)}`,
         AIM_SALT: 's'.repeat(40), AIM_CODES_SECRET: 'c'.repeat(40) },
     }));
@@ -97,12 +97,16 @@ test('each signup is sent as soon as it is written, also one written during a se
 test('a busy platform is left alone for as long as it asks', () => {
   const out = runSignups(`
     let calls = 0;
-    globalThis.fetch = async () => { calls += 1; return reply(429, { 'retry-after': '60' }); };
+    globalThis.fetch = async () => { calls += 1; return reply(429, { 'retry-after': '2' }); };
     await signup('first');
     await signupSendsSettled(5000);
-    await signup('second');
+    await signup('during-the-wait');
     await signupSendsSettled(5000);
-    out({ calls });
+    const during = calls;
+    await pause(2100);
+    await signup('after-the-wait');
+    await signupSendsSettled(5000);
+    out({ during, after: calls });
   `);
-  assert.deepEqual(out, { calls: 1 });
+  assert.deepEqual(out, { during: 1, after: 2 });
 });
