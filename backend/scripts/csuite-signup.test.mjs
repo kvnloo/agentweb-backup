@@ -110,3 +110,19 @@ test('a busy platform is left alone for as long as it asks', () => {
   `);
   assert.deepEqual(out, { during: 1, after: 2 });
 });
+
+test('a very long wait is cut to an hour', () => {
+  const out = runSignups(`
+    let calls = 0, ahead = 0;
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + ahead;
+    globalThis.fetch = async () => { calls += 1; return reply(429, { 'retry-after': '999999' }); };
+    await signup('first');
+    await signupSendsSettled(5000);
+    ahead = 3601 * 1000;
+    await signup('an-hour-later');
+    await signupSendsSettled(5000);
+    out({ calls });
+  `);
+  assert.deepEqual(out, { calls: 2 });
+});
