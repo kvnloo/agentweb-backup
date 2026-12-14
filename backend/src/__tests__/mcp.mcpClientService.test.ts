@@ -692,7 +692,18 @@ describe('McpClientService', () => {
         service: {}
       };
 
-      await tools[0].execute({ customArg: 'value' }, context);
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        await tools[0].execute({ customArg: 'value' }, context);
+        const calls = log.mock.calls.filter(([line]) =>
+          typeof line === 'string' && line.includes('"mcp_tool_call"'));
+        expect(calls).toHaveLength(1);
+        expect(JSON.parse(calls[0][0])).toMatchObject({
+          event: 'mcp_tool_call', phase: 'call', toolName: 'internal-server_internal_tool', retryCount: 0,
+        });
+      } finally {
+        log.mockRestore();
+      }
 
       expect(mockCallTool).toHaveBeenCalledWith({
         name: 'internal_tool',

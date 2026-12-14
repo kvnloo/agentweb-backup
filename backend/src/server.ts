@@ -1,4 +1,5 @@
 import { requireActiveEvaluation } from './services/evaluationPolicy';
+import { startLemlistSettingsRefresh } from './services/lemlistSettings';
 import { evaluationSocketDecision } from './utils/socketEvaluationAuth';
 import { installSandboxMetaInterceptorAtBoot } from './services/sandbox/bootstrap';
 import app from './app';
@@ -496,6 +497,9 @@ const runDrain = async (reason: string): Promise<void> => {
   // 6.5. Flush OTel spans (ENG-141) — best-effort, never rejects, no-op when
   //      tracing is off. Deploy-killed runs are exactly the traces we need.
   await (await import('./observability/tracing')).flushTelemetry();
+
+  // 6.6. A Zoma sign-up record still being sent (ENG-3386): a deploy throws this server's disk away.
+  await (await import('./services/csuiteSignup')).settleZomaSignupSends();
 };
 
 // Graceful shutdown handler
@@ -619,6 +623,8 @@ createTestAccount().then(async () => {
 
   server.listen(port, async () => {
     console.log(`Server is running on port ${port}`);
+    // Lemlist's switches and marker secret may come from Secrets Manager; loading never throws and never blocks startup.
+    const lemlistSettings = startLemlistSettingsRefresh();
     console.log(`WebSocket server is ready`);
     console.log(`Test account email: ${process.env.TEST_EMAIL}`);
 
@@ -870,6 +876,7 @@ createTestAccount().then(async () => {
       try {
         const { pollLemlistEvents } = await import('./services/lemlistRuntime');
         const { lemlistMarkerSecretWarning } = await import('./services/lemlistMarkers');
+        await lemlistSettings;
         const markerWarning = lemlistMarkerSecretWarning();
         if (markerWarning) console.error(markerWarning);
         setTimeout(() => {
