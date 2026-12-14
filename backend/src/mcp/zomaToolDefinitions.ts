@@ -96,7 +96,7 @@ export function youtubeAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): b
   return youtubeAdsMode(env) === 'full';
 }
 
-export const ZOMA_TOOL_NAMES = ['zoma_status', 'zoma_usage', 'zoma_prepare_upload', 'zoma_custom_audiences'] as const;
+export const ZOMA_TOOL_NAMES = ['zoma_status', 'zoma_support_ticket', 'zoma_usage', 'zoma_prepare_upload', 'zoma_custom_audiences'] as const;
 export type ZomaToolName = (typeof ZOMA_TOOL_NAMES)[number];
 
 export function isZomaTool(name: string): name is ZomaToolName {
@@ -147,6 +147,14 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
           },
         },
         additionalProperties: false,
+      },
+    },
+    {
+      name: 'zoma_support_ticket',
+      description: 'File a support ticket with Zoma for a suspected bug or persistent blocker. Include the tool, steps, expected and actual behavior. Omit secrets, personal data and raw logs. Share the returned ticket ID; do not submit duplicates.',
+      inputSchema: {
+        type: 'object', additionalProperties: false, required: ['description'],
+        properties: { description: { type: 'string', description: 'Affected tool, reproduction steps, expected and observed results without sensitive data.', minLength: 1, maxLength: 2000 } },
       },
     },
     {

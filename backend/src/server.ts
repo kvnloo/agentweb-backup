@@ -1,4 +1,5 @@
 import { requireActiveEvaluation } from './services/evaluationPolicy';
+import { startLemlistSettingsRefresh } from './services/lemlistSettings';
 import { evaluationSocketDecision } from './utils/socketEvaluationAuth';
 import { installSandboxMetaInterceptorAtBoot } from './services/sandbox/bootstrap';
 import app from './app';
@@ -619,6 +620,8 @@ createTestAccount().then(async () => {
 
   server.listen(port, async () => {
     console.log(`Server is running on port ${port}`);
+    // Lemlist's switches and marker secret may come from Secrets Manager; loading never throws and never blocks startup.
+    const lemlistSettings = startLemlistSettingsRefresh();
     console.log(`WebSocket server is ready`);
     console.log(`Test account email: ${process.env.TEST_EMAIL}`);
 
@@ -870,6 +873,7 @@ createTestAccount().then(async () => {
       try {
         const { pollLemlistEvents } = await import('./services/lemlistRuntime');
         const { lemlistMarkerSecretWarning } = await import('./services/lemlistMarkers');
+        await lemlistSettings;
         const markerWarning = lemlistMarkerSecretWarning();
         if (markerWarning) console.error(markerWarning);
         setTimeout(() => {

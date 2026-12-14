@@ -1008,6 +1008,23 @@ export async function runZomaTool(
         metaSide?.step === 'meta_custom_audience_terms' ? ' If Meta told them they lack permission, only someone with full control of that ad account can accept the terms: tell them that and stop waiting.' : ''}`;
     return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
   }
+  if (name === 'zoma_support_ticket') {
+    if (context.readOnly) throw new ZomaNotReadyError('Support tickets require write access.');
+    const text = args && typeof args === 'object' && 'description' in args ? args.description : null;
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 2000 ||
+        /\bbearer\s+[\w.+/~=-]{12,}|(?:access_token|password|api[_-]?key|cookie)\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(text)) {
+      throw new ZomaNotReadyError('Provide a description of 1–2000 characters without credentials.');
+    }
+    const user = await deps.getUser(context.userId);
+    if (!user?.email) throw new ZomaNotReadyError('A signed-in Zoma account with email is required.');
+    const { fileProductFeedback } = await import('../services/productFeedbackFiling');
+    const result = await fileProductFeedback({
+      user: { userId: context.userId, email: user.email },
+      reportType: 'bug', titlePrefix: 'Zoma MCP', tag: 'Bug', description: text.trim(),
+    }).catch(() => null);
+    if (!result?.issueId) throw new ZomaNotReadyError('Ticket submission could not be confirmed. Do not retry automatically.');
+    return { summary: `Zoma support ticket: ${result.issueId}`, ticket_id: result.issueId };
+  }
   if (name === 'zoma_usage') {
     const usage = await deps.getUsage(context.userId, currentUsageMonth(deps.now()));
     const billing = deps.getBillingUsage ? await deps.getBillingUsage(context.userId) : undefined;
