@@ -84,7 +84,7 @@ describe("Emma's Lemlist tools", () => {
     expect(r).toMatchObject({ awaitingUserConfirmation: true, type: 'ask_user_question' });
     expect(r.questionDeckPayload[0].kind.startsWith(LEMLIST_APPROVAL_KIND_PREFIX)).toBe(true);
     expect(r.questionDeckPayload[0].question).toMatch(/Add 8 contacts from "KeenSight targets"/);
-    expect(r.questionDeckPayload[0].question).toMatch(/already in another Lemlist campaign are skipped, and AgentWeb will not email them itself/);
+    expect(r.questionDeckPayload[0].question).toMatch(/already in another Lemlist campaign are skipped, and AgentWeb then stops emailing them itself/);
     expect(push.start).not.toHaveBeenCalled();
   });
 

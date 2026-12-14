@@ -38,7 +38,7 @@ export const DEFAULT_COHORT = 50;
 export const MAX_LIST_SCAN = 5000;
 export const PUSH_TOKEN_TTL_MS = 30 * 60 * 1000;
 /** Said in every preview and on the approval card: Lemlist's own rule (deduplicate=true) that a contact cannot be in two campaigns at once. */
-export const OTHER_CAMPAIGN_NOTE = "Contacts that are already in another Lemlist campaign are skipped: they are not added a second time, and AgentWeb does not email them either.";
+export const OTHER_CAMPAIGN_NOTE = "Contacts this push finds already in another Lemlist campaign are skipped, not added twice; AgentWeb then stops emailing them itself.";
 
 type Lead = Record<string, any>;
 
@@ -341,9 +341,11 @@ export class LemlistPushService {
     if (eligible.length === 0) blocks.push("No contact in this list can be added (see the skipped counts).");
 
     const requested = args.cohort !== undefined && Number.isSafeInteger(args.cohort) && args.cohort > 0 ? args.cohort : DEFAULT_COHORT;
-    // Contacts Lemlist refused before (held by another campaign) go last: they are still tried again, but never fill the cohort ahead of new ones.
-    const held = new Set(leads.filter(l => isHeldByAnotherLemlistCampaign(l)).map(l => l.leadId));
-    const chosen = [...eligible.filter(id => !held.has(id)), ...eligible.filter(id => held.has(id))].slice(0, Math.min(requested, MAX_COHORT));
+    // Contacts Lemlist refused before (held by another campaign) go last, the longest untried first: they are all tried again in turn, but never fill
+    // the cohort ahead of new ones.
+    const held = new Map<string, string>(leads.filter(l => isHeldByAnotherLemlistCampaign(l)).map(l => [l.leadId, String(l.system[LEMLIST_ELSEWHERE_KEY].seenAt)]));
+    const chosen = [...eligible.filter(id => !held.has(id)), ...eligible.filter(id => held.has(id)).sort((a, b) => held.get(a)!.localeCompare(held.get(b)!))]
+      .slice(0, Math.min(requested, MAX_COHORT));
     const payload: TokenPayload = {
       v: 1, userId, accountId: resolved.accountId, listId: args.listId, campaignId: campaign.id, campaignStatus: campaign.status, includeUnverified, requiredFields: required,
       leadIds: chosen, requiresActiveConfirmation: sending, requiresUnsubscribeAcknowledgement: sending && noUnsubscribe,
@@ -414,7 +416,7 @@ export class LemlistPushService {
     try {
       replySettings = await this.deps.lemlist.getReplySettings(resolved.apiKey, campaign.id);
     } catch {
-      replySettings = undefined; // unreadable (plan below Email Pro): treated as at the preview, where it was a warning, not a requirement
+      replySettings = undefined; // unreadable (plan below Email Pro): the unsubscribe check is skipped; the launch check below refuses if the preview had read it
     }
     const nowSending = SENDING.has(campaign.status);
     const nowNeedsActive = nowSending;

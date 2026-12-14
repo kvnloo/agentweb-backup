@@ -7195,7 +7195,7 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
       doNotContactCount,
       /** Left out because they are being emailed through the customer's Smartlead campaign (ENG-673). */
       smartleadCount: smartlead,
-      /** Left out because they are being emailed through the customer's Lemlist campaign. */
+      /** Left out because they are in one of the customer's Lemlist campaigns. */
       lemlistCount: lemlist,
       noEmailCount,
       undeliverableCount,
