@@ -134,6 +134,7 @@ export async function afterTimeoutResumeRound(
       asksUser: result.asksUser === true,
       intent: intentState,
       tainted: intent?.tainted === true,
+      unfinishedWrite: Object.values(intent?.writes || {}).some((w) => w.s !== 'd'),
       unmatchedWrites: progress.unmatchedWrites > 0,
       itemsKnown: progress.items !== null,
       remaining: progress.remaining.length,

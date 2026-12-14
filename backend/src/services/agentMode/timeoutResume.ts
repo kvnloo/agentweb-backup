@@ -634,6 +634,7 @@ export interface DecideNextRoundInput {
   asksUser: boolean;
   intent: 'ok' | 'missing' | 'superseded' | 'stopped';
   tainted: boolean;
+  unfinishedWrite?: boolean;
   /** a done send/edit matched no item: its item cannot be told apart from unstarted work */
   unmatchedWrites?: boolean;
   itemsKnown: boolean;
@@ -654,7 +655,7 @@ export type StopReason =
  * over, a busy session (someone else is using it), or the recovery stops that post their own warning.
  */
 export const SILENT_STOP_REASONS: ReadonlySet<StopReason> = new Set<StopReason>([
-  'disabled', 'unknown_state', 'unresolved_target', 'no_progress', 'fuse', 'org_credits', 'error',
+  'disabled', 'unknown_state', 'unresolved_target', 'no_progress', 'fuse', 'org_credits', 'error', 'inflight_unknown',
 ]);
 
 export function buildTimeoutResumeStopNote(writeOutcomeUncertain: boolean): string {
@@ -674,6 +675,7 @@ export function decideNextRound(i: DecideNextRoundInput): RoundDecision {
   if (i.cancelled) return stop('cancelled');
   if (i.pausedBySessionLimit) return stop('session_limit');
   if (i.asksUser) return stop('question_or_approval');
+  if (i.unfinishedWrite) return stop('inflight_unknown');
   if (i.tainted) return stop('unresolved_target');
   if (!i.itemsKnown) return stop('unknown_state');
   if (i.remaining === 0) return stop('done');

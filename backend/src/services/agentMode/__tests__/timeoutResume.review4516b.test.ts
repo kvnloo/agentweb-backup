@@ -116,14 +116,14 @@ function harness(request: string, opts: {
     claimLock: () => true,
     releaseLock: () => undefined,
     roundTimeoutMs: 600_000,
-    runRound: async ({ round }) => {
+    runRound: async ({ round }: Parameters<ChainDeps['runRound']>[0]) => {
       h.rounds.push(round);
       t += 600_000;
       return opts.perRound ? opts.perRound(round) : { timeout: 'soft' };
     },
     now: () => t,
-    schedule: (fn) => { queue.push(async () => { await fn(); }); },
-    log: (line) => h.logs.push(JSON.parse(line)),
+    schedule: (fn: () => Promise<void>) => { queue.push(async () => { await fn(); }); },
+    log: (line: string) => h.logs.push(JSON.parse(line)),
     // issue 6: the visible note port (the controller wires the existing assistant-message append)
     appendWarning: async (text: string) => { h.notes.push(text); },
   } as any;
@@ -220,12 +220,24 @@ describe('issue 6: a short visible note when the chain stops silently after prom
     expect(h.notes).toHaveLength(1);
   });
 
+  it('hard timeout with progress and an unfinished write never schedules a second batch', async () => {
+    const h = harness(REQUEST, { intent: { writes: {
+      a: done('create_lead_list', 'create', ['fintech', 'cfo'], { i: 1 }),
+      b: { s: 'p', t: 'add_leads_to_list', k: 'send', e: ['a@x.com'], r: 1 },
+    } } });
+    await afterTimeoutResumeRound(ctx, 1, { timeout: 'hard' }, h.deps, ROOT);
+    expect(h.store.peek('s1')!.status).toBe('stopped');
+    await h.flush();
+    expect(h.rounds).toEqual([]);
+    expect(h.notes[0]).toMatch(/confirm|uncertain|not sure/i);
+  });
+
   it('a write still pending when it stopped: the note says its outcome is uncertain', async () => {
     const h = harness(REQUEST, {
       intent: { writes: { a: { s: 'p', t: 'create_lead_list', k: 'create', e: ['fintech', 'cfo'], r: 1, i: 1 } } },
     });
     await afterTimeoutResumeRound(ctx, 1, { timeout: 'soft' }, h.deps, ROOT + 1_000_000);
-    expect(h.store.peek('s1')!.stopReason).toBe('no_progress');
+    expect(h.store.peek('s1')!.stopReason).toBe('inflight_unknown');
     expect(h.notes).toHaveLength(1);
     expect(h.notes[0]).toMatch(/confirm|uncertain|not sure/i);
   });
