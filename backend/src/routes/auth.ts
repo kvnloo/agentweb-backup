@@ -338,7 +338,7 @@ router.get('/google', (req: Request, res: Response, next: NextFunction) => {
   passport.authenticate('google', { 
     scope: ['profile', 'email'], 
     // ENG-3124: a Zoma sign-in carries its signed signup intent through Google in the state.
-    state: encodeGoogleOAuthState(portal, req.query.signupIntent)
+    state: encodeGoogleOAuthState(portal, req.query.signupIntent, req.query.aim_code)
   })(req, res, next);
 });
 
