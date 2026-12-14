@@ -290,8 +290,8 @@ export class LemlistEventService {
         this.deps.log(`[LemlistEvents] reply ${logSafe(event.eventKey)} (campaign ${campaignId}): ${via}, no contact id, counted without reading the thread (path=no_contact_id)`);
       } else {
         try {
-          const { verdict, body } = verifyReplyAgainstInbox(await guard.api.inboxMessages(event.contactId), replyAt);
-          if (body) event.replyText = body; // the delivery carried no words: the alert quotes what the thread holds
+          const { verdict, raw } = verifyReplyAgainstInbox(await guard.api.inboxMessages(event.contactId), replyAt);
+          if (raw) event.replyWords = replyForAlert(raw) ?? ""; // the delivery carried no words: the alert quotes what the thread holds
           if (verdict === "auto_reply") {
             this.deps.log(`[LemlistEvents] reply ${logSafe(event.eventKey)} (campaign ${campaignId}) ignored=lemlist_auto_reply (path=inbox_auto_reply)`);
             out.ignored = "lemlist_auto_reply";
@@ -382,7 +382,7 @@ export class LemlistEventService {
       try {
         const list = await this.deps.getList(lead.listId);
         // The reply's own words go to the owner's alert only; what is stored on the contact has no reply text.
-        const words = replyForAlert(event.replyText);
+        const words = event.replyWords ?? replyForAlert(event.replyText);
         if (list) await this.deps.notify(list, added.lead, "email.received", words ? { ...data, replyText: words } : data, at);
       } catch (e) {
         this.deps.log(`[LemlistEvents] reply alert failed for list ${lead.listId}: ${logSafe(redactEmails(e instanceof Error ? e.message : String(e)), 300)}`);

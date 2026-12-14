@@ -179,5 +179,6 @@ describe('a Lemlist reply gets the same treatment (ENG-3286)', () => {
     expect(slackSent().headline).toBe('A new lead "Ada Lovelace" replied to your campaign');
     await notify(onWhatsApp, LEMLIST);
     expect(JSON.stringify(waSent())).toContain('replied to your campaign');
+    expect(JSON.stringify([slackSent(), waSent()])).not.toContain('call me on Friday');
   });
 });

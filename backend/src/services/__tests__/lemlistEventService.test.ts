@@ -590,6 +590,26 @@ describe("LemlistEventService: ignored replies are remembered, polled replies ar
       expect(JSON.stringify((deps.addEngagement as jest.Mock).mock.calls)).not.toContain("call me");
     });
 
+    const gmail = '<div dir="ltr">Oui, avec plaisir.</div><br><div class="gmail_quote"><div class="gmail_attr">Le lun. 14 déc. 2026 à 22:18, Manon &lt;x@y.com&gt; a écrit :<br></div><blockquote class="gmail_quote">Hi Lemlist,<blockquote>older mail</blockquote>A test email</blockquote></div>';
+
+    it("never quotes our own email from an HTML quote block, whatever language its header is in", async () => {
+      const { svc, api, deps } = setup([pushedLead()]);
+      api.inboxMessages.mockResolvedValue([threadMessage({ body: gmail })]);
+      await svc.handle({ accountId: ACC }, reply({ occurredAt: "2026-12-09T11:00:00.000Z" }));
+      expect((deps.notify as jest.Mock).mock.calls[0][3].replyText).toBe("Oui, avec plaisir.");
+    });
+
+    it.each([
+      ["the reply near the activity is on another channel", [threadMessage({ type: "linkedinReplied", body: "PRIVATE linkedin words" })]],
+      ["two email replies are near the activity", [threadMessage({ body: "PRIVATE first" }), threadMessage({ body: "PRIVATE second", at: AT + 60_000 })]],
+    ])("quotes nothing from the thread when %s", async (_why, thread) => {
+      const { svc, api, deps } = setup([pushedLead()]);
+      api.inboxMessages.mockResolvedValue(thread);
+      await svc.handle({ accountId: ACC }, reply({ occurredAt: "2026-12-09T11:00:00.000Z" }));
+      expect(deps.notify).toHaveBeenCalledTimes(1);
+      expect((deps.notify as jest.Mock).mock.calls[0][3]).not.toHaveProperty("replyText");
+    });
+
     it("a delivery that carries the words is quoted without the earlier email, and the thread is not read", async () => {
       const { svc, api, deps } = setup([pushedLead()]);
       await svc.handle({ accountId: ACC }, reply({ replyText: quoted, occurredAt: "2026-12-09T11:00:00.000Z" }));
