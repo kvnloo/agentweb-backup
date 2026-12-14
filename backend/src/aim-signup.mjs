@@ -5,9 +5,21 @@ import { readFileSync } from 'node:fs';
 // Left alone the kit sends 2 minutes after its first use and then hourly, from a log on this server's own disk, and a
 // deploy replaces the server, so rows still waiting are lost. Send as soon as the row is on disk. A send already running
 // may have read the log before this row, so one more follows it. Sign-up waits for neither.
+let sending = Promise.resolve();
+let quietUntil = 0;
 function sendNow(aim, sender) {
   if (!sender) return; // no connection key: the kit runs no sender
-  aim.flush().then(() => sender.send()).then(() => sender.send()).catch(() => {});
+  const send = () => (Date.now() < quietUntil ? undefined : sender.send().then((r) => {
+    // The platform asked us to wait: the row stays in the log for the hourly send.
+    if (r?.error === 'busy') quietUntil = Date.now() + (r.retry_after ?? 60) * 1000;
+  }));
+  sending = aim.flush().then(send).then(send).catch(() => {});
+}
+
+/** Waits, at most `ms`, for a sign-up send still running, so that shutdown does not cut it off. */
+export function signupSendsSettled(ms = 3000) {
+  let timer;
+  return Promise.race([sending, new Promise((done) => { timer = setTimeout(done, ms); })]).finally(() => clearTimeout(timer));
 }
 
 export function makeSignupRecorder(aim, written = () => {}) {

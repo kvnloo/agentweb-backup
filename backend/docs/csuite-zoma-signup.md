@@ -10,11 +10,11 @@ Cross-host flow: `?aim_code=` on the OAuth authorize URL -> Zoma consent redirec
 
 ## Packaging and operation
 
-`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load. The long-running backend uses the kit's own delayed/hourly sender and filesystem queue; ensure `aim-log` is writable; rows still queued when a deploy replaces the instance are lost, so fix that before live tracking is switched on and retain/collect the queue on instance retirement if lossless delivery is required. This is best-effort analytics, not a transactional auth outbox.
+`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load. The kit queues rows in `aim-log` on the server's disk (keep it writable) and on its own sends them 2 minutes after first use and then hourly. A deploy replaces the server and its disk, so `aim-signup.mjs` sends each signup as soon as it is written, waits out a busy platform, and shutdown gives a send in progress a few seconds to finish. A row the platform did not accept still waits for the hourly send, and is lost if a deploy comes first. This is best-effort analytics, not a transactional auth outbox.
 
 Before any authorized deployment:
 - Provision the existing company AIM_SECRET securely on the backend runtime too. Landing-only Vercel configuration does not configure the backend. Preserve the exact AIM_SALT and AIM_CODES_SECRET to keep deduplication/code verification consistent across hosts. Never put secrets in source or browser builds.
-- The checked-in configuration deliberately remains `mode: test`, matching the existing installation; it does not claim live tracking. Coordinate any live-mode change separately with the C-suite owner.
+- The checked-in configuration deliberately remains `mode: test`, with `stay_test: true` so the platform cannot switch this backend to live from its side. Going live means removing `stay_test` and setting `mode: live`; coordinate that with the C-suite owner.
 - Deploy backend plus customer portal companion changes in the normal reviewed release. No deployment/merge was performed here.
 - Exercise one genuine new Zoma account through the authorized product flow and verify the real signup row in C-suite. Do not manufacture events or add a fake landing-page signup call to make installer source verification pass. The installer checks source call presence separately from remote connection success; landing-only verification cannot prove backend account creation.
 - Kill switch: `AIM_ENABLED=0` on backend. Rollback: revert this PR and portal companion; auth data is unchanged.
@@ -26,4 +26,4 @@ Before any authorized deployment:
 - Scoped Jest: auth.registrationPersistence, csuiteOAuthState, zomaSignupIntent, eng2906.oauthProduct (107 assertions/tests)
 - Portal: scoped AuthContext + OAuthAuthorizeSignup (40 tests), native code-carry test, production Vite build.
 
-No test sends events to the platform. Native kit tests use an in-memory log and test-only fixture secrets, with autoSend false. No production secrets were read.
+No test sends events to the platform. Native kit tests use an in-memory log and test-only fixture secrets with autoSend false, or a child process with a temporary log folder and a fake platform. No production secrets were read.

@@ -44,41 +44,65 @@ test('records only genuine newly persisted Zoma accounts; failures are fail-open
   await assert.doesNotReject(makeSignupRecorder({ seen() { throw Error('down'); }, codeFrom() {} })({ accountId: 'uuid-1', zoma: true, isNew: true }));
 });
 
-// The real wiring in its own process: a test runner's variables would switch the kit's sending off.
-test('each signup is sent as soon as it is written, also one written during a send, and stays in test mode', () => {
+// The real wiring in its own process, against a fake platform: a test runner's variables would switch sending off.
+function runSignups(script) {
   const logDir = mkdtempSync(path.join(tmpdir(), 'aim-send-'));
   const child = `
+    const { recordZomaSignup, signupSendsSettled } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const signup = (accountId) => recordZomaSignup({ accountId, zoma: true, isNew: true });
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const until = async (what, done) => { for (let i = 0; i < 100 && !done(); i++) await pause(50); if (!done()) throw new Error('never happened: ' + what); };
+    const reply = (status, headers = {}) => ({ status, headers: { get: (name) => headers[name] ?? null }, text: async () => JSON.stringify({ ok: status === 200, mode: 'live' }) });
+    const out = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
+    ${script}
+  `;
+  try {
+    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', child], {
+      encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { PATH: process.env.PATH, AIM_LOG_DIR: logDir, AIM_SECRET: `aik_agentweb_${'k'.repeat(32)}`,
+        AIM_SALT: 's'.repeat(40), AIM_CODES_SECRET: 'c'.repeat(40) },
+    }));
+  } finally {
+    rmSync(logDir, { recursive: true, force: true });
+  }
+}
+
+test('each signup is sent as soon as it is written, also one written during a send, and stays in test mode', () => {
+  const out = runSignups(`
     const sent = [];
-    let calls = 0, release;
+    let calls = 0, release, settled = false;
     const held = new Promise((r) => { release = r; });
     globalThis.fetch = async (url, opts) => {
       if (++calls === 1) await held;
       sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e));
-      return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ ok: true, mode: 'live' }) };
+      return reply(200);
     };
-    const { recordZomaSignup } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
     const signups = () => sent.filter((r) => r.type === 'signup.created');
-    const until = async (done) => { for (let i = 0; i < 60 && !done(); i++) await new Promise((r) => setTimeout(r, 50)); };
-    const signup = (accountId) => recordZomaSignup({ accountId, zoma: true, isNew: true });
     await signup('first');
-    await until(() => calls > 0);
+    await until('the first send', () => calls > 0);
     await signup('while-sending');
+    const shutdown = signupSendsSettled(5000).then(() => { settled = true; });
+    await pause(200);
+    const settledEarly = settled;
     release();
-    await until(() => signups().length >= 2);
+    await shutdown;
     const beforeThird = signups().length; // nothing else triggers a send until the next signup
     await signup('after-the-platform-said-live');
-    await until(() => signups().length >= 3);
-    process.stdout.write(JSON.stringify({ beforeThird, modes: signups().map((r) => r.mode) }));
-    process.exit(0);
-  `;
-  try {
-    const out = execFileSync(process.execPath, ['--input-type=module', '-e', child], {
-      encoding: 'utf8', timeout: 20000,
-      env: { PATH: process.env.PATH, AIM_LOG_DIR: logDir, AIM_SECRET: `aik_agentweb_${'k'.repeat(32)}`,
-        AIM_SALT: 's'.repeat(40), AIM_CODES_SECRET: 'c'.repeat(40) },
-    });
-    assert.deepEqual(JSON.parse(out), { beforeThird: 2, modes: ['test', 'test', 'test'] });
-  } finally {
-    rmSync(logDir, { recursive: true, force: true });
-  }
+    await signupSendsSettled(5000);
+    out({ settledEarly, beforeThird, modes: signups().map((r) => r.mode) });
+  `);
+  assert.deepEqual(out, { settledEarly: false, beforeThird: 2, modes: ['test', 'test', 'test'] });
+});
+
+test('a busy platform is left alone for as long as it asks', () => {
+  const out = runSignups(`
+    let calls = 0;
+    globalThis.fetch = async () => { calls += 1; return reply(429, { 'retry-after': '60' }); };
+    await signup('first');
+    await signupSendsSettled(5000);
+    await signup('second');
+    await signupSendsSettled(5000);
+    out({ calls });
+  `);
+  assert.deepEqual(out, { calls: 1 });
 });
