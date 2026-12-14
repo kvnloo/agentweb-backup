@@ -1,7 +1,7 @@
 {
   "platform": "https://app.csuite.is",
   "company": "agentweb",
-  "log_dir": "./aim-log",
+  "log_dir": "/tmp/aim-log",
   "paths": ["web"],
   "mode": "test"
 }

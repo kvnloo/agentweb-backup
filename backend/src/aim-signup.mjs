@@ -13,11 +13,15 @@ export function makeSignupRecorder(aim) {
 }
 
 let recorder;
+let warned = false;
 export async function recordZomaSignup(input) {
   try {
     recorder ??= makeSignupRecorder(createAim({
       config: JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8')),
     }));
     await recorder(input);
-  } catch { /* Disabled, missing config, import or disk errors are fail-open. */ }
+  } catch {
+    // Disabled, missing config, import or disk errors are fail-open; said once, with no identifiers.
+    if (!warned) { warned = true; console.warn('[csuite] sign-up tracking could not start; sign-ups are not being recorded (sign-up itself is unaffected)'); }
+  }
 }

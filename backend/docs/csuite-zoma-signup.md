@@ -10,7 +10,7 @@ Cross-host flow: `?aim_code=` on the OAuth authorize URL -> Zoma consent redirec
 
 ## Packaging and operation
 
-`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load. The long-running backend uses the kit's own delayed/hourly sender and filesystem queue; ensure `aim-log` is writable and retain/collect the queue on instance retirement if lossless delivery is required. This is best-effort analytics, not a transactional auth outbox.
+`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load. The long-running backend uses the kit's own delayed/hourly sender and filesystem queue; the queue is in /tmp/aim-log (outside the app folder, so a deploy does not wipe queued rows); keep it writable and retain/collect the queue on instance retirement if lossless delivery is required. This is best-effort analytics, not a transactional auth outbox.
 
 Before any authorized deployment:
 - Provision the existing company AIM_SECRET securely on the backend runtime too. Landing-only Vercel configuration does not configure the backend. Preserve the exact AIM_SALT and AIM_CODES_SECRET to keep deduplication/code verification consistent across hosts. Never put secrets in source or browser builds.
