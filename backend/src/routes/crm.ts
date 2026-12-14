@@ -6759,7 +6759,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     if (isPushedToLemlist(lead) && req.body?.confirmPushedToLemlist !== true) {
       return res.status(409).json({
         code: 'pushed_to_lemlist',
-        message: "This contact is being emailed through your Lemlist campaign, so nothing was sent from AgentWeb (they would get email from two places). To send anyway, confirm it in the lead panel.",
+        message: "This contact is in a Lemlist campaign, so nothing was sent from AgentWeb (they would get email from two places). To send anyway, confirm it in the lead panel.",
       });
     }
 
@@ -7195,7 +7195,7 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
       doNotContactCount,
       /** Left out because they are being emailed through the customer's Smartlead campaign (ENG-673). */
       smartleadCount: smartlead,
-      /** Left out because they are being emailed through the customer's Lemlist campaign. */
+      /** Left out because they are in one of the customer's Lemlist campaigns. */
       lemlistCount: lemlist,
       noEmailCount,
       undeliverableCount,

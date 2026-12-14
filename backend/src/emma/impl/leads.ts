@@ -2649,7 +2649,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only).
       const { isPushedToLemlist } = await import('../../services/lemlistMarkers');
       if (isPushedToLemlist(lead)) {
-        return { success: false, message: 'Lead is in a Lemlist campaign', error: "This lead is being emailed through the customer's Lemlist campaign, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
+        return { success: false, message: 'Lead is in a Lemlist campaign', error: "This lead is in one of the customer's Lemlist campaigns, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
       }
 
       if (!lead.emailDraft) {
