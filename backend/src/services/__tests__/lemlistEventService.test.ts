@@ -590,11 +590,12 @@ describe("LemlistEventService: ignored replies are remembered, polled replies ar
       expect(JSON.stringify((deps.addEngagement as jest.Mock).mock.calls)).not.toContain("call me");
     });
 
-    const gmail = '<div dir="ltr">Oui, avec plaisir.</div><br><div class="gmail_quote"><div class="gmail_attr">Le lun. 14 déc. 2026 à 22:18, Manon &lt;x@y.com&gt; a écrit :<br></div><blockquote class="gmail_quote">Hi Lemlist,<blockquote>older mail</blockquote>A test email</blockquote></div>';
+    // A header no rule knows, inside the quote block: only cutting at the block keeps our email out.
+    const appleMail = '<div>Oui, avec plaisir.</div><blockquote type="cite"><div>Manon, citado:</div>Hi Lemlist,<blockquote>older mail</blockquote>A test email</blockquote>';
 
-    it("never quotes our own email from an HTML quote block, whatever language its header is in", async () => {
+    it("never quotes our own email from an HTML quote block, whatever its header says", async () => {
       const { svc, api, deps } = setup([pushedLead()]);
-      api.inboxMessages.mockResolvedValue([threadMessage({ body: gmail })]);
+      api.inboxMessages.mockResolvedValue([threadMessage({ body: appleMail })]);
       await svc.handle({ accountId: ACC }, reply({ occurredAt: "2026-12-09T11:00:00.000Z" }));
       expect((deps.notify as jest.Mock).mock.calls[0][3].replyText).toBe("Oui, avec plaisir.");
     });
