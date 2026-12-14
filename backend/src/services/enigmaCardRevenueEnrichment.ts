@@ -28,16 +28,43 @@ import {
 // ─── Access gate ─────────────────────────────────────────────────────────────
 
 /**
+ * ENG-2070: the team accounts that may buy Enigma data. It lived in .ebextensions as ENIGMA_ENRICHMENT_USER_ALLOWLIST until the
+ * environment ran out of room under Elastic Beanstalk's 4,096-byte limit (ENG-3386).
+ *
+ * Decision (ENG-1930, 2026-09-24): Enigma is on the Pro plan, internal use only, permanently. Their terms do not allow showing this data to our
+ * customers or reusing a value across customer accounts. Any number of OUR OWN team members is fine; this must NEVER include a real customer
+ * account. The portal display code has no independent check, so this list is the only thing enforcing it.
+ *
+ * All 8 accounts with isAdmin=true as of 2026-09-24: ftan@, harsha@, ruiw@, matthew@agentweb.pro, aseth@, hshah@, mvarma@argusoft.com,
+ * rui.storywithai@gmail.com.
+ */
+export const ENIGMA_TEAM_ACCOUNT_IDS: readonly string[] = [
+  'b7c829c6-3df7-4c1e-b37a-78d811d92294',
+  '58ad8518-d33f-4347-a024-59a3f0ab216b',
+  '1743956381327',
+  '9316560e-15ff-45c5-b0fd-04f5fac212ee',
+  '1746747115266',
+  '1737989496248',
+  '1740518469115',
+  '1d2547e7-b5b8-4f89-8dd1-740e0a07b8f5',
+];
+
+/** Where the built-in list stands in for an unset variable: the deployed environments (prod runs as production, staging as development). */
+const USES_TEAM_LIST: ReadonlySet<string> = new Set(['production', 'development']);
+
+/**
  * True only when ENIGMA_ENRICHMENT_ENABLED is exactly 'true' AND the user is in
- * ENIGMA_ENRICHMENT_USER_ALLOWLIST (comma-separated user ids). An empty or
- * missing allowlist means nobody — the opposite of an "unrestricted" default.
+ * ENIGMA_ENRICHMENT_USER_ALLOWLIST (comma-separated user ids). When that is not
+ * set, production and development use ENIGMA_TEAM_ACCOUNT_IDS and anything else
+ * nobody. An empty value means nobody — never an "unrestricted" default.
  */
 export function isEnigmaEnrichmentEnabledForUser(
   userId: string,
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   if (env.ENIGMA_ENRICHMENT_ENABLED !== 'true' || !userId) return false;
-  const allowlist = (env.ENIGMA_ENRICHMENT_USER_ALLOWLIST ?? '')
+  const unset = USES_TEAM_LIST.has(env.NODE_ENV ?? '') ? ENIGMA_TEAM_ACCOUNT_IDS.join(',') : '';
+  const allowlist = (env.ENIGMA_ENRICHMENT_USER_ALLOWLIST ?? unset)
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
