@@ -28,7 +28,15 @@ import { ABOUT_AGENTWEB_TEAM, getUnattendedExecutionDirective } from '../docs/ag
 import { chatbotDb, updateTaskExecutionStatus, ChatMessage, getEmmaSystemContext } from '../services/chatbotService';
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { computeSessionModelAttribution } from '../utils/sessionModelAttribution';
-import { scheduleDb, userDb, taskDb, scheduleTemplateDb } from '../services/db';
+import { scheduleDb, userDb, taskDb, scheduleTemplateDb, orgDb } from '../services/db';
+import { isTimeoutResumeEnabledForOrg, responseAsksUser, timeoutResumeOwnsTail } from '../services/agentMode/timeoutResume';
+import { productionTimeoutResumeStore, type TimeoutResumeScope, type TimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
+import {
+  afterTimeoutResumeRound,
+  type ChainContext as TimeoutResumeChainContext,
+  type ChainDeps as TimeoutResumeChainDeps,
+  type RoundResult as TimeoutResumeRoundResult,
+} from '../services/agentMode/timeoutResumeChain';
 import { User } from '../types/auth';
 import multer from 'multer';
 import crypto from 'crypto';
@@ -2267,6 +2275,170 @@ async function scheduleAutoMediaContinuation(
         );
       }
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// ENG-3394: portal timeout resume. When an opted-in org's portal /generate turn hits its soft
+// (turn time budget) or hard (whole-turn cap) timeout after real progress on an enumerated request,
+// the chain resumes it plan-free: one round at a time, each a normal attended turn under the SAME
+// whole-turn cap as an interactive turn, single-claimed through the session's `timeoutResume`
+// attribute, and preemptable by the customer exactly like the media continuation. The decision
+// logic lives in services/agentMode/timeoutResumeChain.ts; this is only its adapter onto the
+// controller's lock, cap, cancel and socket plumbing. Nothing here runs for a caller not opted in.
+
+async function isTimeoutResumeEnabledForUser(userId: string): Promise<boolean> {
+  // The env kill switch is checked before any read.
+  if (!isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true })) return false;
+  const owner = await userDb.getUserById(userId);
+  if (!owner?.orgId) return false;
+  return isTimeoutResumeEnabledForOrg(await orgDb.getOrgById(owner.orgId, ['portalTimeoutResumeEnabled'], true));
+}
+
+/** Arm a chain for this /generate turn (round 1). Undefined = not opted in or the arm failed: the turn runs as today. */
+async function armTimeoutResumeChain(sessionId: string, ownerUserId: string, turnStartMs: number): Promise<TimeoutResumeScope | undefined> {
+  try {
+    if (!(await isTimeoutResumeEnabledForUser(ownerUserId))) return undefined;
+    const store = await productionTimeoutResumeStore();
+    const { spendMicroUsd } = await store.read(sessionId);
+    const chainId = crypto.randomUUID();
+    const armed = await store.arm(sessionId, {
+      chainId, round: 1, status: 'active', rootAt: turnStartMs, startedAt: turnStartMs, updatedAt: Date.now(), v: 0,
+      ...(typeof spendMicroUsd === 'number' ? { spend0: spendMicroUsd } : {}),
+    });
+    return armed ? { chainId, round: 1, chainStartMs: turnStartMs, roundStartMs: turnStartMs } : undefined;
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'arm_failed', error: (err as Error)?.name ?? 'Error' }));
+    return undefined;
+  }
+}
+
+/** Stop a session's live chain (customer pressed Stop, or another scheduler took over). Never rejects. */
+async function stopTimeoutResumeChain(sessionId: string, reason: string, chainId?: string): Promise<void> {
+  try {
+    const store = await productionTimeoutResumeStore();
+    const id = chainId ?? (await store.read(sessionId)).intent?.chainId;
+    if (!id) return;
+    await store.stop(sessionId, id, reason, Date.now());
+    console.log(JSON.stringify({ event: 'timeout_resume', sessionId, chainId: id, action: 'stop', reason }));
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'stop_failed', reason, error: (err as Error)?.name ?? 'Error' }));
+  }
+}
+
+function timeoutResumeChainDeps(
+  store: TimeoutResumeStore,
+  ctx: TimeoutResumeChainContext,
+  llmModel: string,
+  isDelegatedAccess: boolean,
+): TimeoutResumeChainDeps {
+  const { sessionId, userId } = ctx;
+  return {
+    store,
+    readMessages: async (sid) => (await chatbotDb.getChatSession(sid, true))?.messages ?? [],
+    isEnabled: isTimeoutResumeEnabledForUser,
+    creditsAllowed: async (uid) => (await checkTokenUsage(uid, TURN_ADMISSION)).allowed === true,
+    claimLock: (sid, uid) => {
+      if (!tryClaimSessionGeneration(sid, uid)) return false;
+      // Preemptable by a genuine customer message, exactly like the media continuation.
+      autoContinuationSessions.add(sid);
+      return true;
+    },
+    releaseLock: (sid) => {
+      markProgressComplete(sid);
+      autoContinuationSessions.delete(sid);
+      releaseSessionGeneration(sid);
+    },
+    roundTimeoutMs: GENERATION_TIMEOUT_MS,
+    now: () => Date.now(),
+    schedule: (fn) => {
+      setImmediate(() => {
+        fn().catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'round_failed', error: (err as Error)?.name ?? 'Error' })));
+      });
+    },
+    log: (line) => console.log(line),
+    runRound: async ({ directive, turnStartMs, chainId, round }) => {
+      const generation = generateSessionResponse(
+        sessionId,
+        directive,
+        userId,
+        llmModel,
+        undefined, // attachments
+        undefined, // isInteractiveShare — the portal /generate route only
+        undefined, // pageContext
+        isDelegatedAccess || undefined, // of the turn that started this chain
+        undefined, // ishareSenderInfo
+        undefined, // answerAck
+        undefined, // answeredQuestionMeta
+        turnStartMs, // the same whole-turn deadline withGenerationTimeout below enforces
+        undefined, // publishAuthorizationOverride
+        undefined, // approvedRevisionImageSources
+        'auto-continuation', // existing hidden-marker kind: divider in the portal, never a user bubble
+        undefined, // requireWorkPlanDisposition
+        undefined, // clientId
+        undefined, // approvalDeckAnswerMeta
+        undefined, // approvalDeckCancelledMeta
+        false, // ENG-2072: attended — the chain started from the live portal route
+        undefined, // explicitModelPick
+        undefined, // turnModelDecision
+        undefined, // routerTaskType
+        undefined, // planRoute — chains never start on the plan route
+        { chainId, round, chainStartMs: ctx.rootAtMs, roundStartMs: turnStartMs },
+      );
+      let resolved: Awaited<ReturnType<typeof generateSessionResponse>>;
+      try {
+        resolved = await withGenerationTimeout(generation, sessionId);
+      } catch (err: any) {
+        if (!err?.isGenerationTimeout) throw err;
+        // Hard timeout: stop the orphaned worker before the lock is released, same as the /generate path.
+        requestCancel(sessionId);
+        generateMarketingResponseWorkerService.cancelSession(sessionId);
+        return { timeout: 'hard' };
+      }
+      if (resolved?.content) {
+        const { io } = await import('../server');
+        const messageIndex = [...(resolved.responseMessages || [])].reverse().find((m: any) => m?.role === 'assistant')?.messageIndex;
+        // A separate assistant progress message in the open chat.
+        io.to(`user:${userId}`).emit('session-message-appended', {
+          sessionId,
+          message: { role: 'assistant', content: resolved.content, ...(typeof messageIndex === 'number' ? { messageIndex } : {}) },
+        });
+      }
+      // The existing, more specific schedulers win; this chain never competes with them.
+      const mediaTakesOver = !resolved?.truncatedByStepBudget && !resolved?.pausedBySessionLimit && hasDeferredMediaBudgetToolCall(resolved?.toolCalls);
+      const planTakesOver = !resolved?.truncatedByStepBudget && !resolved?.pausedBySessionLimit
+        && hasStalledAutocompleteWorkPlan(resolved?.workPlan, resolved?.toolCalls, resolved?.calledFunctions);
+      if (mediaTakesOver) {
+        setImmediate(() => scheduleAutoMediaContinuation(sessionId, userId, llmModel, 1, false, false, isDelegatedAccess).catch(() => undefined));
+      } else if (planTakesOver) {
+        setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, userId, llmModel, 1, false, isDelegatedAccess).catch(() => undefined));
+      }
+      return {
+        timeout: resolved?.truncatedByTimeBudget ? 'soft' : null,
+        cancelled: resolved?.cancelled === true,
+        pausedBySessionLimit: resolved?.pausedBySessionLimit === true,
+        asksUser: responseAsksUser(resolved),
+        handedOff: mediaTakesOver || planTakesOver,
+      };
+    },
+  };
+}
+
+/** Hand a finished /generate turn (round 1) to the chain. Fire-and-forget; never rejects. */
+function continueTimeoutResumeChain(
+  scope: TimeoutResumeScope,
+  sessionId: string,
+  userId: string,
+  llmModel: string,
+  isDelegatedAccess: boolean,
+  result: TimeoutResumeRoundResult,
+): void {
+  setImmediate(() => {
+    (async () => {
+      const store = await productionTimeoutResumeStore();
+      const ctx: TimeoutResumeChainContext = { sessionId, userId, chainId: scope.chainId, rootAtMs: scope.chainStartMs };
+      await afterTimeoutResumeRound(ctx, 1, result, timeoutResumeChainDeps(store, ctx, llmModel, isDelegatedAccess), scope.roundStartMs ?? scope.chainStartMs);
+    })().catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'continue_failed', error: (err as Error)?.name ?? 'Error' })));
+  });
 }
 
 // ENG-1819: LLM-judge check for whether the user's most recent REAL message explicitly
@@ -10130,6 +10302,9 @@ async function runSessionTurn(
   routerTaskType?: AgentWebTaskType,
   // ENG-2113: set only by the owner's /generate when this turn runs on their own Claude plan. Every other caller leaves it undefined and is unchanged.
   planRoute?: PlanRoute,
+  // ENG-3394: set only by the portal /generate chain (initial turn of an opted-in org and each resume
+  // round). The tool loop then guards write targets for the chain. Every other caller is unchanged.
+  timeoutResume?: TimeoutResumeScope,
 ): Promise<{
   content: string;
   toolCalls: any[];
@@ -10702,6 +10877,8 @@ async function runSessionTurn(
       runFunding,
       // ENG-669 PR-C: plain data too; stamped on this turn's replies beside `llm`.
       ...(turnRouting && { modelRouting: turnRouting }),
+      // ENG-3394: only an opted-in portal /generate round carries it; plain data across the fork.
+      ...(timeoutResume && { timeoutResume }),
     },
     (progress) => {
       // Emit progress updates via SSE
@@ -11255,6 +11432,9 @@ export const agentModeController = {
         genuineOwnerView
         && !activeSessionGenerations.has(session.sessionId)
         && hasUnresolvedMediaDeferral(session.messages, Date.now() - BACKSTOP_STALENESS_MS)
+        // ENG-3394: a dangling auto-continuation directive written by a timeout-resume chain is that
+        // chain's, live or stopped — never a second scheduler's to pick up.
+        && !timeoutResumeOwnsTail((session as any).timeoutResume, session.messages)
       ) {
         setImmediate(() => scheduleAutoMediaContinuation(
           session.sessionId,
@@ -12053,6 +12233,12 @@ export const agentModeController = {
       // ENG-907: this is also the base of the cap itself (withGenerationTimeout starts
       // in the same tick, just below), so it is threaded into the run as the anchor for
       // the loop's own wall-clock budget.
+      // ENG-3394: an opted-in org's plain new request (not a plan turn, an answer, a deck reply or a
+      // continue) arms a timeout-resume chain. Undefined for everyone else, who runs exactly as before.
+      const timeoutResumeScope = !planRoute && !resumeSavedMessage && !questionAnswer && !workPlanInputAnswer && !deckAnswer && !deckCancel
+        ? await armTimeoutResumeChain(sessionId, session.userId, Date.now())
+        : undefined;
+
       const turnStartMs = Date.now();
       turnStartMsForDiagnosis = turnStartMs;
 
@@ -12089,6 +12275,7 @@ export const agentModeController = {
         modelPolicyDecision, // ENG-669 PR-C: this turn's decision (routing provenance on the replies)
         undefined, // routerTaskType
         planRoute, // ENG-2113: set only when this turn runs on the user's own Claude plan
+        timeoutResumeScope ? { ...timeoutResumeScope, roundStartMs: turnStartMs } : undefined, // ENG-3394
       );
 
       let response: Awaited<ReturnType<typeof generateSessionResponse>>;
@@ -12209,11 +12396,15 @@ export const agentModeController = {
             // media one will genuinely take over.
             const mediaContinuationWillFire = Boolean(continuationMsg)
               && hasPersistedMediaBudgetDeferral(timedOutSession?.messages, turnStartMs);
-            if (
-              !mediaContinuationWillFire &&
+            const workPlanContinuationWillFire = !mediaContinuationWillFire &&
               timedOutSession?.workPlan?.autocomplete === true &&
-              workPlanHasUnfinishedAutocompleteWork(timedOutSession.workPlan, timedOutSession.calledFunctions)
-            ) {
+              workPlanHasUnfinishedAutocompleteWork(timedOutSession.workPlan, timedOutSession.calledFunctions);
+            // ENG-3394: the existing schedulers win; otherwise the chain decides whether to resume.
+            if (timeoutResumeScope) {
+              if (mediaContinuationWillFire || workPlanContinuationWillFire) void stopTimeoutResumeChain(sessionId, 'other_scheduler', timeoutResumeScope.chainId);
+              else continueTimeoutResumeChain(timeoutResumeScope, sessionId, session.userId, selectedModel, isDelegatedAccessForMessage, { timeout: 'hard' });
+            }
+            if (workPlanContinuationWillFire) {
               setImmediate(() => scheduleAutoWorkPlanContinuation(sessionId, session.userId, selectedModel, 1, false, isDelegatedAccessForMessage).catch((err) =>
                 console.error(`AgentMode: work-plan auto-continuation (whole-turn timeout) failed for session ${sessionId}:`, err),
               ));
@@ -12296,10 +12487,30 @@ export const agentModeController = {
       // past this request's own `finally` below, so scheduleAutoMediaContinuation
       // claims the generation lock only after THIS request has released it.
       // ENG-2113: automatic follow-up turns would run on AgentWeb's models; on the plan route the user is asked to continue instead.
-      if (!planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasDeferredMediaBudgetToolCall(response.toolCalls)) {
+      const mediaContinuationFires = !planRoute && !response.truncatedByStepBudget && !response.pausedBySessionLimit && hasDeferredMediaBudgetToolCall(response.toolCalls);
+      if (mediaContinuationFires) {
         setImmediate(() => scheduleAutoMediaContinuation(sessionId, session.userId, selectedModel, 1, false, false, isDelegatedAccessForMessage).catch((err) =>
           console.error(`AgentMode: media auto-continuation (soft deferral) failed for session ${sessionId}:`, err),
         ));
+      }
+
+      // ENG-3394: a soft timeout (the loop wrapped up on its time budget) hands round 1 to the chain,
+      // unless an existing scheduler takes this session over; any other ending stops the chain.
+      if (timeoutResumeScope) {
+        const workPlanContinuationFires = !response.truncatedByStepBudget && !response.pausedBySessionLimit
+          && hasStalledAutocompleteWorkPlan(response.workPlan, response.toolCalls, response.calledFunctions);
+        if (mediaContinuationFires || workPlanContinuationFires) {
+          void stopTimeoutResumeChain(sessionId, 'other_scheduler', timeoutResumeScope.chainId);
+        } else if (!response.truncatedByTimeBudget) {
+          void stopTimeoutResumeChain(sessionId, 'not_timed_out', timeoutResumeScope.chainId);
+        } else {
+          continueTimeoutResumeChain(timeoutResumeScope, sessionId, session.userId, selectedModel, isDelegatedAccessForMessage, {
+            timeout: 'soft',
+            cancelled: response.cancelled === true,
+            pausedBySessionLimit: response.pausedBySessionLimit === true,
+            asksUser: responseAsksUser(response),
+          });
+        }
       }
 
       // ENG-1684: this turn's own settled response left an autocomplete work plan stalled
@@ -14284,6 +14495,11 @@ export const agentModeController = {
       // Signal cancellation
       requestCancel(sessionId);
       generateMarketingResponseWorkerService.cancelSession(sessionId);
+      // ENG-3394: Stop also ends a timeout-resume chain, including one waiting between rounds.
+      const liveTimeoutResume = (session as any).timeoutResume;
+      if (liveTimeoutResume?.status === 'active' && typeof liveTimeoutResume.chainId === 'string') {
+        void stopTimeoutResumeChain(sessionId, 'cancelled', liveTimeoutResume.chainId);
+      }
 
       // Emit complete progress so the frontend SSE stream gets the signal
       markProgressComplete(sessionId);

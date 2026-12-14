@@ -102,6 +102,7 @@ import { isUnusableSynthesis, buildExecutedActionsFallback, buildExecutedActions
 // ENG-2103 (F2 design-decision-list follow-up, Pattern A): agentMode/brandLogo's
 // 4 exports and agentMode/dataFabricationGuard's 5 exports were used only by
 // generateImage, which moved to emma/impl/mediaVideo.ts (imports them there directly).
+import { createTimeoutResumeGuard, currentTimeoutResumeScope, productionTimeoutResumeStore } from './agentMode/timeoutResumeGuard';
 import { executePreparedTools, mediaGenProducedAsset, seedMediaCallKeysFromHistory, seedSearchCallCountFromHistory, type ToolDispatchPorts } from './agentMode/core/toolDispatch';
 import { computeCheckpointBatch, isPersistedResponseMessage } from './agentMode/incrementalPersist';
 import { recoverLeadFromWrongList } from './agentMode/leadRecovery';
@@ -3806,6 +3807,19 @@ export class AgentModeService {
       // iterations below, mirroring the media-asset run-total pattern just above.
       let searchCallCountThisRun = seedSearchCallCountFromHistory(sessionHistory as any);
 
+      // ENG-3394: only a portal /generate turn of an opted-in org runs inside a timeout-resume
+      // scope; every other caller has none and dispatches exactly as before. Built once per run
+      // so its repeat-read set spans every iteration of this round.
+      const timeoutResumeScope = currentTimeoutResumeScope();
+      const timeoutResumeWriteGuard = timeoutResumeScope && sessionId
+        ? createTimeoutResumeGuard({
+          store: await productionTimeoutResumeStore(),
+          sessionId,
+          scope: timeoutResumeScope,
+          history: sessionHistory as any[],
+        })
+        : undefined;
+
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
       // 10-minute controller cap issuing discovery calls; when the cap fires the run is
@@ -5176,16 +5190,19 @@ export class AgentModeService {
           approvedRevisionImageSources,
           priorSearchCallCount: searchCallCountThisRun,
           priorMediaBudgetDeferred: mediaBudgetDeferredThisRun,
-          ports: this.buildToolDispatchPorts({
-            agentRuntimeRunId,
-            sessionId,
-            userId,
-            iteration,
-            mediaAssetsProducedThisRun,
-            mediaGenerationDeadlineMs,
-            observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
-            socketEmit,
-          }),
+          ports: {
+            ...this.buildToolDispatchPorts({
+              agentRuntimeRunId,
+              sessionId,
+              userId,
+              iteration,
+              mediaAssetsProducedThisRun,
+              mediaGenerationDeadlineMs,
+              observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
+              socketEmit,
+            }),
+            ...(timeoutResumeWriteGuard ? { writeTargetGuard: timeoutResumeWriteGuard } : {}),
+          },
         });
         const toolDispatchDurationMs = Date.now() - toolDispatchStart;
         if (toolDispatchDurationMs > longestToolDispatchMsThisRun) {

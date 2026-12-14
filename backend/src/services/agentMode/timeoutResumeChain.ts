@@ -1,0 +1,177 @@
+/**
+ * ENG-3394: the round orchestrator for a portal timeout-resume chain.
+ *
+ * After every round (the initial /generate turn is round 1) it re-reads persisted history and the
+ * session intent, decides with the pure stop ladder, and — only if the decision is "continue" and
+ * this caller wins the single conditional round claim — schedules the next round. A round runs as
+ * an ordinary attended turn with the hidden auto-continuation marker, under the same whole-turn
+ * deadline as any interactive turn, measured from that round's own start.
+ *
+ * Every side effect is an injected dependency, so the controller supplies the lock, the generation
+ * call and the clock, and tests supply fakes. Never rejects: it is always invoked fire-and-forget.
+ * Logs are content-free: ids, counts, reasons, spend — never request text, item text or tool data.
+ */
+import {
+  buildHandoffDirective,
+  decideNextRound,
+  summarizeChainProgress,
+  type RoundDecision,
+  type StopReason,
+  type TimeoutResumeIntent,
+} from './timeoutResume';
+import type { TimeoutResumeStore } from './timeoutResumeGuard';
+
+export interface ChainContext {
+  sessionId: string;
+  userId: string;
+  chainId: string;
+  /** epoch ms the chain's root turn started */
+  rootAtMs: number;
+}
+
+export interface RoundResult {
+  timeout: 'soft' | 'hard' | null;
+  cancelled?: boolean;
+  pausedBySessionLimit?: boolean;
+  asksUser?: boolean;
+  errored?: boolean;
+  /** an existing scheduler (media batch / work plan) takes over this session's continuation */
+  handedOff?: boolean;
+}
+
+export interface ChainDeps {
+  store: TimeoutResumeStore;
+  /** strongly consistent session history */
+  readMessages(sessionId: string): Promise<any[]>;
+  /** org opt-in, re-read every round (the switch can be turned off mid-chain) */
+  isEnabled(userId: string): Promise<boolean>;
+  creditsAllowed(userId: string): Promise<boolean>;
+  claimLock(sessionId: string, userId: string): boolean;
+  releaseLock(sessionId: string): void;
+  /** Run one round. Persists the directive as a hidden auto-continuation message. */
+  runRound(input: { directive: string; turnStartMs: number; deadlineMs: number; chainId: string; round: number }): Promise<RoundResult>;
+  /** the whole-turn cap every round gets (the interactive GENERATION_TIMEOUT_MS) */
+  roundTimeoutMs: number;
+  now(): number;
+  schedule(fn: () => Promise<void>): void;
+  log(line: string): void;
+}
+
+type Logged = Record<string, unknown>;
+
+function spendUsd(intent: TimeoutResumeIntent | undefined, spendMicroUsd: number | undefined): number | null {
+  if (typeof spendMicroUsd !== 'number' || typeof intent?.spend0 !== 'number') return null;
+  return Math.max(0, spendMicroUsd - intent.spend0) / 1_000_000;
+}
+
+async function safely<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+  try { return await fn(); } catch { return fallback; }
+}
+
+/**
+ * Decide what follows round `round` and, when it continues, schedule round + 1.
+ * `roundStartMs` is when that round began (reads before it count as earlier in the chain).
+ */
+export async function afterTimeoutResumeRound(
+  ctx: ChainContext,
+  round: number,
+  result: RoundResult,
+  deps: ChainDeps,
+  roundStartMs: number,
+): Promise<void> {
+  const base: Logged = { event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, timeout: result.timeout };
+  try {
+    const [state, messages, enabled, creditsAllowed] = await Promise.all([
+      deps.store.read(ctx.sessionId),
+      deps.readMessages(ctx.sessionId),
+      safely(() => deps.isEnabled(ctx.userId), false),
+      safely(() => deps.creditsAllowed(ctx.userId), false),
+    ]);
+    const intent = state.intent;
+    const intentState = !intent ? 'missing' : intent.chainId !== ctx.chainId ? 'superseded' : intent.status !== 'active' ? 'stopped' : 'ok';
+    const progress = summarizeChainProgress(messages, intent, ctx.rootAtMs);
+    const decision: RoundDecision = result.handedOff
+      ? { action: 'stop', reason: 'other_scheduler' }
+      : decideNextRound({
+      enabled,
+      round,
+      timeout: result.timeout,
+      cancelled: result.cancelled === true,
+      userInputSinceRoot: progress.userInputSinceRoot,
+      pausedBySessionLimit: result.pausedBySessionLimit === true,
+      asksUser: result.asksUser === true,
+      intent: intentState,
+      tainted: intent?.tainted === true,
+      itemsKnown: progress.items !== null,
+      remaining: progress.remaining.length,
+      novelProgress: progress.completedInRound(round) > 0 || progress.novelReadsSince(roundStartMs) > 0,
+      creditsAllowed,
+      errored: result.errored === true,
+    });
+    const counts: Logged = {
+      completed: progress.completed.length,
+      remaining: progress.remaining.length,
+      completedThisRound: progress.completedInRound(round),
+      spendUsd: spendUsd(intent, state.spendMicroUsd),
+    };
+    if (decision.action === 'stop') {
+      // Never write into a chain that is not ours (superseded by a newer user message).
+      if (intentState === 'ok') await deps.store.stop(ctx.sessionId, ctx.chainId, decision.reason, deps.now()).catch(() => undefined);
+      deps.log(JSON.stringify({ ...base, action: 'stop', reason: decision.reason, ...counts }));
+      return;
+    }
+    const claimed = await deps.store.claimRound(ctx.sessionId, ctx.chainId, round, deps.now()).catch(() => false);
+    if (!claimed) {
+      deps.log(JSON.stringify({ ...base, action: 'claim_lost', ...counts }));
+      return;
+    }
+    deps.log(JSON.stringify({ ...base, action: 'continue', nextRound: round + 1, nextItem: progress.remaining[0]?.index ?? null, ...counts }));
+    const directive = buildHandoffDirective(progress);
+    deps.schedule(() => runTimeoutResumeRound(ctx, round + 1, directive, deps));
+  } catch (error) {
+    deps.log(JSON.stringify({ ...base, action: 'stop', reason: 'error', error: (error as Error)?.name ?? 'Error' }));
+    await deps.store.stop(ctx.sessionId, ctx.chainId, 'error', deps.now()).catch(() => undefined);
+  }
+}
+
+async function stopChain(ctx: ChainContext, round: number, reason: StopReason, deps: ChainDeps): Promise<void> {
+  await deps.store.stop(ctx.sessionId, ctx.chainId, reason, deps.now()).catch(() => undefined);
+  deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'stop', reason }));
+}
+
+/** Run one claimed round, then hand its outcome back to the decision step. Never rejects. */
+export async function runTimeoutResumeRound(ctx: ChainContext, round: number, directive: string, deps: ChainDeps): Promise<void> {
+  try {
+    // Pre-fire rechecks: the state may have moved while this round waited to start.
+    // Stopped (customer pressed Stop) or superseded (a newer message armed a new chain) while this
+    // round waited: do nothing — the newer owner of the session state decides.
+    const { intent } = await deps.store.read(ctx.sessionId);
+    if (!intent || intent.chainId !== ctx.chainId || intent.status !== 'active' || intent.round !== round) {
+      deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'skip', reason: 'not_current' }));
+      return;
+    }
+    const [enabled, credits, messages] = await Promise.all([
+      safely(() => deps.isEnabled(ctx.userId), false),
+      safely(() => deps.creditsAllowed(ctx.userId), false),
+      safely(() => deps.readMessages(ctx.sessionId), null as any[] | null),
+    ]);
+    if (!enabled) return stopChain(ctx, round, 'disabled', deps);
+    if (!credits) return stopChain(ctx, round, 'org_credits', deps);
+    if (!messages) return stopChain(ctx, round, 'unknown_state', deps);
+    if (summarizeChainProgress(messages, undefined, ctx.rootAtMs).userInputSinceRoot) return stopChain(ctx, round, 'user_input', deps);
+    if (!deps.claimLock(ctx.sessionId, ctx.userId)) return stopChain(ctx, round, 'busy', deps);
+  } catch {
+    return stopChain(ctx, round, 'error', deps);
+  }
+
+  const turnStartMs = deps.now();
+  let result: RoundResult;
+  try {
+    result = await deps.runRound({ directive, turnStartMs, deadlineMs: turnStartMs + deps.roundTimeoutMs, chainId: ctx.chainId, round });
+  } catch {
+    result = { timeout: null, errored: true };
+  } finally {
+    deps.releaseLock(ctx.sessionId);
+  }
+  await afterTimeoutResumeRound(ctx, round, result, deps, turnStartMs);
+}

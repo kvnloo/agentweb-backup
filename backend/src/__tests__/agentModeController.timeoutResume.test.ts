@@ -1,0 +1,213 @@
+/**
+ * ENG-3394: portal /generate wiring of the timeout-resume chain.
+ *
+ * Through the real generateResponse handler (worker, DB and progress mocked, the session-intent store
+ * replaced by the in-memory one with the same conditional semantics):
+ *  - an org that has not opted in runs exactly as before: no chain armed, no scope sent to the worker;
+ *  - an opted-in org's soft-timed-out turn after real progress resumes as a hidden auto-continuation
+ *    round that starts at the first unfinished item, carries the chain scope, and gets its own deadline;
+ *  - Stop ends a live chain.
+ */
+import { Request, Response } from 'express';
+
+jest.mock('../services/chatbotService', () => ({
+  chatbotDb: {
+    createChatSession: jest.fn(),
+    getChatSession: jest.fn(),
+    getChatSessionRecord: jest.fn(),
+    updateSessionLlmModel: jest.fn(),
+    addMessageToSession: jest.fn(),
+    addMessagesToSession: jest.fn(),
+    updateSessionTitle: jest.fn(),
+    getMessagesFromMessagesTable: jest.fn(),
+  },
+  updateTaskExecutionStatus: jest.fn(),
+}));
+jest.mock('../services/emailService', () => ({ emailService: { sendOncallAlert: jest.fn().mockResolvedValue(undefined) } }));
+jest.mock('../services/generateMarketingResponseWorkerService', () => ({
+  generateMarketingResponseWorkerService: { runInWorker: jest.fn(), cancelSession: jest.fn() },
+}));
+jest.mock('../services/agentModeService', () => ({
+  agentModeService: {
+    default_model: 'gpt-5-chat-2',
+    getDefaultModel: jest.fn().mockResolvedValue('gpt-5-chat-2'),
+    getReportsModel: jest.fn().mockResolvedValue('gpt-5-chat-2'),
+    getCustomerSupportDefaultModel: jest.fn().mockResolvedValue('gpt-5-chat-2'),
+    getSupportedModels: jest.fn().mockResolvedValue(['gpt-5-chat-2']),
+    resolveGenerationModel: jest.fn((model: string) => ({ model, fellBack: false, requestedModel: model })),
+    generateSessionTitle: jest.fn().mockResolvedValue('Test Title'),
+    getMarketingSystemPrompt: jest.fn().mockResolvedValue('System prompt'),
+    generateDiagnosticMessage: jest.fn().mockResolvedValue(null),
+    getSkillsForDisplay: jest.fn().mockResolvedValue([]),
+  },
+  AgentModeService: jest.fn(),
+}));
+jest.mock('../services/llmUsagePolicyResolverService', () => ({
+  getEffectiveLlmUsagePolicy: jest.fn().mockResolvedValue({
+    billingUserId: 'user-owner', policy: null, costUsedMicroUsd: 0, tokenUsed: 0,
+    mode: { usageMode: 'full_choice', reason: 'no_policy' },
+  }),
+}));
+jest.mock('../services/tokenUsageService', () => ({
+  checkTokenUsage: jest.fn().mockResolvedValue({
+    allowed: true, warning: false, used: 0, allowance: null, bonus: 0, effectiveAllowance: null, percentUsed: 0, month: '2026-12',
+  }),
+}));
+jest.mock('../utils/sseProgress', () => ({
+  progressStore: { delete: jest.fn() },
+  emitProgress: jest.fn(),
+  hasActiveProgress: jest.fn().mockReturnValue(false),
+  requestCancel: jest.fn(),
+  clearCancel: jest.fn(),
+  isCancelled: jest.fn().mockReturnValue(false),
+  registerProgressCallback: jest.fn().mockReturnValue(() => {}),
+  getLatestProgress: jest.fn().mockReturnValue(null),
+  markProgressComplete: jest.fn(),
+}));
+jest.mock('../services/workPlanService', () => ({ workPlanService: { getWorkPlan: jest.fn().mockResolvedValue(null) } }));
+jest.mock('../services/skillService', () => ({ skillService: { getInstalledSkills: jest.fn().mockResolvedValue([]) } }));
+jest.mock('../services/subscriptionService', () => ({ getAllowedSkills: jest.fn().mockResolvedValue([]) }));
+jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../utils/agentModeErrors', () => ({
+  ...jest.requireActual('../utils/agentModeErrors'),
+  isContextLimitError: jest.fn().mockReturnValue(false),
+  isSessionLimitError: jest.fn().mockReturnValue(false),
+  isTransientLLMError: jest.fn().mockReturnValue(false),
+  isWorkerShutdownError: jest.fn().mockReturnValue(false),
+  isProviderNoEndpointsError: jest.fn().mockReturnValue(false),
+}));
+jest.mock('../server', () => ({ io: { to: jest.fn(() => ({ emit: jest.fn() })) } }));
+
+const mockStoreBox: { store: any } = { store: undefined };
+jest.mock('../services/agentMode/timeoutResumeGuard', () => {
+  const actual = jest.requireActual('../services/agentMode/timeoutResumeGuard');
+  return { ...actual, productionTimeoutResumeStore: jest.fn(async () => mockStoreBox.store) };
+});
+
+import { agentModeController, activeSessionGenerations } from '../controllers/agentModeController';
+import { chatbotDb } from '../services/chatbotService';
+import { generateMarketingResponseWorkerService } from '../services/generateMarketingResponseWorkerService';
+import { userDb, orgDb } from '../services/db';
+import { InMemoryTimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
+import { contentTokens } from '../services/agentMode/timeoutResume';
+
+const mockChatbotDb = chatbotDb as jest.Mocked<typeof chatbotDb>;
+const mockWorker = generateMarketingResponseWorkerService as jest.Mocked<typeof generateMarketingResponseWorkerService>;
+
+const ownerId = 'user-owner';
+const sessionId = 'session-timeout-resume';
+const ITEMS = ['Fintech CFOs', 'Healthcare CIOs', 'Retail CMOs', 'Logistics COOs', 'Insurance CTOs', 'Energy CEOs'];
+const REQUEST = `Create these six lead lists:\n${ITEMS.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
+
+let messages: any[] = [];
+
+const makeReq = () => ({
+  user: { userId: ownerId },
+  body: { sessionId, userMessage: REQUEST, llmModel: 'gpt-5-chat-2', attachments: [] },
+  method: 'POST', path: '/api/agent-mode/generate', ip: '127.0.0.1', socket: { remoteAddress: '127.0.0.1' }, on: jest.fn(),
+} as unknown as Request);
+
+const makeRes = () => {
+  const res: any = { statusCode: 200, body: undefined };
+  res.status = jest.fn((code: number) => { res.statusCode = code; return res; });
+  res.json = jest.fn((payload: any) => { res.body = payload; return res; });
+  return res as Response & { statusCode: number; body: any };
+};
+
+const result = (extra: Record<string, unknown> = {}) => ({
+  content: 'Progress so far.', toolCalls: [], knowledgeBaseQueries: [], sources: [], responseMessages: [], ...extra,
+});
+
+/** What the in-worker guard records when it completes item `i` (create, done, with the new id). */
+function recordDone(i: number, round: number) {
+  const intent = mockStoreBox.store.peek(sessionId);
+  intent.writes[`k${i}`] = { s: 'd', t: 'create_lead_list', k: 'create', e: contentTokens(ITEMS[i]), r: round, id: `L-${101 + i}` };
+}
+
+async function until(cond: () => boolean, max = 200) {
+  for (let i = 0; i < max && !cond(); i++) await new Promise((r) => setImmediate(r));
+  expect(cond()).toBe(true);
+}
+
+function setOrgOptIn(enabled: boolean | undefined) {
+  jest.spyOn(userDb, 'getUserById').mockResolvedValue({ userId: ownerId, orgId: 'org-1' } as any);
+  jest.spyOn(orgDb, 'getOrgById').mockResolvedValue({ orgId: 'org-1', ...(enabled === undefined ? {} : { portalTimeoutResumeEnabled: enabled }) } as any);
+}
+
+describe('ENG-3394: portal /generate timeout resume', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    activeSessionGenerations.clear();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore();
+    messages = [];
+    const session = () => ({
+      sessionId, userId: ownerId, title: 'Lists', messages, timeoutResume: mockStoreBox.store.peek(sessionId),
+      createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', portalType: 'agent', pageIdentifier: 'agent-mode', llmModel: 'gpt-5-chat-2',
+    });
+    mockChatbotDb.getChatSession.mockImplementation(async () => session() as any);
+    (mockChatbotDb as any).getChatSessionRecord.mockImplementation(async () => session());
+    (mockChatbotDb as any).getMessagesFromMessagesTable.mockImplementation(async () => messages);
+    mockChatbotDb.addMessageToSession.mockImplementation(async (_sid: string, m: any) => { messages.push(m); return session() as any; });
+    mockChatbotDb.addMessagesToSession.mockResolvedValue(undefined as any);
+    mockChatbotDb.updateSessionTitle.mockResolvedValue(undefined as any);
+    mockChatbotDb.updateSessionLlmModel.mockResolvedValue(session() as any);
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('default off: an org that has not opted in arms nothing and sends no scope to the worker', async () => {
+    setOrgOptIn(undefined);
+    mockWorker.runInWorker.mockResolvedValue(result({ truncatedByTimeBudget: true }) as any);
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(res.statusCode).toBe(200);
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it('opted in: a soft timeout after two of six resumes at item three as a hidden continuation, then stops when done', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker
+      .mockImplementationOnce(async () => { recordDone(0, 1); recordDone(1, 1); return result({ truncatedByTimeBudget: true }) as any; })
+      .mockImplementationOnce(async () => { for (let i = 2; i < 6; i++) recordDone(i, 2); return result({ content: 'All six lists are done.' }) as any; });
+
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    expect(res.statusCode).toBe(200);
+    const round1 = mockWorker.runInWorker.mock.calls[0][0] as any;
+    expect(round1.timeoutResume).toEqual(expect.objectContaining({ round: 1 }));
+
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(2);
+    const round2 = mockWorker.runInWorker.mock.calls[1][0] as any;
+    expect(round2.timeoutResume).toEqual(expect.objectContaining({ chainId: round1.timeoutResume.chainId, round: 2 }));
+    expect(round2.messageContent).toMatch(/Start with item 3\b/);
+    expect(round2.messageContent).toContain('L-101');
+    expect(typeof round2.turnStartMs).toBe('number');
+    // persisted with the existing hidden marker (divider), never as a customer bubble
+    const directive = messages.find((m) => m.role === 'user' && /Start with item 3/.test(m.content));
+    expect(directive?.metadata?.kind).toBe('auto-continuation');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('done');
+  });
+
+  it('opted in: a turn that finishes inside its time budget stops the chain without another round', async () => {
+    setOrgOptIn(true);
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('not_timed_out');
+  });
+
+  it('Stop ends a live chain', async () => {
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({
+      [sessionId]: { chainId: 'c-live', round: 2, status: 'active', rootAt: Date.now() - 1000, startedAt: Date.now() - 1000, updatedAt: Date.now(), v: 0, writes: {} },
+    });
+    const res = makeRes();
+    await agentModeController.stopGeneration({ user: { userId: ownerId }, body: { sessionId }, params: { sessionId } } as any, res);
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('cancelled');
+  });
+});

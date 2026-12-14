@@ -961,6 +961,11 @@ export interface Organization {
    * the first one; see orgDb.claimOwnerChange.
    */
   ownerEpoch?: number;
+  /**
+   * ENG-3394: opt-in for automatic continuation of a portal /generate turn that hit its time cap
+   * mid-request. Absent/false (the default) = today's behaviour. There is no setter route yet.
+   */
+  portalTimeoutResumeEnabled?: boolean;
   orgId: string;
   name: string;
   ownerUserId: string;

@@ -1,0 +1,242 @@
+/**
+ * ENG-3394: plan-free continuation of a portal /generate turn that ran out of time.
+ * Pure-logic contract: org opt-in, target resolution (incl. paraphrase), progress from
+ * persisted history, the stop ladder, and the handoff directive.
+ */
+import {
+  TIMEOUT_RESUME_MAX_ROUNDS,
+  buildHandoffDirective,
+  decideNextRound,
+  extractRequestItems,
+  findWriteConflict,
+  isTimeoutResumeEnabledForOrg,
+  isTimeoutResumeIntentLive,
+  readCallKey,
+  resolveWriteTarget,
+  responseAsksUser,
+  summarizeChainProgress,
+  timeoutResumeOwnsTail,
+  type DecideNextRoundInput,
+  type TimeoutResumeIntent,
+} from '../timeoutResume';
+
+const ROOT = Date.parse('2026-12-14T10:00:00Z');
+const at = (sec: number) => new Date(ROOT + sec * 1000).toISOString();
+
+const SIX = [
+  'Create these six lead lists for the Q1 push:',
+  '1. Fintech CFOs',
+  '2. Healthcare CIOs',
+  '3. Retail CMOs',
+  '4. Logistics COOs',
+  '5. Edtech founders',
+  '6. Insurance CTOs',
+].join('\n');
+
+function intent(over: Partial<TimeoutResumeIntent> = {}): TimeoutResumeIntent {
+  return { chainId: 'c1', round: 1, status: 'active', rootAt: ROOT, startedAt: ROOT, updatedAt: ROOT, v: 0, writes: {}, ...over };
+}
+
+/** History after round 1 of the six-item request: two creates done, one read, then the time limit. */
+function historyAfterTwoOfSix() {
+  return [
+    { role: 'user', content: 'earlier unrelated request', timestamp: at(-600) },
+    { role: 'user', content: SIX, timestamp: at(1) },
+    {
+      role: 'assistant', content: '', timestamp: at(5),
+      tool_calls: [{ id: 'r1', function: { name: 'get_lead_lists', arguments: '{"limit":50}' } }],
+    },
+    { role: 'tool', tool_call_id: 'r1', name: 'get_lead_lists', content: '{"lists":[{"id":"L-old","name":"Old"}]}', timestamp: at(6) },
+    {
+      role: 'assistant', content: '', timestamp: at(10),
+      tool_calls: [{ id: 'w1', function: { name: 'create_lead_list', arguments: '{"name":"Fintech CFOs"}' } }],
+    },
+    { role: 'tool', tool_call_id: 'w1', name: 'create_lead_list', content: '{"success":true,"listId":"L-101"}', timestamp: at(12) },
+    {
+      role: 'assistant', content: '', timestamp: at(20),
+      tool_calls: [{ id: 'w2', function: { name: 'create_lead_list', arguments: '{"name":"CIOs in Healthcare"}' } }],
+    },
+    { role: 'tool', tool_call_id: 'w2', name: 'create_lead_list', content: '{"success":true,"listId":"L-102"}', timestamp: at(22) },
+    { role: 'assistant', content: 'Verified: two lists created. Still missing: four lists.', timestamp: at(30) },
+  ];
+}
+
+function ledgerAfterTwoOfSix(): TimeoutResumeIntent {
+  return intent({
+    writes: {
+      a: { s: 'd', t: 'create_lead_list', k: 'create', e: ['fintech', 'cfo'], r: 1, id: 'L-101' },
+      b: { s: 'd', t: 'create_lead_list', k: 'create', e: ['cio', 'healthcare'], r: 1, id: 'L-102' },
+    },
+  });
+}
+
+describe('isTimeoutResumeEnabledForOrg — org opt-in, default off', () => {
+  it('is off for a missing org, an org without the field, and an org that set it false', () => {
+    expect(isTimeoutResumeEnabledForOrg(undefined, {})).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg({}, {})).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: false }, {})).toBe(false);
+  });
+  it('is on only for an explicit true, and the env kill switch overrides it', () => {
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }, {})).toBe(true);
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true }, { PORTAL_TIMEOUT_RESUME: 'off' })).toBe(false);
+    expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: 'true' as any }, {})).toBe(false);
+  });
+});
+
+describe('extractRequestItems', () => {
+  it('reads an ordered numbered list', () => {
+    expect(extractRequestItems(SIX)).toEqual([
+      'Fintech CFOs', 'Healthcare CIOs', 'Retail CMOs', 'Logistics COOs', 'Edtech founders', 'Insurance CTOs',
+    ]);
+  });
+  it('reads bullets', () => {
+    expect(extractRequestItems('Email these:\n- jane@acme.com\n- bob@beta.io')).toEqual(['jane@acme.com', 'bob@beta.io']);
+  });
+  it('returns null when the work cannot be enumerated (no clear unfinished work)', () => {
+    expect(extractRequestItems('Research our competitors and write a summary')).toBeNull();
+    expect(extractRequestItems('1. only one item')).toBeNull();
+    expect(extractRequestItems(undefined)).toBeNull();
+  });
+});
+
+describe('resolveWriteTarget', () => {
+  it('keys a create by its identity words, so a paraphrase resolves to the same target', () => {
+    const a = resolveWriteTarget('create_lead_list', { name: 'Healthcare CIOs' });
+    const b = resolveWriteTarget('create_lead_list', { name: 'CIOs in healthcare' });
+    expect(a.kind).toBe('create');
+    expect(b.kind).toBe('create');
+    expect(findWriteConflict(b, { x: { s: 'd', t: 'create_lead_list', k: 'create', e: (a as any).entities, r: 1 } })?.entry.s).toBe('d');
+  });
+  it('keys a send by its recipient regardless of the message body', () => {
+    const a = resolveWriteTarget('send_email', { to: 'Jane@Acme.com', subject: 'Hi', body: 'v1' });
+    const b = resolveWriteTarget('send_email', { to: 'jane@acme.com', subject: 'Hello there', body: 'totally different' });
+    expect(a.kind).toBe('send');
+    expect(findWriteConflict(b, { x: { s: 'd', t: 'send_email', k: 'send', e: (a as any).entities, r: 1 } })).not.toBeNull();
+  });
+  it('keys an edit by the object id', () => {
+    const a = resolveWriteTarget('update_lead', { lead_id: 'L-9', status: 'won' });
+    const b = resolveWriteTarget('update_lead', { lead_id: 'L-9', notes: 'reworded' });
+    expect(a.kind).toBe('edit');
+    expect(findWriteConflict(b, { x: { s: 'd', t: 'update_lead', k: 'edit', e: (a as any).entities, r: 1 } })).not.toBeNull();
+    expect(findWriteConflict(resolveWriteTarget('update_lead', { lead_id: 'L-10' }), { x: { s: 'd', t: 'update_lead', k: 'edit', e: (a as any).entities, r: 1 } })).toBeNull();
+  });
+  it('is unresolved when the target cannot be named, or for an unclassified write', () => {
+    expect(resolveWriteTarget('send_email', { body: 'hi' }).kind).toBe('unresolved');
+    expect(resolveWriteTarget('update_lead', { status: 'won' }).kind).toBe('unresolved');
+    expect(resolveWriteTarget('create_lead_list', {}).kind).toBe('unresolved');
+    expect(resolveWriteTarget('frobnicate_things', { a: 1 }).kind).toBe('unresolved');
+  });
+  it('treats reads and session bookkeeping as exempt', () => {
+    expect(resolveWriteTarget('get_lead_lists', {}).kind).toBe('read');
+    expect(resolveWriteTarget('ask_user_question', { question: 'x' }).kind).toBe('exempt');
+  });
+  it('read keys are argument-exact', () => {
+    expect(readCallKey('get_lead_lists', { limit: 50 })).toBe(readCallKey('get_lead_lists', { limit: 50 }));
+    expect(readCallKey('get_lead_lists', { limit: 50 })).not.toBe(readCallKey('get_lead_lists', { limit: 50, cursor: 'n' }));
+  });
+});
+
+describe('summarizeChainProgress — handoff after two of six', () => {
+  const progress = summarizeChainProgress(historyAfterTwoOfSix(), ledgerAfterTwoOfSix(), ROOT);
+
+  it('carries the original request, not an earlier message', () => {
+    expect(progress.originalRequest).toBe(SIX);
+    expect(progress.userInputSinceRoot).toBe(false);
+  });
+  it('maps completed IDs to the items they finished (paraphrased create included)', () => {
+    expect(progress.completed.map((c) => [c.index, c.id])).toEqual([[1, 'L-101'], [2, 'L-102']]);
+  });
+  it('lists the remaining items in order, starting at item three', () => {
+    expect(progress.remaining.map((r) => r.index)).toEqual([3, 4, 5, 6]);
+    expect(progress.remaining[0].text).toBe('Retail CMOs');
+  });
+  it('carries retrieved read data', () => {
+    expect(progress.retrieved).toEqual([expect.objectContaining({ tool: 'get_lead_lists', excerpt: expect.stringContaining('L-old') })]);
+    expect(progress.readKeysBefore(ROOT + 60_000).has(readCallKey('get_lead_lists', { limit: 50 }))).toBe(true);
+  });
+  it('flags a real user message after the root as user input', () => {
+    const h = [...historyAfterTwoOfSix(), { role: 'user', content: 'actually stop', timestamp: at(40) }];
+    expect(summarizeChainProgress(h, ledgerAfterTwoOfSix(), ROOT).userInputSinceRoot).toBe(true);
+  });
+  it('does not count our own auto-continuation directive as user input', () => {
+    const h = [...historyAfterTwoOfSix(), { role: 'user', content: '[SYSTEM] ...', timestamp: at(40), metadata: { kind: 'auto-continuation' } }];
+    expect(summarizeChainProgress(h, ledgerAfterTwoOfSix(), ROOT).userInputSinceRoot).toBe(false);
+  });
+  it('counts only this round as novel progress', () => {
+    const roundTwo = ledgerAfterTwoOfSix();
+    roundTwo.writes!.c = { s: 'd', t: 'create_lead_list', k: 'create', e: ['retail', 'cmo'], r: 2, id: 'L-103' };
+    const p = summarizeChainProgress(historyAfterTwoOfSix(), roundTwo, ROOT);
+    expect(p.completedInRound(2)).toBe(1);
+    expect(p.completedInRound(3)).toBe(0);
+  });
+});
+
+describe('buildHandoffDirective', () => {
+  const directive = buildHandoffDirective(summarizeChainProgress(historyAfterTwoOfSix(), ledgerAfterTwoOfSix(), ROOT));
+  it('is a hidden [SYSTEM] directive with the original request, completed IDs, data, ordered remaining items and the next item', () => {
+    expect(directive.startsWith('[SYSTEM]')).toBe(true);
+    expect(directive).toContain('Fintech CFOs');
+    expect(directive).toContain('L-101');
+    expect(directive).toContain('L-102');
+    expect(directive).toContain('L-old');
+    const remainingAt = ['3. Retail CMOs', '4. Logistics COOs', '5. Edtech founders', '6. Insurance CTOs'].map((s) => directive.indexOf(s));
+    expect(remainingAt.every((i) => i > 0)).toBe(true);
+    expect([...remainingAt].sort((a, b) => a - b)).toEqual(remainingAt);
+    expect(directive).toMatch(/Start with item 3\b/);
+  });
+});
+
+describe('decideNextRound — the stop ladder', () => {
+  const base: DecideNextRoundInput = {
+    enabled: true, round: 1, timeout: 'soft', cancelled: false, userInputSinceRoot: false, pausedBySessionLimit: false,
+    asksUser: false, intent: 'ok', tainted: false, itemsKnown: true, remaining: 4, novelProgress: true, creditsAllowed: true, errored: false,
+  };
+  it('continues on a soft or hard timeout with real progress and clear unfinished work', () => {
+    expect(decideNextRound(base)).toEqual({ action: 'continue' });
+    expect(decideNextRound({ ...base, timeout: 'hard' })).toEqual({ action: 'continue' });
+  });
+  it.each([
+    ['disabled', { enabled: false }],
+    ['unknown_state', { intent: 'missing' as const }],
+    ['unknown_state', { itemsKnown: false }],
+    ['user_input', { userInputSinceRoot: true }],
+    ['cancelled', { cancelled: true }],
+    ['session_limit', { pausedBySessionLimit: true }],
+    ['question_or_approval', { asksUser: true }],
+    ['unresolved_target', { tainted: true }],
+    ['done', { remaining: 0 }],
+    ['not_timed_out', { timeout: null }],
+    ['no_progress', { novelProgress: false }],
+    ['fuse', { round: TIMEOUT_RESUME_MAX_ROUNDS }],
+    ['org_credits', { creditsAllowed: false }],
+    ['error', { errored: true }],
+  ])('stops: %s', (reason, over) => {
+    expect(decideNextRound({ ...base, ...(over as Partial<DecideNextRoundInput>) })).toEqual({ action: 'stop', reason });
+  });
+  it('the fuse is 100 rounds', () => {
+    expect(TIMEOUT_RESUME_MAX_ROUNDS).toBe(100);
+    expect(decideNextRound({ ...base, round: 99 })).toEqual({ action: 'continue' });
+  });
+});
+
+describe('responseAsksUser', () => {
+  it('detects a question deck, an approval deck, a halt, and a closing question', () => {
+    expect(responseAsksUser({ pendingApprovalDeck: { deckId: 'd' } })).toBe(true);
+    expect(responseAsksUser({ toolCalls: [{ name: 'ask_user_question' }] })).toBe(true);
+    expect(responseAsksUser({ toolCalls: [{ name: 'x', result: { requiresApproval: true } }] })).toBe(true);
+    expect(responseAsksUser({ content: 'Done two.\nWhich segment should I do next?' })).toBe(true);
+    expect(responseAsksUser({ content: 'Verified: two lists created. Still missing: four.' })).toBe(false);
+  });
+});
+
+describe('intent liveness and tail ownership', () => {
+  it('a live active intent owns a dangling auto-continuation tail; stale or stopped intents do not', () => {
+    const tail = [{ role: 'user', content: '[SYSTEM]', timestamp: at(50), metadata: { kind: 'auto-continuation' } }];
+    expect(isTimeoutResumeIntentLive(intent(), ROOT + 60_000)).toBe(true);
+    expect(isTimeoutResumeIntentLive(intent({ status: 'stopped' }), ROOT + 60_000)).toBe(false);
+    expect(isTimeoutResumeIntentLive(intent(), ROOT + 31 * 60_000)).toBe(false);
+    expect(timeoutResumeOwnsTail(intent({ status: 'stopped' }), tail)).toBe(true);
+    expect(timeoutResumeOwnsTail(undefined, tail)).toBe(false);
+    expect(timeoutResumeOwnsTail(intent({ rootAt: ROOT + 100_000 }), tail)).toBe(false);
+  });
+});
