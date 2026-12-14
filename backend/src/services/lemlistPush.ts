@@ -38,7 +38,7 @@ export const DEFAULT_COHORT = 50;
 export const MAX_LIST_SCAN = 5000;
 export const PUSH_TOKEN_TTL_MS = 30 * 60 * 1000;
 /** Said in every preview and on the approval card: Lemlist's own rule (deduplicate=true) that a contact cannot be in two campaigns at once. */
-export const OTHER_CAMPAIGN_NOTE = "Contacts this push finds already in another Lemlist campaign are skipped, not added twice; AgentWeb then stops emailing them itself.";
+export const OTHER_CAMPAIGN_NOTE = "Contacts this push finds already in another Lemlist campaign are skipped (not added); AgentWeb then stops emailing them from this list.";
 
 type Lead = Record<string, any>;
 

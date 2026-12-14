@@ -66,7 +66,7 @@ export function buildPushQuestion(input: {
     `Add ${plural(input.cohort, 'contact')} from "${cardText(input.listName)}" to the Lemlist campaign "${cardText(input.campaignName)}" in ${account}?`,
     `Lemlist sends the emails, from that account's own mailboxes and with the campaign's own sequence; AgentWeb only adds the contacts. ${input.eligible.toLocaleString('en-US')} of ${input.listTotal.toLocaleString('en-US')} contacts in the list can be added${input.cohort < input.eligible ? `, and this adds ${input.cohort.toLocaleString('en-US')} of them` : ''}.`,
   ];
-  parts.push('Any this push finds already in another Lemlist campaign are skipped, and AgentWeb then stops emailing them itself.');
+  parts.push('Any this push finds already in another Lemlist campaign are skipped, and AgentWeb then stops emailing them from this list.');
   const skipped = Object.entries(input.skipped ?? {}).map(([reason, count]) => ({ reason, count: Number(count) })).filter(s => s.count > 0);
   for (const s of skipped.filter(x => x.reason.startsWith(MISSING))) {
     const field = cardText(s.reason.slice(MISSING.length), 30);
