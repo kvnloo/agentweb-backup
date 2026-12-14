@@ -437,6 +437,9 @@ const ownWords = (body: string): string => stripQuotedText(cutWrappedAttribution
 /** Where a mail client starts the earlier message in an HTML reply: a quote block, or the wrapper Gmail, Thunderbird, Yahoo or Outlook put around it. */
 const HTML_QUOTE = /<blockquote|<[^<>]{0,300}(?:gmail_quote|moz-cite-prefix|yahoo_quoted|divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|border-top:\s*solid\s+#)/i;
 
+/** A real HTML tag or comment. An address in angle brackets, or "<5", is not one. */
+const IS_HTML = /<(?:!--|\/?(?:!doctype|html|head|body|div|p|br|span|table|blockquote|a|b|i|u|em|strong|font|ul|ol|li|meta|style)(?=[\s/>]))/i;
+
 /**
  * What the list owner's alert quotes: the person's own words. Everything from the first quoted part on is left out, then the quote headers
  * Smartlead's excerpt knows (several languages). Undefined when nothing stands above the quote: better no words than our own email shown as theirs.
@@ -445,8 +448,8 @@ export const replyForAlert = (raw: unknown): string | undefined => {
   if (typeof raw !== "string") return undefined;
   const at = raw.search(HTML_QUOTE);
   const top = at < 0 ? raw : raw.slice(0, at);
-  // Plain text keeps its "<" and ">": only HTML has its tags taken out.
-  const body = /<\/?[a-z!]/i.test(top) ? replyBody(top) : top;
+  // Plain text keeps its "<" and ">": only HTML has its tags taken out and its character references decoded.
+  const body = IS_HTML.test(raw) ? replyBody(top) : top;
   return body ? replyExcerpt({ preview_text: body }) : undefined;
 };
 

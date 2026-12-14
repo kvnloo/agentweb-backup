@@ -960,6 +960,9 @@ describe("replyForAlert: only the person's own words", () => {
     ["an Outlook quote marked only by its border", '<div>Yes.</div><div style="border:none;border-top:solid #E1E1E1 1.0pt">OUR EMAIL</div>', "Yes."],
     ["letters that grow when lower-cased, before a quote block", "<p>İİİİ tamam.</p><blockquote>OUR EMAIL</blockquote>", "İİİİ tamam."],
     ["plain text with angle brackets", "We want <5 seats, not >50.", "We want <5 seats, not >50."],
+    ["plain text that quotes an address in angle brackets", "We want <5 seats, not >50.\n\nOn Mon, 1 Dec 2026, Manon <m@x.com> wrote:\n> hi", "We want <5 seats, not >50."],
+    ["a Gmail quote whose header no rule knows", '<div>Sim.</div><div class="gmail_quote"><div>cabeçalho</div>OUR EMAIL</div>', "Sim."],
+    ["character references above a quote block", "I&#39;m in&nbsp;<blockquote>OUR EMAIL</blockquote>", "I'm in"],
   ])("reads %s", (_what, raw, words) => {
     expect(replyForAlert(raw)).toBe(words);
   });
