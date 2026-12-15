@@ -902,6 +902,8 @@ describe('ENG-3231 review 3 (CodeRabbit on #4521)', () => {
     const r: any = await previewThenConfirm({ ...args, media_keys: ['13_200'], website_url: 'https://zoma.example/l', headline: 'H' }, deps(x).d);
     expect(r.verification).toBe('UNCONFIRMED');
     expect(r.success).toBe(false);
+    expect(r.note).toMatch(/ads\.x\.com/);
+    expect(r.note).not.toMatch(/Re-read it with x_ads_read/);
   });
 
   it('re-checking a media_key that failed processing is refused, not READY', async () => {

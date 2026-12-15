@@ -785,7 +785,7 @@ export async function executeXAdsWrite(
         const cardMissing = !!cardUri && !!row && (row.card_uri === undefined || row.card_uri === null);
         const cardOk = !cardUri || !row || cardMissing || row.card_uri === cardUri;
         verification = row && textOk && cardOk && !cardMissing ? 'CONFIRMED' : cardMissing && textOk ? 'UNCONFIRMED' : 'MISMATCH';
-        if (cardMissing) result.note = 'X did not show the website card on the post, so the post could not be fully confirmed. Re-read it with x_ads_read before promoting it.';
+        if (cardMissing) result.note = 'X did not show the website card on the post, so the post could not be fully confirmed. x_ads_read cannot read posts: check this post (and its card) at ads.x.com (Creatives → Posts) before promoting it.';
         if (row && !textOk) result.mismatched_fields = ['text'];
         if (row && !cardOk) result.mismatched_fields = [...((result.mismatched_fields as string[]) ?? []), 'card_uri'];
       }
