@@ -30,7 +30,7 @@ Switch it off now, no deploy: set `SIGNUP_ATTRIBUTION_ENABLED=false` (nothing is
 
 Remove it from the code, in one small PR:
 1. Delete `src/aim/`, `src/aim-signup.mjs`, `src/aim.config.json`, `src/copy-aim-runtime.mjs`, `src/services/signupAttributionCsuite.ts` and its test, `scripts/csuite-signup.test.mjs`, and this document.
-2. In `package.json`, drop ` && node src/copy-aim-runtime.mjs` from the `build` script.
+2. In `package.json`, drop ` && node src/copy-aim-runtime.mjs` from the `build` script and the `test:csuite` script.
 3. Replace the body of `src/services/signupAttributionService.ts` with four async no-op exports (`recordSignupAttribution`, `recordToolListRead`, `recoverSignupAttribution` returning `{ delivered: 0, expired: 0 }`, `settleSignupAttribution`; they must return promises), or delete the feature outright: the six call sites are in `controllers/auth.ts` (two), `routes/metaToolkit.ts` (two: one for a tool list without a token, one with) and `server.ts` (two). Deleting the feature outright also breaks the jest mock of the service in `eng2295.metaToolkitMcp.test.ts`; delete that mock with it. No caller names C-suite, so none of them change otherwise.
 4. Delete the expected-offenders list in `signupAttribution.boundary.test.ts` (or the whole file).
 
@@ -68,7 +68,7 @@ Before any authorized deployment:
 ## Local verification
 
 - `npm run build` (backend TypeScript + runtime packaging)
-- `node --test backend/scripts/csuite-signup.test.mjs` (real kit, issued-code verification, deterministic event IDs, PII exclusion, failure isolation, send acceptance rules)
+- `npm run test:csuite` from `backend/` (or `node --test backend/scripts/csuite-signup.test.mjs` from the repo root): real kit, issued-code verification, deterministic event IDs, PII exclusion, failure isolation, send acceptance rules, the `mcp` label, the tool list read limit and the path-off fallback
 - Scoped Jest: `signupAttribution`, `signupAttributionOutbox`, `signupAttributionOutboxTable`, `signupAttributionCsuite`, `signupAttribution.boundary`, `ensureCriticalTables`
 - Scoped Jest: auth.registrationPersistence, csuiteOAuthState, zomaSignupIntent, eng2906.oauthProduct (107 assertions/tests)
 - Portal: scoped AuthContext + OAuthAuthorizeSignup (40 tests), native code-carry test, production Vite build.

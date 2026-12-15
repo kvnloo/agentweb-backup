@@ -306,6 +306,7 @@ test('tool list reads are counted at most once a minute, and a made-up trail hea
 test('a tool list read is written to the log only where there is a connection key', () => {
   const script = `
     const fs = (await import('node:fs')).default;
+    globalThis.fetch = async () => { throw new Error('no network in this test'); };
     toolListRead({ 'user-agent': 'x' });
     const dir = process.env.AIM_LOG_DIR;
     const logged = () => fs.readdirSync(dir).some((f) => { try { return fs.readFileSync(dir + '/' + f, 'utf8').includes('doc.read'); } catch { return false; } });
@@ -329,4 +330,18 @@ test('a record the kit refuses as mcp (path off in the config) is still counted,
     out({ accepted, rows: sent.filter((r) => r.type === 'signup.created').map((r) => r.data.path) });
   `);
   assert.deepEqual(out, { accepted: ['m1'], rows: ['web'] });
+});
+
+test('a well-formed connection-test ticket skips the read limit without starting it, and is told to the platform; a read right after still counts', () => {
+  const out = runSignups(`
+    const sent = [];
+    const urls = [];
+    globalThis.fetch = async (url, opts) => { urls.push(String(url)); sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    toolListRead({ 'aim-trail': 'trl_' + 'a'.repeat(24) + '-web-1-' + 'b'.repeat(32) });
+    toolListRead({ 'user-agent': 'x' });             // would be skipped if the ticket had started the limit
+    await pause(200);
+    await signup('after-reads');
+    out({ reads: sent.filter((r) => r.type === 'doc.read').length, trailPosts: urls.filter((u) => u.endsWith('/ingest/v1/trail')).length });
+  `);
+  assert.deepEqual(out, { reads: 1, trailPosts: 1 });
 });

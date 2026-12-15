@@ -129,8 +129,9 @@ const TOOL_LIST_EVERY_MS = 60 * 1000;
 
 /**
  * A client read the MCP tool list. Records the read with the kit; the tool list itself is not changed by it (the code the kit returns
- * is not shown). Only the two request headers the kit reads are handed over (never the bearer token or cookies). A connection test from
- * the platform (a well-formed signed ticket in `aim-trail`, which the kit itself checks) is always counted and told to the platform.
+ * is not shown). Only the two request headers the kit reads are handed over (never the bearer token or cookies). A request carrying a
+ * well-formed platform connection-test ticket in `aim-trail` (its shape is checked here, its signature by the platform) skips the
+ * one-a-minute limit and does not start it; the kit then writes no row and tells the platform, where the kit sends.
  * Nothing is recorded where there is no connection key: such a server sends nothing.
  */
 export function toolListRead(headers) {
