@@ -44,6 +44,28 @@ describe('sign-up attribution stays vendor-neutral', () => {
     expect(offenders).toEqual(['signupAttributionCsuite.ts', 'signupAttributionService.ts']);
   });
 
+  it('no other source file in the backend names the vendor, its code format, its settings or the public parameter', () => {
+    // The whole source tree, minus tests and the kit itself. A new caller that reads the vendor's parameter or code format is caught here.
+    const WHOLE_TREE = /csuite|\baim_code|aimCode|\baim1\.|aik_|\bAIM_[A-Z]|aim-signup/i;
+    const allowed = new Set([
+      'services/signupAttributionCsuite.ts', // the adapter
+      'services/signupAttributionService.ts', // the one line that picks it
+      'services/signupTrackingCode.ts', // the public parameter name, once
+      'aim-signup.mjs', 'copy-aim-runtime.mjs', 'aim.config.json', // the kit wrapper, its build step and its config
+    ]);
+    const offenders: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) { if (!['node_modules', '__tests__', 'aim', 'dist', 'coverage'].includes(entry.name)) walk(path.join(dir, entry.name)); continue; }
+        if (!/\.(ts|tsx|mjs|js|json)$/.test(entry.name) || /\.test\./.test(entry.name)) continue;
+        const rel = path.relative(src, path.join(dir, entry.name)).split(path.sep).join('/');
+        if (!allowed.has(rel) && WHOLE_TREE.test(fs.readFileSync(path.join(dir, entry.name), 'utf8'))) offenders.push(rel);
+      }
+    };
+    walk(src);
+    expect(offenders).toEqual([]);
+  });
+
   it('the rest of the backend asks for attribution through the service file, never the sink or the kit', () => {
     const callers = ['controllers/auth.ts', 'server.ts'].map(read).join('\n');
     expect(callers).toContain('signupAttributionService');

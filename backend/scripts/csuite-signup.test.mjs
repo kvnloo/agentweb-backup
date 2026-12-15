@@ -225,6 +225,27 @@ test('a refusal for a clock that is ahead is not final: the record stays queued 
   assert.deepEqual(out, { accepted: [] });
 });
 
+test('after a clock refusal the same record is offered again, written again and then stored once', () => {
+  const out = runSignups(`
+    let refuse = true;
+    const stored = [];
+    globalThis.fetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      const rows = (body.rows || []).filter((r) => r.e.type === 'signup.created');
+      if (rows.length && refuse) {
+        return { status: 422, headers: { get: () => null }, text: async () => JSON.stringify({ ok: false, error: 'rows_refused', stored: 0, already: 0, refused: 1, held: 0, now: Date.now(), rows: [{ i: 0, event_id: 'e_clock', why: 'ahead', ahead_minutes: 30 }] }) };
+      }
+      stored.push(...rows.map((r) => r.e.event_id));
+      return reply(200);
+    };
+    const first = await signup('clock-ahead');
+    refuse = false;                      // the clock is fixed
+    const second = await signup('clock-ahead');
+    out({ first, second, stored: stored.length, distinct: new Set(stored).size });
+  `);
+  assert.deepEqual(out, { first: [], second: ['clock-ahead'], stored: 1, distinct: 1 });
+});
+
 test('a count check that disagrees with what was sent still counts as delivered, and says so once', () => {
   const out = runSignups(`
     const warnings = [];
