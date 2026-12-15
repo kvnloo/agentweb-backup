@@ -20,6 +20,7 @@ import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabl
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
+import { recordToolListRead } from '../services/signupAttributionService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
@@ -329,12 +330,16 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // request that carries no Authorization header gets it. A presented token is still
         // validated (invalid or expired stays 401 + challenge, so refresh is unchanged), and
         // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
+        // A list that was served counts as a read (never one refused with 401); counting is fire-and-forget and cannot change the answer.
         if (!req.headers.authorization) {
+          void recordToolListRead(req.headers);
           // Global flag only: per-user rollouts (measurement reports) need a signed-in caller.
           return rpcResult(res, id, { tools: toolkitManifest(measurementReportsEnabled()) });
         }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
-        return rpcResult(res, id, { tools: await toolsFor(caller) });
+        const tools = await toolsFor(caller);
+        void recordToolListRead(req.headers);
+        return rpcResult(res, id, { tools });
       }
       case 'tools/call': {
         if (typeof params.name !== 'string' || !params.name) {

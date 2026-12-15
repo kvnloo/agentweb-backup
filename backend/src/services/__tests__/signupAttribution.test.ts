@@ -16,7 +16,7 @@ function memoryOutbox(now: () => number) {
       return true;
     },
     async due() {
-      return [...items.values()].filter((i) => i.status === "pending" && !(i.claimedUntil && i.claimedUntil >= now())).map(({ accountId, createdAt, code }) => ({ accountId, createdAt, ...(code ? { code } : {}) }));
+      return [...items.values()].filter((i) => i.status === "pending" && !(i.claimedUntil && i.claimedUntil >= now())).map(({ accountId, createdAt, code, path }) => ({ accountId, createdAt, ...(path ? { path } : {}), ...(code ? { code } : {}) }));
     },
     async claim(accountId, leaseMs) {
       const i = items.get(accountId);
@@ -42,6 +42,7 @@ function setup(over: { accept?: (items: OutboxItem[]) => string[]; ready?: boole
     carriedCode: jest.fn(async ({ code }) => (typeof code === "string" && code.startsWith("code.") ? code : undefined)),
     deliver: jest.fn(async (items: OutboxItem[]) => { delivered.push(items); return over.accept ? over.accept(items) : items.map((i) => i.accountId); }),
     settle: jest.fn(async () => undefined),
+    toolListRead: jest.fn(async () => undefined),
   };
   const warn = jest.fn();
   const flow = createSignupAttributionFlow({ sink, outbox, now, warn, ...(over.enabled ? { enabled: over.enabled } : { enabled: () => true }) });
@@ -397,5 +398,53 @@ describe("sign-up attribution recovery", () => {
     expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 0 });
     expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 0 });
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sign-up path and tool list reads", () => {
+  it("carries how the person signed up from the sign-up, through the outbox, to the sink", async () => {
+    const { flow, outbox, delivered } = setup();
+    await flow.recordSignupAttribution({ ...NEW, accountId: "m1", path: "mcp" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "w1", path: "web" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "n1" });
+    await settle();
+    expect(outbox.items.get("m1")).toMatchObject({ path: "mcp", status: "sent" });
+    expect(outbox.items.get("w1")).not.toHaveProperty("path");
+    expect(outbox.items.get("n1")).not.toHaveProperty("path");
+    expect(delivered.flat().find((i) => i.accountId === "m1")).toMatchObject({ path: "mcp" });
+  });
+
+  it("keeps the path when a record is sent again by the recovery pass", async () => {
+    const { flow, outbox, delivered, advance } = setup({ accept: () => [] });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "m2", path: "mcp" });
+    await settle();
+    expect(outbox.items.get("m2")?.status).toBe("pending");
+    advance(3 * 60 * 1000);
+    await flow.recoverSignupAttribution();
+    expect(delivered[delivered.length - 1]).toEqual([expect.objectContaining({ accountId: "m2", path: "mcp" })]);
+  });
+
+  it("passes a tool list read to the sink, with the request headers", async () => {
+    const { flow, sink } = setup();
+    await flow.recordToolListRead({ "user-agent": "x" });
+    expect(sink.toolListRead).toHaveBeenCalledWith({ headers: { "user-agent": "x" } });
+  });
+
+  it("does nothing for a read when switched off, or when the service does not count reads", async () => {
+    const off = setup({ enabled: () => false });
+    await off.flow.recordToolListRead();
+    expect(off.sink.toolListRead).not.toHaveBeenCalled();
+    const none = setup();
+    delete (none.sink as { toolListRead?: unknown }).toolListRead;
+    await expect(none.flow.recordToolListRead()).resolves.toBeUndefined();
+  });
+
+  it("never throws into the tool list, and says so once while it keeps failing", async () => {
+    const { flow, sink, warn } = setup();
+    (sink.toolListRead as jest.Mock).mockRejectedValue(new Error("cannot import"));
+    await expect(flow.recordToolListRead()).resolves.toBeUndefined();
+    await expect(flow.recordToolListRead()).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("tool list");
   });
 });

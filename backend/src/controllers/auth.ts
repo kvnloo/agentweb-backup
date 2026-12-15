@@ -285,7 +285,7 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
-    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie });
+    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web' });
 
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
     const freeTierConfig = await getTierConfig("Free");
@@ -641,7 +641,8 @@ export const googleCallback = async (
           );
         }
 
-        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode });
+        // Same rule as the signupSource stamped on this account just below: a Zoma sign-up here came through an MCP client's connect page.
+        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp' });
 
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
         // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).

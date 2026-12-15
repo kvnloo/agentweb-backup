@@ -1,4 +1,4 @@
-import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox } from './signupAttributionOutbox';
+import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox, type SignupPath } from './signupAttributionOutbox';
 import { safeTrackingCode } from './signupTrackingCode';
 
 /**
@@ -12,7 +12,9 @@ import { safeTrackingCode } from './signupTrackingCode';
  * signupAttributionService.ts. To change or remove the service, write or delete a sink there.
  */
 
-export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string };
+export type { SignupPath };
+/** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
+export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -28,6 +30,9 @@ export interface SignupAttributionSink {
   deliver(items: OutboxItem[]): Promise<string[]>;
   /** Shutdown: lets sends still running finish (a few seconds at most). */
   settle(): Promise<void>;
+  /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
+   *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
+  toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
 }
 
 /** A lease on a pending record, long enough for one send; another server can take it after that. */
@@ -113,7 +118,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     try {
       if (!enabled() || input.zoma !== true || input.isNew !== true) return;
       const createdAt = new Date(now()).toISOString();
-      let item: OutboxItem = { accountId: input.accountId, createdAt };
+      let item: OutboxItem = { accountId: input.accountId, createdAt, ...(input.path === 'mcp' ? { path: 'mcp' as const } : {}) };
       // Everything from here is tracked, so that shutdown waits for it; the caller does not wait for the sending.
       const queued = track((async () => {
         try {
@@ -140,6 +145,17 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch (e) {
       // Fail open, but say so once: otherwise a sign-up goes unreported in silence.
       sayOnce('record', 'a sign-up could not be reported (sign-up itself is unaffected)', e);
+    }
+  }
+
+  /** Called when a client reads the MCP tool list. Never waits on anything that matters and never throws into the request. */
+  async function recordToolListRead(headers?: Record<string, unknown>): Promise<void> {
+    try {
+      if (!enabled() || !sink.toolListRead) return;
+      await sink.toolListRead({ headers });
+      worked('toolList');
+    } catch (e) {
+      sayOnce('toolList', 'a tool list read could not be reported (the tool list itself is unaffected)', e);
     }
   }
 
@@ -198,5 +214,5 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch { /* shutdown goes on */ }
   }
 
-  return { recordSignupAttribution, recoverSignupAttribution, settleSignupAttribution };
+  return { recordSignupAttribution, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
 }

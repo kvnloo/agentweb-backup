@@ -15,6 +15,9 @@ const mockAuthenticate = jest.fn();
 const mockHandle = jest.fn();
 const mockManifest = jest.fn((..._args: any[]) => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
 
+const mockToolListRead = jest.fn(async (..._args: any[]) => undefined);
+jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a) }));
+
 jest.mock('../mcp/metaToolkitGateway', () => ({
   authenticateMetaToolkitCaller: (...a: any[]) => mockAuthenticate(...a),
   handleMetaToolkitCall: (...a: any[]) => mockHandle(...a),
@@ -77,6 +80,20 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
   // default tool list (docs.agentweb.pro/zoma, /api/meta-toolkit/skill.md), and MCP directories
   // score a server on the tools/list they can make with no credentials. Signing in is still forced
   // by initialize, and tool calls still need a token.
+  it('counts a served tool list as a read, signed in or not, and never a refused one or any other method', async () => {
+    mockToolListRead.mockClear();
+    await rpc({ jsonrpc: '2.0', id: 40, method: 'tools/list' }).expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(1);
+    mockAuthenticate.mockResolvedValueOnce({ userId: 'u1' });
+    await rpc({ jsonrpc: '2.0', id: 41, method: 'tools/list' }, 'Bearer aw_x').expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(2);
+    mockAuthenticate.mockRejectedValueOnce(new MockAuthError('expired', 401));
+    await rpc({ jsonrpc: '2.0', id: 42, method: 'tools/list' }, 'Bearer expired').expect(401);
+    await rpc({ jsonrpc: '2.0', id: 43, method: 'ping' }).expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(2);
+    expect(mockToolListRead.mock.calls[0][0]).toEqual(expect.objectContaining({ 'content-type': expect.any(String) }));
+  });
+
   it('tools/list with no Authorization header returns the public manifest without authenticating', async () => {
     const res = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }).expect(200);
     expect(mockAuthenticate).not.toHaveBeenCalled();
