@@ -38,7 +38,7 @@ To use another service instead: write another `SignupAttributionSink` and change
 
 Outside the backend (separate, not needed for the above): the customer portal still passes `aim_code` along and the landing site has its own kit; both are harmless without C-suite and can be removed later. Delete the `AIM_*` settings from production. The table `AW-SignupAttributionOutbox` is created at every boot by `ensureCriticalTables` and `scripts/create-tables.ts`, so dropping it only lasts if you also remove the queue itself (`signupAttribution.ts`, `signupAttributionOutbox.ts`, their tests and those two table entries); otherwise leave it, it is empty and costs nothing.
 
-Left behind, harmless: the `aim_code` parameter carried by `signupTrackingCode.ts`, `zomaSignupIntent.ts`, `mcp/oauth/oauthRoutes.ts` and `routes/auth.ts`; the `aim-log/` line in `.gitignore`; and the tests that use the code format as sample data (`csuiteOAuthState.test.ts`, `eng2906.oauthProduct.test.ts`, a describe name in `auth.registrationPersistence.test.ts`).
+Left behind, harmless: the `aim_code` parameter carried by `signupTrackingCode.ts`, `zomaSignupIntent.ts`, `mcp/oauth/oauthRoutes.ts`, `routes/auth.ts` and `controllers/auth.ts` (which reads it from the register body and `trackingCode` from the Google state, and hands both to the no-op); the `aim-log/` line in `.gitignore`; and the tests that use the code format as sample data (`csuiteOAuthState.test.ts`, `eng2906.oauthProduct.test.ts`, `signupAttributionOutbox.test.ts`, a describe name in `auth.registrationPersistence.test.ts`).
 
 ### How a sign-up is delivered
 
