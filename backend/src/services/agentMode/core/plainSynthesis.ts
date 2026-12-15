@@ -19,6 +19,13 @@ export const PLAIN_SYNTHESIS_INSTRUCTION =
   '"Verified:" (confirmed by a tool result above) and "Unverified / not checked:". Say which parts are ' +
   'still missing and that I can reply "continue".';
 
+/** An armed chain is not yet eligible/claimed: keep the wrap-up neutral. */
+export const PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE =
+  'The time limit for this turn is reached and no tools are available now. Do not ask for or ' +
+  'describe further tool calls. Write the answer to my request now from the work above, split into ' +
+  '"Verified:" (confirmed by a tool result above) and "Unverified / not checked:". Say which parts are ' +
+  'still missing. Continuation has not been decided: do not promise automatic continuation or ask for a "continue" reply.';
+
 /** Time kept back from the hard cap for saving and sending the reply. */
 export const PLAIN_SYNTHESIS_MARGIN_MS = 15_000;
 
@@ -62,7 +69,7 @@ function describeCall(call: any): string {
  * returned stays inside the assistant's own turns, marked as data: it is not something the
  * user or the system said.
  */
-export function toPlainSynthesisMessages(messages: any[]): any[] {
+export function toPlainSynthesisMessages(messages: any[], opts: { autoContinue?: boolean } = {}): any[] {
   const out: any[] = [];
   const addAssistantText = (text: string) => {
     if (!text.trim()) return;
@@ -82,6 +89,6 @@ export function toPlainSynthesisMessages(messages: any[]): any[] {
       out.push({ role: message.role, content: message.content });
     }
   }
-  out.push({ role: 'user', content: PLAIN_SYNTHESIS_INSTRUCTION });
+  out.push({ role: 'user', content: opts.autoContinue ? PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE : PLAIN_SYNTHESIS_INSTRUCTION });
   return out;
 }

@@ -1118,6 +1118,20 @@ createTestAccount().then(async () => {
         console.error('[scheduledRunReconciler] Failed to initialize:', error);
       }
 
+      // ENG-3394: same backstop for portal timeout-resume rounds. The boot sweep adopts rounds the
+      // draining instance released (at once) or a dead one left behind (stale heartbeat); the
+      // interval catches the rest. Rounds it starts are tracked by the drain like any other.
+      try {
+        const { reconcileTimeoutResumeRounds, RECONCILE_INTERVAL_MS } = await import('./controllers/agentModeController');
+        cronJobRegistry.track('timeoutResumeReconciler', reconcileTimeoutResumeRounds());
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('timeoutResumeReconciler', reconcileTimeoutResumeRounds());
+        }, RECONCILE_INTERVAL_MS);
+      } catch (error) {
+        console.error('[timeoutResumeReconciler] Failed to initialize:', error);
+      }
+
       // Durable Landing-Page Poller — redeploy backstop for in-flight builds.
       // No-op unless DURABLE_LANDING_GENERATION is on. Runs every 5 minutes.
       try {
