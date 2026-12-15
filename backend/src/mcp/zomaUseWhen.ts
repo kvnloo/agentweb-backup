@@ -116,15 +116,15 @@ const X_ADS_WRITE_MEDIA_LEAD =
   'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, promote existing posts, or upload an image or video and make an X ad post from it';
 
 /** A tool's "Use when the user …" lead-in as it is advertised now, or undefined for an unknown tool. */
-export function zomaUseWhen(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (name === 'x_ads_write' && xAdsMediaEnabled(env)) return X_ADS_WRITE_MEDIA_LEAD;
+export function zomaUseWhen(name: string, env: NodeJS.ProcessEnv = process.env, xMedia: boolean = xAdsMediaEnabled(env)): string | undefined {
+  if (name === 'x_ads_write' && xMedia) return X_ADS_WRITE_MEDIA_LEAD;
   return ZOMA_USE_WHEN[name];
 }
 
 /** Prefix each known tool's description with its "Use when the user …." lead-in; other tools pass through unchanged. */
-export function withUseWhen<T extends { name?: string; description?: string }>(tools: T[]): T[] {
+export function withUseWhen<T extends { name?: string; description?: string }>(tools: T[], opts: { xMedia?: boolean } = {}): T[] {
   return tools.map((tool) => {
-    const lead = tool.name ? zomaUseWhen(tool.name) : undefined;
+    const lead = tool.name ? zomaUseWhen(tool.name, process.env, opts.xMedia ?? xAdsMediaEnabled()) : undefined;
     if (!lead || typeof tool.description !== 'string') return tool;
     return { ...tool, description: `Use when the user ${lead}. ${tool.description}` };
   });

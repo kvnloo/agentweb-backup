@@ -71,7 +71,7 @@ export function isXAdsToolkitWrite(name: string): boolean {
 }
 
 /** Throws MetaToolkitRefusal (the toolkit's tool-level refusal) when outside the surface. */
-export function assertXAdsToolkitCall(name: string, args: any): void {
+export function assertXAdsToolkitCall(name: string, args: any, media: boolean = xAdsMediaEnabled()): void {
   if (!isXAdsToolkitTool(name)) throw new MetaToolkitRefusal(`Tool ${name} is not part of the X Ads toolkit.`);
   if (name === X_ADS_READ_TOOL) {
     if (!(X_ADS_READ_ACTIONS as readonly string[]).includes(String(args?.action))) {
@@ -81,7 +81,7 @@ export function assertXAdsToolkitCall(name: string, args: any): void {
   }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if (!(xAdsWriteSurface()[entity] ?? []).includes(action)) {
+  if (!(xAdsWriteSurface(media)[entity] ?? []).includes(action)) {
     throw new MetaToolkitRefusal(X_ADS_WRITES[entity]?.includes(action)
       ? `${entity} ${action} is not enabled for X Ads yet.`
       : `${entity} ${action} is not part of the X Ads toolkit surface.`);
@@ -132,7 +132,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
         'UPDATE (campaign_id, name?; daily_budget?/total_budget? only for a legacy campaign that already has a campaign budget); ' +
         'LINE_ITEM CREATE (campaign_id, name, objective, daily_budget, total_budget?, bid_amount? — omit for automatic bidding, placements? default ALL_ON_TWITTER, ' +
         'targeting? {locations: X location targeting_values, keywords: broad keywords, follower_lookalike_user_ids: X user ids}) / UPDATE (line_item_id, name? bid_amount? daily_budget? total_budget?); ' +
-        `PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50: existing posts${media ? ' or the post_id from AD_POST CREATE' : ''}); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ` +
+        `PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50${media ? ': existing posts or the post_id from AD_POST CREATE' : ' of existing posts'}); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ` +
         (media
           ? 'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name? up to 100 characters, ' +
             'as_user_id? = the promotable X user who will post it, default the account\'s full promotable user) uploads it to X and adds it to the ' +
@@ -200,7 +200,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
         additionalProperties: false,
       },
     },
-  ]);
+  ], { xMedia: media });
   if (!media) {
     const props = (tools[1] as any).inputSchema.properties;
     for (const key of X_ADS_MEDIA_PROPERTIES) delete props[key];

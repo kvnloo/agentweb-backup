@@ -14,6 +14,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import type { XAdsCredentials } from '../utils/secretsManager';
+import { xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
   assertXAdsToolkitCall, executeXAdsRead, isXAdsToolkitTool, isXAdsToolkitWrite, X_ADS_READ_TOOL, type XAdsSession,
@@ -68,7 +69,7 @@ export async function handleXAdsToolkitCall(
   deps: XAdsToolkitGatewayDeps,
 ) {
   const args = { ...(request.args ?? {}) };
-  assertXAdsToolkitCall(request.toolName, args);
+  assertXAdsToolkitCall(request.toolName, args, xAdsMediaEnabledForUser(caller.userId));
 
   const accounts = await deps.listAccounts(caller.userId);
   const resolved = resolveProviderAccount(X_ADS_PROVIDER, accounts, args.account_id, deps.now());

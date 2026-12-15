@@ -44,7 +44,7 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled, xAdsMediaEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
@@ -132,7 +132,7 @@ function shadowClassifyCreative(userId: string, accountId: string, params: any, 
  * an X Ads MEDIA UPLOAD (ENG-3231), so a user ready on any enabled one of them may stage.
  */
 export async function assertZomaUploadReady(userId: string, check: typeof assertZomaWriteReady = assertZomaWriteReady): Promise<void> {
-  const xMedia = xAdsToolkitEnabled() && xAdsMediaEnabled();
+  const xMedia = xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId);
   try {
     await check(userId);
   } catch (error) {
@@ -395,7 +395,7 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
       // X Ads video accepts MP4/MOV only, so a WebM file is not offered to X.
-      (xAdsToolkitEnabled() && xAdsMediaEnabled() && ext !== 'webm'
+      (xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId) && ext !== 'webm'
         ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };

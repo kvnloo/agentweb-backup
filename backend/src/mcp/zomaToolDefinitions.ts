@@ -40,6 +40,21 @@ export function xAdsMediaEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
 }
 
 /**
+ * A comma-separated list of Zoma user ids that get the media tools while ZOMA_X_ADS_MEDIA_ENABLED is off,
+ * so the feature can be tried on one account in production before it is switched on for everyone.
+ * An empty or unset list changes nothing.
+ */
+export const ZOMA_X_ADS_MEDIA_USERS = 'ZOMA_X_ADS_MEDIA_USER_IDS';
+
+/** True when the media tools are on for everyone, or this user id is on the list. */
+export function xAdsMediaEnabledForUser(userId: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (xAdsMediaEnabled(env)) return true;
+  const id = String(userId ?? '').trim();
+  if (!id) return false;
+  return String(env[ZOMA_X_ADS_MEDIA_USERS] ?? '').split(/[\s,]+/).filter(Boolean).includes(id);
+}
+
+/**
  * Zoma's LinkedIn Ads switch (provider #4). One env var, three states (strict, case-sensitive):
  *   - unset, or anything but "read" / "true" (the default): OFF. LinkedIn Ads is not listed, routed,
  *     offered in zoma_status, or reachable through its connect pages and routes, and every other
@@ -125,7 +140,7 @@ export function isAudienceWriteRequest(args: any): boolean {
 }
 
 /** Zoma tool definitions; Google mentions only while the Google provider is enabled. */
-export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
+export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xMedia: boolean = xAdsMediaEnabled()) {
   return [
     {
       name: 'zoma_status',
@@ -177,7 +192,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_prepare_upload',
       description:
-        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}${xAdsToolkitEnabled() && xAdsMediaEnabled() ? ', or as media_url to x_ads_write entity_type MEDIA, action UPLOAD (X Ads; not .webm)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
+        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}${xAdsToolkitEnabled() && xMedia ? ', or as media_url to x_ads_write entity_type MEDIA, action UPLOAD (X Ads; not .webm)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
       inputSchema: {
         type: 'object',
         properties: {
