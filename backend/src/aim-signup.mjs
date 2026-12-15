@@ -2,50 +2,115 @@ import { createAim, senderFor } from './aim/index.mjs';
 import { logDir } from './aim/log.mjs';
 import { readFileSync } from 'node:fs';
 
-// Left alone the kit sends 2 minutes after its first use and then hourly, from a log on this server's own disk, and a
-// deploy replaces the server, so rows still waiting are lost. Send as soon as the row is on disk. A send already running
-// may have read the log before this row, so one more follows it. Sign-up waits for neither.
-let sending = Promise.resolve();
-let quietUntil = 0;
-function sendNow(aim, sender) {
-  if (!sender) return; // no connection key: the kit runs no sender
-  const send = () => (Date.now() < quietUntil ? undefined : sender.send().then((r) => {
-    // The platform asked us to wait: the row stays in the log for the hourly send.
-    if (r?.error === 'busy') quietUntil = Date.now() + Math.min(r.retry_after ?? 60, 3600) * 1000; // capped: an hour at most
-  }));
-  sending = aim.flush().then(send).then(send).catch(() => {});
+// What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/signupAttribution.ts, through the sink in services/signupAttributionCsuite.ts) keeps the record in its
+// outbox first and marks it sent only when deliverSignups says C-suite took it, because the kit's own log lives on this server's
+// disk and a deploy replaces the server.
+
+let state;
+let warned = false;
+function init() {
+  // The kit decides at start whether it can send, from the connection key. If the key was not there then and is now, start afresh.
+  if (state && state.keyed !== !!process.env.AIM_SECRET) state = undefined;
+  if (!state) {
+    const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
+    const keyed = !!process.env.AIM_SECRET;
+    const aim = createAim({ config });
+    state = { aim, sender: senderFor(logDir(config)), keyed };
+  }
+  return state;
 }
 
-/** Waits, at most `ms`, for a sign-up send still running, so that shutdown does not cut it off. */
+function failOpen(error) {
+  // Disabled, missing config, import or disk errors are fail-open; said once, with no identifiers.
+  if (!warned) { warned = true; console.warn('[csuite] sign-up tracking could not start; sign-ups are not being recorded (sign-up itself is unaffected)'); }
+  return error;
+}
+
+/** True when the kit can send: a connection key is set. Without one, records wait in the outbox. */
+export function deliveryReady() {
+  try { return !!init().sender; } catch (e) { failOpen(e); return false; }
+}
+
+/** The tracking code a sign-up carried, from the register body or the cookie, shape-checked by the kit; undefined when none. */
+export function carriedCode({ code, cookies } = {}) {
+  try {
+    const { aim } = init();
+    return aim.codeFrom({ aim_code: code }) || aim.codeFrom(cookies) || undefined;
+  } catch (e) { failOpen(e); return undefined; }
+}
+
+let quietUntil = 0;
+let warnedMissing = false;
+let warnedClock = false;
+const inflight = new Set();
+
+/** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
+const logTrouble = (aim) => {
+  const s = aim.log && aim.log.stats;
+  return s ? (s.dropped || 0) + (s.errors || 0) : 0;
+};
+
+/**
+ * Records each sign-up with the kit (the same event id every time, so C-suite stores a repeat once), writes the log, and sends.
+ * Returns the account ids that C-suite has accepted, and nothing else is ever returned as accepted. That takes all of:
+ *  - the log write did not fail (the kit answers ok to a row it only queued in memory, and remembers the account as recorded, so a
+ *    failed write would otherwise be "accepted" later as a repeat with nothing in the log: the kit is rebuilt instead);
+ *  - two sends ran after our rows were on disk (the first may have joined a send that read the log earlier);
+ *  - nothing was left in the log, and no transport error: a refusal from an earlier run does not block (it stands until someone clears
+ *    it), and a refusal in this run is final for the rows concerned (the platform will never store them), so it is said and not retried.
+ * items: [{ accountId, createdAt (ISO), code? }]
+ */
+export function deliverSignups(items) {
+  const run = (async () => {
+    const { aim, sender } = init();
+    if (!sender) return []; // no connection key: the kit runs no sender
+    const before = logTrouble(aim);
+    const recorded = [];
+    for (const it of items) {
+      const carried = it.code ? aim.codeFrom({ aim_code: it.code }) : null;
+      const r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+      if (r && r.ok === true) recorded.push(it.accountId); // ok also for a repeat: the row is already in the log
+    }
+    if (!recorded.length) return [];
+    await aim.flush();
+    if (logTrouble(aim) !== before) { state = undefined; return []; } // a write failed: start the kit afresh, so it forgets these accounts
+    let last;
+    let refusedNow = false;
+    let clockAhead = false;
+    for (let pass = 0; pass < 2; pass++) {
+      if (Date.now() < quietUntil) return [];
+      last = await sender.send();
+      if (last?.error === 'rows_refused') refusedNow = true; // the next send then reports it as a standing refusal
+      if (last?.clock || (last?.refused_rows || []).some((r) => r && r.ahead_minutes)) clockAhead = true;
+      if (last?.error === 'busy') { // the platform asked us to wait: the rows stay for a later send
+        quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; // capped: an hour at most
+        return [];
+      }
+    }
+    // Only 'rows_check_unavailable' (the platform's count check could not run; the rows were sent) is a harmless skip: any other skip
+    // ('sending', 'off', 'not_set', ...) means this send did not look at our rows.
+    if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return [];
+    // A refusal because this server's clock is ahead of the platform's is not for good: leave the record queued.
+    // The kit has already counted the row as refused and will not write it again, so it is started afresh: the next offer writes it again.
+    if (clockAhead) {
+      if (!warnedClock) { warnedClock = true; console.warn("[csuite] a sign-up record was refused because this server's clock is ahead of the platform's; it is offered again"); }
+      state = undefined;
+      return [];
+    }
+    // Only these outcomes mean our rows were handled: stored, refused for good, an earlier refusal still standing, or sent with a
+    // count check that disagrees. Any other error (a timeout, a failed read) with nothing "left" is not an answer about our rows.
+    if (!(last.ok === true || last.error === 'rows_refused' || last.error === 'refused_before' || last.error === 'rows_missing')) return [];
+    if (refusedNow || last.error === 'rows_refused') console.warn('[csuite] C-suite refused a sign-up record; it will never be stored, so it is not retried');
+    if (last.error === 'rows_missing' && !warnedMissing) { warnedMissing = true; console.warn('[csuite] C-suite counts fewer rows than were sent; sign-up records are treated as delivered'); }
+    return recorded;
+  })().catch((e) => { failOpen(e); return []; });
+  inflight.add(run);
+  run.finally(() => inflight.delete(run));
+  return run;
+}
+
+/** Waits, at most `ms`, for sends still running, so that shutdown does not cut one off. */
 export function signupSendsSettled(ms = 3000) {
   let timer;
-  return Promise.race([sending, new Promise((done) => { timer = setTimeout(done, ms); })]).finally(() => clearTimeout(timer));
-}
-
-export function makeSignupRecorder(aim, written = () => {}) {
-  return async function record({ accountId, zoma, isNew, code, cookies }) {
-    try {
-      if (zoma !== true || isNew !== true) return;
-      const carried = aim.codeFrom({ aim_code: code }) || aim.codeFrom(cookies);
-      // seen gives the platform a deterministic account-based event id across replicas/restarts.
-      aim.seen({ accountId, isNew: true, ...(carried ? { code: carried } : {}) });
-      written();
-    } catch { /* Analytics must never change authentication outcomes. No identifiers logged. */ }
-  };
-}
-
-let recorder;
-let warned = false;
-export async function recordZomaSignup(input) {
-  try {
-    if (!recorder) {
-      const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
-      const aim = createAim({ config });
-      recorder = makeSignupRecorder(aim, () => sendNow(aim, senderFor(logDir(config))));
-    }
-    await recorder(input);
-  } catch {
-    // Disabled, missing config, import or disk errors are fail-open; said once, with no identifiers.
-    if (!warned) { warned = true; console.warn('[csuite] sign-up tracking could not start; sign-ups are not being recorded (sign-up itself is unaffected)'); }
-  }
+  return Promise.race([Promise.allSettled([...inflight]), new Promise((done) => { timer = setTimeout(done, ms); })]).finally(() => clearTimeout(timer));
 }

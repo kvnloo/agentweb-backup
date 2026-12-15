@@ -16,7 +16,7 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -66,9 +66,9 @@ export function metaToolkitFailureMessage(error: unknown): string {
  * ENG-2823: Meta tools + Zoma tools, plus the Google Ads provider's tools while it is enabled.
  * The Google manifest is loaded lazily so the Meta-only path never imports it.
  */
-export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone()) {
+export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone(), xMedia: boolean = xAdsMediaEnabled()) {
   // ENG-2747: every advertised tool carries MCP annotations (deny-by-default; see toolkitToolAnnotations.ts).
-  const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports })];
+  const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports, xMedia })];
   if (googleToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getGoogleToolkitManifest } = require('../mcp/googleToolkitManifest') as typeof import('../mcp/googleToolkitManifest');
@@ -85,7 +85,7 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
   if (xAdsToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getXAdsToolkitManifest } = require('../mcp/xAdsToolkitManifest') as typeof import('../mcp/xAdsToolkitManifest');
-    tools.push(...getXAdsToolkitManifest());
+    tools.push(...getXAdsToolkitManifest(xMedia));
   }
   // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on.
   if (linkedInAdsToolkitEnabled()) {
@@ -104,7 +104,7 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean }) {
   const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
-  const tools = toolkitManifest(reports, catalogs);
+  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
 
@@ -121,6 +121,8 @@ const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-link
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
+const X_MEDIA_DOC_SECTION = /<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g;
+const X_MEDIA_DOC_MARKERS = /<!-- zoma-x-media:(start|end) -->\n?/g;
 /** The YouTube Ads section (between zoma-youtube markers) is served only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true". */
 const YOUTUBE_DOC_SECTION = /<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g;
 const YOUTUBE_DOC_MARKERS = /<!-- zoma-youtube:(start|end) -->\n?/g;
@@ -135,8 +137,10 @@ export function zomaSkillDoc(
   x: boolean = xAdsToolkitEnabled(),
   youtube: boolean = youtubeAdsToolkitEnabled(),
   youtubeWrites: boolean = youtubeAdsWritesEnabled(),
+  xMedia: boolean = xAdsMediaEnabled(),
 ): string {
-  const withX = (x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, ''))
+  const withXMedia = x && xMedia ? doc.replace(X_MEDIA_DOC_MARKERS, '') : doc.replace(X_MEDIA_DOC_SECTION, '');
+  const withX = (x ? withXMedia.replace(X_DOC_MARKERS, '') : withXMedia.replace(X_DOC_SECTION, ''))
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
