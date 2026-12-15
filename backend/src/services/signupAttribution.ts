@@ -1,4 +1,5 @@
 import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox } from './signupAttributionOutbox';
+import { safeTrackingCode } from './signupTrackingCode';
 
 /**
  * Reporting sign-ups to an outside measurement service (ENG-3386), without depending on which service it is.
@@ -120,7 +121,10 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
           worked('load');
           if (code) item = { ...item, code };
         } catch (e) {
-          // The sink cannot start (not installed, would not load): the sign-up is still queued, without a code, for a later pass.
+          // The sink cannot start (not installed, would not load): the sign-up is still queued for a later pass, with the code it brought in
+          // its request if that is a safe token (one carried only in a cookie is lost).
+          const brought = safeTrackingCode(input.code);
+          if (brought) item = { ...item, code: brought };
           sayOnce('load', 'sign-up attribution could not start; sign-ups are queued but not sent yet (sign-up itself is unaffected)', e);
         }
         try {
@@ -157,7 +161,8 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   }
 
   async function pass(result: { delivered: number; expired: number }): Promise<void> {
-    if (!(await sink.ready())) return; // the service is not set up yet: the records wait
+    // Not ready (no key yet, or the sink cannot start): records wait, but one that is too old is still given up and logged.
+    const ready = await sink.ready().catch(() => false);
     const claimed: OutboxItem[] = [];
     for (const item of await outbox().due()) {
       const age = now() - Date.parse(item.createdAt);
@@ -167,7 +172,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
         result.expired += 1;
         continue;
       }
-      if (age < SETTLE_MS) continue;
+      if (!ready || age < SETTLE_MS) continue;
       if (await outbox().claim(item.accountId, LEASE_MS)) claimed.push(item);
     }
     if (result.expired) warn(`[signup-attribution:${sink.name}] ${result.expired} sign-up record(s) could not be delivered in time and were given up`);
