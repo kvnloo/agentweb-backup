@@ -1,0 +1,40 @@
+import { createCsuiteSink, type CsuiteRuntime } from "../signupAttributionCsuite";
+
+const runtime = (over: Partial<CsuiteRuntime> = {}): CsuiteRuntime => ({
+  carriedCode: jest.fn(() => "code-1"),
+  deliverSignups: jest.fn(async (items) => items.map((i) => i.accountId)),
+  deliveryReady: jest.fn(() => true),
+  signupSendsSettled: jest.fn(async () => undefined),
+  ...over,
+});
+
+describe("the C-suite sink", () => {
+  it("passes everything through to the kit wrapper and loads it only when first used", async () => {
+    const rt = runtime();
+    const load = jest.fn(async () => rt);
+    const sink = createCsuiteSink(load);
+    expect(sink.name).toBe("csuite");
+    expect(load).not.toHaveBeenCalled();
+    expect(await sink.ready()).toBe(true);
+    expect(await sink.carriedCode({ code: "x", cookies: "y" })).toBe("code-1");
+    expect(rt.carriedCode).toHaveBeenCalledWith({ code: "x", cookies: "y" });
+    expect(await sink.deliver([{ accountId: "a1", createdAt: "t" }])).toEqual(["a1"]);
+    await sink.settle();
+    expect(rt.signupSendsSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives records up an hour before the kit would refuse them", () => {
+    expect(createCsuiteSink(async () => runtime()).maxAgeMs).toBe(23 * 3600 * 1000);
+  });
+
+  it("shutdown does not load the kit just to wait for nothing", async () => {
+    const load = jest.fn(async () => runtime());
+    await createCsuiteSink(load).settle();
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("a kit that will not load is an error for the flow to catch, not something swallowed here", async () => {
+    const sink = createCsuiteSink(async () => { throw new Error("cannot import"); });
+    await expect(sink.ready()).rejects.toThrow("cannot import");
+  });
+});
