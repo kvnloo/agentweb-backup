@@ -6727,7 +6727,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     }
 
     // Get the lead to get the recipient email
-    const lead = await crmDb.getLeadById(listId, leadId);
+    const lead = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
     if (!lead) {
       return res.status(404).json({ message: 'Lead not found' });
     }
@@ -6740,6 +6740,13 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     const list = await crmDb.getLeadListById(listId);
     if (!list || !(await canDestructiveCrmList(userId, list))) {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
+    }
+
+    // Older portal builds omit the expectation. When supplied, it is a guard,
+    // never an override of the address loaded from CRM.
+    const { expectedRecipientEmail } = req.body;
+    if (expectedRecipientEmail !== undefined && expectedRecipientEmail !== lead.email) {
+      return res.status(409).json({ code: 'recipient_changed', message: 'Not sent: the recipient address changed. Refresh the contact and review the address before sending.' });
     }
 
     // ENG-673: a contact marked do-not-contact (unsubscribed, bounced, opted out, or reported by Smartlead) is never emailed from AgentWeb. No override.

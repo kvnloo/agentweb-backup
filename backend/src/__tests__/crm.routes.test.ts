@@ -1702,6 +1702,20 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    it.each(['previous@example.com', '', null])('rejects stale or invalid expected recipient %s before dispatch', async (expectedRecipientEmail) => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', userId: 'test-user-id' });
+      (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'current@example.com' });
+      (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'mock-only' });
+      mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+      mockRequest.body = { expectedRecipientEmail, senderEmail: 'sender@example.com', senderName: 'Sender', subject: 'Test', textContent: 'Synthetic' };
+      const route = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+      await route!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(409);
+      expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'recipient_changed' }));
+      expect(resendService.sendEmail).not.toHaveBeenCalled();
+      expect(crmDb.updateLead).not.toHaveBeenCalled();
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
