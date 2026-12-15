@@ -54,18 +54,20 @@ describe('sign-up attribution stays vendor-neutral', () => {
       'aim-signup.mjs', 'copy-aim-runtime.mjs', 'aim.config.json', // the kit wrapper, its build step and its config
     ]);
     const offenders: string[] = [];
-    let visited = 0;
+    const seen = new Set<string>();
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.isDirectory()) { if (!['node_modules', '__tests__', 'aim', 'dist', 'coverage'].includes(entry.name)) walk(path.join(dir, entry.name)); continue; }
         if (!/\.(ts|tsx|mjs|js|json)$/.test(entry.name) || /\.test\./.test(entry.name)) continue;
         const rel = path.relative(src, path.join(dir, entry.name)).split(path.sep).join('/');
-        visited += 1;
+        seen.add(rel);
         if (!allowed.has(rel) && WHOLE_TREE.test(fs.readFileSync(path.join(dir, entry.name), 'utf8'))) offenders.push(rel);
       }
     };
     walk(src);
-    expect(visited).toBeGreaterThan(200); // the walk really saw the source tree
+    // the walk really saw the source tree, including the callers and the allowed files
+    expect(seen.size).toBeGreaterThan(1000);
+    for (const file of ['server.ts', 'controllers/auth.ts', 'services/signupAttribution.ts', 'services/signupAttributionCsuite.ts', 'aim-signup.mjs']) expect(seen).toContain(file);
     expect(offenders).toEqual([]);
   });
 

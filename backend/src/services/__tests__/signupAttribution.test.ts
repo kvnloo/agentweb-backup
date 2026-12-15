@@ -246,10 +246,16 @@ describe("sign-up attribution when the sink or the services around it misbehave"
     advance(61 * 60 * 1000);
     expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 1 });
     await flow.recoverSignupAttribution();
-    const said = warn.mock.calls.map((c) => c[0] as string).filter((l) => l.includes("not ready"));
-    expect(said).toHaveLength(1);
-    expect(said[0]).toContain("ERR_MODULE_NOT_FOUND");
+    const said = () => warn.mock.calls.map((c) => c[0] as string).filter((l) => l.includes("not ready"));
+    expect(said()).toHaveLength(1);
+    expect(said()[0]).toContain("ERR_MODULE_NOT_FOUND");
     expect(outbox.items.get("acc1")?.status).toBe("expired");
+    // it works for a while, then fails again: said again
+    (sink.ready as jest.Mock).mockResolvedValueOnce(true);
+    await flow.recoverSignupAttribution();
+    expect(said()).toHaveLength(1);
+    await flow.recoverSignupAttribution();
+    expect(said()).toHaveLength(2);
   });
 
   it("shutdown waits for a record that is still waiting for its code to be read", async () => {
