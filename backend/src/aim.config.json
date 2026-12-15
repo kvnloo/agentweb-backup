@@ -3,6 +3,5 @@
   "company": "agentweb",
   "log_dir": "./aim-log",
   "paths": ["web"],
-  "mode": "test",
-  "stay_test": true
+  "mode": "live"
 }
