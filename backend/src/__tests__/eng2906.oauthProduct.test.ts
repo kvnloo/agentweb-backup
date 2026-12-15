@@ -59,6 +59,7 @@ import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
 import { buildMcpAuthChallenge } from '../mcp/oauth/authChallenge';
 import {
+  discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
   extractWWWAuthenticateParams,
   selectResourceURL,
@@ -498,5 +499,82 @@ describe('POST /oauth/token product propagation', () => {
     await flush();
     expect(mockAttr.advanceZomaStage).not.toHaveBeenCalled();
     expect(mockAttr.touchProduct).not.toHaveBeenCalled();
+  });
+});
+
+// ChatGPT discovers OAuth from Zoma's MCP URL but sends no RFC 8707 `resource`, so Zoma gets its
+// own authorization server whose authorization endpoint always means Zoma.
+describe('Zoma authorization server', () => {
+  const get = (path: string) => request(app()).get(path);
+  const sdkFetch = async (url: string | URL) => {
+    const u = new URL(String(url));
+    const res = await request(app()).get(u.pathname + u.search);
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+  };
+  const authorizeAt = (path: string, extra: Record<string, string> = {}) =>
+    request(app())
+      .get(path)
+      .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
+
+  it('points only the Zoma resource at the Zoma authorization server', async () => {
+    expect((await get('/.well-known/oauth-protected-resource/api/meta-toolkit/mcp')).body.authorization_servers).toEqual([`${BASE}/zoma`]);
+    expect((await get('/.well-known/oauth-protected-resource/mcp')).body.authorization_servers).toEqual([BASE]);
+    expect((await get('/.well-known/oauth-protected-resource')).body.authorization_servers).toEqual([BASE]);
+  });
+
+  it('serves Zoma metadata at the RFC 8414 path with shared token and registration endpoints', async () => {
+    const res = await get('/.well-known/oauth-authorization-server/zoma').expect(200);
+    expect(res.body).toMatchObject({
+      issuer: `${BASE}/zoma`,
+      authorization_endpoint: `${BASE}/oauth/zoma/authorize`,
+      token_endpoint: `${BASE}/oauth/token`,
+      registration_endpoint: `${BASE}/oauth/register`,
+      code_challenge_methods_supported: ['S256'],
+    });
+  });
+
+  it('leaves the shared metadata on the shared authorization endpoint', async () => {
+    const res = await get('/.well-known/oauth-authorization-server').expect(200);
+    expect(res.body.issuer).toBe(BASE);
+    expect(res.body.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
+  });
+
+  it('the MCP SDK follows Zoma discovery to the Zoma authorization endpoint', async () => {
+    const prm = await discoverOAuthProtectedResourceMetadata(new URL(`${BASE}/api/meta-toolkit/mcp`), {}, sdkFetch as any);
+    const asMetadata = await discoverAuthorizationServerMetadata(prm.authorization_servers![0], { fetchFn: sdkFetch as any });
+    expect(asMetadata?.issuer).toBe(`${BASE}/zoma`);
+    expect(asMetadata?.authorization_endpoint).toBe(`${BASE}/oauth/zoma/authorize`);
+  });
+
+  it('treats an authorization at the Zoma endpoint with no resource as Zoma', async () => {
+    const { isZomaSignup } = require('../services/zomaSignupIntent');
+    const res = await authorizeAt('/oauth/zoma/authorize');
+    expect(res.status).toBe(302);
+    expect(isZomaSignup({ signupIntent: new URL(res.headers.location).searchParams.get('mcp_signup_intent') })).toBe(true);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    expect(mockZomaAuthorizationAdmission).toHaveBeenCalledTimes(0);
+  });
+
+  it('keeps the shared endpoint without a resource unattributed', async () => {
+    const res = await authorizeAt('/oauth/authorize');
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('a repeated resource at the Zoma endpoint is not read as Zoma', async () => {
+    const res = await request(app()).get(
+      '/oauth/zoma/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb&code_challenge=ch&code_challenge_method=S256'
+        + `&resource=${encodeURIComponent(`${BASE}/mcp`)}&resource=${encodeURIComponent('https://other.example/mcp')}`,
+    );
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('an explicit resource still wins at the Zoma endpoint', async () => {
+    const res = await authorizeAt('/oauth/zoma/authorize', { resource: `${BASE}/mcp` });
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'emma_mcp', confidence: 'explicit' });
   });
 });
