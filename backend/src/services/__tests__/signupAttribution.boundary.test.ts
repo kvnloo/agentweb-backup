@@ -17,6 +17,7 @@ const NEUTRAL = [
   'services/signupAttributionOutbox.ts',
   'services/zomaSignupIntent.ts',
   'controllers/auth.ts',
+  'routes/metaToolkit.ts',
   'routes/auth.ts',
   'mcp/oauth/oauthRoutes.ts',
   'server.ts',
