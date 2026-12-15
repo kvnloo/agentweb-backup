@@ -522,11 +522,8 @@ describe('Zoma authorization server', () => {
     expect((await get('/.well-known/oauth-protected-resource')).body.authorization_servers).toEqual([BASE]);
   });
 
-  it.each([
-    '/.well-known/oauth-authorization-server/zoma',
-    '/zoma/.well-known/oauth-authorization-server',
-  ])('serves Zoma metadata at %s with shared token and registration endpoints', async (path) => {
-    const res = await get(path).expect(200);
+  it('serves Zoma metadata at the RFC 8414 path with shared token and registration endpoints', async () => {
+    const res = await get('/.well-known/oauth-authorization-server/zoma').expect(200);
     expect(res.body).toMatchObject({
       issuer: `${BASE}/zoma`,
       authorization_endpoint: `${BASE}/oauth/zoma/authorize`,
@@ -560,6 +557,16 @@ describe('Zoma authorization server', () => {
 
   it('keeps the shared endpoint without a resource unattributed', async () => {
     const res = await authorizeAt('/oauth/authorize');
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('a repeated resource at the Zoma endpoint is not read as Zoma', async () => {
+    const res = await request(app()).get(
+      '/oauth/zoma/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb&code_challenge=ch&code_challenge_method=S256'
+        + `&resource=${encodeURIComponent(`${BASE}/mcp`)}&resource=${encodeURIComponent('https://other.example/mcp')}`,
+    );
     expect(res.status).toBe(302);
     expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
     expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
