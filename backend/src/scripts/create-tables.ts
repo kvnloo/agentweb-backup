@@ -2290,16 +2290,21 @@ export const createSmartleadPushRunsTable = async () => {
 
 
 /**
- * ENG-2496: Zoma device-flow onboarding (mcp/zomaDeviceStore.ts, the only module that touches it). Single-table: PK `pk` (S), no sort key,
- * no GSI. Items are `device#<sha256>`, `usercode#<CODE>` and `token#<sha256>`; device and user-code items carry a `ttl` (epoch seconds).
- * The table was first created by hand, so this definition only matters for a fresh environment; an existing table is left as it is.
+ * ENG-3386: sign-up attribution records waiting for the measurement service (services/signupAttributionOutbox.ts, which also says why).
+ * Must stay identical to SIGNUP_ATTRIBUTION_OUTBOX_TABLE_SPEC there, which is what the boot-time ensureCriticalTables creates;
+ * signupAttributionOutboxTable.test.ts fails if they differ. TTL (attribute `ttl`) is a separate call CreateTable cannot make.
  */
-export const createAimSignupOutboxTable = async () => {
-  // ENG-3386: Zoma sign-up records waiting for C-suite (services/aimSignupOutbox.ts). Must stay identical to AIM_SIGNUP_OUTBOX_TABLE_SPEC there.
+export const createSignupAttributionOutboxTable = async () => {
   const params: AWS.DynamoDB.CreateTableInput = {
-    TableName: `${TABLE_PREFIX}AW-AimSignupOutbox`,
-    AttributeDefinitions: [{ AttributeName: 'accountId', AttributeType: 'S' }],
-    KeySchema: [{ AttributeName: 'accountId', KeyType: 'HASH' }],
+    TableName: `${TABLE_PREFIX}AW-SignupAttributionOutbox`,
+    AttributeDefinitions: [
+      { AttributeName: 'pk', AttributeType: 'S' },
+      { AttributeName: 'accountId', AttributeType: 'S' },
+    ],
+    KeySchema: [
+      { AttributeName: 'pk', KeyType: 'HASH' },
+      { AttributeName: 'accountId', KeyType: 'RANGE' },
+    ],
     BillingMode: 'PAY_PER_REQUEST',
   };
   try { await dynamodb.createTable(params).promise(); console.log(`Created ${params.TableName} table`); }
@@ -2318,6 +2323,11 @@ export const createAimSignupOutboxTable = async () => {
   }
 };
 
+/**
+ * ENG-2496: Zoma device-flow onboarding (mcp/zomaDeviceStore.ts, the only module that touches it). Single-table: PK `pk` (S), no sort key,
+ * no GSI. Items are `device#<sha256>`, `usercode#<CODE>` and `token#<sha256>`; device and user-code items carry a `ttl` (epoch seconds).
+ * The table was first created by hand, so this definition only matters for a fresh environment; an existing table is left as it is.
+ */
 export const createZomaDeviceAuthTable = async () => {
   const params: AWS.DynamoDB.CreateTableInput = {
     TableName: `${TABLE_PREFIX}AW-ZomaDeviceAuth`,
@@ -3072,7 +3082,7 @@ const main = async () => {
     await createLlmConnectionsTable();
     await createAttemptUsageTable();
     await createSmartleadPushRunsTable();
-    await createAimSignupOutboxTable();
+    await createSignupAttributionOutboxTable();
     await createLandingPagesTable();
     await createAccountMemoryTable();
     await createOrgMemoryTable();

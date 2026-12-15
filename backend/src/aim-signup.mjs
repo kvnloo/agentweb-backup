@@ -2,7 +2,7 @@ import { createAim, senderFor } from './aim/index.mjs';
 import { logDir } from './aim/log.mjs';
 import { readFileSync } from 'node:fs';
 
-// What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/csuiteSignup.ts) keeps the record in its
+// What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/signupAttribution.ts, through the sink in services/signupAttributionCsuite.ts) keeps the record in its
 // outbox first and marks it sent only when deliverSignups says C-suite took it, because the kit's own log lives on this server's
 // disk and a deploy replaces the server.
 
@@ -39,16 +39,27 @@ export function carriedCode({ code, cookies } = {}) {
 let quietUntil = 0;
 const inflight = new Set();
 
+/** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
+const logTrouble = (aim) => {
+  const s = aim.log && aim.log.stats;
+  return s ? (s.dropped || 0) + (s.errors || 0) : 0;
+};
+
 /**
  * Records each sign-up with the kit (the same event id every time, so C-suite stores a repeat once), writes the log, and sends.
- * A send already running may have read the log before these rows, so one more follows it. Returns the account ids that C-suite has
- * accepted: the send answered ok and nothing was left in the log. Anything else stays with the caller to retry.
+ * Returns the account ids that C-suite has accepted, and nothing else is ever returned as accepted. That takes all of:
+ *  - the log write did not fail (the kit answers ok to a row it only queued in memory, and remembers the account as recorded, so a
+ *    failed write would otherwise be "accepted" later as a repeat with nothing in the log: the kit is rebuilt instead);
+ *  - two sends ran after our rows were on disk (the first may have joined a send that read the log earlier);
+ *  - nothing was left in the log, and no transport error: a refusal from an earlier run does not block (it stands until someone clears
+ *    it), and a refusal in this run is final for the rows concerned (the platform will never store them), so it is said and not retried.
  * items: [{ accountId, createdAt (ISO), code? }]
  */
 export function deliverSignups(items) {
   const run = (async () => {
     const { aim, sender } = init();
     if (!sender) return []; // no connection key: the kit runs no sender
+    const before = logTrouble(aim);
     const recorded = [];
     for (const it of items) {
       const carried = it.code ? aim.codeFrom({ aim_code: it.code }) : null;
@@ -57,15 +68,25 @@ export function deliverSignups(items) {
     }
     if (!recorded.length) return [];
     await aim.flush();
+    if (logTrouble(aim) !== before) { state = undefined; return []; } // a write failed: start the kit afresh, so it forgets these accounts
     let last;
-    for (let pass = 0; pass < 2 && Date.now() >= quietUntil; pass++) {
+    let refusedNow = false;
+    for (let pass = 0; pass < 2; pass++) {
+      if (Date.now() < quietUntil) return [];
       last = await sender.send();
+      if (last?.error === 'rows_refused') refusedNow = true; // the next send then reports it as a standing refusal
       if (last?.error === 'busy') { // the platform asked us to wait: the rows stay for a later send
         quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; // capped: an hour at most
-        break;
+        return [];
       }
     }
-    return last?.ok === true && last.left === 0 ? recorded : [];
+    // Only 'rows_check_unavailable' (the platform's count check could not run; the rows were sent) is a harmless skip: any other skip
+    // ('sending', 'off', 'not_set', ...) means this send did not look at our rows.
+    if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return [];
+    const refusedFinal = refusedNow || last.error === 'rows_refused';
+    if (refusedFinal) console.warn('[csuite] C-suite refused a sign-up record; it will never be stored, so it is not retried');
+    if (last.ok === true || refusedFinal || last.error === 'refused_before') return recorded;
+    return [];
   })().catch((e) => { failOpen(e); return []; });
   inflight.add(run);
   run.finally(() => inflight.delete(run));
