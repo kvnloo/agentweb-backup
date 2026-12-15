@@ -57,6 +57,9 @@ export interface GenerateMarketingResponseParams {
   // ENG-669 PR-C: set when `llmModel` was routed by the AgentWeb Model: the selection and why, stamped on this turn's
   // assistant messages beside `llm`. Plain data, so it survives the IPC serialization.
   modelRouting?: import('./agentMode/agentWebModelRouter').MessageModelRouting;
+  // ENG-3394: set only for a portal /generate turn of an opted-in org. The worker enters an
+  // AsyncLocalStorage scope with it, and the tool loop then guards write targets for the chain.
+  timeoutResume?: import('./agentMode/timeoutResumeGuard').TimeoutResumeScope;
 }
 
 export interface GenerateMarketingResponseResult {
