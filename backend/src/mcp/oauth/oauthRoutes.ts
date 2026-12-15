@@ -72,6 +72,12 @@ function hasOnlyStringParams(params: Record<string, unknown>, keys: string[]): b
 
 export const ZOMA_AUTHORIZATION_SERVER_PATH = '/zoma';
 export const ZOMA_AUTHORIZE_PATH = '/oauth/zoma/authorize';
+// OpenAI saves a ChatGPT app's OAuth settings when its draft is created and keeps calling the
+// shared /oauth/authorize, with no resource, even after Zoma's discovery changed. The redirect URI
+// belongs to the Zoma ChatGPT app alone, so it identifies Zoma there.
+export const ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS: ReadonlySet<string> = new Set([
+  'https://chatgpt.com/connector/oauth/AymfhyoHiI15',
+]);
 
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
 
@@ -290,11 +296,14 @@ export function setupMcpOAuth(app: express.Express) {
     const actualRedirectUri = redirect_uri || client.redirectUris[0];
     // ENG-2906: the portal consent page posts back only the standard fields, so remember the
     // product/ref keyed by client + PKCE challenge for the decision. Invalid ref is dropped.
-    // Zoma's own authorization endpoint stands for Zoma's MCP resource only when the client sends
-    // no resource at all; a resource the client did send (even a repeated one) is its own choice.
+    // Zoma's own authorization endpoint, or the Zoma ChatGPT app's redirect URI, stands for Zoma's
+    // MCP resource only when the client sends no resource at all; a resource the client did send
+    // (even a repeated one) is its own choice.
+    const zomaByDefault = res.locals?.zomaAuthorizationEndpoint === true
+      || ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS.has(actualRedirectUri);
     const resource = typeof req.query.resource === 'string'
       ? req.query.resource
-      : req.query.resource === undefined && res.locals?.zomaAuthorizationEndpoint === true
+      : req.query.resource === undefined && zomaByDefault
         ? `${getBackendUrl()}${META_TOOLKIT_MCP_RESOURCE_PATH}`
         : undefined;
     const attribution = authorizationAttribution(client_id, resource);
