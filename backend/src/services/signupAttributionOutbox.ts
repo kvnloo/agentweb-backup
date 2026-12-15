@@ -1,33 +1,41 @@
 /**
- * The outbox for Zoma sign-up records (ENG-3386).
+ * The outbox for sign-up attribution records (ENG-3386).
  *
- * The C-suite kit writes each record to a log on the server's own disk, and a deploy replaces the server. So a sign-up is written
- * here first, and marked sent only once C-suite has accepted it; a recovery job (csuiteSignup.ts) sends what is still pending.
- * The kit gives every sign-up a fixed event id, so a record sent twice is stored once on the platform.
+ * A sign-up is reported to an outside measurement service. That service keeps unsent records wherever it likes (one keeps a log on the
+ * server's own disk, and a deploy replaces the server), so we keep our own copy here: a record is written first and marked sent only
+ * once the service has accepted it, and a recovery job (signupAttribution.ts) sends what is still pending. Nothing here knows which
+ * service it is: that is the job of a sink (signupAttribution.ts), and swapping the service means writing another sink.
  *
- * One item per account, kept three days (the `ttl` attribute). No secret is stored: only the account id, when it signed up, and the
- * shape-checked tracking code it arrived with.
+ * One item per account under one partition key: a few items a day, read with a Query, never a Scan. A pending item is kept three days;
+ * a sent one an hour, so the read stays short. No secret is stored: only the account id, when it signed up, and the shape-checked
+ * tracking code it arrived with.
  */
 
 import AWS from "aws-sdk";
 
 const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
-export const AIM_SIGNUP_OUTBOX_TABLE = `${TABLE_PREFIX}AW-AimSignupOutbox`;
-export const AIM_SIGNUP_OUTBOX_TTL_ATTRIBUTE = "ttl";
+export const SIGNUP_ATTRIBUTION_OUTBOX_TABLE = `${TABLE_PREFIX}AW-SignupAttributionOutbox`;
+export const SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE = "ttl";
+const PARTITION = "signups";
 const KEEP_SECONDS = 3 * 24 * 3600;
-/** The kit refuses a sign-up older than 24 hours, so a record still pending at this age is given up, not retried. */
-export const AIM_SIGNUP_MAX_AGE_MS = 23 * 3600 * 1000;
-/** Pages of at most this many items are read when looking for pending records; the table holds a few items a day. */
-const SCAN_PAGES_MAX = 5;
+const KEEP_SENT_SECONDS = 3600;
+/** Pages read when looking for pending records (1 MB each); the table holds a few items a day. */
+const QUERY_PAGES_MAX = 20;
 
 /**
- * Created at boot by ensureCriticalTables, like AW-SmartleadPushRuns. scripts/create-tables.ts must stay identical.
- * TTL is a separate call CreateTable cannot make; ensureCriticalTables applies it.
+ * Created at boot by ensureCriticalTables, like AW-SmartleadPushRuns. scripts/create-tables.ts must stay identical
+ * (signupAttributionOutboxTable.test.ts fails if they differ). TTL is a separate call CreateTable cannot make; ensureCriticalTables applies it.
  */
-export const AIM_SIGNUP_OUTBOX_TABLE_SPEC: AWS.DynamoDB.CreateTableInput = {
-  TableName: AIM_SIGNUP_OUTBOX_TABLE,
-  AttributeDefinitions: [{ AttributeName: "accountId", AttributeType: "S" }],
-  KeySchema: [{ AttributeName: "accountId", KeyType: "HASH" }],
+export const SIGNUP_ATTRIBUTION_OUTBOX_TABLE_SPEC: AWS.DynamoDB.CreateTableInput = {
+  TableName: SIGNUP_ATTRIBUTION_OUTBOX_TABLE,
+  AttributeDefinitions: [
+    { AttributeName: "pk", AttributeType: "S" },
+    { AttributeName: "accountId", AttributeType: "S" },
+  ],
+  KeySchema: [
+    { AttributeName: "pk", KeyType: "HASH" },
+    { AttributeName: "accountId", KeyType: "RANGE" },
+  ],
   BillingMode: "PAY_PER_REQUEST",
 };
 
@@ -50,11 +58,12 @@ export interface SignupOutbox {
 
 const isConditionFailure = (e: unknown): boolean => (e as { code?: string } | undefined)?.code === "ConditionalCheckFailedException";
 
-export class AimSignupOutbox implements SignupOutbox {
+export class SignupAttributionOutbox implements SignupOutbox {
   constructor(
     private readonly db: AWS.DynamoDB.DocumentClient = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || "us-west-2" }),
-    private readonly table: string = AIM_SIGNUP_OUTBOX_TABLE,
+    private readonly table: string = SIGNUP_ATTRIBUTION_OUTBOX_TABLE,
     private readonly now: () => number = Date.now,
+    private readonly warn: (line: string) => void = (line) => console.warn(line),
   ) {}
 
   /** Writes the item as pending. False when the account is already there (a second call for the same sign-up). */
@@ -64,12 +73,13 @@ export class AimSignupOutbox implements SignupOutbox {
         .put({
           TableName: this.table,
           Item: {
+            pk: PARTITION,
             accountId: item.accountId,
             createdAt: item.createdAt,
             ...(item.code ? { code: item.code } : {}),
             status: "pending",
             tries: 0,
-            [AIM_SIGNUP_OUTBOX_TTL_ATTRIBUTE]: Math.floor(this.now() / 1000) + KEEP_SECONDS,
+            [SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE]: Math.floor(this.now() / 1000) + KEEP_SECONDS,
           },
           ConditionExpression: "attribute_not_exists(accountId)",
         })
@@ -81,17 +91,18 @@ export class AimSignupOutbox implements SignupOutbox {
     }
   }
 
-  /** Pending items nobody holds a lease on, oldest first. A few items a day: a scan of a tiny table. */
+  /** Pending items nobody holds a lease on, oldest first. */
   async due(): Promise<OutboxItem[]> {
     const found: OutboxItem[] = [];
     let start: AWS.DynamoDB.DocumentClient.Key | undefined;
-    for (let page = 0; page < SCAN_PAGES_MAX; page++) {
+    for (let page = 0; page < QUERY_PAGES_MAX; page++) {
       const out = await this.db
-        .scan({
+        .query({
           TableName: this.table,
+          KeyConditionExpression: "pk = :pk",
           FilterExpression: "#s = :pending AND (attribute_not_exists(claimedUntil) OR claimedUntil < :now)",
           ExpressionAttributeNames: { "#s": "status" },
-          ExpressionAttributeValues: { ":pending": "pending", ":now": this.now() },
+          ExpressionAttributeValues: { ":pk": PARTITION, ":pending": "pending", ":now": this.now() },
           ExclusiveStartKey: start,
         })
         .promise();
@@ -103,6 +114,7 @@ export class AimSignupOutbox implements SignupOutbox {
       start = out.LastEvaluatedKey;
       if (!start) break;
     }
+    if (start) this.warn("[signup-attribution] the outbox has more records than one pass reads; the rest are read at the next pass");
     return found.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
@@ -112,7 +124,7 @@ export class AimSignupOutbox implements SignupOutbox {
       await this.db
         .update({
           TableName: this.table,
-          Key: { accountId },
+          Key: { pk: PARTITION, accountId },
           UpdateExpression: "SET claimedUntil = :until, tries = if_not_exists(tries, :zero) + :one",
           ConditionExpression: "#s = :pending AND (attribute_not_exists(claimedUntil) OR claimedUntil < :now)",
           ExpressionAttributeNames: { "#s": "status" },
@@ -126,24 +138,31 @@ export class AimSignupOutbox implements SignupOutbox {
     }
   }
 
+  /** A sent item is kept an hour more, so the read stays short, then DynamoDB removes it. */
   async markSent(accountIds: string[]): Promise<void> {
-    for (const accountId of accountIds) await this.finish(accountId, "sent", "sentAt");
+    for (const accountId of accountIds) await this.finish(accountId, "sent", "sentAt", KEEP_SENT_SECONDS);
   }
 
+  /** An expired item is kept the full three days, so a given-up record can still be looked at. */
   async markExpired(accountId: string): Promise<void> {
     await this.finish(accountId, "expired", "expiredAt");
   }
 
-  private async finish(accountId: string, status: "sent" | "expired", stamp: "sentAt" | "expiredAt"): Promise<void> {
+  private async finish(accountId: string, status: "sent" | "expired", stamp: "sentAt" | "expiredAt", keepSeconds?: number): Promise<void> {
     try {
       await this.db
         .update({
           TableName: this.table,
-          Key: { accountId },
-          UpdateExpression: `SET #s = :status, ${stamp} = :at REMOVE claimedUntil`,
+          Key: { pk: PARTITION, accountId },
+          UpdateExpression: `SET #s = :status, ${stamp} = :at${keepSeconds ? ", #t = :ttl" : ""} REMOVE claimedUntil`,
           ConditionExpression: "#s = :pending",
-          ExpressionAttributeNames: { "#s": "status" },
-          ExpressionAttributeValues: { ":status": status, ":at": new Date(this.now()).toISOString(), ":pending": "pending" },
+          ExpressionAttributeNames: { "#s": "status", ...(keepSeconds ? { "#t": SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE } : {}) },
+          ExpressionAttributeValues: {
+            ":status": status,
+            ":at": new Date(this.now()).toISOString(),
+            ":pending": "pending",
+            ...(keepSeconds ? { ":ttl": Math.floor(this.now() / 1000) + keepSeconds } : {}),
+          },
         })
         .promise();
     } catch (e) {

@@ -1,0 +1,172 @@
+import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox } from './signupAttributionOutbox';
+
+/**
+ * Reporting sign-ups to an outside measurement service (ENG-3386), without depending on which service it is.
+ *
+ * A new sign-up is written to the outbox first, sent at once, and marked sent only when the service accepted it. A deploy or an outage
+ * cannot lose it: the recovery job sends what is still pending. Registration never waits for any of it.
+ *
+ * The service is a SINK: a small adapter implementing SignupAttributionSink. This file and the outbox know nothing about any vendor
+ * (signupAttribution.boundary.test.ts fails if a vendor's name appears here); which sink is active is chosen in one place,
+ * signupAttributionService.ts. To change or remove the service, write or delete a sink there.
+ */
+
+export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string };
+
+/** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
+export interface SignupAttributionSink {
+  /** Short name, for logs. */
+  readonly name: string;
+  /** The oldest sign-up the service still takes. A record still pending after this is given up, not retried. */
+  readonly maxAgeMs: number;
+  /** True when the service is set up. Until then records wait in the outbox. */
+  ready(): Promise<boolean>;
+  /** The tracking code a sign-up carried, in the service's own format, from the request body or the cookies; undefined when there is none. */
+  carriedCode(input: { code?: unknown; cookies?: string }): Promise<string | undefined>;
+  /** Sends the records. Returns the account ids the service has accepted; anything not returned stays queued and is offered again. */
+  deliver(items: OutboxItem[]): Promise<string[]>;
+  /** Shutdown: lets sends still running finish (a few seconds at most). */
+  settle(): Promise<void>;
+}
+
+/** A lease on a pending record, long enough for one send; another server can take it after that. */
+const LEASE_MS = 5 * 60 * 1000;
+/** A record this young is still being delivered by the request that made it. */
+const SETTLE_MS = 2 * 60 * 1000;
+/** The outbox write must never hold a registration up for long. */
+const ENQUEUE_MAX_MS = 1500;
+/** One recovery pass, at most: shorter than the lease on a record. */
+const PASS_MAX_MS = 4 * 60 * 1000;
+/** Shutdown waits this long for records still being queued or sent. */
+const SETTLE_SHUTDOWN_MS = 3000;
+
+export interface SignupFlowDeps {
+  sink: SignupAttributionSink;
+  outbox?: SignupOutbox;
+  now?: () => number;
+  warn?: (line: string) => void;
+  /** Off switch, read at each call. The default reads SIGNUP_ATTRIBUTION_ENABLED, on unless set to false or 0. */
+  enabled?: () => boolean;
+}
+
+const switchedOn = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
+
+export function createSignupAttributionFlow(deps: SignupFlowDeps) {
+  const { sink } = deps;
+  let box: SignupOutbox | undefined = deps.outbox;
+  const outbox = (): SignupOutbox => (box ??= new SignupAttributionOutbox());
+  const now = deps.now ?? Date.now;
+  const warn = deps.warn ?? ((line: string) => console.warn(line));
+  const enabled = deps.enabled ?? switchedOn;
+  const said = new Set<string>();
+  // Said once per kind until that kind works again: a failure that repeats must not repeat in the log. The error's code, never an id.
+  const sayOnce = (kind: string, line: string, err?: unknown): void => {
+    if (said.has(kind)) return;
+    said.add(kind);
+    const code = err as { code?: unknown; name?: unknown } | undefined;
+    const why = typeof code?.code === 'string' ? code.code : typeof code?.name === 'string' ? code.name : '';
+    warn(`[signup-attribution:${sink.name}] ${line}${why ? ` (${why})` : ''}`);
+  };
+  const worked = (kind: string): void => { said.delete(kind); };
+  // What shutdown waits for: the queueing and the sending of records still in flight.
+  const inflight = new Set<Promise<unknown>>();
+  const track = <T>(work: Promise<T>): Promise<T> => { inflight.add(work); void work.finally(() => inflight.delete(work)).catch(() => undefined); return work; };
+
+  const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => {
+    let timer: NodeJS.Timeout;
+    return Promise.race([work, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); })]).finally(() => clearTimeout(timer));
+  };
+
+  async function deliver(items: OutboxItem[]): Promise<void> {
+    let accepted: string[] = [];
+    try {
+      accepted = await sink.deliver(items);
+      worked('deliver');
+    } catch (e) {
+      sayOnce('deliver', 'a sign-up record could not be sent yet; it stays queued and is retried (sign-up itself is unaffected)', e);
+      return;
+    }
+    if (!accepted.length) return;
+    try {
+      await outbox().markSent(accepted);
+      worked('mark');
+    } catch (e) {
+      // Delivered, but not written down: it is sent again at a later pass, and the service stores it once.
+      sayOnce('mark', 'a sign-up record was delivered but could not be marked sent; it will be sent again, harmlessly', e);
+    }
+  }
+
+  /** Called once for each new Zoma account. Resolves when the record is queued; sending carries on in the background. */
+  async function recordSignupAttribution(input: SignupInput): Promise<void> {
+    try {
+      if (!enabled() || input.zoma !== true || input.isNew !== true) return;
+      const code = await sink.carriedCode({ code: input.code, cookies: input.cookies });
+      const item: OutboxItem = { accountId: input.accountId, createdAt: new Date(now()).toISOString(), ...(code ? { code } : {}) };
+      // Queued before it is sent. Both steps are tracked, so that shutdown waits for them; the caller does not wait for either.
+      const queued = track((async () => {
+        try {
+          await withTimeout(outbox().enqueue(item), ENQUEUE_MAX_MS);
+          worked('enqueue');
+        } catch (e) {
+          // No outbox (table missing, slow, denied): still send, as before; only the survival of a deploy is lost for this one.
+          sayOnce('enqueue', 'the outbox is unavailable; sign-ups are sent without a queue behind them', e);
+        }
+      })());
+      track(queued.then(() => deliver([item]))).catch(() => undefined);
+      await queued;
+    } catch (e) {
+      // Fail open, but say so once: otherwise every sign-up goes unreported in silence.
+      sayOnce('load', 'sign-up attribution could not start; sign-ups are not being reported (sign-up itself is unaffected)', e);
+    }
+  }
+
+  let recovering = false;
+  /** One pass over the outbox: gives up on records too old for the service, takes a lease on the rest and delivers them. */
+  async function recoverSignupAttribution(): Promise<{ delivered: number; expired: number }> {
+    const result = { delivered: 0, expired: 0 };
+    if (!enabled() || recovering) return result;
+    recovering = true;
+    try {
+      // Shorter than the lease: a pass that hangs (a stuck disk or request) is let go, and the next pass can run.
+      await withTimeout(pass(result), PASS_MAX_MS);
+    } catch (e) {
+      sayOnce('recover', 'the outbox could not be read or sent; queued records are retried at the next pass', e);
+    } finally {
+      recovering = false;
+    }
+    return result;
+  }
+
+  async function pass(result: { delivered: number; expired: number }): Promise<void> {
+    if (!(await sink.ready())) return; // the service is not set up yet: the records wait
+    const claimed: OutboxItem[] = [];
+    for (const item of await outbox().due()) {
+      const age = now() - Date.parse(item.createdAt);
+      if (!Number.isFinite(age)) continue;
+      if (age > sink.maxAgeMs) {
+        await outbox().markExpired(item.accountId);
+        result.expired += 1;
+        continue;
+      }
+      if (age < SETTLE_MS) continue;
+      if (await outbox().claim(item.accountId, LEASE_MS)) claimed.push(item);
+    }
+    if (result.expired) warn(`[signup-attribution:${sink.name}] ${result.expired} sign-up record(s) could not be delivered in time and were given up`);
+    if (claimed.length) {
+      const accepted = await sink.deliver(claimed);
+      if (accepted.length) await outbox().markSent(accepted);
+      result.delivered = accepted.length;
+    }
+    worked('recover');
+  }
+
+  /** Shutdown: lets a record still being queued or sent finish (a few seconds at most). */
+  async function settleSignupAttribution(): Promise<void> {
+    try {
+      await withTimeout(Promise.allSettled([...inflight]), SETTLE_SHUTDOWN_MS).catch(() => undefined);
+      await sink.settle();
+    } catch { /* shutdown goes on */ }
+  }
+
+  return { recordSignupAttribution, recoverSignupAttribution, settleSignupAttribution };
+}

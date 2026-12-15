@@ -498,8 +498,8 @@ const runDrain = async (reason: string): Promise<void> => {
   //      tracing is off. Deploy-killed runs are exactly the traces we need.
   await (await import('./observability/tracing')).flushTelemetry();
 
-  // 6.6. A Zoma sign-up record still being sent (ENG-3386): a deploy throws this server's disk away.
-  await (await import('./services/csuiteSignup')).settleZomaSignupSends();
+  // 6.6. A sign-up attribution record still being queued or sent (ENG-3386).
+  await (await import('./services/signupAttributionService')).settleSignupAttribution();
 };
 
 // Graceful shutdown handler
@@ -896,20 +896,20 @@ createTestAccount().then(async () => {
         console.error('[LemlistPoll] Failed to initialize:', error);
       }
 
-      // ENG-3386: Zoma sign-up records still waiting for C-suite (a deploy or an outage kept them from going out). Every 10 minutes; a
-      // no-op until a connection key is set. The first pass waits 90 seconds so a restart is not busy with it.
+      // ENG-3386: sign-up attribution records still waiting for the measurement service (a deploy or an outage kept them from going out).
+      // Every 10 minutes; a no-op until the service is set up. The first pass waits 90 seconds so a restart is not busy with it.
       try {
-        const { recoverZomaSignups } = await import('./services/csuiteSignup');
+        const { recoverSignupAttribution } = await import('./services/signupAttributionService');
         setTimeout(() => {
           const pass = () => {
             if (!isCronEnabled()) return;
-            cronJobRegistry.track('ZomaSignupRecovery', recoverZomaSignups()).catch(e => console.error('[csuite] recovery pass error:', e));
+            cronJobRegistry.track('SignupAttributionRecovery', recoverSignupAttribution()).catch(e => console.error('[signup-attribution] recovery pass error:', e));
           };
           pass();
           setInterval(pass, 10 * 60 * 1000).unref();
         }, 90 * 1000).unref();
       } catch (error) {
-        console.error('[csuite] Failed to start the sign-up recovery:', error);
+        console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
