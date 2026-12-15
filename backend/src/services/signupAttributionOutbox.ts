@@ -6,8 +6,9 @@
  * once the service has accepted it, and a recovery job (signupAttribution.ts) sends what is still pending. Nothing here knows which
  * service it is: that is the job of a sink (signupAttribution.ts), and swapping the service means writing another sink.
  *
- * One item per account under one partition key: a few items a day, read with a Query, never a Scan. A pending item is kept three days;
- * a sent one an hour, so the read stays short. No secret is stored: only the account id, when it signed up, and the shape-checked
+ * One item per account under one partition key: a few items a day, read with a Query (which filters on status), never a Scan. A pending
+ * item is kept three days; a sent one is marked to expire an hour later (DynamoDB removes expired items lazily, so a sent item may stay a
+ * while longer; the filter ignores it). No secret is stored: only the account id, when it signed up, and the shape-checked
  * tracking code it arrived with.
  */
 
@@ -138,7 +139,7 @@ export class SignupAttributionOutbox implements SignupOutbox {
     }
   }
 
-  /** A sent item is kept an hour more, so the read stays short, then DynamoDB removes it. */
+  /** A sent item is marked to expire an hour on; the Query ignores it from the moment it is sent. */
   async markSent(accountIds: string[]): Promise<void> {
     for (const accountId of accountIds) await this.finish(accountId, "sent", "sentAt", KEEP_SENT_SECONDS);
   }

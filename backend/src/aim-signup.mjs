@@ -9,10 +9,13 @@ import { readFileSync } from 'node:fs';
 let state;
 let warned = false;
 function init() {
+  // The kit decides at start whether it can send, from the connection key. If the key was not there then and is now, start afresh.
+  if (state && state.keyed !== !!process.env.AIM_SECRET) state = undefined;
   if (!state) {
     const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
+    const keyed = !!process.env.AIM_SECRET;
     const aim = createAim({ config });
-    state = { aim, sender: senderFor(logDir(config)) };
+    state = { aim, sender: senderFor(logDir(config)), keyed };
   }
   return state;
 }
@@ -37,6 +40,7 @@ export function carriedCode({ code, cookies } = {}) {
 }
 
 let quietUntil = 0;
+let warnedMissing = false;
 const inflight = new Set();
 
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
@@ -71,10 +75,12 @@ export function deliverSignups(items) {
     if (logTrouble(aim) !== before) { state = undefined; return []; } // a write failed: start the kit afresh, so it forgets these accounts
     let last;
     let refusedNow = false;
+    let clockAhead = false;
     for (let pass = 0; pass < 2; pass++) {
       if (Date.now() < quietUntil) return [];
       last = await sender.send();
       if (last?.error === 'rows_refused') refusedNow = true; // the next send then reports it as a standing refusal
+      if (last?.clock || (last?.refused_rows || []).some((r) => r && r.ahead_minutes)) clockAhead = true;
       if (last?.error === 'busy') { // the platform asked us to wait: the rows stay for a later send
         quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; // capped: an hour at most
         return [];
@@ -83,10 +89,14 @@ export function deliverSignups(items) {
     // Only 'rows_check_unavailable' (the platform's count check could not run; the rows were sent) is a harmless skip: any other skip
     // ('sending', 'off', 'not_set', ...) means this send did not look at our rows.
     if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return [];
-    const refusedFinal = refusedNow || last.error === 'rows_refused';
-    if (refusedFinal) console.warn('[csuite] C-suite refused a sign-up record; it will never be stored, so it is not retried');
-    if (last.ok === true || refusedFinal || last.error === 'refused_before') return recorded;
-    return [];
+    // A refusal because this server's clock is ahead of the platform's is not for good: leave the record queued.
+    if (clockAhead) return [];
+    // Only these outcomes mean our rows were handled: stored, refused for good, an earlier refusal still standing, or sent with a
+    // count check that disagrees. Any other error (a timeout, a failed read) with nothing "left" is not an answer about our rows.
+    if (!(last.ok === true || last.error === 'rows_refused' || last.error === 'refused_before' || last.error === 'rows_missing')) return [];
+    if (refusedNow || last.error === 'rows_refused') console.warn('[csuite] C-suite refused a sign-up record; it will never be stored, so it is not retried');
+    if (last.error === 'rows_missing' && !warnedMissing) { warnedMissing = true; console.warn('[csuite] C-suite counts fewer rows than were sent; sign-up records are treated as delivered'); }
+    return recorded;
   })().catch((e) => { failOpen(e); return []; });
   inflight.add(run);
   run.finally(() => inflight.delete(run));

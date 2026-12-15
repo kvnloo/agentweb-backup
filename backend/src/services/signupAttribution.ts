@@ -74,36 +74,55 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
 
   const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => {
     let timer: NodeJS.Timeout;
-    return Promise.race([work, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); })]).finally(() => clearTimeout(timer));
+    const late = new Promise<T>((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('timed out'), { name: 'TimeoutError' })), ms); });
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
   };
 
-  async function deliver(items: OutboxItem[]): Promise<void> {
-    let accepted: string[] = [];
-    try {
-      accepted = await sink.deliver(items);
-      worked('deliver');
-    } catch (e) {
-      sayOnce('deliver', 'a sign-up record could not be sent yet; it stays queued and is retried (sign-up itself is unaffected)', e);
-      return;
-    }
+  /** Only ids that were offered count as accepted: a sink cannot mark a record it was not given. */
+  const offered = (items: OutboxItem[], accepted: string[]): string[] => {
+    const ids = new Set(items.map((i) => i.accountId));
+    return accepted.filter((id) => ids.has(id));
+  };
+
+  /** Writes down what the service accepted. A failure here leaves the record pending: it is sent again, which the service stores once. */
+  async function mark(accepted: string[]): Promise<void> {
     if (!accepted.length) return;
     try {
       await outbox().markSent(accepted);
       worked('mark');
     } catch (e) {
-      // Delivered, but not written down: it is sent again at a later pass, and the service stores it once.
       sayOnce('mark', 'a sign-up record was delivered but could not be marked sent; it will be sent again, harmlessly', e);
     }
+  }
+
+  async function deliver(items: OutboxItem[]): Promise<void> {
+    let accepted: string[];
+    try {
+      accepted = offered(items, await sink.deliver(items));
+      worked('deliver');
+    } catch (e) {
+      sayOnce('deliver', 'a sign-up record could not be sent yet; it stays queued and is retried (sign-up itself is unaffected)', e);
+      return;
+    }
+    await mark(accepted);
   }
 
   /** Called once for each new Zoma account. Resolves when the record is queued; sending carries on in the background. */
   async function recordSignupAttribution(input: SignupInput): Promise<void> {
     try {
       if (!enabled() || input.zoma !== true || input.isNew !== true) return;
-      const code = await sink.carriedCode({ code: input.code, cookies: input.cookies });
-      const item: OutboxItem = { accountId: input.accountId, createdAt: new Date(now()).toISOString(), ...(code ? { code } : {}) };
-      // Queued before it is sent. Both steps are tracked, so that shutdown waits for them; the caller does not wait for either.
+      const createdAt = new Date(now()).toISOString();
+      let item: OutboxItem = { accountId: input.accountId, createdAt };
+      // Everything from here is tracked, so that shutdown waits for it; the caller does not wait for the sending.
       const queued = track((async () => {
+        try {
+          const code = await sink.carriedCode({ code: input.code, cookies: input.cookies });
+          worked('load');
+          if (code) item = { ...item, code };
+        } catch (e) {
+          // The sink cannot start (not installed, would not load): the sign-up is still queued, without a code, for a later pass.
+          sayOnce('load', 'sign-up attribution could not start; sign-ups are queued but not sent yet (sign-up itself is unaffected)', e);
+        }
         try {
           await withTimeout(outbox().enqueue(item), ENQUEUE_MAX_MS);
           worked('enqueue');
@@ -115,8 +134,8 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
       track(queued.then(() => deliver([item]))).catch(() => undefined);
       await queued;
     } catch (e) {
-      // Fail open, but say so once: otherwise every sign-up goes unreported in silence.
-      sayOnce('load', 'sign-up attribution could not start; sign-ups are not being reported (sign-up itself is unaffected)', e);
+      // Fail open, but say so once: otherwise a sign-up goes unreported in silence.
+      sayOnce('record', 'a sign-up could not be reported (sign-up itself is unaffected)', e);
     }
   }
 
@@ -153,8 +172,8 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
     if (result.expired) warn(`[signup-attribution:${sink.name}] ${result.expired} sign-up record(s) could not be delivered in time and were given up`);
     if (claimed.length) {
-      const accepted = await sink.deliver(claimed);
-      if (accepted.length) await outbox().markSent(accepted);
+      const accepted = offered(claimed, await sink.deliver(claimed));
+      await mark(accepted);
       result.delivered = accepted.length;
     }
     worked('recover');
