@@ -419,7 +419,13 @@ describe('ENG-3231 zoma_prepare_upload readiness includes X Ads', () => {
     };
     const step = async (filename: string) => (await prepareZomaUpload('u1', { filename }, d)).next_step as string;
     expect(await step('a.png')).toContain('x_ads_write entity_type MEDIA, action UPLOAD, media_type IMAGE');
-    expect(await step('a.mp4')).toContain('media_type VIDEO, media_url = file_url (X Ads)');
+    expect(await step('a.mp4')).toContain('media_type VIDEO, media_url = file_url (X Ads; at most 512 MB for this file type)');
+    // A known size over X's limit is not sent to X (it would be refused after the user uploaded it); GIF has its own, larger limit.
+    const sized = async (filename: string, size_bytes: number) => (await prepareZomaUpload('u1', { filename, size_bytes }, d)).next_step as string;
+    expect(await sized('a.png', 6 * 1024 * 1024)).not.toContain('x_ads_write');
+    expect(await sized('a.png', 4 * 1024 * 1024)).toContain('x_ads_write');
+    expect(await sized('a.gif', 8 * 1024 * 1024)).toContain('x_ads_write');
+    expect(await sized('a.mp4', 600 * 1024 * 1024)).not.toContain('x_ads_write');
     expect(await step('a.webm')).not.toContain('x_ads_write');
     delete process.env.ZOMA_X_ADS_MEDIA_ENABLED;
     expect(await step('a.png')).not.toContain('x_ads_write');
@@ -857,5 +863,65 @@ describe('ENG-3231 review 2: the streaming download asks for the file uncompress
     } finally {
       get.mockRestore();
     }
+  });
+});
+
+describe('ENG-3231 review 3 (CodeRabbit on #4521)', () => {
+  const args = { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'] };
+
+  it('a 2xx whose body cannot be read is UNCONFIRMED, never "nothing was changed" (a retry would duplicate the post)', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/tweet') throw new XAdsApiError('X Ads API returned a response that is not JSON.', 200);
+      return real(o);
+    });
+    const r: any = await previewThenConfirm(args, deps(x).d);
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    expect(r.next_step).toMatch(/Do not send this create again/);
+  });
+
+  it('a definite 4xx on the post is still a refusal (no post exists)', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      if (o.path === '/accounts/acc1/tweet') throw new XAdsApiError('X Ads API 400: BAD', 400);
+      return real(o);
+    });
+    await expect(previewThenConfirm(args, deps(x).d)).rejects.toThrow(/X rejected the change, so nothing was changed/);
+  });
+
+  it('a website card the read-back does not show is UNCONFIRMED, not CONFIRMED', async () => {
+    const x = fakeX();
+    const real = x.request.getMockImplementation()!;
+    x.request.mockImplementation(async (o: any) => {
+      const r = await real(o);
+      if (o.path === '/accounts/acc1/tweets') for (const t of r.data) delete t.card_uri;
+      return r;
+    });
+    const r: any = await previewThenConfirm({ ...args, media_keys: ['13_200'], website_url: 'https://zoma.example/l', headline: 'H' }, deps(x).d);
+    expect(r.verification).toBe('UNCONFIRMED');
+    expect(r.success).toBe(false);
+  });
+
+  it('re-checking a media_key that failed processing is refused, not READY', async () => {
+    const x = fakeX();
+    x.library['3_113'] = { media_key: '3_113', media_type: 'IMAGE', media_status: 'TRANSCODE_FAILED' };
+    await expect(executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'IMAGE', media_key: '3_113' }, session, 'USD', deps(x).d))
+      .rejects.toThrow(/failed processing/);
+  });
+
+  it('the re-check instruction carries media_type and the name from the first call', async () => {
+    const { d } = deps(undefined, { uploadMedia: jest.fn(async () => ({ mediaId: '300', mediaKey: '13_300', state: 'in_progress' as const })) });
+    const first: any = await executeXAdsWrite('u1', { entity_type: 'MEDIA', action: 'UPLOAD', media_type: 'VIDEO', media_url: 'https://cdn.example/v.mp4', name: 'Launch' }, session, 'USD', d);
+    expect(first.next_step).toMatch(/media_type VIDEO, media_key "13_300", name "Launch" \(no media_url/);
+  });
+
+  it('a stalled X response is cut off at the request deadline and surfaces as no response (status 0)', async () => {
+    const fetchImpl = jest.fn((_u: string, init: any) => new Promise<any>((_res, rej) => {
+      init.signal.addEventListener('abort', () => rej(new Error('aborted')));
+    }));
+    await expect(xUploadMedia(Buffer.alloc(4), 'image/png', 'tweet_image', { credentials: session.credentials, fetchImpl, requestTimeoutMs: 20 }))
+      .rejects.toMatchObject({ status: 0, stage: 'init' });
   });
 });

@@ -9,6 +9,7 @@ import { xAdsMediaEnabledForUser, ZOMA_X_ADS_MEDIA_USERS } from '../mcp/zomaTool
 import { assertXAdsToolkitCall, getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { handleXAdsToolkitCall } from '../mcp/xAdsToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+import { defaultXAdsWriteDeps, executeXAdsWrite, validateXAdsWriteShape } from '../mcp/xAdsToolkitWrites';
 import { withUseWhen } from '../mcp/zomaUseWhen';
 import { toolkitManifest } from '../routes/metaToolkit';
 
@@ -147,5 +148,28 @@ describe('what each user is shown', () => {
   it('a signed-out tools/list (global flag only) never shows the per-user media tools', () => {
     process.env[ZOMA_X_ADS_MEDIA_USERS] = 'u-test';
     expect(xWrite(toolkitManifest(false)).description).not.toMatch(MEDIA_WORDS);
+  });
+
+  // The gateway check alone is not enough: the executor validates the shape again and used to fall back to the
+  // global flag, so a listed user passed the gateway and was then refused as "not enabled".
+  describe('the write executor itself', () => {
+    const session: any = { accountId: 'acc1', credentials: {} };
+    const reached = new Error('REACHED_READY_CHECK');
+    const deps: any = { ...defaultXAdsWriteDeps, assertReady: async () => { throw reached; } };
+
+    it('lets a listed user past validation while the global flag is off', async () => {
+      process.env[ZOMA_X_ADS_MEDIA_USERS] = 'u-test';
+      await expect(executeXAdsWrite('u-test', { ...MEDIA_ARGS }, session, 'USD', deps)).rejects.toBe(reached);
+    });
+
+    it('still refuses an unlisted user', async () => {
+      process.env[ZOMA_X_ADS_MEDIA_USERS] = 'u-test';
+      await expect(executeXAdsWrite('someone-else', { ...MEDIA_ARGS }, session, 'USD', deps)).rejects.toThrow(/not enabled/i);
+    });
+
+    it('validateXAdsWriteShape honours an explicit per-user value over the environment', () => {
+      expect(() => validateXAdsWriteShape({ ...MEDIA_ARGS }, 'USD', true)).not.toThrow();
+      expect(() => validateXAdsWriteShape({ ...MEDIA_ARGS }, 'USD', false)).toThrow(/not enabled/i);
+    });
   });
 });
