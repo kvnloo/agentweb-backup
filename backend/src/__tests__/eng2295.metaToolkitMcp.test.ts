@@ -85,11 +85,11 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       { name: 'meta_get_insights', title: 'Meta Get Insights', inputSchema: { type: 'object' }, annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
     ]);
     // The anonymous list follows the global measurement-reports flag only (no per-user lookup).
-    expect(mockManifest).toHaveBeenCalledWith(undefined, { measurementReports: false });
+    expect(mockManifest).toHaveBeenCalledWith(undefined, { measurementReports: false, xMedia: false });
     process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED = 'true';
     try {
       await rpc({ jsonrpc: '2.0', id: 25, method: 'tools/list' }).expect(200);
-      expect(mockManifest).toHaveBeenLastCalledWith(undefined, { measurementReports: true });
+      expect(mockManifest).toHaveBeenLastCalledWith(undefined, { measurementReports: true, xMedia: false });
     } finally {
       delete process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED;
     }
