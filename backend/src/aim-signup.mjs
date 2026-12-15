@@ -1,5 +1,6 @@
 import { createAim, senderFor } from './aim/index.mjs';
 import { logDir } from './aim/log.mjs';
+import { trailFrom } from './aim/trail.mjs';
 import { readFileSync } from 'node:fs';
 
 // What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/signupAttribution.ts, through the sink in services/signupAttributionCsuite.ts) keeps the record in its
@@ -77,6 +78,8 @@ export function deliverSignups(items) {
           ? { ok: true }
           : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}) });
         if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.add(it.accountId); }
+        // The kit does not take the mcp path (aim.config.json does not list it): the sign-up is still counted, as a web one, never lost.
+        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
       } else {
         r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
       }
@@ -121,18 +124,26 @@ export function deliverSignups(items) {
 }
 
 let lastToolListRead = 0;
-/** A tool list read is counted at most this often per server, so a crawler cannot fill the log; a connection test from the platform is always counted. */
+/** A tool list read is counted at most this often per server, so a crawler cannot fill the log. */
 const TOOL_LIST_EVERY_MS = 60 * 1000;
 
-/** A client read the MCP tool list. Records the read with the kit; the tool list itself is not changed by it (the code the kit returns is not shown). */
+/**
+ * A client read the MCP tool list. Records the read with the kit; the tool list itself is not changed by it (the code the kit returns
+ * is not shown). Only the two request headers the kit reads are handed over (never the bearer token or cookies). A connection test from
+ * the platform (a well-formed signed ticket in `aim-trail`, which the kit itself checks) is always counted and told to the platform.
+ * Nothing is recorded where there is no connection key: such a server sends nothing.
+ */
 export function toolListRead(headers) {
   try {
-    const { aim } = init();
-    const test = headers && typeof headers === 'object' && !!(headers['aim-trail'] || headers['Aim-Trail']);
+    const h = headers && typeof headers === 'object' ? headers : {};
+    const given = { 'user-agent': h['user-agent'], 'aim-trail': h['aim-trail'] ?? h['Aim-Trail'] };
+    const test = !!trailFrom(given);
     const t = Date.now();
     if (!test && t - lastToolListRead < TOOL_LIST_EVERY_MS) return;
+    const { aim, sender } = init();
+    if (!sender) return;
     lastToolListRead = t;
-    aim.servePage({ door: 'mcp', page: 'mcp:tools/list', headers });
+    aim.servePage({ door: 'mcp', page: 'mcp:tools/list', headers: given });
   } catch (e) { failOpen(e); }
 }
 

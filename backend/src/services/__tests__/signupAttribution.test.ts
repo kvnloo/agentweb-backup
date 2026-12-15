@@ -401,6 +401,22 @@ describe("sign-up attribution recovery", () => {
   });
 });
 
+describe("the on/off switch", () => {
+  it("is on when SIGNUP_ATTRIBUTION_ENABLED is not set, and off for false, 0 or off", async () => {
+    const before = process.env.SIGNUP_ATTRIBUTION_ENABLED;
+    try {
+      for (const [value, calls] of [[undefined, 1], ["false", 0], ["0", 0], ["off", 0], ["true", 1]] as const) {
+        if (value === undefined) delete process.env.SIGNUP_ATTRIBUTION_ENABLED; else process.env.SIGNUP_ATTRIBUTION_ENABLED = value;
+        const sink = { name: "t", maxAgeMs: 1, ready: async () => true, carriedCode: async () => undefined, deliver: async () => [], settle: async () => undefined, toolListRead: jest.fn(async () => undefined) } as SignupAttributionSink;
+        await createSignupAttributionFlow({ sink, outbox: memoryOutbox(() => 0) }).recordToolListRead();
+        expect((sink.toolListRead as jest.Mock).mock.calls.length).toBe(calls);
+      }
+    } finally {
+      if (before === undefined) delete process.env.SIGNUP_ATTRIBUTION_ENABLED; else process.env.SIGNUP_ATTRIBUTION_ENABLED = before;
+    }
+  });
+});
+
 describe("sign-up path and tool list reads", () => {
   it("carries how the person signed up from the sign-up, through the outbox, to the sink", async () => {
     const { flow, outbox, delivered } = setup();
