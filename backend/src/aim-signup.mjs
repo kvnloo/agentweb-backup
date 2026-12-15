@@ -41,6 +41,7 @@ export function carriedCode({ code, cookies } = {}) {
 
 let quietUntil = 0;
 let warnedMissing = false;
+let warnedClock = false;
 const inflight = new Set();
 
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
@@ -91,7 +92,11 @@ export function deliverSignups(items) {
     if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return [];
     // A refusal because this server's clock is ahead of the platform's is not for good: leave the record queued.
     // The kit has already counted the row as refused and will not write it again, so it is started afresh: the next offer writes it again.
-    if (clockAhead) { state = undefined; return []; }
+    if (clockAhead) {
+      if (!warnedClock) { warnedClock = true; console.warn("[csuite] a sign-up record was refused because this server's clock is ahead of the platform's; it is offered again"); }
+      state = undefined;
+      return [];
+    }
     // Only these outcomes mean our rows were handled: stored, refused for good, an earlier refusal still standing, or sent with a
     // count check that disagrees. Any other error (a timeout, a failed read) with nothing "left" is not an answer about our rows.
     if (!(last.ok === true || last.error === 'rows_refused' || last.error === 'refused_before' || last.error === 'rows_missing')) return [];
