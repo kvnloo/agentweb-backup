@@ -23,10 +23,22 @@ const load = new Function('url', 'return import(url)') as (url: string) => Promi
 /** The kit refuses a sign-up older than 24 hours; a record is given up an hour before that. */
 const CSUITE_MAX_AGE_MS = 23 * 3600 * 1000;
 
-export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = (() => {
-  let runtime: Promise<CsuiteRuntime> | undefined;
-  return () => (runtime ??= load(pathToFileURL(path.join(__dirname, '../aim-signup.mjs')).href));
-})()): SignupAttributionSink {
+/** Runs `start` once and keeps the result. A start that failed is not remembered: the next call tries again, so a transient error does not last until a restart. */
+export function startOnceUnlessItFails<T>(start: () => Promise<T>): () => Promise<T> {
+  let started: Promise<T> | undefined;
+  return () => {
+    if (!started) {
+      const mine = start();
+      started = mine;
+      mine.catch(() => { if (started === mine) started = undefined; });
+    }
+    return started;
+  };
+}
+
+const loadOnce = startOnceUnlessItFails(() => load(pathToFileURL(path.join(__dirname, '../aim-signup.mjs')).href));
+
+export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce): SignupAttributionSink {
   let loaded = false;
   const runtime = async (): Promise<CsuiteRuntime> => { const r = await loadRuntime(); loaded = true; return r; };
   return {
