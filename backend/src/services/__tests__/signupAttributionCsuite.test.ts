@@ -1,4 +1,4 @@
-import { createCsuiteSink, type CsuiteRuntime } from "../signupAttributionCsuite";
+import { createCsuiteSink, startOnceUnlessItFails, type CsuiteRuntime } from "../signupAttributionCsuite";
 
 const runtime = (over: Partial<CsuiteRuntime> = {}): CsuiteRuntime => ({
   carriedCode: jest.fn(() => "code-1"),
@@ -36,5 +36,19 @@ describe("the C-suite sink", () => {
   it("a kit that will not load is an error for the flow to catch, not something swallowed here", async () => {
     const sink = createCsuiteSink(async () => { throw new Error("cannot import"); });
     await expect(sink.ready()).rejects.toThrow("cannot import");
+  });
+});
+
+describe("starting the kit wrapper", () => {
+  it("is done once when it works, and tried again when it failed", async () => {
+    const start = jest.fn()
+      .mockRejectedValueOnce(new Error("transient"))
+      .mockResolvedValue("ready");
+    const get = startOnceUnlessItFails(start);
+    await expect(get()).rejects.toThrow("transient");
+    await Promise.resolve(); // the failed start is forgotten
+    expect(await get()).toBe("ready");
+    expect(await get()).toBe("ready");
+    expect(start).toHaveBeenCalledTimes(2);
   });
 });

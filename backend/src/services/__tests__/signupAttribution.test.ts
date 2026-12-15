@@ -194,6 +194,76 @@ describe("sign-up attribution switches and limits", () => {
   });
 });
 
+describe("sign-up attribution when the sink or the services around it misbehave", () => {
+  it("queues a sign-up even when the sink cannot start, says so once, and queues the next one the same way", async () => {
+    const { flow, outbox, sink, warn } = setup({ accept: () => [] }); // a sink that cannot start accepts nothing
+    (sink.carriedCode as jest.Mock).mockRejectedValue(Object.assign(new Error("cannot import"), { code: "ERR_MODULE_NOT_FOUND" }));
+    await flow.recordSignupAttribution(NEW);
+    await flow.recordSignupAttribution({ ...NEW, accountId: "acc2" });
+    expect(outbox.items.get("acc1")).toMatchObject({ status: "pending", createdAt: iso(T0) });
+    expect(outbox.items.get("acc1")).not.toHaveProperty("code");
+    expect(outbox.items.has("acc2")).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("ERR_MODULE_NOT_FOUND");
+    // the sink works again: the next sign-up carries its code, and a later failure is said again
+    (sink.carriedCode as jest.Mock).mockImplementation(async ({ code }) => code);
+    await flow.recordSignupAttribution({ ...NEW, accountId: "acc3" });
+    expect(outbox.items.get("acc3")).toMatchObject({ code: "code.llms.abc" });
+    (sink.carriedCode as jest.Mock).mockRejectedValue(new Error("again"));
+    await flow.recordSignupAttribution({ ...NEW, accountId: "acc4" });
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("shutdown waits for a record that is still waiting for its code to be read", async () => {
+    jest.useFakeTimers();
+    const { flow, outbox, sink } = setup();
+    let release!: () => void;
+    (sink.carriedCode as jest.Mock).mockImplementation(() => new Promise((resolve) => { release = () => resolve("code.llms.abc"); }));
+    const recording = flow.recordSignupAttribution(NEW);
+    await jest.advanceTimersByTimeAsync(10);
+    let settled = false;
+    const waiting = flow.settleSignupAttribution().then(() => { settled = true; });
+    await jest.advanceTimersByTimeAsync(500);
+    expect(settled).toBe(false);
+    release();
+    await jest.advanceTimersByTimeAsync(10);
+    await Promise.all([recording, waiting]);
+    expect(outbox.items.get("acc1")?.status).toBe("sent");
+  });
+
+  it("marks only the records it offered, whatever else a sink says it accepted", async () => {
+    const { flow, outbox } = setup({ accept: (items) => [...items.map((i) => i.accountId), "never-offered"] });
+    outbox.items.set("never-offered", { accountId: "never-offered", createdAt: iso(T0), status: "pending" });
+    await flow.recordSignupAttribution(NEW);
+    await settle();
+    expect(outbox.items.get("acc1")?.status).toBe("sent");
+    expect(outbox.items.get("never-offered")?.status).toBe("pending");
+  });
+
+  it("tells a timeout from a denial in the log", async () => {
+    jest.useFakeTimers();
+    const { flow, outbox, warn } = setup();
+    outbox.enqueue = () => new Promise(() => undefined);
+    const recording = flow.recordSignupAttribution(NEW);
+    await jest.advanceTimersByTimeAsync(1600);
+    await recording;
+    expect(warn.mock.calls[0][0]).toContain("TimeoutError");
+  });
+
+  it("a record delivered in a recovery pass but not marked sent is reported as that, not as an unreadable outbox", async () => {
+    const { flow, outbox, warn, advance } = setup({ accept: (items) => (warnOnce ? [] : items.map((i) => i.accountId)) });
+    let warnOnce = true;
+    await flow.recordSignupAttribution(NEW);
+    await settle();
+    warnOnce = false;
+    outbox.markSent = async () => { throw new Error("denied"); };
+    advance(10 * 60 * 1000);
+    expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 1, expired: 0 });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("could not be marked sent"));
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("could not be read or sent"));
+  });
+});
+
 describe("sign-up attribution recovery", () => {
   it("sends what a deploy or an outage left behind, with its code, and marks it sent", async () => {
     const { flow, outbox, delivered, advance } = setup({ accept: () => [] });
