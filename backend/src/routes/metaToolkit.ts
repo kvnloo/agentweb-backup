@@ -332,13 +332,14 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
         // A list that was served counts as a read (never one refused with 401); counting is fire-and-forget and cannot change the answer.
         if (!req.headers.authorization) {
-          void recordToolListRead(req.headers);
           // Global flag only: per-user rollouts (measurement reports) need a signed-in caller.
-          return rpcResult(res, id, { tools: toolkitManifest(measurementReportsEnabled()) });
+          const tools = toolkitManifest(measurementReportsEnabled());
+          recordToolListRead(req.headers).catch(() => undefined);
+          return rpcResult(res, id, { tools });
         }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
         const tools = await toolsFor(caller);
-        void recordToolListRead(req.headers);
+        recordToolListRead(req.headers).catch(() => undefined);
         return rpcResult(res, id, { tools });
       }
       case 'tools/call': {

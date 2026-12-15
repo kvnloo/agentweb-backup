@@ -94,6 +94,14 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(mockToolListRead.mock.calls[0][0]).toEqual(expect.objectContaining({ 'content-type': expect.any(String) }));
   });
 
+  it('a read counter that fails or never answers cannot change the tool list', async () => {
+    mockToolListRead.mockRejectedValueOnce(new Error('counter down'));
+    await rpc({ jsonrpc: '2.0', id: 45, method: 'tools/list' }).expect(200);
+    mockToolListRead.mockReturnValueOnce(new Promise(() => undefined));
+    const res = await rpc({ jsonrpc: '2.0', id: 46, method: 'tools/list' }).expect(200);
+    expect(res.body.result.tools.length).toBeGreaterThan(0);
+  });
+
   it('tools/list with no Authorization header returns the public manifest without authenticating', async () => {
     const res = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }).expect(200);
     expect(mockAuthenticate).not.toHaveBeenCalled();
