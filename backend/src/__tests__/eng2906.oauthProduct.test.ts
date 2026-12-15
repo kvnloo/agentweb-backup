@@ -572,6 +572,35 @@ describe('Zoma authorization server', () => {
     expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
   });
 
+  describe('Zoma ChatGPT app on the shared endpoint', () => {
+    const ZOMA_CHATGPT = 'https://chatgpt.com/connector/oauth/AymfhyoHiI15';
+    const chatgptClient = (uri: string) =>
+      mockSvc.getClient.mockResolvedValue({ clientId: 'c1', clientName: 'ChatGPT', redirectUris: [uri], tokenEndpointAuthMethod: 'none' });
+
+    it('treats the Zoma ChatGPT app redirect with no resource as Zoma', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(true);
+      expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    });
+
+    it('an explicit resource from the Zoma ChatGPT app still wins', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT, resource: `${BASE}/mcp` });
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    });
+
+    it('another ChatGPT app redirect with no resource is not read as Zoma', async () => {
+      const other = 'https://chatgpt.com/connector/oauth/someOtherApp';
+      chatgptClient(other);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: other });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+      expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+    });
+  });
+
   it('an explicit resource still wins at the Zoma endpoint', async () => {
     const res = await authorizeAt('/oauth/zoma/authorize', { resource: `${BASE}/mcp` });
     expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
