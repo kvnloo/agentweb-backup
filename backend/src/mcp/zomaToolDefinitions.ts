@@ -44,6 +44,11 @@ export function xAdsMediaEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  * so the feature can be tried on one account in production before it is switched on for everyone.
  * An empty or unset list changes nothing.
  */
+/** X's upload limits (one definition: the upload writer enforces them and zoma_prepare_upload only offers X within them). */
+export const X_MEDIA_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const X_MEDIA_MAX_GIF_BYTES = 15 * 1024 * 1024;
+export const X_MEDIA_MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+
 export const ZOMA_X_ADS_MEDIA_USERS = 'ZOMA_X_ADS_MEDIA_USER_IDS';
 
 /** True when the media tools are on for everyone, or this user id is on the list. */
@@ -192,7 +197,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xM
     {
       name: 'zoma_prepare_upload',
       description:
-        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}${xAdsToolkitEnabled() && xMedia ? ', or as media_url to x_ads_write entity_type MEDIA, action UPLOAD (X Ads; not .webm)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
+        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}${xAdsToolkitEnabled() && xMedia ? ', or as media_url to x_ads_write entity_type MEDIA, action UPLOAD (X Ads; not .webm; images up to 5 MB, GIF up to 15 MB, video up to 512 MB)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
       inputSchema: {
         type: 'object',
         properties: {

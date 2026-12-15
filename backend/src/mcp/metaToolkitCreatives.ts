@@ -44,7 +44,7 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
@@ -369,6 +369,7 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
   if (size !== undefined && (!Number.isFinite(size) || size <= 0 || size > max)) {
     throw new MetaToolkitRefusal(`size_bytes must be between 1 and ${max} for a ${kind}.`);
   }
+  const xLimit = kind === 'video' ? X_MEDIA_MAX_VIDEO_BYTES : ext === 'gif' ? X_MEDIA_MAX_GIF_BYTES : X_MEDIA_MAX_IMAGE_BYTES;
   try {
     await (deps.assertUploadReady ?? deps.assertReady)(userId);
   } catch (error) {
@@ -395,8 +396,9 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
       // X Ads video accepts MP4/MOV only, so a WebM file is not offered to X.
-      (xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId) && ext !== 'webm'
-        ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads)` : '') +
+      // ...and only within X's own size limit when the size is known (a larger file would be refused after the user uploaded it).
+      (xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId) && ext !== 'webm' && (size === undefined || size <= xLimit)
+        ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads; at most ${xLimit / 1048576} MB for this file type)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }

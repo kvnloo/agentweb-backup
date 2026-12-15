@@ -23,11 +23,13 @@ export const X_MEDIA_UPLOAD_BASE = 'https://api.x.com/2/media/upload';
 export const X_MEDIA_SEGMENT_BYTES = 4 * 1024 * 1024;
 /** Longest a single upload call waits for X to finish processing a video. */
 export const X_MEDIA_MAX_WAIT_MS = 120_000;
+/** One X request (headers and body) may take this long; a stalled one must not hold an upload slot indefinitely. */
+export const X_MEDIA_REQUEST_TIMEOUT_MS = 60_000;
 
 export type XMediaCategory = 'tweet_image' | 'tweet_gif' | 'amplify_video';
 export type XMediaState = 'pending' | 'in_progress' | 'succeeded' | 'failed';
 
-export type XMediaFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string | FormData }) => Promise<{
+export type XMediaFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string | FormData; signal?: AbortSignal }) => Promise<{
   status: number;
   text: () => Promise<string>;
 }>;
@@ -41,6 +43,8 @@ export interface XMediaUploadOptions {
   now?: () => number;
   maxWaitMs?: number;
   segmentBytes?: number;
+  /** Per-request deadline (default X_MEDIA_REQUEST_TIMEOUT_MS). */
+  requestTimeoutMs?: number;
   /** X user ids added as owners at INIT (the promotable user the ad will post as). */
   additionalOwners?: string[];
 }
@@ -108,7 +112,7 @@ export interface XMediaUploadResult {
   error?: string;
 }
 
-async function call(opts: XMediaUploadOptions, method: 'GET' | 'POST', url: string, body?: { json?: unknown; form?: FormData }): Promise<any> {
+async function call(opts: XMediaUploadOptions, method: 'GET' | 'POST', url: string, body?: { json?: unknown; form?: FormData }, timeoutMs: number = opts.requestTimeoutMs ?? X_MEDIA_REQUEST_TIMEOUT_MS): Promise<any> {
   const headers: Record<string, string> = { Authorization: buildOAuth1Header({ method, url, credentials: opts.credentials }) };
   let payload: string | FormData | undefined;
   if (body?.json !== undefined) {
@@ -117,13 +121,20 @@ async function call(opts: XMediaUploadOptions, method: 'GET' | 'POST', url: stri
   } else if (body?.form) {
     payload = body.form; // fetch sets the multipart boundary itself
   }
+  // One signal covers the request and reading the body, so a stalled response cannot hang the caller.
+  const signal = AbortSignal.timeout(Math.max(1, timeoutMs));
   let res;
   try {
-    res = await (opts.fetchImpl ?? defaultFetch)(url, { method, headers, ...(payload !== undefined ? { body: payload } : {}) });
+    res = await (opts.fetchImpl ?? defaultFetch)(url, { method, headers, signal, ...(payload !== undefined ? { body: payload } : {}) });
   } catch (error) {
     throw new XAdsApiError(`X media upload: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (error) {
+    throw new XAdsApiError(`X media upload: the response was cut off (${error instanceof Error ? error.message : String(error)})`, 0);
+  }
   if (res.status < 200 || res.status >= 300) {
     let detail = text.slice(0, 200);
     try {
@@ -155,7 +166,9 @@ export async function pollXMediaStatus(mediaId: string, opts: XMediaUploadOption
     const ms = Math.min(Math.max(Number(wait) || 1, 1), 10) * 1000;
     if (now() + ms > deadline) return { state: 'in_progress' };
     await sleep(ms);
-    const body = await call(opts, 'GET', `${X_MEDIA_UPLOAD_BASE}?command=STATUS&media_id=${encodeURIComponent(mediaId)}`);
+    // A STATUS request may not outlive the polling budget either.
+    const body = await call(opts, 'GET', `${X_MEDIA_UPLOAD_BASE}?command=STATUS&media_id=${encodeURIComponent(mediaId)}`, undefined,
+      Math.min(opts.requestTimeoutMs ?? X_MEDIA_REQUEST_TIMEOUT_MS, Math.max(1, deadline - now())));
     const state = stateOf(body);
     if (!state || state === 'succeeded') return { state: 'succeeded' };
     if (state === 'failed') {

@@ -51,6 +51,7 @@ import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../servic
 import { xAdsListAll, xAdsRequest, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
+import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
 import {
   xUploadMedia, pollXMediaStatus, XMediaUploadError, type XMediaCategory, type XMediaSource, type XMediaUploadOptions, type XMediaUploadResult,
@@ -93,9 +94,7 @@ export interface XMediaStream {
  * X's limits for a promoted image (GIF: 15 MB). Videos are streamed, not buffered; the 512 MB cap
  * (below X's 1 GB) bounds how long one upload holds one of the X_MEDIA_MAX_CONCURRENT_UPLOADS slots.
  */
-export const X_MEDIA_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-export const X_MEDIA_MAX_GIF_BYTES = 15 * 1024 * 1024;
-export const X_MEDIA_MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+export { X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_VIDEO_BYTES };
 /** Uploads streaming through this process at once; more are refused (nothing sent) until one ends. */
 export const X_MEDIA_MAX_CONCURRENT_UPLOADS = 2;
 /** X website card image: JPG, PNG or BMP, at most 3 MB, at least 800 px wide. */
@@ -264,8 +263,9 @@ const httpsUrl = (v: unknown, field: string): string => {
 };
 const chars = (s: string) => [...s].length;
 
-export function validateXAdsWriteShape(args: any, currency: string): ValidatedXWrite {
-  assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args);
+/** media: the media tools are open to this caller (global flag or the per-user list); callers with a user id pass xAdsMediaEnabledForUser. */
+export function validateXAdsWriteShape(args: any, currency: string, media: boolean = xAdsMediaEnabled()): ValidatedXWrite {
+  assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args, media);
   const op = `${args.entity_type} ${args.action}`;
   const fields: Record<string, string | number> = {};
   const money = (v: unknown, field: string) => {
@@ -458,7 +458,7 @@ export async function executeXAdsWrite(
   deps: XAdsWriteDeps = defaultXAdsWriteDeps,
 ) {
   const { confirm, preview_token: previewToken, account_id: _ignored, ...args } = rawArgs ?? {};
-  const v = validateXAdsWriteShape(args, currency);
+  const v = validateXAdsWriteShape(args, currency, xAdsMediaEnabledForUser(userId));
   const acct = encodeURIComponent(session.accountId);
   const call = <T = any>(opts: Omit<XAdsRequestOptions, 'credentials' | 'fetchImpl'>) =>
     deps.request<T>({ ...opts, credentials: session.credentials, fetchImpl: session.fetchImpl });
@@ -724,7 +724,11 @@ export async function executeXAdsWrite(
         + `(${(error as Error).message}), so the post was not sent and no post was created. Nothing can show or spend `
         + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`);
     }
-    if (outcomeUnknown(error)) {
+    // Once the post request was sent, only a definite 4xx proves no post exists: a 2xx whose body could not be read
+    // (not JSON, cut off) or any other failure leaves it possibly created, and a retry would duplicate it.
+    const postMayExist = v.op === 'AD_POST CREATE' && postAttempted
+      && !(error instanceof XAdsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
+    if (outcomeUnknown(error) || postMayExist) {
       return {
         success: false,
         verification: 'UNCONFIRMED' as WriteVerification,
@@ -777,8 +781,11 @@ export async function executeXAdsWrite(
         }))?.data;
         const row = (Array.isArray(rows) ? rows : []).find((r: any) => String(r?.id_str ?? r?.id) === createdId);
         const textOk = row && postText(row.full_text ?? row.text) === postText(v.fields.text);
-        const cardOk = !cardUri || !row || row.card_uri === undefined || row.card_uri === cardUri;
-        verification = row && textOk && cardOk ? 'CONFIRMED' : 'MISMATCH';
+        // A website card must show on the post: a row without card_uri is unconfirmed, not a match.
+        const cardMissing = !!cardUri && !!row && (row.card_uri === undefined || row.card_uri === null);
+        const cardOk = !cardUri || !row || cardMissing || row.card_uri === cardUri;
+        verification = row && textOk && cardOk && !cardMissing ? 'CONFIRMED' : cardMissing && textOk ? 'UNCONFIRMED' : 'MISMATCH';
+        if (cardMissing) result.note = 'X did not show the website card on the post, so the post could not be fully confirmed. Re-read it with x_ads_read before promoting it.';
         if (row && !textOk) result.mismatched_fields = ['text'];
         if (row && !cardOk) result.mismatched_fields = [...((result.mismatched_fields as string[]) ?? []), 'card_uri'];
       }
@@ -918,7 +925,8 @@ async function uploadXMedia(
 ) {
   const op = 'MEDIA UPLOAD';
   const noun = media.type === 'VIDEO' ? 'video' : 'image';
-  const recheck = (key: string) => `x_ads_write entity_type MEDIA, action UPLOAD, media_type ${media.type}, media_key "${key}" (only media_key: do not send the file again)`;
+  const nameArg = media.name ? `, name ${JSON.stringify(media.name)}` : '';
+  const recheck = (key: string) => `x_ads_write entity_type MEDIA, action UPLOAD, media_type ${media.type}, media_key "${key}"${nameArg} (no media_url: do not send the file again)`;
   /** X failed after the file reached it: hand back the key and how to finish, not a bare error. */
   const resumable = (key: string, what: string, where = 'it is not in the media library yet') => ({
     success: false,
@@ -946,6 +954,9 @@ async function uploadXMedia(
     if ('resume' in lookup) return lookup.resume;
     const existing = lookup.row;
     if (existing) {
+      if (/FAIL/i.test(String(existing.media_status ?? ''))) {
+        throw new MetaToolkitRefusal(`media_key ${mediaKey} failed processing on X (${existing.media_status}); upload the file again with media_url. Nothing was changed.`);
+      }
       // Nothing changes on X, so this is not a write (no verification, not metered as one).
       return {
         success: true,

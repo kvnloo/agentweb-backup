@@ -137,7 +137,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
           ? 'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name? up to 100 characters, ' +
             'as_user_id? = the promotable X user who will post it, default the account\'s full promotable user) uploads it to X and adds it to the ' +
             'account media library, returning media_key; it cannot spend, so it runs without a preview but is read back (a video still processing returns status PROCESSING: ' +
-            'call again with media_key only to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, as_user_id?, website_url? + headline? for a website card with one media: ' +
+            'call again with media_type and media_key, without media_url, to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, as_user_id?, website_url? + headline? for a website card with one media: ' +
             'a card image must be JPG, PNG or BMP, at most 3 MB and at least 800 px wide) ' +
             'creates a promoted-only (nullcast) post via the usual preview and approval, and returns post_id for PROMOTED_TWEET CREATE. '
           : '') +
@@ -167,9 +167,9 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
           line_item_id: { type: 'string', description: 'X line item ID: the line item to UPDATE, PAUSE or ACTIVATE, or the parent line item for PROMOTED_TWEET CREATE.' },
           funding_instrument_id: { type: 'string', description: 'CAMPAIGN CREATE: an ACTIVE one from LIST_FUNDING_INSTRUMENTS (none → add a payment method at ads.x.com Billing).' },
           name: { type: 'string', description: `Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.${media ? ' MEDIA UPLOAD: optional media library name, 1 to 100 characters.' : ''}` },
-          media_type: { type: 'string', enum: [...X_ADS_MEDIA_TYPES], description: 'MEDIA UPLOAD: IMAGE (jpg, png, gif, webp, up to 5 MB) or VIDEO (mp4 or mov, up to 512 MB).' },
+          media_type: { type: 'string', enum: [...X_ADS_MEDIA_TYPES], description: 'MEDIA UPLOAD: IMAGE (jpg, png or webp up to 5 MB; gif up to 15 MB) or VIDEO (mp4 or mov, up to 512 MB).' },
           media_url: { type: 'string', description: 'MEDIA UPLOAD: public https URL of the image or video file, or the file_url from zoma_prepare_upload for a file on the user\'s computer.' },
-          media_key: { type: 'string', description: 'MEDIA UPLOAD: instead of media_url, the media_key of an upload that was still PROCESSING, to re-check it.' },
+          media_key: { type: 'string', description: 'MEDIA UPLOAD: instead of media_url, the media_key of an upload that was still PROCESSING, to re-check it (send media_type with it).' },
           as_user_id: { type: 'string', description: 'MEDIA UPLOAD / AD_POST CREATE: optional numeric id of a FULL promotable user of this X Ads account to own the media / post as. Default: the account\'s full promotable user.' },
           text: { type: 'string', description: 'AD_POST CREATE: the post text, 1 to 280 characters.' },
           media_keys: { type: 'array', items: { type: 'string' }, description: 'AD_POST CREATE: media_key values from MEDIA UPLOAD: 1-4 images, or 1 video (exactly 1 with a website card).' },
