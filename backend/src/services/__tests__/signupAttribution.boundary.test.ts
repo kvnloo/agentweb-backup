@@ -17,6 +17,7 @@ const NEUTRAL = [
   'services/signupAttributionOutbox.ts',
   'services/zomaSignupIntent.ts',
   'controllers/auth.ts',
+  'routes/metaToolkit.ts',
   'routes/auth.ts',
   'mcp/oauth/oauthRoutes.ts',
   'server.ts',
@@ -72,7 +73,7 @@ describe('sign-up attribution stays vendor-neutral', () => {
   });
 
   it('the rest of the backend asks for attribution through the service file, never the sink or the kit', () => {
-    const callers = ['controllers/auth.ts', 'server.ts'].map(read).join('\n');
+    const callers = ['controllers/auth.ts', 'server.ts', 'routes/metaToolkit.ts'].map(read).join('\n');
     expect(callers).toContain('signupAttributionService');
     expect(callers).not.toMatch(/signupAttributionCsuite|aim-signup|csuiteSink/);
   });

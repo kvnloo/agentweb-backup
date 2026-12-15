@@ -14,6 +14,7 @@ export interface CsuiteRuntime {
   carriedCode(input: { code?: unknown; cookies?: string }): string | undefined;
   deliverSignups(items: OutboxItem[]): Promise<string[]>;
   deliveryReady(): boolean;
+  toolListRead(headers?: Record<string, unknown>): void;
   signupSendsSettled(): Promise<unknown>;
 }
 
@@ -51,6 +52,7 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
     carriedCode: async (input) => (await runtime()).carriedCode(input),
     deliver: async (items) => (await runtime()).deliverSignups(items),
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
+    toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
   };
 }
 
