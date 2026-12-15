@@ -142,7 +142,7 @@ export function toolListRead(headers) {
     if (!test && t - lastToolListRead < TOOL_LIST_EVERY_MS) return;
     const { aim, sender } = init();
     if (!sender) return;
-    lastToolListRead = t;
+    if (!test) lastToolListRead = t; // a ticket that skips the limit does not also start it, so a forged one cannot keep real reads out
     aim.servePage({ door: 'mcp', page: 'mcp:tools/list', headers: given });
   } catch (e) { failOpen(e); }
 }
