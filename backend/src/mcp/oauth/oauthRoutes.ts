@@ -167,15 +167,8 @@ export function setupMcpOAuth(app: express.Express) {
   };
 
   app.get('/.well-known/oauth-authorization-server', authorizationServerMetadata(false));
-  // RFC 8414 section 3.1 inserts the well-known segment before the issuer's path; some clients
-  // instead append it to the issuer, so both spellings are served.
-  app.get(
-    [
-      `/.well-known/oauth-authorization-server${ZOMA_AUTHORIZATION_SERVER_PATH}`,
-      `${ZOMA_AUTHORIZATION_SERVER_PATH}/.well-known/oauth-authorization-server`,
-    ],
-    authorizationServerMetadata(true),
-  );
+  // RFC 8414 section 3.1: the well-known segment goes before the issuer's path.
+  app.get(`/.well-known/oauth-authorization-server${ZOMA_AUTHORIZATION_SERVER_PATH}`, authorizationServerMetadata(true));
 
   // RFC 9728: one metadata document per protected resource; `resource` must equal the URL
   // the client connected to or MCP clients refuse to start the OAuth flow.
@@ -297,10 +290,13 @@ export function setupMcpOAuth(app: express.Express) {
     const actualRedirectUri = redirect_uri || client.redirectUris[0];
     // ENG-2906: the portal consent page posts back only the standard fields, so remember the
     // product/ref keyed by client + PKCE challenge for the decision. Invalid ref is dropped.
-    // Zoma's own authorization endpoint stands for Zoma's MCP resource when the client sends none.
+    // Zoma's own authorization endpoint stands for Zoma's MCP resource only when the client sends
+    // no resource at all; a resource the client did send (even a repeated one) is its own choice.
     const resource = typeof req.query.resource === 'string'
       ? req.query.resource
-      : res.locals?.zomaAuthorizationEndpoint === true ? `${getBackendUrl()}${META_TOOLKIT_MCP_RESOURCE_PATH}` : undefined;
+      : req.query.resource === undefined && res.locals?.zomaAuthorizationEndpoint === true
+        ? `${getBackendUrl()}${META_TOOLKIT_MCP_RESOURCE_PATH}`
+        : undefined;
     const attribution = authorizationAttribution(client_id, resource);
     const ref = validateRef(req.query.ref) ?? readRef(resource);
     if (attribution.product !== 'unknown' || ref) {
