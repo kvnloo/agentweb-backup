@@ -139,7 +139,18 @@ describe('persisted admin defaults hidden by the picker (ENG-2183)', () => {
   it('honours the preview image alias stored in agent_mode_image_api_default_model', async () => {
     setting('agent_mode_image_api_default_model', 'gemini-3.1-flash-image-preview');
     expect(getRoleModelOptions('image')).not.toContain('gemini-3.1-flash-image-preview');
-    expect(await resolveModelForRole(undefined, 'image')).toBe('gemini-3.1-flash-image-preview');
+    expect(await resolveModelForRole(undefined, 'image')).toBe('gemini-3.1-flash-image');
+  });
+
+  it('moves a saved Gemini 3 Pro Image preview id to the GA id, as admin default and as org override', async () => {
+    setting('agent_mode_image_api_default_model', 'gemini-3-pro-image-preview');
+    expect(await getRoleDefault('image')).toBe('gemini-3-pro-image');
+    // The org pinned Pro while the admin default is another model: the pin must survive the rename.
+    setting('agent_mode_image_api_default_model', 'gpt-image-2');
+    (orgDb.getOrgById as jest.Mock).mockResolvedValue({ modelRoles: { image: 'gemini-3-pro-image-preview' } });
+    expect(await resolveModelForRole('a', 'image')).toBe('gemini-3-pro-image');
+    expect(getRoleModelOptions('image')).toContain('gemini-3-pro-image');
+    expect(getRoleModelOptions('image').filter(id => id.endsWith('-preview'))).toEqual([]);
   });
 
   it('honours a legacy content model stored in agent_mode_content_model', async () => {
@@ -161,7 +172,7 @@ describe('persisted admin defaults hidden by the picker (ENG-2183)', () => {
 
   it('falls back for an unknown image setting', async () => {
     setting('agent_mode_image_api_default_model', 'gemini-3.8-flash');
-    expect(await resolveModelForRole(undefined, 'image')).toBe('gemini-3-pro-image-preview');
+    expect(await resolveModelForRole(undefined, 'image')).toBe('gemini-3-pro-image');
   });
 
   it('honours Opus 4.6 stored as the content model: it was the last adminOnly model and is open to everyone now', async () => {

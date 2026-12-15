@@ -25,6 +25,7 @@ describe("AdminDashboard IMAGE_API_MODELS (admin Agent Mode image-model dropdown
 
   it("stays in sync with the other supported image models", () => {
     expect(IMAGE_API_MODELS).toEqual([
+      "gemini-3-pro-image",
       "gemini-3-pro-image-preview",
       "gemini-3.1-flash-image",
       "gemini-3.1-flash-image-preview",

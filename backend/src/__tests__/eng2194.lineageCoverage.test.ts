@@ -189,7 +189,7 @@ describe('onboarding ad images (generateAdImagesForUser)', () => {
     const live = variants.filter((v) => !v.imageUrl.includes('placeholder'));
     expect(recorded).toHaveLength(2);
     expect(recorded).toEqual(live.map((v) => ({
-      userId: 'user123', artifactUrl: v.imageUrl, category: 'ad', prompt: v.prompt, generatorModel: 'gemini-3-pro-image-preview', gates: undefined,
+      userId: 'user123', artifactUrl: v.imageUrl, category: 'ad', prompt: v.prompt, generatorModel: 'gemini-3-pro-image', gates: undefined,
     })));
   });
 });
