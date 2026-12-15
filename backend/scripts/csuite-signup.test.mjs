@@ -290,7 +290,7 @@ test('an MCP sign-up goes out labelled mcp, a web one labelled web, and a record
   assert.deepEqual(out, { web: ['w1'], mcp: ['m1'], again: ['m1'], rows: [{ path: 'web', aged: 'number' }, { path: 'mcp', aged: 'number' }] });
 });
 
-test('tool list reads are counted at most once a minute, a made-up trail header does not skip that, and no header is sent on', () => {
+test('tool list reads are counted at most once a minute, and a made-up trail header does not skip that', () => {
   const out = runSignups(`
     const sent = [];
     globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
@@ -303,12 +303,30 @@ test('tool list reads are counted at most once a minute, a made-up trail header 
   assert.deepEqual(out, { reads: 1, surface: 'mcp', page: 'mcp:tools/list', leaked: false });
 });
 
-test('without a connection key a tool list read writes nothing', () => {
+test('a tool list read is written to the log only where there is a connection key', () => {
+  const script = `
+    const fs = (await import('node:fs')).default;
+    toolListRead({ 'user-agent': 'x' });
+    const dir = process.env.AIM_LOG_DIR;
+    const logged = () => fs.readdirSync(dir).some((f) => { try { return fs.readFileSync(dir + '/' + f, 'utf8').includes('doc.read'); } catch { return false; } });
+    for (let i = 0; i < 40 && !logged(); i++) await pause(50);   // up to two seconds for the kit to write the row
+    out({ wrote: logged() });
+  `;
+  assert.deepEqual(runSignups(script), { wrote: true });
+  assert.deepEqual(runSignups(script, { AIM_SECRET: '' }), { wrote: false });
+});
+
+test('a record the kit refuses as mcp (path off in the config) is still counted, as a web sign-up', () => {
   const out = runSignups(`
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const original = fs.readFileSync;
+    fs.readFileSync = (p, ...rest) => { const text = original(p, ...rest); return String(p).endsWith('aim.config.json') ? JSON.stringify({ ...JSON.parse(text), paths: ['web'] }) : text; };
+    syncBuiltinESMExports();
     const sent = [];
     globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
-    toolListRead({ 'user-agent': 'x' });
-    out({ ready: deliveryReady(), sent: sent.length });
-  `, { AIM_SECRET: '' });
-  assert.deepEqual(out, { ready: false, sent: 0 });
+    const accepted = await signup('m1', { path: 'mcp' });
+    out({ accepted, rows: sent.filter((r) => r.type === 'signup.created').map((r) => r.data.path) });
+  `);
+  assert.deepEqual(out, { accepted: ['m1'], rows: ['web'] });
 });
