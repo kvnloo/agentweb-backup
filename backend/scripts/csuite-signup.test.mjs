@@ -171,7 +171,8 @@ test('a very long wait is cut to an hour', () => {
   assert.deepEqual(out, { calls: 2 });
 });
 
-test('a log write that failed is never reported as sent, and the record goes out once the disk works again', () => {
+// Root can write to a read-only folder, so the failure this test needs cannot be made.
+test('a log write that failed is never reported as sent, and the record goes out once the disk works again', { skip: process.getuid?.() === 0 }, () => {
   const out = runSignups(`
     const { chmodSync } = await import('node:fs');
     const sent = [];
@@ -208,4 +209,40 @@ test('a record the platform refuses for good is handed back so it is not retried
     out({ refused, later, warned: warnings.some((w) => w.includes('refused a sign-up record') && !w.includes('never-storable')) });
   `);
   assert.deepEqual(out, { refused: ['never-storable'], later: ['fine'], warned: true });
+});
+
+test('a refusal for a clock that is ahead is not final: the record stays queued and is not reported as sent', () => {
+  const out = runSignups(`
+    globalThis.fetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      if ((body.rows || []).some((r) => r.e.type === 'signup.created')) {
+        return { status: 422, headers: { get: () => null }, text: async () => JSON.stringify({ ok: false, error: 'rows_refused', stored: 0, already: 0, refused: 1, held: 0, now: Date.now(), rows: [{ i: 0, event_id: 'e_clock', why: 'ahead', ahead_minutes: 30 }] }) };
+      }
+      return reply(200);
+    };
+    out({ accepted: await signup('clock-ahead') });
+  `);
+  assert.deepEqual(out, { accepted: [] });
+});
+
+test('a count check that disagrees with what was sent still counts as delivered, and says so once', () => {
+  const out = runSignups(`
+    const warnings = [];
+    console.warn = (...a) => warnings.push(a.join(' '));
+    const json = (body) => ({ status: 200, headers: { get: () => null }, text: async () => JSON.stringify(body) });
+    globalThis.fetch = async (url, opts) => {
+      const name = String(url).split('/').pop();
+      const body = JSON.parse(opts.body || '{}');
+      if (name === 'forgotten') return json({ ok: true, forgotten: [] });
+      if (name === 'days') {                        // the platform stored one row fewer than the kit says it sent, every day
+        const days = Object.entries(body.days || {});
+        return json({ ok: true, compared: days.length, differ: days.map(([day, sent]) => ({ day, sent, stored: sent - 1 })) });
+      }
+      return reply(200);
+    };
+    const first = await signup('count-differs');
+    const second = await signup('count-differs-again');
+    out({ first, second, warned: warnings.filter((w) => w.includes('counts fewer rows')).length });
+  `);
+  assert.deepEqual(out, { first: ['count-differs'], second: ['count-differs-again'], warned: 1 });
 });
