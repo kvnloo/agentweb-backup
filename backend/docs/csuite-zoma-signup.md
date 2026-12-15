@@ -22,11 +22,27 @@ C-suite is a third party; the sign-up code does not depend on it. Three layers:
 
 To change service: write another sink and swap it in `signupAttributionService.ts`. To stop reporting: delete the C-suite sink and that line; the queue keeps working with another sink, and the outbox table needs no change. Kill switch for the whole feature, whatever the service: `SIGNUP_ATTRIBUTION_ENABLED=false` (or `0`). `AIM_ENABLED=0` stops only the C-suite kit.
 
+### Walking away from C-suite
+
+Tried on a scratch copy (2026-12-15): about two minutes of edits, typecheck clean, all related tests green. Nothing outside the backend has to change for the backend to keep working.
+
+Switch it off now, no deploy: set `SIGNUP_ATTRIBUTION_ENABLED=false` (nothing is queued or sent). Leaving `AIM_SECRET` unset has the same effect on sending; records wait and are given up after 23 hours.
+
+Remove it from the code, in one small PR:
+1. Delete `src/aim/`, `src/aim-signup.mjs`, `src/aim.config.json`, `src/copy-aim-runtime.mjs`, `src/services/signupAttributionCsuite.ts` and its test, `scripts/csuite-signup.test.mjs`, and this document.
+2. In `package.json`, drop ` && node src/copy-aim-runtime.mjs` from the `build` script.
+3. Replace the body of `src/services/signupAttributionService.ts` with three no-op exports (`recordSignupAttribution`, `recoverSignupAttribution`, `settleSignupAttribution`), or delete the feature outright: the three call sites are in `controllers/auth.ts` and `server.ts`. No caller names C-suite, so none of them change otherwise.
+4. Delete the expected-offenders list in `signupAttribution.boundary.test.ts` (or the whole file).
+
+To use another service instead: write another `SignupAttributionSink` and change the one line in `signupAttributionService.ts`. The queue, the table and every caller stay as they are.
+
+Outside the backend (separate, not needed for the above): the customer portal still passes `aim_code` along and the landing site has its own kit; both are harmless without C-suite and can be removed later. Delete the `AIM_*` settings from production, and the table `AW-SignupAttributionOutbox` if wanted.
+
 ### How a sign-up is delivered
 
 Each new Zoma sign-up is first written to the DynamoDB table `AW-SignupAttributionOutbox` (one item per account: id, time, the shape-checked tracking code; created at boot by `ensureCriticalTables`; a pending item is kept three days, a sent one an hour), then sent at once. It is marked sent only when the service accepted it. A deploy, a restart or an outage cannot lose it: every 10 minutes (first pass 90 seconds after start) a recovery job sends what is still pending, and C-suite's fixed event id means a record sent twice is stored once on the platform. A record the service would refuse as too old (C-suite: 23 hours) is given up and logged. While no connection key is set, records wait in the table, so sign-ups made before the key is added are still sent, within that limit. If the table itself is unavailable, sign-ups are still sent as before, without the queue behind them (said once in the log, with the error's code). The kit's own log in `aim-log` stays as the working copy of the send; keep it writable (`AIM_AUTO_SEND=0` or `NODE_ENV=test` stops the kit from sending at all, so records then wait). A busy platform is waited out (an hour at most), and shutdown gives a record being queued or sent a few seconds to finish. Registration never waits for any of this.
 
-What counts as "accepted" for C-suite (`src/aim-signup.mjs`): the kit's log write did not fail, two sends ran after our rows were on disk, nothing was left in the log, and either the platform stored the rows, or it refused them for good (said once in the log, not retried), or an earlier refusal still stands. A failed log write rebuilds the kit and nothing is marked sent. Because a delivered record may carry the time it was delivered rather than the time of sign-up, the true sign-up time is in the event's `data.account_created_at`.
+What counts as "accepted" for C-suite (`src/aim-signup.mjs`): the kit's log write did not fail, two sends ran after our rows were on disk, nothing was left in the log, and the last answer was one of: the platform stored the rows; it refused them for good (said once, not retried); an earlier refusal still stands; or its count check disagrees with what was sent (the rows were delivered; said once). A refusal because this server's clock is ahead is not for good: the kit is started afresh and the record is offered again. Any other answer (a timeout, a failed read) is not an answer about our rows. A failed log write rebuilds the kit and nothing is marked sent. Because a delivered record may carry the time it was delivered rather than the time of sign-up, the true sign-up time is in the event's `data.account_created_at`.
 
 ### Table access (for whoever runs production AWS)
 
