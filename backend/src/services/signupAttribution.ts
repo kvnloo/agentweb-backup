@@ -162,7 +162,13 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
 
   async function pass(result: { delivered: number; expired: number }): Promise<void> {
     // Not ready (no key yet, or the sink cannot start): records wait, but one that is too old is still given up and logged.
-    const ready = await sink.ready().catch(() => false);
+    let ready = false;
+    try {
+      ready = await sink.ready();
+      worked('ready');
+    } catch (e) {
+      sayOnce('ready', 'sign-up attribution is not ready; queued records wait (sign-up itself is unaffected)', e);
+    }
     const claimed: OutboxItem[] = [];
     for (const item of await outbox().due()) {
       const age = now() - Date.parse(item.createdAt);
