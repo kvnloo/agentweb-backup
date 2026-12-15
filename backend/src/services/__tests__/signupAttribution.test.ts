@@ -201,7 +201,7 @@ describe("sign-up attribution when the sink or the services around it misbehave"
     await flow.recordSignupAttribution(NEW);
     await flow.recordSignupAttribution({ ...NEW, accountId: "acc2" });
     expect(outbox.items.get("acc1")).toMatchObject({ status: "pending", createdAt: iso(T0) });
-    expect(outbox.items.get("acc1")).not.toHaveProperty("code");
+    expect(outbox.items.get("acc1")).toMatchObject({ code: "code.llms.abc" }); // the code from the request body is kept
     expect(outbox.items.has("acc2")).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toContain("ERR_MODULE_NOT_FOUND");
@@ -212,6 +212,28 @@ describe("sign-up attribution when the sink or the services around it misbehave"
     (sink.carriedCode as jest.Mock).mockRejectedValue(new Error("again"));
     await flow.recordSignupAttribution({ ...NEW, accountId: "acc4" });
     expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the code a sign-up brought in its request when the sink cannot start, and drops one that is not a safe token", async () => {
+    const { flow, outbox, sink } = setup({ accept: () => [] });
+    (sink.carriedCode as jest.Mock).mockRejectedValue(new Error("cannot import"));
+    await flow.recordSignupAttribution({ ...NEW, accountId: "a1", code: "code.llms.abc" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "a2", code: "private@example.test" });
+    expect(outbox.items.get("a1")).toMatchObject({ code: "code.llms.abc" });
+    expect(outbox.items.get("a2")).not.toHaveProperty("code");
+  });
+
+  it("gives up and logs a record that is too old even while the sink is not ready, and leaves a young one waiting", async () => {
+    const { flow, outbox, sink, warn, advance } = setup({ ready: false, accept: () => [], maxAgeMs: 60 * 60 * 1000 });
+    await flow.recordSignupAttribution(NEW);
+    await flow.recordSignupAttribution({ ...NEW, accountId: "acc2" });
+    advance(61 * 60 * 1000);
+    outbox.items.get("acc2")!.createdAt = iso(T0 + 61 * 60 * 1000 - 30 * 1000); // this one is only 30 seconds old
+    expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 1 });
+    expect(outbox.items.get("acc1")?.status).toBe("expired");
+    expect(outbox.items.get("acc2")?.status).toBe("pending");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("given up"));
+    expect(sink.deliver).toHaveBeenCalledTimes(2); // only the two first tries, made at sign-up; the recovery pass sent nothing
   });
 
   it("shutdown waits for a record that is still waiting for its code to be read", async () => {
