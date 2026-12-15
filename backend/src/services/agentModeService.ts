@@ -76,7 +76,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
-import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS, PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -4688,7 +4688,10 @@ export class AgentModeService {
           ) {
             plainSynthesisTried = true;
             const plainStart = Date.now();
-            const plainMessages = toPlainSynthesisMessages(trimmedMessages, { autoContinue: await timeoutResumeAutoContinues() });
+            const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            if (await timeoutResumeAutoContinues()) {
+              plainMessages[plainMessages.length - 1].content = PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE;
+            }
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
