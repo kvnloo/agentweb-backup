@@ -31,12 +31,14 @@ Switch it off now, no deploy: set `SIGNUP_ATTRIBUTION_ENABLED=false` (nothing is
 Remove it from the code, in one small PR:
 1. Delete `src/aim/`, `src/aim-signup.mjs`, `src/aim.config.json`, `src/copy-aim-runtime.mjs`, `src/services/signupAttributionCsuite.ts` and its test, `scripts/csuite-signup.test.mjs`, and this document.
 2. In `package.json`, drop ` && node src/copy-aim-runtime.mjs` from the `build` script.
-3. Replace the body of `src/services/signupAttributionService.ts` with three no-op exports (`recordSignupAttribution`, `recoverSignupAttribution`, `settleSignupAttribution`), or delete the feature outright: the three call sites are in `controllers/auth.ts` and `server.ts`. No caller names C-suite, so none of them change otherwise.
+3. Replace the body of `src/services/signupAttributionService.ts` with three async no-op exports (`recordSignupAttribution`, `recoverSignupAttribution` returning `{ delivered: 0, expired: 0 }`, `settleSignupAttribution`; they must return promises), or delete the feature outright: the four call sites are in `controllers/auth.ts` (two) and `server.ts` (two). No caller names C-suite, so none of them change otherwise.
 4. Delete the expected-offenders list in `signupAttribution.boundary.test.ts` (or the whole file).
 
 To use another service instead: write another `SignupAttributionSink` and change the one line in `signupAttributionService.ts`. The queue, the table and every caller stay as they are.
 
-Outside the backend (separate, not needed for the above): the customer portal still passes `aim_code` along and the landing site has its own kit; both are harmless without C-suite and can be removed later. Delete the `AIM_*` settings from production, and the table `AW-SignupAttributionOutbox` if wanted.
+Outside the backend (separate, not needed for the above): the customer portal still passes `aim_code` along and the landing site has its own kit; both are harmless without C-suite and can be removed later. Delete the `AIM_*` settings from production. The table `AW-SignupAttributionOutbox` is created at every boot by `ensureCriticalTables` and `scripts/create-tables.ts`, so dropping it only lasts if you also remove the queue itself (`signupAttribution.ts`, `signupAttributionOutbox.ts`, their tests and those two table entries); otherwise leave it, it is empty and costs nothing.
+
+Left behind, harmless: the `aim_code` parameter carried by `signupTrackingCode.ts`, `zomaSignupIntent.ts`, `mcp/oauth/oauthRoutes.ts` and `routes/auth.ts`; the `aim-log/` line in `.gitignore`; and the tests that use the code format as sample data (`csuiteOAuthState.test.ts`, `eng2906.oauthProduct.test.ts`, a describe name in `auth.registrationPersistence.test.ts`).
 
 ### How a sign-up is delivered
 
