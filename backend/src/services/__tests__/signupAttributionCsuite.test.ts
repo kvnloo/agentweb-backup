@@ -4,6 +4,7 @@ const runtime = (over: Partial<CsuiteRuntime> = {}): CsuiteRuntime => ({
   carriedCode: jest.fn(() => "code-1"),
   deliverSignups: jest.fn(async (items) => items.map((i) => i.accountId)),
   deliveryReady: jest.fn(() => true),
+  toolListRead: jest.fn(),
   signupSendsSettled: jest.fn(async () => undefined),
   ...over,
 });
@@ -21,6 +22,16 @@ describe("the C-suite sink", () => {
     expect(await sink.deliver([{ accountId: "a1", createdAt: "t" }])).toEqual(["a1"]);
     await sink.settle();
     expect(rt.signupSendsSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes records with their path to the kit, and a tool list read with its headers", async () => {
+    const rt = runtime();
+    const sink = createCsuiteSink(async () => rt);
+    const items = [{ accountId: "a1", createdAt: "t", path: "mcp" as const }];
+    await sink.deliver(items);
+    expect(rt.deliverSignups).toHaveBeenCalledWith(items);
+    await sink.toolListRead!({ headers: { h: "1" } });
+    expect(rt.toolListRead).toHaveBeenCalledWith({ h: "1" });
   });
 
   it("gives records up an hour before the kit would refuse them", () => {

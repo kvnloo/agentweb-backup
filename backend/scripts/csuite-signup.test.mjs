@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { makeCode } from '../src/aim/codes.mjs';
@@ -39,7 +39,7 @@ test('real kit deduplicates account events and omits PII; invalid codes are drop
 function runSignups(script, extraEnv = {}) {
   const logDir = mkdtempSync(path.join(tmpdir(), 'aim-send-'));
   const child = `
-    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
     const signup = (accountId, extra = {}) => deliverSignups([{ accountId, createdAt: new Date().toISOString(), ...extra }]);
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const until = async (what, done) => { for (let i = 0; i < 100 && !done(); i++) await pause(50); if (!done()) throw new Error('never happened: ' + what); };
@@ -58,7 +58,7 @@ function runSignups(script, extraEnv = {}) {
   }
 }
 
-test('each signup is sent as soon as it is written, also one written during a send, and stays in test mode', () => {
+test('each signup is sent as soon as it is written, also one written during a send, in the mode the config names (live)', () => {
   const out = runSignups(`
     const sent = [];
     let calls = 0, release, settled = false;
@@ -82,7 +82,7 @@ test('each signup is sent as soon as it is written, also one written during a se
     const third = await signup('after-the-platform-said-live');
     out({ settledEarly, accepted, third, beforeThird, modes: signups().map((r) => r.mode) });
   `);
-  assert.deepEqual(out, { settledEarly: false, accepted: [['first'], ['while-sending']], third: ['after-the-platform-said-live'], beforeThird: 2, modes: ['test', 'test', 'test'] });
+  assert.deepEqual(out, { settledEarly: false, accepted: [['first'], ['while-sending']], third: ['after-the-platform-said-live'], beforeThird: 2, modes: ['live', 'live', 'live'] });
 });
 
 test('a record is handed back as accepted only when the platform took it; until then it stays with the caller', () => {
@@ -270,4 +270,78 @@ test('a count check that disagrees with what was sent still counts as delivered,
     out({ first, second, warned: warnings.filter((w) => w.includes('counts fewer rows')).length });
   `);
   assert.deepEqual(out, { first: ['count-differs'], second: ['count-differs-again'], warned: 1 });
+});
+
+test('the shipped config lists the mcp path, or every MCP sign-up would be recorded as web', () => {
+  const config = JSON.parse(readFileSync(new URL('../src/aim.config.json', import.meta.url), 'utf8'));
+  assert.ok(config.paths.includes('web') && config.paths.includes('mcp'));
+});
+
+test('an MCP sign-up goes out labelled mcp, a web one labelled web, and a record offered again is written once', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    const web = await signup('w1');
+    const mcp = await signup('m1', { path: 'mcp' });
+    const again = await signup('m1', { path: 'mcp' });
+    const rows = sent.filter((r) => r.type === 'signup.created').map((r) => ({ path: r.data.path, aged: typeof r.data.account_created_at }));
+    out({ web, mcp, again, rows });
+  `);
+  assert.deepEqual(out, { web: ['w1'], mcp: ['m1'], again: ['m1'], rows: [{ path: 'web', aged: 'number' }, { path: 'mcp', aged: 'number' }] });
+});
+
+test('tool list reads are counted at most once a minute, and a made-up trail header does not skip that', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    for (let i = 0; i < 5; i++) toolListRead({ 'user-agent': 'x', authorization: 'Bearer very-secret', cookie: 'sid=very-secret' });
+    toolListRead({ 'aim-trail': 'junk' });
+    await signup('after-reads');            // sends what the log holds
+    const reads = sent.filter((r) => r.type === 'doc.read');
+    out({ reads: reads.length, surface: reads[0] && reads[0].data.surface, page: reads[0] && reads[0].data.page, leaked: JSON.stringify(sent).includes('very-secret') });
+  `);
+  assert.deepEqual(out, { reads: 1, surface: 'mcp', page: 'mcp:tools/list', leaked: false });
+});
+
+test('a tool list read is written to the log only where there is a connection key', () => {
+  const script = `
+    const fs = (await import('node:fs')).default;
+    globalThis.fetch = async () => { throw new Error('no network in this test'); };
+    toolListRead({ 'user-agent': 'x' });
+    const dir = process.env.AIM_LOG_DIR;
+    const logged = () => fs.readdirSync(dir).some((f) => { try { return fs.readFileSync(dir + '/' + f, 'utf8').includes('doc.read'); } catch { return false; } });
+    for (let i = 0; i < 40 && !logged(); i++) await pause(50);   // up to two seconds for the kit to write the row
+    out({ wrote: logged() });
+  `;
+  assert.deepEqual(runSignups(script), { wrote: true });
+  assert.deepEqual(runSignups(script, { AIM_SECRET: '' }), { wrote: false });
+});
+
+test('a record the kit refuses as mcp (path off in the config) is still counted, as a web sign-up', () => {
+  const out = runSignups(`
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const original = fs.readFileSync;
+    fs.readFileSync = (p, ...rest) => { const text = original(p, ...rest); return String(p).endsWith('aim.config.json') ? JSON.stringify({ ...JSON.parse(text), paths: ['web'] }) : text; };
+    syncBuiltinESMExports();
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    const accepted = await signup('m1', { path: 'mcp' });
+    out({ accepted, rows: sent.filter((r) => r.type === 'signup.created').map((r) => r.data.path) });
+  `);
+  assert.deepEqual(out, { accepted: ['m1'], rows: ['web'] });
+});
+
+test('a well-formed connection-test ticket skips the read limit without starting it, and is told to the platform; a read right after still counts', () => {
+  const out = runSignups(`
+    const sent = [];
+    const urls = [];
+    globalThis.fetch = async (url, opts) => { urls.push(String(url)); sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    toolListRead({ 'aim-trail': 'trl_' + 'a'.repeat(24) + '-web-1-' + 'b'.repeat(32) });
+    toolListRead({ 'user-agent': 'x' });             // would be skipped if the ticket had started the limit
+    await pause(200);
+    await signup('after-reads');
+    out({ reads: sent.filter((r) => r.type === 'doc.read').length, trailPosts: urls.filter((u) => u.endsWith('/ingest/v1/trail')).length });
+  `);
+  assert.deepEqual(out, { reads: 1, trailPosts: 1 });
 });
