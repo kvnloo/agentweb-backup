@@ -12032,9 +12032,17 @@ export const agentModeController = {
       const checkTimeoutResume = (req as AuthenticatedRequest).isSelfCall !== true
         && (isTimeoutResumeAllowlisted(session.userId) || (session as any).timeoutResume?.status === 'active'
           || (session as any).timeoutResume?.stopReason === 'user_input');
-      const liveTimeoutResumeChain = checkTimeoutResume
-        ? (await (await productionTimeoutResumeStore()).read(sessionId)).intent
-        : undefined;
+      type TimeoutResumeIntentRead = Awaited<ReturnType<Awaited<ReturnType<typeof productionTimeoutResumeStore>>['read']>>['intent'];
+      let liveTimeoutResumeChain: TimeoutResumeIntentRead | undefined;
+      if (checkTimeoutResume) {
+        try {
+          liveTimeoutResumeChain = (await (await productionTimeoutResumeStore()).read(sessionId)).intent;
+        } catch (error) {
+          // A failed extra read must never fail the user's turn: use the session snapshot already read.
+          console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'intent_read_failed', error: (error as Error)?.name ?? 'Error' }));
+          liveTimeoutResumeChain = (session as any).timeoutResume;
+        }
+      }
       const interruptionAge = Date.now() - (liveTimeoutResumeChain?.updatedAt ?? NaN);
       const recentUserInputStop = liveTimeoutResumeChain?.status === 'stopped'
         && liveTimeoutResumeChain.stopReason === 'user_input'

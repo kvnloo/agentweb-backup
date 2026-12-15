@@ -102,8 +102,20 @@ export function isTimeoutResumeEnabledForOrg(org: OrgLike | null | undefined): b
  * The cheap default-off gate, checked before any user/org read: the session owner's user id must be
  * listed here AND their org must have `portalTimeoutResumeEnabled === true`. No env var: enabling a
  * customer is a reviewed code change. Empty = the feature is off for everyone (no reads, no sweep).
+ *
+ * Listing an owner does nothing on its own: the owner's org must also carry the flag, which is set per
+ * org in the data store. Until that flag is set an owner's turns behave exactly as if unlisted, apart from
+ * a few small reads on that owner's own turns (the session's chain record, the user, the org). The
+ * recovery sweep runs once any owner is listed.
  */
-export const TIMEOUT_RESUME_OWNER_ALLOWLIST: ReadonlySet<string> = new Set<string>([]);
+export const TIMEOUT_RESUME_OWNER_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  // Designated production test account (its own single-user test org); first watched run.
+  '810bedd0-18a6-44c6-8941-03581d165c11',
+  // xCures owner: 11 of the 14 historical time-limit stops.
+  'f958eb3e-4e82-4227-8aa8-634476498a62',
+  // xCures primary org owner: 3 of the 14 historical time-limit stops.
+  '9ffb0909-90e8-4277-860b-679d2202fed4',
+]);
 
 /** Whether anyone is allowlisted at all. False = the feature is off: no per-user reads and no global sweep. */
 export function hasTimeoutResumeAllowlist(): boolean {

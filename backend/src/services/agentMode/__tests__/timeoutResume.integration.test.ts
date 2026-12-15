@@ -115,8 +115,8 @@ describe('no global query while the default-off allowlist is unset', () => {
     ...over,
   } as any);
 
-  it('hasTimeoutResumeAllowlist is false while the shipped static owner allowlist is empty', () => {
-    expect(hasTimeoutResumeAllowlist()).toBe(false);
+  it('hasTimeoutResumeAllowlist is true while pilot owners are on the shipped static owner allowlist', () => {
+    expect(hasTimeoutResumeAllowlist()).toBe(true);
   });
 
   it('a disabled sweep lists nothing and adopts nothing', async () => {
