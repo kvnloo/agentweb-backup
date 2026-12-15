@@ -70,6 +70,9 @@ function hasOnlyStringParams(params: Record<string, unknown>, keys: string[]): b
   return keys.every(key => params[key] === undefined || typeof params[key] === 'string');
 }
 
+export const ZOMA_AUTHORIZATION_SERVER_PATH = '/zoma';
+export const ZOMA_AUTHORIZE_PATH = '/oauth/zoma/authorize';
+
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
 
 /**
@@ -141,13 +144,17 @@ async function allowZomaSignupAuthorization(
 export function setupMcpOAuth(app: express.Express) {
   // ─── Well-Known Metadata (RFC 8414) ─────────────────────────────────────
 
-  app.get('/.well-known/oauth-authorization-server', (_req: Request, res: Response) => {
+  // Zoma has its own authorization server identifier (`${baseUrl}/zoma`) with its own
+  // authorization endpoint. Clients that discover OAuth from Zoma's MCP URL (ChatGPT does) but
+  // never send the RFC 8707 `resource` then still reach a Zoma-branded consent page. The token
+  // and registration endpoints are shared, so tokens and clients work the same either way.
+  const authorizationServerMetadata = (zoma: boolean) => (_req: Request, res: Response) => {
     const baseUrl = getBackendUrl();
 
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
-      issuer: baseUrl,
-      authorization_endpoint: `${baseUrl}/oauth/authorize`,
+      issuer: zoma ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
+      authorization_endpoint: `${baseUrl}${zoma ? ZOMA_AUTHORIZE_PATH : '/oauth/authorize'}`,
       token_endpoint: `${baseUrl}/oauth/token`,
       registration_endpoint: `${baseUrl}/oauth/register`,
       response_types_supported: ['code'],
@@ -157,7 +164,11 @@ export function setupMcpOAuth(app: express.Express) {
       scopes_supported: ['mcp:tools'],
       service_documentation: `${baseUrl}/docs/agent-api`,
     });
-  });
+  };
+
+  app.get('/.well-known/oauth-authorization-server', authorizationServerMetadata(false));
+  // RFC 8414 section 3.1: the well-known segment goes before the issuer's path.
+  app.get(`/.well-known/oauth-authorization-server${ZOMA_AUTHORIZATION_SERVER_PATH}`, authorizationServerMetadata(true));
 
   // RFC 9728: one metadata document per protected resource; `resource` must equal the URL
   // the client connected to or MCP clients refuse to start the OAuth flow.
@@ -171,7 +182,9 @@ export function setupMcpOAuth(app: express.Express) {
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
       resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref)),
-      authorization_servers: [baseUrl],
+      authorization_servers: [
+        resourcePath === META_TOOLKIT_MCP_RESOURCE_PATH ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
+      ],
       bearer_methods_supported: ['header'],
       scopes_supported: ['mcp:tools'],
       resource_documentation:
@@ -228,6 +241,13 @@ export function setupMcpOAuth(app: express.Express) {
 
   // ─── Authorization Endpoint ─────────────────────────────────────────────
 
+  // Zoma's authorization endpoint is the shared one below, marked as Zoma for this request.
+  app.get(ZOMA_AUTHORIZE_PATH, (req: Request, res: Response, next: express.NextFunction) => {
+    res.locals.zomaAuthorizationEndpoint = true;
+    req.url = `/oauth/authorize${req.url.slice(ZOMA_AUTHORIZE_PATH.length)}`;
+    next();
+  });
+
   app.get('/oauth/authorize', async (req: Request, res: Response) => {
     if (!hasOnlyStringParams(req.query, ['response_type', ...authorizationParams])) {
       return res.status(400).json({ error: 'invalid_request' });
@@ -270,7 +290,13 @@ export function setupMcpOAuth(app: express.Express) {
     const actualRedirectUri = redirect_uri || client.redirectUris[0];
     // ENG-2906: the portal consent page posts back only the standard fields, so remember the
     // product/ref keyed by client + PKCE challenge for the decision. Invalid ref is dropped.
-    const resource = typeof req.query.resource === 'string' ? req.query.resource : undefined;
+    // Zoma's own authorization endpoint stands for Zoma's MCP resource only when the client sends
+    // no resource at all; a resource the client did send (even a repeated one) is its own choice.
+    const resource = typeof req.query.resource === 'string'
+      ? req.query.resource
+      : req.query.resource === undefined && res.locals?.zomaAuthorizationEndpoint === true
+        ? `${getBackendUrl()}${META_TOOLKIT_MCP_RESOURCE_PATH}`
+        : undefined;
     const attribution = authorizationAttribution(client_id, resource);
     const ref = validateRef(req.query.ref) ?? readRef(resource);
     if (attribution.product !== 'unknown' || ref) {
