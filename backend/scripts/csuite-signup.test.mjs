@@ -211,8 +211,10 @@ test('a record the platform refuses for good is handed back so it is not retried
   assert.deepEqual(out, { refused: ['never-storable'], later: ['fine'], warned: true });
 });
 
-test('a refusal for a clock that is ahead is not final: the record stays queued and is not reported as sent', () => {
+test('a refusal for a clock that is ahead is not final: the record stays queued and is not reported as sent, and it is said once', () => {
   const out = runSignups(`
+    const warnings = [];
+    console.warn = (...a) => warnings.push(a.join(' '));
     globalThis.fetch = async (url, opts) => {
       const body = JSON.parse(opts.body);
       if ((body.rows || []).some((r) => r.e.type === 'signup.created')) {
@@ -220,9 +222,11 @@ test('a refusal for a clock that is ahead is not final: the record stays queued 
       }
       return reply(200);
     };
-    out({ accepted: await signup('clock-ahead') });
+    const first = await signup('clock-ahead');
+    const second = await signup('clock-ahead-2');
+    out({ first, second, said: warnings.filter((w) => w.includes("clock is ahead")).length });
   `);
-  assert.deepEqual(out, { accepted: [] });
+  assert.deepEqual(out, { first: [], second: [], said: 1 });
 });
 
 test('after a clock refusal the same record is offered again, written again and then stored once', () => {
