@@ -706,7 +706,7 @@ export async function generateImage(
     };
 
     let result: any;
-    let imageModelUsed = resolvedImageModel || 'gemini-3-pro-image-preview';
+    let imageModelUsed = resolvedImageModel || 'gemini-3-pro-image';
     let fallbackUsed = false;
     let primaryError: string | undefined;
 
