@@ -10,19 +10,39 @@ Cross-host flow: `?aim_code=` on the OAuth authorize URL -> Zoma consent redirec
 
 ## Packaging and operation
 
-`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load. Each new Zoma sign-up is first written to the DynamoDB table `AW-AimSignupOutbox` (one item per account: id, time, the shape-checked tracking code; three-day TTL; created at boot by `ensureCriticalTables`), then recorded with the kit and sent at once. It is marked sent only when the platform accepted it. A deploy, a restart or a C-suite outage cannot lose it: every 10 minutes (first pass 90 seconds after start) a recovery job sends what is still pending, and the kit's fixed event id means a record sent twice is stored once on the platform. A record the kit would refuse as too old (23 hours) is given up and logged. While no connection key is set, records wait in the table, so sign-ups made before the key is added are still sent, within 23 hours. If the table itself is unavailable, sign-ups are still sent as before, without the queue behind them (said once in the log). The kit's own log in `aim-log` stays as the working copy of the send; keep it writable. A busy platform is waited out (an hour at most), and shutdown gives a send in progress a few seconds to finish. Registration never waits for any of this.
+`npm run build` copies the ESM kit, adapter and config into dist, which the existing production archive already includes. The CommonJS service uses native import, not transpiled require, and is fail-open if analytics cannot load.
+
+### Not tied to C-suite
+
+C-suite is a third party; the sign-up code does not depend on it. Three layers:
+- `services/signupAttribution.ts` is the flow (queue first, send, mark sent, recover, shut down) and defines `SignupAttributionSink`, the small adapter interface a measurement service implements. `services/signupAttributionOutbox.ts` is the queue and its table. Neither names a vendor: `signupAttribution.boundary.test.ts` fails if one does.
+- `services/signupAttributionCsuite.ts` is the C-suite adapter: the only place that knows the kit (`src/aim`, `src/aim-signup.mjs`, `src/aim.config.json`) and its 23-hour limit. Everything vendor-specific lives in these files and the kit folder.
+- `services/signupAttributionService.ts` picks the active sink in one line. The rest of the backend (registration in `controllers/auth.ts`, start and shutdown in `server.ts`) only calls `recordSignupAttribution`, `recoverSignupAttribution` and `settleSignupAttribution`.
+
+To change service: write another sink and swap it in `signupAttributionService.ts`. To stop reporting: delete the C-suite sink and that line; the queue keeps working with another sink, and the outbox table needs no change. Kill switch for the whole feature, whatever the service: `SIGNUP_ATTRIBUTION_ENABLED=false` (or `0`). `AIM_ENABLED=0` stops only the C-suite kit.
+
+### How a sign-up is delivered
+
+Each new Zoma sign-up is first written to the DynamoDB table `AW-SignupAttributionOutbox` (one item per account: id, time, the shape-checked tracking code; created at boot by `ensureCriticalTables`; a pending item is kept three days, a sent one an hour), then sent at once. It is marked sent only when the service accepted it. A deploy, a restart or an outage cannot lose it: every 10 minutes (first pass 90 seconds after start) a recovery job sends what is still pending, and C-suite's fixed event id means a record sent twice is stored once on the platform. A record the service would refuse as too old (C-suite: 23 hours) is given up and logged. While no connection key is set, records wait in the table, so sign-ups made before the key is added are still sent, within that limit. If the table itself is unavailable, sign-ups are still sent as before, without the queue behind them (said once in the log, with the error's code). The kit's own log in `aim-log` stays as the working copy of the send; keep it writable. A busy platform is waited out (an hour at most), and shutdown gives a record being queued or sent a few seconds to finish. Registration never waits for any of this.
+
+What counts as "accepted" for C-suite (`src/aim-signup.mjs`): the kit's log write did not fail, two sends ran after our rows were on disk, nothing was left in the log, and either the platform stored the rows, or it refused them for good (said once in the log, not retried), or an earlier refusal still stands. A failed log write rebuilds the kit and nothing is marked sent. Because a delivered record may carry the time it was delivered rather than the time of sign-up, the true sign-up time is in the event's `data.account_created_at`.
+
+### Table access (for whoever runs production AWS)
+
+The backend's credentials need, on `AW-SignupAttributionOutbox` only: `dynamodb:CreateTable`, `DescribeTable`, `UpdateTimeToLive` / `DescribeTimeToLive` (all at boot, and only when the table is missing), `PutItem`, `UpdateItem` and `Query`. Tables like `AW-SmartleadPushRuns` were created the same way. After the first deploy, check that the table exists with TTL on: `aws dynamodb describe-table --table-name AW-SignupAttributionOutbox` and `describe-time-to-live`.
 
 Before any authorized deployment:
 - Provision the existing company AIM_SECRET securely on the backend runtime too. Landing-only Vercel configuration does not configure the backend. Preserve the exact AIM_SALT and AIM_CODES_SECRET to keep deduplication/code verification consistent across hosts. Never put secrets in source or browser builds.
 - The checked-in configuration deliberately remains `mode: test`, with `stay_test: true` so the platform cannot switch this backend to live from its side. Going live means removing `stay_test` and setting `mode: live`; coordinate that with the C-suite owner.
 - Deploy backend plus customer portal companion changes in the normal reviewed release. No deployment/merge was performed here.
 - Exercise one genuine new Zoma account through the authorized product flow and verify the real signup row in C-suite. Do not manufacture events or add a fake landing-page signup call to make installer source verification pass. The installer checks source call presence separately from remote connection success; landing-only verification cannot prove backend account creation.
-- Kill switch: `AIM_ENABLED=0` on backend. Rollback: revert this PR and portal companion; auth data is unchanged.
+- Kill switch: `SIGNUP_ATTRIBUTION_ENABLED=false` on the backend (the whole feature) or `AIM_ENABLED=0` (the C-suite kit only). Rollback: revert this PR and portal companion; auth data is unchanged, and the outbox table can stay or be dropped.
 
 ## Local verification
 
 - `npm run build` (backend TypeScript + runtime packaging)
-- `node --test backend/scripts/csuite-signup.test.mjs` (real kit, issued-code verification, deterministic event IDs, PII exclusion, failure isolation)
+- `node --test backend/scripts/csuite-signup.test.mjs` (real kit, issued-code verification, deterministic event IDs, PII exclusion, failure isolation, send acceptance rules)
+- Scoped Jest: `signupAttribution`, `signupAttributionOutbox`, `signupAttributionOutboxTable`, `signupAttributionCsuite`, `signupAttribution.boundary`, `ensureCriticalTables`
 - Scoped Jest: auth.registrationPersistence, csuiteOAuthState, zomaSignupIntent, eng2906.oauthProduct (107 assertions/tests)
 - Portal: scoped AuthContext + OAuthAuthorizeSignup (40 tests), native code-carry test, production Vite build.
 
