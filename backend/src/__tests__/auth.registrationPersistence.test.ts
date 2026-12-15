@@ -2,7 +2,7 @@ import express from 'express';
 import request from 'supertest';
 
 const mockRecordZomaSignup = jest.fn();
-jest.mock('../services/csuiteSignup', () => ({ recordZomaSignup: (...args: unknown[]) => mockRecordZomaSignup(...args) }), { virtual: true });
+jest.mock('../services/signupAttributionService', () => ({ recordSignupAttribution: (...args: unknown[]) => mockRecordZomaSignup(...args) }), { virtual: true });
 
 const mockGetUserByEmail = jest.fn();
 const mockGetUserById = jest.fn();

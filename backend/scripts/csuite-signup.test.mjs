@@ -170,3 +170,42 @@ test('a very long wait is cut to an hour', () => {
   `);
   assert.deepEqual(out, { calls: 2 });
 });
+
+test('a log write that failed is never reported as sent, and the record goes out once the disk works again', () => {
+  const out = runSignups(`
+    const { chmodSync } = await import('node:fs');
+    const sent = [];
+    globalThis.fetch = async (url, opts) => {
+      sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e).filter((e) => e.type === 'signup.created').map((e) => e.event_id));
+      return reply(200);
+    };
+    const dir = process.env.AIM_LOG_DIR;
+    chmodSync(dir, 0o500);                    // nothing can be written: the kit still says "recorded" for a row it only queued
+    const whileBroken = await signup('disk-trouble');
+    const sentWhileBroken = sent.length;
+    chmodSync(dir, 0o700);
+    const afterRepair = await signup('disk-trouble');
+    out({ whileBroken, sentWhileBroken, afterRepair, sentOnce: new Set(sent).size === 1 && sent.length === 1 });
+  `);
+  assert.deepEqual(out, { whileBroken: [], sentWhileBroken: 0, afterRepair: ['disk-trouble'], sentOnce: true });
+});
+
+test('a record the platform refuses for good is handed back so it is not retried for ever, and says so; a standing refusal does not block later ones', () => {
+  const out = runSignups(`
+    const warnings = [];
+    console.warn = (...a) => warnings.push(a.join(' '));
+    let refuse = true;
+    globalThis.fetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (refuse && (body.rows || []).some((r) => r.e.type === 'signup.created')) {
+        return { status: 422, headers: { get: () => null }, text: async () => JSON.stringify({ ok: false, error: 'rows_refused', stored: 0, already: 0, refused: 1, held: 0 }) };
+      }
+      return reply(200);
+    };
+    const refused = await signup('never-storable');
+    refuse = false;
+    const later = await signup('fine');
+    out({ refused, later, warned: warnings.some((w) => w.includes('refused a sign-up record') && !w.includes('never-storable')) });
+  `);
+  assert.deepEqual(out, { refused: ['never-storable'], later: ['fine'], warned: true });
+});
