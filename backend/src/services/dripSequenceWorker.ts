@@ -14,6 +14,7 @@
 import { dripSequenceDb, DripSequence, SequenceEnrollment, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
+import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
@@ -315,6 +316,12 @@ async function sendEmailStep(
   // steps are unaffected.
   if (isPushedToSmartlead(lead)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Smartlead`);
+    return false;
+  }
+
+  // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only, see lemlistMarkers.ts).
+  if (isPushedToLemlist(lead)) {
+    console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Lemlist`);
     return false;
   }
 

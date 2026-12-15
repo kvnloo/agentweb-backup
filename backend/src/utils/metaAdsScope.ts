@@ -552,18 +552,26 @@ export const isMetaAdsScopeRefusal = (error: unknown): boolean => {
 export const buildMetaAdsScopeError = (opts?: {
   accountLabel?: string;
   cause?: unknown;
+  /**
+   * The recorded `ads_scope_tier` (ENG-3246). 'asset' means the app grant is
+   * present and only the ad account's admin can fix it, so the error carries
+   * the account-access message and `needsReconnect: false`. Anything else keeps
+   * the re-consent message.
+   */
+  tier?: unknown;
 }): Error => {
   const label = opts?.accountLabel?.trim();
-  const message = label
-    ? `${META_ADS_RECONSENT_MESSAGE} Affected account: ${label}.`
-    : META_ADS_RECONSENT_MESSAGE;
+  const isAsset = opts?.tier === 'asset';
+  const base = isAsset ? META_ADS_ASSET_ACCESS_MESSAGE : META_ADS_RECONSENT_MESSAGE;
+  const message = label ? `${base} Affected account: ${label}.` : base;
 
   const err = new Error(message) as any;
   err.isMetaAuthError = true;
   err.isMetaAdsScopeError = true;
   err.code = 'META_ADS_SCOPE_MISSING';
   err.missingScopes = [...META_ADS_READ_SCOPES];
-  err.needsReconnect = true;
+  err.needsReconnect = !isAsset;
+  err.adsScopeTier = isAsset ? 'asset' : 'oauth';
   if (opts?.cause !== undefined) err.cause = opts.cause;
   return err as Error;
 };

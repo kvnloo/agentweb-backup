@@ -25,6 +25,7 @@ export { buildMcpAuthChallenge };
 import { anonymousUserIdForSession, isAnonymousDiscoveryEnabled, isAnonymouslyPermitted } from "./anonymousTransport";
 import { isCronEnabled } from '../../utils/instanceState';
 import { effectiveApiKeyScopes, findApiKeyOnlyToolCall, findApiKeyOnlyToolCallForNonKey, findScopeDenial } from './apiKeyScopes';
+import { auditKbWriteBoundaryRefusal } from './kbWriteGate';
 import { mcpToolRegistry } from './registry';
 
 // Rate limiter for MCP requests authenticated via aw_* API keys
@@ -357,6 +358,8 @@ export function setupMcpServer(
     if ((req as any)._mcpAuthMethod === 'api_key') {
       const denial = findScopeDenial(req.body, (req as any)._mcpApiKeyScopes ?? [], (name) => mcpToolRegistry.getTool(name));
       if (denial) {
+        // ENG-3250: a refused knowledge-base write is audited like one the tool refuses.
+        auditKbWriteBoundaryRefusal(denial.tool, (req as any)._mcpApiKeyId, (req as any)._agentApiUserId);
         return res.status(403).json({
           jsonrpc: '2.0',
           error: {

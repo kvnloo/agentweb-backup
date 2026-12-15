@@ -93,6 +93,13 @@ const authorize = (extra: Record<string, string>) =>
     .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
 
 describe('GET /oauth/authorize product capture', () => {
+  it('carries a shape-checked optional C-suite code only into Zoma consent', async () => {
+    const aim_code = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+    const res = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code });
+    expect(new URL(res.headers.location).searchParams.get('aim_code')).toBe(aim_code);
+    const invalid = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code: 'private@example.test' });
+    expect(new URL(invalid.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
   it('adds a signed signup intent only to Zoma consent redirects', async () => {
     const { isZomaSignup } = require('../services/zomaSignupIntent');
     const zomaRequests: Record<string, string>[] = [{ resource: `${BASE}/api/meta-toolkit/mcp` }, { client_id: 'zoma-device-setup' }];
@@ -176,6 +183,19 @@ describe('POST /oauth/authorize/decision product propagation', () => {
     expect(mockSvc.createAuthorizationCode.mock.calls[0][0]).toMatchObject({ product: 'zoma', attributionConfidence: 'inferred' });
     await flush();
     expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+  });
+
+  it('the website plan-start client is not counted as an MCP authorization and records a zoma_web_plan signup', async () => {
+    mockSvc.getClient.mockResolvedValue({ clientId: 'zoma-plan-start', clientName: 'Zoma (start your plan)', redirectUris: ['http://localhost:9/cb'], tokenEndpointAuthMethod: 'none' });
+    mockSvc.takePendingAuthorization.mockResolvedValue({ product: 'zoma', confidence: 'explicit' });
+    const res = await request(app())
+      .post('/oauth/authorize/decision')
+      .type('form')
+      .send({ client_id: 'zoma-plan-start', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', approved: 'true' });
+    expect(res.status).toBe(302);
+    await flush();
+    expect(mockAuthorized).not.toHaveBeenCalled();
+    expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_web_plan', client: 'zoma_web_plan' });
   });
 
   it('unknown product still issues a code (attribution is never an authorization restriction)', async () => {

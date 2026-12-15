@@ -198,12 +198,16 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     // Its MEDIA UPLOAD / AD_POST block (ENG-3231) has its own flag, unset here, so it is not served at all.
     const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n')
       .replace(/<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g, '')
-      .replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
+      .replace(/<!-- zoma-x:(start|end) -->\n?/g, '')
+      // YouTube Ads section is flag-gated too (off unless ZOMA_YOUTUBE_ADS_ENABLED is read or true).
+      .replace(/<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');
     const keepGoogle = (text: string) => text.replace(/<!-- zoma-google:(start|end) -->\n?/g, '');
-    expect(zomaSkillDoc(doc, false, false, false)).toBe(stripGoogle(withoutBlock));
-    expect(zomaSkillDoc(doc, true, false, false)).toBe(keepGoogle(withoutBlock));
-    expect(Buffer.byteLength(zomaSkillDoc(doc, false, false, false))).toBe(Buffer.byteLength(stripGoogle(withoutBlock)));
+    // The title and intro (first 3 lines) name the enabled platforms (zomaSkillDocTitle); compare the body.
+    const body = (text: string) => text.split('\n').slice(3).join('\n');
+    expect(body(zomaSkillDoc(doc, false, false, false))).toBe(body(stripGoogle(withoutBlock)));
+    expect(body(zomaSkillDoc(doc, true, false, false))).toBe(body(keepGoogle(withoutBlock)));
+    expect(Buffer.byteLength(body(zomaSkillDoc(doc, false, false, false)))).toBe(Buffer.byteLength(body(stripGoogle(withoutBlock))));
     // with the X Ads section served (flag on here), exactly one blank line precedes "## Usage"
     expect(zomaSkillDoc(doc, false, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
     expect(zomaSkillDoc(doc, true, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
@@ -389,6 +393,6 @@ describe('flag "true": both tools', () => {
     expect(served).toMatch(/safety limit \(USD accounts only for now\).*daily budget is at most \$50.*at most 2x.*lowering a budget is always allowed.*at most \$1,500/);
     expect(served).toContain('support@agentweb.pro');
     expect(served).not.toContain('zoma-linkedin');
-    expect(zomaMcpInstructions()).toContain('Meta (and LinkedIn)');
+    expect(zomaMcpInstructions()).toContain('Meta (Facebook and Instagram) and LinkedIn ads');
   });
 });

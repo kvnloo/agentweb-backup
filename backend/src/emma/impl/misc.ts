@@ -306,8 +306,10 @@ export function getAdminToolNames(): string[] {
  * `__other_skills__` catch-all pool (every registered tool that no published skill lists). `manage_market_strategy` (ENG-2840) is the
  * MCP server's market strategy tool, bridged so a skill can list it; Emma's own `update_market_strategy` is a foundation tool, and a
  * second strategy writer with different merge rules should not appear in every catch-all session next to it.
+ * `call_stackadapt_reporting_api` (ENG-2491) is connection-gated: agentModeService adds it exactly when the caller's
+ * org has a StackAdapt token, so the catch-all pool must not offer it to an org without one.
  */
-export const SKILL_ONLY_TOOL_NAMES: readonly string[] = ['manage_market_strategy'];
+export const SKILL_ONLY_TOOL_NAMES: readonly string[] = ['manage_market_strategy', 'call_stackadapt_reporting_api'];
 
 /**
  * Get tools that are not associated with any published skill.

@@ -7,7 +7,7 @@ import { refreshCalendlyAccessToken } from './calendlyAuth';
 import { registerProcessor, updateJobPayload } from '../services/asyncJobQueue';
 import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCalendlyWebhookCleanup, getOrphanedCalendlyWebhook, recordOrphanedCalendlyWebhook } from '../services/calendlyWebhookCleanupQueue';
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
-import { describeMetaAdsCapability, META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
+import { describeMetaAdsConnectionStatus } from '../utils/metaAdsConnectionStatus';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { findOwnUnipileAccount, planUnipileDisconnect } from '../services/unipileAccountOwnership';
 import { FathomApiService } from '../services/fathomApiService';
@@ -315,7 +315,8 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
       // Meta ad accounts only, and only when we can prove the answer — the same
       // annotation the agent's list_connected_accounts tool reports, so the model
       // and the account owner can never be told two different things (ENG-1158).
-      const adsCapability = describeMetaAdsCapability(acc as any);
+      const metaStatus = describeMetaAdsConnectionStatus(acc as any);
+      const adsCapability = metaStatus.capability;
 
       if (acc.platform === 'unipile') {
         // Unipile manages credentials; use the real status from their API
@@ -355,31 +356,15 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // services/smartleadConnection.ts, which sets this flag after a probe confirms it.
         status = 'disconnected';
         expiryMessage = 'Reconnect required — Smartlead rejected the API key';
-      } else if (adsCapability.ads_capable === false) {
-        // The token is valid and unexpired, but the Meta account never granted (or
-        // has since lost) ads_read/ads_management, so this ad account cannot serve
-        // the only thing it exists for. Reporting it as "Connected" is what let a
-        // multi-day zero-data reporting outage go unnoticed (ENG-1158) — surface it
-        // as needing reconnection so the row shows the Reconnect action.
+      } else if (acc.platform === 'lemlist' && (acc.config as any).needs_reconnect) {
+        // Lemlist rejected the API key (revoked or regenerated) — see services/lemlistConnection.ts.
         status = 'disconnected';
-        // ENG-3241: when the ad account itself refuses this person, reconnecting the
-        // same login changes nothing, so the row must not tell them it will. Keyed on
-        // the warning so the label can never disagree with the reason shown with it.
-        // An expired token does need a reconnect, whatever else is also wrong.
-        adAccountAccessNeeded = adsCapability.capability_warning === META_ADS_ASSET_ACCESS_MESSAGE &&
-          getTokenStatus(acc.config.token_expires_at) !== 'expired';
-        expiryMessage = adAccountAccessNeeded
-          ? 'Ad account access needed — ask an admin to add you in Meta Business Settings'
-          : 'Reconnect required — Meta Ads permission not granted';
-      } else if (
-        adsCapability.can_create_ads === false &&
-        ((acc.config as any).refresh_token || getTokenStatus(acc.config.token_expires_at) !== 'expired')
-      ) {
-        // ENG-2822: Page access is missing, which blocks only ad CREATION. Reads and
-        // reporting still work, so a live token stays connected but carries the reason.
-        // An expired token falls through so it still reports as expired.
-        status = 'active';
-        expiryMessage = adsCapability.capability_warning || 'Connected — Facebook Page access needed to create ads';
+        expiryMessage = 'Reconnect required — Lemlist rejected the API key';
+      } else if (metaStatus.override) {
+        // ENG-1158 / ENG-2822 / ENG-3241 — shared with the org list (ENG-3245).
+        status = metaStatus.override.status;
+        expiryMessage = metaStatus.override.expiry_message;
+        adAccountAccessNeeded = metaStatus.override.ad_account_access_needed;
       } else {
         // Accounts with a refresh token (e.g. Gmail) auto-renew — don't show the
         // short-lived access token expiry; just show them as permanently connected.
@@ -529,6 +514,10 @@ router.delete('/connected-accounts/:platform', authenticateToken, async (req: an
 
     // ENG-673: take AgentWeb's event webhook off the customer's Smartlead campaigns, with the key found while it is still stored. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' ? await prepareSmartleadEventCleanup(userId, `smartlead-${userId}`) : null;
+    // Lemlist: take AgentWeb's webhooks off the customer's Lemlist team, with the key read while it is still stored. Best effort.
+    // lemlistRuntime pulls in the CRM, alert and e-mail services, so it is loaded only when a Lemlist connection is removed.
+    // The webhooks come off first (waited for, at most 10 seconds in all, key read before the record is deleted); the record is removed whatever happens there.
+    if (platform === 'lemlist') await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, `lemlist-${userId}`);
 
     await deleteAccount(userId, platform);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
@@ -582,6 +571,8 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // ENG-673: only the caller's OWN Smartlead connection (id smartlead-<userId>): an admin whose delete of a teammate's id removes nothing must not
     // strip that teammate's webhooks. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' && accountId === `smartlead-${userId}` ? await prepareSmartleadEventCleanup(userId, accountId) : null;
+    // Same for Lemlist: only the caller's OWN connection, and the Lemlist code is loaded only then.
+    if (platform === 'lemlist' && accountId === `lemlist-${userId}`) await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, accountId);
 
     await deleteAccountById(userId, platform, storedAccountId);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());

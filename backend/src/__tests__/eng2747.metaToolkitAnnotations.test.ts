@@ -28,6 +28,7 @@ import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest';
+import { getYouTubeAdsToolkitManifest } from '../mcp/youtubeAdsToolkitManifest';
 import {
   annotateToolkitTools,
   CLOSED_WORLD_TOOLKIT_TOOLS,
@@ -49,7 +50,7 @@ const CONSERVATIVE: ToolkitToolAnnotations = {
 // ENG-3193 split call_meta_marketing_api and call_google_ads_api; their write and delete halves stay destructive.
 const MIXED = ['zoma_audiences_write', 'zoma_audiences_delete', 'meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove'];
 // Not read-only, but narrower than the conservative default.
-const NON_DESTRUCTIVE_WRITES = ['zoma_status', 'zoma_prepare_upload'];
+const NON_DESTRUCTIVE_WRITES = ['zoma_support_ticket', 'zoma_status', 'zoma_prepare_upload'];
 // Read-only but not in the shared read set (no outside call).
 const LOCAL_READS = ['ads_get_errors', 'ads_get_help_article', 'zoma_usage'];
 // In the shared read set (they change nothing in the ad account; Databricks may call them) but labelled
@@ -62,7 +63,7 @@ const hints = (a: Partial<ToolkitToolAnnotations> | undefined) =>
 
 function allAdvertised(): Advertised[] {
   return annotateToolkitTools([
-    ...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest(), ...getLinkedInAdsToolkitManifest(true),
+    ...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest(), ...getLinkedInAdsToolkitManifest(true), ...getYouTubeAdsToolkitManifest(),
   ]) as Advertised[];
 }
 

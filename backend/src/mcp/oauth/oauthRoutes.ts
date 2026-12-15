@@ -26,6 +26,7 @@ import {
   readRef,
   validateRef,
   ZOMA_DEVICE_OAUTH_CLIENT_ID,
+  ZOMA_PLAN_OAUTH_CLIENT_ID,
   type AttributionConfidence,
   type JourneyProduct,
 } from '../../services/journeyAttribution';
@@ -95,12 +96,15 @@ function attributeConsentSignup(
   ref: string | undefined,
 ) {
   const zomaDevice = clientId === ZOMA_DEVICE_OAUTH_CLIENT_ID;
+  // The website "Start your plan" sign-in: an account created there is not an MCP connection.
+  const zomaWebPlan = clientId === ZOMA_PLAN_OAUTH_CLIENT_ID;
+  const firstParty = zomaDevice ? 'zoma_device' : zomaWebPlan ? 'zoma_web_plan' : undefined;
   void noteSignup(
     userId,
     {
       product: attribution.product,
-      path: zomaDevice ? 'zoma_device' : 'oauth_direct',
-      client: zomaDevice ? 'zoma_device' : clientType,
+      path: firstParty ?? 'oauth_direct',
+      client: firstParty ?? clientType,
       ref,
       confidence: attribution.confidence,
     },
@@ -336,6 +340,8 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
+      const aimCode = req.query.aim_code;
+      if (typeof aimCode === 'string' && /^aim1\.[a-z]\.[0-9a-f]{16}\.[0-9a-z]{1,10}\.[0-9a-f]{24}$/.test(aimCode)) consentUrl.searchParams.set('aim_code', aimCode);
       consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());
     }
 
@@ -406,7 +412,8 @@ export function setupMcpOAuth(app: express.Express) {
     // here, where the client and product are finally known.
     const clientType = classifyMcpClient({ clientName: client.clientName, redirectUri: redirect_uri });
     attributeConsentSignup(userId, client_id, clientType, attribution, pending?.ref);
-    recordMcpOAuthAuthorized({
+    // The website "Start your plan" sign-in issues no token, so it is not counted as an MCP authorization.
+    if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
       product: attribution.product,
       userId,
       clientId: client_id,

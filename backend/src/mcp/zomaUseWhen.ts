@@ -81,6 +81,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   ads_boost_ig_post: 'wants to boost or promote an Instagram post',
   // Zoma account, uploads, audiences, reports
   zoma_status: 'is getting started, wants to connect their ad account, or asks why Zoma can\'t make changes yet',
+  zoma_support_ticket: 'encounters a Zoma bug or needs help with a persistent tool failure',
   zoma_usage: 'asks how much Zoma they have used this month or about their plan, overage or bill',
   zoma_prepare_upload: 'wants to use an image or video file on their computer in an ad',
   zoma_audiences_read: 'asks which Facebook or Instagram custom audiences they have, or which ad sets use an audience',
@@ -102,6 +103,9 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',
   // ENG-3231: the media wording is added by zomaUseWhen() only while ZOMA_X_ADS_MEDIA_ENABLED is on.
   x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, or promote existing posts',
+  // YouTube Ads
+  youtube_ads_read: 'asks how their YouTube ads (video, Shorts or Demand Gen campaigns) are doing, how many views they got, or why a YouTube campaign is not delivering',
+  youtube_ads_write: 'wants to create, turn on, pause or change the budget of a YouTube Demand Gen ad campaign (in-stream, in-feed or Shorts); classic Video campaigns are only read',
   // LinkedIn Ads
   linkedin_ads_read: 'asks about their LinkedIn ad campaigns, how they are performing, or how big a LinkedIn audience would be',
   linkedin_ads_write: 'wants to create, pause or turn on LinkedIn ad campaigns or ads, or change a LinkedIn campaign budget or bid',

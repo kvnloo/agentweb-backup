@@ -464,9 +464,10 @@ export class GoogleAdsService {
       this.callApi('POST', `/customers/${customerId}/${resource}:mutate`, accessToken, { operations }, loginCustomerId));
   }
 
-  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string): Promise<any> {
+  /** `validateOnly` makes Google check the whole request (all-or-nothing) without applying any of it. */
+  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string, opts?: { validateOnly?: boolean }): Promise<any> {
     return this.withConcurrentModificationRetry(() =>
-      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations }, loginCustomerId));
+      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations, ...(opts?.validateOnly === true ? { validateOnly: true } : {}) }, loginCustomerId));
   }
 
   /** Jittered backoff between CONCURRENT_MODIFICATION retries (overridable in tests). */

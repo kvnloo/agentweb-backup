@@ -197,7 +197,7 @@ export class OutlookService implements IEmailService {
           // own Sent Items, not just on the wire.
           saveToSentItems: true,
         },
-        auth,
+        { ...auth, signal: params.signal },
       );
     } catch (error: any) {
       throw graphError(error);

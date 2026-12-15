@@ -222,6 +222,8 @@ function approvalChatUrl(sessionId: string): string {
 const ZERO_ASSISTANT_REQUEUE_BASE_MS = 15 * 60 * 1000;
 const ZERO_ASSISTANT_REQUEUE_MAX_MS = 2 * 60 * 60 * 1000;
 const ZERO_ASSISTANT_MAX_REQUEUES = 3;
+// ENG-3221: consecutive drain-ceiling kills requeued without filing an issue.
+const DRAIN_SILENT_REQUEUES = 2;
 const SCHEDULED_CHATS_FEATURE: SubscriptionFeatureId = 'scheduled_chats';
 const SCHEDULED_CHATS_NOT_INCLUDED_ERROR = {
   error: 'Scheduled chats are not included in your current plan.',
@@ -9380,9 +9382,15 @@ export async function runScheduledChat(
     // Only the drain-ceiling shutdown qualifies — a subprocess crash ("Worker
     // process exited with code ...", OOM / instance replacement) is a real
     // incident and must still file (CodeRabbit on PR #3844).
-    const drainRequeuedFirstAttempt = isDrainCeilingShutdownError(error)
+    // ENG-3221: a run longer than the drain ceiling can be killed by two
+    // back-to-back deploys, so the first TWO consecutive drain kills are silent;
+    // the third files, and names the drain cause so oncall can tell infra churn
+    // from an agent failure.
+    const drainKill = isDrainCeilingShutdownError(error);
+    const consecutiveDrainKills = getZeroAssistantRetryCount(schedule) + 1;
+    const drainRequeuedFirstAttempt = drainKill
       && Boolean(zeroAssistantRequeuedAt)
-      && getZeroAssistantRetryCount(schedule) === 0;
+      && consecutiveDrainKills <= DRAIN_SILENT_REQUEUES;
     const skipAutoIssue = (workerShutdownInterrupted && Boolean(zeroAssistantRequeuedAt))
       || drainRequeuedFirstAttempt;
     void (skipAutoIssue ? Promise.resolve() : fileAutoIssue({
@@ -9402,6 +9410,7 @@ export async function runScheduledChat(
         'Is Test Run': isTest ? 'Yes' : 'No',
         'Zero Assistant Output': zeroAssistantOutput ? 'Yes' : 'No',
         ...(zeroAssistantRequeuedAt ? { 'Requeued At': zeroAssistantRequeuedAt } : {}),
+        ...(drainKill ? { 'Failure Cause': `drain-ceiling shutdown, ${consecutiveDrainKills} consecutive` } : {}),
         'Error Message': errorMessage,
         ...(originalMessage ? { 'Original Error (Bedrock/API)': originalMessage } : {}),
         // ENG-2758: one canonical per (source x errorClass), not one per schedule.

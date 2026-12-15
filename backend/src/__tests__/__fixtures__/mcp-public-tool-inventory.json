@@ -610,6 +610,64 @@
     }
   },
   {
+    "name": "call_stackadapt_reporting_api",
+    "listed": false,
+    "description": "Read-only reporting from the organization's connected StackAdapt account. Nothing in StackAdapt is changed. Actions: list_advertisers; list_campaigns (optionally for one advertiser_id); campaign_stats, line_item_stats and creative_stats for a start_date..end_date range (YYYY-MM-DD), optionally narrowed by advertiser_id or campaign_ids. Stats return spend, impressions, clicks, ctr (a fraction), conversions and cpa per row plus totals; truncated: true means only the first rows were read, so narrow the range or filters. Lists page with first and the returned next_cursor (pass it as after).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list_advertisers",
+            "list_campaigns",
+            "campaign_stats",
+            "line_item_stats",
+            "creative_stats"
+          ],
+          "description": "Which report to read."
+        },
+        "advertiser_id": {
+          "type": "string",
+          "description": "A StackAdapt advertiser id (from list_advertisers)."
+        },
+        "campaign_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "description": "StackAdapt campaign ids (from list_campaigns)."
+        },
+        "start_date": {
+          "type": "string",
+          "description": "First day of the range, YYYY-MM-DD. Required for the *_stats actions."
+        },
+        "end_date": {
+          "type": "string",
+          "description": "Last day of the range, YYYY-MM-DD, inclusive. Required for the *_stats actions."
+        },
+        "first": {
+          "type": "number",
+          "description": "Page size for the list actions (default 50, max 100)."
+        },
+        "after": {
+          "type": "string",
+          "description": "next_cursor from the previous page of a list action."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "cancel_smartlead_push",
     "listed": false,
     "description": "Cancel a Smartlead push for good; contacts already added stay in Smartlead (they can be removed there).",
@@ -818,6 +876,11 @@
         "content": {
           "type": "string",
           "description": "File text"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
@@ -1013,6 +1076,11 @@
         "file_key": {
           "type": "string",
           "description": "Stored file key (optional; disambiguates duplicate names)"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [
@@ -2711,6 +2779,87 @@
     }
   },
   {
+    "name": "get_lemlist_campaign_reply_settings",
+    "listed": false,
+    "description": "How one of the user's Lemlist campaigns handles replies (continue, pause or stop the contact), whether out-of-office detection is on, and whether the emails carry an unsubscribe link. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "get_lemlist_campaign_sequence",
+    "listed": false,
+    "description": "The steps of one of the user's Lemlist campaigns: type, delay, subject and the start of each message. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "get_lemlist_campaign_stats",
+    "listed": false,
+    "description": "How one of the user's Lemlist campaigns is doing since it was created, as Lemlist counts it (leads, sent, delivered, opened, clicked, replied, bounced, unsubscribed, interested, meetings). Read only; counts can lag a few minutes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "required": [
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "get_post_analytics",
     "listed": false,
     "description": "Engagement numbers (likes, comments, shares, impressions, clicks) for specific posts of one connected social account. account_id comes from list_connected_accounts; post_ids (1 to 5, no repeats; a LinkedIn urn, an Instagram media number or a YouTube video id) come from list_connected_account_posts. A post that could not be read comes back with an error text instead of numbers, or is left out (LinkedIn company-page posts the provider does not return are omitted). A personal LinkedIn post can cost five provider calls. The platform's quota is shared by every customer, so an answer is kept for 60 seconds and each caller has an allowance of 30 provider-call units a minute per account across the three social tools (posts 1, plus 5 per post with include_metrics; account metrics 4; post analytics 5 per post); a read can refresh and store the account owner's sign-in token and cache what it fetched. Any other argument is refused by name (userId, sessionId and llmModel are ignored by the server).",
@@ -3442,6 +3591,50 @@
     }
   },
   {
+    "name": "list_lemlist_campaigns",
+    "listed": false,
+    "description": "List the campaigns in the user's own connected Lemlist account, with their status and whether contacts can be added. Read only. Lemlist does the sending; AgentWeb never sends these emails.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
+    "name": "list_lemlist_senders",
+    "listed": false,
+    "description": "The email mailboxes the user's Lemlist team sends from (with Lemlist's health issues) and which team member sends which campaign. Give campaignId to see that campaign's sender pool. Read only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        }
+      },
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "list_memories",
     "listed": false,
     "description": "List the user's own memories (scope \"user\", the default) or the organization's (scope \"org\"), newest first, a page at a time. Returns id, category, content and dates, never embeddings. Pass nextCursor back as cursor for the next page.",
@@ -3992,6 +4185,27 @@
               "sender_id": {
                 "type": "string"
               }
+            }
+          }
+        },
+        "exit_conditions": {
+          "type": "object",
+          "description": "create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.",
+          "properties": {
+            "on_email_engagement": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "opened",
+                  "clicked",
+                  "replied"
+                ]
+              }
+            },
+            "on_linkedin_reply": {
+              "type": "boolean",
+              "description": "Exit when the lead replies to any LinkedIn message."
             }
           }
         },
@@ -5138,6 +5352,44 @@
     }
   },
   {
+    "name": "preview_lemlist_push",
+    "listed": false,
+    "description": "Check what adding a CRM list's contacts to one of the user's Lemlist campaigns would do, without changing anything: how many can be added, why others are skipped, and the campaign's warnings. Read only. Adding the contacts is done by the account owner (in Emma's chat), not over MCP.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "listId": {
+          "type": "string",
+          "description": "The CRM list (from list_lead_lists)."
+        },
+        "campaignId": {
+          "type": "string",
+          "description": "The id of one of the user's Lemlist campaigns, such as cam_AbC123 (from list_lemlist_campaigns)."
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Which Lemlist connection to use, only when more than one is available (the error lists them); by default the user's own, else the one a teammate shared."
+        },
+        "includeUnverified": {
+          "type": "boolean"
+        },
+        "cohort": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "listId",
+        "campaignId"
+      ],
+      "additionalProperties": false
+    },
+    "sideEffect": "read",
+    "gating": {
+      "internalOnly": false,
+      "requiresUserAccount": true
+    }
+  },
+  {
     "name": "preview_smartlead_push",
     "listed": false,
     "description": "Check what pushing a CRM list into one of the user's Smartlead campaigns would do, without changing anything: how many contacts can be added, why others are skipped, what blocks the push and what needs a decision. Read only. An agent cannot start the push: the result has a link where the person who owns the account reviews and approves it in AgentWeb.",
@@ -6013,6 +6265,11 @@
         "content": {
           "type": "string",
           "description": "New file text (replaces the old content)"
+        },
+        "request_ref": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The request this write answers (a ticket id or a link), at most 500 characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete."
         }
       },
       "required": [

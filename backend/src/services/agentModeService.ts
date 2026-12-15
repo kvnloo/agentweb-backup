@@ -74,7 +74,7 @@ import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
 import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
-import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
+import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
 import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
@@ -192,6 +192,7 @@ import { skillService, Skill } from './skillService';
 import { resolveUserSkillAccess } from './userSkillAccessService';
 import { renderHtmlToPdf } from './pdfRenderService';
 import { getAllowedSkills, getPublicAllowedSkills, resolveSkillsToToolNames, filterFunctionCalls } from './subscriptionService';
+import { LEMLIST_EMMA_TOOL_NAMES, isLemlistEmmaTool, lemlistEnabled } from './lemlistFlags';
 import type { LLMUsageData, LLMUsageContext } from '../utils/llmService';
 import { meterUserUsage } from './usageRecorderService';
 import { meterUsageFromResponse } from '../utils/llmClients';
@@ -541,6 +542,7 @@ import {
   collectPendingCreativeIds,
   computeMetaWriteManifestDigest,
   computeTrackingOverrideDigest,
+  computeToolkitTrackingWaiverDigest,
   trackingOverrideTokenMatches,
 } from './metaLaunchGate';
 import { buildSandboxFetchHtml } from './sandboxTrackingPreflight';
@@ -5513,8 +5515,14 @@ export class AgentModeService {
 
         // ENG-2863: serial-read spiral — one independent read per step burns the step cap.
         if (recordSerialReadStep(serialReadState, responseMessage.tool_calls)) {
-          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge`);
-          (messages as any[]).push({ role: 'system', content: SERIAL_READ_BATCH_MESSAGE });
+          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge #${serialReadState.nudges}`);
+          (messages as any[]).push({
+            role: 'system',
+            content: serialReadNudgeMessage(
+              serialReadState,
+              requiredToolsBudgetNote(uncalledRequiredTools(requiredToolNamesForTurn, toolCalls)),
+            ),
+          });
         }
 
         // Do not append an assistant message; tool messages above are sufficient for model continuation
@@ -7027,6 +7035,16 @@ export class AgentModeService {
     'cancel_smartlead_push',
     'release_leads_from_smartlead',
 
+    // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED): the user's own Lemlist account; starting a push and changing a campaign are approval-card gated
+    'list_lemlist_campaigns',
+    'get_lemlist_campaign_sequence',
+    'list_lemlist_senders',
+    'get_lemlist_campaign_stats',
+    'get_lemlist_campaign_reply_settings',
+    'update_lemlist_campaign_reply_settings',
+    'preview_lemlist_push',
+    'start_lemlist_push',
+
     // Scheduled Chat Management
     'list_scheduled_chats',
     'manage_scheduled_chat',
@@ -8159,6 +8177,10 @@ export class AgentModeService {
 
     addCompanionTools(allowedToolNames);
 
+    // The Lemlist tools are foundation tools, but the model is offered them only while the integration is switched on (read on every turn, so a
+    // flag flip takes effect on the next one). Dropped last so that no skill, catch-all or companion list can bring them back.
+    if (!lemlistEnabled()) LEMLIST_EMMA_TOOL_NAMES.forEach(name => allowedToolNames.delete(name));
+
     let installedSkillContextMsg = '';
     const skillLines: string[] = [];
     if (associatedSkills.length) {
@@ -8247,6 +8269,27 @@ export class AgentModeService {
     return installSkillsTool ? [installSkillsTool.definition] : [];
   }
 
+  /**
+   * ENG-2491: a connection-gated tool (StackAdapt reporting) is offered exactly when the user's org has the
+   * connection, whatever the plan or installed skills say: removed otherwise, added when connected. Any failure
+   * to check hides it (hasStackAdaptConnection answers false). `allowedToolNames` is the turn's dispatch allow-set
+   * (the same Set the caller passes as the skill filter); it is kept in step so an offered tool is also callable,
+   * the way applyEvaluationWorkspaceListing keeps it in step for evaluation_workspace.
+   */
+  private async applyConnectionGatedTools(tools: any[], userId: string, allowedToolNames?: Set<string>): Promise<any[]> {
+    const name = 'call_stackadapt_reporting_api';
+    // Definitions here are wire format ({ type: 'function', function: { name } }); `name` covers a flat definition.
+    const without = tools.filter(t => (t?.function?.name ?? t?.name) !== name);
+    const { hasStackAdaptConnection } = await import('./stackadapt/stackadaptConnection');
+    const definition = this.toolRegistry.getTool(name)?.definition;
+    if (!definition || !(await hasStackAdaptConnection(userId))) {
+      allowedToolNames?.delete(name);
+      return without;
+    }
+    allowedToolNames?.add(name);
+    return [...without, definition];
+  }
+
   public async getFilteredTools(
     userId: string,
     precomputedAllowedSkillToolNames?: Set<string>,
@@ -8263,8 +8306,10 @@ export class AgentModeService {
         ? allInternalTools.filter(tool => precomputedAllowedSkillToolNames.has(tool.name))
         : allInternalTools;
 
-      // 3. Map back to wire-format definitions for the LLM
-      const definitions = contextAwareTools.map(t => t.definition);
+      // 3. Map back to wire-format definitions for the LLM. Lemlist's tools are offered only while the integration is on (see buildSkillContext);
+      // this is the last gate before the model, so it also covers sessions with no skill filter and subscriptions that allow every tool.
+      const lemlistOn = lemlistEnabled();
+      const definitions = contextAwareTools.filter(t => lemlistOn || !isLemlistEmmaTool(t.name)).map(t => t.definition);
 
       // 4. Apply Subscription Filtering
       // Resolve skill IDs to tool names for the subscription filter step.
@@ -8313,7 +8358,7 @@ export class AgentModeService {
         });
       }
 
-      return filterFunctionCalls(definitions, allowedFunctionCalls);
+      return await this.applyConnectionGatedTools(filterFunctionCalls(definitions, allowedFunctionCalls), userId, precomputedAllowedSkillToolNames);
     } catch (error) {
       console.error('Error filtering tools:', error);
       // Fallback: return only install_skills to be safe, or empty array
@@ -12095,7 +12140,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
 
     const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({ accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined });
+    throw buildMetaAdsScopeError({
+      accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined,
+      tier: selected?.config?.ads_scope_tier,
+    });
   }
 
   /**
@@ -16219,13 +16267,37 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
 
   public async dispatchToolkitConfirmedMetaWrite(
     userId: string,
-    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+    dispatchIn: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any; tracking_waiver_token?: string },
   ): Promise<{ result: MetaApiResult; createdId?: string }> {
+    // ENG-3358: a tracking waiver counts only when its HMAC matches this exact write. The toolkit
+    // mints it solely for a confirm whose preview stated the waiver; anything else runs the gate.
+    const { tracking_waiver_token: waiverToken, ...dispatch } = dispatchIn;
+    const waiverApproved = waiverToken !== undefined &&
+      trackingOverrideTokenMatches(waiverToken, computeToolkitTrackingWaiverDigest(getJwtSecret(), dispatch));
     const result = await this.dispatchAuthorizedMetaWrite(
       userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
-      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, waiverApproved, undefined,
     );
     return { result, createdId: AgentModeService.extractDispatchedObjectId(result) };
+  }
+
+  /**
+   * ENG-3358: the tracking gate a Meta Toolkit write would hit, run at PREVIEW time so the preview
+   * can state the outcome (notes, or that the check will be waived and why). Decides only: no
+   * ledger row, nothing sent to Meta. `gated: false` when the write starts no delivery.
+   */
+  public async toolkitMetaTrackingCheck(
+    userId: string,
+    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+  ): Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }> {
+    const gate = await this.runLaunchTrackingGate(
+      userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined, true,
+    );
+    if (!gate) return { gated: false, proceed: true, notes: [] };
+    return gate.proceed
+      ? { gated: true, proceed: true, notes: gate.notes ?? [] }
+      : { gated: true, proceed: false, reason: String(gate.blockResult?.error ?? 'The tracking pre-flight blocked this launch.'), notes: [] };
   }
 
   /** Read-only signals tools reuse the same account-bound credential resolver as other toolkit reads. */
@@ -16507,6 +16579,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
+  }
+
+  /**
    * ENG-3033: create the ad creative that points at an existing Instagram post, on the caller's
    * own ad account. metaToolkitBoost proves the Instagram account, Page and post belong to the
    * account before calling. A creative cannot spend. `outcomeUnknown` marks a failure without a
@@ -16695,53 +16776,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       params = { ...params };
       delete (params as any).override_tracking_check;
     }
-    if (isMetaSpendStartingWrite(entity_type, action, params)) {
-      const gateCreds = await this.getMetaCredentials(userId, account_id);
-      // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
-      // the parent campaign to scope its tracking checks — and blocked such calls with
-      // "no campaign was identified" even though Meta carries campaign_id on the ad
-      // object. Resolve the parent instead of refusing a call whose campaign is one
-      // read away. A failed lookup falls through with the campaign still unset, so the
-      // gate blocks loudly exactly as before: failure to verify is never permission to
-      // proceed.
-      const gateCampaignId = await resolveMetaActivationCampaignId({
-        entityType: entity_type,
-        campaignId: campaign_id,
-        adId: ad_id,
-        adSetId: ad_set_id,
-        accessToken: gateCreds.accessToken,
-        accountId: gateCreds.accountId,
-        resolver: metaService,
-      });
-      // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
-      // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
-      // real fetcher); for a sandbox account, answers destination checks from its own frozen
-      // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
-      const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
-      const gate = await runMetaTrackingGate(
-        gateCreds,
-        gateCampaignId,
-        `${entity_type}_${action}`,
-        overrideTrackingCheck,
-        sessionId,
-        { fetchHtml: sandboxFetchHtml },
-        // Activating one ad is judged on that ad's own destination, not its siblings'.
-        entity_type === 'AD' ? ad_id : undefined,
-        /*
-         * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
-         * has to come from the request itself or it ships unchecked. Meta carries the
-         * destination on the creative, which is why several shapes are possible here.
-         */
-        collectPendingDestinations(entity_type, action, params),
-        /*
-         * And when the ad references an existing creative by id instead of inlining one —
-         * the documented path — the destination is on that creative, so the gate resolves
-         * it through Graph rather than checking nothing.
-         */
-        collectPendingCreativeIds(entity_type, action, params),
-      );
-      if (!gate.proceed) return gate.blockResult as MetaApiResult;
-    }
+    const gate = await this.runLaunchTrackingGate(
+      userId, entity_type, action, account_id, campaign_id, ad_set_id, ad_id, params, overrideTrackingCheck, sessionId, false,
+    );
+    if (gate && !gate.proceed) return gate.blockResult as MetaApiResult;
 
     // ENG-1635: wrapped in an IIFE (rather than each case returning directly, as
     // before) purely so an authorized write's outcome can be recorded right after
@@ -16808,7 +16846,88 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (isWrite && shapedResult && (shapedResult as any).success === false) {
       metaWriteRateShaper.releaseBudgetEdit(entity_type, shapedObjectId);
     }
+    // ENG-3358: what the goal-aware gate decided without blocking (e.g. only clicks measured).
+    if (gate?.notes?.length && shapedResult && typeof shapedResult === 'object') {
+      return { ...shapedResult, trackingNotes: gate.notes } as MetaApiResult;
+    }
     return shapedResult;
+  }
+
+  /**
+   * ENG-941/ENG-3358: the deterministic tracking pre-flight for one authorized write. Returns
+   * undefined when the write starts no delivery (nothing to check). `dryRun` (Meta Toolkit
+   * preview) decides without writing a ledger row. Shared by dispatch and the toolkit preview so
+   * both see the same verdict.
+   */
+  private async runLaunchTrackingGate(
+    userId: string,
+    entity_type: string,
+    action: string,
+    account_id: string,
+    campaign_id: string | undefined,
+    ad_set_id: string | undefined,
+    ad_id: string | undefined,
+    params: any,
+    overrideTrackingCheck: boolean,
+    sessionId: string | undefined,
+    dryRun: boolean,
+  ): Promise<{ proceed: boolean; blockResult?: any; notes?: string[] } | undefined> {
+    /*
+     * ENG-3358: an ad set changing its optimization goal while it delivers is gated against the
+     * NEW goal, like an activation (the gate skips the check when the ad set is not delivering).
+     * Same test as metaLaunchGate.isMetaOptimizationGoalChange, inlined because several suites mock
+     * that module with only the names they use.
+     */
+    const goalChange = entity_type === 'AD_SET' && action === 'UPDATE' &&
+      typeof params?.optimization_goal === 'string' && params.optimization_goal.trim() !== '';
+    if (!isMetaSpendStartingWrite(entity_type, action, params) && !goalChange) return undefined;
+    const gateCreds = await this.getMetaCredentials(userId, account_id);
+    // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
+    // the parent campaign to scope its tracking checks — and blocked such calls with
+    // "no campaign was identified" even though Meta carries campaign_id on the ad
+    // object. Resolve the parent instead of refusing a call whose campaign is one
+    // read away. A failed lookup falls through with the campaign still unset, so the
+    // gate blocks loudly exactly as before: failure to verify is never permission to
+    // proceed.
+    const gateCampaignId = await resolveMetaActivationCampaignId({
+      entityType: entity_type,
+      campaignId: campaign_id,
+      adId: ad_id,
+      adSetId: ad_set_id,
+      accessToken: gateCreds.accessToken,
+      accountId: gateCreds.accountId,
+      resolver: metaService,
+    });
+    // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
+    // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
+    // real fetcher); for a sandbox account, answers destination checks from its own frozen
+    // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
+    const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
+    const gate = await runMetaTrackingGate(
+      gateCreds,
+      gateCampaignId,
+      `${entity_type}_${action}`,
+      overrideTrackingCheck,
+      sessionId,
+      { fetchHtml: sandboxFetchHtml },
+      // Activating one ad is judged on that ad's own destination, not its siblings'.
+      entity_type === 'AD' ? ad_id : undefined,
+      /*
+       * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
+       * has to come from the request itself or it ships unchecked. Meta carries the
+       * destination on the creative, which is why several shapes are possible here.
+       */
+      collectPendingDestinations(entity_type, action, params),
+      /*
+       * And when the ad references an existing creative by id instead of inlining one —
+       * the documented path — the destination is on that creative, so the gate resolves
+       * it through Graph rather than checking nothing.
+       */
+      collectPendingCreativeIds(entity_type, action, params),
+      // ENG-3358: lets the gate read the ad sets this write puts live and decide per optimization goal.
+      { entityType: entity_type, action, adSetId: ad_set_id, adId: ad_id, params, dryRun },
+    );
+    return gate;
   }
 
   /**

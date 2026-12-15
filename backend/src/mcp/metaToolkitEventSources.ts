@@ -19,6 +19,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
@@ -99,6 +100,34 @@ export interface MetaEventSourceDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3289: shadow-only risk telemetry on connect/disconnect PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3289 (child of ENG-1970): map a pixel<->catalog connect/disconnect to a risk-policy change.
+ * Connecting or disconnecting an event source changes how catalog events are matched to products,
+ * so it is a conversion_definition change; the inverse tool undoes it, so it is reversible.
+ * Shadow/telemetry only; returns null for read tools.
+ */
+export function metaEventSourceChangeToCampaignChange(
+  name: MetaEventSourceToolName, userId: string, accountId: string, input: { catalogId: string; pixelId: string },
+): CampaignChange | null {
+  if (name !== 'meta_event_source_connect' && name !== 'meta_event_source_disconnect') return null;
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:catalog:${input.catalogId}`,
+    kind: 'conversion_definition', field: 'event_source',
+    value: { action: name === 'meta_event_source_connect' ? 'connect' : 'disconnect', pixelId: input.pixelId },
+    reversible: true,
+  };
+}
+
+function defaultMetaEventSourceShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -335,7 +364,19 @@ export async function runMetaEventSourceTool(
       ].join('\n');
       const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-      if (confirm !== true) return freshPreview();
+      if (confirm !== true) {
+        // Shadow mode (ENG-3289): no standing authorization is passed; classification is telemetry only.
+        try {
+          const change = metaEventSourceChangeToCampaignChange(name, userId, accountId, { catalogId, pixelId });
+          if (change) {
+            const pending = (deps.shadowClassify ?? defaultMetaEventSourceShadowClassify)(change, classifyCampaignChange(change, null));
+            if (pending) pending.catch(() => undefined);
+          }
+        } catch {
+          /* telemetry must never break a preview */
+        }
+        return freshPreview();
+      }
       if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
         return {
           ...freshPreview(),
