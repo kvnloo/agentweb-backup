@@ -227,13 +227,29 @@ describe("sign-up attribution when the sink or the services around it misbehave"
     const { flow, outbox, sink, warn, advance } = setup({ ready: false, accept: () => [], maxAgeMs: 60 * 60 * 1000 });
     await flow.recordSignupAttribution(NEW);
     await flow.recordSignupAttribution({ ...NEW, accountId: "acc2" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "acc3" });
     advance(61 * 60 * 1000);
-    outbox.items.get("acc2")!.createdAt = iso(T0 + 61 * 60 * 1000 - 30 * 1000); // this one is only 30 seconds old
+    outbox.items.get("acc2")!.createdAt = iso(T0 + 61 * 60 * 1000 - 30 * 1000); // only 30 seconds old
+    outbox.items.get("acc3")!.createdAt = iso(T0 + 61 * 60 * 1000 - 5 * 60 * 1000); // 5 minutes old: would be claimed and sent if the sink were ready
     expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 1 });
     expect(outbox.items.get("acc1")?.status).toBe("expired");
     expect(outbox.items.get("acc2")?.status).toBe("pending");
+    expect(outbox.items.get("acc3")?.status).toBe("pending");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("given up"));
-    expect(sink.deliver).toHaveBeenCalledTimes(2); // only the two first tries, made at sign-up; the recovery pass sent nothing
+    expect(sink.deliver).toHaveBeenCalledTimes(3); // only the three first tries, made at sign-up; the recovery pass sent nothing
+  });
+
+  it("says once why a sink is not ready when it fails to answer, and still gives up old records", async () => {
+    const { flow, outbox, sink, warn, advance } = setup({ accept: () => [], maxAgeMs: 60 * 60 * 1000 });
+    (sink.ready as jest.Mock).mockRejectedValue(Object.assign(new Error("cannot import"), { code: "ERR_MODULE_NOT_FOUND" }));
+    await flow.recordSignupAttribution(NEW);
+    advance(61 * 60 * 1000);
+    expect(await flow.recoverSignupAttribution()).toEqual({ delivered: 0, expired: 1 });
+    await flow.recoverSignupAttribution();
+    const said = warn.mock.calls.map((c) => c[0] as string).filter((l) => l.includes("not ready"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain("ERR_MODULE_NOT_FOUND");
+    expect(outbox.items.get("acc1")?.status).toBe("expired");
   });
 
   it("shutdown waits for a record that is still waiting for its code to be read", async () => {
