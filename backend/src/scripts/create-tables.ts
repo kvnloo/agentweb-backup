@@ -2294,6 +2294,30 @@ export const createSmartleadPushRunsTable = async () => {
  * no GSI. Items are `device#<sha256>`, `usercode#<CODE>` and `token#<sha256>`; device and user-code items carry a `ttl` (epoch seconds).
  * The table was first created by hand, so this definition only matters for a fresh environment; an existing table is left as it is.
  */
+export const createAimSignupOutboxTable = async () => {
+  // ENG-3386: Zoma sign-up records waiting for C-suite (services/aimSignupOutbox.ts). Must stay identical to AIM_SIGNUP_OUTBOX_TABLE_SPEC there.
+  const params: AWS.DynamoDB.CreateTableInput = {
+    TableName: `${TABLE_PREFIX}AW-AimSignupOutbox`,
+    AttributeDefinitions: [{ AttributeName: 'accountId', AttributeType: 'S' }],
+    KeySchema: [{ AttributeName: 'accountId', KeyType: 'HASH' }],
+    BillingMode: 'PAY_PER_REQUEST',
+  };
+  try { await dynamodb.createTable(params).promise(); console.log(`Created ${params.TableName} table`); }
+  catch (error: any) { if (error.code !== 'ResourceInUseException') throw error; }
+  try {
+    await dynamodb.waitFor('tableExists', { TableName: params.TableName }).promise();
+    await dynamodb.updateTimeToLive({
+      TableName: params.TableName,
+      TimeToLiveSpecification: { Enabled: true, AttributeName: 'ttl' },
+    }).promise();
+    console.log(`Enabled TTL on ${params.TableName} (attribute: ttl)`);
+  } catch (error: any) {
+    if (!(error.code === 'ValidationException' && /already enabled/i.test(error.message || ''))) {
+      console.warn(`[create-tables] Could not enable TTL on ${params.TableName}: ${error.code || error.message}.`);
+    }
+  }
+};
+
 export const createZomaDeviceAuthTable = async () => {
   const params: AWS.DynamoDB.CreateTableInput = {
     TableName: `${TABLE_PREFIX}AW-ZomaDeviceAuth`,
@@ -3048,6 +3072,7 @@ const main = async () => {
     await createLlmConnectionsTable();
     await createAttemptUsageTable();
     await createSmartleadPushRunsTable();
+    await createAimSignupOutboxTable();
     await createLandingPagesTable();
     await createAccountMemoryTable();
     await createOrgMemoryTable();
