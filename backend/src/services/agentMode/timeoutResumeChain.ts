@@ -73,6 +73,8 @@ export interface ChainDeps {
   cancelRound?(sessionId: string): void;
   /** a short visible assistant message in the session (the same append the recovery warning uses) */
   appendWarning?(text: string): Promise<void>;
+  /** a persisted, visible assistant progress note, pushed before generation starts */
+  appendProgress?(text: string): Promise<void>;
 }
 
 type Logged = Record<string, unknown>;
@@ -311,6 +313,15 @@ export async function runTimeoutResumeRound(ctx: ChainContext, round: number, di
         deps.cancelRound?.(ctx.sessionId);
       })
       : undefined;
+    // Only the winner of round two's pending -> running transition announces continuation.
+    // Recovery of an already-running round advances to the next round, so cannot repeat it.
+    if (owner !== undefined && round === 2 && deps.appendProgress) {
+      try {
+        await deps.appendProgress('Emma is continuing automatically. No need to reply. Sending a message stops automatic continuation.');
+      } catch (error) {
+        deps.log(JSON.stringify({ event: 'timeout_resume', sessionId: ctx.sessionId, chainId: ctx.chainId, round, action: 'note_failed', error: (error as Error)?.name ?? 'Error' }));
+      }
+    }
     result = await deps.runRound({
       directive, turnStartMs, deadlineMs: turnStartMs + deps.roundTimeoutMs, chainId: ctx.chainId, round,
       ...(owner !== undefined ? { fence, owner } : {}),

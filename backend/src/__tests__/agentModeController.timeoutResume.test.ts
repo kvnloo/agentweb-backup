@@ -9,6 +9,7 @@
  *  - Stop ends a live chain.
  */
 import { Request, Response } from 'express';
+import { io } from '../server';
 
 jest.mock('../services/chatbotService', () => ({
   chatbotDb: {
@@ -350,6 +351,103 @@ describe('ENG-3394: portal /generate timeout resume', () => {
     expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
     expect(mockWorker.runInWorker.mock.calls[0][0]).not.toHaveProperty('timeoutResume');
     expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it.each(['list', 'no-list'] as const)('note4516 persists and pushes one progress note before generation, retained after response saves: %s', async mode => {
+    setOrgOptIn(true);
+    const note = 'Emma is continuing automatically. No need to reply. Sending a message stops automatic continuation.';
+    const events: string[] = [];
+    const emit = jest.fn((event: string, payload: any) => {
+      if (event === 'session-message-appended' && payload.message.content === note) {
+        events.push('socket');
+        expect(messages.filter(m => m.content === note)).toHaveLength(1);
+      }
+    });
+    (io.to as jest.Mock).mockReturnValue({ emit });
+    const addOne = mockChatbotDb.addMessageToSession.getMockImplementation()!;
+    mockChatbotDb.addMessageToSession.mockImplementation(async (...args) => {
+      if (args[1].content === note) {
+        events.push('persist');
+        expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ round: 2, phase: 'running' });
+        expect(activeSessionGenerations.has(sessionId)).toBe(true);
+      }
+      return addOne(...args);
+    });
+    mockChatbotDb.addMessagesToSession.mockImplementation(async (_sid, batch) => {
+      messages.push(...structuredClone(batch));
+      return { messages: structuredClone(messages) } as any;
+    });
+    // Copies emulate storage reads: no shared-array alias can preserve a lost note accidentally.
+    const getSession = mockChatbotDb.getChatSession.getMockImplementation()!;
+    mockChatbotDb.getChatSession.mockImplementation(async (...args) => structuredClone(await getSession(...args)));
+    const release = jest.fn(async () => {});
+    (sessionActiveRunGuard.claim as jest.Mock).mockImplementation(async () => {
+      if (mockStoreBox.store.peek(sessionId)?.round === 2) events.push('shared-lock');
+      return { status: 'claimed', release };
+    });
+    mockWorker.runInWorker.mockImplementation(async (input: any) => {
+      const round = input.timeoutResume.round;
+      if (round === 1) expect(messages.some(m => m.content === note)).toBe(false);
+      else {
+        events.push(`generate-${round}`);
+        // Check captured worker history after completion so assertion errors are not swallowed as worker failures.
+      }
+      if (mode === 'list') { recordDone((round - 1) * 2, round); recordDone((round - 1) * 2 + 1, round); }
+      else messages.push(
+        { role: 'assistant', tool_calls: [{ id: `read-${round}`, function: { name: 'web_search', arguments: JSON.stringify({ q: `market-${round}` }) } }] },
+        { role: 'tool', tool_call_id: `read-${round}`, content: `Novel findings ${round}`, timestamp: new Date().toISOString() },
+      );
+      return result({ content: `Finished round ${round}.`, truncatedByTimeBudget: round < 3,
+        responseMessages: [{ role: 'assistant', content: `Finished round ${round}.` }] }) as any;
+    });
+    const req = makeReq();
+    if (mode === 'no-list') req.body.userMessage = 'Research the market';
+    await agentModeController.generateResponse(req, makeRes());
+    await until(() => mockStoreBox.store.peek(sessionId)?.status === 'stopped');
+    await cronJobRegistry.drain(1000);
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(3);
+    expect(events).toEqual(['shared-lock', 'persist', 'socket', 'generate-2', 'generate-3']);
+    for (const [input] of mockWorker.runInWorker.mock.calls.slice(1)) {
+      expect(input.sessionHistory.filter((m: any) => m.content === note)).toHaveLength(1);
+    }
+    const persisted = (await chatbotDb.getChatSession(sessionId, true))!.messages;
+    expect(persisted.filter(m => m.content === note)).toEqual([expect.objectContaining({ role: 'assistant', metadata: expect.objectContaining({ timestamp: expect.any(String) }) })]);
+    expect(persisted.find(m => m.content === note)!.metadata?.isErrorMessage).not.toBe(true);
+    expect(persisted.findIndex(m => m.content === note)).toBeLessThan(persisted.findIndex(m => m.content === 'Finished round 2.'));
+    expect(persisted.some(m => m.content === 'Finished round 3.')).toBe(true);
+    expect(mockChatbotDb.addMessageToSession.mock.calls.filter(([, m]) => m.content === note)).toHaveLength(1);
+    expect(emit.mock.calls.filter(([event, p]) => event === 'session-message-appended' && p.message.content === note)).toEqual([
+      ['session-message-appended', { sessionId, message: { role: 'assistant', content: note } }],
+    ]);
+    expect(io.to).toHaveBeenCalledWith(`user:${ownerId}`);
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['shared-busy', 'local-busy', 'claim-lost', 'save-failed'] as const)('note4516 real adapter handles %s without a false socket announcement', async failure => {
+    setOrgOptIn(true);
+    const note = 'Emma is continuing automatically. No need to reply. Sending a message stops automatic continuation.';
+    const emit = jest.fn();
+    (io.to as jest.Mock).mockReturnValue({ emit });
+    const start = jest.spyOn(mockStoreBox.store, 'startRound');
+    if (failure === 'claim-lost') start.mockResolvedValue(false);
+    if (failure === 'shared-busy') (sessionActiveRunGuard.claim as jest.Mock).mockResolvedValueOnce({ status: 'skipped' }).mockResolvedValue({ status: 'busy' });
+    if (failure === 'local-busy') start.mockImplementation(async () => { throw new Error('start must not be reached'); });
+    const addOne = mockChatbotDb.addMessageToSession.getMockImplementation()!;
+    mockChatbotDb.addMessageToSession.mockImplementation(async (...args) => {
+      if (args[1].content === note && failure === 'save-failed') throw new Error('save unavailable');
+      return addOne(...args);
+    });
+    mockWorker.runInWorker.mockImplementationOnce(async () => {
+      recordDone(0, 1);
+      return result({ truncatedByTimeBudget: true }) as any;
+    }).mockResolvedValue(result() as any);
+    await agentModeController.generateResponse(makeReq(), makeRes());
+    if (failure === 'local-busy') activeSessionGenerations.add(sessionId);
+    await cronJobRegistry.drain(1000);
+    expect(messages.filter(m => m.content === note)).toEqual([]);
+    expect(emit.mock.calls.filter(([event, p]) => event === 'session-message-appended' && p.message.content === note)).toEqual([]);
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(failure === 'save-failed' ? 2 : 1);
+    if (failure === 'local-busy') expect(start).not.toHaveBeenCalled();
   });
 
   it('opted in: a soft timeout after two of six resumes at item three as a hidden continuation, then stops when done', async () => {

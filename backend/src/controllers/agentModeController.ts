@@ -2325,11 +2325,11 @@ async function armTimeoutResumeChain(
   }
 }
 
-/** A visible assistant warning in the session, pushed to the open chat (recovery warnings and stop notes). */
-async function appendTimeoutResumeWarning(sessionId: string, userId: string | undefined, text: string): Promise<void> {
+/** A visible assistant note in the session, persisted before it is pushed to the open chat. */
+async function appendTimeoutResumeNote(sessionId: string, userId: string | undefined, text: string, isErrorMessage = true): Promise<void> {
   const nowIso = new Date().toISOString();
   await chatbotDb.addMessageToSession(sessionId, {
-    role: 'assistant', content: text, timestamp: nowIso, metadata: { timestamp: nowIso, isErrorMessage: true },
+    role: 'assistant', content: text, timestamp: nowIso, metadata: { timestamp: nowIso, isErrorMessage },
   } as any);
   if (userId) {
     const { io } = await import('../server');
@@ -2419,7 +2419,8 @@ function timeoutResumeChainDeps(
         .catch((err) => console.error(JSON.stringify({ event: 'timeout_resume', sessionId, action: 'round_failed', error: (err as Error)?.name ?? 'Error' })));
     },
     log: (line) => console.log(line),
-    appendWarning: (text) => appendTimeoutResumeWarning(sessionId, userId, text),
+    appendWarning: (text) => appendTimeoutResumeNote(sessionId, userId, text),
+    appendProgress: (text) => appendTimeoutResumeNote(sessionId, userId, text, false),
     runRound: async ({ directive, turnStartMs, chainId, round, fence, owner }) => {
       const generation = generateSessionResponse(
         sessionId,
@@ -2533,7 +2534,7 @@ export async function reconcileTimeoutResumeRounds(sessionIds?: string[]): Promi
       enabled: hasTimeoutResumeAllowlist,
       now: Date.now,
       depsFor: (ctx, run) => timeoutResumeChainDeps(store, ctx, run.model, run.delegated === true),
-      appendWarning: appendTimeoutResumeWarning,
+      appendWarning: appendTimeoutResumeNote,
       log: (line) => console.log(line),
     }, sessionIds);
   } catch (err) {
