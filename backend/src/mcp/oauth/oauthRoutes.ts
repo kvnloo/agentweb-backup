@@ -37,6 +37,7 @@ import { isDatabricksClient } from '../zomaDatabricksReadOnly';
 import { zomaDatabricksLaunchEnabled } from '../../services/zomaOpenWindow';
 import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
 
 /**
  * Middleware: accept the user's JWT either from the Authorization header
@@ -340,8 +341,8 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
-      const aimCode = req.query.aim_code;
-      if (typeof aimCode === 'string' && /^aim1\.[a-z]\.[0-9a-f]{16}\.[0-9a-z]{1,10}\.[0-9a-f]{24}$/.test(aimCode)) consentUrl.searchParams.set('aim_code', aimCode);
+      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]);
+      if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
       consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());
     }
 
