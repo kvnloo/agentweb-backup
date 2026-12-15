@@ -8,6 +8,7 @@ import { startLemlistSettingsRefresh } from '../services/lemlistSettings';
 import { installWorkerShutdownGuards } from './workerShutdownGuards';
 import { installSandboxMetaInterceptorAtBoot } from '../services/sandbox/bootstrap';
 import { shouldBootstrapBackgroundJobs } from '../utils/instanceState';
+import { runInTimeoutResumeScope } from '../services/agentMode/timeoutResumeGuard';
 import { withRunFunding, noteRunFundingUnset, resolveRunFunding, type RunFunding } from '../services/funding/runFunding';
 
 // Survive the OS process-group/cgroup SIGTERM on deploy so an in-flight scheduled run
@@ -165,6 +166,7 @@ process.on('message', async (message: any) => {
         isUnattendedRun,
         runFunding,
         modelRouting,
+        timeoutResume,
       } = message.params;
 
       // ENG-1816 F1: enter the ambient store BEFORE calling into agentModeService, so
@@ -199,7 +201,8 @@ process.on('message', async (message: any) => {
 
       const isCancelled = () => cancelledRequestIds.has(requestId);
 
-      const result = await withRunFunding(effectiveRunFunding, () =>
+      // ENG-3394: absent for every caller but an opted-in portal /generate turn — then a no-op.
+      const result = await withRunFunding(effectiveRunFunding, () => runInTimeoutResumeScope(timeoutResume, () =>
         agentModeService.generateMarketingResponse(
           messageContent,
           sessionHistory,
@@ -233,7 +236,7 @@ process.on('message', async (message: any) => {
           // ENG-669 PR-C: must stay LAST, matching generateMarketingResponse's own final parameter.
           modelRouting,
         ),
-      );
+      ));
 
       // Clean up cancelled flag
       cancelledRequestIds.delete(requestId);
