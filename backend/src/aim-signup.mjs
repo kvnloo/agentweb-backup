@@ -90,7 +90,8 @@ export function deliverSignups(items) {
     // ('sending', 'off', 'not_set', ...) means this send did not look at our rows.
     if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return [];
     // A refusal because this server's clock is ahead of the platform's is not for good: leave the record queued.
-    if (clockAhead) return [];
+    // The kit has already counted the row as refused and will not write it again, so it is started afresh: the next offer writes it again.
+    if (clockAhead) { state = undefined; return []; }
     // Only these outcomes mean our rows were handled: stored, refused for good, an earlier refusal still standing, or sent with a
     // count check that disagrees. Any other error (a timeout, a failed read) with nothing "left" is not an answer about our rows.
     if (!(last.ok === true || last.error === 'rows_refused' || last.error === 'refused_before' || last.error === 'rows_missing')) return [];
