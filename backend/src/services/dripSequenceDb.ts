@@ -218,6 +218,8 @@ export interface SequenceEnrollment {
   lastEmailSentAt?: string;
   /** Absent on enrollments whose emails all predate ENG-3401. */
   emailSends?: SequenceEmailSend[];
+  /** ENG-3401: since when the sending mailbox could not be read for this enrollment's due step; cleared when a step goes out. */
+  mailDeferredSince?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
 }
@@ -708,12 +710,19 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
-async function snoozeEnrollment(enrollmentId: string, retryAt: string): Promise<void> {
+async function snoozeEnrollment(
+  enrollmentId: string,
+  retryAt: string,
+  /** ENG-3401: the retry is because the sending mailbox could not be read; remember since when (kept from the first time). */
+  mailboxUnreadable?: boolean,
+): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
-    ExpressionAttributeValues: { ':next': retryAt },
+    UpdateExpression: mailboxUnreadable
+      ? 'SET nextSendAt = :next, mailDeferredSince = if_not_exists(mailDeferredSince, :now) REMOVE claimedAt'
+      : 'SET nextSendAt = :next REMOVE claimedAt',
+    ExpressionAttributeValues: { ':next': retryAt, ...(mailboxUnreadable ? { ':now': now() } : {}) },
   }).promise();
 }
 
@@ -737,8 +746,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,

@@ -106,6 +106,8 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
   if (!sent) throw new Error('the sent message was not found in the conversation');
   const sentMessageId = headerOf(sent, 'message-id').trim();
   const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
+  const baseSubject = (subject: string) => subject.replace(/^\s*((re|fw|fwd|aw|sv|antw)\s*:\s*)+/i, '').trim().toLowerCase();
+  const sentSubject = baseSubject(sent.subject);
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
   const why: string[] = [];
@@ -116,15 +118,20 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     // Written from the sending mailbox itself (a copy of our own mail, a forward, another alias of the owner): never the lead's reply.
     if (own && addressOf(m.from) === own) continue;
     // A message that cites our Message-ID answers our email, whatever its timestamp says (clocks differ); any other message must come after the send.
-    const answersOurs = !!sentMessageId
-      && `${headerOf(m, 'in-reply-to')} ${headerOf(m, 'references')}`.includes(sentMessageId);
-    if (!answersOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
+    const answersOurs = !!sentMessageId && headerOf(m, 'in-reply-to').includes(sentMessageId);
+    const citesOurs = answersOurs || (!!sentMessageId && headerOf(m, 'references').includes(sentMessageId));
+    if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
 
-    const { kind } = classifyInboundReply(m);
+    // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
+    // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
+    const echoesOurSubject = !!sentSubject && baseSubject(m.subject) === sentSubject;
+    const { kind } = classifyInboundReply(echoesOurSubject ? { ...m, subject: '' } : m);
     if (kind === 'bounce') {
       const failed = failedRecipients(m);
-      // e.g. the owner forwarded the thread and THAT copy bounced.
-      if (failed.length === 0 || failed.includes(to)) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
+      // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
+      // the owner may have forwarded the thread to someone else, and THAT copy bounced.
+      const ours = failed.length > 0 ? failed.includes(to) : `${m.bodyText}\n${m.deliveryStatusText ?? ''}`.toLowerCase().includes(to);
+      if (ours) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
       continue;
     }
     if (kind === 'auto_reply' || kind === 'out_of_office') continue;
@@ -161,6 +168,7 @@ async function withTimeout<T>(work: Promise<T>): Promise<T> {
 /** The mailbox messages this enrollment sent, in the provider's own ids (recorded when each step went out). */
 function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
   if (enrollment.emailSends) return enrollment.emailSends.filter((s) => s.provider !== 'resend');
+  if (!enrollment.lastEmailSentAt) return []; // nothing sent yet: nothing to read
   // Started before send ids were recorded. Its last email cannot be told from any other mail the owner sent that person in the same
   // minutes (a hand-written note would be read as its reply), and which step sent it is not stored either, so it is not guessed:
   // such an enrollment is left as it was before ENG-3401 (no mailbox check) and says so in the log, once per enrollment pass.
@@ -176,6 +184,8 @@ function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
 export async function checkNativeMailbox(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
+  /** Where the lead is reached now. An email that went to an address since corrected says nothing about the corrected one. */
+  currentRecipient?: string,
 ): Promise<'engagement' | 'bounced' | null> {
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
@@ -183,13 +193,21 @@ export async function checkNativeMailbox(
 
   try {
     for (const send of mailboxSends(enrollment)) {
+      if (currentRecipient && addressOf(send.to) !== addressOf(currentRecipient)) continue;
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         await bootstrapEmailProviders();
         const provider = getEmailProvider(send.provider);
         if (!provider.getSentThread) throw new Error(`${send.provider} cannot read sent threads`);
         // enrollment.userId is the sequence owner; the account lookup is scoped to them.
-        const messages = await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
+        const thread = await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
+        // A reply that changed the subject is a new conversation and not in that thread: also look for mail from the lead since the enrollment began.
+        const known = new Set(thread.map((m) => m.id));
+        const more = provider.findInboundFrom
+          ? (await withTimeout(provider.findInboundFrom(enrollment.userId, send.accountId, { from: addressOf(send.to), after: new Date(Date.parse(enrollment.enrolledAt) || 0) })))
+              .filter((m) => !known.has(m.id))
+          : [];
+        const messages = [...thread, ...more];
         const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined);
         if (verdict.why.length) {
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: thread ${send.threadId ?? '?'} of message ${send.messageId} has ${messages.length} message(s); ${verdict.why.join(', ')}`);

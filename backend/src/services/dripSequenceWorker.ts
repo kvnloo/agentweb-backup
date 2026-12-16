@@ -35,6 +35,11 @@ const INSTANCE_ID = uuidv4();
 
 const PINNED_ACCOUNT_SNOOZE_MS = 30 * 60 * 1000;
 const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
+/**
+ * ENG-3401: an enrollment whose mailbox has been unreadable this long is stopped rather than retried for ever (a disconnected account, a
+ * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
+ */
+const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
 
 /**
  * ENG-2529: the shared LinkedIn write gate (daily volume cap + hourly pacer) refused this step's send.
@@ -66,14 +71,35 @@ export class PinnedLinkedInAccountNotConnectedError extends Error {
   }
 }
 
-export async function processDueEnrollments(): Promise<{
+type DripPassStats = {
   processed: number;
   sent: number;
   /** Steps the LEAD could not receive. Distinct from `errors`: nothing is wrong. */
   skipped: number;
   exited: number;
   errors: number;
-}> {
+};
+
+let passRunning = false;
+
+/**
+ * One scheduled pass. A pass that is still running when the next tick fires (reading mailboxes made passes longer) makes that tick do nothing:
+ * two passes over the same due list could each send the step the other had just sent.
+ */
+export async function processDueEnrollments(): Promise<DripPassStats> {
+  if (passRunning) {
+    console.log('[dripWorker] Previous pass is still running; this tick does nothing');
+    return { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
+  }
+  passRunning = true;
+  try {
+    return await runDuePass();
+  } finally {
+    passRunning = false;
+  }
+}
+
+async function runDuePass(): Promise<DripPassStats> {
   const stats = { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
 
   let due: SequenceEnrollment[];
@@ -126,10 +152,17 @@ export async function processDueEnrollments(): Promise<{
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
-        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
-        const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
-        console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
+        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later, but not for ever.
+        const since = Date.parse(enrollment.mailDeferredSince ?? '');
+        if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+          await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
+          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its sending mailbox could not be verified since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
+          stats.exited++;
+        } else {
+          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, true).catch(() => {});
+          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
+        }
       } else if (err instanceof SenderDailyLimitExceededError) {
         // ENG-265: the sender's daily counter resets at UTC midnight — releasing
         // the claim here would just re-fail on the very next 5-minute tick until
@@ -652,7 +685,7 @@ async function checkExitConditions(
 
   // ENG-3401: replies to, and bounces of, the emails this enrollment sent from a connected mailbox.
   // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
-  const native = await checkNativeMailbox(enrollment, sequence);
+  const native = await checkNativeMailbox(enrollment, sequence, String((lead as any)?.email ?? '').trim() || enrollment.leadEmail);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
     return native;
