@@ -1,0 +1,1 @@
+Every change is previewed and only goes live after you approve it; new items start paused; no passwords are stored, and you can revoke access at any time.

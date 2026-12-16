@@ -145,6 +145,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     const call = await rpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }).expect(401);
     expect(call.headers['www-authenticate']).toBe(CHALLENGE);
     expect(call.body.result).toBeUndefined();
+    expect(call.body.error.message).toContain('Zoma is not connected');
+    expect(call.body.error.message).not.toContain('verification_uri_complete=');
   });
 
   it('tools/list returns only the manifest for an authenticated caller', async () => {

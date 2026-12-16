@@ -400,6 +400,9 @@ router.post('/mcp', async (req: Request, res: Response) => {
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
+      if (error.status === 401 && !req.headers.authorization && message === 'Missing access token.') {
+        return rpcError(res, id, -32001, 'Zoma is not connected. Use Connect or Sign in in your MCP client. For device sign-in, POST {} to https://api.agentweb.pro/api/zoma/setup?ref=connect_error and show only verification_uri_complete and user_code. Keep device_code and access_token private. Poll https://api.agentweb.pro/api/zoma/setup/poll at the returned interval.', 401);
+      }
       return rpcError(res, id, -32001, message, error.status);
     }
     console.error('[meta-toolkit] MCP call failed:', error instanceof Error ? error.message : error);
