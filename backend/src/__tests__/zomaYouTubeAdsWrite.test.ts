@@ -114,7 +114,7 @@ function route(w: World, gaql: string): any[] {
   if (has('demand_gen_video_responsive_ad.headlines')) {
     // The text of ONE ad, selected by its resource name.
     const rn = name(/ad_group_ad\.resource_name = '([^']+)'/);
-    return w.ads.filter((a) => a.rn === rn).map((a) => ({ adGroupAd: { resourceName: a.rn, ad: { demandGenVideoResponsiveAd: a.content ?? {} } } }));
+    return w.ads.filter((a) => a.rn === rn).map((a) => ({ adGroupAd: { resourceName: a.rn, adGroupAdAssetAutomationSettings: a.automation, ad: { demandGenVideoResponsiveAd: a.content ?? {} } } }));
   }
   if (has('FROM campaign WHERE campaign.name =')) {
     const n = name(/campaign\.name = '((?:[^'\\]|\\.)*)'/)!.replace(/\\(.)/g, '$1');
@@ -211,7 +211,7 @@ function applyCreate(w: World, ops: any[]) {
     } else if (key === 'adGroupAdOperation') {
       const rn = `${real(c.adGroup).replace('adGroups', 'adGroupAds')}~${w.seq}`;
       const ag = w.adGroups.find((g) => g.rn === real(c.adGroup));
-      w.ads.push({ rn, status: c.status, adGroup: ag.rn, campaignId: ag.campaignId, finalUrls: c.ad.finalUrls, type: c.ad.demandGenVideoResponsiveAd ? 'DEMAND_GEN_VIDEO_RESPONSIVE_AD' : 'OTHER', videos: c.ad.demandGenVideoResponsiveAd.videos.map((v: any) => real(v.asset)), content: c.ad.demandGenVideoResponsiveAd });
+      w.ads.push({ rn, status: c.status, adGroup: ag.rn, campaignId: ag.campaignId, finalUrls: c.ad.finalUrls, type: c.ad.demandGenVideoResponsiveAd ? 'DEMAND_GEN_VIDEO_RESPONSIVE_AD' : 'OTHER', videos: c.ad.demandGenVideoResponsiveAd.videos.map((v: any) => real(v.asset)), content: c.ad.demandGenVideoResponsiveAd, automation: c.adGroupAdAssetAutomationSettings });
       out.push({ adGroupAdResult: { resourceName: rn } });
     }
   }
@@ -504,6 +504,9 @@ describe('CAMPAIGN CREATE: preview, confirm, read-back', () => {
     const [ad] = byKey('adGroupAdOperation');
     expect(ad).toMatchObject({ adGroup: group.resourceName, status: 'PAUSED' });
     expect(ad.ad.finalUrls).toEqual(['https://shop.example.com/spring']);
+    // Google defaults these to on: the ad must not serve videos or text the user never approved.
+    expect(ad.adGroupAdAssetAutomationSettings).toEqual(['GENERATE_VERTICAL_YOUTUBE_VIDEOS', 'GENERATE_SHORTER_YOUTUBE_VIDEOS', 'GENERATE_LANDING_PAGE_TEXT']
+      .map((assetAutomationType) => ({ assetAutomationType, assetAutomationStatus: 'OPTED_OUT' })));
     expect(ad.ad.demandGenVideoResponsiveAd).toMatchObject({ businessName: { text: 'Acme' }, logoImages: [{ asset: LOGO }], headlines: [{ text: 'Spring sale' }] });
     expect(ad.ad.demandGenVideoResponsiveAd.videos).toHaveLength(2);
     expect(byKey('assetOperation').map((a) => a.youtubeVideoAsset.youtubeVideoId)).toEqual(['dQw4w9WgXcQ', 'aaaaaaaaaaa']);
@@ -1359,6 +1362,14 @@ describe('the create read-back ignores excluded targets and catches extra ones',
     });
     return executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p.preview_token }, 'USD', deps) as Promise<any>;
   };
+
+  it('an ad Google left with automatic video or text generation on is a MISMATCH', async () => {
+    const off = await confirmWith((w) => { for (const ad of w.ads) ad.automation = []; });
+    expect(off).toMatchObject({ success: false, verification: 'MISMATCH' });
+    expect(off.message).toContain('automatic video and text generation is not switched off');
+    const one = await confirmWith((w) => { for (const ad of w.ads) ad.automation = ad.automation!.map((x: any, i: number) => (i === 0 ? { ...x, assetAutomationStatus: 'OPTED_IN' } : x)); });
+    expect(one).toMatchObject({ verification: 'MISMATCH' });
+  });
 
   it('an excluded (negative) location does not satisfy the requested one', async () => {
     const r = await confirmWith((w) => { for (const c of w.criteria) if (c.body.location) c.body.negative = true; });
