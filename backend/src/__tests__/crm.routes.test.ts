@@ -1703,6 +1703,7 @@ describe('CRM Routes', () => {
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
     it.each([
+      ['Lead@example.com', 'lead@example.com', 409, 'recipient_changed'],
       ['previous@example.com', 'current@example.com', 409, 'recipient_changed'],
       ['previous@example.com', '', 409, 'recipient_changed'],
       ['', 'current@example.com', 400, 'invalid_recipient'],
@@ -1721,7 +1722,7 @@ describe('CRM Routes', () => {
       expect(crmDb.updateLead).not.toHaveBeenCalled();
     });
 
-    it('should send email and remove draft', async () => {
+    it.each([undefined, 'lead@EXAMPLE.com', 'lead@example.COM', 'lead@Example.Com'])('should send email and remove draft for expectation %s', async (expectedRecipientEmail) => {
       const mockList = {
         listId: 'list1',
         name: 'Test List',
@@ -1741,6 +1742,7 @@ describe('CRM Routes', () => {
       
       mockRequest.params = { listId: 'list1', leadId: 'lead1' };
       mockRequest.body = {
+        expectedRecipientEmail,
         senderEmail: 'sender@example.com',
         senderName: 'Sender Name',
         subject: 'Test Subject',

@@ -106,6 +106,14 @@ describe('ENG-3195 zoma_status payment line', () => {
     expect(d).toContain('never tell the user a payment method is on file unless the checklist says so');
   });
 
+  it('the zoma_status description matches its annotations (writes the answer, links out)', () => {
+    // Annotated readOnlyHint false (it saves ads_experience) and openWorldHint true (Stripe and
+    // ad-platform connect links); the description must say both, not read like a pure check.
+    const d = zomaToolDefinitions(false).find((t) => t.name === 'zoma_status')!.description;
+    expect(d).toMatch(/saves that answer to the user's Zoma account/);
+    expect(d).toMatch(/Stripe/);
+  });
+
   it('the served guide only asks for a payment method when zoma_status lists one', () => {
     const guide = readFileSync(join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf8');
     expect(guide).not.toMatch(/need a payment method on file/);

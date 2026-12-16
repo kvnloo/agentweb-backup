@@ -6744,7 +6744,9 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     if (expectedRecipientEmail !== undefined && (typeof expectedRecipientEmail !== 'string' || !expectedRecipientEmail.trim())) {
       return res.status(400).json({ code: 'invalid_recipient', message: 'Invalid expected recipient email' });
     }
-    if (expectedRecipientEmail !== undefined && expectedRecipientEmail !== lead.email) {
+    // Only the domain is case-insensitive. Never rewrite the dispatch address.
+    const recipientKey = (email: string) => email.replace(/@[a-zA-Z0-9.-]+$/, domain => domain.toLowerCase());
+    if (expectedRecipientEmail !== undefined && (typeof lead.email !== 'string' || recipientKey(expectedRecipientEmail) !== recipientKey(lead.email))) {
       return res.status(409).json({ code: 'recipient_changed', message: 'Not sent: the recipient address changed. Refresh the contact and review the address before sending.' });
     }
 
