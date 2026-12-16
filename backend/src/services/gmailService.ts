@@ -617,7 +617,7 @@ export class GmailService implements IEmailService {
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
     const { data } = await this.withQuotaRetry(() =>
-      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts`, maxResults: 10 })
+      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts -in:spam`, maxResults: 10, includeSpamTrash: true })
     );
     const out: ThreadMessage[] = [];
     for (const ref of data.messages || []) {

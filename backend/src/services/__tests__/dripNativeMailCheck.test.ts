@@ -332,3 +332,46 @@ describe('ENG-3401 review round 8', () => {
   });
 });
 
+describe('ENG-3401 review round 9', () => {
+  const fresh = (to: string, over: Partial<ThreadMessage> = {}) => msg({ id: 'f', subject: 'Please stop', bodyText: 'Remove me', headers: { to }, ...over });
+  const found = (m: ThreadMessage, own = 'me@x.com', relaxed = false, from = 'me@x.com') =>
+    evaluateSentThread([{ ...sent, from }, m], LEAD, own, new Set([m.id]), relaxed).replied;
+
+  it('a long To header with no at-sign is read in linear time (the lead writes it)', () => {
+    const t = Date.now();
+    expect(found(fresh('<me@x.com> ' + 'a'.repeat(120_000)))).toBe(true); // only the first 8 KB of the header is read
+    expect(found(fresh('a'.repeat(120_000)))).toBe(false);
+    expect(Date.now() - t).toBeLessThan(1500);
+  });
+
+  it("on a mail provider's own domain 'the same domain' means the mailbox itself: a blast to the lead's own address with the owner in Bcc is not a reply", () => {
+    expect(found(fresh('joe@gmail.com'), 'owner@gmail.com')).toBe(false);
+    expect(found(fresh('owner+crm@gmail.com'), 'owner@gmail.com')).toBe(true);
+    expect(found(fresh('o.wner@gmail.com'), 'owner@gmail.com')).toBe(true);
+    expect(found(fresh('sales@corp.com'), 'owner@corp.com')).toBe(true); // a company's alias
+  });
+
+  it('a send-as address the account writes from counts as the mailbox', () => {
+    expect(found(fresh('sales@brand.io'), 'user@corp.com', false, 'Sales <sales@brand.io>')).toBe(true);
+    expect(found(fresh('other@brand.io'), 'user@corp.com', false, 'sales@elsewhere.com')).toBe(false);
+  });
+
+  it('an enrollment whose early sends were not recorded counts a lead\'s reply to one of them (it cites a message we do not know)', () => {
+    const reply = msg({ id: 'r', headers: { 'in-reply-to': '<step-1-unrecorded@x>', to: 'me@x.com' } });
+    expect(found(reply)).toBe(false); // a recorded-sends enrollment: a reply to something else is not this email's answer
+    expect(found(reply, 'me@x.com', true)).toBe(true);
+    const newsletter = msg({ id: 'n', headers: { 'in-reply-to': '<other@x>', 'list-unsubscribe': '<mailto:x@y>', to: 'me@x.com' } });
+    expect(found(newsletter, 'me@x.com', true)).toBe(false); // bulk mail still does not count
+  });
+
+  it("a bounce for an alias's expansion is not this lead's: Original-Recipient is where it was addressed, Final-Recipient is who it failed for", () => {
+    const dsn = msg({
+      id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Undelivered Mail Returned to Sender', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'This is the mail system.', deliveryStatusText: 'Original-Recipient: rfc822; lead@contractor.com\nFinal-Recipient: rfc822; bob@contractor.com\nAction: failed\nStatus: 5.1.1',
+    });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBeNull();
+    const direct = { ...dsn, deliveryStatusText: 'Final-Recipient: rfc822; lead@contractor.com\nAction: failed\nStatus: 5.1.1' };
+    expect(evaluateSentThread([sent, direct], LEAD).bounce).toBe('hard');
+  });
+});
+
