@@ -75,3 +75,8 @@ it("cannot read another tenant's mailbox", async () => {
   await expect(service.getSentThread('someone-else', ME, ref)).rejects.toThrow(OutlookNotConnectedError);
   expect(http.get).not.toHaveBeenCalled();
 });
+
+it('a 403 from Graph (no Mail.Read) says so with its status, so the sequence worker can tell an account problem from a failed read', async () => {
+  http.get.mockResolvedValueOnce(found).mockRejectedValueOnce({ response: { status: 403, data: { error: { message: 'Access is denied. Check credentials and try again.' } } } });
+  await expect(service.getSentThread('u1', ME, ref)).rejects.toThrow('(HTTP 403): Access is denied');
+});

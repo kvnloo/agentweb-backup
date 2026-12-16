@@ -76,7 +76,7 @@ describe('routing and relay failures are not proof that the address is dead', ()
     expect(kind('550 5.1.1 The email account that you tried to reach does not exist')).toBe('hard');
   });
 
-  // Keensight, 2026-12-15: Gmail reported 10 of the 27 bounces as "Message blocked" with this Microsoft 365 answer; the addresses do not exist in the tenant.
+  // Keensight, 2026-12-15: Gmail reported 10 of the 27 bounces as "Message blocked" with this Microsoft 365 answer; Microsoft documents this answer as the rejection of a recipient that is not in the tenant.
   it("Microsoft 365's 'Recipient address rejected: Access denied' (5.4.1) is a dead address, even under Gmail's 'Message blocked' heading", () => {
     const blocked = 'Message blocked\nYour message to lead@practice.com has been blocked. See technical details below for more information.\nThe response from the remote server was:\n550 5.4.1 Recipient address rejected: Access denied. AS(201806281) [BN8NAM04FT029.eop-nam04.prod.protection.outlook.com 2026-12-15T04:40:10.123Z 08DE]';
     expect(kind(blocked)).toBe('hard');
@@ -219,11 +219,39 @@ describe('ENG-3401 review round 4: folded fields, whose address, tags, search hi
     expect(evaluateSentThread([ooo, reply], LEAD).replied).toBe(true);
   });
 
-  it("mail found only by searching for the lead's address counts only when it answers our email", () => {
-    const newsletter = msg({ id: 'n', subject: 'Our weekly update', bodyText: 'Great news this week', headers: {} });
+  it("mail found only by searching for the lead's address does not count when it answers something else or is bulk mail, but a fresh message does", () => {
+    const fresh = msg({ id: 'f', subject: 'Please stop emailing me', bodyText: 'Remove me from your list', headers: {} });
+    const newsletter = msg({ id: 'n', subject: 'Our weekly update', bodyText: 'Great news this week', headers: { 'list-unsubscribe': '<mailto:x@y.com>' } });
+    const otherThread = msg({ id: 'o', subject: 'Re: Invoice', bodyText: 'Paid', headers: { 'in-reply-to': '<elsewhere@y>' } });
     const answer = msg({ id: 'a', subject: 'Different subject', bodyText: 'Thanks, call me', headers: { 'in-reply-to': '<out-1@x>' } });
-    expect(evaluateSentThread([sent, newsletter], LEAD, undefined, new Set(['n'])).replied).toBe(false);
+    const search = (m: ThreadMessage) => evaluateSentThread([sent, m], LEAD, undefined, new Set([m.id])).replied;
+    expect(search(fresh)).toBe(true);
+    expect(search(newsletter)).toBe(false);
+    expect(search(otherThread)).toBe(false);
+    expect(search(answer)).toBe(true);
     expect(evaluateSentThread([sent, newsletter], LEAD).replied).toBe(true); // in the conversation itself it still counts
-    expect(evaluateSentThread([sent, answer], LEAD, undefined, new Set(['a'])).replied).toBe(true);
+  });
+
+  it('a delivery RECEIPT (Action: delivered) is not a bounce', () => {
+    const receipt = msg({ id: 'r', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Success)', bodyText: 'Your message was delivered', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: delivered\nStatus: 2.0.0` });
+    expect(evaluateSentThread([sent, receipt], LEAD).bounce).toBeNull();
+    const failed = { ...receipt, id: 'f', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: 5.1.1` };
+    expect(evaluateSentThread([sent, failed], LEAD).bounce).toBe('hard');
+  });
+
+  it('the lead named only in the quoted original headers of a bounce for someone else is not the failed recipient', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Undeliverable', bodyText: `Your message to sam@corp-typo.com couldn't be delivered. 550 5.1.10 RESOLVER.ADR.RecipientNotFound\n\nOriginal message headers:\nTo: ${LEAD}\nCc: sam@corp-typo.com` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBeNull();
+  });
+
+  it('only a gateway tag is ignored in a subject: "[Out of Office]" is not', () => {
+    const ooo = msg({ ...sent, id: 'ooo', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
+    const away = msg({ id: 'r', subject: '[Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+  });
+
+  it('a whitespace-only line between two recipients\' blocks still separates them', () => {
+    const report = 'Reporting-MTA: dns; x\n\nFinal-Recipient: rfc822; other@x.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown\n \nFinal-Recipient: rfc822; lead@contractor.com\nAction: failed\nStatus: 5.7.1\nDiagnostic-Code: smtp; 550 5.7.1 blocked by policy';
+    expect(classifyNativeBounce({ subject: 'Delivery Status Notification (Failure)', bodyText: 'x', deliveryStatusText: report }, LEAD)).toBe('policy');
   });
 });

@@ -452,6 +452,15 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
     });
 
+    it('real retries land 30-35 minutes apart: a last unreadable check 40 minutes ago is still the same streak', async () => {
+      await sendStep1();
+      unreadable();
+      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 40 * 60_000).toISOString();
+      await processDueEnrollments();
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+    });
+
     it('the 72 hours count continuous failure only: an old first failure with a gap since (checks succeeded, or it was paused) starts a new streak', async () => {
       await sendStep1();
       unreadable();
