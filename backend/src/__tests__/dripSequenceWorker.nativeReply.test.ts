@@ -443,6 +443,17 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
 
+    it('one send from a disconnected mailbox makes the enrollment wait, whatever the last read said (account-level wins over the order of the failures)', async () => {
+      await sendStep1();
+      enrollment.emailSends = [...enrollment.emailSends, { ...enrollment.emailSends[0], messageId: 'gm-b', accountId: 'other@gmail.com' }];
+      mockThreadGet.mockRejectedValue(new Error('socket hang up'));
+      mockGetAccountById.mockImplementation(async () => null); // every mailbox lookup says "not connected"
+      enrollment.mailDeferredSince = new Date(Date.now() - 100 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
     it('a message that was deleted (a 404 on ONE thread) is not an account problem: it follows the 30-minute / 72-hour path, not an endless wait', async () => {
       await sendStep1();
       mockThreadGet.mockRejectedValue(new Error('Requested entity was not found.'));

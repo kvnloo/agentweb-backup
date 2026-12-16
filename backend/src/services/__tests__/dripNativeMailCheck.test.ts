@@ -295,3 +295,40 @@ describe('ENG-3401 review round 7', () => {
   });
 });
 
+describe('ENG-3401 review round 8', () => {
+  const headersReply = (headers: Record<string, string>, body = 'Not interested') => msg({ id: 'x', headers: { 'in-reply-to': '<out-1@x>', ...headers }, bodyText: body });
+
+  it("only Precedence: list and an X-Auto-Response-Suppress that is not 'All' are ignored: an auto-responder's markers still count", () => {
+    for (const h of [{ precedence: 'auto_reply' }, { precedence: 'bulk' }, { precedence: 'junk' }, { 'x-auto-response-suppress': 'All' }] as Array<Record<string, string>>) {
+      expect(evaluateSentThread([sent, headersReply(h)], LEAD).replied).toBe(false);
+    }
+    expect(evaluateSentThread([sent, headersReply({ precedence: 'list' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, headersReply({ 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' })], LEAD).replied).toBe(true);
+  });
+
+  it('a fresh message to an alias, a plus-tagged or Gmail-dotted spelling of the mailbox, or another address at its domain counts; one to nobody of ours does not', () => {
+    const fresh = (to: string) => msg({ id: 'f', subject: 'Please stop', bodyText: 'Remove me', headers: { to } });
+    const found = (to: string, own = 'me@x.com') => evaluateSentThread([sent, fresh(to)], LEAD, own, new Set(['f'])).replied;
+    expect(found('sales@x.com')).toBe(true);
+    expect(found('Me <me+crm@x.com>')).toBe(true);
+    expect(found('first.last@gmail.com', 'firstlast@gmail.com')).toBe(true);
+    expect(found('undisclosed-recipients:;')).toBe(false);
+    expect(found('someone@acme.com')).toBe(false); // acme.com is not x.com
+  });
+
+  it('Exchange Online NDRs from MicrosoftExchange<guid> are daemon mail', () => {
+    const b = msg({ id: 'b', from: 'MicrosoftExchange329e71ec88ae4615bbc36ab6ce41109e@corp.onmicrosoft.com', subject: 'Undeliverable: Hello', bodyText: `Delivery has failed to these recipients:\n${LEAD}\n550 5.1.10 RESOLVER.ADR.RecipientNotFound`, headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+    expect(evaluateSentThread([sent, b], LEAD).replied).toBe(false);
+  });
+
+  it('a wrapped "Recipient address rejected: Access\ndenied" is still the dead-address answer', () => {
+    expect(classifyNativeBounce({ subject: 's', bodyText: '550 5.4.1 Recipient address rejected:\nAccess\ndenied. AS(201806281)', deliveryStatusText: undefined })).toBe('hard');
+  });
+
+  it('a Message-ID line before the failed address does not cut the report short', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Undeliverable', bodyText: `Message-ID: <abc@x>\nYour message to ${LEAD} could not be delivered. 550 5.1.1 user unknown` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+  });
+});
+

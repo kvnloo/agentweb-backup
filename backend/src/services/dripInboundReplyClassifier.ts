@@ -31,7 +31,7 @@ export interface InboundReplyClassification {
   reasons: string[];
 }
 
-const BOUNCE_SENDER = /(^|[<\s"])(mailer-daemon|postmaster)@/i;
+const BOUNCE_SENDER = /(^|[<\s"])(mailer-daemon|postmaster|microsoftexchange[0-9a-f]{20,})@/i; // Exchange Online sends its NDRs from MicrosoftExchange<guid>@tenant
 
 const AUTO_PRECEDENCE = /^(bulk|junk|list|auto_reply)$/i;
 
