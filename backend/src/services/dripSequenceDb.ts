@@ -183,6 +183,18 @@ export interface SequenceWriteGuard {
   requireStatusNot?: SequenceStatus;
 }
 
+/** ENG-3401: one delivered email step, in the provider's own ids, so its replies and bounces can be found. */
+export interface SequenceEmailSend {
+  provider: 'resend' | 'gmail' | 'outlook';
+  /** Connected mailbox it was sent from. Absent for Resend. */
+  accountId?: string;
+  messageId: string;
+  threadId?: string;
+  correlationId?: string;
+  /** The address it went to: the lead's email can change later. */
+  to: string;
+}
+
 export interface SequenceEnrollment {
   enrollmentId: string;
   sequenceId: string;
@@ -204,6 +216,8 @@ export interface SequenceEnrollment {
 
   enrolledAt: string;
   lastEmailSentAt?: string;
+  /** Absent on enrollments whose emails all predate ENG-3401. */
+  emailSends?: SequenceEmailSend[];
   lastLinkedInSentAt?: string;
   completedAt?: string;
 }
@@ -714,18 +728,22 @@ async function advanceEnrollment(
    * advances past undeliverable steps now, so this is reachable.
    */
   delivered: boolean = true,
+  /** Written in the same update that advances the step, so a sent step never lacks its ids. */
+  emailSend?: SequenceEmailSend,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const recordSend = delivered && emailSend;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent REMOVE claimedAt`
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt`
       : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
       ...(delivered ? { ':sent': now() } : {}),
+      ...(recordSend ? { ':none': [], ':send': [emailSend] } : {}),
     },
   }).promise();
 }
@@ -804,7 +822,8 @@ async function exitEnrollment(
   enrollmentId: string,
   exitReason: ExitReason,
 ): Promise<void> {
-  const finalStatus: EnrollmentStatus = exitReason === 'unsubscribed' ? 'unsubscribed' : 'exited';
+  const finalStatus: EnrollmentStatus =
+    exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
   // delivered=false. An exit sends NOTHING — unsubscribe, conversion, engagement exit,
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
