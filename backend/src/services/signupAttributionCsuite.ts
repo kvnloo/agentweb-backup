@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
 import type { SignupAttributionSink } from './signupAttribution';
+import { userDb } from './db';
 import type { OutboxItem } from './signupAttributionOutbox';
 
 /**
@@ -12,7 +13,8 @@ import type { OutboxItem } from './signupAttributionOutbox';
 /** What aim-signup.mjs offers. */
 export interface CsuiteRuntime {
   carriedCode(input: { code?: unknown; cookies?: string }): string | undefined;
-  deliverSignups(items: OutboxItem[]): Promise<string[]>;
+  deliverSignups(items: OutboxItem[], keep: (item: OutboxItem, codeId: unknown) => Promise<void>): Promise<string[]>;
+  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new'; signupCodeId: string | null }): void;
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
   signupSendsSettled(): Promise<unknown>;
@@ -42,7 +44,10 @@ export function startOnceUnlessItFails<T>(start: () => Promise<T>): () => Promis
 
 const loadOnce = startOnceUnlessItFails(() => load(pathToFileURL(path.join(__dirname, '../aim-signup.mjs')).href));
 
-export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce): SignupAttributionSink {
+const safeCodeId = (value: unknown): string | null =>
+  typeof value === 'string' && value.length === 18 && /^c_[0-9a-f]{16}$/.test(value) ? value : null;
+
+export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce, db: Pick<typeof userDb, 'updateUser' | 'getUserByIdConsistent'> = userDb): SignupAttributionSink {
   let loaded = false;
   const runtime = async (): Promise<CsuiteRuntime> => { const r = await loadRuntime(); loaded = true; return r; };
   return {
@@ -50,7 +55,24 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
     maxAgeMs: CSUITE_MAX_AGE_MS,
     ready: async () => (await runtime()).deliveryReady(),
     carriedCode: async (input) => (await runtime()).carriedCode(input),
-    deliver: async (items) => (await runtime()).deliverSignups(items),
+    deliver: async (items) => (await runtime()).deliverSignups(items, async (item, codeId) => {
+      try { await db.updateUser(item.accountId, {
+        zomaSignupReceipt: { path: item.path === 'mcp' ? 'mcp' : 'web', codeId: safeCodeId(codeId) },
+      }, { condition: {
+        expression: '#owner = :owner AND attribute_not_exists(#receipt)',
+        names: { '#owner': 'userId', '#receipt': 'zomaSignupReceipt' },
+        values: { ':owner': item.accountId },
+      } }); } catch (error) {
+        if ((error as { code?: string })?.code !== 'ConditionalCheckFailedException') throw error;
+      }
+    }),
+    liveKey: async ({ accountId, keyId }) => {
+      if (typeof keyId !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(keyId) || /\s|^(?:sk|rk|pk|aw)[-_]|secret|token|bearer/i.test(keyId)) return;
+      const user = await db.getUserByIdConsistent(accountId);
+      const receipt = user?.zomaSignupReceipt;
+      if (user?.userId !== accountId || (receipt?.path !== 'web' && receipt?.path !== 'mcp')) return;
+      (await runtime()).recordLiveKey({ accountId, keyId, path: receipt.path, origin: 'new', signupCodeId: safeCodeId(receipt.codeId) });
+    },
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
   };

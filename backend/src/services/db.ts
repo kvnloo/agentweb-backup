@@ -284,6 +284,8 @@ async function ensureLeadSystemMap(listId: string, leadId: string, caller: strin
 
 // Ensure the User interface is exported
 export interface User {
+  /** Attribution receipt for a newly created Zoma account; not a tracking token. */
+  zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
   userId: string;
   email: string;
   password: string;

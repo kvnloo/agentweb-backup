@@ -3,6 +3,7 @@ import { createCsuiteSink, startOnceUnlessItFails, type CsuiteRuntime } from "..
 const runtime = (over: Partial<CsuiteRuntime> = {}): CsuiteRuntime => ({
   carriedCode: jest.fn(() => "code-1"),
   deliverSignups: jest.fn(async (items) => items.map((i) => i.accountId)),
+  recordLiveKey: jest.fn(),
   deliveryReady: jest.fn(() => true),
   toolListRead: jest.fn(),
   signupSendsSettled: jest.fn(async () => undefined),
@@ -29,7 +30,7 @@ describe("the C-suite sink", () => {
     const sink = createCsuiteSink(async () => rt);
     const items = [{ accountId: "a1", createdAt: "t", path: "mcp" as const }];
     await sink.deliver(items);
-    expect(rt.deliverSignups).toHaveBeenCalledWith(items);
+    expect(rt.deliverSignups).toHaveBeenCalledWith(items, expect.any(Function));
     await sink.toolListRead!({ headers: { h: "1" } });
     expect(rt.toolListRead).toHaveBeenCalledWith({ h: "1" });
   });
@@ -61,5 +62,46 @@ describe("starting the kit wrapper", () => {
     expect(await get()).toBe("ready");
     expect(await get()).toBe("ready");
     expect(start).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe("signup receipts and key issuance", () => {
+  const accountId = "account-123";
+  const codeId = "c_0123456789abcdef";
+  const keyId = "bee00000-26d0-4011-84e6-760a099e8840";
+  const item = { accountId, createdAt: "2026-12-16T00:00:00.000Z", path: "mcp" as const };
+
+  it.each([codeId, null, "not-a-code-id"])("stores only the returned code id or null (%s)", async (result) => {
+    const rt = runtime({ deliverSignups: async ([entry], keep) => { await keep(entry, result); return [entry.accountId]; } });
+    const db = { updateUser: jest.fn(), getUserByIdConsistent: jest.fn() };
+    const sink = createCsuiteSink(async () => rt, db);
+    expect(await sink.deliver([item])).toEqual([accountId]);
+    expect(db.updateUser).toHaveBeenCalledTimes(1);
+    expect(db.updateUser).toHaveBeenCalledWith(accountId, { zomaSignupReceipt: { path: "mcp", codeId: result === codeId ? codeId : null } }, expect.objectContaining({ condition: expect.anything() }));
+  });
+
+  it("allows replays without replacing the first receipt, but surfaces storage outages", async () => {
+    const rt = runtime({ deliverSignups: async ([entry], keep) => { await keep(entry, null); return [entry.accountId]; } });
+    const db = { updateUser: jest.fn().mockRejectedValueOnce({ code: "ConditionalCheckFailedException" }).mockRejectedValueOnce(new Error("offline")), getUserByIdConsistent: jest.fn() };
+    const sink = createCsuiteSink(async () => rt, db);
+    await expect(sink.deliver([item])).resolves.toEqual([accountId]);
+    await expect(sink.deliver([item])).rejects.toThrow("offline");
+  });
+
+  it("reports one persisted key id for a signup account, not historical or other accounts or credential material", async () => {
+    const rt = runtime();
+    const db = { updateUser: jest.fn(), getUserByIdConsistent: jest.fn()
+      .mockResolvedValueOnce({ userId: accountId })
+      .mockResolvedValueOnce({ userId: "other", zomaSignupReceipt: { path: "mcp", codeId } })
+      .mockResolvedValue({ userId: accountId, zomaSignupReceipt: { path: "web", codeId } }) };
+    const sink = createCsuiteSink(async () => rt, db);
+    for (const id of ["sk_x", "rk_x", "pk_x", "aw_x", "hasSecret", "hasToken", "hasBearer", "x".repeat(65), "key\n"]) {
+      await sink.liveKey!({ accountId, keyId: id });
+    }
+    expect(db.getUserByIdConsistent).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) await sink.liveKey!({ accountId, keyId });
+    expect(rt.recordLiveKey).toHaveBeenCalledTimes(1);
+    expect(rt.recordLiveKey).toHaveBeenCalledWith({ accountId, keyId, path: "web", origin: "new", signupCodeId: codeId });
   });
 });

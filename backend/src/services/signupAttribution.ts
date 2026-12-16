@@ -30,6 +30,7 @@ export interface SignupAttributionSink {
   deliver(items: OutboxItem[]): Promise<string[]>;
   /** Shutdown: lets sends still running finish (a few seconds at most). */
   settle(): Promise<void>;
+  liveKey?(input: { accountId: string; keyId: string }): Promise<void>;
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
@@ -159,6 +160,16 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
   }
 
+  async function recordSignupLiveKey(input: { accountId: string; keyId: string }): Promise<void> {
+    try {
+      if (!enabled() || !sink.liveKey) return;
+      await track(sink.liveKey(input));
+      worked('liveKey');
+    } catch {
+      sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)');
+    }
+  }
+
   let recovering = false;
   /** One pass over the outbox: gives up on records too old for the service, takes a lease on the rest and delivers them. */
   async function recoverSignupAttribution(): Promise<{ delivered: number; expired: number }> {
@@ -214,5 +225,5 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch { /* shutdown goes on */ }
   }
 
-  return { recordSignupAttribution, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
+  return { recordSignupAttribution, recordSignupLiveKey, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
 }

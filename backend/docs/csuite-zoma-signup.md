@@ -74,3 +74,11 @@ Before any authorized deployment:
 - Portal: scoped AuthContext + OAuthAuthorizeSignup (40 tests), native code-carry test, production Vite build.
 
 No test sends events to the platform. Native kit tests use an in-memory log and test-only fixture secrets with autoSend false, or a child process with a temporary log folder and a fake platform. No production secrets were read.
+
+
+## PR1: signup receipts and key issuance
+
+- The existing registration and Google OAuth account-creation hooks remain the only signup producers. MCP consent may lead to a real new account, but MCP `tools/list` is a read, `/oauth/register` registers a client, and authorization/token exchange is not account creation. There is no MCP account-creating tool to expose `signupFields`/`fromArgs` on, so the tool-list response and its `servePage` call are unchanged. No standalone CLI, API-first or agent signup was found; the shared HTTP registration handler is used by the existing web and consent flows.
+- New Zoma users get a write-once `zomaSignupReceipt` on the existing user row after the kit writes the signup. It holds the signup path and only the returned `c_` plus 16 lowercase hex digits, or explicit `null`. This is a schemaless attribute, not a new table/index, and nothing is backfilled. The existing outbox remains unchanged.
+- `POST /api/v1/agent/api-keys` is the real `aw_` mint used by the Zoma gateway as well as other AgentWeb surfaces. On a successful non-delegated mint with Zoma tool scopes, the sink looks up the account receipt to exclude unrelated and historical accounts, and reports the stored key ID, signup account ID and path, `origin: new`, and the stored code ID or null. Raw keys, hashes, knowledge-only/admin mints, and OAuth/personal token issuance or refresh are not reported. The key event is best effort: a mint before its receipt is available, or a local kit write/host failure, can leave it absent. No key event backfill or durable outbox is added.
+- Existing retry caveat: web rows have a deterministic kit event ID, while MCP signup rows use the kit's per-write ID. The outbox does not guarantee exactly-once MCP delivery across a process replacement; this change does not add a second signup producer.
