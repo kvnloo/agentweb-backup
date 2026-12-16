@@ -89,7 +89,7 @@ export type NativeBounceKind = 'hard' | 'policy' | 'soft' | 'unknown';
 
 const POLICY_TEXT = /\b(spam|blocked|block ?list(ed)?|black ?list(ed)?|polic(y|ies)|reputation|dmarc|dkim|spf|unsolicited|not authori[sz]ed)\b/i;
 const HARD_TEXT = /\b(user unknown|unknown user|no such (user|recipient|mailbox)|recipient unknown|does(n't| not) exist|address not found|(address|user|mailbox|recipient|account) (wasn't|was not|couldn't be|could not be|can ?not be|not) found|invalid recipient|no longer (valid|in use)|account (is )?(disabled|deactivated))\b/i;
-const SOFT_TEXT = /\b(mailbox (is )?full|over quota|quota exceeded|temporar(y|ily)|try again later|greylist(ed)?|delivery incomplete|delayed|message too large)\b/i;
+const SOFT_TEXT = /\b(mailbox (is )?full|over quota|quota exceeded|temporar(y|ily)|try again later|greylist(ed)?|delivery incomplete|delayed|message too large|daily (user )?sending limit|reached a limit for sending|sending limit exceeded)\b/i;
 
 function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   if (code.startsWith('4.')) return 'soft';
@@ -104,6 +104,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
+  if (/^5\.(4\.5|1\.90)$/.test(code)) return 'soft'; // the SENDING account's daily limit (Gmail 5.4.5, Exchange Online 5.1.90): nothing is wrong with the recipient
   if (/^5\.(2\.0|4\.14)$/.test(code)) return 'soft'; // a store or loop problem on their side (STOREDRV, hop count), not proof of a dead address
   if (/^5\.2\.[23]$|^5\.3\.4$/.test(code)) return 'soft'; // full mailbox, message too large
   return null; // generic (5.0.0, 5.5.0 ...): the text decides
@@ -173,6 +174,8 @@ export function evaluateSentThread(
   searchOnly: ReadonlySet<string> = new Set(),
   /** Some of the enrollment's earlier sends were not recorded (it began before ids were kept): a reply to one of those cites a message we do not know, and must still count. */
   repliesToOtherMessagesCount = false,
+  /** With repliesToOtherMessagesCount: the lead's replies since the enrollment began count, not only those after the first send we recorded. */
+  enrolledAtMs = NaN,
 ): ThreadVerdict {
   const to = addressOf(sentTo);
   const sent = messages.find((m) => m.isCorrelatedSend);
@@ -194,7 +197,8 @@ export function evaluateSentThread(
     // A message that cites our Message-ID answers our email, whatever its timestamp says (clocks differ); any other message must come after the send.
     const answersOurs = !!sentMessageId && headerOf(m, 'in-reply-to').includes(sentMessageId);
     const citesOurs = answersOurs || (!!sentMessageId && headerOf(m, 'references').includes(sentMessageId));
-    if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
+    const lowerBound = repliesToOtherMessagesCount && addressOf(m.from) === to && Number.isFinite(enrolledAtMs) ? Math.min(sentAt, enrolledAtMs) : sentAt; // a reply to an unrecorded first step may predate the first send we recorded
+    if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < lowerBound) continue;
     // Mail that was found only by searching for the lead's address (not in our conversation) does not count when it answers something else (it replies to, or
     // references, another message) or is bulk mail (a list header): a newsletter or a reply to another sequence from the same address is not this lead answering
     // this email. A fresh message with neither ("please stop emailing me") still counts.
@@ -308,7 +312,7 @@ export async function checkNativeMailbox(
               .filter((m) => !known.has(m.id))
           : [];
         const messages = [...thread, ...more];
-        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS);
+        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS, Date.parse(enrollment.enrolledAt));
         if (verdict.why.length) {
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
