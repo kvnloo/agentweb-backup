@@ -20,8 +20,8 @@ const named = { firstName: 'Alice', lastName: 'Smith', domain: 'acme.com' };
 
 describe('describeFinding', () => {
   it.each([
-    ['a pattern guess validation could not confirm', { found: true, provider: 'pattern', confidence: 'low', pattern: 'f.l' }, { guessed: true, verified: false }, /did NOT confirm/],
-    ['a pattern guess validation found deliverable', { found: true, provider: 'pattern', confidence: 'medium', pattern: 'first.last' }, { guessed: true, verified: true }, /found deliverable/],
+    ['a pattern guess validation could not confirm', { found: true, provider: 'pattern', confidence: 'low' }, { guessed: true, verified: false }, /did NOT confirm/],
+    ['a pattern guess validation found deliverable', { found: true, provider: 'pattern', confidence: 'medium' }, { guessed: true, verified: true }, /found deliverable/],
     ['Apollo verified', { found: true, provider: 'apollo', emailStatus: 'verified', confidence: 'high' }, { guessed: false, verified: true }, /Apollo lists this address as verified/],
     ['Apollo guessed', { found: true, provider: 'apollo', emailStatus: 'guessed', confidence: 'low' }, { guessed: true, verified: false }, /"guessed": not verified/],
     ['Apollo unverified', { found: true, provider: 'apollo', emailStatus: 'unverified' }, { guessed: false, verified: false }, /not verified/],
@@ -43,7 +43,7 @@ describe('find_or_lookup_email results', () => {
   it('carry provider, tier, status, pattern and the plain-words basis; a high provider confidence does not make a guess verified', async () => {
     mockWaterfall.mockResolvedValue({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, pattern: 'f.last', confidence: 'low' });
     const r = await run(named);
-    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, pattern: 'f.last', guessed: true, verified: false });
+    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, guessed: true, verified: false });
     mockWaterfall.mockResolvedValue({ found: true, email: 'x@acme.com', provider: 'apollo', tier: 2, emailStatus: 'guessed', confidence: 'low' });
     expect((await run(named)).results[0]).toMatchObject({ emailStatus: 'guessed', verified: false, guessed: true });
     expect(r.results[0].basis).toContain('did NOT confirm');
@@ -60,7 +60,8 @@ describe('find_or_lookup_email results', () => {
   it('a plain email (or a lead\'s stored address) says only a profile lookup ran: nothing about deliverability', async () => {
     mockReverse.mockResolvedValue({ found: true, firstName: 'Al', lastName: 'Smith', companyName: 'Acme', fromCache: false });
     const r = await run({ email: 'a.smith@acme.com' });
-    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', verified: false });
+    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com' });
+    expect(r.results[0]).not.toHaveProperty('verified'); // this lookup checked nothing either way: the lead may already carry a validation result
     expect(r.results[0]).not.toHaveProperty('guessed'); // where the address came from is unknown here: it may be a guess stored on the lead
     expect(r.results[0].basis).toContain('did not check deliverability');
     mockReverse.mockResolvedValue({ found: false });
@@ -89,6 +90,19 @@ describe('find_or_lookup_email results', () => {
       expect(r.results[0].error).toContain('NOT evidence that no email exists');
       expect(r.results[0].error).toContain('enrich.so');
     } finally { mockServiceUp = true; }
+  });
+
+  it('a not-found while a vendor is out of credits or rejected says the search was incomplete (the service starts fine; every call fails)', async () => {
+    const { reportVendorFailure, __resetVendorCreditMonitorForTests } = require('../services/vendorCreditMonitor');
+    __resetVendorCreditMonitorForTests();
+    reportVendorFailure('enrich.so', 'credits', 402);
+    try {
+      mockWaterfall.mockResolvedValue({ found: false });
+      const r = await run(named);
+      expect(r.results[0]).toMatchObject({ found: false, reason: 'provider_unavailable' });
+      expect(r.results[0].error).toContain('enrich.so');
+      expect(r.results[0].error).toContain('out of credits or its key was rejected');
+    } finally { __resetVendorCreditMonitorForTests(); }
   });
 
   it('a miss carries no provenance', async () => {
