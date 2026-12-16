@@ -1311,44 +1311,6 @@ export class HubSpotService {
 
   // ─── Properties ──────────────────────────────────────────────────────────────
 
-  private _contactPropertyList: Array<{ name: string; label: string; type: string }> | null = null;
-
-  /**
-   * A mapping may carry a property's LABEL ("Lead Source / Campaign") instead of its internal name. When one existing contact
-   * property has exactly that label, its internal name is the answer (a customer's `lead_source___campaign` cannot be derived
-   * from its label by reshaping it). Returns null when the key already is an internal name or when no property has that label (the
-   * caller then keeps the normalized name, as before); throws when two properties share the label (writing to one of them would be a
-   * guess) and when the properties cannot be listed (a label that cannot be checked is not "no such label").
-   */
-  async resolveContactPropertyName(key: string): Promise<string | null> {
-    const trimmed = String(key ?? '').trim();
-    if (!trimmed || /^[a-z][a-z0-9_]*$/.test(trimmed.toLowerCase())) return null;
-    try {
-      if (!this._contactPropertyList) this._contactPropertyList = await this.listContactProperties();
-    } catch (err: any) {
-      // Fail closed: "could not look" is not "no property has this label". Falling back to the normalized name here would create a NEW property from the label
-      // and write there while the customer's real one stays empty. A key that already is an internal name never reaches this point.
-      const status = err?.response?.status;
-      throw new Error(`Could not list HubSpot contact properties to resolve "${trimmed}" (${status ?? err?.message ?? 'unknown error'}${status === 401 || status === 403 ? ': the connection may lack the crm.schemas.contacts.read scope' : ''}); nothing was pushed. Retry, or map this property by its internal name`);
-    }
-    const wanted = trimmed.toLowerCase().replace(/\s+/g, ' ');
-    const wantedSpaced = wanted.replace(/_/g, ' ');
-    const matches = this._contactPropertyList.filter((p) => {
-      const label = String(p.label ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-      return label === wanted || label === wantedSpaced;
-    });
-    if (matches.length === 0) {
-      // No property has this label, so the key would be reshaped into a new name and created. If that name is ALREADY a property (an unrelated or legacy one), the
-      // push would write into it: refuse, and say which property it is, rather than overwrite a value that is not ours to write.
-      const reshaped = normalizeHubSpotPropertyName(trimmed);
-      const taken = reshaped ? this._contactPropertyList.find((p) => p.name === reshaped) : undefined;
-      if (taken) throw new Error(`No HubSpot contact property is labelled "${trimmed}", and "${reshaped}" already exists (labelled "${taken.label}"); map this property by its internal name`);
-      return null;
-    }
-    if (matches.length > 1) throw new Error(`HubSpot property label "${trimmed}" matches more than one contact property (${matches.map((m) => m.name).join(', ')}); map it by internal name`);
-    return matches[0].name;
-  }
-
   async ensureContactProperty(key: string, label: string): Promise<string> {
     const propertyName = normalizeHubSpotPropertyName(key);
     if (!propertyName) throw new Error(`HubSpot property key "${String(key ?? '').slice(0, 60)}" has no usable name (letters, digits or underscores)`);
