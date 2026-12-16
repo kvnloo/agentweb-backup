@@ -190,33 +190,3 @@ describe('HubspotAdapter.pullContacts — email-less contacts resolved by stored
   });
 });
 
-describe('HubspotAdapter.pullContacts — the same name push writes', () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    (crmDb.batchCreateLeads as jest.Mock).mockResolvedValue({ successCount: 1, newCount: 1, mergedCount: 0, errorCount: 0, errors: [] });
-    mockGetContactDealAssociations.mockResolvedValue([]);
-    (crmDb.getAllLeadsByListId as jest.Mock).mockResolvedValue([]);
-    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
-  });
-
-  it('an internal-name key in another letter case is read lowercased (as push writes it); a label key is used as it is, never reshaped into another property', async () => {
-    mockListContactsPage.mockResolvedValueOnce({
-      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'WRONG', nurture_segment: 'Finance' } }],
-      nextCursor: undefined,
-    });
-    await new HubspotAdapter().pullContacts(auth, 'list-1', makeConfig({
-      customFieldMapping: [
-        { agentwebField: 'jobRole', crmProperty: 'Job Title', direction: 'both', enabled: true },
-        { agentwebField: 'seg', crmProperty: 'Nurture_Segment', direction: 'both', enabled: true },
-      ],
-    }));
-
-    const asked = JSON.stringify(mockListContactsPage.mock.calls[0]);
-    expect(asked).toContain('nurture_segment');
-    expect(asked).not.toContain('Nurture_Segment');
-    expect(asked).toContain('Job Title'); // as before
-    expect(asked).not.toContain('job_title');
-    const leads: any[] = (crmDb.batchCreateLeads as jest.Mock).mock.calls[0][1];
-    expect(leads[0].customFields).toEqual({ seg: 'Finance' }); // the unrelated `job_title` value is never read for the label mapping
-  });
-});

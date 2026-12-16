@@ -775,6 +775,19 @@ describe('HubSpotService — empty property names (ENG-3401)', () => {
   let svc: HubSpotService;
   beforeEach(() => { svc = HubSpotService.fromToken('valid-token'); });
 
+  it('ensureContactProperty looks for, and never creates, an existing internal name with consecutive underscores exactly as written (it was collapsed to one underscore, which created a junk property)', async () => {
+    mockAxiosGet.mockResolvedValue({ data: { name: 'lead_source___campaign' } });
+    expect(await svc.ensureContactProperty('lead_source___campaign', 'Lead Source Campaign')).toBe('lead_source___campaign');
+    expect(mockAxiosGet.mock.calls[0][0]).toContain('/properties/contacts/lead_source___campaign');
+    expect(mockAxiosPost).not.toHaveBeenCalled();
+  });
+
+  it('ensureContactProperty keeps reshaping a label into a name, as before', async () => {
+    mockAxiosGet.mockRejectedValue({ response: { status: 404 } });
+    mockAxiosPost.mockResolvedValue({ data: {} });
+    expect(await svc.ensureContactProperty('Lead Source - Campaign', 'Lead Source - Campaign')).toBe('lead_source_campaign');
+  });
+
   it('ensureContactProperty refuses a key with no usable name instead of calling HubSpot with an empty one', async () => {
     await expect(svc.ensureContactProperty('---', 'x')).rejects.toThrow(/no usable name/);
     expect(mockAxiosGet).not.toHaveBeenCalled();

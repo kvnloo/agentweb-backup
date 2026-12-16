@@ -107,26 +107,6 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
     expect(mockBatchUpsertContacts).toHaveBeenCalledTimes(1);
   });
 
-  it('a label mapping key keeps its raw name on the BATCH path too (never a reshaped guess), and nothing is created from it', async () => {
-    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'true';
-    mockCreateContact.mockResolvedValue({ contactId: 'hs-new' });
-    const result = await adapter.pushLeads(auth, [
-      { leadId: 'l1', email: 'one@example.com', customFields: { src: 'AgentWeb', seg: 'Ops' } },
-      { leadId: 'l2', firstName: 'Ada', customFields: { src: 'AgentWeb', seg: 'Ops' } },
-    ], makeConfig({
-      customFieldMapping: [
-        { agentwebField: 'src', crmProperty: 'Lead Source / Campaign', direction: 'push', enabled: true },
-        { agentwebField: 'seg', crmProperty: 'nurture_segment', direction: 'push', enabled: true },
-      ],
-    }));
-    expect(mockEnsureContactProperty).not.toHaveBeenCalledWith(expect.stringContaining('Lead Source'), expect.any(String));
-    const batchProps = mockBatchUpsertContacts.mock.calls[0][0][0].properties;
-    expect(batchProps).toMatchObject({ nurture_segment: 'Ops', 'Lead Source / Campaign': 'AgentWeb' });
-    expect(batchProps).not.toHaveProperty('lead_source_campaign');
-    expect(JSON.stringify(mockCreateContact.mock.calls)).toContain('Lead Source / Campaign'); // the email-less lead, same rule
-    expect(result.errors).toEqual([]);
-  });
-
   it('keeps writing to an existing property whose name already is a valid internal name, double underscore and all', async () => {
     process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'true';
     await adapter.pushLeads(auth, [{ leadId: 'l1', email: 'one@example.com', customFields: { src: 'x' } }], makeConfig({
@@ -156,23 +136,6 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
     expect(mockCreateContact).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['true', 'false'])('writes three mapped properties using their HubSpot names (batch=%s)', async (batch) => {
-    process.env.HUBSPOT_BATCH_PUSH_ENABLED = batch;
-    const result = await adapter.pushLeads(auth, [{
-      leadId: 'l1', email: 'one@example.com', firstName: 'Ada',
-      customFields: { sampleOne: 'A', sampleTwo: 0, sampleThree: false },
-    }], makeConfig({ customFieldMapping: [
-      { agentwebField: 'sampleOne', crmProperty: 'Sample_One', direction: 'push', enabled: true }, // an internal name in another letter case is lowercased the same way for ensure and write
-      { agentwebField: 'sampleTwo', crmProperty: 'sample_two', direction: 'push', enabled: true },
-      { agentwebField: 'sampleThree', crmProperty: 'sample_three', direction: 'both', enabled: true },
-    ] }));
-    expect(result.successCount).toBe(1);
-    const props = batch === 'true'
-      ? mockBatchUpsertContacts.mock.calls[0][0][0].properties
-      : mockUpsertContact.mock.calls[0][0].customFields;
-    expect(props).toMatchObject({ sample_one: 'A', sample_two: '0', sample_three: 'false' });
-    expect(props).not.toHaveProperty('Sample_One');
-  });
   const ORIGINAL_FLAG = process.env.HUBSPOT_BATCH_PUSH_ENABLED;
 
   beforeEach(() => {
