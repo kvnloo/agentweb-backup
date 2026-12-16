@@ -126,9 +126,33 @@ describe('find_or_lookup_email results', () => {
     try { expect((await run(named)).results[0].error).toContain('Apollo'); } finally { mockApolloReady = true; }
   });
 
-  it('the prompt scopes the unattended rule to cold outreach to unverified addresses, and the scheduled-run rules point at it', () => {
+  it('the prompt scopes the unattended rule to cold outreach to unverified addresses, and every unattended directive points at it', () => {
+    const { getScheduledSessionOverride, getUnattendedExecutionDirective } = require('../docs/agentModeSystemPrompt');
     expect(AGENT_MODE_SYSTEM_PROMPT).toContain('do not send COLD OUTREACH to an address that a finder, enrichment or guess produced');
     expect(AGENT_MODE_SYSTEM_PROMPT).toContain("This does not apply to the account owner's own address");
+    expect(AGENT_MODE_SYSTEM_PROMPT).toContain('not "the leads in list X"');
+    for (const authorized of [true, false]) {
+      const o = String(getScheduledSessionOverride('scheduled', authorized));
+      expect(o).toContain('The email verification rule in the truthful-reporting section still holds in a scheduled run');
+      expect(o).toContain('Leaving out an individual unverified cold-outreach recipient');
+    }
+    for (const auth of ['authorized', 'withheld'] as const) {
+      expect(String(getUnattendedExecutionDirective('scheduled', false, auth))).toContain('unverified-address rule');
+    }
+  });
+
+  it('a profile lookup by address says the lookup was incomplete when enrich.so is out of credits (402) or its key was rejected (401)', async () => {
+    for (const status of [402, 401]) {
+      mockReverse.mockRejectedValueOnce(Object.assign(new Error(`Request failed with status code ${status}`), { response: { status } }));
+      const r = await run({ email: 'x@acme.com' });
+      expect(r.results[0]).toMatchObject({ found: false, reason: 'provider_unavailable' });
+      expect(r.results[0].error).toContain('NOT evidence');
+    }
+  });
+
+  it('an Apollo-verified and a deliverable pattern address both say it may belong to someone else', () => {
+    expect(describeFinding({ found: true, provider: 'apollo', emailStatus: 'verified' }).basis).toMatch(/someone else/);
+    expect(describeFinding({ found: true, provider: 'pattern', confidence: 'medium' }).basis).toMatch(/someone else/);
   });
 
   it('a miss carries no provenance', async () => {
