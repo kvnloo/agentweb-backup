@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeHubSpotPropertyName } from '../utils/hubspotPropertyName';
 import { getHubSpotConfig } from '../config/integrations';
 import { getAccountsByUserId, getAccountById, getAccountsWithOwnerIncludingOrgShared, updateAccountTokens, updateAccountConfig } from './connectedAccountsDb';
 
@@ -1311,7 +1312,7 @@ export class HubSpotService {
   // ─── Properties ──────────────────────────────────────────────────────────────
 
   async ensureContactProperty(key: string, label: string): Promise<string> {
-    const propertyName = key.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    const propertyName = normalizeHubSpotPropertyName(key);
     if (this._ensuredContactProps.has(propertyName)) return propertyName;
     try {
       await axiosInstance.get(
