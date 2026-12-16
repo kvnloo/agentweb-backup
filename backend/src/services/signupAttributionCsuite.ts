@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { SignupAttributionSink } from './signupAttribution';
+import type { DailyKeyUsage, SignupAttributionSink } from './signupAttribution';
 import type { OutboxItem } from './signupAttributionOutbox';
 
 /**
@@ -15,6 +15,7 @@ export interface CsuiteRuntime {
   deliverSignups(items: OutboxItem[]): Promise<string[]>;
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
+  recordDailyKeyUsage?(input: DailyKeyUsage): void;
   signupSendsSettled(): Promise<unknown>;
 }
 
@@ -53,6 +54,7 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
     deliver: async (items) => (await runtime()).deliverSignups(items),
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
+    usage: async (input) => { (await runtime()).recordDailyKeyUsage?.(input); },
   };
 }
 

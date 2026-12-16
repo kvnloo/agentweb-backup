@@ -148,6 +148,15 @@ export function toolListRead(headers) {
   } catch (e) { failOpen(e); }
 }
 
+/** Queue a whole-day total using the existing sender. No account or key IDs go into error logs. */
+export function recordDailyKeyUsage({ accountId, keyId, day, calls }) {
+  const { aim, sender } = init();
+  if (!sender) return;
+  if (!aim.usage({ accountId, keyId, day, calls }).ok) {
+    console.warn('[zoma-daily-usage] UsageRejected');
+  }
+}
+
 /** Waits, at most `ms`, for sends still running, so that shutdown does not cut one off. */
 export function signupSendsSettled(ms = 3000) {
   let timer;

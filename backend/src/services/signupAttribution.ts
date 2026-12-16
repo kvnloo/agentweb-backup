@@ -15,6 +15,7 @@ import { safeTrackingCode } from './signupTrackingCode';
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
 export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
+export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -33,6 +34,8 @@ export interface SignupAttributionSink {
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
+  /** Whole UTC-day count for one verified database key, not a delta. */
+  usage?(input: DailyKeyUsage): Promise<void>;
 }
 
 /** A lease on a pending record, long enough for one send; another server can take it after that. */
@@ -55,7 +58,7 @@ export interface SignupFlowDeps {
   enabled?: () => boolean;
 }
 
-const switchedOn = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
+export const signupAttributionEnabled = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
 
 export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const { sink } = deps;
@@ -63,7 +66,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const outbox = (): SignupOutbox => (box ??= new SignupAttributionOutbox());
   const now = deps.now ?? Date.now;
   const warn = deps.warn ?? ((line: string) => console.warn(line));
-  const enabled = deps.enabled ?? switchedOn;
+  const enabled = deps.enabled ?? signupAttributionEnabled;
   const said = new Set<string>();
   // Said once per kind until that kind works again: a failure that repeats must not repeat in the log. The error's code, never an id.
   const sayOnce = (kind: string, line: string, err?: unknown): void => {

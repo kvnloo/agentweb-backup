@@ -912,6 +912,28 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // Zoma daily key usage: 00:05 UTC, counting only the preceding UTC day.
+      try {
+        const { nextZomaUsageRun } = await import('./services/zomaDailyUsage');
+        const { recordPreviousDayKeyUsage } = await import('./services/signupAttributionService');
+        const scheduleUsage = () => {
+          const runAt = nextZomaUsageRun(new Date());
+          setTimeout(async () => {
+            if (!isCronEnabled()) return;
+            try {
+              await cronJobRegistry.track('ZomaDailyKeyUsage', recordPreviousDayKeyUsage(runAt));
+            } catch (error) {
+              console.warn('[zoma-daily-usage] job failed:', error instanceof Error ? error.name : 'UnknownError');
+            } finally {
+              if (isCronEnabled()) scheduleUsage();
+            }
+          }, Math.max(0, runAt.getTime() - Date.now())).unref();
+        };
+        scheduleUsage();
+      } catch (error) {
+        console.warn('[zoma-daily-usage] setup failed:', error instanceof Error ? error.name : 'UnknownError');
+      }
+
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
       // ZOMA_BILLING_ENABLED=true. The marker lives on the Stripe subscription (no new table).
       setTimeout(() => {

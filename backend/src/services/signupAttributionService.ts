@@ -1,4 +1,4 @@
-import { createSignupAttributionFlow } from './signupAttribution';
+import { createSignupAttributionFlow, signupAttributionEnabled } from './signupAttribution';
 import { csuiteSink } from './signupAttributionCsuite';
 
 /**
@@ -11,3 +11,9 @@ export const recordSignupAttribution = flow.recordSignupAttribution;
 export const recordToolListRead = flow.recordToolListRead;
 export const recoverSignupAttribution = flow.recoverSignupAttribution;
 export const settleSignupAttribution = flow.settleSignupAttribution;
+
+export async function recordPreviousDayKeyUsage(now: Date): Promise<void> {
+  if (!signupAttributionEnabled() || !csuiteSink.usage || !(await csuiteSink.ready())) return;
+  const { reportZomaDailyUsage } = await import('./zomaDailyUsage');
+  await reportZomaDailyUsage(now, csuiteSink);
+}
