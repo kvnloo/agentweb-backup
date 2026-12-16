@@ -782,6 +782,29 @@ describe('HubSpotService — empty property names (ENG-3401)', () => {
     expect(mockAxiosPost).not.toHaveBeenCalled();
   });
 
+  it('when the exact name with consecutive underscores does NOT exist, nothing new is created for it: the collapsed name is looked up exactly as before', async () => {
+    mockAxiosGet.mockImplementation(async (url: string) => {
+      if (url.endsWith('/properties/contacts/lead__score')) throw { response: { status: 404 } };
+      return { data: { name: 'lead_score' } };
+    });
+    expect(await svc.ensureContactProperty('lead__score', 'Lead Score')).toBe('lead_score');
+    expect(mockAxiosPost).not.toHaveBeenCalled();
+  });
+
+  it('when neither exists, the collapsed name is created, as before (never the exact one)', async () => {
+    mockAxiosGet.mockRejectedValue({ response: { status: 404 } });
+    mockAxiosPost.mockResolvedValue({ data: {} });
+    expect(await svc.ensureContactProperty('lead__score', 'Lead Score')).toBe('lead_score');
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(mockAxiosPost.mock.calls[0][1]).toMatchObject({ name: 'lead_score' });
+  });
+
+  it('a lookup of the exact name that fails for another reason is not hidden', async () => {
+    mockAxiosGet.mockRejectedValue({ response: { status: 403 } });
+    await expect(svc.ensureContactProperty('lead__score', 'Lead Score')).rejects.toBeTruthy();
+    expect(mockAxiosPost).not.toHaveBeenCalled();
+  });
+
   it('ensureContactProperty keeps reshaping a label into a name, as before', async () => {
     mockAxiosGet.mockRejectedValue({ response: { status: 404 } });
     mockAxiosPost.mockResolvedValue({ data: {} });
