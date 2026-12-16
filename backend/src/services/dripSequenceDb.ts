@@ -823,7 +823,7 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: 'REMOVE claimedAt',
+      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // a pass that got as far as an error other than an unreadable mailbox read it: that streak is over
     }).promise();
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);

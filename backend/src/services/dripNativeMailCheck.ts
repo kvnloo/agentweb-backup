@@ -16,11 +16,13 @@ export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
  * `Final-Recipient: rfc822; a@b`. Spaces and tabs only between the pieces (never \s, which also matches the line break and made the two optional groups
  * ambiguous: a field followed by a long run of blanks took quadratic time, and a lead's own reply can be made to look like a delivery report).
  */
+/** Where a bounce quotes the mail it is about: its words, and the addresses in its headers, are ours, not the server's. */
+const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:/im;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
-const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r?\n[ \t]+/g, ' ');
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r?\n[ \t]+(?=\S)/g, ' ');
 
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
@@ -31,7 +33,7 @@ export class NativeMailCheckDeferredError extends Error {
     this.accountLevel = accountLevel;
   }
 }
-const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read/i;
+const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read|mail service not enabled|invalid (?:authentication )?credentials|mailbox is either inactive|soft-deleted|hosted on-premise/i;
 
 
 /** `text` names the address, not a longer one that merely contains it (`ann@acme.com` is not in `joann@acme.com`). */
@@ -67,8 +69,9 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // 5.4.x is a routing or relay failure ("unable to route", "relay access denied"): it names the path to the domain, not the
   // recipient, and Exchange uses 5.4.1 for a missing recipient and for a misconfigured server alike. Treated as a soft failure
   // (the address is not written off; nothing exits), unless the message text says the recipient does not exist. Microsoft 365's own wording for a recipient
-  // that is not in the tenant (directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27 bounces from Keensight's
-  // first send looked like that and every one was an address that does not exist, so it is a dead address, not a policy block.
+  // that is not in the tenant (Microsoft's documented directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27
+  // bounces from Keensight's first send were that answer under Gmail's "Message blocked" heading. Treated as a dead address (blocks of the sender are normally
+  // 5.7.x policy codes); the other reading, a recipient server refusing us, is not provable from the notice alone.
   if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient address rejected:?\s*access denied/i.test(text) ? 'hard' : 'soft';
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
@@ -97,7 +100,7 @@ export function classifyNativeBounce(
   to?: string,
 ): NativeBounceKind {
   // Some bounces append the original mail as text. Its words are ours, not the server's.
-  const body = message.bodyText.split(/^-{2,}\s*(?:original message|forwarded message)|^original message headers:/im)[0];
+  const body = message.bodyText.split(ORIGINAL_MESSAGE)[0];
   const report = reportForRecipient(cap(message.deliveryStatusText), to ? addressOf(to) : undefined);
   const text = `${message.subject}\n${report}\n${body}`.replace(/\u2019/g, "'");
 
@@ -140,7 +143,7 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
   const sentMessageId = headerOf(sent, 'message-id').trim();
   const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
-  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[[^\]]{1,40}\]\s*)+/i, '').trim().toLowerCase();
+  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?|caution|warning)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = baseSubject(sent.subject);
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
@@ -155,19 +158,23 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     const answersOurs = !!sentMessageId && headerOf(m, 'in-reply-to').includes(sentMessageId);
     const citesOurs = answersOurs || (!!sentMessageId && headerOf(m, 'references').includes(sentMessageId));
     if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
-    // Mail that was found only by searching for the lead's address (not in our conversation) counts only when it answers our email: a newsletter or a reply to
-    // another sequence from the same address is not this lead answering this email.
-    if (searchOnly.has(m.id) && !citesOurs) continue;
+    // Mail that was found only by searching for the lead's address (not in our conversation) does not count when it answers something else (it replies to, or
+    // references, another message) or is bulk mail (a list header): a newsletter or a reply to another sequence from the same address is not this lead answering
+    // this email. A fresh message with neither ("please stop emailing me") still counts.
+    if (searchOnly.has(m.id) && !citesOurs && (headerOf(m, 'in-reply-to') || headerOf(m, 'references') || headerOf(m, 'list-id') || headerOf(m, 'list-unsubscribe'))) continue;
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
     const echoesOurSubject = !!sentSubject && baseSubject(m.subject) === sentSubject;
     const { kind } = classifyInboundReply(echoesOurSubject ? { ...m, subject: '' } : m);
     if (kind === 'bounce') {
+      // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
+      const report = cap(m.deliveryStatusText);
+      if (/^action:\s*(?:delivered|relayed|expanded)\b/im.test(report) && !/^action:\s*(?:failed|delayed)\b/im.test(report)) continue;
       const failed = failedRecipients(m);
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
-      const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText}\n${cap(m.deliveryStatusText)}`, to);
+      const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText.split(ORIGINAL_MESSAGE)[0]}\n${cap(m.deliveryStatusText)}`, to);
       if (ours) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
       continue;
     }

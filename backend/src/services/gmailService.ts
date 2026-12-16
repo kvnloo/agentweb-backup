@@ -82,8 +82,27 @@ export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProvide
 /** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
 const MAX_REPLY_HTML_CHARS = 8_000;
 
+/** `html` without its `<tag>...</tag>` blocks (found with indexOf, no backtracking). An unclosed block is left alone. */
+function dropTagBlocks(html: string, tag: string): string {
+  const lower = html.toLowerCase();
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const open = lower.indexOf(`<${tag}`, i);
+    if (open === -1) return out + html.slice(i);
+    const close = lower.indexOf(`</${tag}`, open);
+    if (close === -1) return out + html.slice(i);
+    out += html.slice(i, open);
+    const gt = html.indexOf('>', close);
+    if (gt === -1) return out;
+    i = gt + 1;
+  }
+}
+
 /** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
-function htmlReplyToText(html: string): string {
+function htmlReplyToText(original: string): string {
+  // Word and Outlook put thousands of characters of CSS ahead of the text: it goes first, or the cut below would keep the CSS and lose the words.
+  const html = dropTagBlocks(dropTagBlocks(original, 'head'), 'style');
   const lower = html.toLowerCase();
   const start = lower.indexOf('<blockquote');
   const end = lower.lastIndexOf('</blockquote');

@@ -565,6 +565,7 @@ async function checkExitConditions(
     exitConditions.onLifecycleChange?.length
     || exitConditions.onUnsubscribe
     || exitConditions.onEmailEngagement?.length
+    || enrollment.emailSends?.length // the mailbox check below needs to know where the lead is reached now
   ) {
     lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => { leadReadFailed = true; return null; });
   }

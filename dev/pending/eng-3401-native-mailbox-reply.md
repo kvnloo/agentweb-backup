@@ -1,4 +1,4 @@
-## Drip sequences read the sending mailbox for replies and hard bounces (2026-12-16)
+## ENG-3401: Drip sequences read the sending mailbox for replies and hard bounces (2026-12-16)
 
 - A drip email sent from a connected Gmail or Outlook mailbox (no Resend domain) used to skip the reply exit entirely
   (`dripSequenceWorker.checkExitConditions`: "no sending domain, so no email events exist"), so step 2 went out after a lead
@@ -14,14 +14,13 @@
   log) because an exited enrollment cannot be enrolled again, and reconnecting the mailbox releases it. Nobody is notified yet.
 - An email that went to an address since corrected still counts for a REPLY (the lead may have answered "use my other
   address"); only a bounce of the old address is ignored.
-- Bounce wording: Microsoft 365's "550 5.4.1 Recipient address rejected: Access denied" is a dead address (10 of Keensight's 27
-  bounces); 5.2.1 "receiving mail at a rate that prevents additional messages" and 5.2.0 / 5.4.14 are soft; an Outlook NDR is read
-  without its "Original message headers" block. A delivery report is read up to 64 KB, and its `Final-Recipient` field with a
-  linear pattern.
+- Bounce wording: Microsoft 365's "550 5.4.1 Recipient address rejected: Access denied" (its documented rejection of a recipient that is not in
+  the tenant; 10 of one customer's 27 first-send bounces) is a dead address; 5.2.1 "receiving mail at a rate that prevents additional messages" and 5.2.0 / 5.4.14 are soft; an Outlook NDR is read
+  without its "Original message headers" block. A delivery report is read up to 64 KB (folded header lines joined), its `Final-Recipient` field with a
+  linear pattern; a delivery RECEIPT (`Action: delivered`) is not a bounce.
 - Enrollments that started before send ids were recorded (`emailSends` absent) are not checked and say so in the log; they
   cannot be told from other mail the owner sent that person.
-- A reply's HTML is cut to 30 000 characters and its quoted history removed without a backtracking pattern (a hostile reply
+- A reply's HTML loses its head and style blocks, is cut to 8 000 characters and has its quoted history removed, all without a backtracking pattern (a hostile reply
   with tens of thousands of unclosed tags used to block the server for seconds).
-- Mail found only by searching for the lead's address counts as a reply only when it answers our email (In-Reply-To / References); a gateway tag such as [EXTERNAL] on a reply's subject is ignored when telling the reply from our own subject; an Outlook report names the lead only as a whole address. A reply's HTML is cut to 8 000 characters.
-- Only one worker pass runs at a time per server process (during a deploy two processes can overlap; the claim does not check the
+- Mail found only by searching for the lead's address does not count as a reply when it answers something else (In-Reply-To / References pointing elsewhere) or is bulk mail (a list header); a fresh message from the lead still counts; a gateway tag such as [EXTERNAL] on a reply's subject is ignored when telling the reply from our own subject; an Outlook report names the lead only as a whole address. - Only one worker pass runs at a time per server process (during a deploy two processes can overlap; the claim does not check the
   step, a known gap). Sequences created through the API have no reply exit unless they ask for one.
