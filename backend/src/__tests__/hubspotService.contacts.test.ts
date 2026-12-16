@@ -799,9 +799,10 @@ describe('HubSpotService — resolveContactPropertyName and empty names (ENG-340
     await expect(svc.resolveContactPropertyName('Lead Segment')).rejects.toThrow(/seg_a, seg_b/);
   });
 
-  it('returns null, not an error, when the properties cannot be listed', async () => {
-    mockAxiosGet.mockRejectedValue({ response: { status: 403 } });
-    expect(await svc.resolveContactPropertyName('Some Label')).toBeNull();
+  it.each([403, 502, 429])('fails closed when the properties cannot be listed (%s): "could not look" is not "no such label", so nothing is created from the label', async (status) => {
+    mockAxiosGet.mockRejectedValue({ response: { status } });
+    await expect(svc.resolveContactPropertyName('Some Label')).rejects.toThrow(/Could not list HubSpot contact properties/);
+    expect(mockAxiosPost).not.toHaveBeenCalled();
   });
 
   it('ensureContactProperty refuses a key with no usable name instead of calling HubSpot with an empty one', async () => {

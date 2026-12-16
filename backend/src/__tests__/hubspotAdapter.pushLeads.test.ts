@@ -582,6 +582,25 @@ describe('HubspotAdapter.pushLeads — property names (ENG-3401)', () => {
     expect(result.errorCount).toBe(0);
   });
 
+  it('the internal-name key keeps the property even when it is EMPTY on this lead (the other key never takes over)', async () => {
+    await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', company: '', customFields: { parentOrg: 'Globex' } }], config(
+      [{ agentwebField: 'parentOrg', crmProperty: 'Company', direction: 'push', enabled: true }],
+      [...contactMapping, { agentwebField: 'company', crmProperty: 'company', direction: 'both', enabled: true }],
+    ));
+    const sent = mockUpsertContact.mock.calls[0][0];
+    expect(sent.company).toBeUndefined();
+    expect(JSON.stringify(sent)).not.toContain('Globex');
+  });
+
+  it('a label that resolves to a standard property does not overwrite the value of the default mapping when that one is empty', async () => {
+    mockResolveContactPropertyName.mockImplementation(async (k: string) => (k === 'Job Title' ? 'jobtitle' : null));
+    await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', title: '', customFields: { headline: 'Helping brokers scale' } }], config(
+      [{ agentwebField: 'headline', crmProperty: 'Job Title', direction: 'push', enabled: true }],
+      [...contactMapping, { agentwebField: 'title', crmProperty: 'jobtitle', direction: 'both', enabled: true }],
+    ));
+    expect(JSON.stringify(mockUpsertContact.mock.calls[0][0])).not.toContain('Helping brokers scale');
+  });
+
   it('the same key mapped twice still lets the later mapping win (unchanged behaviour)', async () => {
     await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', firstName: 'Pat', customFields: { nick: 'Patty' } }], config(
       [{ agentwebField: 'nick', crmProperty: 'firstname', direction: 'push', enabled: true }],

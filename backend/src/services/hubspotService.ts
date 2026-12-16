@@ -1316,9 +1316,9 @@ export class HubSpotService {
   /**
    * A mapping may carry a property's LABEL ("Lead Source / Campaign") instead of its internal name. When one existing contact
    * property has exactly that label, its internal name is the answer (a customer's `lead_source___campaign` cannot be derived
-   * from its label by reshaping it). Returns null when the key already is an internal name, when no property has that label, or
-   * when the properties cannot be listed (the caller then keeps the normalized name, as before); throws when two properties
-   * share the label (writing to one of them would be a guess).
+   * from its label by reshaping it). Returns null when the key already is an internal name or when no property has that label (the
+   * caller then keeps the normalized name, as before); throws when two properties share the label (writing to one of them would be a
+   * guess) and when the properties cannot be listed (a label that cannot be checked is not "no such label").
    */
   async resolveContactPropertyName(key: string): Promise<string | null> {
     const trimmed = String(key ?? '').trim();
@@ -1326,8 +1326,9 @@ export class HubSpotService {
     try {
       if (!this._contactPropertyList) this._contactPropertyList = await this.listContactProperties();
     } catch (err: any) {
-      console.warn(`[HubSpotService] could not list contact properties to resolve "${trimmed}": ${err?.response?.status ?? err?.message ?? err}`);
-      return null;
+      // Fail closed: "could not look" is not "no property has this label". Falling back to the normalized name here would create a NEW property from the label
+      // and write there while the customer's real one stays empty. A key that already is an internal name never reaches this point.
+      throw new Error(`Could not list HubSpot contact properties to resolve "${trimmed}" (${err?.response?.status ?? err?.message ?? 'unknown error'}); nothing was pushed. Retry, or map this property by its internal name`);
     }
     const wanted = trimmed.toLowerCase();
     const matches = this._contactPropertyList.filter((p) => String(p.label ?? '').trim().toLowerCase() === wanted);

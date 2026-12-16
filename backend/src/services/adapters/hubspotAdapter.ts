@@ -1545,22 +1545,29 @@ export class HubspotAdapter implements CrmAdapter {
      */
     private buildHubSpotProps(lead: any, mapping: FieldMapping[], propertyName = (key: string) => key): Record<string, string> {
         const props: Record<string, string> = {};
-        const owner = new Map<string, string>(); // property -> the mapping key that wrote it
-        for (const m of mapping) {
-            if (!m.enabled || m.direction === 'pull') continue;
+        const active = mapping.filter(m => m.enabled && m.direction !== 'pull');
+        // Two DIFFERENT keys that name one property (`company` and a label `Company`): decided from the CONFIGURATION, before any lead value is looked at, so a
+        // lead whose winning field is empty never lets the other key write the property. The key that already is the internal name wins; otherwise the first stays.
+        // The same key twice keeps the old behaviour (the later mapping wins).
+        const winner = new Map<string, string>();
+        for (const m of active) {
+            const name = propertyName(m.crmProperty);
+            const w = winner.get(name);
+            if (w === undefined || (m.crmProperty === name && w !== name)) winner.set(name, m.crmProperty);
+        }
+        const warned = new Set<string>();
+        for (const m of active) {
+            const name = propertyName(m.crmProperty);
+            if (winner.get(name) !== m.crmProperty) {
+                if (!warned.has(`${name}|${m.crmProperty}`)) {
+                    warned.add(`${name}|${m.crmProperty}`);
+                    console.warn(`[HubspotAdapter] mappings "${winner.get(name)}" and "${m.crmProperty}" name the same HubSpot property "${name}"; only "${winner.get(name)}" is written`);
+                }
+                continue;
+            }
             const value = lead.customFields?.[m.agentwebField] ?? this.getNestedValue(lead, m.agentwebField);
             if (value != null && String(value).trim() !== '') {
-                const name = propertyName(m.crmProperty);
-                const previous = owner.get(name);
-                // Two DIFFERENT keys that name one property (`company` and a label `Company`): never let the later one overwrite a value the
-                // customer mapped by the internal name. The key that already is the internal name wins; otherwise the first one stays.
-                // The same key twice keeps the old behaviour (the later mapping wins).
-                if (previous !== undefined && previous !== m.crmProperty && !(m.crmProperty === name && previous !== name)) {
-                    console.warn(`[HubspotAdapter] mappings "${previous}" and "${m.crmProperty}" name the same HubSpot property "${name}"; keeping "${previous}"`);
-                    continue;
-                }
                 props[name] = String(value);
-                owner.set(name, m.crmProperty);
             }
         }
         return props;
