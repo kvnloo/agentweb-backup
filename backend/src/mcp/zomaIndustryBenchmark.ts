@@ -41,12 +41,12 @@ export const ZOMA_INDUSTRY_BENCHMARK_DEFINITION = {
     "Compares the connected Meta ad account's cost per acquisition (CPA) with a published industry benchmark. Read-only. " +
     'Use for "is my CPA good?", "how do my ads compare with my industry?". ' +
     'The KPI is purchases, else leads, else registrations (or kpi). Customer CPA = spend / conversions for the date range (same numbers as zoma_ads_report). ' +
-    'Pass industry when the user names it; otherwise the industry is classified from the ads\' destination website and returned so the user can correct it (call again with industry). ' +
+    'Pass industry when the user names it; otherwise it is classified from the destination links and text of the account\'s own ads (the website itself is not visited; one AI model call sees up to five short pieces of ad text and the link) and returned so the user can correct it (call again with industry). ' +
     'Every benchmark figure carries its source, year and URL. When no published figure exists for the industry and KPI the result is exactly "Industry benchmark: N/A"; never estimate one.',
   inputSchema: {
     type: 'object',
     properties: {
-      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry. Omit to classify it from the ads' destination website." },
+      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry. Omit to classify it from the destination links and text of the account's own ads." },
       kpi: { type: 'string', enum: [...CONVERSION_KPIS], description: 'The KPI to compare. Default: purchase, else lead, else registration, whichever the account records.' },
       date_preset: { type: 'string', enum: [...ZOMA_REPORT_DATE_PRESETS], description: 'Relative range in the ad account time zone. Default last_30d. Ignored when since/until are set.' },
       since: { type: 'string', description: 'Start date YYYY-MM-DD (inclusive). Needs until.' },
