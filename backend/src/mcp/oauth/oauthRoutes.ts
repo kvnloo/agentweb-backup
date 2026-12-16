@@ -10,7 +10,7 @@
  */
 
 import express, { Request, Response, NextFunction } from 'express';
-import { mcpOAuthService } from './oauthService';
+import { mcpOAuthService, mintServerPkce } from './oauthService';
 import { authenticateToken, getUserFromToken } from '../../middleware/auth';
 import {
   classifyMcpClient,
@@ -264,9 +264,8 @@ export function setupMcpOAuth(app: express.Express) {
       redirect_uri,
       scope,
       state,
-      code_challenge,
-      code_challenge_method,
     } = req.query as Record<string, string>;
+    let { code_challenge, code_challenge_method } = req.query as Record<string, string>;
 
     // Validate required params
     if (response_type !== 'code') {
@@ -274,9 +273,6 @@ export function setupMcpOAuth(app: express.Express) {
     }
     if (!client_id) {
       return res.status(400).json({ error: 'client_id is required' });
-    }
-    if (!code_challenge) {
-      return res.status(400).json({ error: 'code_challenge is required (PKCE mandatory)' });
     }
     if (code_challenge_method && code_challenge_method !== 'S256') {
       return res.status(400).json({ error: 'code_challenge_method must be S256' });
@@ -286,6 +282,23 @@ export function setupMcpOAuth(app: express.Express) {
     const client = await mcpOAuthService.getClient(client_id);
     if (!client) {
       return res.status(400).json({ error: 'Unknown client_id' });
+    }
+
+    // PKCE is mandatory, with one exception: on Zoma's own authorization endpoint, a confidential
+    // client (one that must prove its secret at the token endpoint) may omit it, because Microsoft
+    // Copilot's MCP client does not send PKCE. The server then holds the verifier itself, so the
+    // code is still bound to a challenge and the consent page still gets one. Public clients and
+    // the shared (Emma) endpoint keep requiring PKCE.
+    let serverVerifier: string | undefined;
+    if (!code_challenge) {
+      const confidential = client.tokenEndpointAuthMethod !== 'none' && Boolean(client.clientSecretHash);
+      if (res.locals?.zomaAuthorizationEndpoint !== true || !confidential || code_challenge_method) {
+        return res.status(400).json({ error: 'code_challenge is required (PKCE mandatory)' });
+      }
+      const pkce = mintServerPkce();
+      serverVerifier = pkce.verifier;
+      code_challenge = pkce.challenge;
+      code_challenge_method = 'S256';
     }
 
     // Validate redirect_uri against registered URIs
@@ -308,7 +321,16 @@ export function setupMcpOAuth(app: express.Express) {
         : undefined;
     const attribution = authorizationAttribution(client_id, resource);
     const ref = validateRef(req.query.ref) ?? readRef(resource);
-    if (attribution.product !== 'unknown' || ref) {
+    if (serverVerifier) {
+      // Not best-effort: without the pending row the consent decision cannot recover the verifier.
+      try {
+        await mcpOAuthService.savePendingAuthorization(client_id, code_challenge,
+          { ...attribution, ...(ref ? { ref } : {}), serverVerifier });
+      } catch (error) {
+        console.error('[MCP-OAuth] Failed to save server-held PKCE verifier:', error);
+        return res.status(500).json({ error: 'server_error' });
+      }
+    } else if (attribution.product !== 'unknown' || ref) {
       try {
         await mcpOAuthService.savePendingAuthorization(client_id, code_challenge, { ...attribution, ...(ref ? { ref } : {}) });
       } catch (error) {
@@ -345,6 +367,7 @@ export function setupMcpOAuth(app: express.Express) {
           product: attribution.product,
           attributionConfidence: attribution.confidence,
           ...(ref ? { ref } : {}),
+          ...(serverVerifier ? { serverVerifier } : {}),
         });
         attributeConsentSignup(user.userId, client_id, clientType, attribution, ref);
 
@@ -443,6 +466,7 @@ export function setupMcpOAuth(app: express.Express) {
       product: attribution.product,
       attributionConfidence: attribution.confidence,
       ...(pending?.ref ? { ref: pending.ref } : {}),
+      ...(pending?.serverVerifier ? { serverVerifier: pending.serverVerifier } : {}),
     });
     // ENG-2906: an account created on this consent page gets its write-once signup attribution
     // here, where the client and product are finally known.
@@ -502,7 +526,8 @@ async function handleAuthorizationCodeGrant(req: Request, res: Response) {
   if (!client) return;
   // Validate PKCE before the conditional write; the write rechecks the challenge,
   // bindings, expiry and unused state so validation cannot open a redemption race.
-  const codeRecord = await mcpOAuthService.consumeAuthorizationCode(code, effectiveClientId, redirect_uri, code_verifier);
+  const codeRecord = await mcpOAuthService.consumeAuthorizationCode(code, effectiveClientId, redirect_uri, code_verifier,
+    client.tokenEndpointAuthMethod !== 'none');
   if (!codeRecord) {
     return res.status(400).json({ error: 'invalid_grant', error_description: 'Invalid or expired authorization code' });
   }
