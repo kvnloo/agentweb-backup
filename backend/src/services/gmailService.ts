@@ -613,7 +613,7 @@ export class GmailService implements IEmailService {
    */
   async findInboundFrom(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]> {
     // The address goes into a Gmail search: only a plain address is searched for, never one that could carry search operators.
-    if (!/^[^\s()"'<>{}:,;\\]+@[^\s()"'<>{}:,;\\]+$/.test(query.from)) return [];
+    if (!/^[^\s()"<>{}:,;\\]+@[^\s()"<>{}:,;\\]+$/.test(query.from)) return []; // an apostrophe is part of a real address (o'brien@...) and is not a search operator
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
     const { data } = await this.withQuotaRetry(() =>
