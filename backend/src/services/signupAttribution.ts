@@ -165,8 +165,9 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
       if (!enabled() || !sink.liveKey) return;
       await track(sink.liveKey(input));
       worked('liveKey');
-    } catch {
-      sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)');
+    } catch (error) {
+      const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name) ? error.name : 'Error';
+      sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)', { name });
     }
   }
 

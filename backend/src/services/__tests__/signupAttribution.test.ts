@@ -464,3 +464,16 @@ describe("sign-up path and tool list reads", () => {
     expect(warn.mock.calls[0][0]).toContain("tool list");
   });
 });
+
+
+it("forwards one key issuance and fails open without logging error details", async () => {
+  const { sink, flow, warn } = setup();
+  const liveKey = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new TypeError("private detail"));
+  sink.liveKey = liveKey;
+  const event = { accountId: "acc1", keyId: "key-id" };
+  await flow.recordSignupLiveKey(event);
+  expect(liveKey).toHaveBeenCalledTimes(1);
+  expect(liveKey).toHaveBeenCalledWith(event);
+  await expect(flow.recordSignupLiveKey(event)).resolves.toBeUndefined();
+  expect(warn).toHaveBeenCalledWith("[signup-attribution:test] a key issuance could not be reported (key issuance itself is unaffected) (TypeError)");
+});
