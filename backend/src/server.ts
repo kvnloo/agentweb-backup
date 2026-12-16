@@ -536,6 +536,15 @@ createTestAccount().then(async () => {
     console.warn('enrich.so service not initialized — email finder/reverse lookup specialists will fall back to LLM:', (err as Error).message);
   }
 
+  // ENG-3401: watch the answers of the platform's own vendors on the default HTTP client too (Twilio, Resend, ElevenLabs, 2captcha, OpenRouter),
+  // whatever happened to the enrich.so setup above.
+  try {
+    const [{ default: axiosDefault }, { installVendorCreditInterceptor }] = await Promise.all([import('axios'), import('./services/vendorCreditMonitor')]);
+    installVendorCreditInterceptor(axiosDefault);
+  } catch (err) {
+    console.warn('vendor credit watcher not installed:', (err as Error).message);
+  }
+
   // Initialize Apollo people-enrichment service. Defensive — a missing API key
   // (Secrets Manager not yet provisioned) must not crash boot. Apollo features
   // simply stay dormant; waterfall router falls back to enrich.so / LLM.
@@ -1507,6 +1516,26 @@ createTestAccount().then(async () => {
         console.log('[scheduleCostJumpCron] Initialized — 15-minute tick, acts once a day in its UTC hour');
       } catch (error) {
         console.error('[scheduleCostJumpCron] Failed to initialize:', error);
+      }
+
+      // Vendor credit probe (ENG-3401) — every 6 hours, with a first run two minutes after start so the vendor clients are ready. A vendor that
+      // refuses us for credits is paged by the answer watcher (services/vendorCreditMonitor.ts); this makes sure somebody asks.
+      try {
+        const { runVendorProbe } = await import('./cron/vendorProbeCron');
+        const VENDOR_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+        setTimeout(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error on first run:', e));
+        }, 2 * 60 * 1000).unref();
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error:', e));
+        }, VENDOR_PROBE_INTERVAL_MS);
+        console.log('[vendorProbeCron] Initialized — running every 6 hours');
+      } catch (error) {
+        console.error('[vendorProbeCron] Failed to initialize:', error);
       }
 
       // Outlook Bounce/Complaint Monitor (ENG-266 Part 3, option B+) — runs every 15
