@@ -7,11 +7,20 @@
   for it) or a hard bounce (`exitReason: bounced`, status `bounced`). Auto-replies and out-of-office notices never exit.
 - Gmail also searches for mail from the lead since enrollment (`findInboundFrom`): a reply that changes the subject starts
   a new Gmail conversation that the sent message's own thread never shows. Outlook reads the conversation only.
-- It fails closed: if the mailbox cannot be read the step is deferred 30 minutes and nothing is sent; after 72 hours of that
-  the enrollment is stopped (`exitReason: manual`, log line "Stopped enrollment ...").
+- It fails closed: if the mailbox cannot be read the step is deferred 30 minutes and nothing is sent. Failures of one read
+  (a timeout, a 5xx) that go on for 72 hours without a single successful check stop the enrollment (`exitReason: manual`, log
+  line "Stopped enrollment ..."); any completed check starts that clock again. A mailbox the ACCOUNT cannot reach (not
+  connected, grant revoked, no read scope) is never given up on: the enrollment waits (looked at every 6 hours, a warning in the
+  log) because an exited enrollment cannot be enrolled again, and reconnecting the mailbox releases it. Nobody is notified yet.
+- An email that went to an address since corrected still counts for a REPLY (the lead may have answered "use my other
+  address"); only a bounce of the old address is ignored.
+- Bounce wording: Microsoft 365's "550 5.4.1 Recipient address rejected: Access denied" is a dead address (10 of Keensight's 27
+  bounces); 5.2.1 "receiving mail at a rate that prevents additional messages" and 5.2.0 / 5.4.14 are soft; an Outlook NDR is read
+  without its "Original message headers" block. A delivery report is read up to 64 KB, and its `Final-Recipient` field with a
+  linear pattern.
 - Enrollments that started before send ids were recorded (`emailSends` absent) are not checked and say so in the log; they
   cannot be told from other mail the owner sent that person.
 - A reply's HTML is cut to 30 000 characters and its quoted history removed without a backtracking pattern (a hostile reply
   with tens of thousands of unclosed tags used to block the server for seconds).
-- Only one worker pass runs at a time: reading mailboxes makes a pass longer, and two overlapping passes could send the
-  same step twice.
+- Only one worker pass runs at a time per server process (during a deploy two processes can overlap; the claim does not check the
+  step, a known gap). Sequences created through the API have no reply exit unless they ask for one.

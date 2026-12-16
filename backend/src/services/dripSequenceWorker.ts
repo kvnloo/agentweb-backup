@@ -40,6 +40,8 @@ const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
  * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
  */
 const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
+/** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
+const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
 
 /**
  * ENG-2529: the shared LinkedIn write gate (daily volume cap + hourly pacer) refused this step's send.
@@ -152,9 +154,15 @@ async function runDuePass(): Promise<DripPassStats> {
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
-        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later, but not for ever.
+        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
         const since = Date.parse(enrollment.mailDeferredSince ?? '');
-        if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+        if (err.accountLevel) {
+          // The mailbox itself cannot be read (not connected, grant revoked, short of Mail.Read). Waiting never ends this, but reconnecting does, and an
+          // enrollment that exited cannot be enrolled again: it stays, quietly, until the owner fixes the connection.
+          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS).toISOString();
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its sending mailbox to be reconnected (${err.message}); nothing is sent; next look ${retryAt}`);
+        } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
           console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its sending mailbox could not be verified since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
           stats.exited++;
