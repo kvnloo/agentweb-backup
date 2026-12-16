@@ -225,6 +225,15 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
     expect(r).toMatchObject({ reason: 'undeliverable' });
   });
 
+  it('an unattended run is told there is nobody to ask and not to retry (the yes can never be given there)', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'unvalidated' }]);
+    const r = await outreachGateRefusal(input, false, { userId: 'u1', unattended: true });
+    expect(r?.error).toMatch(/no user in this run/);
+    expect(r?.error).not.toMatch(/acknowledge_unverified=true/);
+    const attended = await outreachGateRefusal(input, false, { userId: 'u1' });
+    expect(attended?.error).toMatch(/acknowledge_unverified=true/);
+  });
+
   it('every refusal is marked blocked: it declined, the tool did not fail', async () => {
     mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'undeliverable' }]);
     expect(await outreachGateRefusal(input, false, { userId: 'u1' })).toMatchObject({ success: false, blocked: true });
