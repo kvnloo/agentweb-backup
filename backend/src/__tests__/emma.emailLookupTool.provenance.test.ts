@@ -2,7 +2,8 @@
 
 const mockWaterfall = jest.fn();
 jest.mock('../services/enrichmentWaterfall', () => ({ waterfallFindEmail: (...a: any[]) => mockWaterfall(...a) }));
-jest.mock('../services/enrichSoService', () => ({ getEnrichSoService: () => ({ reverseLookup: jest.fn(), findEmail: jest.fn() }) }));
+const mockReverse = jest.fn();
+jest.mock('../services/enrichSoService', () => ({ getEnrichSoService: () => ({ reverseLookup: (...a: any[]) => mockReverse(...a), findEmail: jest.fn() }) }));
 jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn() } }));
 jest.mock('../services/crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 const registered: any[] = [];
@@ -23,7 +24,10 @@ describe('describeFinding', () => {
     ['Apollo verified', { found: true, provider: 'apollo', emailStatus: 'verified', confidence: 'high' }, { guessed: false, verified: true }, /Apollo lists this address as verified/],
     ['Apollo guessed', { found: true, provider: 'apollo', emailStatus: 'guessed', confidence: 'low' }, { guessed: true, verified: false }, /"guessed": not verified/],
     ['Apollo unverified', { found: true, provider: 'apollo', emailStatus: 'unverified' }, { guessed: false, verified: false }, /not verified/],
-    ['enrich.so finder', { found: true, provider: 'enrich.so', confidence: 'high' }, { guessed: false, verified: false }, /nobody has checked/],
+    ['Apollo extrapolated', { found: true, provider: 'apollo', emailStatus: 'extrapolated' }, { guessed: true, verified: false }, /not verified/],
+    ['Apollo status in another case', { found: true, provider: 'apollo', emailStatus: 'Verified' }, { guessed: false, verified: true }, /verified/],
+    ['a whole candidate address handed back as the pattern', { found: true, provider: 'pattern', confidence: 'low', pattern: 'a.smith@acme.com' }, { guessed: true, verified: false }, /^A guess from a common name pattern that email validation did NOT confirm/],
+    ['enrich.so finder', { found: true, provider: 'enrich.so', confidence: 'high' }, { guessed: false, verified: false }, /we have not checked/],
   ])('%s', (_n, hit, flags, basis) => {
     const d = describeFinding(hit as any);
     expect(d).toMatchObject(flags);
@@ -38,6 +42,8 @@ describe('find_or_lookup_email results', () => {
     mockWaterfall.mockResolvedValue({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, pattern: 'f.last', confidence: 'low' });
     const r = await run(named);
     expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, pattern: 'f.last', guessed: true, verified: false });
+    mockWaterfall.mockResolvedValue({ found: true, email: 'x@acme.com', provider: 'apollo', tier: 2, emailStatus: 'guessed', confidence: 'low' });
+    expect((await run(named)).results[0]).toMatchObject({ emailStatus: 'guessed', verified: false, guessed: true });
     expect(r.results[0].basis).toContain('did NOT confirm');
   });
 
@@ -47,6 +53,15 @@ describe('find_or_lookup_email results', () => {
       .mockResolvedValueOnce({ found: true, email: 'b@acme.com', provider: 'pattern', tier: 4, confidence: 'low' });
     const r = await run({ bulk: [named, { ...named, firstName: 'Bob' }] });
     expect(r.results.map((x: any) => x.verified)).toEqual([true, false]);
+  });
+
+  it('a plain email (or a lead\'s stored address) says only a profile lookup ran: nothing about deliverability', async () => {
+    mockReverse.mockResolvedValue({ found: true, firstName: 'Al', lastName: 'Smith', companyName: 'Acme', fromCache: false });
+    const r = await run({ email: 'a.smith@acme.com' });
+    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', verified: false, guessed: false });
+    expect(r.results[0].basis).toContain('deliverability was not checked');
+    mockReverse.mockResolvedValue({ found: false });
+    expect((await run({ email: 'nobody@acme.com' })).results[0].basis).toBeUndefined();
   });
 
   it('a miss carries no provenance', async () => {
@@ -66,6 +81,8 @@ describe('the system prompt', () => {
   it('forbids calling an accepted send delivered, an unverified address verified, and a built LinkedIn URL', () => {
     const p = AGENT_MODE_SYSTEM_PROMPT;
     expect(p).toContain('A provider ACCEPTING a send is not a delivery');
+    expect(p).toContain('no bounce seen yet is not delivery');
+    expect(p).toContain('not marked isCatchAll');
     expect(p).toContain('a pattern guess, an Apollo "guessed", or an address you or a script built from a name is NOT verified');
     expect(p).toContain('Never build a LinkedIn profile URL from a name or company');
     expect(p).toContain('tell the user the exact counts and ask; do not work around it with another send tool');
