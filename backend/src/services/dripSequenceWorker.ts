@@ -11,7 +11,7 @@
  *      d. Otherwise: send the email via Resend, advance to next step (or complete)
  */
 
-import { dripSequenceDb, DripSequence, SequenceEnrollment, StepCondition, SequenceChannel } from './dripSequenceDb';
+import { dripSequenceDb, DripSequence, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
@@ -27,12 +27,23 @@ import { settingsService } from './settingsService';
 import { v4 as uuidv4 } from 'uuid';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
+import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
 const INSTANCE_ID = uuidv4();
 
 const PINNED_ACCOUNT_SNOOZE_MS = 30 * 60 * 1000;
+const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
+/**
+ * ENG-3401: an enrollment whose mailbox has been unreadable this long is stopped rather than retried for ever (a disconnected account, a
+ * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
+ */
+const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
+/** See the catch below: two unreadable checks further apart than this are not one streak. */
+const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
+/** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
+const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
 
 /**
  * ENG-2529: the shared LinkedIn write gate (daily volume cap + hourly pacer) refused this step's send.
@@ -64,14 +75,35 @@ export class PinnedLinkedInAccountNotConnectedError extends Error {
   }
 }
 
-export async function processDueEnrollments(): Promise<{
+type DripPassStats = {
   processed: number;
   sent: number;
   /** Steps the LEAD could not receive. Distinct from `errors`: nothing is wrong. */
   skipped: number;
   exited: number;
   errors: number;
-}> {
+};
+
+let passRunning = false;
+
+/**
+ * One scheduled pass. A pass that is still running when the next tick fires (reading mailboxes made passes longer) makes that tick do nothing:
+ * two passes over the same due list could each send the step the other had just sent.
+ */
+export async function processDueEnrollments(): Promise<DripPassStats> {
+  if (passRunning) {
+    console.log('[dripWorker] Previous pass is still running; this tick does nothing');
+    return { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
+  }
+  passRunning = true;
+  try {
+    return await runDuePass();
+  } finally {
+    passRunning = false;
+  }
+}
+
+async function runDuePass(): Promise<DripPassStats> {
   const stats = { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
 
   let due: SequenceEnrollment[];
@@ -123,6 +155,28 @@ export async function processDueEnrollments(): Promise<{
         const retryAt = linkedInDeferRetryAt(err.gate);
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
+      } else if (err instanceof NativeMailCheckDeferredError) {
+        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
+        // The unreadable streak counts only while it is continuous: deferrals come every 30 minutes, so a last one older than this means a check completed (or the
+        // enrollment was paused) in between, and a failure now is the start of a new streak, not the end of an old one.
+        const last = Date.parse(enrollment.mailDeferredAt ?? '');
+        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+        const since = continuous ? Date.parse(enrollment.mailDeferredSince ?? '') : NaN;
+        if (err.accountLevel) {
+          // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
+          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds.
+          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS).toISOString();
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its sending mailbox (${err.message}); nothing is sent; next look ${retryAt}`);
+        } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+          await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
+          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its sending mailbox could not be verified since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
+          stats.exited++;
+        } else {
+          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart').catch(() => {});
+          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
+        }
       } else if (err instanceof SenderDailyLimitExceededError) {
         // ENG-265: the sender's daily counter resets at UTC midnight — releasing
         // the claim here would just re-fail on the very next 5-minute tick until
@@ -247,9 +301,10 @@ async function processEnrollment(
   // mixed sequence got its email and then jammed. Configuration problems (no sender, no
   // LinkedIn account, empty message text) still throw, because those are worth retrying
   // once the user fixes them.
+  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead);
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)
-    : await sendEmailStep(enrollment, step, user, msgVars, lead);
+    : emailSend !== null;
 
   // Advance or complete either way — a skipped step is done with, not pending.
   const nextStepIndex = enrollment.currentStep + 1;
@@ -277,7 +332,9 @@ async function processEnrollment(
   } else {
     const nextStep = sequence.steps[nextStepIndex];
     const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
-    await dripSequenceDb.advanceEnrollment(enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered);
+    await dripSequenceDb.advanceEnrollment(
+      enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered, ...(emailSend ? [emailSend] : []),
+    );
   }
 
   if (delivered) stats.sent++;
@@ -290,7 +347,7 @@ async function sendEmailStep(
   user: any,
   msgVars: Record<string, any>,
   lead: any,
-): Promise<boolean> {
+): Promise<SequenceEmailSend | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
   // enrollmentIdentity). Sending to that would hand a profile URL to the mail provider.
@@ -307,7 +364,7 @@ async function sendEmailStep(
   const recipient = String(lead?.email ?? enrollment.leadEmail ?? '').trim();
   if (!isReachableEmail(recipient)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead has no email address`);
-    return false;
+    return null;
   }
 
   // ENG-673: a lead pushed to a customer's Smartlead campaign is being emailed from there. AgentWeb's own sequence must not also write to
@@ -316,13 +373,13 @@ async function sendEmailStep(
   // steps are unaffected.
   if (isPushedToSmartlead(lead)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Smartlead`);
-    return false;
+    return null;
   }
 
   // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only, see lemlistMarkers.ts).
   if (isPushedToLemlist(lead)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Lemlist`);
-    return false;
+    return null;
   }
 
   // Load configured senders for this user
@@ -344,22 +401,22 @@ async function sendEmailStep(
   const unsubscribeUrl = `${CUSTOMER_FRONTEND_URL}/crm-unsubscribe?listId=${encodeURIComponent(enrollment.listId)}&leadId=${encodeURIComponent(enrollment.leadId)}&email=${encodeURIComponent(recipient)}`;
   bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl);
 
-  const selectedSender = senderConfig.senders.find(
-    (s) => s.id === (step.senderId ?? senderConfig.defaultSenderId),
-  );
-  const sender = selectedSender ?? legacyDefaultSender(user);
+  const sender = resolveStepSender(step, senderConfig, user);
 
   if (!sender) {
     console.error(`[dripWorker] Skipping enrollment ${enrollment.enrollmentId}: user ${enrollment.userId} has no email sender configured`);
     throw new Error(`No email sender configured for user ${enrollment.userId}`);
   }
 
+  // Graph's sendMail returns no id, so an Outlook send carries one we choose.
+  const correlationId = sender.senderProvider === 'outlook' ? uuidv4() : undefined;
   let sendResult;
   try {
     sendResult = await sendAsSender(enrollment.userId, sender, {
       to: recipient,
       subject,
       html: bodyHtml,
+      ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {
     console.error(`[dripWorker] Send failed for step ${step.stepNumber} to ${recipient}:`, error);
@@ -367,7 +424,23 @@ async function sendEmailStep(
   }
 
   console.log(`[dripWorker] Sent email step ${step.stepNumber} to ${recipient} via ${sendResult.provider} (id: ${sendResult.messageId})`);
-  return true;
+  return {
+    provider: sendResult.provider,
+    messageId: sendResult.messageId,
+    to: recipient,
+    ...(sender.connectedAccountId ? { accountId: sender.connectedAccountId } : {}),
+    ...(sendResult.threadId ? { threadId: sendResult.threadId } : {}),
+    ...(correlationId ? { correlationId } : {}),
+  };
+}
+
+/** The sender an email step goes out through. */
+function resolveStepSender(
+  step: Pick<SequenceStep, 'senderId'>,
+  config: { senders: CrmSender[]; defaultSenderId: string | null },
+  user: Parameters<typeof legacyDefaultSender>[0],
+): CrmSender | null {
+  return config.senders.find((s) => s.id === (step.senderId ?? config.defaultSenderId)) ?? legacyDefaultSender(user);
 }
 
 async function sendLinkedInStep(
@@ -478,7 +551,7 @@ export async function paceDripLinkedInWrite(userId: string, accountId: string, a
 async function checkExitConditions(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
-): Promise<'converted' | 'engagement' | 'unsubscribed' | null> {
+): Promise<'converted' | 'engagement' | 'unsubscribed' | 'bounced' | null> {
   const { exitConditions } = sequence;
 
   // Fetch lead once — needed for lifecycle, unsubscribe AND the engagement key.
@@ -487,12 +560,14 @@ async function checkExitConditions(
   // identity — which for an address-less lead is its LinkedIn URL, and matches no Resend
   // event. The exit could never fire.
   let lead: any = null;
+  let leadReadFailed = false;
   if (
     exitConditions.onLifecycleChange?.length
     || exitConditions.onUnsubscribe
     || exitConditions.onEmailEngagement?.length
+    || enrollment.emailSends?.length // the mailbox check below needs to know where the lead is reached now
   ) {
-    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => null);
+    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => { leadReadFailed = true; return null; });
   }
 
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
@@ -529,9 +604,9 @@ async function checkExitConditions(
     const emailDomains = [...domainSet];
     const emailDomain = emailDomains[0];
 
-    // A mailbox-only sender (Gmail/Outlook) has no Resend domain, and Resend webhooks are
-    // the only source of these events — so there is nothing to find. Skip rather than
-    // query with a key we know is invalid.
+    // A mailbox-only sender (Gmail/Outlook) has no Resend domain, so Resend holds no events
+    // for it. Skip rather than query with a key we know is invalid; replies to mailbox sends
+    // are read from the mailbox itself below (ENG-3401).
     if (!emailDomain) {
       console.log(
         `[dripWorker] Skipping engagement exit check for enrollment ${enrollment.enrollmentId}: ` +
@@ -622,6 +697,16 @@ async function checkExitConditions(
         return 'engagement';
       }
     }
+  }
+
+  // ENG-3401: replies to, and bounces of, the emails this enrollment sent from a connected mailbox.
+  // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
+  // Where the lead is reached NOW decides whether a bounce is theirs; a failed read of the lead is not a reason to guess from the address the enrollment started with.
+  if (leadReadFailed) throw new Error('the lead record could not be read'); // an error like any other failed read of the lead here: nothing is sent, the claim is released, the next tick tries again
+  const native = await checkNativeMailbox(enrollment, sequence, String((lead as any)?.email ?? '').trim() || enrollment.leadEmail);
+  if (native) {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
+    return native;
   }
 
   // Check LinkedIn reply exit — fetch messages and look for inbound after enrollment

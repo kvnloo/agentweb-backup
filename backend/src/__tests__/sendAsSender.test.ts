@@ -183,6 +183,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     mockGetEmailProvider.mockReturnValue({ sendEmail: mockSendEmail });
 
     const result = await sendAsSender('u1', outlookSender, {
+      correlationId: 'corr-1',
       to: 'lead@example.com',
       subject: 'Hi',
       html: '<p>hi</p>',
@@ -193,7 +194,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     expect(mockSendEmail).toHaveBeenCalledWith(
       'u1',
       'ol-acct-1',
-      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id' }),
+      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id', correlationId: 'corr-1' }),
     );
     expect(result).toEqual({ provider: 'outlook', messageId: 'ol-1', threadId: '' });
   });

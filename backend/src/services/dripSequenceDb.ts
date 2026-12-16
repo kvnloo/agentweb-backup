@@ -183,6 +183,18 @@ export interface SequenceWriteGuard {
   requireStatusNot?: SequenceStatus;
 }
 
+/** ENG-3401: one delivered email step, in the provider's own ids, so its replies and bounces can be found. */
+export interface SequenceEmailSend {
+  provider: 'resend' | 'gmail' | 'outlook';
+  /** Connected mailbox it was sent from. Absent for Resend. */
+  accountId?: string;
+  messageId: string;
+  threadId?: string;
+  correlationId?: string;
+  /** The address it went to: the lead's email can change later. */
+  to: string;
+}
+
 export interface SequenceEnrollment {
   enrollmentId: string;
   sequenceId: string;
@@ -204,6 +216,12 @@ export interface SequenceEnrollment {
 
   enrolledAt: string;
   lastEmailSentAt?: string;
+  /** Absent on enrollments whose emails all predate ENG-3401. */
+  emailSends?: SequenceEmailSend[];
+  /** ENG-3401: since when the sending mailbox could not be read for this enrollment's due step; cleared when a step goes out. */
+  mailDeferredSince?: string;
+  /** When the mailbox was last found unreadable: the unreadable streak is continuous only while this keeps up (see the worker). */
+  mailDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
 }
@@ -694,12 +712,20 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
-async function snoozeEnrollment(enrollmentId: string, retryAt: string): Promise<void> {
+async function snoozeEnrollment(
+  enrollmentId: string,
+  retryAt: string,
+  /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
+  mailboxUnreadable?: 'continue' | 'restart' | boolean,
+): Promise<void> {
+  const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
-    ExpressionAttributeValues: { ':next': retryAt },
+    UpdateExpression: streak
+      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt`
+      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }).promise();
 }
 
@@ -714,18 +740,22 @@ async function advanceEnrollment(
    * advances past undeliverable steps now, so this is reachable.
    */
   delivered: boolean = true,
+  /** Written in the same update that advances the step, so a sent step never lacks its ids. */
+  emailSend?: SequenceEmailSend,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const recordSend = delivered && emailSend;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent REMOVE claimedAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
       ...(delivered ? { ':sent': now() } : {}),
+      ...(recordSend ? { ':none': [], ':send': [emailSend] } : {}),
     },
   }).promise();
 }
@@ -793,7 +823,7 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: 'REMOVE claimedAt',
+      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // a pass that got as far as an error other than an unreadable mailbox read it: that streak is over
     }).promise();
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
@@ -804,7 +834,8 @@ async function exitEnrollment(
   enrollmentId: string,
   exitReason: ExitReason,
 ): Promise<void> {
-  const finalStatus: EnrollmentStatus = exitReason === 'unsubscribed' ? 'unsubscribed' : 'exited';
+  const finalStatus: EnrollmentStatus =
+    exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
   // delivered=false. An exit sends NOTHING — unsubscribe, conversion, engagement exit,
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
