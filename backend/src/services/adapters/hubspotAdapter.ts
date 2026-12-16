@@ -142,7 +142,7 @@ export class HubspotAdapter implements CrmAdapter {
         // a lead has any real content worth syncing (see the per-lead guard below).
         const listIdentityProps = new Set(
             effectiveCustomMapping
-                .filter(m => m.enabled && HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
+                .filter(m => m.enabled && m.direction !== 'pull' && HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
                 .map(m => normalizeHubSpotPropertyName(m.crmProperty))
         );
 

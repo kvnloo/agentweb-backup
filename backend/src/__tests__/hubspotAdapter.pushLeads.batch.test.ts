@@ -126,6 +126,16 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
     expect(mockCreateContact).toHaveBeenCalledTimes(1); // synced, not skipped as "list identity only"
   });
 
+  it("a pull-only list-identity mapping does not make an email-less lead's first name look like list identity", async () => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'false';
+    mockCreateContact.mockResolvedValue({ id: 'hs-new' });
+    await adapter.pushLeads(auth, [{ leadId: 'l1', firstName: 'Ada' }], makeConfig({
+      contactFieldMapping: [{ agentwebField: 'firstName', crmProperty: 'firstname', direction: 'push', enabled: true }],
+      customFieldMapping: [{ agentwebField: 'listName', crmProperty: 'firstname', direction: 'pull', enabled: true }],
+    }));
+    expect(mockCreateContact).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['true', 'false'])('writes three mapped properties using their HubSpot names (batch=%s)', async (batch) => {
     process.env.HUBSPOT_BATCH_PUSH_ENABLED = batch;
     const result = await adapter.pushLeads(auth, [{

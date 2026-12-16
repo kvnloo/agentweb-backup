@@ -14,4 +14,9 @@ describe('normalizeHubSpotPropertyName', () => {
   it('leaves a name that already is a valid internal name exactly as it is', () => {
     for (const name of ['utm__source', 'hs_lead_status', 'a1_b2', 'x_']) expect(normalizeHubSpotPropertyName(name)).toBe(name);
   });
+
+  it('a valid name in another letter case is only lowercased, not reshaped', () => {
+    expect(normalizeHubSpotPropertyName('Utm__Source')).toBe('utm__source');
+    expect(normalizeHubSpotPropertyName('Company_Size__Employees_')).toBe('company_size__employees_');
+  });
 });
