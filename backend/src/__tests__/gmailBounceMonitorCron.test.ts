@@ -43,4 +43,17 @@ describe('runGmailBounceMonitor', () => {
     mockScan.mockRejectedValue(new Error('dynamo down'));
     expect(await runGmailBounceMonitor()).toEqual({ accounts: 0, scanned: 0, ours: 0, flagged: 0, failed: 0 });
   });
+
+  it('a run that starts while the previous one is still going does nothing (a slow mailbox cannot make runs pile up)', async () => {
+    mockScan.mockResolvedValue([{ userId: 'u1', connected_accounts: [gmail('a@x.com')] }]);
+    let release: (v: unknown) => void = () => {};
+    mockSweep.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const first = runGmailBounceMonitor();
+    await new Promise((r) => setImmediate(r));
+    expect(await runGmailBounceMonitor()).toEqual({ accounts: 0, scanned: 0, ours: 0, flagged: 0, failed: 0 });
+    release({ scanned: 0, ours: 0, flagged: 0, ignored: 0, failed: 0 });
+    await first;
+    expect(mockSweep).toHaveBeenCalledTimes(1);
+  });
 });
+

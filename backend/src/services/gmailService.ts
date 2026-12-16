@@ -594,6 +594,8 @@ export class GmailService implements IEmailService {
       bodyText: text.plain.join('\n').trim() || htmlReplyToText(text.html.join('\n')),
       deliveryStatusText: text.status.join('\n') || undefined,
       receivedAt: this.receivedAtIso(m.internalDate),
+      labelIds: labels,
+      authenticationResults: (m.payload?.headers || []).find((h) => h.name?.toLowerCase() === 'authentication-results')?.value || undefined,
     };
   }
 
@@ -629,7 +631,7 @@ export class GmailService implements IEmailService {
   }
 
   /** Delivery-failure notices this mailbox received since a time (mailer-daemon / postmaster), newest first. Read-only. */
-  async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number }): Promise<ThreadMessage[]> {
+  async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
     const { data } = await this.withQuotaRetry(() =>
@@ -637,7 +639,7 @@ export class GmailService implements IEmailService {
     );
     const out: ThreadMessage[] = [];
     for (const ref of data.messages || []) {
-      if (!ref.id) continue;
+      if (!ref.id || query.skip?.(ref.id)) continue;
       const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
       out.push(this.toThreadMessage(m));
     }
