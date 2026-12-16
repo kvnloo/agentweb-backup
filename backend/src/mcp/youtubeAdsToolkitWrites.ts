@@ -27,7 +27,7 @@ import { summarizeChannels, YOUTUBE_LIST_LIMIT, youtubeQueries } from '../servic
 import { formatMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { YOUTUBE_ADS_WRITE_TOOL } from './youtubeAdsToolkitManifest';
-import { buildYouTubeCreateOperations } from './youtubeAdsWriteOperations';
+import { buildYouTubeCreateOperations, YOUTUBE_OPTED_OUT_AUTOMATIONS } from './youtubeAdsWriteOperations';
 import { lastId, MAX_AD_GROUPS_CHECKED, youtubeWriteQueries } from './youtubeAdsWriteQueries';
 import { readBackCreate } from './youtubeAdsWriteReadBack';
 import {
@@ -361,7 +361,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     ...common,
     fingerprintArgs: v.args,
     // Only whether the landing page is shown to be unmeasurable binds the token; a check that timed out then passed is not a change.
-    state: { videos: plan.videos, logo: { w, h }, audience: p.audience ?? null, trackingBlocked: tracking !== null && tracking.ok === false },
+    state: { videos: plan.videos, logo: { w, h }, audience: p.audience ?? null, automationOptOuts: YOUTUBE_OPTED_OUT_AUTOMATIONS, trackingBlocked: tracking !== null && tracking.ok === false },
     lines,
     validate: async () => {
       // The same request, validate only: Google's errors show before the user approves anything.
