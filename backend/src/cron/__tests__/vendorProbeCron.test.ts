@@ -36,3 +36,14 @@ describe('vendor probe', () => {
     expect(await runVendorProbe()).toEqual({ enrichSo: 'skipped' });
   });
 });
+
+describe('vendor probe on a production server where enrich.so did not start', () => {
+  it('says so instead of staying silent', async () => {
+    const before = process.env.NODE_ENV;
+    (process.env as any).NODE_ENV = 'production';
+    try {
+      expect(await runVendorProbe()).toEqual({ enrichSo: 'skipped' });
+      expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'unavailable' })]);
+    } finally { (process.env as any).NODE_ENV = before; }
+  });
+});

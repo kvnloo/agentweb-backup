@@ -1,17 +1,29 @@
+import fs from 'fs';
+import path from 'path';
 import {
-  classifyVendorFailure, vendorForUrl, installVendorCreditInterceptor, getVendorHealth, isVendorUnhealthy,
+  classifyVendorFailure, installVendorCreditInterceptor, getVendorHealth, isVendorUnhealthy, reportVendorFailure, recordVendorSuccess,
   __resetVendorCreditMonitorForTests, __setVendorPagerForTests, VENDOR_ALERT_WINDOW_MS,
 } from '../vendorCreditMonitor';
 
-const pages: Array<{ subject: string; dedupeKey: string; dedupeWindowMs: number }> = [];
+const mockOncallEmail = jest.fn();
+const mockOncallAlert = jest.fn();
+jest.mock('../emailService', () => ({
+  emailService: { sendOncallEmailOnly: (...a: any[]) => mockOncallEmail(...a), sendOncallAlert: (...a: any[]) => mockOncallAlert(...a) },
+}));
+
+const pages: Array<{ subject: string; message: string; context: Record<string, unknown> }> = [];
+let delivered = true;
 beforeEach(() => {
   pages.length = 0;
+  delivered = true;
   __resetVendorCreditMonitorForTests();
-  __setVendorPagerForTests(async (input) => { pages.push(input); return true; });
+  __setVendorPagerForTests(async (input) => { pages.push(input); return delivered; });
+  mockOncallEmail.mockReset().mockResolvedValue(true);
+  mockOncallAlert.mockReset().mockResolvedValue(undefined);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
-afterEach(() => { jest.restoreAllMocks(); __setVendorPagerForTests(undefined); });
+afterEach(() => { jest.restoreAllMocks(); __setVendorPagerForTests(undefined); jest.useRealTimers(); });
 
 /** A stand-in for an axios client: keeps the two handlers so a test can feed it answers. */
 function fakeClient() {
@@ -24,98 +36,167 @@ function fakeClient() {
   };
 }
 const tick = () => new Promise((r) => setImmediate(r));
+const refused = (status = 402, data: unknown = { message: 'Insufficient credits' }) => ({ config: {}, response: { status, data }, message: `Request failed with status code ${status}` });
 
 describe('classifyVendorFailure', () => {
   it.each([
-    [402, '', 'credits'],
-    [402, 'anything', 'credits'],
-    [403, 'You have insufficient credits', 'credits'],
-    [429, '{"error":"quota exceeded for this plan"}', 'credits'],
-    [400, 'Your credit limit reached', 'credits'],
-    [401, 'Invalid API key provided', 'key_rejected'],
-    [429, 'Too many requests, slow down', null],
-    [500, 'Internal error', null],
-    [401, 'Token expired for this user', null],
-    [404, 'Not found', null],
-  ])('HTTP %s "%s" -> %s', (status, text, expected) => {
-    expect(classifyVendorFailure(status as number, text as string)).toBe(expected);
-  });
-});
-
-describe('vendorForUrl', () => {
-  it('names our paid vendors and nobody else', () => {
-    expect(vendorForUrl('https://dev.enrich.so/api/v3/email-validation')).toBe('enrich.so');
-    expect(vendorForUrl('https://api.apollo.io/v1/people/match')).toBe('apollo');
-    expect(vendorForUrl('https://api.resend.com/emails')).toBe('resend');
-    expect(vendorForUrl('https://api.hubapi.com/crm/v3/objects/contacts')).toBeNull(); // a customer's own connection
-    expect(vendorForUrl('https://evil.example.com/?x=enrich.so')).toBeNull();
-    expect(vendorForUrl('not a url')).toBeNull();
-    expect(vendorForUrl(undefined)).toBeNull();
+    [402, '', undefined, 'credits'],
+    [402, 'anything', undefined, 'credits'],
+    [403, 'You have insufficient credits', undefined, 'credits'],
+    [429, '{"error":"quota exceeded for this plan"}', undefined, 'credits'],
+    [429, '{"error":{"code":"insufficient_quota"}}', undefined, 'credits'],
+    [403, '{"detail":{"status":"quota_exceeded"}}', undefined, 'credits'],
+    [422, 'insufficient credits to run this lookup', undefined, 'credits'],
+    [400, 'Your credit limit reached', undefined, 'credits'],
+    [401, 'Invalid API key provided', undefined, 'key_rejected'],
+    [401, 'Invalid access credentials', { dedicated: true }, 'key_rejected'],
+    [401, 'Invalid access credentials', undefined, null],
+    [429, 'quota exceeded: 60 requests per minute', undefined, null], // a speed limit, not credits
+    [429, 'Too many requests, retry after 10 seconds', undefined, null],
+    [429, 'Too many requests, slow down', undefined, null],
+    [403, 'Please top up your account to continue', undefined, 'credits'],
+    [429, 'please stop updating so often', undefined, null], // "top up" inside another word
+    [400, 'bad address topup@acme.com', undefined, null],
+    [500, 'Internal error', undefined, null],
+    [401, 'Token expired for this user', undefined, null],
+    [404, 'Not found', undefined, null],
+  ])('HTTP %s "%s" %j -> %s', (status, text, opts, expected) => {
+    expect(classifyVendorFailure(status as number, text as string, opts as any)).toBe(expected);
   });
 });
 
 describe('the answer watcher', () => {
-  it('pages once per window when a vendor refuses for credits, and does not touch the call', async () => {
+  it('pages once per window when a vendor refuses for credits, and the call still gets its error', async () => {
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'enrich.so');
-    const error = { config: { url: '/email-validation', baseURL: 'https://dev.enrich.so/api/v3' }, response: { status: 402, data: { message: 'Insufficient credits' } }, message: 'Request failed with status code 402' };
-    await expect(c.client.interceptors.response.use && c.fail(error)).resolves.toBe(error); // the error still reaches the caller unchanged
+    const error = refused();
+    await expect(c.fail(error)).resolves.toBe(error);
     await c.fail(error); await c.fail(error);
     await tick();
     expect(isVendorUnhealthy('enrich.so')).toBe(true);
     expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'credits', failures: 3 })]);
-    expect(pages).toHaveLength(3); // the pager itself dedupes (sendAgentModeOncallAlert); every report carries the same key and window
-    expect(new Set(pages.map((p) => p.dedupeKey))).toEqual(new Set(['vendor_credits:enrich.so']));
-    expect(pages[0].dedupeWindowMs).toBe(VENDOR_ALERT_WINDOW_MS);
+    expect(pages).toHaveLength(1);
     expect(pages[0].subject).toBe('Vendor out of credits: enrich.so');
-    expect((console.error as jest.Mock).mock.calls.filter(([m]) => String(m).includes('[vendorCredits] ALERT'))).toHaveLength(1); // the marker once per streak
+    expect(pages[0].context).toMatchObject({ Vendor: 'enrich.so', Kind: 'credits', 'HTTP status': 402 });
+    expect((console.error as jest.Mock).mock.calls.filter(([m]) => String(m).includes('[vendorCredits] ALERT'))).toHaveLength(1);
   });
 
-  it('clears the vendor when it answers again', async () => {
+  it('pages again after the window has passed', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const c = fakeClient();
+    installVendorCreditInterceptor(c.client, 'apollo');
+    await c.fail(refused()); await tick();
+    jest.setSystemTime(Date.now() + VENDOR_ALERT_WINDOW_MS + 1000);
+    await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(2);
+  });
+
+  it('a page that reached nobody does not use up the window', async () => {
+    delivered = false;
+    const c = fakeClient();
+    installVendorCreditInterceptor(c.client, 'apollo');
+    await c.fail(refused()); await tick();
+    await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(2);
+    delivered = true;
+    await c.fail(refused()); await tick();
+    await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(3);
+  });
+
+  it('a vendor that answers again clears, and running out again later pages again at once', async () => {
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'enrich.so');
-    await c.fail({ config: {}, response: { status: 402 }, message: 'x' });
-    expect(isVendorUnhealthy('enrich.so')).toBe(true);
+    await c.fail(refused()); await tick();
     c.answer({ status: 200, config: {} });
     expect(isVendorUnhealthy('enrich.so')).toBe(false);
-  });
-
-  it('reads the vendor from the host on the shared client, and ignores other hosts', async () => {
-    const c = fakeClient();
-    installVendorCreditInterceptor(c.client);
-    await c.fail({ config: { url: 'https://api.twilio.com/2010-04-01/Calls.json' }, response: { status: 402 }, message: 'x' });
-    await c.fail({ config: { url: 'https://api.hubapi.com/crm/v3/objects/contacts' }, response: { status: 402 }, message: 'x' });
-    await tick();
-    expect(getVendorHealth().map((h) => h.vendor)).toEqual(['twilio']);
+    await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(2);
   });
 
   it('does not page for a plain rate limit or a server error', async () => {
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'apollo');
-    await c.fail({ config: {}, response: { status: 429, data: 'Too many requests' }, message: 'x' });
-    await c.fail({ config: {}, response: { status: 503 }, message: 'x' });
+    await c.fail(refused(429, 'Too many requests')); await c.fail(refused(503, '')); await c.fail(refused(404, 'x'));
     await tick();
     expect(pages).toHaveLength(0);
     expect(getVendorHealth()).toEqual([]);
   });
 
-  it('reports a rejected key separately from credits', async () => {
+  it('a rejected key is its own page; on our own dedicated client any 401 is one', async () => {
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'apollo');
-    await c.fail({ config: {}, response: { status: 401, data: { error: 'Invalid API key' } }, message: 'x' });
+    await c.fail(refused(401, { error: 'Invalid access credentials' }));
     await tick();
-    expect(pages[0]).toEqual(expect.objectContaining({ subject: 'Vendor rejected our API key: apollo', dedupeKey: 'vendor_key_rejected:apollo' }));
+    expect(pages[0].subject).toBe('Vendor rejected our API key: apollo');
   });
 
-  it('survives a pager that fails, and a mocked axios with no interceptors, and installs once per client', async () => {
+  it('reads a Buffer body without serialising it, and survives circular data', async () => {
+    const c = fakeClient();
+    installVendorCreditInterceptor(c.client, 'apollo');
+    await c.fail(refused(403, Buffer.from('{"message":"You have insufficient credits"}')));
+    const circular: any = {}; circular.self = circular;
+    await expect(c.fail(refused(500, circular))).resolves.toBeDefined();
+    await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('survives a pager that throws, a mocked axios with no interceptors, and installs once per client', async () => {
     __setVendorPagerForTests(async () => { throw new Error('mail down'); });
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'apollo');
-    installVendorCreditInterceptor(c.client, 'apollo'); // second install is a no-op
-    await expect(c.fail({ config: {}, response: { status: 402 }, message: 'x' })).resolves.toBeDefined();
+    installVendorCreditInterceptor(c.client, 'apollo');
+    await expect(c.fail(refused())).resolves.toBeDefined();
     await tick();
-    expect(() => installVendorCreditInterceptor({} as any)).not.toThrow();
-    expect(() => installVendorCreditInterceptor(undefined)).not.toThrow();
+    expect(() => installVendorCreditInterceptor({} as any, 'x')).not.toThrow();
+    expect(() => installVendorCreditInterceptor(undefined, 'x')).not.toThrow();
+  });
+
+  it('is told when a vendor is not set up on a production server', async () => {
+    reportVendorFailure('enrich.so', 'unavailable');
+    await tick();
+    expect(pages[0].subject).toBe('Vendor not set up on a server: enrich.so');
+    recordVendorSuccess('enrich.so');
+  });
+});
+
+describe('who is paged, and how', () => {
+  it('the on-call gets the email AND the tracked issue, and either one counts as delivered', async () => {
+    __setVendorPagerForTests(undefined);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.stringContaining('out of credits'));
+    expect(mockOncallAlert).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.any(String), expect.objectContaining({ Vendor: 'enrich.so' }));
+    // delivered: a second failure in the window does not page again
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('when neither the email nor the issue could be made, the next failure tries again', async () => {
+    __setVendorPagerForTests(undefined);
+    mockOncallEmail.mockResolvedValue(false);
+    mockOncallAlert.mockRejectedValue(new Error('linear down'));
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('wiring: the watcher is installed on the dedicated clients, and never on the shared one', () => {
+  const read = (rel: string) => fs.readFileSync(path.resolve(__dirname, '..', '..', rel), 'utf8');
+  it('enrich.so and Apollo clients', () => {
+    expect(read('services/enrichSoServiceFactory.ts')).toContain("installVendorCreditInterceptor(client, 'enrich.so')");
+    expect(read('services/apolloServiceFactory.ts')).toContain("installVendorCreditInterceptor(client, 'apollo')");
+  });
+  it('not on the default axios client (it also carries customer-supplied URLs and customers\' own keys)', () => {
+    expect(read('server.ts')).not.toMatch(/installVendorCreditInterceptor\(\s*axios/);
+    expect(read('server.ts')).not.toContain('installVendorCreditInterceptor');
+  });
+  it('the probe is started by the server', () => {
+    expect(read('server.ts')).toContain('runVendorProbe');
   });
 });
 
@@ -131,7 +212,7 @@ describe('over real HTTP', () => {
       installVendorCreditInterceptor(client, 'enrich.so');
       await expect(client.post('/email-validation', { email: 'a@b.com' })).rejects.toMatchObject({ response: { status: 402 } });
       await tick();
-      expect(pages.map((p) => p.dedupeKey)).toEqual(['vendor_credits:enrich.so']);
+      expect(pages.map((p) => p.subject)).toEqual(['Vendor out of credits: enrich.so']);
     } finally {
       await new Promise((r) => server.close(r));
     }
