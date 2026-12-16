@@ -16,10 +16,11 @@ export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
  * `Final-Recipient: rfc822; a@b`. Spaces and tabs only between the pieces (never \s, which also matches the line break and made the two optional groups
  * ambiguous: a field followed by a long run of blanks took quadratic time, and a lead's own reply can be made to look like a delivery report).
  */
-const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+;[ \t]*)?(\S+)/gim;
+const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
-const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT);
+/** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r?\n[ \t]+/g, ' ');
 
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
@@ -30,8 +31,21 @@ export class NativeMailCheckDeferredError extends Error {
     this.accountLevel = accountLevel;
   }
 }
-const ACCOUNT_LEVEL_PROBLEM = /not connected|not found|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read/i;
+const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read/i;
 
+
+/** `text` names the address, not a longer one that merely contains it (`ann@acme.com` is not in `joann@acme.com`). */
+function mentions(text: string, address: string): boolean {
+  if (!address) return false;
+  const lower = text.toLowerCase();
+  for (let at = lower.indexOf(address); at !== -1; at = lower.indexOf(address, at + 1)) {
+    const before = lower[at - 1] ?? ' ';
+    const after = lower[at + address.length] ?? ' ';
+    const afterNext = lower[at + address.length + 1] ?? ' ';
+    if (!/[\w.+-]/.test(before) && !(/[\w-]/.test(after) || (after === '.' && /\w/.test(afterNext)))) return true;
+  }
+  return false;
+}
 
 const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
 
@@ -71,7 +85,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
 export function reportForRecipient(report: string, to?: string): string {
   if (!to) return report;
   const blocks = report.split(/\r?\n[ \t]*\r?\n/);
-  const recipientOf = (block: string) => [...block.matchAll(RECIPIENT_FIELD)].map((m) => addressOf(m[1]));
+  const recipientOf = (block: string) => [...block.matchAll(RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
   const mine = blocks.filter((b) => recipientOf(b).includes(to));
   if (!mine.length || blocks.every((b) => recipientOf(b).length === 0)) return report;
   // The per-message fields before the first recipient block (reporting MTA, arrival date) come along; they carry no status.
@@ -107,7 +121,7 @@ const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].fla
 
 /** The addresses a bounce names as failed, where it names any. */
 function failedRecipients(m: ThreadMessage): string[] {
-  const named = [...cap(m.deliveryStatusText).matchAll(RECIPIENT_FIELD)].map((r) => r[1]);
+  const named = [...cap(m.deliveryStatusText).matchAll(RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
 }
 
@@ -119,13 +133,14 @@ export interface ThreadVerdict {
 }
 
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
-export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ownAddress?: string): ThreadVerdict {
+export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ownAddress?: string, searchOnly: ReadonlySet<string> = new Set()): ThreadVerdict {
   const to = addressOf(sentTo);
   const sent = messages.find((m) => m.isCorrelatedSend);
   if (!sent) throw new Error('the sent message was not found in the conversation');
   const sentMessageId = headerOf(sent, 'message-id').trim();
   const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
-  const baseSubject = (subject: string) => subject.replace(/^\s*((re|fw|fwd|aw|sv|antw)\s*:\s*)+/i, '').trim().toLowerCase();
+  // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
+  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[[^\]]{1,40}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = baseSubject(sent.subject);
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
@@ -140,6 +155,9 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     const answersOurs = !!sentMessageId && headerOf(m, 'in-reply-to').includes(sentMessageId);
     const citesOurs = answersOurs || (!!sentMessageId && headerOf(m, 'references').includes(sentMessageId));
     if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
+    // Mail that was found only by searching for the lead's address (not in our conversation) counts only when it answers our email: a newsletter or a reply to
+    // another sequence from the same address is not this lead answering this email.
+    if (searchOnly.has(m.id) && !citesOurs) continue;
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
@@ -149,7 +167,7 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
       const failed = failedRecipients(m);
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
-      const ours = failed.length > 0 ? failed.includes(to) : `${m.bodyText}\n${m.deliveryStatusText ?? ''}`.toLowerCase().includes(to);
+      const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText}\n${cap(m.deliveryStatusText)}`, to);
       if (ours) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
       continue;
     }
@@ -229,7 +247,7 @@ export async function checkNativeMailbox(
               .filter((m) => !known.has(m.id))
           : [];
         const messages = [...thread, ...more];
-        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined);
+        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)));
         if (verdict.why.length) {
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }

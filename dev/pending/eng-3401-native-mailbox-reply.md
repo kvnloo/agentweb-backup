@@ -9,8 +9,8 @@
   a new Gmail conversation that the sent message's own thread never shows. Outlook reads the conversation only.
 - It fails closed: if the mailbox cannot be read the step is deferred 30 minutes and nothing is sent. Failures of one read
   (a timeout, a 5xx) that go on for 72 hours without a single successful check stop the enrollment (`exitReason: manual`, log
-  line "Stopped enrollment ..."); any completed check starts that clock again. A mailbox the ACCOUNT cannot reach (not
-  connected, grant revoked, no read scope) is never given up on: the enrollment waits (looked at every 6 hours, a warning in the
+  line "Stopped enrollment ..."); the clock counts continuous failure only: an advance or any other snooze ends it, and two unreadable checks more than 6 hours apart are two streaks. A mailbox the ACCOUNT cannot reach (not
+  connected, grant revoked, a 401 or 403 from Gmail or Graph, no read scope; a missing single message or thread is not one) is never given up on: the enrollment waits (looked at every 6 hours, a warning in the
   log) because an exited enrollment cannot be enrolled again, and reconnecting the mailbox releases it. Nobody is notified yet.
 - An email that went to an address since corrected still counts for a REPLY (the lead may have answered "use my other
   address"); only a bounce of the old address is ignored.
@@ -22,5 +22,6 @@
   cannot be told from other mail the owner sent that person.
 - A reply's HTML is cut to 30 000 characters and its quoted history removed without a backtracking pattern (a hostile reply
   with tens of thousands of unclosed tags used to block the server for seconds).
+- Mail found only by searching for the lead's address counts as a reply only when it answers our email (In-Reply-To / References); a gateway tag such as [EXTERNAL] on a reply's subject is ignored when telling the reply from our own subject; an Outlook report names the lead only as a whole address. A reply's HTML is cut to 8 000 characters.
 - Only one worker pass runs at a time per server process (during a deploy two processes can overlap; the claim does not check the
   step, a known gap). Sequences created through the API have no reply exit unless they ask for one.

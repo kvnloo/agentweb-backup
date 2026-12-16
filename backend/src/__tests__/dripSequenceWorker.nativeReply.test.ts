@@ -412,8 +412,9 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       await sendStep1();
       unreadable();
       enrollment.mailDeferredSince = new Date(Date.now() - 71 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString(); // unreadable every half hour since
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), true);
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue');
       expect(db.exitEnrollment).not.toHaveBeenCalled();
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
@@ -422,13 +423,14 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       await sendStep1();
       unreadable();
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
       const stats = await processDueEnrollments();
       expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(stats.exited).toBe(1);
     });
 
-    it.each(['invalid_grant', 'Request had insufficient authentication scopes (403)', 'Account "owner@gmail.com" not found', 'Microsoft Graph 401 Unauthorized'])(
+    it.each(['invalid_grant', 'Request had insufficient authentication scopes (403)', 'Microsoft Graph request failed (HTTP 403): Access is denied. Check credentials and try again.', 'Microsoft Graph 401 Unauthorized'])(
       'a mailbox the account cannot reach (%s) waits for a reconnect and is NEVER given up on: an exited enrollment cannot be enrolled again', async (problem) => {
         await sendStep1();
         mockThreadGet.mockRejectedValue(new Error(problem));
@@ -440,6 +442,35 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000); // looked at again in about six hours, not every tick
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
+
+    it('a message that was deleted (a 404 on ONE thread) is not an account problem: it follows the 30-minute / 72-hour path, not an endless wait', async () => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(new Error('Requested entity was not found.'));
+      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      await processDueEnrollments();
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+    });
+
+    it('the 72 hours count continuous failure only: an old first failure with a gap since (checks succeeded, or it was paused) starts a new streak', async () => {
+      await sendStep1();
+      unreadable();
+      enrollment.mailDeferredSince = new Date(Date.now() - 200 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 20 * 3600_000).toISOString(); // the last unreadable check was 20 hours ago
+      await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
+    });
+
+    it('a failed read of the lead record sends nothing and exits nothing: it is not a reason to guess which address the lead is reached at', async () => {
+      await sendStep1();
+      (crmDb.getLeadById as jest.Mock).mockRejectedValue(new Error('dynamo'));
+      const stats = await processDueEnrollments();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(stats.errors).toBe(1);
+      expect(db.releaseEnrollmentClaim).toHaveBeenCalled();
+    });
   });
 
   it('a second pass that starts while the first is running does nothing', async () => {

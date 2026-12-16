@@ -195,3 +195,35 @@ describe('ENG-3401 review: more wording and a hostile report', () => {
     expect(kind(body)).toBe('hard');
   });
 });
+
+describe('ENG-3401 review round 4: folded fields, whose address, tags, search hits', () => {
+  it('a folded Final-Recipient field is read as one line (`rfc822;` then the address on the next line)', () => {
+    const report = 'Reporting-MTA: dns; x\n\nFinal-Recipient: rfc822;\n lead@contractor.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    const b = msg({ id: 'b', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Failure)', bodyText: 'x', deliveryStatusText: report });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+    const spaced = report.replace('rfc822;\n lead@contractor.com', 'rfc822 ; lead@contractor.com');
+    expect(evaluateSentThread([sent, { ...b, deliveryStatusText: spaced }], LEAD).bounce).toBe('hard');
+  });
+
+  it("a report that mentions a longer address is not this lead's (ann@acme.com is not in joann@acme.com)", () => {
+    const b = msg({ id: 'b', from: 'mailer-daemon@x.com', subject: 'Undeliverable', bodyText: 'Your message to joann@acme.com could not be delivered: 550 5.1.1 user unknown' });
+    expect(evaluateSentThread([sent, b], 'ann@acme.com').bounce).toBeNull();
+    expect(evaluateSentThread([sent, b], 'joann@acme.com').bounce).toBe('hard');
+    const same = msg({ id: 'c', from: 'mailer-daemon@x.com', subject: 'Undeliverable', bodyText: 'Could not deliver to ann@acme.com. 550 5.1.1 user unknown' });
+    expect(evaluateSentThread([sent, same], 'ann@acme.com').bounce).toBe('hard');
+  });
+
+  it("a gateway's [EXTERNAL] tag does not defeat the protection of our own subject", () => {
+    const ooo = msg({ ...sent, id: 'ooo', isCorrelatedSend: true, fromMailbox: true, subject: "Never miss a call when you're out of the office", headers: { 'message-id': '<out-1@x>' } });
+    const reply = msg({ id: 'r', subject: "Re: [EXTERNAL] Never miss a call when you're out of the office", bodyText: 'Yes please call me Monday', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, reply], LEAD).replied).toBe(true);
+  });
+
+  it("mail found only by searching for the lead's address counts only when it answers our email", () => {
+    const newsletter = msg({ id: 'n', subject: 'Our weekly update', bodyText: 'Great news this week', headers: {} });
+    const answer = msg({ id: 'a', subject: 'Different subject', bodyText: 'Thanks, call me', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([sent, newsletter], LEAD, undefined, new Set(['n'])).replied).toBe(false);
+    expect(evaluateSentThread([sent, newsletter], LEAD).replied).toBe(true); // in the conversation itself it still counts
+    expect(evaluateSentThread([sent, answer], LEAD, undefined, new Set(['a'])).replied).toBe(true);
+  });
+});

@@ -40,6 +40,8 @@ const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
  * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
  */
 const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
+/** See the catch below: two unreadable checks further apart than this are not one streak. */
+const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 /** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
 const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
 
@@ -155,7 +157,11 @@ async function runDuePass(): Promise<DripPassStats> {
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
         // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
-        const since = Date.parse(enrollment.mailDeferredSince ?? '');
+        // The unreadable streak counts only while it is continuous: deferrals come every 30 minutes, so a last one older than this means a check completed (or the
+        // enrollment was paused) in between, and a failure now is the start of a new streak, not the end of an old one.
+        const last = Date.parse(enrollment.mailDeferredAt ?? '');
+        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+        const since = continuous ? Date.parse(enrollment.mailDeferredSince ?? '') : NaN;
         if (err.accountLevel) {
           // The mailbox itself cannot be read (not connected, grant revoked, short of Mail.Read). Waiting never ends this, but reconnecting does, and an
           // enrollment that exited cannot be enrolled again: it stays, quietly, until the owner fixes the connection.
@@ -168,7 +174,7 @@ async function runDuePass(): Promise<DripPassStats> {
           stats.exited++;
         } else {
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, true).catch(() => {});
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart').catch(() => {});
           console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
         }
       } else if (err instanceof SenderDailyLimitExceededError) {
@@ -554,12 +560,13 @@ async function checkExitConditions(
   // identity — which for an address-less lead is its LinkedIn URL, and matches no Resend
   // event. The exit could never fire.
   let lead: any = null;
+  let leadReadFailed = false;
   if (
     exitConditions.onLifecycleChange?.length
     || exitConditions.onUnsubscribe
     || exitConditions.onEmailEngagement?.length
   ) {
-    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => null);
+    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => { leadReadFailed = true; return null; });
   }
 
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
@@ -693,6 +700,8 @@ async function checkExitConditions(
 
   // ENG-3401: replies to, and bounces of, the emails this enrollment sent from a connected mailbox.
   // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
+  // Where the lead is reached NOW decides whether a bounce is theirs; a failed read of the lead is not a reason to guess from the address the enrollment started with.
+  if (leadReadFailed) throw new Error('the lead record could not be read'); // an error like any other failed read of the lead here: nothing is sent, the claim is released, the next tick tries again
   const native = await checkNativeMailbox(enrollment, sequence, String((lead as any)?.email ?? '').trim() || enrollment.leadEmail);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
