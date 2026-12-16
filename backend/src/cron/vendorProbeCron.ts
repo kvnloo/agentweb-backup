@@ -9,7 +9,7 @@
  */
 
 import { getEnrichSoService } from '../services/enrichSoService';
-import { recordVendorSuccess } from '../services/vendorCreditMonitor';
+import { recordVendorSuccess, reportVendorFailure } from '../services/vendorCreditMonitor';
 
 export type ProbeResult = 'ok' | 'refused' | 'error' | 'skipped';
 
@@ -30,7 +30,11 @@ export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<Vendor
   let validate = deps.validate;
   if (!validate) {
     let svc;
-    try { svc = getEnrichSoService(); } catch { return { enrichSo: 'skipped' }; } // not initialised on this server
+    try { svc = getEnrichSoService(); } catch {
+      // Not set up on this server. On production that means its key could not be loaded and nothing is being validated: say so, once per window.
+      if (process.env.NODE_ENV === 'production') reportVendorFailure('enrich.so', 'unavailable');
+      return { enrichSo: 'skipped' };
+    }
     validate = (email) => svc.validateEmail(email, {});
   }
   try {

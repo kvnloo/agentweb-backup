@@ -536,15 +536,6 @@ createTestAccount().then(async () => {
     console.warn('enrich.so service not initialized — email finder/reverse lookup specialists will fall back to LLM:', (err as Error).message);
   }
 
-  // ENG-3401: watch the answers of the platform's own vendors on the default HTTP client too (Twilio, Resend, ElevenLabs, 2captcha, OpenRouter),
-  // whatever happened to the enrich.so setup above.
-  try {
-    const [{ default: axiosDefault }, { installVendorCreditInterceptor }] = await Promise.all([import('axios'), import('./services/vendorCreditMonitor')]);
-    installVendorCreditInterceptor(axiosDefault);
-  } catch (err) {
-    console.warn('vendor credit watcher not installed:', (err as Error).message);
-  }
-
   // Initialize Apollo people-enrichment service. Defensive — a missing API key
   // (Secrets Manager not yet provisioned) must not crash boot. Apollo features
   // simply stay dormant; waterfall router falls back to enrich.so / LLM.
