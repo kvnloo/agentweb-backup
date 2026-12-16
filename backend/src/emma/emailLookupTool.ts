@@ -80,7 +80,7 @@ export function describeFinding(r: { found?: boolean; provider?: string; confide
   if (r.provider === 'apollo') {
     const status = String(r.emailStatus ?? '').toLowerCase();
     return status === 'verified'
-      ? { guessed: false, verified: true, basis: 'Apollo lists this address as verified (Apollo\'s own check, not ours).' }
+      ? { guessed: false, verified: true, basis: 'Apollo lists this address as verified (Apollo\'s own check, not ours): it can receive mail, but it may belong to someone else with a similar name at that company.' }
       : { guessed: status === 'guessed' || status === 'extrapolated', verified: false, basis: (status ? `Apollo lists this address as "${status}": not verified. It may not exist.` : 'Apollo gave no status for this address: not verified. It may not exist.') };
   }
   return { guessed: false, verified: false, basis: `Found by ${r.provider ?? 'a provider'}'s finder; we have not checked that it can receive mail. The confidence is the provider's score, not a verification.` };
@@ -127,7 +127,18 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
       // The profile lookup by address needs enrich.so's own service: not having it is "could not look", not "found nothing".
       return { input, found: false, reason: 'provider_unavailable', error: 'enrich.so is not available on this server, so this lookup could not run: this is NOT evidence that no profile or email exists. Tell the user the lookup was incomplete.' } as any;
     }
-    const r = await svc.reverseLookup(email, { userId });
+    let r: Awaited<ReturnType<typeof svc.reverseLookup>>;
+    try {
+      r = await svc.reverseLookup(email, { userId });
+    } catch (e: any) {
+      // Out of credits or a rejected key (the service is up and every call fails) is "could not look", not "found nothing"; any other failure keeps its own error.
+      const status = Number(e?.response?.status ?? e?.status);
+      const { isVendorUnhealthy } = await import('../services/vendorCreditMonitor');
+      if (status === 401 || status === 402 || isVendorUnhealthy('enrich.so')) {
+        return { input, found: false, reason: 'provider_unavailable', error: 'enrich.so is out of credits or its key was rejected, so this lookup could not run: this is NOT evidence that no profile or email exists. Tell the user the lookup was incomplete.' } as any;
+      }
+      throw e;
+    }
     return {
       input,
       found: r.found,
