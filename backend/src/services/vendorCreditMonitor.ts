@@ -68,6 +68,8 @@ export function __resetVendorCreditMonitorForTests(): void {
   state.clear();
   lastPaged.clear();
   lastFailed.clear();
+  for (const t of rechecks.values()) clearTimeout(t);
+  rechecks.clear();
   claimStore = undefined;
 }
 
@@ -153,18 +155,21 @@ async function claimPage(name: string, now: number): Promise<Claim> {
   const store = getVendorStateStore();
   if (!store) return { ok: true };
   const ttl = Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600;
-  const mine = String(now - VENDOR_ALERT_WINDOW_MS + CLAIM_LEASE_MS);
+  // A nonce after the time: two processes claiming in the same millisecond must not read each other's lease as their own.
+  const mine = `${now - VENDOR_ALERT_WINDOW_MS + CLAIM_LEASE_MS}.${Math.floor(Math.random() * 1e9)}`;
   try {
     if (await store.create(name, mine, ttl)) return { ok: true, mine };
-    const held = await store.read(name);
+    let held = await store.read(name);
     if (held === mine) return { ok: true, mine }; // our own write, seen again after an SDK retry
     const at = held === null ? NaN : Number(held);
     if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return { ok: false };
-    const won = held === null ? await store.create(name, mine, ttl) : await store.swap(name, mine, held, ttl); // an unreadable or stale row: the table's own expiry is lazy
-    return won ? { ok: true, mine } : { ok: false };
+    // An unreadable or stale row (the table never expires them): take it over, once.
+    if (held === null ? await store.create(name, mine, ttl) : await store.swap(name, mine, held, ttl)) return { ok: true, mine };
+    held = await store.read(name); // a lost answer to a write that landed looks like a lost race: look before giving up
+    return held === mine ? { ok: true, mine } : { ok: false };
   } catch (err) {
     console.warn('[vendorCredits] could not reach the shared page record:', err instanceof Error ? err.message : 'error');
-    return { ok: true };
+    return { ok: true, mine }; // confirm and release are both conditional on `mine`, so this is safe even if nothing was written
   }
 }
 
@@ -172,7 +177,9 @@ async function claimPage(name: string, now: number): Promise<Claim> {
 async function confirmPage(name: string, claim: Claim, now: number): Promise<void> {
   const store = getVendorStateStore();
   if (!store || claim.mine === undefined) return;
-  try { await store.swap(name, String(now), claim.mine, Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600); } catch { /* the lease then runs out and the window is the process's own */ }
+  try {
+    if (!(await store.swap(name, String(now), claim.mine, Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600))) console.warn(`[vendorCredits] the page claim for ${name} was replaced before it could be confirmed (a send that outlasted its 15-minute lease): one more page may follow`);
+  } catch { /* the lease then runs out and the window is the process's own */ }
 }
 
 /** Nothing was delivered: give the claim back, unless another process has replaced it. */
@@ -204,6 +211,23 @@ const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undef
   return { subject: `Vendor not working on a server: ${vendor}`, message: `${vendor} is not working on a production server (it did not start, or its health check keeps failing), so nothing that depends on it is working there. Check the server log for the reason.` };
 };
 
+/**
+ * Looking again needs a reason to look: with no failing call (a vendor nobody calls) nothing would. One timer per vendor and kind, which does not keep the
+ * process alive, asks again if the vendor is still marked as failing.
+ */
+const rechecks = new Map<string, NodeJS.Timeout>();
+function recheckLater(vendor: string, kind: VendorFailureKind, delayMs: number): void {
+  const key = `${kind}:${vendor}`;
+  if (rechecks.has(key)) return;
+  const timer = setTimeout(() => {
+    rechecks.delete(key);
+    const failing = state.get(vendor);
+    if (failing && failing.kind === kind) void page(vendor, kind, undefined).catch(() => undefined);
+  }, delayMs);
+  timer.unref?.();
+  rechecks.set(key, timer);
+}
+
 async function page(vendor: string, kind: VendorFailureKind, status: number | undefined): Promise<void> {
   const key = `${kind}:${vendor}`;
   const now = Date.now();
@@ -216,9 +240,10 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   lastPaged.set(key, now); // reserved before any await, so a burst of failures pages once
   const name = `vendor-alert:page:${key}`;
   const claim = await claimPage(name, now);
-  if (!claim.ok) { // another process paged, or holds the lease: look again in ten minutes (its lease may end without a page), not for a whole window
+  if (!claim.ok) { // another process paged, or holds the lease: look again once its lease could have run out (it may end without a page), not after a whole window
     if (lastPaged.get(key) === now) lastPaged.delete(key);
     lastFailed.set(key, now);
+    recheckLater(vendor, kind, CLAIM_LEASE_MS + 60 * 1000);
     return;
   }
   const { subject, message } = copyFor(vendor, kind, status);
@@ -227,10 +252,11 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   if (!delivered) {
     if (lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: not a page
     lastFailed.set(key, now);
+    recheckLater(vendor, kind, RETRY_AFTER_FAILED_MS + 1000);
     await releasePage(name, claim);
   } else {
     lastFailed.delete(key);
-    await confirmPage(name, claim, Date.now());
+    await confirmPage(name, claim, now); // stamped with the time of the claim, so the next page falls due a full window after it, not after the send
   }
 }
 

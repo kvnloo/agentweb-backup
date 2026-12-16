@@ -310,9 +310,10 @@ describe('one page across server processes (a deploy replaces every process)', (
     __setVendorPagerForTests(() => new Promise<boolean>((r) => { release = r; })); // the send is still in flight
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
-    expect(Number(store.rows.get(key))).toBe(t0 - VENDOR_ALERT_WINDOW_MS + LEASE); // a lease: it will read as a full page for 15 minutes only
+    expect(Math.floor(Number(store.rows.get(key)))).toBe(t0 - VENDOR_ALERT_WINDOW_MS + LEASE); // a lease: it will read as a full page for 15 minutes only
+    jest.setSystemTime(t0 + 5000); // the send took five seconds
     release(true); await tick(); await tick();
-    expect(Number(store.rows.get(key))).toBeGreaterThanOrEqual(t0); // delivered: now a full page
+    expect(store.rows.get(key)).toBe(String(t0)); // delivered: a full page, stamped with the time of the claim (so the next one falls due a window after it)
   });
 
   it('a process that dies between claiming and sending leaves a claim that runs out in 15 minutes, not 12 hours', async () => {
@@ -401,6 +402,66 @@ describe('one page across server processes (a deploy replaces every process)', (
     expect(store.rows.get(key)).toBe('someone-elses-value');
   });
 
+  it('another process that claimed in the same millisecond is not mistaken for ourselves', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - VENDOR_ALERT_WINDOW_MS + LEASE)); // a lease written in the same millisecond, with whatever nonce (or none): not ours
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0);
+  });
+
+  it('a process that lost the claim looks again by itself when the lease could have run out, with no further failing call', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE)); // another process's lease, which then dies
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(LEASE + 2 * 60 * 1000); // nobody calls the vendor; the timer asks
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('does not ask the shared record on every failing call while it waits to look again', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE));
+    const read = jest.spyOn(store, 'read');
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    const before = read.mock.calls.length;
+    for (let i = 0; i < 20; i++) { jest.setSystemTime(Date.now() + 10 * 1000); reportVendorFailure('enrich.so', 'credits', 402); await tick(); }
+    expect(read.mock.calls.length).toBe(before);
+  });
+
+  it('a send that outlasted its lease does not overwrite the row of the process that took over', async () => {
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    let finish: (v: boolean) => void = () => undefined;
+    __setVendorPagerForTests(() => new Promise<boolean>((r) => { finish = r; }));
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    store.rows.set(key, 'taken-over-by-another-process');
+    finish(true); await tick(); await tick();
+    expect(store.rows.get(key)).toBe('taken-over-by-another-process');
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('was replaced before it could be confirmed'));
+  });
+
+  it('a takeover whose answer was lost (the write landed, the retry said "changed") is not given up', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - VENDOR_ALERT_WINDOW_MS - 60 * 1000));
+    store.swap = async (n, next) => { store.rows.set(n, next); return false; };
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
   it('pages anyway when the shared record cannot be reached (one extra is better than none)', async () => {
     const store = fakeStore();
     store.down = true;
@@ -437,6 +498,8 @@ describe('which store is used where', () => {
     mockSettings.setSettingIfValueMatches.mockResolvedValue(undefined);
     expect(await store.swap('n', 'next', 'expected', 100)).toBe(true);
     expect(mockSettings.setSettingIfValueMatches).toHaveBeenCalledWith('n', 'next', 'expected', expect.any(String), 'system', expect.any(Number));
+    expect(mockSettings.setSettingIfValueMatches.mock.calls[0][5]).toBeGreaterThan(Math.floor(Date.now() / 1000) + 90);
+    expect(mockSettings.setSettingIfValueMatches.mock.calls[0][5]).toBeLessThan(Math.floor(Date.now() / 1000) + 110);
     mockSettings.setSettingIfValueMatches.mockRejectedValue(Object.assign(new Error('x'), { code: 'ConditionalCheckFailedException' }));
     expect(await store.swap('n', 'next', 'expected', 100)).toBe(false);
     mockSettings.setSettingIfValueMatches.mockRejectedValue(new Error('network'));

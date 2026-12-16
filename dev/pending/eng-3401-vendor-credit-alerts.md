@@ -13,7 +13,8 @@
   again on every deploy, and this repo deploys many times a day. The row is created only if absent, so two processes cannot both
   page, and it is first only a 15-minute lease: it becomes a full-window page once the email went out, and is given back if it did
   not, so a process that dies between claiming and sending (every deploy ends processes) does not silence the page for 12 hours. A
-  process that finds a page or a lease held looks again in 10 minutes. A row older than the window is taken over (the table's expiry
+  process that finds a page or a lease held looks again once the lease could have run out (a timer that does not keep the process alive,
+  so it also happens when nobody is calling the vendor). A row older than the window is taken over (the table's expiry
   is lazy). If the table cannot be reached the process pages anyway. A vendor that answers some calls and refuses others does not
   reopen the window: one incident, one page per window.
 - A page that reached nobody gives its claim back and is retried no sooner than 10 minutes later, so an outage of our own mail is
