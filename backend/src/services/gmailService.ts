@@ -80,7 +80,7 @@ export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProvide
 // ── GmailService ───────────────────────────────────────────────────────────
 
 /** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
-const MAX_REPLY_HTML_CHARS = 30_000;
+const MAX_REPLY_HTML_CHARS = 8_000;
 
 /** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
 function htmlReplyToText(html: string): string {

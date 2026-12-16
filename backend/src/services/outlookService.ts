@@ -91,7 +91,7 @@ const graphError = (error: any): Error => {
   if (status === 401) return new OutlookTokenRevokedError();
   if (status === 429 || status === 503) return new OutlookQuotaError();
   const detail = error?.response?.data?.error?.message || error?.message || 'Unknown Graph error';
-  return new Error(`Microsoft Graph request failed: ${detail}`);
+  return new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`);
 };
 
 // ── OutlookService ─────────────────────────────────────────────────────────
