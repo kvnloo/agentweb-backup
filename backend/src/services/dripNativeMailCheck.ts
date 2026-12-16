@@ -40,6 +40,8 @@ const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]
 
 /** Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox). */
 const accountDownUntil = new Map<string, number>();
+/** Per owner, provider and mailbox: another AgentWeb user connecting the same address must not be held up by this one's failures. */
+const downKey = (enrollment: SequenceEnrollment, send: SequenceEmailSend): string => `${enrollment.userId}|${send.provider}|${send.accountId}`;
 const ACCOUNT_DOWN_MS = 2 * 60 * 1000;
 export const __resetNativeMailOutagesForTests = (): void => accountDownUntil.clear();
 
@@ -101,7 +103,7 @@ function addressedToMailbox(recipients: string, own: string): boolean {
   });
 }
 
-const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
+const addressOf = (value: string) => ([...value.matchAll(/<([^<>]+)>/g)].pop()?.[1] ?? value.replace(/\s*\([^()]*\)\s*$/, '')).trim().toLowerCase();
 
 // ── Bounce classification ──────────────────────────────────────────────────
 
@@ -237,7 +239,12 @@ export function evaluateSentThread(
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
-    const echoesOurSubject = !!sentSubject && baseSubject(m.subject) === sentSubject;
+    // The subject is OURS when, after any reply/forward/gateway prefix, it is our subject; a prefix we do not know (`EXTERNAL:`, `*EXTERNAL*`, `Odp:`) must not turn our own words into
+    // out-of-office evidence, so the text before our subject is judged on its own and what follows it is our echo.
+    const subjectLower = m.subject.toLowerCase();
+    const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
+    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at >= 0 && at + sentSubject.length >= subjectLower.trimEnd().length));
+    const subjectBeforeOurs = echoesOurSubject && at > 0 ? m.subject.slice(0, at) : '';
     // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
     // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
@@ -246,7 +253,7 @@ export function evaluateSentThread(
     const headers = fromLeadOrAnswer
       ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
       : m.headers;
-    const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: '' } : {}) };
+    const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: subjectBeforeOurs } : {}) };
     const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
@@ -320,6 +327,7 @@ export async function checkNativeMailbox(
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
   let problem: string | null = null;
+  const newlyDown = new Set<string>();
   let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
 
   try {
@@ -330,7 +338,7 @@ export async function checkNativeMailbox(
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         // A mailbox whose provider just failed or timed out is not read again by every other enrollment in this pass: one slow account would hold up every customer's drip.
-        if ((accountDownUntil.get(send.accountId) ?? 0) > Date.now()) {
+        if ((accountDownUntil.get(downKey(enrollment, send)) ?? 0) > Date.now()) {
           problem = 'the mailbox provider failed a moment ago; not read again yet';
           accountProblem = true;
           continue;
@@ -362,7 +370,7 @@ export async function checkNativeMailbox(
       } catch (error) {
         const failure = describeFailure(error);
         problem = failure.message; // a later thread may still hold a definite answer
-        if (failure.unreachable) { accountProblem = true; if (send.accountId) accountDownUntil.set(send.accountId, Date.now() + ACCOUNT_DOWN_MS); }
+        if (failure.unreachable) { accountProblem = true; if (send.accountId) newlyDown.add(downKey(enrollment, send)); } // marked after the loop: this enrollment still reads its other threads
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
@@ -371,6 +379,8 @@ export async function checkNativeMailbox(
     problem = failure.message;
     if (failure.unreachable) accountProblem = true;
   }
+
+  for (const key of newlyDown) accountDownUntil.set(key, Date.now() + ACCOUNT_DOWN_MS);
 
   if (hardBounce) return 'bounced';
   if (problem) throw new NativeMailCheckDeferredError(problem, accountProblem);
