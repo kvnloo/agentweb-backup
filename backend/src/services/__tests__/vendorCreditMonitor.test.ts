@@ -457,7 +457,7 @@ describe('one page across server processes (a deploy replaces every process)', (
     expect(pages[0].context['HTTP status']).toBe(402); // the page that follows a timer still says what the vendor answered
   });
 
-  it('a failed delivery is tried again by itself, but a vendor with no failing call for an hour is left alone', async () => {
+  it('a failed delivery is tried again by itself, with no new failing call', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     delivered = false;
     reportVendorFailure('enrich.so', 'credits', 402);
@@ -477,18 +477,19 @@ describe('one page across server processes (a deploy replaces every process)', (
     expect(pages).toHaveLength(3);
   });
 
-  it('the retry loop ends: after an hour without a failing call a vendor whose pages never get through is left alone', async () => {
+  it('the retry loop ends: after six hours without a failing call a vendor whose pages never get through is left alone', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     delivered = false;
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
-    await jest.advanceTimersByTimeAsync(70 * 60 * 1000);
+    await jest.advanceTimersByTimeAsync(6 * 60 * 60 * 1000 + 30 * 60 * 1000);
     await tick(); await tick();
-    const after70 = pages.length;
+    const after = pages.length;
+    expect(after).toBeGreaterThanOrEqual(20); // it kept trying every ten minutes while there was reason to
     await jest.advanceTimersByTimeAsync(3 * 60 * 60 * 1000);
     await tick(); await tick();
-    expect(pages.length).toBe(after70);
-    expect(after70).toBeLessThan(10);
+    expect(pages.length).toBe(after);
+    expect(after).toBeLessThan(45);
   });
 
   it('a vendor that answered again before the timer fired is not paged about', async () => {
