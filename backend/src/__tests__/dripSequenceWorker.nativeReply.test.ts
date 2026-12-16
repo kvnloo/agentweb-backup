@@ -107,6 +107,7 @@ const sequence = (onEmailEngagement: string[] = ['replied']) => ({
 
 beforeEach(() => {
   jest.resetAllMocks();
+  require('../services/dripNativeMailCheck').__resetNativeMailOutagesForTests();
   const { google } = jest.requireMock('googleapis');
   google.auth.OAuth2.mockImplementation(() => ({ setCredentials: jest.fn() }));
   google.gmail.mockImplementation(() => ({
@@ -454,6 +455,45 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         await processDueEnrollments();
         expect(db.exitEnrollment).not.toHaveBeenCalled();
       }
+    });
+
+    it('after one failed or timed-out read of a mailbox the same pass does not read it again for every other enrollment', async () => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(Object.assign(new Error('The service is currently unavailable.'), { response: { status: 503 } }));
+      await processDueEnrollments();
+      const readsAfterFirst = mockThreadGet.mock.calls.length;
+      expect(readsAfterFirst).toBeGreaterThan(0);
+      await processDueEnrollments();
+      expect(mockThreadGet.mock.calls.length).toBe(readsAfterFirst); // the mailbox is left alone for a couple of minutes
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('an error with an EMPTY message (a 503 with no body) is a failed read, never "nothing wrong": the step is not sent', async () => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(new Error(''));
+      mockSend.mockClear();
+      await processDueEnrollments();
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(db.snoozeEnrollment).toHaveBeenCalled();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['Gmail 503 with its real message', () => Object.assign(new Error('The service is currently unavailable.'), { response: { status: 503 } })],
+      ['Gmail 500', () => Object.assign(new Error('Internal error encountered.'), { code: 500 })],
+      ['Gmail 403 rate limit (the reason is only in errors[])', () => Object.assign(new Error('User Rate Limit Exceeded'), { response: { status: 403 }, errors: [{ reason: 'userRateLimitExceeded' }] })],
+      ['Gmail quota wrapper', () => Object.assign(new Error('Gmail quota exceeded. Please try again in a moment.'), {})],
+      ['Graph throttling', () => new Error('Microsoft Graph is throttling this mailbox. Try again shortly.')],
+    ])('never sends and never gives up on %s', async (_label, make) => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(make());
+      enrollment.mailDeferredSince = new Date(Date.now() - 100 * 3600_000).toISOString();
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      mockSend.mockClear();
+      await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(db.snoozeEnrollment).toHaveBeenCalled();
     });
 
     it('one send from a disconnected mailbox makes the enrollment wait, whatever the last read said (account-level wins over the order of the failures)', async () => {
