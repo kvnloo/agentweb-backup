@@ -1,5 +1,6 @@
 import { crmDb, orgDb, userDb } from "./db";
 import { isDoNotContact } from "../utils/leadContactStatus";
+import { emailTrust, addressTrust, type EmailTrust } from "./emailTrust";
 
 /**
  * "Blocked means blocked" for email sends that name an ADDRESS rather than a lead record (ENG-673, slice 3): an agent email tool, the Emma HTTP API. Callers that hold the lead check `isDoNotContact(lead)` themselves.
@@ -24,15 +25,19 @@ async function ownerSet(userIds: Array<string | undefined>): Promise<Set<string>
   return owners;
 }
 
-/** Is this lead one of ours and marked do-not-contact? A lead with no owner recorded is resolved through its list. */
-async function isOursAndBlocked(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<boolean> {
-  if (!isDoNotContact(lead)) return false;
+/** Is this lead one of ours? A lead with no owner recorded is resolved through its list. */
+async function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<boolean> {
   let owner: string | undefined = lead.userId;
   if (!owner && lead.listId) {
     if (!listOwners.has(lead.listId)) listOwners.set(lead.listId, ((await crmDb.getLeadListById(lead.listId)) as any)?.userId);
     owner = listOwners.get(lead.listId);
   }
   return !!owner && owners.has(owner);
+}
+
+/** Is this lead one of ours and marked do-not-contact? */
+async function isOursAndBlocked(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<boolean> {
+  return isDoNotContact(lead) && isOurs(lead, owners, listOwners);
 }
 
 
@@ -140,6 +145,29 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
     }
   }
   return blocked;
+}
+
+/**
+ * What the CRM knows about whether each recipient address can receive mail (ENG-3401), for the addresses that are leads of ours; an address that is not
+ * a lead of ours is left out. Same ownership rule, same refusal to guess as blockedRecipients: a recipient too long to read, or an address shared by so many
+ * contacts that ours may be missing, throws.
+ */
+export async function recipientTrust(userIds: Array<string | undefined>, ...recipients: unknown[]): Promise<Array<{ address: string; trust: EmailTrust }>> {
+  const parsed = recipients.map(parseAddresses);
+  if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against email validation");
+  const addresses = parsed.flatMap(p => p.addresses).filter((a, i, all) => all.indexOf(a) === i);
+  if (addresses.length === 0) return [];
+  const owners = await ownerSet(userIds);
+  const listOwners = new Map<string, string | undefined>();
+  const out: Array<{ address: string; trust: EmailTrust }> = [];
+  for (const address of addresses) {
+    const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
+    if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not check email validation for ${address}: too many contacts share this address`);
+    const mine: any[] = [];
+    for (const l of leads) if (await isOurs(l, owners, listOwners)) mine.push(l);
+    if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrust)) });
+  }
+  return out;
 }
 
 export const blockedMessage = (blocked: string[]): string =>

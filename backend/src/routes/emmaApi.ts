@@ -389,6 +389,31 @@ router.post('/email', async (req: Request, res: Response) => {
           return res.status(503).json({ code: 'do_not_contact_unverified', message: 'Could not check whether the recipient is marked do-not-contact, so nothing was sent.' });
         }
         if (blocked.length > 0) return res.status(409).json({ code: 'do_not_contact', message: blockedMessage(blocked), blocked });
+        // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
+        {
+          const { checkOutreach, undeliverableMessage, confirmationMessage } = await import('../services/outreachReadiness');
+          let gate;
+          try {
+            const { loadSenderConfig } = await import('../services/crmSenderService');
+            const senders = (await loadSenderConfig(ownerUserId).catch(() => null))?.senders ?? [];
+            const sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(req.body.account_id ?? '').toLowerCase());
+            gate = await checkOutreach({
+              userIds: [userId(req), ownerUserId], recipients: [req.body.to, req.body.cc, req.body.bcc],
+              senderEmail: sender?.email ?? (String(req.body.account_id ?? '').includes('@') ? req.body.account_id : undefined),
+              warmupStartedAt: sender?.warmupStartedAt, isReply: !!req.body.reply_to_message_id,
+            });
+          } catch (e) {
+            console.error('[emmaApi] email validation check failed, not sending:', e);
+            return res.status(503).json({ code: 'email_validation_unverified', message: 'Could not check email validation for the recipient, so nothing was sent.' });
+          }
+          if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
+          if (gate.needsConfirmation) {
+            if (req.body.acknowledge_unverified !== true) {
+              return res.status(428).json({ code: 'needs_confirmation', message: confirmationMessage(gate), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings });
+            }
+            console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
+          }
+        }
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {
           to: req.body.to,
           subject: req.body.subject,

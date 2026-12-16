@@ -140,6 +140,11 @@ export interface DripSequence {
   };
 
   enrollmentCondition?: StepCondition;  // if set, checked before every send; exits if not met
+  /**
+   * ENG-3401: the owner has said this sequence may email leads whose address has no email validation result. Absent or false: a lead enrolled
+   * after the outreach gate began is held (not emailed) until validation finds the address deliverable.
+   */
+  allowUnvalidated?: boolean;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -159,6 +164,7 @@ export interface CreateSequenceInput {
   enrollmentTrigger?: DripSequence['enrollmentTrigger'];
   enrollmentCondition?: StepCondition;
   exitConditions?: Partial<DripSequence['exitConditions']>;
+  allowUnvalidated?: boolean;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -171,6 +177,7 @@ export interface UpdateSequenceInput {
   enrollmentCondition?: StepCondition | null;
   exitConditions?: Partial<DripSequence['exitConditions']>;
   autoEnrollListIds?: string[] | null;
+  allowUnvalidated?: boolean;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -268,6 +275,7 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
       // Always on: a contact who opted out (or was blocked) must stop receiving the sequence; it is not a setting.
       onUnsubscribe: true,
     },
+    ...(input.allowUnvalidated === true ? { allowUnvalidated: true } : {}),
     steps,
     status: input.status ?? 'draft',
     createdAt: ts,
@@ -321,6 +329,7 @@ async function updateSequence(
     // null means "remove condition" → REMOVE in DynamoDB
     (updates as any).enrollmentCondition = input.enrollmentCondition ?? null;
   }
+  if (typeof input.allowUnvalidated === 'boolean') updates.allowUnvalidated = input.allowUnvalidated;
   if (input.exitConditions !== undefined) {
     updates.exitConditions = {
       ...existing.exitConditions,

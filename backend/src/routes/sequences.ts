@@ -176,7 +176,7 @@ async function stepsReferenceForeignLinkedInAccount(
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status, allowUnvalidated } = req.body;
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
@@ -193,6 +193,7 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
       enrollmentTrigger,
       enrollmentCondition,
       exitConditions,
+      ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
       steps,
       status,
     };
@@ -223,7 +224,7 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
 // PUT /api/crm/sequences/:sequenceId
 router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
   try {
     // ENG-2311: auto-enrolment is driven solely by autoEnrollListIds, so refusing a session
     // list HERE (the only writer besides by-list enrol, guarded below) keeps every enrol path
@@ -257,6 +258,7 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       enrollmentCondition,
       exitConditions,
       autoEnrollListIds,
+      ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
       steps,
       status,
     };
