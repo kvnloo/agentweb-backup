@@ -457,6 +457,25 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       }
     });
 
+    it("one user's failing mailbox does not freeze another user's enrollment that uses the same address; a failing first thread does not hide the reply in the second", async () => {
+      const { __resetNativeMailOutagesForTests } = require('../services/dripNativeMailCheck');
+      __resetNativeMailOutagesForTests();
+      await sendStep1();
+      enrollment.emailSends = [enrollment.emailSends[0], { ...enrollment.emailSends[0], messageId: 'gm-b', threadId: 'thread-b' }];
+      mockThreadGet.mockImplementation(async (arg: any) => {
+        if (arg.id === enrollment.emailSends[0].threadId) throw Object.assign(new Error('Backend Error'), { response: { status: 500 } });
+        return { data: { messages: [] } };
+      });
+      await processDueEnrollments();
+      // both threads were attempted for this enrollment (the first failure did not stop the second read)
+      expect(mockThreadGet.mock.calls.map((c: any) => c[0].id)).toEqual(expect.arrayContaining(['thread-b']));
+      // another owner of the same address is not held up by it
+      const { checkNativeMailbox } = require('../services/dripNativeMailCheck');
+      mockGetAccountById.mockClear();
+      await checkNativeMailbox({ ...enrollment, userId: 'someone-else' }, sequence() as any).catch(() => undefined);
+      expect(mockGetAccountById.mock.calls.some((c: any[]) => c[1] === 'someone-else')).toBe(true); // it was not skipped for the other owner's failure
+    });
+
     it('after one failed or timed-out read of a mailbox the same pass does not read it again for every other enrollment', async () => {
       await sendStep1();
       mockThreadGet.mockRejectedValue(Object.assign(new Error('The service is currently unavailable.'), { response: { status: 503 } }));

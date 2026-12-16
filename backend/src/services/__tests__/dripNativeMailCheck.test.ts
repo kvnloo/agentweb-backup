@@ -413,5 +413,19 @@ describe('ENG-3401 review round 9', () => {
       bodyText: 'x', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}` });
     expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
   });
+
+  it('a gateway prefix we do not know (EXTERNAL:, Odp:) does not turn our own subject wording into out-of-office evidence', () => {
+    const ooo = { ...sent, subject: "Never miss a call when you're out of the office" };
+    for (const subject of ["Re: EXTERNAL: Never miss a call when you're out of the office", "Odp: Never miss a call when you're out of the office", "*EXTERNAL* Re: Never miss a call when you're out of the office"]) {
+      expect(evaluateSentThread([ooo, msg({ id: 'r', subject, bodyText: 'Please call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+    }
+    // ...while a real automatic subject in front of ours still is one
+    expect(evaluateSentThread([ooo, msg({ id: 'r', subject: "Automatic reply: Never miss a call when you're out of the office", bodyText: "I'm away", headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+  });
+
+  it('a From written as `"Jane <Front Desk>" <jane@x.com>` or with a trailing comment is read as the address', () => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', from: '"Lead <Front Desk>" <lead@contractor.com>', bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, msg({ id: 'r', from: 'lead@contractor.com (Pat)', bodyText: 'Call me' })], LEAD).replied).toBe(true);
+  });
 });
 
