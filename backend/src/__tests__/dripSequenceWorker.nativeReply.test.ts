@@ -331,6 +331,42 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
+  describe('an email that went to an address since corrected', () => {
+    it('still stops the sequence when the lead replied to it (they may have answered "use my other address")', async () => {
+      await processDueEnrollments(); // step 1 goes to lead@contractor.com
+      (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: 'lead.new@contractor.com' }); // the owner corrected the address
+      mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({}, 'Please use lead.new@contractor.com from now on')] } });
+      const stats = await processDueEnrollments();
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+      expect(stats.exited).toBe(1);
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not read a bounce of the old address as the corrected address's", async () => {
+      await processDueEnrollments();
+      (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: 'lead.new@contractor.com' });
+      mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, {
+        id: 'gm-3', threadId: 'th-1', labelIds: ['INBOX'], internalDate: String(Date.parse('2026-12-02T10:00:00Z')),
+        payload: { mimeType: 'text/plain', headers: header({ From: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', Subject: 'Delivery Status Notification (Failure)', 'X-Failed-Recipients': LEAD }), body: { data: b64('550 5.1.1 The email account that you tried to reach does not exist') } },
+      }] } });
+      await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a delivery-status message ending in a run of blanks after Final-Recipient cannot stall the worker (a lead controls what their reply carries)', async () => {
+    await processDueEnrollments();
+    const evil = `Reporting-MTA: dns; x\n\nFinal-Recipient:${' '.repeat(300_000)}`;
+    mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, {
+      id: 'gm-9', threadId: 'th-1', labelIds: ['INBOX'], internalDate: String(Date.parse('2026-12-02T10:00:00Z')),
+      payload: { mimeType: 'multipart/report', headers: header({ From: LEAD, Subject: 'Re: Step 1', 'In-Reply-To': '<out-1@mail.gmail.com>', 'Content-Type': 'multipart/report; report-type=delivery-status' }),
+        parts: [{ mimeType: 'message/delivery-status', headers: [], body: { data: b64(evil) } }] },
+    }] } });
+    const started = Date.now();
+    await processDueEnrollments();
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
   it('reading a hostile HTML reply with tens of thousands of unclosed tags does not stall the worker', async () => {
     const hostile = { ...inbound({}, ''), payload: { mimeType: 'text/html', headers: header({ From: `Lead <${LEAD}>`, Subject: 'Re: Step 1', 'In-Reply-To': '<out-1@mail.gmail.com>' }), body: { data: b64(`${'<blockquote>'.repeat(60000)}${'<!--'.repeat(30000)}yes`) } } };
     mockThreadGet.mockResolvedValue({ data: { messages: [outbound, hostile] } });
@@ -369,7 +405,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
   });
 
   describe('a mailbox that cannot be read', () => {
-    const unreadable = () => mockThreadGet.mockRejectedValue(new Error('invalid_grant'));
+    const unreadable = () => mockThreadGet.mockRejectedValue(new Error('socket hang up')); // a failure of this read, not of the account
     const sendStep1 = async () => { await processDueEnrollments(); expect(mockSend).toHaveBeenCalledTimes(1); };
 
     it('is retried, and remembered as unreadable, until 72 hours have passed', async () => {
@@ -391,6 +427,19 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(stats.exited).toBe(1);
     });
+
+    it.each(['invalid_grant', 'Request had insufficient authentication scopes (403)', 'Account "owner@gmail.com" not found', 'Microsoft Graph 401 Unauthorized'])(
+      'a mailbox the account cannot reach (%s) waits for a reconnect and is NEVER given up on: an exited enrollment cannot be enrolled again', async (problem) => {
+        await sendStep1();
+        mockThreadGet.mockRejectedValue(new Error(problem));
+        enrollment.mailDeferredSince = new Date(Date.now() - 500 * 3600_000).toISOString(); // far past the give-up age
+        const stats = await processDueEnrollments();
+        expect(db.exitEnrollment).not.toHaveBeenCalled();
+        expect(stats.exited).toBe(0);
+        const [, retryAt] = db.snoozeEnrollment.mock.calls[0];
+        expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000); // looked at again in about six hours, not every tick
+        expect(mockSend).toHaveBeenCalledTimes(1);
+      });
   });
 
   it('a second pass that starts while the first is running does nothing', async () => {
