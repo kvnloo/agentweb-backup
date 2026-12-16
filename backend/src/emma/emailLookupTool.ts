@@ -40,7 +40,7 @@ interface ResolvedProfile {
    * both as "no email exists for this person", which is a different and much stronger
    * claim than "I did not have enough to search on".
    */
-  reason?: 'insufficient_input';
+  reason?: 'insufficient_input' | 'provider_unavailable';
   email?: string;
   firstName?: string;
   lastName?: string;
@@ -65,9 +65,6 @@ interface ResolvedProfile {
   basis?: string;
 }
 
-/** The pattern's template name when it is one (`first.last`); the finder sometimes hands back the whole candidate address, which is not a pattern. */
-const patternName = (pattern?: string): string => (pattern && !pattern.includes('@') ? ` (${pattern})` : '');
-
 /** What a waterfall hit says about itself, in words the agent can repeat without overclaiming. */
 export function describeFinding(r: { found?: boolean; provider?: string; confidence?: string; emailStatus?: string; pattern?: string }): Pick<ResolvedProfile, 'verified' | 'guessed' | 'basis'> {
   if (!r.found) return {};
@@ -77,8 +74,8 @@ export function describeFinding(r: { found?: boolean; provider?: string; confide
       guessed: true,
       verified: checked,
       basis: checked
-        ? `A guess from a common name pattern${patternName(r.pattern)} that email validation then found deliverable.`
-        : `A guess from a common name pattern${patternName(r.pattern)} that email validation did NOT confirm. It may not exist: do not call it verified, and do not email it without the user's yes.`,
+        ? `A guess from a common name pattern that email validation then found deliverable.`
+        : `A guess from a common name pattern that email validation did NOT confirm. It may not exist: do not call it verified, and do not email it without the user's yes.`,
     };
   }
   if (r.provider === 'apollo') {
@@ -132,7 +129,7 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
       input,
       found: r.found,
       email,
-      ...(r.found ? { verified: false, guessed: false, basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
+      ...(r.found ? { verified: false, basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
       firstName: r.firstName,
       lastName: r.lastName,
       displayName: r.displayName,
@@ -174,6 +171,19 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     },
     { userId },
   );
+  if (!r.found) {
+    // A miss only means "no email found" when the providers could actually search. On a server where enrich.so or Apollo did not start, the tiers that need them are
+    // skipped and the answer is a bare not-found: say that, or Emma reports "no email exists" for someone nobody searched for.
+    const down: string[] = [];
+    try { getEnrichSoService(); } catch { down.push('enrich.so'); }
+    try { if (!(await import('../services/apolloService')).isApolloServiceReady()) down.push('Apollo'); } catch { down.push('Apollo'); }
+    if (down.length > 0) {
+      return {
+        input, found: false, reason: 'provider_unavailable',
+        error: `${down.join(' and ')} ${down.length > 1 ? 'are' : 'is'} not available on this server, so this search could not run fully: this is NOT evidence that no email exists. Tell the user the lookup was incomplete.`,
+      } as any;
+    }
+  }
   return {
     input,
     found: r.found,

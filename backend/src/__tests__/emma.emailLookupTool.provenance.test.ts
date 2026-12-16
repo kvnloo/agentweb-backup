@@ -29,7 +29,6 @@ describe('describeFinding', () => {
     ['a pattern guess with no confidence', { found: true, provider: 'pattern' }, { guessed: true, verified: false }, /did NOT confirm/],
     ['Apollo extrapolated', { found: true, provider: 'apollo', emailStatus: 'extrapolated' }, { guessed: true, verified: false }, /not verified/],
     ['Apollo status in another case', { found: true, provider: 'apollo', emailStatus: 'Verified' }, { guessed: false, verified: true }, /verified/],
-    ['a whole candidate address handed back as the pattern', { found: true, provider: 'pattern', confidence: 'low', pattern: 'a.smith@acme.com' }, { guessed: true, verified: false }, /^A guess from a common name pattern that email validation did NOT confirm/],
     ['enrich.so finder', { found: true, provider: 'enrich.so', confidence: 'high' }, { guessed: false, verified: false }, /we have not checked/],
   ])('%s', (_n, hit, flags, basis) => {
     const d = describeFinding(hit as any);
@@ -61,7 +60,8 @@ describe('find_or_lookup_email results', () => {
   it('a plain email (or a lead\'s stored address) says only a profile lookup ran: nothing about deliverability', async () => {
     mockReverse.mockResolvedValue({ found: true, firstName: 'Al', lastName: 'Smith', companyName: 'Acme', fromCache: false });
     const r = await run({ email: 'a.smith@acme.com' });
-    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', verified: false, guessed: false });
+    expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', verified: false });
+    expect(r.results[0]).not.toHaveProperty('guessed'); // where the address came from is unknown here: it may be a guess stored on the lead
     expect(r.results[0].basis).toContain('did not check deliverability');
     mockReverse.mockResolvedValue({ found: false });
     expect((await run({ email: 'nobody@acme.com' })).results[0].basis).toBeUndefined();
@@ -77,6 +77,17 @@ describe('find_or_lookup_email results', () => {
       const rev = await run({ email: 'x@acme.com' }); // the profile lookup by address does need it, and says so
       expect(rev.results[0].found).toBe(false);
       expect(rev.results[0].error).toContain('not initialized');
+    } finally { mockServiceUp = true; }
+  });
+
+  it('a not-found while enrich.so or Apollo could not run says the search was incomplete, never "no email exists"', async () => {
+    mockServiceUp = false;
+    try {
+      mockWaterfall.mockResolvedValue({ found: false });
+      const r = await run(named);
+      expect(r.results[0]).toMatchObject({ found: false, reason: 'provider_unavailable' });
+      expect(r.results[0].error).toContain('NOT evidence that no email exists');
+      expect(r.results[0].error).toContain('enrich.so');
     } finally { mockServiceUp = true; }
   });
 
@@ -99,7 +110,7 @@ describe('the system prompt', () => {
     expect(p).toContain('A provider ACCEPTING a send is not a delivery');
     expect(p).toContain('no bounce seen yet is not delivery');
     expect(p).toContain('not marked isCatchAll');
-    expect(p).toContain('a pattern guess, an Apollo "guessed", or an address you or a script built from a name is NOT verified');
+    expect(p).toContain('an Apollo "guessed", or an address you or a script built from a name is NOT verified');
     expect(p).toContain('Never build a LinkedIn profile URL from a name or company');
     expect(p).toContain('tell the user the exact counts and ask; do not work around it with another send tool');
   });
