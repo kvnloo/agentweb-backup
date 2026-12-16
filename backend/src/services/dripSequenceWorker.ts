@@ -28,6 +28,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { recipientTrust } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
@@ -768,9 +769,20 @@ async function checkExitConditions(
   // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
   // Where the lead is reached NOW decides whether a bounce is theirs; a failed read of the lead is not a reason to guess from the address the enrollment started with.
   if (leadReadFailed) throw new Error('the lead record could not be read'); // an error like any other failed read of the lead here: nothing is sent, the claim is released, the next tick tries again
-  const native = await checkNativeMailbox(enrollment, sequence, String((lead as any)?.email ?? '').trim() || enrollment.leadEmail);
+  const reachedAt = String((lead as any)?.email ?? '').trim() || enrollment.leadEmail;
+  const native = await checkNativeMailbox(enrollment, sequence, reachedAt);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
+    if (native === 'bounced') {
+      // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
+      // Best effort: the exit above does not depend on it, and a failure is logged and retried by nothing else, so say so loudly.
+      try {
+        const { flagged, failed } = await suppressBouncedAddress(enrollment.userId, reachedAt, `Delivery failure on a sequence email sent from a connected mailbox (sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`);
+        console.log(`[dripWorker] bounce of ${enrollment.enrollmentId}: ${flagged} lead(s) marked do-not-contact${failed ? `, ${failed} list(s) failed` : ''}`);
+      } catch (err) {
+        console.error(`[dripWorker] bounce of ${enrollment.enrollmentId}: could not mark the lead do-not-contact:`, (err as Error).message);
+      }
+    }
     return native;
   }
 

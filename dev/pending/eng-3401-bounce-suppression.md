@@ -1,0 +1,4 @@
+## ENG-3401: a hard bounce found in a connected mailbox keeps the address out of later sends (2026-12-17)
+- The drip worker ended only the enrollment when it found a permanent delivery failure in the sending Gmail/Outlook mailbox; the lead stayed contactable, so a re-import or a new enrollment of the same address would send to it again. It now also marks every lead of that owner that carries the address do-not-contact (reason `bounced`, by `system`), the same marking a Resend or Outlook bounce already makes. The import path inherits do-not-contact from any row of the same owner, so one marked row keeps a re-import out.
+- Best effort: the exit does not wait on it, a failure is logged, a list that fails does not stop the others. A policy rejection, a soft bounce or an unclassifiable notice still marks nobody.
+- Known and left: a bounce of an email Emma sent directly (not through a sequence) is still not read from the mailbox (ENG-2981).
