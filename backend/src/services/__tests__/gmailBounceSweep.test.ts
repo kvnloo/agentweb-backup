@@ -1,0 +1,98 @@
+jest.mock('../bounceSuppression', () => ({ suppressBouncedAddress: jest.fn() }));
+import { suppressBouncedAddress } from '../bounceSuppression';
+import { sweepGmailBounces } from '../gmailBounceSweep';
+
+const suppress = suppressBouncedAddress as jest.Mock;
+const LEAD = 'pat@contractor.com';
+const OUR_SUBJECT = "Your website doesn't exist on ChatGPT";
+
+const notice = (over: Record<string, unknown> = {}, status = '5.1.1', diag = '550-5.1.1 The email account that you tried to reach does not exist.') => ({
+  id: 'n1', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: `Delivery Status Notification (Failure)`,
+  headers: { 'in-reply-to': '<out-1@mail.gmail.com>', references: '<out-1@mail.gmail.com>' },
+  bodyText: `Your message wasn't delivered to ${LEAD}.\n\nOriginal Message Details\nSubject: ${OUR_SUBJECT}\n`,
+  deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}`,
+  receivedAt: '2026-12-17T01:00:00Z', ...over,
+}) as any;
+
+const provider = (notices: any[], sent: Record<string, { recipients: string[]; subject: string } | null> = { 'out-1@mail.gmail.com': { recipients: [LEAD], subject: OUR_SUBJECT } }) => ({
+  findDeliveryFailures: jest.fn().mockResolvedValue(notices),
+  getSentRecipients: jest.fn().mockImplementation(async (_u: string, _a: string, id: string) => sent[id] ?? null),
+});
+const run = (p: any, seen = new Set<string>()) => sweepGmailBounces('u1', 'me@gmail.com', p, { after: new Date('2026-12-17T00:00:00Z'), seen });
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  suppress.mockResolvedValue({ flagged: 1, failed: 0 });
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('sweepGmailBounces', () => {
+  it('marks the lead of a provable hard bounce of an email this mailbox sent', async () => {
+    const p = provider([notice()]);
+    const r = await run(p);
+    expect(r).toMatchObject({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
+    expect(p.getSentRecipients).toHaveBeenCalledWith('u1', 'me@gmail.com', 'out-1@mail.gmail.com');
+    expect(suppress).toHaveBeenCalledWith({ userId: 'u1' }, LEAD, expect.stringContaining('n1'));
+  });
+
+  it('a notice that does not refer to a message at all marks nobody and looks nothing up', async () => {
+    const p = provider([notice({ headers: {} })]);
+    expect(await run(p)).toMatchObject({ scanned: 1, ours: 0, flagged: 0, ignored: 1 });
+    expect(p.getSentRecipients).not.toHaveBeenCalled();
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice about an email this mailbox did not send (a forged or unrelated notice) marks nobody', async () => {
+    const p = provider([notice()], {});
+    expect(await run(p)).toMatchObject({ ours: 0, flagged: 0, ignored: 1 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a failed address that is not a recipient of that sent email marks nobody', async () => {
+    const p = provider([notice()], { 'out-1@mail.gmail.com': { recipients: ['someone.else@x.com'], subject: OUR_SUBJECT } });
+    expect(await run(p)).toMatchObject({ ours: 0, flagged: 0 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice with no named failed recipient marks nobody (the text is never searched for an address)', async () => {
+    const p = provider([notice({ deliveryStatusText: 'Action: failed\nStatus: 5.1.1', bodyText: `could not deliver to ${LEAD}` })]);
+    expect(await run(p)).toMatchObject({ flagged: 0, ignored: 1 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a bounce that reads like a dead address only from its words, a policy refusal and a soft failure mark nobody', async () => {
+    for (const n of [
+      notice({}, '5.0.0', '550 user unknown'),
+      notice({}, '5.7.1', '550-5.7.1 Our system has detected that this message is likely unsolicited mail.'),
+      notice({}, '4.2.2', '452 4.2.2 The email account is over quota'),
+    ]) {
+      expect(await run(provider([n]))).toMatchObject({ ours: 1, flagged: 0, ignored: 1 });
+    }
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a content refusal of an email whose own subject says "doesn\'t exist" is not a dead address', async () => {
+    const n = notice({ bodyText: `Your message to ${LEAD} was refused.\nOriginal Message Details\nSubject: ${OUR_SUBJECT}\nReason: 554 5.6.0 Message rejected due to content restrictions` }, '5.6.0', '554 5.6.0 Message rejected due to content restrictions');
+    expect(await run(provider([n]))).toMatchObject({ flagged: 0, ignored: 1 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice already handled is not looked at again, one whose marking failed is', async () => {
+    const seen = new Set<string>();
+    const p = provider([notice()]);
+    await run(p, seen);
+    await run(p, seen);
+    expect(p.getSentRecipients).toHaveBeenCalledTimes(1); // second run skipped it
+    suppress.mockResolvedValue({ flagged: 0, failed: 2 });
+    const p2 = provider([notice({ id: 'n2' })]);
+    const r = await run(p2, seen);
+    expect(r.failed).toBe(1);
+    await run(p2, seen);
+    expect(p2.getSentRecipients).toHaveBeenCalledTimes(2); // retried
+  });
+
+  it('a provider without the two lookups does nothing', async () => {
+    expect(await sweepGmailBounces('u1', 'me@gmail.com', {} as any, { after: new Date() })).toEqual({ scanned: 0, ours: 0, flagged: 0, ignored: 0, failed: 0 });
+  });
+});

@@ -628,6 +628,41 @@ export class GmailService implements IEmailService {
     return out;
   }
 
+  /** Delivery-failure notices this mailbox received since a time (mailer-daemon / postmaster), newest first. Read-only. */
+  async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number }): Promise<ThreadMessage[]> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `(from:mailer-daemon OR from:postmaster) after:${after} -in:sent -in:drafts`, maxResults: Math.max(1, Math.min(query.max ?? 50, 100)), includeSpamTrash: true })
+    );
+    const out: ThreadMessage[] = [];
+    for (const ref of data.messages || []) {
+      if (!ref.id) continue;
+      const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+      out.push(this.toThreadMessage(m));
+    }
+    return out;
+  }
+
+  /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
+  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string } | null> {
+    const id = String(rfc822MessageId ?? '').trim().replace(/^<|>$/g, '');
+    // The id goes into a Gmail search: only a plain Message-ID is searched for, never one that could carry search operators.
+    if (!id || id.length > 300 || !/^[^\s<>()"{}\\:]+$/.test(id)) return null;
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `rfc822msgid:${id} in:sent`, maxResults: 1, includeSpamTrash: true })
+    );
+    const ref = data.messages?.[0];
+    if (!ref?.id) return null;
+    const { data: m } = await this.withQuotaRetry(() =>
+      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject'] })
+    );
+    const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
+    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.matchAll(/[^\s<>,;"']+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase());
+    return { recipients: [...new Set(recipients)], subject: header('subject') };
+  }
+
   /**
    * Send a new email or reply to an existing thread.
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.
