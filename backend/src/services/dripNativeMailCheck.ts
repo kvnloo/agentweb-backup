@@ -38,9 +38,30 @@ export class NativeMailCheckDeferredError extends Error {
 }
 const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read|mail service not enabled|invalid (?:authentication )?credentials|mailbox is either inactive|soft-deleted|hosted on-premise/i;
 
+/** Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox). */
+const accountDownUntil = new Map<string, number>();
+const ACCOUNT_DOWN_MS = 2 * 60 * 1000;
+export const __resetNativeMailOutagesForTests = (): void => accountDownUntil.clear();
+
 /** The provider itself is failing or slow (a Gmail/Graph outage, rate limiting, a timeout): it ends by itself, so an enrollment waits for it and is never given up on. */
-const PROVIDER_OUTAGE = /\b(?:429|5\d\d)\b|backendError|rateLimitExceeded|userRateLimitExceeded|service unavailable|temporarily unavailable|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up/i;
-const unreachable = (message: string) => ACCOUNT_LEVEL_PROBLEM.test(message) || PROVIDER_OUTAGE.test(message);
+const PROVIDER_OUTAGE = /\b(?:429|5\d\d)\b|backendError|rateLimitExceeded|userRateLimitExceeded|rate limit|quota exceeded|throttl|service is currently unavailable|service unavailable|temporarily unavailable|internal error encountered|backend error|try again|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up/i;
+
+/**
+ * What a failed mailbox read says, and whether it is the mailbox or the provider that cannot be reached (so waiting ends it) rather than one read that fails for its own reason.
+ * Read from the error object, not only its text: a Google/Graph error often carries the useful part in `response.status` or `errors[].reason` (and an empty body gives an EMPTY message,
+ * which must still count as a failed read, never as "nothing wrong").
+ */
+function describeFailure(error: unknown): { message: string; unreachable: boolean } {
+  const e = error as any;
+  const message = (typeof e?.message === 'string' && e.message.trim()) || 'unknown error';
+  const status = Number(e?.response?.status ?? e?.status ?? (typeof e?.code === 'number' ? e.code : NaN));
+  const reasons = [...(Array.isArray(e?.errors) ? e.errors : []), ...(Array.isArray(e?.response?.data?.error?.errors) ? e.response.data.error.errors : [])].map((x: any) => String(x?.reason ?? ''));
+  const outage = status === 429 || status >= 500
+    || /QuotaError/.test(String(e?.name ?? '') + String(e?.constructor?.name ?? ''))
+    || reasons.some((r) => /rateLimitExceeded|userRateLimitExceeded|backendError/i.test(r))
+    || PROVIDER_OUTAGE.test(message);
+  return { message, unreachable: ACCOUNT_LEVEL_PROBLEM.test(message) || outage };
+}
 
 /** `text` names the address, not a longer one that merely contains it (`ann@acme.com` is not in `joann@acme.com`). */
 function mentions(text: string, address: string): boolean {
@@ -103,7 +124,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // that is not in the tenant (Microsoft's documented directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27
   // bounces from Keensight's first send were that answer under Gmail's "Message blocked" heading. Treated as a dead address (blocks of the sender are normally
   // 5.7.x policy codes); the other reading, a recipient server refusing us, is not provable from the notice alone.
-  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address\s+rejected:?\s*access\s+denied/i.test(text) ? 'hard' : 'soft';
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address(?:es)?\s+rejected\s*:?\s*access\s+denied/i.test(text) ? 'hard' : 'soft';
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
@@ -308,6 +329,12 @@ export async function checkNativeMailbox(
       const superseded = !!currentRecipient && currentRecipient.includes('@') && addressOf(send.to) !== addressOf(currentRecipient);
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
+        // A mailbox whose provider just failed or timed out is not read again by every other enrollment in this pass: one slow account would hold up every customer's drip.
+        if ((accountDownUntil.get(send.accountId) ?? 0) > Date.now()) {
+          problem = 'the mailbox provider failed a moment ago; not read again yet';
+          accountProblem = true;
+          continue;
+        }
         await bootstrapEmailProviders();
         const provider = getEmailProvider(send.provider);
         if (!provider.getSentThread) throw new Error(`${send.provider} cannot read sent threads`);
@@ -333,14 +360,16 @@ export async function checkNativeMailbox(
           console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${verdict.bounce} bounce, address not treated as dead`);
         }
       } catch (error) {
-        problem = error instanceof Error ? error.message : 'unknown error'; // a later thread may still hold a definite answer
-        if (unreachable(problem)) accountProblem = true;
+        const failure = describeFailure(error);
+        problem = failure.message; // a later thread may still hold a definite answer
+        if (failure.unreachable) { accountProblem = true; if (send.accountId) accountDownUntil.set(send.accountId, Date.now() + ACCOUNT_DOWN_MS); }
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
   } catch (error) {
-    problem = error instanceof Error ? error.message : 'unknown error';
-    if (unreachable(problem)) accountProblem = true;
+    const failure = describeFailure(error);
+    problem = failure.message;
+    if (failure.unreachable) accountProblem = true;
   }
 
   if (hardBounce) return 'bounced';
