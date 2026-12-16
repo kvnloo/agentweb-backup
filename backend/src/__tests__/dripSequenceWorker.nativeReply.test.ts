@@ -37,7 +37,7 @@ jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: jest.f
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/linkedInOutreachService', () => ({ linkedInOutreachService: {} }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
@@ -275,6 +275,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
 
   it('a hard bounce also marks every lead of that address do-not-contact (so a re-import or a new enrollment cannot send to it again)', async () => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
     (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }, { listId: 'list-2' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => ({ leadId: listId === 'list-1' ? 'lead-1' : 'lead-9', email: LEAD }));
     (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
@@ -282,20 +283,62 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     await sendStep1ThenRunStep2();
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
     expect(crmDb.getLeadListsByUserId).toHaveBeenCalledWith('user-1');
-    expect(crmDb.updateLead).toHaveBeenCalledTimes(2);
-    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'system' }));
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2); // the enrolled row once, the other list once
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'system', contactStatusNote: expect.stringContaining(LEAD) }));
     expect(crmDb.updateLead).toHaveBeenCalledWith('list-2', 'lead-9', expect.objectContaining({ contactStatus: 'do-not-contact' }));
   });
 
-  it('the bounce still ends the enrollment when marking the lead fails', async () => {
+  it('a bounce on a teammate\'s shared list marks the enrolled row and the lists of the list\'s owner, not only the sequence owner\'s', async () => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
+    enrollment.listId = 'list-t';
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-t', userId: 'user-2' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockImplementation(async (owner: string) => (owner === 'user-1' ? [{ listId: 'list-1' }] : [{ listId: 'list-t' }, { listId: 'list-3' }]));
+    (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => (listId === 'list-1' ? null : { leadId: listId === 'list-t' ? 'lead-1' : 'lead-3', email: LEAD }));
+    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.getLeadListsByUserId).toHaveBeenCalledWith('user-2');
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-t', 'lead-1', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-3', 'lead-3', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2);
+  });
+
+  it('the bounce still ends the enrollment when marking the lead fails every time, after three attempts', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
     (crmDb.getLeadListsByUserId as jest.Mock).mockRejectedValue(new Error('dynamo down'));
     threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
     await sendStep1ThenRunStep2();
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.getLeadListsByUserId).toHaveBeenCalledTimes(3);
   });
 
-  it('a reply or a policy rejection marks nobody do-not-contact', async () => {
+  it('a throttled write is retried and the address ends up marked', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([]);
+    (crmDb.updateLead as jest.Mock).mockRejectedValueOnce(new Error('throttled')).mockResolvedValue(undefined);
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2); // first attempt failed, second marked the enrolled row
+  });
+
+  it('a lead\'s reply and a policy rejection mark nobody do-not-contact, even when a matching lead exists', async () => {
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    // a real reply: the enrollment exits as engagement, nobody is marked
+    threadWith(inbound({}, 'Yes, call me Friday.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+    // a policy rejection: nothing exits, nobody is marked
+    jest.clearAllMocks();
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, exitReason: undefined };
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
     threadWith(bounce('5.7.1', '550-5.7.1 Our system has detected that this message is likely unsolicited mail.'));
     await sendStep1ThenRunStep2();
     expect(crmDb.updateLead).not.toHaveBeenCalled();

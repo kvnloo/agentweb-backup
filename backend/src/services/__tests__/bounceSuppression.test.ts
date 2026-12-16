@@ -1,8 +1,9 @@
-jest.mock('../db', () => ({ crmDb: { getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() } }));
+jest.mock('../db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() } }));
 import { crmDb } from '../db';
 import { suppressBouncedAddress } from '../bounceSuppression';
 
 const db = crmDb as jest.Mocked<typeof crmDb>;
+const m = (f: unknown) => f as jest.Mock;
 
 beforeEach(() => {
   jest.resetAllMocks();
@@ -12,24 +13,52 @@ afterEach(() => jest.restoreAllMocks());
 
 describe('suppressBouncedAddress', () => {
   it('marks the lead in every list of the owner, skipping one that is already do-not-contact', async () => {
-    (db.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'a' }, { listId: 'b' }, { listId: 'c' }]);
-    (db.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => (listId === 'c' ? null : listId === 'b' ? { leadId: 'lb', contactStatus: 'do-not-contact' } : { leadId: 'la' }));
-    const r = await suppressBouncedAddress('u1', ' Pat@Example.com ', 'why');
+    m(db.getLeadListsByUserId).mockResolvedValue([{ listId: 'a' }, { listId: 'b' }, { listId: 'c' }]);
+    m(db.getLeadByEmail).mockImplementation(async (listId: string) => (listId === 'c' ? null : listId === 'b' ? { leadId: 'lb', contactStatus: 'do-not-contact' } : { leadId: 'la' }));
+    const r = await suppressBouncedAddress({ userId: 'u1' }, ' Pat@Example.com ', 'why');
     expect(r).toEqual({ flagged: 1, failed: 0 });
     expect(db.getLeadByEmail).toHaveBeenCalledWith('a', 'pat@example.com');
     expect(db.updateLead).toHaveBeenCalledTimes(1);
     expect(db.updateLead).toHaveBeenCalledWith('a', 'la', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusNote: 'why', unsubscribedFromGroupEmail: true }));
   });
 
-  it('keeps going when one list fails and reports it', async () => {
-    (db.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'a' }, { listId: 'b' }]);
-    (db.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => ({ leadId: `l${listId}` }));
-    (db.updateLead as jest.Mock).mockRejectedValueOnce(new Error('throttled')).mockResolvedValue(undefined);
-    expect(await suppressBouncedAddress('u1', 'pat@example.com', 'n')).toEqual({ flagged: 1, failed: 1 });
+  it('marks the enrolled row first (only when it carries the address) and does not mark it twice', async () => {
+    m(db.getLeadById).mockResolvedValue({ leadId: 'l1', email: 'Pat@Example.com' });
+    m(db.getLeadListById).mockResolvedValue({ listId: 'a', userId: 'u1' });
+    m(db.getLeadListsByUserId).mockResolvedValue([{ listId: 'a' }]);
+    m(db.getLeadByEmail).mockResolvedValue({ leadId: 'l1', email: 'pat@example.com' });
+    const r = await suppressBouncedAddress({ userId: 'u1', listId: 'a', leadId: 'l1' }, 'pat@example.com', 'n');
+    expect(r).toEqual({ flagged: 1, failed: 0 });
+    expect(db.updateLead).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not mark an enrolled row whose address is not the bounced one', async () => {
+    m(db.getLeadById).mockResolvedValue({ leadId: 'l1', email: 'other@example.com' });
+    m(db.getLeadListById).mockResolvedValue({ listId: 'a', userId: 'u1' });
+    m(db.getLeadListsByUserId).mockResolvedValue([]);
+    expect(await suppressBouncedAddress({ userId: 'u1', listId: 'a', leadId: 'l1' }, 'pat@example.com', 'n')).toEqual({ flagged: 0, failed: 0 });
+    expect(db.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('also sweeps the lists of the owner of the enrolled list (a teammate\'s shared list), each list once', async () => {
+    m(db.getLeadListById).mockResolvedValue({ listId: 'shared', userId: 'u2' });
+    m(db.getLeadListsByUserId).mockImplementation(async (owner: string) => (owner === 'u1' ? [{ listId: 'a' }] : [{ listId: 'shared' }, { listId: 'a' }]));
+    m(db.getLeadByEmail).mockImplementation(async (listId: string) => ({ leadId: `l-${listId}` }));
+    const r = await suppressBouncedAddress({ userId: 'u1', listId: 'shared', leadId: 'x' }, 'pat@example.com', 'n');
+    expect(r.flagged).toBe(2);
+    expect(db.getLeadListsByUserId).toHaveBeenCalledWith('u2');
+    expect(db.getLeadByEmail).toHaveBeenCalledTimes(2); // 'a' once even though both owners list it
+  });
+
+  it('keeps going when one step fails and reports it', async () => {
+    m(db.getLeadListsByUserId).mockResolvedValue([{ listId: 'a' }, { listId: 'b' }]);
+    m(db.getLeadByEmail).mockImplementation(async (listId: string) => ({ leadId: `l${listId}` }));
+    m(db.updateLead).mockRejectedValueOnce(new Error('throttled')).mockResolvedValue(undefined);
+    expect(await suppressBouncedAddress({ userId: 'u1' }, 'pat@example.com', 'n')).toEqual({ flagged: 1, failed: 1 });
   });
 
   it.each([['', 'u1'], ['https://www.linkedin.com/in/pat', 'u1'], ['pat@example.com', '']])('ignores %j for owner %j (nothing to look up)', async (address, owner) => {
-    expect(await suppressBouncedAddress(owner, address, 'n')).toEqual({ flagged: 0, failed: 0 });
+    expect(await suppressBouncedAddress({ userId: owner }, address, 'n')).toEqual({ flagged: 0, failed: 0 });
     expect(db.getLeadListsByUserId).not.toHaveBeenCalled();
   });
 });

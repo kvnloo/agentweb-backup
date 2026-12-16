@@ -775,12 +775,17 @@ async function checkExitConditions(
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
     if (native === 'bounced') {
       // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
-      // Best effort: the exit above does not depend on it, and a failure is logged and retried by nothing else, so say so loudly.
-      try {
-        const { flagged, failed } = await suppressBouncedAddress(enrollment.userId, reachedAt, `Delivery failure on a sequence email sent from a connected mailbox (sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`);
-        console.log(`[dripWorker] bounce of ${enrollment.enrollmentId}: ${flagged} lead(s) marked do-not-contact${failed ? `, ${failed} list(s) failed` : ''}`);
-      } catch (err) {
-        console.error(`[dripWorker] bounce of ${enrollment.enrollmentId}: could not mark the lead do-not-contact:`, (err as Error).message);
+      // Awaited before the exit and retried a few times (a throttled write must not silently leave the address contactable); a failure never blocks the exit itself.
+      const note = `Delivery failure on a sequence email sent from a connected mailbox (address ${String(reachedAt).trim().toLowerCase()}, sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { flagged, failed } = await suppressBouncedAddress({ userId: enrollment.userId, listId: enrollment.listId, leadId: enrollment.leadId }, reachedAt, note);
+          console.log(`[dripWorker] bounce of ${enrollment.enrollmentId}: ${flagged} lead(s) marked do-not-contact${failed ? `, ${failed} step(s) failed (attempt ${attempt})` : ''}`);
+          if (failed === 0) break;
+        } catch (err) {
+          console.error(`[dripWorker] bounce of ${enrollment.enrollmentId}: could not mark the lead do-not-contact (attempt ${attempt}):`, (err as Error).message);
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
       }
     }
     return native;
