@@ -36,6 +36,8 @@ export interface SendAsSenderParams {
    * Gmail. Dropped for Outlook: Graph's internetMessageHeaders only accepts `x-` headers.
    */
   headers?: Record<string, string>;
+  /** ENG-3401: see SendEmailParams.correlationId. Ignored by Resend and Gmail, which return real ids. */
+  correlationId?: string;
 }
 
 export interface SendAsSenderResult {
@@ -172,6 +174,7 @@ export async function sendAsSender(
         replyToMessageId: params.replyToMessageId,
         headers: params.headers,
         signal: controller.signal,
+        ...(params.correlationId ? { correlationId: params.correlationId } : {}),
       }),
       timeout,
     ]);

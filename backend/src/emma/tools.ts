@@ -4386,13 +4386,17 @@ emmaToolRegistry.register({
         lead_id: {
           type: 'string',
           description: 'The ID of the lead to send the email to'
+        },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'Set true ONLY after the user has said, in their own message, that they want to send to a lead whose email address is not verified (or from a young sending domain with no warm-up). A first call that needs this answers with the numbers to show the user. Never set it on your own, and never set it for a whole batch on the strength of one yes: each answer covers what the user was shown.'
         }
       },
       required: ['list_id', 'lead_id']
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId);
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true });
   }
 });
 
@@ -4431,6 +4435,10 @@ emmaToolRegistry.register({
           type: 'string',
           description: 'Alias for text — the plain-text email body. Use this if you are not providing html.'
         },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'Set true ONLY after the user has said, in their own message, that they want to send to a recipient that is not email-verified (or from a young sending domain with no warm-up) after you told them the exact numbers. Never set it on your own.'
+        },
         sender_id: {
           type: 'string',
           description: 'Optional sender to send from. Accepts the sender\'s email address, its from-name, the keyword "gmail" or "outlook" (to use the corresponding connected-mailbox sender), or the internal id. Omit to use the user\'s default configured sender. If the value does not match any configured sender, the tool returns the list of available senders (each marked [gmail], [outlook] or [resend]) — relay those options to the user rather than claiming no sender exists.'
@@ -4449,6 +4457,7 @@ emmaToolRegistry.register({
       text: args.text,
       body: args.body,
       senderId: args.sender_id,
+      acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
     });
   }
 });
@@ -6733,7 +6742,7 @@ emmaToolRegistry.register({
       '  \u2022 search \u2014 find emails by query. Gmail syntax: "from:alice@example.com subject:invoice newer_than:7d is:unread has:attachment"\n' +
       '  \u2022 list   \u2014 list recent emails from a folder (INBOX, SENT, TRASH, SPAM, or custom label)\n' +
       '  \u2022 get    \u2014 read full body of one or more emails using message_ids from search/list results\n' +
-      '  \u2022 send   \u2014 send a new email or reply to an existing thread',
+      '  \u2022 send   \u2014 send a new email or reply to an existing thread. A successful send means the provider ACCEPTED the message, not that it was delivered: bounces arrive later, so never call it delivered. Recipients that are CRM leads without email verification need the user\'s yes first (see acknowledge_unverified).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -6785,6 +6794,10 @@ emmaToolRegistry.register({
           type: ['string', 'array'],
           items: { type: 'string' },
           description: 'send action \u2014 BCC recipient(s)'
+        },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'send action only \u2014 set true ONLY after the user has said, in their own message, that they want to send to recipients that are not email-verified (or from a young sending domain with no warm-up) after you told them the exact numbers. Never set it on your own.'
         },
         reply_to_message_id: {
           type: 'string',
@@ -6846,15 +6859,34 @@ emmaToolRegistry.register({
           if (!args.subject) return { error: 'send action requires a "subject" parameter.' };
           if (!args.body) return { error: 'send action requires a "body" parameter.' };
           // ENG-673: an address-only send must not reach a contact marked do-not-contact (this path skips sendAsSender).
-          const { blockedRecipients, blockedMessage, unverifiedContactError } = await import('../services/contactGuard');
+          const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../services/contactGuard');
           let blocked: string[];
           try {
             blocked = await blockedRecipients([userId, ownerUserId], args.to, args.cc, args.bcc);
           } catch (e) {
             console.error('[Emma] do-not-contact check failed, not sending:', e);
-            return { error: unverifiedContactError };
+            return { error: contactCheckFailureMessage(e) };
           }
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
+          // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
+          // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
+          {
+            const { outreachGateRefusal } = await import('../services/outreachReadiness');
+            let sender: any;
+            try {
+              const { loadSenderConfig } = await import('../services/crmSenderService');
+              const senders = (await loadSenderConfig(ownerUserId).catch(() => null))?.senders ?? [];
+              sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(args.account_id ?? '').toLowerCase());
+            } catch { /* no sender config: the age of the sending domain is then not checked */ }
+            const refusal = await outreachGateRefusal({
+              userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
+              senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
+              warmupStartedAt: sender?.warmupStartedAt,
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId });
+            if (refusal) {
+              return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
+            }
+          }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,
             subject: args.subject,

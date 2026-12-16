@@ -652,6 +652,22 @@ describe('GmailService', () => {
       expect(decoded).toContain('Subject: Hello World');
     });
 
+    it('ENG-3401: a line break in the subject cannot add a header (a Bcc nobody checked)', async () => {
+      mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
+      mockMessagesSend.mockResolvedValueOnce({ data: { id: 'sent-crlf', threadId: 'thread-crlf' } });
+      await service.sendEmail('user-123', ACCOUNT_ID, { to: 'alice@example.com', subject: 'Hi\r\nBcc: dead@lead.com', body: 'x' });
+      const decoded = Buffer.from(mockMessagesSend.mock.calls[0][0].requestBody.raw, 'base64').toString('utf-8');
+      expect(decoded.split(/\r?\n/).some((l) => /^Bcc:/i.test(l))).toBe(false);
+      expect(decoded).toContain('Subject: Hi Bcc: dead@lead.com');
+    });
+
+    it.each([['to', 'a@x.com\r\nBcc: b@x.com'], ['cc', 'c@x.com\nBcc: b@x.com'], ['bcc', 'b@x.com\r\nTo: z@x.com']])('ENG-3401: a line break in %s is refused, nothing is sent', async (field, value) => {
+      mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
+      mockMessagesSend.mockClear();
+      await expect(service.sendEmail('user-123', ACCOUNT_ID, { to: 'alice@example.com', subject: 's', body: 'x', [field]: value } as any)).rejects.toThrow('line break');
+      expect(mockMessagesSend).not.toHaveBeenCalled();
+    });
+
     it('throws GmailQuotaError on 429 from messages.send (after retry)', async () => {
       mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
       const quotaErr = Object.assign(new Error('Quota exceeded'), { response: { status: 429 } });
@@ -664,3 +680,29 @@ describe('GmailService', () => {
     });
   });
 });
+
+describe('htmlReplyToText (ENG-3401): the reply\'s own words, not its CSS or its quoted history', () => {
+  const { htmlReplyToText } = require('../services/gmailService');
+
+  it('drops a long <head>/<style> block before the cut, so the words survive', () => {
+    const css = '<style>' + 'p { margin: 0 }\n'.repeat(2000) + '</style>';
+    const text = htmlReplyToText(`<html><head>${css}</head><body><p>I am out of the office until 5 January</p></body></html>`);
+    expect(text).toContain('out of the office until 5 January');
+    expect(text).not.toContain('margin');
+  });
+
+  it('keeps <header> and <style-like> tags that only start with the same letters', () => {
+    expect(htmlReplyToText('<header><p>Hello from the header</p></header><p>body</p>')).toContain('Hello from the header');
+  });
+
+  it('leaves an unclosed <style> alone rather than dropping the rest of the message', () => {
+    expect(htmlReplyToText('<style>p{}<p>Real words after an unclosed style</p>')).toContain('Real words');
+  });
+
+  it('is linear on a hostile run of opening tags', () => {
+    const started = Date.now();
+    htmlReplyToText('<head'.repeat(100_000) + '<style'.repeat(100_000));
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+});
+
