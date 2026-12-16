@@ -93,7 +93,6 @@ export function describeFinding(r: { found?: boolean; provider?: string; confide
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function resolveSingle(input: SingleInput, userId: string): Promise<{ input: SingleInput } & ResolvedProfile> {
-  const svc = getEnrichSoService();
 
   // Materialise inputs from leadId if provided (lookup wins over name+company).
   if (input.leadId && input.listId) {
@@ -125,6 +124,9 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     if (!EMAIL_REGEX.test(email) || email.length > 254) {
       return { input, found: false };
     }
+    // Only the profile lookup by address needs enrich.so's own service; finding an address goes through the waterfall, which falls through the tiers that cannot run.
+    // (It used to be taken before any of that: on a server where enrich.so did not start every lookup failed, and Emma read the failure as "no email exists".)
+    const svc = getEnrichSoService();
     const r = await svc.reverseLookup(email, { userId });
     return {
       input,
