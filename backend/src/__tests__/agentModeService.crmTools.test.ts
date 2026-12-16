@@ -37,9 +37,13 @@ jest.mock('../services/db', () => ({
 }));
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
+const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
+  recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
+  unverifiedContactError: 'Not sent: could not check do-not-contact',
 }));
 
 jest.mock('../services/resendService', () => ({
@@ -2572,6 +2576,48 @@ describe('AgentModeService - CRM Tools', () => {
         subject: 'Hello',
         html: '<p>Hi there</p>',
         text: undefined,
+      });
+    });
+
+    describe('outreach gate (ENG-3401)', () => {
+      const send = (extra: Record<string, unknown> = {}) => service.sendEmailFromConfiguredSender(userId, { to: 'lead@practice.com', subject: 'Hello', html: '<p>Hi</p>', ...extra } as any);
+      beforeEach(() => {
+        jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue(resendSenders);
+        mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
+        mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('refuses an address validation found undeliverable, even when the user said yes', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+        const result: any = await send({ acknowledgeUnverified: true });
+        expect(result).toMatchObject({ success: false, reason: 'undeliverable', code: 409 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('asks for the user\'s yes before sending to an unverified lead, with the numbers', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+        const result: any = await send();
+        expect(result).toMatchObject({ success: false, reason: 'needs_confirmation', code: 428, requires_confirmation: true, unvalidated: 1 });
+        expect(result.error).toContain('1 of 1 recipient(s) have no email verification');
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends once the user has said yes', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        expect(((await send({ acknowledgeUnverified: true })) as any).success).toBe(true);
+      });
+
+      it('does not send when the validation lookup fails', async () => {
+        mockRecipientTrust.mockRejectedValue(new Error('lookup down'));
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        const result: any = await send();
+        expect(result).toMatchObject({ success: false, reason: 'email_validation_unverified', code: 503 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends at once to an address that is not a lead', async () => {
+        expect(((await send()) as any).success).toBe(true);
       });
     });
 

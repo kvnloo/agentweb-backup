@@ -1,0 +1,147 @@
+/**
+ * ENG-3401 — the outreach gate in the drip worker: an address email validation found undeliverable is never emailed; an enrollment made after the
+ * gate began is HELD while its lead's address has no validation result, unless the sequence says allowUnvalidated; older enrollments are unchanged.
+ */
+
+import { processDueEnrollments } from '../services/dripSequenceWorker';
+
+jest.mock('../services/dripSequenceDb', () => ({
+  dripSequenceDb: {
+    getAllDueEnrollments: jest.fn(),
+    getSequence: jest.fn(),
+    exitEnrollment: jest.fn(),
+    completeEnrollment: jest.fn(),
+    advanceEnrollment: jest.fn(),
+    snoozeEnrollment: jest.fn(),
+    setEnrollmentLinkedInProviderId: jest.fn(),
+    claimEnrollment: jest.fn(),
+    releaseEnrollmentClaim: jest.fn(),
+  },
+}));
+
+const mockSendAsSender = jest.fn();
+jest.mock('../services/sendAsSender', () => {
+  const actual = jest.requireActual('../services/senderUsageTracker');
+  return {
+    sendAsSender: (...args: any[]) => mockSendAsSender(...args),
+    SenderDailyLimitExceededError: actual.SenderDailyLimitExceededError,
+  };
+});
+
+jest.mock('../services/linkedInOutreachService', () => ({
+  linkedInOutreachService: {
+    resolveAccountId: jest.fn(),
+    resolveProviderId: jest.fn(),
+    sendMessage: jest.fn(),
+    getMessagesWithContact: jest.fn(),
+  },
+}));
+
+jest.mock('../services/db', () => ({
+  crmDb: { getLeadById: jest.fn() },
+  userDb: { getUserById: jest.fn() },
+}));
+
+jest.mock('../services/emailEventsDb', () => ({
+  emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() },
+}));
+
+jest.mock('../services/settingsService', () => ({
+  settingsService: { getSetting: jest.fn() },
+}));
+
+
+import { dripSequenceDb } from '../services/dripSequenceDb';
+import { crmDb, userDb } from '../services/db';
+import { emailEventsDb } from '../services/emailEventsDb';
+import { settingsService } from '../services/settingsService';
+
+const db = dripSequenceDb as jest.Mocked<typeof dripSequenceDb>;
+const mockCrmDb = crmDb as jest.Mocked<typeof crmDb>;
+const mockUserDb = userDb as jest.Mocked<typeof userDb>;
+
+const AFTER_GATE = '2026-12-20T00:00:00Z'; // the gate began 2026-12-17: an enrollment made after it is under it
+const enrollment = (over: Record<string, unknown> = {}) => ({
+  enrollmentId: 'e1', sequenceId: 'seq-1', leadId: 'lead-1', listId: 'list-1', leadEmail: 'lead@acme.io', userId: 'user-1',
+  currentStep: 0, status: 'active', enrolledAt: AFTER_GATE, nextSendAt: '2026-01-02T00:00:00Z', ...over,
+});
+const sequence = (over: Record<string, unknown> = {}) => ({
+  sequenceId: 'seq-1', userId: 'user-1', name: 'S', status: 'active', campaignType: 'custom', enrollmentTrigger: { type: 'manual' }, exitConditions: { onUnsubscribe: true },
+  steps: [{ stepId: 's1', stepNumber: 1, name: 'One', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }], ...over,
+});
+const lead = (status?: string) => ({ leadId: 'lead-1', email: 'lead@acme.io', firstName: 'Pat', ...(status ? { customFields: { email_validation: { status } } } : {}) });
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
+  db.claimEnrollment.mockResolvedValue(true);
+  db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
+  db.snoozeEnrollment.mockResolvedValue(undefined as any);
+  db.exitEnrollment.mockResolvedValue(undefined as any);
+  db.completeEnrollment.mockResolvedValue(undefined as any);
+  db.getAllDueEnrollments.mockResolvedValue([enrollment() as any]);
+  db.getSequence.mockResolvedValue(sequence() as any);
+  mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+  (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({ senders: [{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], defaultSenderId: 's1' }) });
+  mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
+  jest.spyOn(console, 'log').mockImplementation(() => undefined);
+  jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+afterEach(() => jest.restoreAllMocks());
+
+const run = async (l: unknown) => { mockCrmDb.getLeadById.mockResolvedValue(l as any); return processDueEnrollments(); };
+
+describe('drip worker — outreach gate (ENG-3401)', () => {
+  it('sends to a lead whose address validation found deliverable', async () => {
+    const stats = await run(lead('deliverable'));
+    expect(stats.sent).toBe(1);
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+  });
+
+  it('HOLDS a new enrollment whose lead has no validation result: nothing sent, snoozed, not advanced', async () => {
+    const stats = await run(lead());
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String));
+    expect(db.advanceEnrollment).not.toHaveBeenCalled();
+    expect(db.completeEnrollment).not.toHaveBeenCalled();
+    expect(stats.sent).toBe(0);
+    expect(stats.errors).toBe(0);
+  });
+
+  it.each(['risky', 'unknown'])('also holds a lead marked %s', async (status) => {
+    await run(lead(status));
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+  });
+
+  it('sends to an unvalidated lead when the owner opted the sequence in (allowUnvalidated)', async () => {
+    db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true }) as any);
+    const stats = await run(lead());
+    expect(stats.sent).toBe(1);
+  });
+
+  it('leaves an enrollment made before the gate exactly as it was (a running sequence keeps running)', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-01T00:00:00Z' }) as any]);
+    const stats = await run(lead());
+    expect(stats.sent).toBe(1);
+    expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+  });
+
+  it('never emails an address validation found undeliverable, even for an old enrollment or an opted-in sequence: the step is skipped', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-01T00:00:00Z' }) as any]);
+    db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true }) as any);
+    const stats = await run(lead('undeliverable'));
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(stats.skipped).toBe(1);
+    expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+  });
+
+  it('ends a hold that nothing cleared in 14 days, sending nothing', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-20T00:00:00Z' }) as any]);
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-10T00:00:00Z')); // 21 days later
+    const stats = await run(lead());
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+    expect(stats.exited).toBe(1);
+  });
+});

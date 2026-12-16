@@ -33,6 +33,7 @@ jest.mock('../services/settingsService', () => ({
 
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: jest.fn(async () => []),
+  recipientTrust: jest.fn(async () => []),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')}`,
 }));
 
