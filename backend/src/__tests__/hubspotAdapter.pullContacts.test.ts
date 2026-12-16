@@ -190,7 +190,7 @@ describe('HubspotAdapter.pullContacts — email-less contacts resolved by stored
   });
 });
 
-describe('HubspotAdapter.pullContacts — property names match what push writes', () => {
+describe('HubspotAdapter.pullContacts — only internal names are pulled', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (crmDb.batchCreateLeads as jest.Mock).mockResolvedValue({ successCount: 1, newCount: 1, mergedCount: 0, errorCount: 0, errors: [] });
@@ -199,18 +199,23 @@ describe('HubspotAdapter.pullContacts — property names match what push writes'
     (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
   });
 
-  it('asks HubSpot for, and reads, the internal name of a custom mapping given by its label', async () => {
+  it('a mapping given by a LABEL is not pulled (push may resolve it to a property; reading the reshaped name could read an unrelated one), an internal name still is', async () => {
     mockListContactsPage.mockResolvedValueOnce({
-      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'COO' } }],
+      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'WRONG', outreach_campaign: 'AgentWeb Email December' } }],
       nextCursor: undefined,
     });
     await new HubspotAdapter().pullContacts(auth, 'list-1', makeConfig({
-      customFieldMapping: [{ agentwebField: 'jobRole', crmProperty: 'Job Title', direction: 'both', enabled: true }],
+      customFieldMapping: [
+        { agentwebField: 'jobRole', crmProperty: 'Job Title', direction: 'both', enabled: true },
+        { agentwebField: 'campaign', crmProperty: 'outreach_campaign', direction: 'both', enabled: true },
+      ],
     }));
 
-    expect(JSON.stringify(mockListContactsPage.mock.calls[0])).toContain('job_title');
-    expect(JSON.stringify(mockListContactsPage.mock.calls[0])).not.toContain('Job Title');
+    const asked = JSON.stringify(mockListContactsPage.mock.calls[0]);
+    expect(asked).toContain('outreach_campaign');
+    expect(asked).not.toContain('job_title');
+    expect(asked).not.toContain('Job Title');
     const leads: any[] = (crmDb.batchCreateLeads as jest.Mock).mock.calls[0][1];
-    expect(leads[0].customFields).toEqual({ jobRole: 'COO' });
+    expect(leads[0].customFields).toEqual({ campaign: 'AgentWeb Email December' });
   });
 });
