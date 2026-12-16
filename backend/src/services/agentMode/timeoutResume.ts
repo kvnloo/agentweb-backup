@@ -663,7 +663,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
   const next = progress.remaining[0];
   lines.push(
     '',
-    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it; give only the closing reply the request asked for. This never applies to creating, editing or sending: those count as done only when listed under Already completed above. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
+    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it, and carry on with the other remaining items in order; give the closing reply the request asked for only after the last one. This never applies to creating, editing or sending: those are done only if listed above under Already completed or Every write already done, and for a partly done item you finish only its missing part. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
   );
   return lines.join('\n');
 }
