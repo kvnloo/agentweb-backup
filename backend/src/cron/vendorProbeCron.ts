@@ -40,24 +40,24 @@ let memFirstErrorAt: number | undefined;
 let memLastErrorAt: number | undefined;
 export function __resetVendorProbeForTests(): void { memFirstErrorAt = undefined; memLastErrorAt = undefined; }
 
+const STREAK_ROW = /^(\d+)\|(\d+)$/;
+
 async function firstErrorAt(now: number): Promise<number> {
   const store = getVendorStateStore();
   if (store) {
     try {
       const fresh = `${now}|${now}`;
-      if (await store.create(FIRST_ERROR_NAME, fresh, FIRST_ERROR_TTL_SECONDS)) return now;
-      const raw = await store.read(FIRST_ERROR_NAME);
-      const m = raw === null ? null : /^(\d+)\|(\d+)$/.exec(raw);
-      if (m && now - Number(m[2]) <= STREAK_GAP_MS) {
-        const first = Math.min(Number(m[1]), now);
-        await store.swap(FIRST_ERROR_NAME, `${first}|${now}`, raw as string, FIRST_ERROR_TTL_SECONDS).catch(() => false);
-        return first;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const raw = await store.read(FIRST_ERROR_NAME);
+        if (raw === null) { if (await store.create(FIRST_ERROR_NAME, fresh, FIRST_ERROR_TTL_SECONDS)) return now; continue; } // another instance created or removed it meanwhile: look again
+        const m = STREAK_ROW.exec(raw);
+        if (m && now - Number(m[2]) <= STREAK_GAP_MS) { // this streak goes on: the start stays, the last failure moves
+          const first = Math.min(Number(m[1]), now);
+          if (await store.swap(FIRST_ERROR_NAME, `${first}|${now}`, raw, FIRST_ERROR_TTL_SECONDS)) return first;
+          continue; // changed under us (an answer removed it, or another instance wrote): read again rather than trust the old start
+        }
+        if (await store.swap(FIRST_ERROR_NAME, fresh, raw, FIRST_ERROR_TTL_SECONDS)) return now; // old or unreadable: a new streak starts now
       }
-      // Old or unreadable: a new streak starts now (if another process got there first, its start is the one that stands).
-      if (raw === null ? await store.create(FIRST_ERROR_NAME, fresh, FIRST_ERROR_TTL_SECONDS) : await store.swap(FIRST_ERROR_NAME, fresh, raw, FIRST_ERROR_TTL_SECONDS)) return now;
-      const after = await store.read(FIRST_ERROR_NAME);
-      const m2 = after === null ? null : /^(\d+)\|(\d+)$/.exec(after);
-      return m2 ? Math.min(Number(m2[1]), now) : now;
     } catch { /* the shared store is down: fall back to this process's own record */ }
   }
   if (memFirstErrorAt === undefined || memLastErrorAt === undefined || now - memLastErrorAt > STREAK_GAP_MS) memFirstErrorAt = now;

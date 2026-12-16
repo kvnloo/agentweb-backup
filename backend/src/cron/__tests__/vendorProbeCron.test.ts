@@ -110,6 +110,42 @@ describe('vendor probe', () => {
     expect(rows.get(NAME)).toBe(`${T0}|${T0}`);
   });
 
+  it('the 13-hour edge: a streak whose last failure is 12h50 old goes on, one at 13h10 is a new streak', async () => {
+    const a = memStore();
+    a.rows.set(NAME, `${T0 - 50 * HOUR}|${T0 - 12.8 * HOUR}`);
+    __setVendorStateStoreForTests(a.store);
+    await runVendorProbe(at(T0));
+    expect(getVendorHealth()).toEqual([expect.objectContaining({ kind: 'unavailable' })]); // 50 hours of failing probes
+    expect(a.rows.get(NAME)).toBe(`${T0 - 50 * HOUR}|${T0}`);
+    __resetVendorCreditMonitorForTests(); __setVendorPagerForTests(async () => true);
+    const b = memStore();
+    b.rows.set(NAME, `${T0 - 50 * HOUR}|${T0 - 13.2 * HOUR}`);
+    __setVendorStateStoreForTests(b.store);
+    await runVendorProbe(at(T0));
+    expect(getVendorHealth()).toEqual([]);
+    expect(b.rows.get(NAME)).toBe(`${T0}|${T0}`);
+  });
+
+  it('an answer that removes the row between our read and our write does not leave us on the old start', async () => {
+    const { rows, store } = memStore();
+    rows.set(NAME, `${T0 - 20 * HOUR}|${T0 - 1 * HOUR}`);
+    let first = true;
+    const racing: VendorStateStore = { ...store, async swap(n, next, expected, t) { if (first) { first = false; rows.delete(n); return false; } return store.swap(n, next, expected, t); } };
+    __setVendorStateStoreForTests(racing);
+    await runVendorProbe(at(T0));
+    expect(getVendorHealth()).toEqual([]); // the vendor had just answered: this is a new streak, not 21 hours
+    expect(rows.get(NAME)).toBe(`${T0}|${T0}`);
+  });
+
+  it('its own memory forgets a streak after a gap of more than 13 hours too', async () => {
+    const down: VendorStateStore = { create: async () => { throw new Error('down'); }, read: async () => { throw new Error('down'); }, swap: async () => { throw new Error('down'); }, remove: async () => { throw new Error('down'); } };
+    __setVendorStateStoreForTests(down);
+    await runVendorProbe(at(T0));
+    await runVendorProbe(at(T0 + 14 * HOUR)); // a gap: the memory of the first failure is stale (the process was idle or the cron paused)
+    await runVendorProbe(at(T0 + 18 * HOUR));
+    expect(getVendorHealth()).toEqual([]);
+  });
+
   it('falls back to its own memory when the shared store is down', async () => {
     const down: VendorStateStore = { create: async () => { throw new Error('down'); }, read: async () => { throw new Error('down'); }, swap: async () => { throw new Error('down'); }, remove: async () => { throw new Error('down'); } };
     __setVendorStateStoreForTests(down);
