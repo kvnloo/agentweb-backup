@@ -4,6 +4,8 @@
  * All routes require authentication.  Users can only access their own sequences.
  */
 
+import { emailTrust } from '../services/emailTrust';
+import { outreachGateStarted } from '../services/outreachGateConfig';
 import express, { Request, Response } from 'express';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import {
@@ -122,6 +124,21 @@ async function getAllLeadsByStatus(
   return items;
 }
 
+/**
+ * ENG-3401: enrolling is not sending. From the gate date on, email steps to a lead whose address has no passing validation are HELD by the drip worker (nothing is sent) unless
+ * the sequence allows unvalidated leads, so the answer to an enrol says how many of the NEWLY enrolled leads that is: an enrolled count alone reads as "being emailed".
+ * Older enrolments and leads that came in by a form or webhook are not held, and are not counted here.
+ */
+function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, enrolledNow: number): { held?: number; heldNote?: string } {
+  if (!outreachGateStarted() || sequence?.allowUnvalidated === true || !channels.has('email') || !(enrolledNow > 0)) return {};
+  const held = Math.min(leads.filter((l) => emailTrust(l) !== 'deliverable').length, enrolledNow);
+  if (held === 0) return {};
+  return {
+    held,
+    heldNote: `Up to ${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled earlier, or that came in by a form or webhook, are not held.`,
+  };
+}
+
 const router = express.Router();
 
 // ─── Sequences CRUD ───────────────────────────────────────────────────────────
@@ -176,7 +193,7 @@ async function stepsReferenceForeignLinkedInAccount(
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status, allowUnvalidated } = req.body;
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
@@ -193,6 +210,7 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
       enrollmentTrigger,
       enrollmentCondition,
       exitConditions,
+      ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
       steps,
       status,
     };
@@ -223,7 +241,7 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
 // PUT /api/crm/sequences/:sequenceId
 router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
   try {
     // ENG-2311: auto-enrolment is driven solely by autoEnrollListIds, so refusing a session
     // list HERE (the only writer besides by-list enrol, guarded below) keeps every enrol path
@@ -257,6 +275,7 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       enrollmentCondition,
       exitConditions,
       autoEnrollListIds,
+      ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
       steps,
       status,
     };
@@ -406,6 +425,7 @@ router.post(
             lead: {
               email: (row as any)?.email || l.leadEmail || l.email || '',
               linkedin: (row as any)?.linkedin || '',
+              customFields: (row as any)?.customFields, // the CRM row's own validation result (never the caller's)
             },
             readFailed: row === null,
           };
@@ -435,8 +455,10 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const skipKey = skipKeyForChannels(channels);
+      const held = heldUnvalidated(sequence, enrollable.map((r) => r.lead), channels, result.enrolled);
       res.json({
         ...result,
+        ...held,
         ...(skippedUnreachable > 0 ? { [skipKey]: skippedUnreachable } : {}),
         ...(skippedReadFailed > 0 ? { skippedReadFailed } : {}),
       });
@@ -623,6 +645,7 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const counts = {
+        ...heldUnvalidated(sequence, leads, channels, result.enrolled),
         totalLeads,
         enrollableLeads,
         ...(totalLeads > enrollableLeads ? { [skipKeyForChannels(channels)]: totalLeads - enrollableLeads } : {}),

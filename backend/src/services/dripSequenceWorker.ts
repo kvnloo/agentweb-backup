@@ -28,6 +28,9 @@ import { v4 as uuidv4 } from 'uuid';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { emailTrust, type EmailTrust } from './emailTrust';
+import { recipientTrust } from './contactGuard';
+import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
@@ -44,6 +47,18 @@ const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
 const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 /** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
 const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
+
+const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
+/** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
+const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+let heldValidationsInFlight = 0;
+const HELD_VALIDATIONS_MAX = 8;
+
+class OutreachHeldError extends Error {
+  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : trust === 'unchecked' ? 'could not be checked against email validation' : 'not validated'}`); this.name = 'OutreachHeldError'; }
+}
 
 /**
  * ENG-2529: the shared LinkedIn write gate (daily volume cap + hourly pacer) refused this step's send.
@@ -132,6 +147,16 @@ async function runDuePass(): Promise<DripPassStats> {
     try {
       await processEnrollment(enrollment, stats);
     } catch (err: any) {
+      if (err instanceof OutreachHeldError) {
+        // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
+        // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
+        // be lost to the sequence for good. After two weeks it is only looked at less often.
+        const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
+        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS)).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
+        continue;
+      }
       stats.errors++;
       console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, err);
       // Not-connected: snooze 6 hours so we stop hammering every 5 minutes.
@@ -301,7 +326,13 @@ async function processEnrollment(
   // mixed sequence got its email and then jammed. Configuration problems (no sender, no
   // LinkedIn account, empty message text) still throw, because those are worth retrying
   // once the user fixes them.
-  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead);
+  // A person or an agent choosing leads to email (the lead panel, Emma, an import, enrolling a whole list) is cold outreach and is held. What the list's own auto-enrolment
+  // created when a lead arrived (a form, a webhook) mostly welcomes people who just gave their own address, and nothing validates those leads, so holding them
+  // would stop the flow for good: they are not held, but never get an address validation found undeliverable. The record of HOW it was enrolled is on the enrollment: the
+  // sequence's trigger type cannot say (every sequence defaults to 'manual' and is auto-enrolled through its list), and it can be edited.
+  // An enrollment whose date cannot be read is held, not waved through.
+  const holdUnvalidated = sequence.allowUnvalidated !== true && enrollment.autoEnrolled !== true && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
+  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated);
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)
     : emailSend !== null;
@@ -347,6 +378,7 @@ async function sendEmailStep(
   user: any,
   msgVars: Record<string, any>,
   lead: any,
+  holdUnvalidated: boolean = false,
 ): Promise<SequenceEmailSend | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
@@ -380,6 +412,34 @@ async function sendEmailStep(
   if (isPushedToLemlist(lead)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Lemlist`);
     return null;
+  }
+
+  // ENG-3401: an address email validation has found undeliverable is never emailed; one with no validation result (or a risky one) is held when
+  // this enrollment is under the outreach gate.
+  // The address, not the row: another copy of it in another list may carry a newer result. A lookup that fails holds a gated enrollment (a retry follows) and
+  // leaves an older one to this lead's own record.
+  let trust: EmailTrust = emailTrust(lead);
+  try {
+    const byAddress = (await recipientTrust([enrollment.userId], recipient)).find((t) => t.address === recipient.trim().toLowerCase()); // THIS address, not another one read out of it (o'brien@ also reads as brien@)
+    if (byAddress) trust = byAddress.trust;
+  } catch (e) {
+    if (holdUnvalidated) throw new OutreachHeldError('unchecked'); // held and looked at again later, not retried every tick as an error
+  }
+  if (trust === 'undeliverable') {
+    console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: the lead's address was found undeliverable by email validation`);
+    return null;
+  }
+  if (holdUnvalidated && trust !== 'deliverable') {
+    // A held enrollment would wait for ever if nothing ever validated the address (leads added by a webhook or by Emma are not validated on creation): ask for it, every time the hold is looked at.
+    // With the validator out of credits this does nothing (and the on-call has been told), and the hold stays.
+    if (trust === 'unvalidated' && heldValidationsInFlight < HELD_VALIDATIONS_MAX) {
+      heldValidationsInFlight++; // at most a few at once: hundreds of held leads coming due together must not fan out to the validator and the table (the rest are asked for at their next look)
+      void import('./enrichSoLeadValidation')
+        .then((m) => (m.isEnrichSoCreditsRecentlyExhausted() ? undefined : m.validateLeadEmailInBackground(enrollment.listId, enrollment.leadId, recipient, enrollment.userId)))
+        .catch(() => undefined)
+        .finally(() => { heldValidationsInFlight--; });
+    }
+    throw new OutreachHeldError(trust);
   }
 
   // Load configured senders for this user
@@ -728,8 +788,12 @@ async function checkExitConditions(
       try {
         const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId);
         if (accountId) {
-          const providerId = enrollment.linkedInProviderId
-            || await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => null);
+          let providerId = enrollment.linkedInProviderId;
+          if (!providerId) {
+            providerId = await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => null) ?? undefined;
+            // Saved the first time it is resolved: a HELD email step never reaches the LinkedIn send that used to cache it, and each look would fetch the profile again.
+            if (providerId) void Promise.resolve().then(() => dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId as string)).catch(() => {});
+          }
           if (providerId) {
             const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
             const enrolledAt = new Date(enrollment.enrolledAt).getTime();

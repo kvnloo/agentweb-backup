@@ -3345,7 +3345,8 @@ mcpToolRegistry.register({
         cc: { type: ['string', 'array'], description: 'CC recipients (send action)' },
         bcc: { type: ['string', 'array'], description: 'BCC recipients (send action)' },
         reply_to_message_id: { type: 'string', description: 'Message ID to reply to (send action)' },
-        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false }
+        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false },
+        acknowledge_unverified: { type: 'boolean', description: 'send action only: set true ONLY after the user has said, in their own message, that they want to send to recipients whose email addresses are not verified (or from a young sending domain with no warm-up). A send that needs this is refused with the numbers to show the user (HTTP 428); an address email validation found undeliverable is refused outright (409) and this does not override it.' }
       },
       required: ['account_id', 'action']
     }

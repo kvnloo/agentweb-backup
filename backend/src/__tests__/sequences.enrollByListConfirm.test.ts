@@ -22,6 +22,7 @@ jest.mock('../services/db', () => ({
   crmDb: {
     getLeadListById: jest.fn().mockResolvedValue({ listId: 'list-1', userId: 'user-123' }),
     canOrgMemberAccessList: jest.fn().mockResolvedValue(true),
+    getLeadById: jest.fn(),
     getAllLeadsByListId: jest.fn().mockResolvedValue([]),
     getLeadsByStatus: jest.fn().mockResolvedValue([]),
   },
@@ -223,6 +224,63 @@ describe('POST /:sequenceId/enrollments/by-list — variable-warning gating', ()
     expect(res.body.needsConfirmation).toBeFalsy();
     expect(res.body.enrolled).toBe(3);
     expect(dripSequenceDb.bulkEnroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('before the gate date nothing is reported as held (enrolments made now are not held)', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }]));
+    crmDb.getAllLeadsByListId.mockResolvedValue(threeLeads);
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] }); jest.setSystemTime(Date.parse('2026-12-16T00:00:00Z'));
+    try {
+      const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+      expect(res.body.held).toBeUndefined();
+    } finally { jest.useRealTimers(); }
+  });
+
+  describe('after the gate date', () => {
+    beforeEach(() => { jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] }); jest.setSystemTime(Date.parse('2026-12-18T00:00:00Z')); });
+    afterEach(() => { jest.useRealTimers(); });
+
+    it('explicit enrol: counts only the leads whose OWN row has no passing validation (a validated lead is not reported as held)', async () => {
+      dripSequenceDb.getSequence.mockResolvedValue(seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }]));
+      dripSequenceDb.bulkEnroll.mockResolvedValue({ enrolled: 2, skipped: 0 });
+      crmDb.getLeadById.mockImplementation(async (_listId: string, leadId: string) => (
+        leadId === 'l1'
+          ? { leadId, email: 'a@acme.io', customFields: { email_validation: { status: 'deliverable' } } }
+          : { leadId, email: 'b@acme.io' }));
+      const res = await request(app).post('/seq_1/enrollments').send({ leads: [{ listId: 'list-1', leadId: 'l1', leadEmail: 'a@acme.io' }, { listId: 'list-1', leadId: 'l2', leadEmail: 'b@acme.io' }] });
+      expect(res.body.enrolled).toBe(2);
+      expect(res.body.held).toBe(1);
+      expect(res.body.heldNote).toMatch(/Up to 1 of the 2 newly enrolled leads/);
+    });
+
+    it('says nothing is held when nothing new was enrolled (everything skipped as already enrolled)', async () => {
+      dripSequenceDb.getSequence.mockResolvedValue(seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }]));
+      dripSequenceDb.bulkEnroll.mockResolvedValue({ enrolled: 0, skipped: 3 });
+      crmDb.getAllLeadsByListId.mockResolvedValue(threeLeads);
+      const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+      expect(res.body.held).toBeUndefined();
+    });
+  });
+
+  it('says how many newly enrolled leads are held for want of an email validation (enrolled is not "being emailed")', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] }); jest.setSystemTime(Date.parse('2026-12-18T00:00:00Z'));
+    try {
+    const seq = seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi {{firstName}}', bodyHtml: '<p>hi</p>' }]);
+    dripSequenceDb.getSequence.mockResolvedValue(seq);
+    crmDb.getAllLeadsByListId.mockResolvedValue([
+      { ...threeLeads[0], customFields: { region: 'X', email_validation: { status: 'deliverable' } } },
+      threeLeads[1],
+      threeLeads[2],
+    ]);
+    const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+    expect(res.body.enrolled).toBe(3);
+    expect(res.body.held).toBe(2);
+    expect(res.body.heldNote).toMatch(/held \(nothing is sent to them\)/);
+
+    dripSequenceDb.getSequence.mockResolvedValue({ ...seq, allowUnvalidated: true });
+    const open = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+    expect(open.body.held).toBeUndefined();
+    } finally { jest.useRealTimers(); }
   });
 
   it('returns 403 when the caller cannot access the list', async () => {

@@ -1,3 +1,5 @@
+import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
+import { recipientTrust } from '../services/contactGuard';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -143,6 +145,8 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
+        // NOT marked autoEnrolled (ENG-3401): this copy runs for every lead created through the CRM, including the ones an agent adds (MCP manage_leads add, Emma) and the lead
+        // panel's Add lead: those are people nobody has validated, and they are held. Only the inbound webhook (a lead who sent their own address) is exempt.
       }]);
     }
   } catch (err) {
@@ -253,7 +257,7 @@ import { validateLeadEmailInBackground, validateLeadsInBackground } from '../ser
 import { applyLeadImportFollowups } from '../services/leadImportFollowups';
 
 /** ENG-2996: enrich.so validated this lead's email as deliverable. */
-const isValidatedDeliverable = (lead: any): boolean => lead?.customFields?.email_validation?.status === 'deliverable';
+const isValidatedDeliverable = (lead: any): boolean => emailTrust(lead) === 'deliverable'; // the result must be for THIS address (it was bound to the old one when the address changed); a catch-all is not a yes
 
 router.use(enrichSoSubRouter);
 
@@ -2284,6 +2288,9 @@ router.post('/lists/:listId/leads', async (req: Request, res: Response) => {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
 
+    // ENG-3401: a new lead carries no validation result of its own making (it is the validator's alone).
+    if (leadData?.customFields) leadData.customFields = withStoredEmailValidation(leadData.customFields, undefined);
+
     // Stamp an initial per-lead sync status when this list is connected to a
     // CRM (HubSpot or Attio). If auto-sync is on, the subsequent autoSyncLead
     // push overwrites this with 'synced'/'sync_failed' via the adapter.
@@ -3042,6 +3049,12 @@ const updateLeadHandler = async (req: Request, res: Response) => {
 
     // ENG-2157: server-owned keys (sync ids, attribution, auto-send marker, write flags). Default mode only reports them.
     updates = guardLeadPutBody(req.body, { channel: leadWriteChannel(req), userId }).body;
+
+    // ENG-3401: the email validation result is the validator's alone. The UI sends the whole customFields map back, so the stored result is kept rather than refused.
+    if (updates?.customFields && typeof updates.customFields === 'object' && 'email_validation' in updates.customFields) {
+      const storedForValidation = await crmDb.getLeadById(listId, leadId);
+      updates.customFields = withStoredEmailValidation(updates.customFields, storedForValidation?.customFields);
+    }
 
     // `lifecycle` became a writable attribute on this route when updateLead grew an
     // explicit handler for it; before that the key was silently dropped. It outranks the
@@ -6763,6 +6776,20 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
       });
     }
 
+    // ENG-3401: an address email validation found undeliverable is not sent to from here either (this is a person pressing Send on one lead, so an
+    // address nobody has validated yet is left to them: the lead panel shows its validation badge; asking them first needs a portal confirmation).
+    try {
+      const trustsOfAddress = await recipientTrust([userId, list.userId], lead.email);
+      const byAddress = trustsOfAddress.find((t) => t.address === String(lead.email).trim().toLowerCase());
+      // No result for exactly this address (the field holds `Pat <a@b>` or two addresses): any address read out of it that was found undeliverable refuses the send.
+      if ((byAddress ? byAddress.trust : (trustsOfAddress.some((t) => t.trust === 'undeliverable') ? 'undeliverable' : emailTrust(lead))) === 'undeliverable') {
+        return res.status(409).json({ code: 'undeliverable', message: 'Not sent: email validation found this address cannot receive mail (it does not exist or is refused). Correct the address, or validate it again if it was fixed.' });
+      }
+    } catch (e) {
+      console.error('[crm send-email] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+      return res.status(503).json({ code: 'email_validation_unverified', message: 'Could not check whether this address has been verified, so nothing was sent. Try again.' });
+    }
+
     // ENG-266 Part 3: route through the sender's real provider. If senderId/senderEmail
     // don't resolve to a configured sender (an older client, or an ad-hoc address),
     // fall back to a synthesized resend sender from the raw fields — same as before.
@@ -7156,7 +7183,7 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
     // Email-deliverability buckets — surfaces risky/undeliverable in the UI so
     // the user can decide before sending. Undeliverable is blocked by default
     // in the send endpoint; user can override per-address.
-    const validationStatus = (l: any): string | undefined => l?.customFields?.email_validation?.status;
+    const validationStatus = (l: any): string | undefined => emailTrust(l); // a result for another address (the lead was edited) is not this one's
     const undeliverableLeadsList = leads.filter((l: any) => l.email && validationStatus(l) === 'undeliverable');
     const riskyLeadsList = leads.filter((l: any) => l.email && validationStatus(l) === 'risky');
     const undeliverableCount = undeliverableLeadsList.length;
@@ -7609,8 +7636,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       );
       const beforeCount = eligibleLeads.length;
       eligibleLeads = eligibleLeads.filter((l: any) => {
-        const status = l?.customFields?.email_validation?.status;
-        if (status !== 'undeliverable') return true;
+        if (emailTrust(l) !== 'undeliverable') return true;
         return whitelist.has(String(l.email ?? '').trim().toLowerCase());
       });
       skippedUndeliverable = beforeCount - eligibleLeads.length;

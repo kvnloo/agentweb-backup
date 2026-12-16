@@ -16,10 +16,14 @@ const mockGetEmails = jest.fn();
 const mockSendEmail = jest.fn();
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
+const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
+  recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
   unverifiedContactError: 'Not sent: could not check do-not-contact',
+  contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
 }));
 
 class MockEmailProviderError extends Error {}
@@ -199,5 +203,85 @@ describe('email tool — org-shared mailbox resolution', () => {
 
     expect(result.error).toContain('not found');
     expect(mockListEmails).not.toHaveBeenCalled();
+  });
+});
+
+describe('email tool — outreach gate (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}) => tool.execute(
+    { action: 'send', account_id: ACCOUNT_ID, to: 'lead@practice.com', subject: 'Hi', body: 'Hello', ...extra }, context);
+
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue({ ...ORG_SHARED_ACCOUNT, ownerUserId: CALLER_USER_ID });
+    mockRecipientTrust.mockReset().mockResolvedValue([]);
+  });
+
+  it('does not touch a send to an address that is not a lead of ours', async () => {
+    const result: any = await send();
+    expect(result.success).toBe(true);
+  });
+
+  it('refuses an address validation found undeliverable, and says which', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const result: any = await send({ acknowledge_unverified: true }); // acknowledging does not unlock an undeliverable address
+    expect(result.error).toContain('lead@practice.com');
+    expect(result.error).toContain('cannot receive mail');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('looks up the owner and the caller, and every recipient: to, cc and bcc', async () => {
+    mockRecipientTrust.mockResolvedValue([]);
+    await send({ cc: 'c@x.com', bcc: 'b@x.com' });
+    expect(mockRecipientTrust).toHaveBeenCalledWith([expect.any(String), expect.any(String)], 'lead@practice.com', 'c@x.com', 'b@x.com');
+  });
+
+  it('asks for the user\'s yes, with the numbers, before sending to an unverified lead', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    const result: any = await send();
+    expect(result.requires_confirmation).toBe(true);
+    expect(result).toMatchObject({ success: false, blocked: true }); // a refusal, not a tool call that succeeded (a work plan must not count the send as done)
+    expect(result.error).toContain('1 of 1 recipient(s) have no email verification');
+    expect(result.error).toContain('acknowledge_unverified=true');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('sends once the user has said yes (acknowledge_unverified), and leaves a trace in the log', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const result: any = await send({ acknowledge_unverified: true });
+    expect(result.success).toBe(true);
+    expect(warn).toHaveBeenCalledWith('[outreachGate] send to unverified recipient acknowledged', expect.objectContaining({ unvalidated: 1 }));
+    warn.mockRestore();
+  });
+
+  it('sends without asking when every lead recipient is deliverable', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'deliverable' }]);
+    expect(((await send()) as any).success).toBe(true);
+  });
+
+  it('a reply is checked like any other send: an earlier message id says nothing about who this one goes to', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const result: any = await send({ reply_to_message_id: 'm-1', acknowledge_unverified: true });
+    expect(result.error).toContain('cannot receive mail');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    expect(((await send({ reply_to_message_id: 'm-1' })) as any).requires_confirmation).toBe(true);
+  });
+
+  it('an unattended run has no user to ask: its acknowledge_unverified does not count', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    const result: any = await tool.execute(
+      { action: 'send', account_id: ACCOUNT_ID, to: 'lead@practice.com', subject: 'Hi', body: 'Hello', acknowledge_unverified: true }, { ...context, isUnattendedRun: true });
+    expect(result.requires_confirmation).toBe(true);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('does not send when the validation lookup itself fails', async () => {
+    mockRecipientTrust.mockRejectedValue(new Error('lookup down'));
+    const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const result: any = await send();
+    expect(result.error).toContain('could not check whether the recipient addresses have been verified');
+    expect(result.error).not.toMatch(/do-not-contact/);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    err.mockRestore();
   });
 });
