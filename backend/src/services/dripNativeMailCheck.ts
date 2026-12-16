@@ -253,7 +253,9 @@ export function evaluateSentThread(
     const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
     // An echo of ours: the whole subject is ours (after reply/forward/gateway prefixes), or ours follows something the sender put in front of it. Ours at the very START with more after it
     // (`Out of office` + ` until Jan 5`) is the sender's own sentence, classified whole.
-    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || at > 0);
+    // After ours there may be only tags the gateway adds (`[SEC=OFFICIAL]`, `(Automatic reply)`): `Re: Out of office` + ` until Jan 5` is the sender's own sentence, classified whole.
+    const tagsOnlyAfterOurs = at >= 0 && /^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)*$/.test(subjectLower.slice(at + sentSubject.length, at + sentSubject.length + 500));
+    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at > 0 && tagsOnlyAfterOurs));
     const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
       ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
       : m.subject;
