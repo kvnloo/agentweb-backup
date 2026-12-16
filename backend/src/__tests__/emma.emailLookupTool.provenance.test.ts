@@ -24,6 +24,8 @@ describe('describeFinding', () => {
     ['Apollo verified', { found: true, provider: 'apollo', emailStatus: 'verified', confidence: 'high' }, { guessed: false, verified: true }, /Apollo lists this address as verified/],
     ['Apollo guessed', { found: true, provider: 'apollo', emailStatus: 'guessed', confidence: 'low' }, { guessed: true, verified: false }, /"guessed": not verified/],
     ['Apollo unverified', { found: true, provider: 'apollo', emailStatus: 'unverified' }, { guessed: false, verified: false }, /not verified/],
+    ['Apollo with no status at all', { found: true, provider: 'apollo' }, { guessed: false, verified: false }, /gave no status/],
+    ['a pattern guess with no confidence', { found: true, provider: 'pattern' }, { guessed: true, verified: false }, /did NOT confirm/],
     ['Apollo extrapolated', { found: true, provider: 'apollo', emailStatus: 'extrapolated' }, { guessed: true, verified: false }, /not verified/],
     ['Apollo status in another case', { found: true, provider: 'apollo', emailStatus: 'Verified' }, { guessed: false, verified: true }, /verified/],
     ['a whole candidate address handed back as the pattern', { found: true, provider: 'pattern', confidence: 'low', pattern: 'a.smith@acme.com' }, { guessed: true, verified: false }, /^A guess from a common name pattern that email validation did NOT confirm/],
@@ -59,7 +61,7 @@ describe('find_or_lookup_email results', () => {
     mockReverse.mockResolvedValue({ found: true, firstName: 'Al', lastName: 'Smith', companyName: 'Acme', fromCache: false });
     const r = await run({ email: 'a.smith@acme.com' });
     expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', verified: false, guessed: false });
-    expect(r.results[0].basis).toContain('deliverability was not checked');
+    expect(r.results[0].basis).toContain('did not check deliverability');
     mockReverse.mockResolvedValue({ found: false });
     expect((await run({ email: 'nobody@acme.com' })).results[0].basis).toBeUndefined();
   });
@@ -73,7 +75,7 @@ describe('find_or_lookup_email results', () => {
   it('the tool text tells the model never to call an unverified address verified', () => {
     const d = tool().definition.description as string;
     expect(d).toContain('verified');
-    expect(d).toMatch(/Never call an address "verified"/);
+    expect(d).toMatch(/never call it "verified" unless `verified` is true/);
   });
 });
 

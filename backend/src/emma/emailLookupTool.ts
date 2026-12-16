@@ -85,7 +85,7 @@ export function describeFinding(r: { found?: boolean; provider?: string; confide
     const status = String(r.emailStatus ?? '').toLowerCase();
     return status === 'verified'
       ? { guessed: false, verified: true, basis: 'Apollo lists this address as verified (Apollo\'s own check, not ours).' }
-      : { guessed: status === 'guessed' || status === 'extrapolated', verified: false, basis: `Apollo lists this address as "${status || 'unverified'}": not verified. It may not exist.` };
+      : { guessed: status === 'guessed' || status === 'extrapolated', verified: false, basis: (status ? `Apollo lists this address as "${status}": not verified. It may not exist.` : 'Apollo gave no status for this address: not verified. It may not exist.') };
   }
   return { guessed: false, verified: false, basis: `Found by ${r.provider ?? 'a provider'}'s finder; we have not checked that it can receive mail. The confidence is the provider's score, not a verification.` };
 }
@@ -130,7 +130,7 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
       input,
       found: r.found,
       email,
-      ...(r.found ? { verified: false, guessed: false, basis: 'This address was supplied or was already on the lead; only a profile lookup ran, deliverability was not checked.' } : {}),
+      ...(r.found ? { verified: false, guessed: false, basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
       firstName: r.firstName,
       lastName: r.lastName,
       displayName: r.displayName,
@@ -200,7 +200,7 @@ emmaToolRegistry.register({
       'or (d) `leadId`+`listId` to resolve from a CRM lead automatically (pulls linkedin/name/company off the lead). ' +
       'Use `bulk` for batch operations. Returns structured data — does NOT modify the CRM lead. ' +
       'Every email it finds says how: `provider`, `guessed` (a pattern guess), `verified` (true ONLY when something confirmed the address can receive mail) and `basis` (what to say about it). ' +
-      'Never call an address "verified", "direct" or "domain matched" unless `verified` is true; `confidence` is the provider\'s score, not a verification, and `verified` means the address can receive mail, not that it belongs to that person. Repeat `basis` when you report an address, and tell the user how many of a batch are not verified.',
+      'Never call an address "direct" or "domain matched", and never call it "verified" unless `verified` is true; `confidence` is the provider\'s score, not a verification, and `verified` means the address can receive mail, not that it belongs to that person. Repeat `basis` when you report an address, and tell the user how many of a batch are not verified.',
     inputSchema: {
       type: 'object',
       properties: {
