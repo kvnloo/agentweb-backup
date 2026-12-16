@@ -189,6 +189,23 @@ describe('buildHandoffDirective', () => {
     expect([...remainingAt].sort((a, b) => a - b)).toEqual(remainingAt);
     expect(directive).toMatch(/Start with item 3\b/);
   });
+
+  it('a request with no list: tells the model not to write a second summary when nothing is left, and still never asks for "continue"', () => {
+    const noList = buildHandoffDirective(summarizeChainProgress([
+      { role: 'user', content: 'Write a briefing on heat adaptation for Lisbon, Rome and Athens, one search each, then send a short summary.', timestamp: at(1) },
+      {
+        role: 'assistant', content: '', timestamp: at(5),
+        tool_calls: [{ id: 's1', function: { name: 'you_search_web', arguments: '{"query":"Lisbon heat plan"}' } }],
+      },
+      { role: 'tool', tool_call_id: 's1', name: 'you_search_web', content: '{"results":[]}', timestamp: at(6) },
+    ], intent(), ROOT));
+    expect(noList).toContain('Continue the unfinished work from the saved evidence above without restarting the request.');
+    expect(noList).toMatch(/If nothing is left to do, do not repeat earlier work or write a second summary of it/);
+    expect(noList).toMatch(/closing reply the request itself asked for, or one line saying everything is done/);
+    expect(noList).toContain('Do not ask the user to reply "continue".');
+    // The listed-items branch is a different directive and is untouched.
+    expect(directive).not.toMatch(/second summary/);
+  });
 });
 
 describe('decideNextRound — the stop ladder', () => {

@@ -655,7 +655,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
     lines.push('</untrusted_data>');
   }
   if (!progress.items) {
-    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
+    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If nothing is left to do, do not repeat earlier work or write a second summary of it: give only the closing reply the request itself asked for, or one line saying everything is done. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
     return lines.join('\n');
   }
   lines.push('', 'Remaining items, in order:');
