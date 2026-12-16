@@ -1,4 +1,4 @@
-jest.mock('../db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() } }));
+jest.mock('../db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() } }));
 import { crmDb } from '../db';
 import { suppressBouncedAddress } from '../bounceSuppression';
 
@@ -42,12 +42,26 @@ describe('suppressBouncedAddress', () => {
 
   it('also sweeps the lists of the owner of the enrolled list (a teammate\'s shared list), each list once', async () => {
     m(db.getLeadListById).mockResolvedValue({ listId: 'shared', userId: 'u2' });
+    m(db.canOrgMemberAccessList).mockResolvedValue(true);
     m(db.getLeadListsByUserId).mockImplementation(async (owner: string) => (owner === 'u1' ? [{ listId: 'a' }] : [{ listId: 'shared' }, { listId: 'a' }]));
     m(db.getLeadByEmail).mockImplementation(async (listId: string) => ({ leadId: `l-${listId}` }));
     const r = await suppressBouncedAddress({ userId: 'u1', listId: 'shared', leadId: 'x' }, 'pat@example.com', 'n');
     expect(r.flagged).toBe(2);
     expect(db.getLeadListsByUserId).toHaveBeenCalledWith('u2');
     expect(db.getLeadByEmail).toHaveBeenCalledTimes(2); // 'a' once even though both owners list it
+  });
+
+  it('a list the sequence owner can no longer access (sharing or membership ended) is neither swept nor marked', async () => {
+    m(db.getLeadListById).mockResolvedValue({ listId: 'shared', userId: 'u2' });
+    m(db.canOrgMemberAccessList).mockResolvedValue(false);
+    m(db.getLeadById).mockResolvedValue({ leadId: 'x', email: 'pat@example.com' });
+    m(db.getLeadListsByUserId).mockResolvedValue([{ listId: 'a' }]);
+    m(db.getLeadByEmail).mockResolvedValue(null);
+    const r = await suppressBouncedAddress({ userId: 'u1', listId: 'shared', leadId: 'x' }, 'pat@example.com', 'n');
+    expect(r).toEqual({ flagged: 0, failed: 0 });
+    expect(db.getLeadListsByUserId).toHaveBeenCalledTimes(1);
+    expect(db.getLeadListsByUserId).toHaveBeenCalledWith('u1');
+    expect(db.updateLead).not.toHaveBeenCalled();
   });
 
   it('keeps going when one step fails and reports it', async () => {

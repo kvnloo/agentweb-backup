@@ -41,8 +41,29 @@ export async function suppressBouncedAddress(target: BounceTarget, address: stri
     flagged++;
   };
 
+  // The enrolled list may belong to a teammate (org-shared). It counts only while the sequence owner still has access to it: an enrollment that outlived the sharing
+  // (or the membership) must not write into another person's lists.
+  const owners = new Set<string>([target.userId]);
+  let enrolledListUsable = !target.listId;
+  if (target.listId) {
+    try {
+      const list: any = await crmDb.getLeadListById(target.listId);
+      if (list?.userId && list.userId !== target.userId) {
+        if (await crmDb.canOrgMemberAccessList(target.userId, list)) {
+          owners.add(list.userId);
+          enrolledListUsable = true;
+        }
+      } else {
+        enrolledListUsable = !!list;
+      }
+    } catch (err) {
+      failed++;
+      console.error(`[bounceSuppression] could not read list ${target.listId}:`, (err as Error).message);
+    }
+  }
+
   // 1. The enrolled row itself: it is the one that will be enrolled again, whoever owns its list.
-  if (target.listId && target.leadId) {
+  if (target.listId && target.leadId && enrolledListUsable) {
     try {
       const row: any = await crmDb.getLeadById(target.listId, target.leadId, { consistentRead: true } as any);
       if (row && String(row.email ?? '').trim().toLowerCase() === email && !isDoNotContact(row)) await mark(target.listId, target.leadId);
@@ -53,16 +74,6 @@ export async function suppressBouncedAddress(target: BounceTarget, address: stri
   }
 
   // 2. Every other row with the address in the lists of the sequence owner and of the owner of the enrolled list.
-  const owners = new Set<string>([target.userId]);
-  if (target.listId) {
-    try {
-      const list: any = await crmDb.getLeadListById(target.listId);
-      if (list?.userId) owners.add(list.userId);
-    } catch (err) {
-      failed++;
-      console.error(`[bounceSuppression] could not read the owner of list ${target.listId}:`, (err as Error).message);
-    }
-  }
   const seenLists = new Set<string>();
   for (const owner of owners) {
     let lists: Array<{ listId: string }> = [];
