@@ -1,5 +1,6 @@
 import { createAim, senderFor } from './aim/index.mjs';
 import { logDir } from './aim/log.mjs';
+import { trailFrom } from './aim/trail.mjs';
 import { readFileSync } from 'node:fs';
 
 // What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/signupAttribution.ts, through the sink in services/signupAttributionCsuite.ts) keeps the record in its
@@ -15,7 +16,7 @@ function init() {
     const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
     const keyed = !!process.env.AIM_SECRET;
     const aim = createAim({ config });
-    state = { aim, sender: senderFor(logDir(config)), keyed };
+    state = { aim, sender: senderFor(logDir(config)), keyed, viaSignup: new Set() };
   }
   return state;
 }
@@ -58,7 +59,9 @@ const logTrouble = (aim) => {
  *  - two sends ran after our rows were on disk (the first may have joined a send that read the log earlier);
  *  - nothing was left in the log, and no transport error: a refusal from an earlier run does not block (it stands until someone clears
  *    it), and a refusal in this run is final for the rows concerned (the platform will never store them), so it is said and not retried.
- * items: [{ accountId, createdAt (ISO), code? }]
+ * items: [{ accountId, createdAt (ISO), code?, path? }]. A sign-up through an MCP client has path 'mcp' and goes in with that label (the
+ * kit's signup()); any other is 'web' (the kit's seen()). The kit gives a signup() row a fresh id each time, so an account is handed to
+ * it once per kit instance (viaSignup); a record offered again after a failed send is only sent again, never written again.
  */
 export function deliverSignups(items) {
   const run = (async () => {
@@ -68,7 +71,18 @@ export function deliverSignups(items) {
     const recorded = [];
     for (const it of items) {
       const carried = it.code ? aim.codeFrom({ aim_code: it.code }) : null;
-      const r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+      let r;
+      if (it.path === 'mcp') {
+        const created = Date.parse(it.createdAt);
+        r = state.viaSignup.has(it.accountId)
+          ? { ok: true }
+          : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}) });
+        if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.add(it.accountId); }
+        // The kit does not take the mcp path (aim.config.json does not list it): the sign-up is still counted, as a web one, never lost.
+        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+      } else {
+        r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+      }
       if (r && r.ok === true) recorded.push(it.accountId); // ok also for a repeat: the row is already in the log
     }
     if (!recorded.length) return [];
@@ -107,6 +121,31 @@ export function deliverSignups(items) {
   inflight.add(run);
   run.finally(() => inflight.delete(run));
   return run;
+}
+
+let lastToolListRead = 0;
+/** A tool list read is counted at most this often per server, so a crawler cannot fill the log. */
+const TOOL_LIST_EVERY_MS = 60 * 1000;
+
+/**
+ * A client read the MCP tool list. Records the read with the kit; the tool list itself is not changed by it (the code the kit returns
+ * is not shown). Only the two request headers the kit reads are handed over (never the bearer token or cookies). A request carrying a
+ * well-formed platform connection-test ticket in `aim-trail` (its shape is checked here, its signature by the platform) skips the
+ * one-a-minute limit and does not start it; the kit then writes no row and tells the platform, where the kit sends.
+ * Nothing is recorded where there is no connection key: such a server sends nothing.
+ */
+export function toolListRead(headers) {
+  try {
+    const h = headers && typeof headers === 'object' ? headers : {};
+    const given = { 'user-agent': h['user-agent'], 'aim-trail': h['aim-trail'] ?? h['Aim-Trail'] };
+    const test = !!trailFrom(given);
+    const t = Date.now();
+    if (!test && t - lastToolListRead < TOOL_LIST_EVERY_MS) return;
+    const { aim, sender } = init();
+    if (!sender) return;
+    if (!test) lastToolListRead = t; // a ticket that skips the limit does not also start it, so a forged one cannot keep real reads out
+    aim.servePage({ door: 'mcp', page: 'mcp:tools/list', headers: given });
+  } catch (e) { failOpen(e); }
 }
 
 /** Waits, at most `ms`, for sends still running, so that shutdown does not cut one off. */
