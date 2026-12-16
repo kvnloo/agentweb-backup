@@ -3415,10 +3415,10 @@ View Session: ${sessionUrl}`;
     message: string,
     context?: Record<string, any>,
     trackerUrl?: string
-  ) {
+  ): Promise<'filed' | 'emailed' | 'failed' | 'suppressed'> {
     if (process.env.NODE_ENV !== 'production') {
       console.log(`[DEV] Suppressed oncall alert: ${subject}`);
-      return;
+      return 'suppressed';
     }
     try {
       const oncallEmails = await getAlertEmails('oncall_emails', ['ruiw@agentweb.pro']);
@@ -3453,7 +3453,7 @@ View Session: ${sessionUrl}`;
       // noise, not actionable. Email only when filing failed, so nothing is silently lost.
       if (resolvedTrackerUrl) {
         console.log(`Oncall alert tracked, email skipped: ${resolvedTrackerUrl}`);
-        return;
+        return 'filed';
       }
 
       let html: string;
@@ -3524,11 +3524,13 @@ ${context ? Object.entries(context).map(([key, value]) => `${key}: ${typeof valu
         `.trim();
       }
 
-      await this.sendEmail(oncallEmails, `[${envLabel}] ${subject}`, text, html);
+      const outcome = await this.sendEmail(oncallEmails, `[${envLabel}] ${subject}`, text, html);
       console.log(`Oncall alert sent to: ${oncallEmails.join(', ')}`);
+      return outcome === 'sent' ? 'emailed' : 'failed'; // 'suppressed' and 'failed' both mean nobody got it
     } catch (error) {
       console.error('Error sending oncall alert:', error);
       // Don't throw - alert failure shouldn't break the main flow
+      return 'failed';
     }
   }
 }; 
