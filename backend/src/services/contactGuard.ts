@@ -186,7 +186,7 @@ function addressesInPiece(piece: string): { addresses: string[]; tails: string[]
     if (cleaned.includes("@")) addresses.push(cleaned);
   }
   // Added on top, never instead: see apostropheReadings.
-  // The apostrophe readings are returned apart: they matter for do-not-contact (the guard must not miss anyone) and not for a validation verdict (they are another person's address).
+  // The apostrophe readings are returned apart: do-not-contact must not miss anyone, and validation looks them up too (see forTrust), because which reading is meant cannot be known.
   const apostrophe = apostropheReadings(piece);
   // Both readings stay for validation too: an apostrophe can be part of the address (o'brien@x.com) or quoting around it (name='a@x.com'), and which is meant cannot be known; the price of the wrong
   // extra reading is a refusal naming the other address, which fails safe and is rare.
@@ -277,7 +277,7 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   const parsed = recipients.map(parseAddresses);
   if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against email validation");
   if (parsed.some(p => p.invalid)) throw new Error("A recipient could not be read as an email address, so it cannot be checked against email validation");
-  // As written: `o'brien@x.com` is judged as itself, not as its truncated tail `brien@x.com` (a different person's address); do-not-contact still checks both.
+  // `o'brien@x.com` is looked up as itself AND as its tail `brien@x.com` (which one is meant cannot be known); the price is a refusal naming the other address, which fails safe.
   const addresses = [...new Set(parsed.flatMap(p => p.strictAddresses))];
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];

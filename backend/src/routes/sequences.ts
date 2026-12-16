@@ -462,8 +462,9 @@ router.post(
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const skipKey = skipKeyForChannels(channels);
       const held = heldUnvalidated(sequence, enrollable.map((r) => ({ ...r.lead, leadId: r.input.leadId })), channels, result);
+      const { enrolledLeadIds: _enrolledLeadIds, ...resultCounts } = result; // the ids are for the held count only: a 10k list would send 10k ids back
       res.json({
-        ...result,
+        ...resultCounts,
         ...held,
         ...(skippedUnreachable > 0 ? { [skipKey]: skippedUnreachable } : {}),
         ...(skippedReadFailed > 0 ? { skippedReadFailed } : {}),
@@ -669,7 +670,8 @@ router.post(
         }).catch((e) => console.error('[sequences] autoEnrollListIds update error:', e));
       }
 
-      res.json({ ...result, ...counts });
+      const { enrolledLeadIds: _enrolledLeadIds, ...resultCounts } = result;
+      res.json({ ...resultCounts, ...counts });
     } catch (err: any) {
       if (err instanceof SequenceNotFoundError) return res.status(404).json({ error: err.message });
       if (err instanceof SequenceAuthError) return res.status(403).json({ error: err.message });
