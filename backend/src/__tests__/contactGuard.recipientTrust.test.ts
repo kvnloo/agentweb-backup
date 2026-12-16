@@ -54,4 +54,14 @@ describe('recipientTrust', () => {
     expect(await recipientTrust(['u1'], undefined, '')).toEqual([]);
     expect(mockFind).not.toHaveBeenCalled();
   });
+
+  it('refuses a recipient with a line break in it (it would add headers the check never sees)', async () => {
+    await expect(recipientTrust(['u1'], 'Me <me@ours.com>\r\nBcc: dead@lead.com')).rejects.toThrow('could not be read');
+    await expect(recipientTrust(['u1'], ['ok@x.com', 'a@b.com\nBcc: c@d.com'])).rejects.toThrow('could not be read');
+  });
+
+  it('refuses a piece that yields no address (a quoted local part the parser cannot read)', async () => {
+    await expect(recipientTrust(['u1'], '"dead"@lead.com')).rejects.toThrow('could not be read');
+    await expect(recipientTrust(['u1'], 'just a name')).rejects.toThrow('could not be read');
+  });
 });

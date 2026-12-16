@@ -47,6 +47,13 @@ describe('emailTrust', () => {
     expect(addressTrust([])).toBe('unvalidated');
   });
 
+  it('a result dated in the future is not a date (it cannot outvote a real revalidation)', () => {
+    const future = { email: 'a@x.com', customFields: { email_validation: { status: 'undeliverable', checkedAt: '2099-01-01T00:00:00Z' } } };
+    expect(emailTrustReading(future).checkedAt).toBeUndefined();
+    const real = emailTrustReading({ email: 'a@x.com', customFields: { email_validation: { status: 'deliverable', checkedAt: '2026-12-10T00:00:00Z' } } });
+    expect(addressTrust([emailTrustReading(future), real])).toBe('deliverable'); // the planted future-dated result no longer outvotes the real, dated revalidation
+  });
+
   it('a caller can never write or erase the validation result', () => {
     const stored = { email_validation: { status: 'undeliverable' }, note: 'x' };
     expect(withStoredEmailValidation({ email_validation: { status: 'deliverable' }, note: 'y' }, stored)).toEqual({ note: 'y', email_validation: { status: 'undeliverable' } });
@@ -142,6 +149,13 @@ describe('checkOutreach', () => {
     const c = await checkOutreach({ ...input, senderEmail: 's@newdomain.com' });
     expect(c.senderWarnings).toHaveLength(1);
     expect(c.needsConfirmation).toBe(true);
+  });
+
+  it('a lead whose address the lookup cannot find (stored as "Name <a@b>") is judged by its own row', async () => {
+    mockTrust.mockResolvedValue([]);
+    expect((await checkOutreach({ ...input, leadTrust: 'undeliverable' })).undeliverable).toEqual(['a@x.com']);
+    expect((await checkOutreach({ ...input, leadTrust: 'unvalidated' })).needsConfirmation).toBe(true);
+    expect((await checkOutreach(input))).toEqual(EMPTY_OUTREACH_CHECK); // no row opinion: not a lead of ours, not gated
   });
 
   it('lets a failing CRM lookup through to the caller, which refuses the send', async () => {

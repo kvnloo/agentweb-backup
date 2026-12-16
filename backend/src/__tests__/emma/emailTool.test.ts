@@ -227,6 +227,12 @@ describe('email tool — outreach gate (ENG-3401)', () => {
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
+  it('looks up the owner and the caller, and every recipient: to, cc and bcc', async () => {
+    mockRecipientTrust.mockResolvedValue([]);
+    await send({ cc: 'c@x.com', bcc: 'b@x.com' });
+    expect(mockRecipientTrust).toHaveBeenCalledWith([expect.any(String), expect.any(String)], 'lead@practice.com', 'c@x.com', 'b@x.com');
+  });
+
   it('asks for the user\'s yes, with the numbers, before sending to an unverified lead', async () => {
     mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
     const result: any = await send();

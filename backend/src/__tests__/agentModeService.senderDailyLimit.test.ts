@@ -48,7 +48,7 @@ jest.mock('../services/settingsService', () => ({
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
-  recipientTrust: async () => [],
+  recipientTrust: async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' })),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
 }));
 

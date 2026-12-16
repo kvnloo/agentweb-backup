@@ -111,6 +111,11 @@ describe('POST /api/emma/email send and the outreach gate (ENG-3401)', () => {
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
+  it('looks up the caller and the owner, and every recipient: to, cc and bcc', async () => {
+    await post(sendBody({ cc: 'c@practice.com', bcc: 'b@practice.com' }));
+    expect(mockRecipientTrust).toHaveBeenCalledWith(['caller-1', 'caller-1'], 'lead@practice.com', 'c@practice.com', 'b@practice.com');
+  });
+
   it('asks with 428 and the numbers before sending to an unverified lead', async () => {
     mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
     const res = await post(sendBody());

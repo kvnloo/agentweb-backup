@@ -15,6 +15,7 @@ import { buildLeadCrmFields, buildLeadAttributionFields, computeNameCompanyKey, 
 import type { TrackingConfig } from "../utils/trackingConfig";
 import { ingestListCache } from "../utils/ingestListCache";
 import { mergeCustomFields, sanitizeCustomFields } from "../utils/customFieldsGuard";
+import { withStoredEmailValidation } from "./emailTrust";
 import { encryptPassword, decryptPassword } from "../utils/crypto";
 import { randomUUID } from "crypto";
 import type { AttributionTouch } from "../types/attribution";
@@ -7148,7 +7149,8 @@ export const crmDb = {
         title: leadData.title || '',
         notes: leadData.notes || '',
         companyLinkedin: leadData.companyLinkedin?.trim() || '',
-        customFields: sanitizeCustomFields(leadData.customFields, { source: 'db.createLead', listId }),
+        // ENG-3401: the email validation result is the validator's alone (setLeadEmailValidation): a lead created through any route (public form, webhook, import) carries none it wrote itself.
+        customFields: withStoredEmailValidation(sanitizeCustomFields(leadData.customFields, { source: 'db.createLead', listId }), undefined) as Record<string, any>,
         engagements: [],
         isICP: 0,
         isEngaged: 0,
@@ -8416,6 +8418,26 @@ export const crmDb = {
       // here so the same UpdateExpression cleans the row in-place.
       const existingLeadForGuard: any = await this.getLeadById(listId, leadId);
 
+      // ENG-3401: the email validation result is the validator's alone (setLeadEmailValidation), so no caller of updateLead can write it (a public form, a
+      // webhook, an import merge, the API), erase it (a full customFields map that leaves it out), or let it outlive the address it checked.
+      if (existingLeadForGuard) {
+        const storedCf = existingLeadForGuard.customFields;
+        const stored = storedCf && typeof storedCf === 'object' ? storedCf.email_validation : undefined;
+        if (updates.customFields) {
+          let cf = withStoredEmailValidation(updates.customFields, storedCf) as Record<string, any>;
+          if (stored !== undefined && !updates.customFieldsKeyMerge && !('email_validation' in cf)) cf = { ...cf, email_validation: stored };
+          updates = { ...updates, customFields: cf };
+        }
+        const norm = (v: unknown) => String(v ?? '').trim().toLowerCase();
+        if (stored && typeof stored === 'object' && updates.email !== undefined && norm(updates.email) !== norm(existingLeadForGuard.email) && norm(stored.email) !== norm(existingLeadForGuard.email)) {
+          // The address is being changed: the result was for the old one. Say so in the result itself (a result that names an address is not read for another).
+          const bound = { ...stored, email: norm(existingLeadForGuard.email) };
+          updates = updates.customFields
+            ? { ...updates, customFields: { ...updates.customFields, email_validation: bound } }
+            : { ...updates, customFields: { email_validation: bound }, customFieldsKeyMerge: true };
+        }
+      }
+
       // CRM extension: accountOwnerUserId. Supports null => REMOVE.
       if (updates.accountOwnerUserId !== undefined) {
         if (updates.accountOwnerUserId === null || updates.accountOwnerUserId === '') {
@@ -9527,7 +9549,7 @@ export const crmDb = {
             title: lead.title || '',
             notes: lead.notes || '',
             companyLinkedin: lead.companyLinkedin?.trim() || '',
-            customFields: sanitizeCustomFields(lead.customFields, { source: 'db.batchCreateLeads.newLead', listId, leadId }),
+            customFields: withStoredEmailValidation(sanitizeCustomFields(lead.customFields, { source: 'db.batchCreateLeads.newLead', listId, leadId }), undefined) as Record<string, any>, // ENG-3401: see createLead
             syncMetadata: lead.syncMetadata || {},
             engagements: [], // Initialize with empty array
             isICP: 0,

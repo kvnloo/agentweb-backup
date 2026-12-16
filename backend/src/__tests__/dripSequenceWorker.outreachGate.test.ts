@@ -102,6 +102,7 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     const stats = await run(lead('deliverable'));
     expect(stats.sent).toBe(1);
     expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    expect(mockRecipientTrust).toHaveBeenCalledWith(['user-1'], 'lead@acme.io'); // the owner and the address that is actually written to
   });
 
   it('HOLDS a new enrollment whose lead has no validation result: nothing sent, snoozed, not advanced', async () => {
@@ -180,10 +181,12 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     expect(stats.skipped).toBe(1);
   });
 
-  it('holds when the address lookup fails for an enrollment under the gate, and leaves an older enrollment to the lead\'s own record', async () => {
+  it('a lookup that fails holds an enrollment under the gate (a quiet retry, not an error every tick), and leaves an older enrollment to the lead\'s own record', async () => {
     mockRecipientTrust.mockRejectedValue(new Error('dynamo'));
     const held = await run(lead('deliverable'));
     expect(held.sent).toBe(0);
+    expect(held.errors).toBe(0);
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
     jest.clearAllMocks();
     jest.spyOn(Date, 'now').mockReturnValue(TODAY);
     db.claimEnrollment.mockResolvedValue(true);

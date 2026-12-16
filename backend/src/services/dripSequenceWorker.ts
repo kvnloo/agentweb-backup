@@ -49,7 +49,7 @@ const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
 
 class OutreachHeldError extends Error {
-  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : 'not validated'}`); this.name = 'OutreachHeldError'; }
+  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : trust === 'unchecked' ? 'could not be checked against email validation' : 'not validated'}`); this.name = 'OutreachHeldError'; }
 }
 
 /**
@@ -365,7 +365,7 @@ async function sendEmailStep(
     const [byAddress] = await recipientTrust([enrollment.userId], recipient);
     if (byAddress) trust = byAddress.trust;
   } catch (e) {
-    if (holdUnvalidated) throw e;
+    if (holdUnvalidated) throw new OutreachHeldError('unchecked'); // held and looked at again later, not retried every tick as an error
   }
   if (trust === 'undeliverable') {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: the lead's address was found undeliverable by email validation`);

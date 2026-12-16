@@ -18,7 +18,7 @@ export function emailTrustReading(lead: unknown): TrustReading {
   if (!v || typeof v !== 'object') return { trust: 'unvalidated' };
   if (typeof v.email === 'string' && v.email.trim().toLowerCase() !== String(l?.email ?? '').trim().toLowerCase()) return { trust: 'unvalidated' };
   const at = typeof v.checkedAt === 'string' ? Date.parse(v.checkedAt) : typeof v.checkedAt === 'number' ? v.checkedAt : NaN;
-  const checkedAt = Number.isFinite(at) ? at : undefined;
+  const checkedAt = Number.isFinite(at) && at <= Date.now() + 24 * 3600 * 1000 ? at : undefined; // a date in the future is not a date
   if (v.status === 'deliverable') return { trust: v.isCatchAll === true ? 'risky' : 'deliverable', checkedAt };
   if (v.status === 'undeliverable') return { trust: 'undeliverable', checkedAt };
   if (v.status === 'risky') return { trust: 'risky', checkedAt };

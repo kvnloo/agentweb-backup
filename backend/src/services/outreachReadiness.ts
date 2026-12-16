@@ -1,5 +1,6 @@
 import { recipientTrust } from './contactGuard';
 import { youngSenderWarning } from './senderDomainAge';
+import type { EmailTrust } from './emailTrust';
 
 /**
  * ENG-3401: one check before cold outreach goes out, so what happened to Keensight (41 emails, 27 bounced, nothing verified, nobody asked) cannot be
@@ -26,6 +27,8 @@ export interface OutreachInput {
   recipients: unknown[];
   senderEmail?: string;
   warmupStartedAt?: string;
+  /** The recipient is a lead of ours whose own row says this: used when the address lookup finds nothing (a lead stored as `Name <a@b>`). */
+  leadTrust?: EmailTrust;
 }
 
 export const EMPTY_OUTREACH_CHECK: OutreachCheck = { leads: 0, undeliverable: [], risky: [], unvalidated: [], senderWarnings: [], needsConfirmation: false };
@@ -33,7 +36,8 @@ export const EMPTY_OUTREACH_CHECK: OutreachCheck = { leads: 0, undeliverable: []
 export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck> {
   // A reply is checked like any other send: the id of an earlier message proves nothing about who the new message goes to (Outlook ignores it, and Gmail does
   // not compare the recipients with that message), so it cannot waive the check.
-  const trusts = await recipientTrust(input.userIds, ...input.recipients);
+  let trusts = await recipientTrust(input.userIds, ...input.recipients);
+  if (trusts.length === 0 && input.leadTrust) trusts = [{ address: String(input.recipients[0] ?? ''), trust: input.leadTrust }];
   if (trusts.length === 0) return EMPTY_OUTREACH_CHECK;
   const pick = (t: string) => trusts.filter((x) => x.trust === t).map((x) => x.address);
   const undeliverable = pick('undeliverable');

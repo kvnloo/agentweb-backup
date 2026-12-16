@@ -2737,7 +2737,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       {
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');
         const refusal = await outreachGateRefusal(
-          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
           opts.acknowledgeUnverified === true, { userId },
         );
         if (refusal) return refusal;
