@@ -296,7 +296,8 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
 
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
-      expect(mockList.mock.calls[0][0].q).toBe(`from:${LEAD} after:${Math.floor(Date.parse('2026-12-01T00:00:00.000Z') / 1000)} -in:sent -in:drafts`);
+      expect(mockList.mock.calls[0][0].q).toBe(`from:${LEAD} after:${Math.floor(Date.parse('2026-12-01T00:00:00.000Z') / 1000)} -in:sent -in:drafts -in:spam`);
+      expect(mockList.mock.calls[0][0].includeSpamTrash).toBe(true); // a message the owner deleted unread-then-trashed is still the lead answering
     });
 
     it('does not stop on an automatic answer from the lead in a new conversation', async () => {

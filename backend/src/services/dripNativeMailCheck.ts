@@ -18,6 +18,9 @@ export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
  */
 /** Where a bounce quotes the mail it is about: its words, and the addresses in its headers, are ours, not the server's. */
 const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:|^[ \t]*(?:received|return-path|mime-version):/im;
+/** Enrollments that began before this are not known to have every send recorded (the ids were first kept for the sends after the deploy). */
+export const NATIVE_SENDS_RECORDED_FROM_MS = Date.parse('2026-12-17T00:00:00Z');
+const FINAL_RECIPIENT_FIELD = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
@@ -53,17 +56,24 @@ function mentions(text: string, address: string): boolean {
  * Is one of the addresses in a To/Cc value the sending mailbox, one of its plus-tagged or Gmail-dotted spellings, or another address at the same domain (an alias,
  * a send-as address)? A message to nobody of ours (a promotion that BCC'd it) is not.
  */
+const FREE_MAIL = new Set(['gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'yahoo.com', 'icloud.com', 'me.com', 'aol.com', 'proton.me', 'protonmail.com']);
 function addressedToMailbox(recipients: string, own: string): boolean {
   const norm = (a: string) => {
-    const [local, domain = ''] = a.toLowerCase().split('@');
-    const gmail = domain === 'gmail.com' || domain === 'googlemail.com';
+    const at = a.lastIndexOf('@');
+    const local = at < 0 ? a : a.slice(0, at);
+    let domain = at < 0 ? '' : a.slice(at + 1);
+    if (domain === 'googlemail.com') domain = 'gmail.com';
     const base = local.split('+')[0];
-    return { local: gmail ? base.replace(/\./g, '') : base, domain: domain === 'googlemail.com' ? 'gmail.com' : domain };
+    return { local: domain === 'gmail.com' ? base.replace(/\./g, '') : base, domain };
   };
-  const mine = norm(own);
-  return (recipients.toLowerCase().match(/[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? []).some((a) => {
-    const r = norm(a);
-    return r.domain === mine.domain;
+  const mine = norm(own.toLowerCase());
+  // Split into tokens and read the text around each at-sign: a scan for the whole address shape is quadratic on a long run with no at-sign, and a header is the lead's to write.
+  return recipients.slice(0, 8192).toLowerCase().split(/[\s,;:<>"()]+/).some((token) => {
+    if (token.lastIndexOf('@') <= 0) return false;
+    const r = norm(token);
+    if (r.domain !== mine.domain) return false;
+    // On a mail provider's own domain "the same domain" means nothing: it must be the mailbox itself (or its plus-tag / dotted spelling).
+    return FREE_MAIL.has(mine.domain) ? r.local === mine.local : true;
   });
 }
 
@@ -143,7 +153,8 @@ const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].fla
 
 /** The addresses a bounce names as failed, where it names any. */
 function failedRecipients(m: ThreadMessage): string[] {
-  const named = [...cap(m.deliveryStatusText).matchAll(RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
+  // Final-Recipient only: Original-Recipient is where the message was ADDRESSED (a list or alias that expanded to several people), not who it failed for.
+  const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
 }
 
@@ -155,7 +166,14 @@ export interface ThreadVerdict {
 }
 
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
-export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ownAddress?: string, searchOnly: ReadonlySet<string> = new Set()): ThreadVerdict {
+export function evaluateSentThread(
+  messages: ThreadMessage[],
+  sentTo: string,
+  ownAddress?: string,
+  searchOnly: ReadonlySet<string> = new Set(),
+  /** Some of the enrollment's earlier sends were not recorded (it began before ids were kept): a reply to one of those cites a message we do not know, and must still count. */
+  repliesToOtherMessagesCount = false,
+): ThreadVerdict {
   const to = addressOf(sentTo);
   const sent = messages.find((m) => m.isCorrelatedSend);
   if (!sent) throw new Error('the sent message was not found in the conversation');
@@ -180,9 +198,13 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     // Mail that was found only by searching for the lead's address (not in our conversation) does not count when it answers something else (it replies to, or
     // references, another message) or is bulk mail (a list header): a newsletter or a reply to another sequence from the same address is not this lead answering
     // this email. A fresh message with neither ("please stop emailing me") still counts.
-    if (searchOnly.has(m.id) && !citesOurs && (headerOf(m, 'in-reply-to') || headerOf(m, 'references') || headerOf(m, 'list-id') || headerOf(m, 'list-unsubscribe'))) continue;
+    if (searchOnly.has(m.id) && !citesOurs && (((headerOf(m, 'in-reply-to') || headerOf(m, 'references')) && !repliesToOtherMessagesCount) || headerOf(m, 'list-id') || headerOf(m, 'list-unsubscribe'))) continue;
     // ...and it must be addressed to the sending mailbox (a promotion that BCC'd it is not a message to us).
-    if (searchOnly.has(m.id) && !citesOurs && own && !addressedToMailbox(`${headerOf(m, 'to')} ${headerOf(m, 'cc')}`, own)) continue;
+    if (searchOnly.has(m.id) && !citesOurs && own) {
+      const recipients = `${headerOf(m, 'to')} ${headerOf(m, 'cc')}`;
+      const sentFrom = addressOf(sent.from); // a send-as address the account writes from
+      if (!addressedToMailbox(recipients, own) && !(sentFrom.includes('@') && addressedToMailbox(recipients, sentFrom))) continue;
+    }
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
@@ -286,7 +308,7 @@ export async function checkNativeMailbox(
               .filter((m) => !known.has(m.id))
           : [];
         const messages = [...thread, ...more];
-        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)));
+        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS);
         if (verdict.why.length) {
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
