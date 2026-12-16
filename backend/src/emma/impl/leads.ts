@@ -2612,7 +2612,7 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean } = {}): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean; unattended?: boolean } = {}): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
 
@@ -2738,7 +2738,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');
         const refusal = await outreachGateRefusal(
           { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
-          opts.acknowledgeUnverified === true, { userId },
+          opts.acknowledgeUnverified === true, { userId, unattended: opts.unattended === true },
         );
         if (refusal) return refusal;
       }

@@ -986,7 +986,7 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
@@ -1125,7 +1125,7 @@ export async function sendEmailFromConfiguredSender(
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
         { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
-        params.acknowledgeUnverified === true, { userId },
+        params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
     }

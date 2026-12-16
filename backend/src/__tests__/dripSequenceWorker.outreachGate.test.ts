@@ -152,7 +152,9 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     await run(lead());
     expect(db.exitEnrollment).not.toHaveBeenCalled();
     const retryAt = Date.parse((db.snoozeEnrollment as jest.Mock).mock.calls[0][1]);
-    expect(retryAt - Date.parse('2027-01-10T00:00:00Z')).toBe(24 * 3600 * 1000);
+    const lateDelay = retryAt - Date.parse('2027-01-10T00:00:00Z');
+    expect(lateDelay).toBeGreaterThanOrEqual(24 * 3600 * 1000); // daily, plus up to two hours of jitter so a bulk enrol does not wake together
+    expect(lateDelay).toBeLessThan(26 * 3600 * 1000);
   });
 
   it('asks for a validation of an unvalidated address when it holds (nothing else would ever validate a lead a webhook or Emma added); not for a risky one', async () => {
@@ -198,7 +200,8 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
   it('a hold is looked at again in six hours while the enrollment is young', async () => {
     await run(lead());
     const retryAt = Date.parse((db.snoozeEnrollment as jest.Mock).mock.calls[0][1]);
-    expect(retryAt - TODAY).toBe(6 * 3600 * 1000);
+    expect(retryAt - TODAY).toBeGreaterThanOrEqual(6 * 3600 * 1000); // six hours, plus up to two hours of jitter
+    expect(retryAt - TODAY).toBeLessThan(8 * 3600 * 1000);
   });
 
   it('an enrollment whose date cannot be read is held, not waved through', async () => {
