@@ -17,7 +17,8 @@ describe('evaluateSentThread', () => {
   it.each<[string, Partial<ThreadMessage>, boolean]>([
     ['the lead, whatever the address case', { from: 'Pat <Lead@Contractor.com>' }, true],
     ['an image-only reply from the lead', { bodyText: '' }, true],
-    ['another address answering our exact message', { from: 'pat@home.com', headers: { references: '<a@b> <out-1@x>' } }, true],
+    ['another address answering our exact message', { from: 'pat@home.com', headers: { 'in-reply-to': '<out-1@x>' } }, true],
+    ['a third party answering a forward of ours (our id only in References)', { from: 'pat@home.com', headers: { 'in-reply-to': '<fwd-1@x>', references: '<out-1@x> <fwd-1@x>' } }, false],
     ['another address answering some other message', { from: 'pat@home.com', headers: { 'in-reply-to': '<other@x>' } }, false],
     ['a message from before our send', { receivedAt: '2026-11-30T00:00:00Z' }, false],
     ['the mailbox owner', { fromMailbox: true }, false],
@@ -107,9 +108,9 @@ describe('a delivery report with a block for each recipient', () => {
 describe('evaluateSentThread: what is and is not the lead answering', () => {
   const OWN = 'me@x.com';
   it("a message written from the sending mailbox's own address is never the lead's reply", () => {
-    const copy = msg({ id: 'copy', from: `Owner <${OWN}>`, bodyText: 'a copy of our mail without the SENT label' });
+    const copy = msg({ id: 'copy', from: `Owner <${OWN}>`, bodyText: 'a copy of our mail without the SENT label', headers: { 'in-reply-to': '<out-1@x>' } });
     expect(evaluateSentThread([sent, copy], LEAD, OWN).replied).toBe(false);
-    expect(evaluateSentThread([sent, copy], LEAD).replied).toBe(false); // from neither the lead nor citing our mail, as before
+    expect(evaluateSentThread([sent, copy], LEAD).replied).toBe(true); // without the guard, citing our Message-ID would count
   });
 
   it('a message that cites our Message-ID is a reply even when its timestamp is earlier than the send (clock skew)', () => {
@@ -126,5 +127,30 @@ describe('evaluateSentThread: what is and is not the lead answering', () => {
     const verdict = evaluateSentThread([sent, msg({ id: 'r9' })], LEAD, OWN);
     expect(verdict.why).toEqual(['reply:r9:human_reply:from-lead']);
     expect(JSON.stringify(verdict.why)).not.toContain('@');
+  });
+});
+
+describe('evaluateSentThread: the words of our own subject, bounces on providers that name no recipient', () => {
+  const OWN = 'me@x.com';
+  const sentWithSubject = (subject: string) => ({ ...sent, subject });
+
+  it("a human reply to a subject that contains an out-of-office phrase is still a reply", () => {
+    const subject = "Never miss a call when you're out of the office";
+    const reply = msg({ id: 'r1', subject: `Re: ${subject}`, bodyText: 'Yes, call me Friday.' });
+    expect(evaluateSentThread([sentWithSubject(subject), reply], LEAD, OWN).replied).toBe(true);
+  });
+
+  it('a real automatic reply to that subject is still not a reply', () => {
+    const subject = "Never miss a call when you're out of the office";
+    const auto = msg({ id: 'a1', subject: `Automatic reply: ${subject}`, bodyText: 'I am away until Monday.' });
+    expect(evaluateSentThread([sentWithSubject(subject), auto], LEAD, OWN).replied).toBe(false);
+  });
+
+  it('a bounce that names no recipient counts for the lead only when it mentions the lead (Outlook)', () => {
+    const base = { from: 'postmaster@outlook.com', subject: 'Undeliverable: Hi', headers: { 'content-type': 'multipart/report; report-type=delivery-status' } };
+    const forThem = msg({ ...base, bodyText: 'Your message to jon@theirco.con could not be delivered. 550 5.1.1 RESOLVER.ADR.RecipNotFound' });
+    const forLead = msg({ ...base, bodyText: `Your message to ${LEAD} could not be delivered. 550 5.1.1 RESOLVER.ADR.RecipNotFound` });
+    expect(evaluateSentThread([sent, forThem], LEAD, OWN).bounce).toBeNull();
+    expect(evaluateSentThread([sent, forLead], LEAD, OWN).bounce).toBe('hard');
   });
 });

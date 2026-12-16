@@ -151,6 +151,8 @@ export interface IEmailService {
   sendEmail(userId: string, accountId: string, params: SendEmailParams): Promise<SentEmailResult>;
   /** Every message in the conversation of one sent message. Throws when it cannot be read in full. */
   getSentThread?(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]>;
+  /** Mail this mailbox received from one address since a time, in any conversation (a reply that changed the subject starts a new one). Optional. */
+  findInboundFrom?(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]>;
 }
 
 // ── Supported email platforms ──────────────────────────────────────────────

@@ -9,6 +9,7 @@
 const mockSend = jest.fn();
 const mockThreadGet = jest.fn();
 const mockList = jest.fn();
+const mockMessageGet = jest.fn();
 const mockGetAccountById = jest.fn();
 
 jest.mock('googleapis', () => ({
@@ -16,7 +17,7 @@ jest.mock('googleapis', () => ({
     auth: { OAuth2: jest.fn().mockImplementation(() => ({ setCredentials: jest.fn() })) },
     gmail: jest.fn(() => ({
       users: {
-        messages: { send: (...a: any[]) => mockSend(...a), list: (...a: any[]) => mockList(...a) },
+        messages: { send: (...a: any[]) => mockSend(...a), list: (...a: any[]) => mockList(...a), get: (...a: any[]) => mockMessageGet(...a) },
         threads: { get: (...a: any[]) => mockThreadGet(...a) },
       },
     })),
@@ -109,7 +110,7 @@ beforeEach(() => {
   const { google } = jest.requireMock('googleapis');
   google.auth.OAuth2.mockImplementation(() => ({ setCredentials: jest.fn() }));
   google.gmail.mockImplementation(() => ({
-    users: { messages: { send: mockSend, list: mockList }, threads: { get: mockThreadGet } },
+    users: { messages: { send: mockSend, list: mockList, get: mockMessageGet }, threads: { get: mockThreadGet } },
   }));
   jest.requireMock('../config/integrations').getGmailConfig.mockResolvedValue({ clientId: 'c', clientSecret: 's' });
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
@@ -286,6 +287,59 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(db.snoozeEnrollment).toHaveBeenCalled();
   });
 
+  describe('replies the sent message\'s own thread cannot show', () => {
+    it('stops on a reply that changed the subject and so started a new Gmail conversation', async () => {
+      mockList.mockResolvedValue({ data: { messages: [{ id: 'gm-9', threadId: 'th-9' }] } });
+      mockMessageGet.mockResolvedValue({ data: inbound({ Subject: 'Re: [EXTERNAL] Step 1', 'In-Reply-To': '<out-1@mail.gmail.com>' }, 'Yes please.', { id: 'gm-9', threadId: 'th-9' }) });
+
+      await sendStep1ThenRunStep2();
+
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+      expect(mockList.mock.calls[0][0].q).toBe(`from:${LEAD} after:${Math.floor(Date.parse('2026-12-01T00:00:00.000Z') / 1000)} -in:sent -in:drafts`);
+    });
+
+    it('does not stop on an automatic answer from the lead in a new conversation', async () => {
+      mockList.mockResolvedValue({ data: { messages: [{ id: 'gm-9', threadId: 'th-9' }] } });
+      mockMessageGet.mockResolvedValue({ data: inbound({ Subject: 'Automatic reply: hello', 'Auto-Submitted': 'auto-replied' }, 'Away.', { id: 'gm-9', threadId: 'th-9' }) });
+      await sendStep1ThenRunStep2();
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('defers, and sends nothing, when the search itself fails', async () => {
+      mockList.mockRejectedValue(new Error('quota'));
+      await sendStep1ThenRunStep2();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(db.snoozeEnrollment).toHaveBeenCalled();
+    });
+
+    it('never searches with an address that could carry search operators', async () => {
+      Object.assign(enrollment, { leadEmail: 'a b@x.com) OR (from:boss@y.com' });
+      (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: 'a b@x.com) OR (from:boss@y.com' });
+      await processDueEnrollments();
+      expect(mockList).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a human reply to a step whose subject contains an out-of-office phrase still stops the sequence', async () => {
+    const subject = "Never miss a call when you're out of the office";
+    db.getSequence.mockResolvedValue({ ...sequence(), steps: [1, 2, 3].map((n) => ({ stepId: `s${n}`, stepNumber: n, delayDays: 0, channel: 'email', subject, bodyHtml: '<p>hello</p>' })) } as any);
+    mockThreadGet.mockResolvedValue({ data: { messages: [{ ...outbound, payload: { ...outbound.payload, headers: header({ From: MAILBOX, To: LEAD, Subject: subject, 'Message-ID': '<out-1@mail.gmail.com>' }) } }, inbound({ Subject: `Re: ${subject}` }, 'Yes, call me Friday.')] } });
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it('reading a hostile HTML reply with tens of thousands of unclosed tags does not stall the worker', async () => {
+    const hostile = { ...inbound({}, ''), payload: { mimeType: 'text/html', headers: header({ From: `Lead <${LEAD}>`, Subject: 'Re: Step 1', 'In-Reply-To': '<out-1@mail.gmail.com>' }), body: { data: b64(`${'<blockquote>'.repeat(60000)}${'<!--'.repeat(30000)}yes`) } } };
+    mockThreadGet.mockResolvedValue({ data: { messages: [outbound, hostile] } });
+    const started = Date.now();
+    await sendStep1ThenRunStep2();
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
   describe('enrollments already in flight, with no recorded ids', () => {
     beforeEach(() => Object.assign(enrollment, { currentStep: 1, lastEmailSentAt: '2026-12-01T10:00:00.500Z' }));
 
@@ -303,13 +357,51 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(mockSend).toHaveBeenCalledTimes(1); // the due step goes out as it did before ENG-3401
     });
 
-    it('does not consult a mailbox when the previous step went out through Resend', async () => {
-      (settingsService.getSetting as jest.Mock).mockResolvedValue({
-        settingValue: JSON.stringify({ senders: [{ id: 'r1', email: 'hi@acme.com', fromName: 'A' }], defaultSenderId: 'r1' }),
-      });
+  });
+
+  it('does not consult a mailbox for an email that went out through Resend', async () => {
+    Object.assign(enrollment, { currentStep: 1, lastEmailSentAt: '2026-12-01T10:00:00.500Z', emailSends: [{ provider: 'resend', messageId: 'r1', to: LEAD }] });
+    await processDueEnrollments();
+    expect(mockThreadGet).not.toHaveBeenCalled();
+    expect(mockList).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  describe('a mailbox that cannot be read', () => {
+    const unreadable = () => mockThreadGet.mockRejectedValue(new Error('invalid_grant'));
+    const sendStep1 = async () => { await processDueEnrollments(); expect(mockSend).toHaveBeenCalledTimes(1); };
+
+    it('is retried, and remembered as unreadable, until 72 hours have passed', async () => {
+      await sendStep1();
+      unreadable();
+      enrollment.mailDeferredSince = new Date(Date.now() - 71 * 3600_000).toISOString();
       await processDueEnrollments();
-      expect(mockList).not.toHaveBeenCalled();
-      expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), true);
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(mockSend).toHaveBeenCalledTimes(1);
     });
+
+    it('stops the enrollment after 72 hours, sending nothing', async () => {
+      await sendStep1();
+      unreadable();
+      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
+      const stats = await processDueEnrollments();
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(stats.exited).toBe(1);
+    });
+  });
+
+  it('a second pass that starts while the first is running does nothing', async () => {
+    let release!: () => void;
+    db.getAllDueEnrollments.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve([{ ...enrollment }] as any); }));
+    const first = processDueEnrollments();
+    const second = await processDueEnrollments();
+    expect(second).toEqual({ processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 });
+    expect(db.getAllDueEnrollments).toHaveBeenCalledTimes(1);
+    release();
+    await first;
+    expect(mockSend).toHaveBeenCalledTimes(1);
   });
 });

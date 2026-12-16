@@ -79,6 +79,22 @@ export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProvide
 
 // ── GmailService ───────────────────────────────────────────────────────────
 
+/** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
+const MAX_REPLY_HTML_CHARS = 30_000;
+
+/** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
+function htmlReplyToText(html: string): string {
+  const lower = html.toLowerCase();
+  const start = lower.indexOf('<blockquote');
+  const end = lower.lastIndexOf('</blockquote');
+  let kept = html;
+  if (start !== -1 && end > start) {
+    const close = html.indexOf('>', end);
+    kept = `${html.slice(0, start)} ${close === -1 ? '' : html.slice(close + 1)}`;
+  }
+  return htmlToPlainText(kept.slice(0, MAX_REPLY_HTML_CHARS));
+}
+
 export class GmailService implements IEmailService {
 
   // ── Token management ─────────────────────────────────────────────────────
@@ -536,6 +552,29 @@ export class GmailService implements IEmailService {
     for (const child of part?.parts || []) this.collectThreadText(child, out);
   }
 
+  /** One Gmail message as the reply check reads it. `sentId` is the message the enrollment sent, when this is its thread. */
+  private toThreadMessage(m: gmail_v1.Schema$Message, sentId?: string): ThreadMessage {
+    const headers: Record<string, string | string[]> = {};
+    for (const h of m.payload?.headers || []) {
+      if (h.name) headers[h.name.toLowerCase()] = h.value || '';
+    }
+    const text = { plain: [] as string[], html: [] as string[], status: [] as string[] };
+    this.collectThreadText(m.payload, text);
+    const labels = m.labelIds || [];
+    return {
+      id: m.id || '',
+      isCorrelatedSend: !!sentId && m.id === sentId,
+      fromMailbox: labels.includes('SENT') || labels.includes('DRAFT'),
+      from: String(headers.from || ''),
+      subject: String(headers.subject || ''),
+      headers,
+      // Quoted history sits in <blockquote>; drop it so the quoted mail is not read as the reply.
+      bodyText: text.plain.join('\n').trim() || htmlReplyToText(text.html.join('\n')),
+      deliveryStatusText: text.status.join('\n') || undefined,
+      receivedAt: this.receivedAtIso(m.internalDate),
+    };
+  }
+
   async getSentThread(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]> {
     if (!ref.threadId) throw new Error('Gmail sent message has no thread id');
     const gmail = await this.getGmailClient(userId, accountId);
@@ -543,29 +582,28 @@ export class GmailService implements IEmailService {
       gmail.users.threads.get({ userId: 'me', id: ref.threadId!, format: 'full' })
     );
     if (!data.messages?.length) throw new Error('Gmail returned an empty thread');
+    return data.messages.map((m) => this.toThreadMessage(m, ref.messageId));
+  }
 
-    return data.messages.map((m): ThreadMessage => {
-      const headers: Record<string, string | string[]> = {};
-      for (const h of m.payload?.headers || []) {
-        if (h.name) headers[h.name.toLowerCase()] = h.value || '';
-      }
-      const text = { plain: [] as string[], html: [] as string[], status: [] as string[] };
-      this.collectThreadText(m.payload, text);
-      const labels = m.labelIds || [];
-      return {
-        id: m.id || '',
-        isCorrelatedSend: m.id === ref.messageId,
-        fromMailbox: labels.includes('SENT') || labels.includes('DRAFT'),
-        from: String(headers.from || ''),
-        subject: String(headers.subject || ''),
-        headers,
-        // Quoted history sits in <blockquote>; drop it so the quoted mail is not read as the reply.
-        bodyText: text.plain.join('\n').trim()
-          || htmlToPlainText(text.html.join('\n').replace(/<blockquote\b[\s\S]*<\/blockquote\s*>/gi, ' ')),
-        deliveryStatusText: text.status.join('\n') || undefined,
-        receivedAt: this.receivedAtIso(m.internalDate),
-      };
-    });
+  /**
+   * Mail this mailbox received from one address since a time, in any conversation. A reply that changes the subject ("Re: [EXTERNAL] ...")
+   * starts a new Gmail conversation, which the sent message's own thread never shows. At most the ten newest.
+   */
+  async findInboundFrom(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]> {
+    // The address goes into a Gmail search: only a plain address is searched for, never one that could carry search operators.
+    if (!/^[^\s()"'<>{}:,;\\]+@[^\s()"'<>{}:,;\\]+$/.test(query.from)) return [];
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts`, maxResults: 10 })
+    );
+    const out: ThreadMessage[] = [];
+    for (const ref of data.messages || []) {
+      if (!ref.id) continue;
+      const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+      out.push(this.toThreadMessage(m));
+    }
+    return out;
   }
 
   /**
