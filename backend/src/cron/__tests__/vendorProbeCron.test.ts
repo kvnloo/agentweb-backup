@@ -62,7 +62,7 @@ describe('vendor probe', () => {
     expect(getVendorHealth()).toEqual([]);
   });
 
-  it('the first failure time survives a restart (a deploy replaces the process): it is kept in the shared store', async () => {
+  const memStore = () => {
     const rows = new Map<string, string>();
     const store: VendorStateStore = {
       async create(n, v) { if (rows.has(n)) return false; rows.set(n, v); return true; },
@@ -70,13 +70,53 @@ describe('vendor probe', () => {
       async swap(n, next, expected) { if (rows.get(n) !== expected) return false; rows.set(n, next); return true; },
       async remove(n, expected) { if (expected === undefined || rows.get(n) === expected) rows.delete(n); },
     };
+    return { rows, store };
+  };
+  const NAME = 'vendor-alert:probe-first-error:enrich.so';
+
+  it('the first failure time survives a restart (a deploy replaces the process): it is kept in the shared store', async () => {
+    const { rows, store } = memStore();
     __setVendorStateStoreForTests(store);
     await runVendorProbe(at(T0));
+    expect(rows.get(NAME)).toBe(`${T0}|${T0}`);
     __resetVendorProbeForTests(); // the process restarts: its memory is gone, the table is not
-    await runVendorProbe(at(T0 + 19 * HOUR));
+    await runVendorProbe(at(T0 + 6 * HOUR));
+    await runVendorProbe(at(T0 + 12 * HOUR));
+    await runVendorProbe(at(T0 + 17 * HOUR));
+    expect(getVendorHealth()).toEqual([]);
+    await runVendorProbe(at(T0 + 18 * HOUR));
+    expect(rows.get(NAME)).toBe(`${T0}|${T0 + 18 * HOUR}`); // the start stays, the last failure moves
     expect(getVendorHealth()).toEqual([expect.objectContaining({ kind: 'unavailable' })]);
     await runVendorProbe({ validate: async () => ({}), now: () => T0 + 20 * HOUR });
-    expect(rows.has('vendor-alert:probe-first-error:enrich.so')).toBe(false); // an answer clears it
+    expect(rows.has(NAME)).toBe(false); // an answer clears it
+  });
+
+  it('an old row that was never cleared (the table does not expire rows) is an old streak: one failure days later is not 18 hours', async () => {
+    const { rows, store } = memStore();
+    rows.set(NAME, `${T0 - 72 * HOUR}|${T0 - 70 * HOUR}`);
+    __setVendorStateStoreForTests(store);
+    await runVendorProbe(at(T0));
+    expect(getVendorHealth()).toEqual([]);
+    expect(rows.get(NAME)).toBe(`${T0}|${T0}`);
+  });
+
+  it('a row another instance just removed (create refused, read finds nothing) is not read as 1970', async () => {
+    const { rows, store } = memStore();
+    let first = true;
+    const racing: VendorStateStore = { ...store, async create(n, v, t) { if (first) { first = false; return false; } return store.create(n, v, t); } };
+    __setVendorStateStoreForTests(racing);
+    await runVendorProbe(at(T0));
+    expect(getVendorHealth()).toEqual([]);
+    expect(rows.get(NAME)).toBe(`${T0}|${T0}`);
+  });
+
+  it('falls back to its own memory when the shared store is down', async () => {
+    const down: VendorStateStore = { create: async () => { throw new Error('down'); }, read: async () => { throw new Error('down'); }, swap: async () => { throw new Error('down'); }, remove: async () => { throw new Error('down'); } };
+    __setVendorStateStoreForTests(down);
+    for (const h of [0, 6, 12, 17]) await runVendorProbe(at(T0 + h * HOUR));
+    expect(getVendorHealth()).toEqual([]);
+    await runVendorProbe(at(T0 + 18 * HOUR));
+    expect(getVendorHealth()).toEqual([expect.objectContaining({ kind: 'unavailable' })]);
   });
 
   it('skips where the service is not set up on this server', async () => {
