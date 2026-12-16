@@ -406,7 +406,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
   });
 
   describe('a mailbox that cannot be read', () => {
-    const unreadable = () => mockThreadGet.mockRejectedValue(new Error('socket hang up')); // a failure of this read, not of the account
+    const unreadable = () => mockThreadGet.mockRejectedValue(new Error('Requested entity was not found.')); // a failure of this read (not of the account, not an outage that ends by itself)
     const sendStep1 = async () => { await processDueEnrollments(); expect(mockSend).toHaveBeenCalledTimes(1); };
 
     it('is retried, and remembered as unreadable, until 72 hours have passed', async () => {
@@ -443,6 +443,18 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000); // looked at again in about six hours, not every tick
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
+
+    it('a provider outage that lasts longer than the give-up window never ends the enrollment (503 / rate limit / timeout end by themselves)', async () => {
+      await sendStep1();
+      for (const message of ['Backend Error 503', 'rateLimitExceeded', 'mailbox read timed out']) {
+        db.exitEnrollment.mockClear();
+        mockThreadGet.mockRejectedValue(new Error(message));
+        enrollment.mailDeferredSince = new Date(Date.now() - 100 * 3600_000).toISOString();
+        enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+        await processDueEnrollments();
+        expect(db.exitEnrollment).not.toHaveBeenCalled();
+      }
+    });
 
     it('one send from a disconnected mailbox makes the enrollment wait, whatever the last read said (account-level wins over the order of the failures)', async () => {
       await sendStep1();

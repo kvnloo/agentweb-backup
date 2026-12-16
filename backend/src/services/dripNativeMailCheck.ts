@@ -38,6 +38,9 @@ export class NativeMailCheckDeferredError extends Error {
 }
 const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read|mail service not enabled|invalid (?:authentication )?credentials|mailbox is either inactive|soft-deleted|hosted on-premise/i;
 
+/** The provider itself is failing or slow (a Gmail/Graph outage, rate limiting, a timeout): it ends by itself, so an enrollment waits for it and is never given up on. */
+const PROVIDER_OUTAGE = /\b(?:429|5\d\d)\b|backendError|rateLimitExceeded|userRateLimitExceeded|service unavailable|temporarily unavailable|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up/i;
+const unreachable = (message: string) => ACCOUNT_LEVEL_PROBLEM.test(message) || PROVIDER_OUTAGE.test(message);
 
 /** `text` names the address, not a longer one that merely contains it (`ann@acme.com` is not in `joann@acme.com`). */
 function mentions(text: string, address: string): boolean {
@@ -331,13 +334,13 @@ export async function checkNativeMailbox(
         }
       } catch (error) {
         problem = error instanceof Error ? error.message : 'unknown error'; // a later thread may still hold a definite answer
-        if (ACCOUNT_LEVEL_PROBLEM.test(problem)) accountProblem = true;
+        if (unreachable(problem)) accountProblem = true;
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
   } catch (error) {
     problem = error instanceof Error ? error.message : 'unknown error';
-    if (ACCOUNT_LEVEL_PROBLEM.test(problem)) accountProblem = true;
+    if (unreachable(problem)) accountProblem = true;
   }
 
   if (hardBounce) return 'bounced';
