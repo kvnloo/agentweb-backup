@@ -190,3 +190,27 @@ describe('HubspotAdapter.pullContacts — email-less contacts resolved by stored
   });
 });
 
+describe('HubspotAdapter.pullContacts — property names match what push writes', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (crmDb.batchCreateLeads as jest.Mock).mockResolvedValue({ successCount: 1, newCount: 1, mergedCount: 0, errorCount: 0, errors: [] });
+    mockGetContactDealAssociations.mockResolvedValue([]);
+    (crmDb.getAllLeadsByListId as jest.Mock).mockResolvedValue([]);
+    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+  });
+
+  it('asks HubSpot for, and reads, the internal name of a custom mapping given by its label', async () => {
+    mockListContactsPage.mockResolvedValueOnce({
+      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'COO' } }],
+      nextCursor: undefined,
+    });
+    await new HubspotAdapter().pullContacts(auth, 'list-1', makeConfig({
+      customFieldMapping: [{ agentwebField: 'jobRole', crmProperty: 'Job Title', direction: 'both', enabled: true }],
+    }));
+
+    expect(JSON.stringify(mockListContactsPage.mock.calls[0])).toContain('job_title');
+    expect(JSON.stringify(mockListContactsPage.mock.calls[0])).not.toContain('Job Title');
+    const leads: any[] = (crmDb.batchCreateLeads as jest.Mock).mock.calls[0][1];
+    expect(leads[0].customFields).toEqual({ jobRole: 'COO' });
+  });
+});
