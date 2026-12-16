@@ -73,7 +73,7 @@ export function describeFinding(r: { found?: boolean; provider?: string; confide
       guessed: true,
       verified: checked,
       basis: checked
-        ? `A guess from a common name pattern that email validation then found deliverable.`
+        ? `A guess from a common name pattern that email validation then found deliverable (it can receive mail; it may belong to someone else at this company).`
         : `A guess from a common name pattern that email validation did NOT confirm. It may not exist: do not call it verified, and do not email it without the user's yes.`,
     };
   }
@@ -122,7 +122,11 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     }
     // Only the profile lookup by address needs enrich.so's own service; finding an address goes through the waterfall, which falls through the tiers that cannot run.
     // (It used to be taken before any of that: on a server where enrich.so did not start every lookup failed, and Emma read the failure as "no email exists".)
-    const svc = getEnrichSoService();
+    let svc: ReturnType<typeof getEnrichSoService>;
+    try { svc = getEnrichSoService(); } catch {
+      // The profile lookup by address needs enrich.so's own service: not having it is "could not look", not "found nothing".
+      return { input, found: false, reason: 'provider_unavailable', error: 'enrich.so is not available on this server, so this lookup could not run: this is NOT evidence that no profile or email exists. Tell the user the lookup was incomplete.' } as any;
+    }
     const r = await svc.reverseLookup(email, { userId });
     return {
       input,

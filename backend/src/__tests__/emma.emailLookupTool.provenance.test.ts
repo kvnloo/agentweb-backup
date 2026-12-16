@@ -5,6 +5,8 @@ jest.mock('../services/enrichmentWaterfall', () => ({ waterfallFindEmail: (...a:
 const mockReverse = jest.fn();
 let mockServiceUp = true;
 jest.mock('../services/enrichSoService', () => ({ getEnrichSoService: () => { if (!mockServiceUp) throw new Error('EnrichSoService not initialized. Call initEnrichSoService() at server boot.'); return { reverseLookup: (...a: any[]) => mockReverse(...a), findEmail: jest.fn() }; } }));
+let mockApolloReady = true;
+jest.mock('../services/apolloService', () => ({ isApolloServiceReady: () => mockApolloReady }));
 jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn() } }));
 jest.mock('../services/crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 const registered: any[] = [];
@@ -40,7 +42,7 @@ describe('describeFinding', () => {
 });
 
 describe('find_or_lookup_email results', () => {
-  it('carry provider, tier, status, pattern and the plain-words basis; a high provider confidence does not make a guess verified', async () => {
+  it('carry provider, tier, status and the plain-words basis; a high provider confidence does not make a guess verified', async () => {
     mockWaterfall.mockResolvedValue({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, pattern: 'f.last', confidence: 'low' });
     const r = await run(named);
     expect(r.results[0]).toMatchObject({ found: true, email: 'a.smith@acme.com', provider: 'pattern', tier: 4, guessed: true, verified: false });
@@ -77,7 +79,8 @@ describe('find_or_lookup_email results', () => {
       expect(r.results[0].error).toBeUndefined();
       const rev = await run({ email: 'x@acme.com' }); // the profile lookup by address does need it, and says so
       expect(rev.results[0].found).toBe(false);
-      expect(rev.results[0].error).toContain('not initialized');
+      expect(rev.results[0]).toMatchObject({ found: false, reason: 'provider_unavailable' });
+      expect(rev.results[0].error).toContain('NOT evidence');
     } finally { mockServiceUp = true; }
   });
 
@@ -103,6 +106,29 @@ describe('find_or_lookup_email results', () => {
       expect(r.results[0].error).toContain('enrich.so');
       expect(r.results[0].error).toContain('out of credits or its key was rejected');
     } finally { __resetVendorCreditMonitorForTests(); }
+  });
+
+  it('Apollo out of credits or not started is named too; a miss while both are healthy is an ordinary not-found', async () => {
+    const { reportVendorFailure, __resetVendorCreditMonitorForTests } = require('../services/vendorCreditMonitor');
+    __resetVendorCreditMonitorForTests();
+    mockWaterfall.mockResolvedValue({ found: false });
+    const healthy = await run(named);
+    expect(healthy.results[0].reason).toBeUndefined();
+    expect(healthy.results[0].error).toBeUndefined();
+    reportVendorFailure('apollo', 'key_rejected', 401);
+    try {
+      const r = await run(named);
+      expect(r.results[0]).toMatchObject({ found: false, reason: 'provider_unavailable' });
+      expect(r.results[0].error).toContain('Apollo');
+      expect(r.results[0].error).not.toContain('enrich.so');
+    } finally { __resetVendorCreditMonitorForTests(); }
+    mockApolloReady = false;
+    try { expect((await run(named)).results[0].error).toContain('Apollo'); } finally { mockApolloReady = true; }
+  });
+
+  it('the prompt scopes the unattended rule to cold outreach to unverified addresses, and the scheduled-run rules point at it', () => {
+    expect(AGENT_MODE_SYSTEM_PROMPT).toContain('do not send COLD OUTREACH to an address that a finder, enrichment or guess produced');
+    expect(AGENT_MODE_SYSTEM_PROMPT).toContain("This does not apply to the account owner's own address");
   });
 
   it('a miss carries no provenance', async () => {
