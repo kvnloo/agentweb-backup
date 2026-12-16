@@ -580,9 +580,10 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
  */
 async function bulkEnroll(
   inputs: CreateEnrollmentInput[],
-): Promise<{ enrolled: number; skipped: number }> {
+): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[] }> {
   let enrolled = 0;
   let skipped = 0;
+  const enrolledLeadIds: string[] = [];
 
   for (const input of inputs) {
     // Check every identity the lead could already be stored under, not just the one we
@@ -604,9 +605,10 @@ async function bulkEnroll(
       continue;
     }
     enrolled++;
+    enrolledLeadIds.push(input.leadId);
   }
 
-  return { enrolled, skipped };
+  return { enrolled, skipped, enrolledLeadIds };
 }
 
 /**

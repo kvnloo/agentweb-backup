@@ -250,5 +250,21 @@ describe('recipientTrust', () => {
     mockFind.mockResolvedValue([]);
     await expect(recipientTrust(['u1'], 'jo\u0308rg@m\u00FCnchen.de')).resolves.toBeDefined();
   });
+
+  it('variation selectors and other default-ignorable characters hide nothing: the address is refused', async () => {
+    mockFind.mockResolvedValue([]);
+    await expect(recipientTrust(['u1'], 'dead@le\uFE0Fad.com')).rejects.toThrow('could not be read');
+    await expect(recipientTrust(['u1'], 'dead@lead.com\u{E0020}')).rejects.toThrow('could not be read');
+  });
+
+  it("an apostrophe address is looked up as written AND as its tail (it may be quoting): both for validation and for do-not-contact, failing safe", async () => {
+    const { blockedRecipients } = require('../services/contactGuard');
+    mockFind.mockResolvedValue([]);
+    await recipientTrust(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
+    mockFind.mockClear();
+    await blockedRecipients(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
+  });
 });
 

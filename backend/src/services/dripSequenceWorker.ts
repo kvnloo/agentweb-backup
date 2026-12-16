@@ -49,6 +49,7 @@ const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
 
 const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
+const OUTREACH_HOLD_JITTER_MS = 2 * 60 * 60 * 1000;
 /** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
 const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
@@ -152,7 +153,8 @@ async function runDuePass(): Promise<DripPassStats> {
         // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
         // be lost to the sequence for good. After two weeks it is only looked at less often.
         const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
-        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS)).toISOString();
+        const jitter = Math.floor(Math.random() * OUTREACH_HOLD_JITTER_MS); // so a bulk enrol does not wake all its held leads in the same tick, four times a day
+        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS) + jitter).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;

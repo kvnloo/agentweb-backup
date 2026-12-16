@@ -5,7 +5,7 @@
  */
 
 import { emailTrust } from '../services/emailTrust';
-import { outreachGateStarted } from '../services/outreachGateConfig';
+import { outreachGateStarted, outreachGateDateText } from '../services/outreachGateConfig';
 import express, { Request, Response } from 'express';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import {
@@ -129,13 +129,17 @@ async function getAllLeadsByStatus(
  * the sequence allows unvalidated leads, so the answer to an enrol says how many of the NEWLY enrolled leads that is: an enrolled count alone reads as "being emailed".
  * Older enrolments and leads that came in by a form or webhook are not held, and are not counted here.
  */
-function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, enrolledNow: number): { held?: number; heldNote?: string } {
+function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, result: { enrolled: number; enrolledLeadIds?: string[] }): { held?: number; heldNote?: string } {
+  const enrolledNow = result.enrolled;
   if (!outreachGateStarted() || sequence?.allowUnvalidated === true || !channels.has('email') || !(enrolledNow > 0)) return {};
-  const held = Math.min(leads.filter((l) => emailTrust(l) !== 'deliverable').length, enrolledNow);
+  // Only the leads this call actually enrolled (not the ones skipped as already enrolled) and only those with an email address (a LinkedIn-only lead is not held).
+  const ids = Array.isArray(result.enrolledLeadIds) ? new Set(result.enrolledLeadIds) : null;
+  const candidates = leads.filter((l) => String(l?.email ?? '').trim() && (!ids || (l?.leadId !== undefined && ids.has(l.leadId))));
+  const held = Math.min(candidates.filter((l) => emailTrust(l) !== 'deliverable').length, enrolledNow);
   if (held === 0) return {};
   return {
     held,
-    heldNote: `Up to ${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled earlier, or that came in by a form or webhook, are not held.`,
+    heldNote: `${ids ? '' : 'Up to '}${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before ${outreachGateDateText()}, or that came in by a form or webhook, are not held.`,
   };
 }
 
@@ -455,7 +459,7 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const skipKey = skipKeyForChannels(channels);
-      const held = heldUnvalidated(sequence, enrollable.map((r) => r.lead), channels, result.enrolled);
+      const held = heldUnvalidated(sequence, enrollable.map((r) => ({ ...r.lead, leadId: r.input.leadId })), channels, result);
       res.json({
         ...result,
         ...held,
@@ -645,7 +649,7 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const counts = {
-        ...heldUnvalidated(sequence, leads, channels, result.enrolled),
+        ...heldUnvalidated(sequence, leads, channels, result),
         totalLeads,
         enrollableLeads,
         ...(totalLeads > enrollableLeads ? { [skipKeyForChannels(channels)]: totalLeads - enrollableLeads } : {}),
