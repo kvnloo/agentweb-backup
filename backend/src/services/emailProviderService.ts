@@ -153,6 +153,10 @@ export interface IEmailService {
   getSentThread?(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]>;
   /** Mail this mailbox received from one address since a time, in any conversation (a reply that changed the subject starts a new one). Optional. */
   findInboundFrom?(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]>;
+  /** Delivery-failure notices (from mailer-daemon or postmaster) this mailbox received since a time, at most `max` (default 50). Optional. */
+  findDeliveryFailures?(userId: string, accountId: string, query: { after: Date; max?: number }): Promise<ThreadMessage[]>;
+  /** The subject and recipients of an email this mailbox SENT, found by its Message-ID header; null when this mailbox did not send it. Optional. */
+  getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string } | null>;
 }
 
 // ── Supported email platforms ──────────────────────────────────────────────
