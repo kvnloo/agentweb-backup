@@ -773,6 +773,7 @@ async function checkExitConditions(
   const native = await checkNativeMailbox(enrollment, sequence, reachedAt);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
+    // The enrollment stops for either kind of hard bounce; only one that rests on a status code naming a missing recipient is written off as do-not-contact.
     if (native === 'bounced') {
       // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
       // Awaited before the exit and retried a few times (a throttled write must not silently leave the address contactable); a failure never blocks the exit itself.
@@ -788,7 +789,7 @@ async function checkExitConditions(
         if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
       }
     }
-    return native;
+    return native === 'bounced_unproven' ? 'bounced' : native;
   }
 
   // Check LinkedIn reply exit — fetch messages and look for inbound after enrollment
