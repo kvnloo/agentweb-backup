@@ -1,0 +1,45 @@
+/**
+ * ENG-3401: a vendor that nobody calls cannot tell us it has run out of credits. enrich.so (email validation) was dead for three months
+ * and the only sign was an error line that appears when somebody happens to validate an address. This asks once every few hours, with a
+ * real call, so the on-call is paged within hours of a vendor refusing us, whether or not a customer is using it that day.
+ *
+ * The probe uses a unique address under our own domain each time, so the vendor's answer is never served from the cache, and it costs a
+ * validation credit or nothing (a refusal costs nothing). The refusal itself is reported by the vendor client's answer watcher
+ * (services/vendorCreditMonitor.ts); this job only makes sure a call is made, and says when the vendor answers again.
+ */
+
+import { getEnrichSoService } from '../services/enrichSoService';
+import { recordVendorSuccess } from '../services/vendorCreditMonitor';
+
+export type ProbeResult = 'ok' | 'refused' | 'error' | 'skipped';
+
+export interface VendorProbeSummary { enrichSo: ProbeResult }
+
+export interface VendorProbeDeps {
+  validate?: (email: string) => Promise<unknown>;
+  now?: () => number;
+}
+
+const isRefusal = (err: unknown): boolean => {
+  const e = err as { response?: { status?: number }; message?: string } | undefined;
+  return e?.response?.status === 402 || /status code 402|payment required|insufficient|out of credits/i.test(String(e?.message ?? ''));
+};
+
+export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<VendorProbeSummary> {
+  const now = deps.now ?? Date.now;
+  let validate = deps.validate;
+  if (!validate) {
+    let svc;
+    try { svc = getEnrichSoService(); } catch { return { enrichSo: 'skipped' }; } // not initialised on this server
+    validate = (email) => svc.validateEmail(email, {});
+  }
+  try {
+    await validate(`credit-probe-${now()}@agentweb.pro`);
+    recordVendorSuccess('enrich.so');
+    return { enrichSo: 'ok' };
+  } catch (err) {
+    if (isRefusal(err)) return { enrichSo: 'refused' };
+    console.warn('[vendorProbeCron] enrich.so probe failed:', err instanceof Error ? err.message : 'error');
+    return { enrichSo: 'error' };
+  }
+}
