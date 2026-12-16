@@ -652,6 +652,22 @@ describe('GmailService', () => {
       expect(decoded).toContain('Subject: Hello World');
     });
 
+    it('ENG-3401: a line break in the subject cannot add a header (a Bcc nobody checked)', async () => {
+      mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
+      mockMessagesSend.mockResolvedValueOnce({ data: { id: 'sent-crlf', threadId: 'thread-crlf' } });
+      await service.sendEmail('user-123', ACCOUNT_ID, { to: 'alice@example.com', subject: 'Hi\r\nBcc: dead@lead.com', body: 'x' });
+      const decoded = Buffer.from(mockMessagesSend.mock.calls[0][0].requestBody.raw, 'base64').toString('utf-8');
+      expect(decoded.split(/\r?\n/).some((l) => /^Bcc:/i.test(l))).toBe(false);
+      expect(decoded).toContain('Subject: Hi Bcc: dead@lead.com');
+    });
+
+    it.each([['to', 'a@x.com\r\nBcc: b@x.com'], ['cc', 'c@x.com\nBcc: b@x.com'], ['bcc', 'b@x.com\r\nTo: z@x.com']])('ENG-3401: a line break in %s is refused, nothing is sent', async (field, value) => {
+      mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
+      mockMessagesSend.mockClear();
+      await expect(service.sendEmail('user-123', ACCOUNT_ID, { to: 'alice@example.com', subject: 's', body: 'x', [field]: value } as any)).rejects.toThrow('line break');
+      expect(mockMessagesSend).not.toHaveBeenCalled();
+    });
+
     it('throws GmailQuotaError on 429 from messages.send (after retry)', async () => {
       mockGetAccountById.mockResolvedValue(VALID_ACCOUNT_WITH_SEND);
       const quotaErr = Object.assign(new Error('Quota exceeded'), { response: { status: 429 } });
