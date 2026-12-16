@@ -32,7 +32,7 @@ import {
   linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
 } from './zomaProviders';
 
-import { type ZomaToolName } from './zomaToolDefinitions';
+import { linkedInAdsHiddenFrom, type ZomaToolName } from './zomaToolDefinitions';
 import {
   adsExperienceQuestionText, defaultAdsExperienceStore, newToAdsGuideText, parseZomaAdsExperience,
   ZOMA_ADS_EXPERIENCE_VALUES, ZOMA_META_LOGIN_NOTE, ZOMA_NOT_INTERESTED_MESSAGE, type ZomaAdsExperience,
@@ -550,8 +550,9 @@ export async function getZomaReadiness(
     }
     readiness.x_ads = x;
   }
-  // LinkedIn Ads is provider #4, offered only while ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true".
-  if ((deps.linkedInAdsEnabled ?? linkedInAdsToolkitEnabled)()) {
+  // LinkedIn Ads is provider #4, offered only while ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true", and not to a
+  // caller from a directory still reviewing Zoma (zomaToolDefinitions.ts LINKEDIN_HIDDEN_DIRECTORY_CLIENTS).
+  if ((deps.linkedInAdsEnabled ?? linkedInAdsToolkitEnabled)() && !linkedInAdsHiddenFrom(opts.directoryClient)) {
     const liAccounts = usableAccounts(allAccounts, LINKEDIN_ADS_PROVIDER, deps.now());
     const writesOn = (deps.linkedInWritesEnabled ?? linkedInAdsWritesEnabled)();
     // An existing usable connection that already holds what the mode needs IS the connection: it is reported as
@@ -645,7 +646,9 @@ function nextStep(
   linkedInAds?: ZomaReadiness['linkedin_ads'],
   audience: ZomaBillingAudience = {},
 ): string | null {
-  if (adsExperience === null) return adsExperienceQuestionText('zoma_status { "ads_experience": "<value>" }');
+  // A directory still reviewing Zoma is not told about LinkedIn (no answer option, no setup step).
+  const linkedin = linkedInAdsToolkitEnabled() && !linkedInAdsHiddenFrom(audience.directoryClient);
+  if (adsExperience === null) return adsExperienceQuestionText('zoma_status { "ads_experience": "<value>" }', linkedin);
   if (adsExperience === 'not_interested') return ZOMA_NOT_INTERESTED_MESSAGE;
   const google = googleAds.available ? googleAds : undefined;
   if (!meta.ready && !google?.ready && !xAds?.ready && !linkedInAds?.ready) {
@@ -672,7 +675,7 @@ function nextStep(
           : 'Or call zoma_status again for a fresh LinkedIn Ads connect link (the link could not be created just now).']
         : []),
       'Tell me when it is connected and I will re-check.',
-      ...(adsExperience === 'new_to_ads' ? ['', newToAdsGuideText()] : [ZOMA_META_LOGIN_NOTE]),
+      ...(adsExperience === 'new_to_ads' ? ['', newToAdsGuideText(linkedin)] : [ZOMA_META_LOGIN_NOTE]),
     ].join('\n');
   }
   if (!payment.ready) {
@@ -779,7 +782,7 @@ export function formatZomaUsage(
   const lines = [
     `Zoma usage ${u.start.slice(0, 7)} (UTC month):`,
     `  Tool calls: ${u.toolCalls}`,
-    `  Writes sent to Meta: ${u.writes.total} (confirmed ${u.writes.confirmed}, mismatch ${u.writes.mismatch}, unconfirmed ${u.writes.unconfirmed})`,
+    `  Writes sent to ad platforms: ${u.writes.total} (confirmed ${u.writes.confirmed}, mismatch ${u.writes.mismatch}, unconfirmed ${u.writes.unconfirmed})`,
     // Google writes are listed (and labelled) only while ZOMA_GOOGLE_ENABLED is on.
     ...u.recentWrites.filter((w) => (google || w.platform !== 'google_ads') && (xAdsToolkitEnabled() || w.platform !== 'x_ads') && (linkedInAdsToolkitEnabled() || w.platform !== 'linkedin_ads')).map((w) => `  • ${w.ts.slice(0, 16).replace('T', ' ')}  ${w.platform === 'google_ads' ? '[Google Ads] ' : w.platform === 'x_ads' ? '[X Ads] ' : w.platform === 'linkedin_ads' ? '[LinkedIn Ads] ' : ''}${w.action ?? ''} ${w.entityType ?? ''}${w.objectId ? ` ${w.objectId}` : ''} → ${w.verification ?? 'unknown'}`),
     ...(billing ? formatZomaBillingUsage(billing, audience) : ['Billing is not enabled yet; usage is only recorded.']),
@@ -890,9 +893,12 @@ type SetupWait =
 async function waitForSetupChange(
   userId: string, deps: ZomaOnboardingDeps, readOnly: boolean, since?: string,
   metaSide?: { step: ZomaMetaSideStep; accountId: string },
+  audience: ZomaBillingAudience = {},
 ): Promise<SetupWait> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const ro = readOnly ? { readOnly: true } : {};
+  // Read as the final zoma_status read does (same directory audience), so a section held back from this
+  // caller (LinkedIn for a directory in review) is absent from both sides of the comparison.
+  const ro = { ...(readOnly ? { readOnly: true } : {}), ...audience };
   const startedAt = deps.now();
   const first = await getZomaReadiness(userId, deps, { mintLinks: false, planState: true, ...ro });
   // Watch the plan only while a plan step is open and it could be read; otherwise it cannot change by itself.
@@ -981,7 +987,7 @@ export async function runZomaTool(
     // the starting point and be missed, so answer with the current status at once and ask for since next time.
     // A Meta-side wait (waiting_for) needs no since: it returns at once when that step is already done.
     const waitResult = wantsWait && !newAnswer && (since !== undefined || metaSide !== undefined)
-      ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since, metaSide)
+      ? await waitForSetupChange(context.userId, deps, context.readOnly === true, since, metaSide, audience)
       : undefined;
     const metaReadFailed = waitResult !== undefined && 'skipped' in waitResult;
     const waiting = waitResult && !('skipped' in waitResult) ? waitResult : undefined;

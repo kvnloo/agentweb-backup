@@ -16,7 +16,8 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -67,7 +68,13 @@ export function metaToolkitFailureMessage(error: unknown): string {
  * ENG-2823: Meta tools + Zoma tools, plus the Google Ads provider's tools while it is enabled.
  * The Google manifest is loaded lazily so the Meta-only path never imports it.
  */
-export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone(), xMedia: boolean = xAdsMediaEnabled()) {
+export function toolkitManifest(
+  measurementReports: boolean,
+  metaCatalogs: boolean = metaCatalogsOnForEveryone(),
+  xMedia: boolean = xAdsMediaEnabled(),
+  // Defaults to the flag; a signed-in caller passes linkedInAdsOfferedTo(caller) (directories still in review do not get it).
+  linkedin: boolean = linkedInAdsToolkitEnabled(),
+) {
   // ENG-2747: every advertised tool carries MCP annotations (deny-by-default; see toolkitToolAnnotations.ts).
   const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports, xMedia })];
   if (googleToolkitEnabled()) {
@@ -88,8 +95,8 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
     const { getXAdsToolkitManifest } = require('../mcp/xAdsToolkitManifest') as typeof import('../mcp/xAdsToolkitManifest');
     tools.push(...getXAdsToolkitManifest(xMedia));
   }
-  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on.
-  if (linkedInAdsToolkitEnabled()) {
+  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on (and not for a directory still reviewing Zoma).
+  if (linkedin) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getLinkedInAdsToolkitManifest } = require('../mcp/linkedInAdsToolkitManifest') as typeof import('../mcp/linkedInAdsToolkitManifest');
     tools.push(...getLinkedInAdsToolkitManifest());
@@ -103,9 +110,9 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
  * ENG-2747 (option B): Databricks-origin callers see only the tools they may call.
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
-async function toolsFor(caller: { userId: string; databricksOrigin?: boolean }) {
+async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
   const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
-  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId));
+  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
 
@@ -145,7 +152,7 @@ export function zomaSkillDoc(
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
-  const titled = zomaSkillDocTitle(withGoogle, google, x);
+  const titled = zomaSkillDocTitle(withGoogle, google, x, linkedin);
   if (!linkedin) return titled.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? titled.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : titled.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
@@ -155,13 +162,13 @@ const META_ONLY_GUIDE_INTRO = '# Zoma — Meta ads tools for your agent\n\nZoma 
 
 /**
  * Pick-rate report fix 7: the guide's title and intro name every platform that is enabled, so an agent
- * reading it for a Google or X job does not conclude Zoma is Meta only. Meta only when neither is on.
+ * reading it for a Google, LinkedIn or X job does not conclude Zoma is Meta only. Meta only when none is on.
  */
-function zomaSkillDocTitle(doc: string, google: boolean, x: boolean): string {
-  if (!google && !x) return doc;
-  const names = ['Meta', ...(google ? ['Google'] : []), ...(x ? ['X'] : [])];
+function zomaSkillDocTitle(doc: string, google: boolean, x: boolean, linkedin: boolean = false): string {
+  if (!google && !x && !linkedin) return doc;
+  const names = ['Meta', ...(google ? ['Google'] : []), ...(linkedin ? ['LinkedIn'] : []), ...(x ? ['X'] : [])];
   const list = names.length === 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(x ? ['the X Ads API'] : [])];
+  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(linkedin ? ['the LinkedIn Marketing API'] : []), ...(x ? ['the X Ads API'] : [])];
   const apiList = apis.length === 2 ? apis.join(' or ') : `${apis.slice(0, -1).join(', ')} or ${apis[apis.length - 1]}`;
   const intro = `# Zoma — ${list} ads tools for your agent\n\nZoma lets your agent read and change ${list} ads safely, in one connection. Route ad work on these platforms through these tools; do not call ${apiList} directly.`;
   return doc.replace(META_ONLY_GUIDE_INTRO, () => intro);
@@ -318,7 +325,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
-          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
+          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsOfferedTo(caller), caller?.databricksOrigin === true),
         });
       }
       case 'ping':

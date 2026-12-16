@@ -1509,6 +1509,26 @@ createTestAccount().then(async () => {
         console.error('[scheduleCostJumpCron] Failed to initialize:', error);
       }
 
+      // Vendor credit probe (ENG-3401) — every 6 hours, with a first run two minutes after start so the vendor clients are ready. A vendor that
+      // refuses us for credits is paged by the answer watcher (services/vendorCreditMonitor.ts); this makes sure somebody asks.
+      try {
+        const { runVendorProbe } = await import('./cron/vendorProbeCron');
+        const VENDOR_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+        setTimeout(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error on first run:', e));
+        }, 2 * 60 * 1000).unref();
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error:', e));
+        }, VENDOR_PROBE_INTERVAL_MS);
+        console.log('[vendorProbeCron] Initialized — running every 6 hours');
+      } catch (error) {
+        console.error('[vendorProbeCron] Failed to initialize:', error);
+      }
+
       // Outlook Bounce/Complaint Monitor (ENG-266 Part 3, option B+) — runs every 15
       // minutes. Resend's webhook-based bounce/complaint auto-DNC cannot fire for a
       // mailbox send (Graph produces no Resend webhooks), so this polls each connected

@@ -25,7 +25,7 @@ import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } 
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
-import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsToolkitEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
+import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsOfferedTo, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
@@ -740,7 +740,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // LinkedIn Ads provider (dark until ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true"), loaded lazily like Google and X.
   // In read mode the write tool reaches this branch only to be refused (before any lookup); it is not advertised.
-  if (linkedInAdsToolkitEnabled()) {
+  // A caller from a directory still reviewing Zoma is not routed here: its LinkedIn call is refused like any unknown tool.
+  if (linkedInAdsOfferedTo(caller)) {
     const li = await import('./linkedInAdsToolkitGateway');
     if (li.isLinkedInAdsToolkitTool(request.toolName)) {
       const liWrite = li.isLinkedInAdsToolkitWrite(request.toolName);

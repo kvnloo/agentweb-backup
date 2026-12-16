@@ -186,6 +186,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (toolName === 'youtube_ads_write' && result.verification === 'CONFIRMED') {
       return 'Done and verified. Tell the user exactly what changed and what is still PAUSED. Do not say a YouTube campaign is live until its result shows the campaign, an ad group and an ad all enabled (delivery); offer the next enable as its own preview.';
     }
+    if (toolName === 'linkedin_ads_write' && result.verification === 'CONFIRMED') {
+      return 'Done and verified. Tell the user what changed; anything created on LinkedIn is DRAFT and cannot deliver until they approve ACTIVATE (its own preview).';
+    }
     if (typeof result.verification === 'string') {
       // ENG-3155: a confirmed launch that enrolled the account in measurement reports says so.
       const schedule = isObject(result.report_schedule) ? ` ${scheduleNoticeText(result.report_schedule as ScheduleNotice)} Tell the user.` : '';
@@ -210,6 +213,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return `Follow-up questions such as "How did my Google campaigns do this month?" are answered by call_google_ads_reporting_api mode=dashboard.${changes}`;
+  }
+  if (toolName === 'linkedin_ads_read' || toolName === 'linkedin_ads_write') {
+    return `More LinkedIn data, such as GET_ANALYTICS by campaign for a date range, can be read with linkedin_ads_read.${changes}`;
   }
   if (toolName === 'x_ads_read' || toolName === 'x_ads_write') {
     return `More X Ads data can be read with x_ads_read.${changes}`;
