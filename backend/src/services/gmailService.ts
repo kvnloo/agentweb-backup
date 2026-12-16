@@ -568,25 +568,6 @@ export class GmailService implements IEmailService {
     });
   }
 
-  async findSentMessages(
-    userId: string,
-    accountId: string,
-    query: { to: string; from: Date; until: Date },
-  ): Promise<SentMessageRef[]> {
-    const gmail = await this.getGmailClient(userId, accountId);
-    const seconds = (d: Date) => Math.floor(d.getTime() / 1000);
-    const { data } = await this.withQuotaRetry(() =>
-      gmail.users.messages.list({
-        userId: 'me',
-        q: `in:sent to:${query.to} after:${seconds(query.from)} before:${seconds(query.until)}`,
-        maxResults: 50,
-      })
-    );
-    return (data.messages || [])
-      .filter((m) => m.id && m.threadId)
-      .map((m) => ({ messageId: m.id!, threadId: m.threadId! }));
-  }
-
   /**
    * Send a new email or reply to an existing thread.
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.

@@ -652,11 +652,7 @@ async function checkExitConditions(
 
   // ENG-3401: replies to, and bounces of, the emails this enrollment sent from a connected mailbox.
   // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
-  const native = await checkNativeMailbox(enrollment, sequence, {
-    resolveStepSender: async (step) => resolveStepSender(
-      step, await loadSenderConfig(enrollment.userId), await userDb.getUserById(enrollment.userId),
-    ),
-  });
+  const native = await checkNativeMailbox(enrollment, sequence);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
     return native;

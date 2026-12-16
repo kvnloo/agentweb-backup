@@ -289,24 +289,18 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
   describe('enrollments already in flight, with no recorded ids', () => {
     beforeEach(() => Object.assign(enrollment, { currentStep: 1, lastEmailSentAt: '2026-12-01T10:00:00.500Z' }));
 
-    it('finds the sent message in the mailbox and honours its reply', async () => {
-      mockList.mockResolvedValue({ data: { messages: [{ id: 'gm-1', threadId: 'th-1' }] } });
-      threadWith(inbound({}, 'Yes.'));
+    it("is not guessed at: a hand-written note to the lead, and the lead's answer to it, do not end the sequence", async () => {
+      // The owner wrote the lead by hand in the same minutes; the lead answered THAT note. The mailbox holds a thread the sequence never sent.
+      mockList.mockResolvedValue({ data: { messages: [{ id: 'hand-1', threadId: 'th-hand' }] } });
+      mockThreadGet.mockResolvedValue({ data: { messages: [{ ...outbound, id: 'hand-1', threadId: 'th-hand' }, inbound({}, 'Thanks for the note.', { threadId: 'th-hand' })] } });
 
       await processDueEnrollments();
 
-      const at = Date.parse('2026-12-01T10:00:00.500Z');
-      expect(mockList.mock.calls[0][0].q).toBe(
-        `in:sent to:${LEAD} after:${Math.floor((at - 300_000) / 1000)} before:${Math.floor((at + 60_000) / 1000)}`,
-      );
-      expect(mockSend).not.toHaveBeenCalled();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
-    });
-
-    it('defers when the sent message cannot be found', async () => {
-      await processDueEnrollments();
-      expect(mockSend).not.toHaveBeenCalled();
-      expect(db.snoozeEnrollment).toHaveBeenCalled();
+      expect(mockList).not.toHaveBeenCalled();
+      expect(mockThreadGet).not.toHaveBeenCalled();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+      expect(mockSend).toHaveBeenCalledTimes(1); // the due step goes out as it did before ENG-3401
     });
 
     it('does not consult a mailbox when the previous step went out through Resend', async () => {
