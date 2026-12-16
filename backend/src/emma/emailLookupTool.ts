@@ -52,6 +52,39 @@ interface ResolvedProfile {
   headline?: string;
   confidence?: 'high' | 'medium' | 'low';
   fromCache?: boolean;
+  /**
+   * How a FOUND email was found, and what that does and does not prove (ENG-3401). Emma reported 41 addresses as "verified direct business emails"
+   * to a customer; most were pattern guesses nobody had checked, and 27 bounced. `verified` is true only when something confirmed the address can receive mail.
+   */
+  provider?: 'enrich.so' | 'apollo' | 'pattern';
+  tier?: 1 | 2 | 3 | 4;
+  emailStatus?: string;
+  pattern?: string;
+  verified?: boolean;
+  guessed?: boolean;
+  basis?: string;
+}
+
+/** What a waterfall hit says about itself, in words the agent can repeat without overclaiming. */
+export function describeFinding(r: { found?: boolean; provider?: string; confidence?: string; emailStatus?: string; pattern?: string }): Pick<ResolvedProfile, 'verified' | 'guessed' | 'basis'> {
+  if (!r.found) return {};
+  if (r.provider === 'pattern') {
+    const checked = r.confidence === 'medium'; // findEmailViaPatterns: 'deliverable' maps to medium, anything else to low
+    return {
+      guessed: true,
+      verified: checked,
+      basis: checked
+        ? `A guess from a common name pattern${r.pattern ? ` (${r.pattern})` : ''} that email validation then found deliverable.`
+        : `A guess from a common name pattern${r.pattern ? ` (${r.pattern})` : ''} that email validation did NOT confirm. It may not exist: do not call it verified, and do not email it without the user's yes.`,
+    };
+  }
+  if (r.provider === 'apollo') {
+    const status = String(r.emailStatus ?? '').toLowerCase();
+    return status === 'verified'
+      ? { guessed: false, verified: true, basis: 'Apollo lists this address as verified (Apollo\'s own check, not ours).' }
+      : { guessed: status === 'guessed' || status === 'extrapolated', verified: false, basis: `Apollo lists this address as "${status || 'unverified'}": not verified. It may not exist.` };
+  }
+  return { guessed: false, verified: false, basis: `Found by ${r.provider ?? 'a provider'}'s finder; nobody has checked that it can receive mail. The confidence is the provider's score, not a verification.` };
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -144,6 +177,11 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     company: company || undefined,
     confidence: r.confidence,
     fromCache: r.fromCache,
+    provider: r.provider,
+    tier: r.tier,
+    emailStatus: r.emailStatus,
+    pattern: r.pattern,
+    ...describeFinding(r),
   };
 }
 
@@ -156,7 +194,9 @@ emmaToolRegistry.register({
       'Pass any one of: (a) `email` to reverse-lookup, (b) `linkedin` URL to find an email via Apollo (linkedin alone is enough), ' +
       '(c) `firstName`+`lastName`+(`company` or `domain`) to find an email through the full waterfall, ' +
       'or (d) `leadId`+`listId` to resolve from a CRM lead automatically (pulls linkedin/name/company off the lead). ' +
-      'Use `bulk` for batch operations. Returns structured data — does NOT modify the CRM lead.',
+      'Use `bulk` for batch operations. Returns structured data — does NOT modify the CRM lead. ' +
+      'Every email it finds says how: `provider`, `guessed` (a pattern guess), `verified` (true ONLY when something confirmed the address can receive mail) and `basis` (what to say about it). ' +
+      'Never call an address "verified", "direct" or "domain matched" unless `verified` is true; `confidence` is the provider\'s score, not a verification. Repeat `basis` when you report an address, and tell the user how many of a batch are not verified.',
     inputSchema: {
       type: 'object',
       properties: {
