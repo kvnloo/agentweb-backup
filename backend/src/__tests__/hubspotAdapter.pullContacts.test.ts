@@ -190,7 +190,7 @@ describe('HubspotAdapter.pullContacts — email-less contacts resolved by stored
   });
 });
 
-describe('HubspotAdapter.pullContacts — only internal names are pulled', () => {
+describe('HubspotAdapter.pullContacts — the same name push writes', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (crmDb.batchCreateLeads as jest.Mock).mockResolvedValue({ successCount: 1, newCount: 1, mergedCount: 0, errorCount: 0, errors: [] });
@@ -199,23 +199,24 @@ describe('HubspotAdapter.pullContacts — only internal names are pulled', () =>
     (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
   });
 
-  it('a mapping given by a LABEL is not pulled (push may resolve it to a property; reading the reshaped name could read an unrelated one), an internal name still is', async () => {
+  it('an internal-name key in another letter case is read lowercased (as push writes it); a label key is used as it is, never reshaped into another property', async () => {
     mockListContactsPage.mockResolvedValueOnce({
-      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'WRONG', outreach_campaign: 'AgentWeb Email December' } }],
+      results: [{ id: 'hs-1', properties: { email: 'alice@test.com', job_title: 'WRONG', nurture_segment: 'Finance' } }],
       nextCursor: undefined,
     });
     await new HubspotAdapter().pullContacts(auth, 'list-1', makeConfig({
       customFieldMapping: [
         { agentwebField: 'jobRole', crmProperty: 'Job Title', direction: 'both', enabled: true },
-        { agentwebField: 'campaign', crmProperty: 'outreach_campaign', direction: 'both', enabled: true },
+        { agentwebField: 'seg', crmProperty: 'Nurture_Segment', direction: 'both', enabled: true },
       ],
     }));
 
     const asked = JSON.stringify(mockListContactsPage.mock.calls[0]);
-    expect(asked).toContain('outreach_campaign');
+    expect(asked).toContain('nurture_segment');
+    expect(asked).not.toContain('Nurture_Segment');
+    expect(asked).toContain('Job Title'); // as before
     expect(asked).not.toContain('job_title');
-    expect(asked).not.toContain('Job Title');
     const leads: any[] = (crmDb.batchCreateLeads as jest.Mock).mock.calls[0][1];
-    expect(leads[0].customFields).toEqual({ campaign: 'AgentWeb Email December' });
+    expect(leads[0].customFields).toEqual({ seg: 'Finance' }); // the unrelated `job_title` value is never read for the label mapping
   });
 });

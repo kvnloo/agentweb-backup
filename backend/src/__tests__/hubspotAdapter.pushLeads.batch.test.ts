@@ -107,7 +107,7 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
     expect(mockBatchUpsertContacts).toHaveBeenCalledTimes(1);
   });
 
-  it('a label mapping key is skipped on the BATCH path too (and for an email-less lead in the same push)', async () => {
+  it('a label mapping key keeps its raw name on the BATCH path too (never a reshaped guess), and nothing is created from it', async () => {
     process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'true';
     mockCreateContact.mockResolvedValue({ contactId: 'hs-new' });
     const result = await adapter.pushLeads(auth, [
@@ -120,10 +120,11 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
       ],
     }));
     expect(mockEnsureContactProperty).not.toHaveBeenCalledWith(expect.stringContaining('Lead Source'), expect.any(String));
-    expect(JSON.stringify(mockBatchUpsertContacts.mock.calls)).not.toContain('AgentWeb');
-    expect(mockBatchUpsertContacts.mock.calls[0][0][0].properties).toMatchObject({ nurture_segment: 'Ops' });
-    expect(JSON.stringify(mockCreateContact.mock.calls)).not.toContain('AgentWeb'); // the email-less lead
-    expect(result.errors.filter((e) => /not an internal property name/.test(e))).toHaveLength(1);
+    const batchProps = mockBatchUpsertContacts.mock.calls[0][0][0].properties;
+    expect(batchProps).toMatchObject({ nurture_segment: 'Ops', 'Lead Source / Campaign': 'AgentWeb' });
+    expect(batchProps).not.toHaveProperty('lead_source_campaign');
+    expect(JSON.stringify(mockCreateContact.mock.calls)).toContain('Lead Source / Campaign'); // the email-less lead, same rule
+    expect(result.errors).toEqual([]);
   });
 
   it('keeps writing to an existing property whose name already is a valid internal name, double underscore and all', async () => {

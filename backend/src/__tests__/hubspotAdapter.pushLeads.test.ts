@@ -550,20 +550,17 @@ describe('HubspotAdapter.pushLeads — property names (ENG-3401)', () => {
     adapter = new HubspotAdapter();
   });
 
-  it('a mapping key that is not an internal name (a label) is skipped, said once in the result, and never reaches HubSpot; the other mappings still sync', async () => {
+  it('a mapping key that is not an internal name (a label) behaves as before: written as given (HubSpot refuses it), nothing is created from it, no note is added to the result; the other mappings sync', async () => {
     const result = await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', customFields: { source: 'AgentWeb', seg: 'Ops' } }], config([
       { agentwebField: 'source', crmProperty: 'Lead Source - Campaign', direction: 'push', enabled: true },
       { agentwebField: 'seg', crmProperty: 'nurture_segment', direction: 'push', enabled: true },
     ]));
-    expect(mockEnsureContactProperty).not.toHaveBeenCalledWith(expect.stringContaining('Lead Source'), expect.any(String));
+    expect(mockEnsureContactProperty).not.toHaveBeenCalledWith(expect.stringContaining('Lead Source'), expect.any(String)); // no junk property is created from a label
     expect(mockEnsureContactProperty).toHaveBeenCalledWith('nurture_segment', expect.any(String));
     const sent = mockUpsertContact.mock.calls[0][0];
-    expect(sent.customFields).toMatchObject({ nurture_segment: 'Ops' });
-    expect(JSON.stringify(sent)).not.toContain('AgentWeb');
-    expect(result.successCount).toBe(1);
-    expect(result.errorCount).toBe(0);
-    expect(result.errors).toHaveLength(1);
-    expect(result.errors[0]).toMatch(/"Lead Source - Campaign".*not an internal property name/);
+    expect(sent.customFields).toMatchObject({ nurture_segment: 'Ops', 'Lead Source - Campaign': 'AgentWeb' }); // the raw key, as on main; never a reshaped guess
+    expect(sent.customFields).not.toHaveProperty('lead_source_campaign');
+    expect(result.errors).toEqual([]);
   });
 
   it('an internal name the customer mapped is not overwritten by a label that normalizes to the same property', async () => {
