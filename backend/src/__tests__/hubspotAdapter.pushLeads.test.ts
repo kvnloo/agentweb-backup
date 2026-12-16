@@ -21,6 +21,7 @@ const mockCreateContact = jest.fn();
 const mockUpdateContact = jest.fn();
 const mockEnsureContactProperty = jest.fn().mockResolvedValue('prop');
 const mockEnsureDealProperty = jest.fn().mockResolvedValue('prop');
+const mockResolveContactPropertyName = jest.fn().mockResolvedValue(null);
 const mockCreateDeal = jest.fn();
 const mockUpdateDeal = jest.fn();
 const mockAssociateContactToDeal = jest.fn();
@@ -30,6 +31,7 @@ const mockSvc = {
   updateContact: mockUpdateContact,
   ensureContactProperty: mockEnsureContactProperty,
   ensureDealProperty: mockEnsureDealProperty,
+  resolveContactPropertyName: mockResolveContactPropertyName,
   createDeal: mockCreateDeal,
   updateDeal: mockUpdateDeal,
   associateContactToDeal: mockAssociateContactToDeal,
@@ -534,3 +536,57 @@ describe('HubspotAdapter.pushLeads — pipeline migration on deal update', () =>
     expect(props.pipeline).toBeUndefined();
   });
 });
+
+describe('HubspotAdapter.pushLeads — property names (ENG-3401)', () => {
+  let adapter: HubspotAdapter;
+  const config = (custom: FieldMapping[], contact: FieldMapping[] = contactMapping): ExternalCrmSyncConfig => ({
+    provider: 'hubspot', listId: 'list_1', userId: 'user_1', apiKeyEncrypted: 'enc', autoSyncEnabled: false,
+    contactFieldMapping: contact, dealFieldMapping: [], customFieldMapping: custom,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUpsertContact.mockResolvedValue({ contactId: 'c1', isNew: true });
+    mockResolveContactPropertyName.mockReset().mockResolvedValue(null);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list_1', name: 'Q1 Outbound' });
+    adapter = new HubspotAdapter();
+  });
+
+  it('a label mapping writes to the existing property that has that label (never to a reshaped, new one)', async () => {
+    mockResolveContactPropertyName.mockImplementation(async (k: string) => (k === 'Lead Source / Campaign' ? 'lead_source___campaign' : null));
+    const result = await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', customFields: { source: 'AgentWeb' } }], config([
+      { agentwebField: 'source', crmProperty: 'Lead Source / Campaign', direction: 'push', enabled: true },
+    ]));
+    expect(mockEnsureContactProperty).toHaveBeenCalledWith('lead_source___campaign', expect.any(String));
+    expect(mockEnsureContactProperty).not.toHaveBeenCalledWith('Lead Source / Campaign', expect.any(String));
+    expect(mockUpsertContact).toHaveBeenCalledWith(expect.objectContaining({ customFields: expect.objectContaining({ lead_source___campaign: 'AgentWeb' }) }));
+    expect(result.errorCount).toBe(0);
+  });
+
+  it('a label that two properties share stops the push with a clear error instead of guessing', async () => {
+    mockResolveContactPropertyName.mockRejectedValue(new Error('HubSpot property label "Segment" matches more than one contact property (a, b); map it by internal name'));
+    await expect(adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', customFields: { seg: 'x' } }], config([
+      { agentwebField: 'seg', crmProperty: 'Segment', direction: 'push', enabled: true },
+    ]))).rejects.toThrow(/more than one contact property/);
+    expect(mockUpsertContact).not.toHaveBeenCalled();
+  });
+
+  it('an internal name the customer mapped is not overwritten by a label that normalizes to the same property', async () => {
+    const result = await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', company: 'Acme', customFields: { parentOrg: 'Globex' } }], config(
+      [{ agentwebField: 'parentOrg', crmProperty: 'Company', direction: 'push', enabled: true }],
+      [...contactMapping, { agentwebField: 'company', crmProperty: 'company', direction: 'both', enabled: true }],
+    ));
+    const sent = mockUpsertContact.mock.calls[0][0];
+    expect(sent.company).toBe('Acme');
+    expect(result.errorCount).toBe(0);
+  });
+
+  it('the same key mapped twice still lets the later mapping win (unchanged behaviour)', async () => {
+    await adapter.pushLeads(auth, [{ leadId: 'l1', listId: 'list_1', email: 'a@b.co', firstName: 'Pat', customFields: { nick: 'Patty' } }], config(
+      [{ agentwebField: 'nick', crmProperty: 'firstname', direction: 'push', enabled: true }],
+    ));
+    expect(mockUpsertContact.mock.calls[0][0].firstName ?? mockUpsertContact.mock.calls[0][0].firstname).toBe('Patty');
+  });
+});
+

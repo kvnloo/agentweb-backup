@@ -1311,8 +1311,34 @@ export class HubSpotService {
 
   // ─── Properties ──────────────────────────────────────────────────────────────
 
+  private _contactPropertyList: Array<{ name: string; label: string; type: string }> | null = null;
+
+  /**
+   * A mapping may carry a property's LABEL ("Lead Source / Campaign") instead of its internal name. When one existing contact
+   * property has exactly that label, its internal name is the answer (a customer's `lead_source___campaign` cannot be derived
+   * from its label by reshaping it). Returns null when the key already is an internal name, when no property has that label, or
+   * when the properties cannot be listed (the caller then keeps the normalized name, as before); throws when two properties
+   * share the label (writing to one of them would be a guess).
+   */
+  async resolveContactPropertyName(key: string): Promise<string | null> {
+    const trimmed = String(key ?? '').trim();
+    if (!trimmed || /^[a-z][a-z0-9_]*$/.test(trimmed.toLowerCase())) return null;
+    try {
+      if (!this._contactPropertyList) this._contactPropertyList = await this.listContactProperties();
+    } catch (err: any) {
+      console.warn(`[HubSpotService] could not list contact properties to resolve "${trimmed}": ${err?.response?.status ?? err?.message ?? err}`);
+      return null;
+    }
+    const wanted = trimmed.toLowerCase();
+    const matches = this._contactPropertyList.filter((p) => String(p.label ?? '').trim().toLowerCase() === wanted);
+    if (matches.length === 0) return null;
+    if (matches.length > 1) throw new Error(`HubSpot property label "${trimmed}" matches more than one contact property (${matches.map((m) => m.name).join(', ')}); map it by internal name`);
+    return matches[0].name;
+  }
+
   async ensureContactProperty(key: string, label: string): Promise<string> {
     const propertyName = normalizeHubSpotPropertyName(key);
+    if (!propertyName) throw new Error(`HubSpot property key "${String(key ?? '').slice(0, 60)}" has no usable name (letters, digits or underscores)`);
     if (this._ensuredContactProps.has(propertyName)) return propertyName;
     try {
       await axiosInstance.get(

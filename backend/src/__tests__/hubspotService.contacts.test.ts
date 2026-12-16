@@ -771,6 +771,46 @@ describe('HubSpotService — ensureContactProperty', () => {
   });
 });
 
+describe('HubSpotService — resolveContactPropertyName and empty names (ENG-3401)', () => {
+  let svc: HubSpotService;
+  beforeEach(() => { svc = HubSpotService.fromToken('valid-token'); });
+  const props = (list: Array<{ name: string; label: string }>) => ({ data: { results: list.map((p) => ({ ...p, type: 'string', archived: false })) } });
+
+  it('returns null for a key that already is an internal name, without listing properties', async () => {
+    expect(await svc.resolveContactPropertyName('lead_source___campaign')).toBeNull();
+    expect(await svc.resolveContactPropertyName('Lead_Source___Campaign')).toBeNull();
+    expect(mockAxiosGet).not.toHaveBeenCalled();
+  });
+
+  it('resolves a label to the one property that has it (any letter case) and lists only once per instance', async () => {
+    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source / Campaign' }, { name: 'outreach_campaign', label: 'Outreach Campaign' }]));
+    expect(await svc.resolveContactPropertyName('Lead Source / Campaign')).toBe('lead_source___campaign');
+    expect(await svc.resolveContactPropertyName('outreach CAMPAIGN')).toBe('outreach_campaign');
+    expect(mockAxiosGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns null when no property has the label (the caller keeps the normalized name)', async () => {
+    mockAxiosGet.mockResolvedValue(props([{ name: 'a', label: 'A' }]));
+    expect(await svc.resolveContactPropertyName('Something New')).toBeNull();
+  });
+
+  it('throws when two properties share the label, naming both', async () => {
+    mockAxiosGet.mockResolvedValue(props([{ name: 'seg_a', label: 'Lead Segment' }, { name: 'seg_b', label: 'lead segment' }]));
+    await expect(svc.resolveContactPropertyName('Lead Segment')).rejects.toThrow(/seg_a, seg_b/);
+  });
+
+  it('returns null, not an error, when the properties cannot be listed', async () => {
+    mockAxiosGet.mockRejectedValue({ response: { status: 403 } });
+    expect(await svc.resolveContactPropertyName('Some Label')).toBeNull();
+  });
+
+  it('ensureContactProperty refuses a key with no usable name instead of calling HubSpot with an empty one', async () => {
+    await expect(svc.ensureContactProperty('---', 'x')).rejects.toThrow(/no usable name/);
+    expect(mockAxiosGet).not.toHaveBeenCalled();
+    expect(mockAxiosPost).not.toHaveBeenCalled();
+  });
+});
+
 // ─── listContactsPage ─────────────────────────────────────────────────────────
 
 describe('HubSpotService — listContactsPage', () => {
