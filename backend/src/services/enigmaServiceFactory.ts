@@ -10,7 +10,7 @@
  * leave the service uninitialised, and getEnigmaService() returns null.
  */
 
-import { reportVendorFailure } from './vendorCreditMonitor';
+import { recordVendorSuccess, reportVendorFailure } from './vendorCreditMonitor';
 import AWS from 'aws-sdk';
 import { crmDb } from './db';
 import { CrmEnrichmentService } from './crmEnrichmentService';
@@ -98,6 +98,7 @@ export function buildEnigmaHttpClient(apiKey: string): EnigmaHttpClient {
       if (!res.ok) {
         throw new EnigmaApiError(`Enigma HTTP ${res.status}`, res.status);
       }
+      recordVendorSuccess('enigma'); // ENG-3401: it answered, so an earlier refusal is over
 
       const body: any = await res.json();
       const search = body?.data?.search;
