@@ -30,8 +30,10 @@ const CREDIT_TEXT = new RegExp([
 ].join('|'), 'i');
 
 /** A 429 that says it is about speed ("per minute", "retry after") is a rate limit and clears by itself, whatever else it says. */
-const RATE_TEXT = /per (second|minute|hour)|rate[ -]?limit|retry[ -]?after|too many requests|slow down/i;
+const RATE_TEXT = /per (second|minute|hour)|\/\s?(s|sec|min|minute|hour)\b|rate[ _-]?limit|retry[ _-]?after|too many requests|slow down/i;
 const KEY_TEXT = /invalid (api )?key|incorrect api key|api key (is )?(invalid|revoked|expired)|unauthori[sz]ed|authentication (failed|required)|invalid authentication/i;
+/** What a 403 says when it is our key that was refused (a plain 'unauthorized' on a 403 is a plan restriction, not a dead key). */
+const KEY_403_TEXT = /invalid (api )?key|incorrect api key|api key (is )?(invalid|revoked|expired)/i;
 
 /**
  * What a failed answer says about our account with the vendor. 402 is "payment required" whatever the body says. A 400, 403, 422 or 429 only counts
@@ -42,6 +44,7 @@ export function classifyVendorFailure(status: number | undefined, text: string, 
   if (status === 402) return 'credits';
   if ((status === 400 || status === 403 || status === 422 || status === 429) && CREDIT_TEXT.test(text) && !(status === 429 && RATE_TEXT.test(text))) return 'credits';
   if (status === 401 && (opts.dedicated || KEY_TEXT.test(text))) return 'key_rejected';
+  if (status === 403 && KEY_403_TEXT.test(text)) return 'key_rejected';
   return null;
 }
 
@@ -64,6 +67,8 @@ export function isVendorUnhealthy(vendor: string): boolean {
 export function __resetVendorCreditMonitorForTests(): void {
   state.clear();
   lastPaged.clear();
+  answeredSincePage.clear();
+  lastFailed.clear();
 }
 
 /** Delivers one page; true when it was handed to a sender. */
@@ -72,18 +77,25 @@ let pager: Pager | undefined;
 /** Tests only. */
 export function __setVendorPagerForTests(fn: Pager | undefined): void { pager = fn; }
 
-/** When each vendor and kind was last paged, per server process. Released when a delivery fails, and when the vendor answers again. */
+/** When each vendor and kind was last paged, per server process. Released when a delivery fails. */
 const lastPaged = new Map<string, number>();
+/** Vendors that answered a call since their last page. Together with an hour since that page, this allows an early second page (see page()). */
+const answeredSincePage = new Set<string>();
+/** A failed delivery is not tried again for this long, so an outage of our own mail does not hit the services on every failing call. */
+const RETRY_AFTER_FAILED_MS = 10 * 60 * 1000;
+const EARLY_REPAGE_MS = 60 * 60 * 1000;
+const lastFailed = new Map<string, number>();
 
 /**
- * The on-call gets an email (sendOncallEmailOnly: production only) AND the tracked issue (sendOncallAlert, which on its own skips the email once an
- * issue is filed). Either one reaching someone counts as delivered.
+ * The on-call gets the tracked issue (sendOncallAlert) AND an email: sendOncallAlert on its own skips the email once an issue is filed, and emails
+ * only when filing fails. Either one reaching someone counts as delivered; where nothing could be sent (not production, or both down) it is not.
  */
 const defaultPager: Pager = async ({ subject, message, context }) => {
   const { emailService } = await import('./emailService');
-  const emailed = await emailService.sendOncallEmailOnly(subject, message).catch(() => false);
-  const tracked = await emailService.sendOncallAlert(subject, message, context as Record<string, any>).then(() => true, () => false);
-  return emailed || tracked;
+  const tracked = await emailService.sendOncallAlert(subject, message, context as Record<string, any>).catch(() => 'failed' as const);
+  if (tracked === 'emailed') return true; // the issue could not be filed, so the alert itself emailed the on-call: nothing more to send
+  const emailed = await emailService.sendOncallEmailOnly(subject, message).catch(() => false); // after a filed issue the on-call also gets an email
+  return tracked === 'filed' || emailed;
 };
 
 const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undefined): { subject: string; message: string } => {
@@ -93,19 +105,30 @@ const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undef
   if (kind === 'key_rejected') {
     return { subject: `Vendor rejected our API key: ${vendor}`, message: `${vendor} is rejecting our API key (HTTP ${status ?? '?'}). Whatever depends on it is silently degraded until the key is fixed.` };
   }
-  return { subject: `Vendor not set up on a server: ${vendor}`, message: `${vendor} could not be started on a production server (its key could not be loaded), so nothing that depends on it is working there.` };
+  return { subject: `Vendor not working on a server: ${vendor}`, message: `${vendor} is not working on a production server (it did not start, or its health check keeps failing), so nothing that depends on it is working there. Check the server log for the reason.` };
 };
 
 async function page(vendor: string, kind: VendorFailureKind, status: number | undefined): Promise<void> {
   const key = `${kind}:${vendor}`;
   const now = Date.now();
   const last = lastPaged.get(key);
-  if (last !== undefined && now - last < VENDOR_ALERT_WINDOW_MS) return;
+  if (last !== undefined) {
+    const age = now - last;
+    // Inside the window: no page, unless the vendor has answered a call since AND the last page is over an hour old (it recovered, then ran out again).
+    // Any single success is not enough: a vendor with a few credits left refuses its dear calls and accepts its cheap ones, and that must not email every time.
+    if (age < VENDOR_ALERT_WINDOW_MS && !(answeredSincePage.has(vendor) && age >= EARLY_REPAGE_MS)) return;
+  }
+  const failedAt = lastFailed.get(key);
+  if (failedAt !== undefined && now - failedAt < RETRY_AFTER_FAILED_MS) return;
   lastPaged.set(key, now); // reserved before the send, so a burst of failures pages once
+  answeredSincePage.delete(vendor);
   const { subject, message } = copyFor(vendor, kind, status);
   let delivered = false;
   try { delivered = await (pager ?? defaultPager)({ subject, message, context: { Vendor: vendor, Kind: kind, 'HTTP status': status ?? 'unknown' } }); } catch { delivered = false; }
-  if (!delivered && lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: the next failure tries again
+  if (!delivered) {
+    if (lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: not a page
+    lastFailed.set(key, now);
+  } else lastFailed.delete(key);
 }
 
 /** A vendor answered in a way that means we cannot use it. Fire-and-forget; never throws. */
@@ -122,8 +145,8 @@ export function reportVendorFailure(vendor: string, kind: VendorFailureKind, sta
 
 /** A vendor answered a real call: if it was marked unhealthy, it has recovered. */
 export function recordVendorSuccess(vendor: string): void {
+  answeredSincePage.add(vendor);
   if (!state.delete(vendor)) return;
-  for (const kind of ['credits', 'key_rejected', 'unavailable']) lastPaged.delete(`${kind}:${vendor}`); // running out again later pages again
   console.warn(`[vendorCredits] ${vendor} is answering again`);
 }
 
