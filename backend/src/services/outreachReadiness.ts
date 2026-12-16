@@ -96,6 +96,10 @@ export async function outreachGateRefusal(input: OutreachInput, acknowledged: bo
     gate = await checkOutreach(input);
   } catch (e) {
     console.error('[outreachGate] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+    const why = e instanceof Error ? e.message : '';
+    // Two refusals a retry cannot fix: say what to change instead of "could not check".
+    if (/could not be read|too long/.test(why)) return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Could not read a recipient address', error: 'Not sent: a recipient address could not be read safely (a hidden character, quotes, a comment or a very long entry). Ask the user to correct that address, then send again.' };
+    if (/Too many recipients/.test(why)) return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Too many recipients', error: 'Not sent: too many recipients in one send to check. Split it into smaller sends.' };
     return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Could not check email validation', error: validationLookupFailedMessage };
   }
   if (gate.undeliverable.length > 0) return { success: false, blocked: true, reason: 'undeliverable', code: 409, message: 'Undeliverable address', error: undeliverableMessage(gate.undeliverable) };

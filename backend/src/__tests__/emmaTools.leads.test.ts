@@ -96,6 +96,7 @@ jest.mock('../services/agentModeService', () => ({
   ),
 }));
 
+import * as miscImpl from '../emma/impl/misc';
 import { emmaToolRegistry } from '../emma/registry';
 import * as leadsImpl from '../emma/impl/leads';
 import { agentModeService } from '../services/agentModeService';
@@ -491,5 +492,15 @@ describe('update_email_draft_for_lead calls leadsImpl.updateEmailDraftForLead wi
     expect(agentModeService.getReportGenerationDefaultModel).toHaveBeenCalledTimes(1);
     await passedGetSenderForLead('u1', undefined, undefined, undefined);
     expect(agentModeService.getSenderForLead).toHaveBeenCalledWith('u1', undefined, undefined, undefined);
+  });
+
+  it('send_email_from_sender passes the user\'s acknowledgement on, and drops it for an unattended run (nobody to ask)', async () => {
+    const spy = jest.spyOn(miscImpl, 'sendEmailFromConfiguredSender').mockResolvedValue({ success: true } as any);
+    const tool = emmaToolRegistry.getTool('send_email_from_sender')!;
+    await tool.execute({ to: 'a@b.co', subject: 's', acknowledge_unverified: true }, { userId: 'u1' });
+    expect(spy).toHaveBeenLastCalledWith('u1', expect.objectContaining({ acknowledgeUnverified: true, unattended: false }));
+    await tool.execute({ to: 'a@b.co', subject: 's', acknowledge_unverified: true }, { userId: 'u1', isUnattendedRun: true });
+    expect(spy).toHaveBeenLastCalledWith('u1', expect.objectContaining({ acknowledgeUnverified: false, unattended: true }));
+    spy.mockRestore();
   });
 });

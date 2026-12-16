@@ -459,5 +459,11 @@ describe('ENG-3401 review round 9', () => {
     const oursOoo = { ...sent, subject: 'Out of office' };
     expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
   });
+
+  it('a gateway-prefixed reply that continues our own words is still the sender\'s sentence (`Re: Out of office until Jan 5`), while tags after our subject are not', () => {
+    const oursOoo = { ...sent, subject: 'Out of office' };
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Re: Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r2', subject: 'Re: Out of office [SEC=OFFICIAL]', bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+  });
 });
 
