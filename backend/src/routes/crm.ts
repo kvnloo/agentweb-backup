@@ -1,3 +1,5 @@
+import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
+import { recipientTrust } from '../services/contactGuard';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -2284,6 +2286,9 @@ router.post('/lists/:listId/leads', async (req: Request, res: Response) => {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
 
+    // ENG-3401: a new lead carries no validation result of its own making (it is the validator's alone).
+    if (leadData?.customFields) leadData.customFields = withStoredEmailValidation(leadData.customFields, undefined);
+
     // Stamp an initial per-lead sync status when this list is connected to a
     // CRM (HubSpot or Attio). If auto-sync is on, the subsequent autoSyncLead
     // push overwrites this with 'synced'/'sync_failed' via the adapter.
@@ -3042,6 +3047,12 @@ const updateLeadHandler = async (req: Request, res: Response) => {
 
     // ENG-2157: server-owned keys (sync ids, attribution, auto-send marker, write flags). Default mode only reports them.
     updates = guardLeadPutBody(req.body, { channel: leadWriteChannel(req), userId }).body;
+
+    // ENG-3401: the email validation result is the validator's alone. The UI sends the whole customFields map back, so the stored result is kept rather than refused.
+    if (updates?.customFields && typeof updates.customFields === 'object' && 'email_validation' in updates.customFields) {
+      const storedForValidation = await crmDb.getLeadById(listId, leadId);
+      updates.customFields = withStoredEmailValidation(updates.customFields, storedForValidation?.customFields);
+    }
 
     // `lifecycle` became a writable attribute on this route when updateLead grew an
     // explicit handler for it; before that the key was silently dropped. It outranks the
@@ -6761,6 +6772,18 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
         code: 'pushed_to_lemlist',
         message: "This contact is in a Lemlist campaign, so nothing was sent from AgentWeb (they would get email from two places). To send anyway, confirm it in the lead panel.",
       });
+    }
+
+    // ENG-3401: an address email validation found undeliverable is not sent to from here either (this is a person pressing Send on one lead, so an
+    // address nobody has validated yet is left to them: the lead panel shows its validation badge; asking them first needs a portal confirmation).
+    try {
+      const [byAddress] = await recipientTrust([userId, list.userId], lead.email);
+      if ((byAddress?.trust ?? emailTrust(lead)) === 'undeliverable') {
+        return res.status(409).json({ code: 'undeliverable', message: 'Not sent: email validation found this address cannot receive mail (it does not exist or is refused). Correct the address, or validate it again if it was fixed.' });
+      }
+    } catch (e) {
+      console.error('[crm send-email] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+      return res.status(503).json({ code: 'email_validation_unverified', message: 'Could not check whether this address has been verified, so nothing was sent. Try again.' });
     }
 
     // ENG-266 Part 3: route through the sender's real provider. If senderId/senderEmail

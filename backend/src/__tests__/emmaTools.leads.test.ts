@@ -383,7 +383,7 @@ describe('leads/CRM cluster delegates to emma/impl/leads.ts (ENG-2103 F2)', () =
       { userId: 'u1' }
     );
 
-    expect(mockLeads.sendEmailToLead).toHaveBeenCalledWith('L1', 'LD1', 'u1');
+    expect(mockLeads.sendEmailToLead).toHaveBeenCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false });
     expect(result).toBe(expected);
   });
 });

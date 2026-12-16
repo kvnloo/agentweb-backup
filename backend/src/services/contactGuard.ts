@@ -1,6 +1,6 @@
 import { crmDb, orgDb, userDb } from "./db";
 import { isDoNotContact } from "../utils/leadContactStatus";
-import { emailTrust, addressTrust, type EmailTrust } from "./emailTrust";
+import { emailTrustReading, addressTrust, type EmailTrust } from "./emailTrust";
 
 /**
  * "Blocked means blocked" for email sends that name an ADDRESS rather than a lead record (ENG-673, slice 3): an agent email tool, the Emma HTTP API. Callers that hold the lead check `isDoNotContact(lead)` themselves.
@@ -165,7 +165,7 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
     if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not check email validation for ${address}: too many contacts share this address`);
     const mine: any[] = [];
     for (const l of leads) if (await isOurs(l, owners, listOwners)) mine.push(l);
-    if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrust)) });
+    if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrustReading)) });
   }
   return out;
 }

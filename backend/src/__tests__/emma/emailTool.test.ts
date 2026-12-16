@@ -241,7 +241,7 @@ describe('email tool — outreach gate (ENG-3401)', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const result: any = await send({ acknowledge_unverified: true });
     expect(result.success).toBe(true);
-    expect(warn).toHaveBeenCalledWith('[outreachGate] send to unverified recipients acknowledged', expect.objectContaining({ unvalidated: 1 }));
+    expect(warn).toHaveBeenCalledWith('[outreachGate] send to unverified recipient acknowledged', expect.objectContaining({ unvalidated: 1 }));
     warn.mockRestore();
   });
 
@@ -250,17 +250,29 @@ describe('email tool — outreach gate (ENG-3401)', () => {
     expect(((await send()) as any).success).toBe(true);
   });
 
-  it('does not gate a reply inside an existing thread', async () => {
+  it('a reply is checked like any other send: an earlier message id says nothing about who this one goes to', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const result: any = await send({ reply_to_message_id: 'm-1', acknowledge_unverified: true });
+    expect(result.error).toContain('cannot receive mail');
+    expect(mockSendEmail).not.toHaveBeenCalled();
     mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
-    expect(((await send({ reply_to_message_id: 'm-1' })) as any).success).toBe(true);
-    expect(mockRecipientTrust).not.toHaveBeenCalled();
+    expect(((await send({ reply_to_message_id: 'm-1' })) as any).requires_confirmation).toBe(true);
+  });
+
+  it('an unattended run has no user to ask: its acknowledge_unverified does not count', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    const result: any = await tool.execute(
+      { action: 'send', account_id: ACCOUNT_ID, to: 'lead@practice.com', subject: 'Hi', body: 'Hello', acknowledge_unverified: true }, { ...context, isUnattendedRun: true });
+    expect(result.requires_confirmation).toBe(true);
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
   it('does not send when the validation lookup itself fails', async () => {
     mockRecipientTrust.mockRejectedValue(new Error('lookup down'));
     const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const result: any = await send();
-    expect(result.error).toContain('could not check');
+    expect(result.error).toContain('could not check whether the recipient addresses have been verified');
+    expect(result.error).not.toMatch(/do-not-contact/);
     expect(mockSendEmail).not.toHaveBeenCalled();
     err.mockRestore();
   });

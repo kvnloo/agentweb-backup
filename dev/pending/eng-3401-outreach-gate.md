@@ -1,19 +1,8 @@
 ## Outreach to an address nobody checked is held until the user says yes (2026-12-16)
 
-- 41 cold emails went out from three new Google Workspace domains on 2026-12-15 to leads whose addresses had never been
-  validated (enrich.so had been out of credits since 2026-09-16); 27 bounced. Emma then called them "verified" and "Delivered".
-  Nothing in the product stopped or even asked.
-- What counts as checked: only `customFields.email_validation.status` (`services/emailTrust.ts`). Apollo's own status fields and
-  guessed patterns do not count. `deliverable` sends; `undeliverable` is never sent; `risky`, `unknown` or nothing is "unvalidated".
-- Emma's `email` tool, the ad-hoc send from a configured sender (`send_email_from_sender`) and the HTTP `POST /api/emma/email` send:
-  an undeliverable recipient is refused (409), an unvalidated one needs `acknowledge_unverified: true` (428 with the counts first), and
-  a failed lookup refuses (503) rather than sending. A reply inside an existing thread is not gated. The tool text tells the model
-  to show the numbers and get the user's yes before setting the flag; the flag itself is still the model's to set (see below).
-- A young sending domain (RDAP age under `YOUNG_DOMAIN_DAYS`, default 60, and no warm-up started) adds a warning to the same
-  confirmation. Free-mail senders are skipped; a failed RDAP lookup adds no warning.
-- Sequences: an enrollment made on or after `OUTREACH_GATE_FROM` (default 2026-12-17T00:00:00Z) is held (checked again every 6 h,
-  given up after 14 days with exit reason `manual`, nothing sent) while its lead's address is not `deliverable`, unless the sequence
-  has `allowUnvalidated: true` (set through `POST/PUT /api/sequences`). An address found undeliverable is skipped in every case.
-  Enrollments made before the gate date run as before.
-- Not done: nothing caps how many unverified emails one acknowledgement covers; `acknowledge_unverified` can be set by the model
-  itself; until enrich.so is topped up and the list validated every cold send to an unvalidated lead asks first.
+- 41 cold emails went out from three new Google Workspace domains on 2026-12-15 to leads whose addresses had never been validated (enrich.so had been out of credits since 2026-09-16); 27 bounced (all dead addresses). Emma then called them "verified" and "Delivered". Nothing in the product stopped or even asked.
+- What counts as checked: only `customFields.email_validation` (`services/emailTrust.ts`), which only the validator writes: Emma's update/add tools and the REST lead create/update ignore it (the stored result is kept). A result is for the address it checked (it now records it; a lead edited afterwards is unvalidated again). `deliverable` sends; `undeliverable` is never sent; `risky`, `unknown`, a catch-all "deliverable" or nothing is "unvalidated". For one address across several leads the newest result wins. Apollo's own status fields and guessed patterns do not count.
+- Emma's `email` tool (also a reply), `send_email_to_lead`, `send_email_from_sender` and `POST /api/emma/email` (which the internal MCP `send_email` calls): an undeliverable recipient is refused (409), an unvalidated one needs `acknowledge_unverified: true` (428 with the counts first), a failed lookup refuses (503). A reply id waives nothing (Outlook ignores it and Gmail does not compare recipients with that message). An unattended run's acknowledgement does not count. The CRM lead panel's Send button refuses an undeliverable address too (409); an address nobody has validated yet is still sent from there, because that is a person pressing Send on one lead and asking first needs a portal confirmation.
+- A young sending domain (RDAP age under `YOUNG_DOMAIN_DAYS`, default 60) with no warm-up adds a warning to the same confirmation; it is only asked together with a trust reason, never on its own.
+- Sequences: an enrollment made on or after `OUTREACH_GATE_FROM` (default 2026-12-17T00:00:00Z, must name its zone) is held, nothing sent, checked again every 6 h (daily after two weeks), while the address (looked up across all copies) is not `deliverable`, unless the sequence has `allowUnvalidated: true` (set through `POST/PUT /api/sequences`). A hold is never ended by time: an exited enrollment cannot be enrolled again. An address found undeliverable is always skipped. Enrollments made before the date run as before; one whose date cannot be read is held.
+- Not covered (known): the model can still set `acknowledge_unverified` itself in an attended chat (the tool text tells it to show the numbers and get the user's yes first), and one yes is not tied to a count; addresses that are not CRM leads are not gated; CRM group email, test sends, the lead `reply-email` route, the form/API lead auto-send (inbound leads who gave their own address) and review/report mail are outside this gate; until enrich.so is topped up and the list validated, every Emma cold send to an unvalidated lead asks first.

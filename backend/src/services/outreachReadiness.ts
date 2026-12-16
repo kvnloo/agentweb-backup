@@ -4,7 +4,7 @@ import { youngSenderWarning } from './senderDomainAge';
 /**
  * ENG-3401: one check before cold outreach goes out, so what happened to Keensight (41 emails, 27 bounced, nothing verified, nobody asked) cannot be
  * done by an agent or a sequence in one go. A recipient that is a CRM lead of the sender's owner is looked at; an address that is not a lead (a reply to
- * a customer, a one-off) is not gated at all.
+ * a one-off) is not gated at all.
  *
  * - An address validation has found undeliverable is refused outright.
  * - An address with no validation result (or a risky one), or a sender on a young domain with no warm-up, needs the user's yes: the answer says how
@@ -26,14 +26,13 @@ export interface OutreachInput {
   recipients: unknown[];
   senderEmail?: string;
   warmupStartedAt?: string;
-  /** A reply inside an existing conversation is not cold outreach. */
-  isReply?: boolean;
 }
 
 export const EMPTY_OUTREACH_CHECK: OutreachCheck = { leads: 0, undeliverable: [], risky: [], unvalidated: [], senderWarnings: [], needsConfirmation: false };
 
 export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck> {
-  if (input.isReply) return EMPTY_OUTREACH_CHECK;
+  // A reply is checked like any other send: the id of an earlier message proves nothing about who the new message goes to (Outlook ignores it, and Gmail does
+  // not compare the recipients with that message), so it cannot waive the check.
   const trusts = await recipientTrust(input.userIds, ...input.recipients);
   if (trusts.length === 0) return EMPTY_OUTREACH_CHECK;
   const pick = (t: string) => trusts.filter((x) => x.trust === t).map((x) => x.address);
@@ -49,12 +48,53 @@ export const undeliverableMessage = (addresses: string[]): string =>
   `Not sent: ${addresses.join(', ')} ${addresses.length === 1 ? 'was' : 'were'} checked by email validation and cannot receive mail (the address does not exist or is refused). `
   + 'Take them out of this send and tell the user which addresses were refused and why; do not retry them.';
 
+/** What the agent is told when the validation lookup itself failed (the send is refused, not attempted). */
+export const validationLookupFailedMessage = 'Not sent: could not check whether the recipient addresses have been verified, so nothing was sent. Tell the user and let them decide; do not retry in a loop.';
+
 export function confirmationMessage(check: OutreachCheck): string {
   const parts: string[] = [];
   if (check.unvalidated.length) parts.push(`${check.unvalidated.length} of ${check.leads} recipient(s) have no email verification at all`);
   if (check.risky.length) parts.push(`${check.risky.length} of ${check.leads} are marked risky by email validation`);
   for (const w of check.senderWarnings) parts.push(w);
-  return `Not sent yet: ${parts.join('; ')}. Sending to unverified addresses is how bounces and blocked sending domains happen. `
+  const unverified = check.unvalidated.length + check.risky.length > 0;
+  return `Not sent yet: ${parts.join('; ')}. `
+    + (unverified ? 'Sending to unverified addresses is how bounces and blocked sending domains happen. ' : '')
     + 'Tell the user these exact numbers and ask whether to send anyway. Only if the user answers yes in their own message, call this tool again with acknowledge_unverified=true. '
     + 'Do not call these addresses verified, and do not call a send delivered when the mail provider has only accepted it.';
+}
+
+export interface GateRefusal {
+  success: false;
+  reason: 'undeliverable' | 'needs_confirmation' | 'email_validation_unverified';
+  code: 409 | 428 | 503;
+  message: string;
+  error: string;
+  requires_confirmation?: boolean;
+  unvalidated?: number;
+  risky?: number;
+  senderWarnings?: string[];
+}
+
+/**
+ * The whole gate for one Emma tool send: null when the send may go ahead, the refusal to hand back otherwise. `acknowledged` is the model's
+ * acknowledge_unverified (false for an unattended run, see the callers); a lookup that fails refuses.
+ */
+export async function outreachGateRefusal(input: OutreachInput, acknowledged: boolean, who: { userId?: string }): Promise<GateRefusal | null> {
+  let gate: OutreachCheck;
+  try {
+    gate = await checkOutreach(input);
+  } catch (e) {
+    console.error('[outreachGate] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+    return { success: false, reason: 'email_validation_unverified', code: 503, message: 'Could not check email validation', error: validationLookupFailedMessage };
+  }
+  if (gate.undeliverable.length > 0) return { success: false, reason: 'undeliverable', code: 409, message: 'Undeliverable address', error: undeliverableMessage(gate.undeliverable) };
+  if (!gate.needsConfirmation) return null;
+  if (!acknowledged) {
+    return {
+      success: false, reason: 'needs_confirmation', code: 428, message: "Needs the user's confirmation", error: confirmationMessage(gate),
+      requires_confirmation: true, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings,
+    };
+  }
+  console.warn('[outreachGate] send to unverified recipient acknowledged', { userId: who.userId, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
+  return null;
 }

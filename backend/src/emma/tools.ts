@@ -4386,13 +4386,17 @@ emmaToolRegistry.register({
         lead_id: {
           type: 'string',
           description: 'The ID of the lead to send the email to'
+        },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'Set true ONLY after the user has said, in their own message, that they want to send to a lead whose email address is not verified (or from a young sending domain with no warm-up). A first call that needs this answers with the numbers to show the user. Never set it on your own, and never set it for a whole batch on the strength of one yes: each answer covers what the user was shown.'
         }
       },
       required: ['list_id', 'lead_id']
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId);
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true });
   }
 });
 
@@ -4453,7 +4457,7 @@ emmaToolRegistry.register({
       text: args.text,
       body: args.body,
       senderId: args.sender_id,
-      acknowledgeUnverified: args.acknowledge_unverified === true,
+      acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
     });
   }
 });
@@ -6864,29 +6868,23 @@ emmaToolRegistry.register({
             return { error: unverifiedContactError };
           }
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
-          // ENG-3401: cold outreach to leads must not go out unverified without the user's yes (a reply inside a thread is not cold outreach).
+          // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
+          // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
           {
-            const { checkOutreach, undeliverableMessage, confirmationMessage } = await import('../services/outreachReadiness');
-            let gate;
+            const { outreachGateRefusal } = await import('../services/outreachReadiness');
+            let sender: any;
             try {
               const { loadSenderConfig } = await import('../services/crmSenderService');
               const senders = (await loadSenderConfig(ownerUserId).catch(() => null))?.senders ?? [];
-              const sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(args.account_id ?? '').toLowerCase());
-              gate = await checkOutreach({
-                userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
-                senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
-                warmupStartedAt: sender?.warmupStartedAt, isReply: !!args.reply_to_message_id,
-              });
-            } catch (e) {
-              console.error('[Emma] email validation check failed, not sending:', e);
-              return { error: unverifiedContactError };
-            }
-            if (gate.undeliverable.length > 0) return { error: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable };
-            if (gate.needsConfirmation) {
-              if (args.acknowledge_unverified !== true) {
-                return { error: confirmationMessage(gate), requires_confirmation: true, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings };
-              }
-              console.warn('[outreachGate] send to unverified recipients acknowledged', { userId, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
+              sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(args.account_id ?? '').toLowerCase());
+            } catch { /* no sender config: the age of the sending domain is then not checked */ }
+            const refusal = await outreachGateRefusal({
+              userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
+              senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
+              warmupStartedAt: sender?.warmupStartedAt,
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId });
+            if (refusal) {
+              return { error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {

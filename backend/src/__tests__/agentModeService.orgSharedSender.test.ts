@@ -26,6 +26,9 @@ jest.mock('../services/emailProviderService', () => ({
   emailProviderErrorStatus: jest.requireActual('../services/emailProviderService').emailProviderErrorStatus,
 }));
 
+// ENG-3401: the outreach gate looks the recipient up in the CRM; this suite is about the sender's owner, so the lead has no validation record of ours.
+jest.mock('../services/contactGuard', () => ({ recipientTrust: jest.fn(async () => []), blockedRecipients: jest.fn(async () => []) }));
+
 jest.mock('../services/settingsService', () => ({
   settingsService: { getSetting: jest.fn(), setSetting: jest.fn() },
 }));

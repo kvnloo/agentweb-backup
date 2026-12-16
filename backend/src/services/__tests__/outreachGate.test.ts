@@ -1,5 +1,5 @@
-import { emailTrust, addressTrust } from '../emailTrust';
-import { checkOutreach, confirmationMessage, undeliverableMessage, EMPTY_OUTREACH_CHECK } from '../outreachReadiness';
+import { emailTrust, emailTrustReading, addressTrust, withStoredEmailValidation } from '../emailTrust';
+import { checkOutreach, confirmationMessage, undeliverableMessage, outreachGateRefusal, validationLookupFailedMessage, EMPTY_OUTREACH_CHECK } from '../outreachReadiness';
 import { domainAgeDays, youngSenderWarning, __resetSenderDomainAgeForTests } from '../senderDomainAge';
 
 const mockTrust = jest.fn();
@@ -23,11 +23,37 @@ describe('emailTrust', () => {
     [{ notes: 'Sourced & verified via Apollo waterfall', customFields: { email_verification_status: 'High-confidence direct business email (domain matched)', apollo_status: 'verified' } }, 'unvalidated'],
   ])('%j -> %s', (lead, expected) => { expect(emailTrust(lead)).toBe(expected); });
 
-  it('for one address across copies: undeliverable wins, then deliverable, then risky', () => {
-    expect(addressTrust(['unvalidated', 'deliverable', 'undeliverable'])).toBe('undeliverable');
+  it('a result is for the address it checked: a lead edited afterwards is unvalidated again', () => {
+    const lead = (email: string, checked?: string) => ({ email, customFields: { email_validation: { status: 'deliverable', ...(checked ? { email: checked } : {}) } } });
+    expect(emailTrust(lead('new@x.com', 'old@x.com'))).toBe('unvalidated');
+    expect(emailTrust(lead('Same@X.com', 'same@x.com'))).toBe('deliverable'); // case and spaces do not matter
+    expect(emailTrust(lead('a@x.com'))).toBe('deliverable'); // a result written before the address was recorded in it
+  });
+
+  it('a deliverable on a catch-all domain is only risky (the server accepts anything)', () => {
+    expect(emailTrust({ email: 'a@x.com', customFields: { email_validation: { status: 'deliverable', isCatchAll: true } } })).toBe('risky');
+    expect(emailTrust({ email: 'a@x.com', customFields: { email_validation: { status: 'deliverable', isCatchAll: false } } })).toBe('deliverable');
+  });
+
+  it('for one address across copies the NEWEST result wins; undated ones lose to dated ones; ties are decided by the stricter', () => {
+    const r = (trust: any, day?: number) => ({ trust, checkedAt: day === undefined ? undefined : Date.UTC(2026, 11, day) });
+    expect(addressTrust([r('undeliverable', 1), r('deliverable', 10)])).toBe('deliverable'); // fixed and revalidated since
+    expect(addressTrust([r('deliverable', 1), r('undeliverable', 10)])).toBe('undeliverable');
+    expect(addressTrust([r('deliverable'), r('undeliverable', 5)])).toBe('undeliverable');
+    expect(addressTrust([r('deliverable', 5), r('undeliverable', 5)])).toBe('undeliverable');
+    expect(addressTrust([r('deliverable'), r('risky')])).toBe('risky');
     expect(addressTrust(['unvalidated', 'deliverable'])).toBe('deliverable');
-    expect(addressTrust(['unvalidated', 'risky'])).toBe('risky');
+    expect(addressTrust([r('unvalidated', 20), r('deliverable', 1)])).toBe('deliverable'); // "nothing known" carries no date to outvote a result
     expect(addressTrust([])).toBe('unvalidated');
+  });
+
+  it('a caller can never write or erase the validation result', () => {
+    const stored = { email_validation: { status: 'undeliverable' }, note: 'x' };
+    expect(withStoredEmailValidation({ email_validation: { status: 'deliverable' }, note: 'y' }, stored)).toEqual({ note: 'y', email_validation: { status: 'undeliverable' } });
+    expect(withStoredEmailValidation({ note: 'y' }, stored)).toEqual({ note: 'y' }); // not sent: untouched
+    expect(withStoredEmailValidation({ email_validation: { status: 'deliverable' }, note: 'y' }, undefined)).toEqual({ note: 'y' });
+    expect(withStoredEmailValidation('not an object', stored)).toBe('not an object');
+    expect(emailTrustReading({ email: 'a@x.com', customFields: { email_validation: { status: 'deliverable', checkedAt: '2026-12-01T00:00:00Z' } } }).checkedAt).toBe(Date.parse('2026-12-01T00:00:00Z'));
   });
 });
 
@@ -83,9 +109,11 @@ describe('checkOutreach', () => {
     expect(await checkOutreach(input)).toEqual(EMPTY_OUTREACH_CHECK);
   });
 
-  it('a reply inside a thread is not looked at, and does not even read the CRM', async () => {
-    expect(await checkOutreach({ ...input, isReply: true })).toEqual(EMPTY_OUTREACH_CHECK);
-    expect(mockTrust).not.toHaveBeenCalled();
+  it('a reply is checked like any other send: the id of an earlier message says nothing about who this one goes to', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'undeliverable' }]);
+    const c = await checkOutreach({ ...input, isReply: true } as any);
+    expect(c.undeliverable).toEqual(['a@x.com']);
+    expect(mockTrust).toHaveBeenCalled();
   });
 
   it('counts what is unvalidated and risky, and asks for a yes', async () => {
@@ -119,5 +147,42 @@ describe('checkOutreach', () => {
   it('lets a failing CRM lookup through to the caller, which refuses the send', async () => {
     mockTrust.mockRejectedValue(new Error('cap'));
     await expect(checkOutreach(input)).rejects.toThrow('cap');
+  });
+});
+
+describe('outreachGateRefusal (what an Emma tool hands back)', () => {
+  beforeEach(() => { mockTrust.mockReset(); mockGet.mockReset().mockRejectedValue(new Error('no rdap')); __resetSenderDomainAgeForTests(); jest.spyOn(console, 'warn').mockImplementation(() => undefined); jest.spyOn(console, 'error').mockImplementation(() => undefined); });
+  afterEach(() => jest.restoreAllMocks());
+  const input = { userIds: ['u1'], recipients: ['a@x.com'] };
+
+  it('lets a send through when nothing is wrong', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]);
+    expect(await outreachGateRefusal(input, false, { userId: 'u1' })).toBeNull();
+  });
+
+  it('refuses an undeliverable address outright, with or without the user\'s yes', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'undeliverable' }]);
+    for (const ack of [false, true]) expect(await outreachGateRefusal(input, ack, { userId: 'u1' })).toMatchObject({ success: false, reason: 'undeliverable', code: 409 });
+  });
+
+  it('asks (428) with the numbers, and lets the same send through once acknowledged', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'unvalidated' }]);
+    expect(await outreachGateRefusal(input, false, { userId: 'u1' })).toMatchObject({ reason: 'needs_confirmation', code: 428, requires_confirmation: true, unvalidated: 1 });
+    expect(await outreachGateRefusal(input, true, { userId: 'u1' })).toBeNull();
+  });
+
+  it('refuses (503) when the lookup fails, and says so accurately (it is not a do-not-contact failure)', async () => {
+    mockTrust.mockRejectedValue(new Error('dynamo'));
+    const r = await outreachGateRefusal(input, true, { userId: 'u1' });
+    expect(r).toMatchObject({ reason: 'email_validation_unverified', code: 503, error: validationLookupFailedMessage });
+    expect(r?.error).not.toMatch(/do-not-contact/);
+  });
+
+  it('a warning about the sender alone does not claim the addresses are unverified', async () => {
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]);
+    mockGet.mockReset().mockResolvedValue({ data: { events: [{ eventAction: 'registration', eventDate: new Date(Date.now() - 27 * DAY).toISOString() }] } });
+    const r = await outreachGateRefusal({ ...input, senderEmail: 's@newdomain.com' }, false, { userId: 'u1' });
+    expect(r?.error).toContain('was registered 27 days ago');
+    expect(r?.error).not.toContain('unverified addresses');
   });
 });

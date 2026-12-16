@@ -29,19 +29,28 @@ const domainOf = (email: string | undefined): string | null => {
   return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain) && domain.length <= 253 ? domain : null;
 };
 
+const inFlight = new Map<string, Promise<number | null>>();
+
 /** Whole days since the domain was registered, or null when unknown. */
 export async function domainAgeDays(domain: string, now: number = Date.now()): Promise<number | null> {
   const hit = cache.get(domain);
   if (hit && hit.until > now) return hit.ageDays;
-  let ageDays: number | null = null;
-  try {
-    const { data } = await axios.get(`https://rdap.org/domain/${encodeURIComponent(domain)}`, { timeout: 3000, maxRedirects: 3, headers: { accept: 'application/rdap+json' } });
-    const registered = (data?.events as Array<{ eventAction?: string; eventDate?: string }> | undefined)?.find((e) => e.eventAction === 'registration')?.eventDate;
-    const at = registered ? Date.parse(registered) : NaN;
-    if (Number.isFinite(at) && at <= now) ageDays = Math.floor((now - at) / DAY_MS);
-  } catch { /* fail open */ }
-  cache.set(domain, { ageDays, until: now + (ageDays === null ? FAILED_TTL_MS : FOUND_TTL_MS) });
-  return ageDays;
+  const pending = inFlight.get(domain); // one lookup per domain at a time: a burst of sends must not ask the registry once each
+  if (pending) return pending;
+  const lookup = (async (): Promise<number | null> => {
+    let ageDays: number | null = null;
+    try {
+      // timeout bounds the connect and the wait for the first byte; the signal bounds the whole answer (a body that is dripped slowly).
+      const { data } = await axios.get(`https://rdap.org/domain/${encodeURIComponent(domain)}`, { timeout: 3000, signal: AbortSignal.timeout(3000), maxRedirects: 3, headers: { accept: 'application/rdap+json' } });
+      const registered = (data?.events as Array<{ eventAction?: string; eventDate?: string }> | undefined)?.find((e) => e.eventAction === 'registration')?.eventDate;
+      const at = registered ? Date.parse(registered) : NaN;
+      if (Number.isFinite(at) && at <= now) ageDays = Math.floor((now - at) / DAY_MS);
+    } catch { /* fail open */ }
+    cache.set(domain, { ageDays, until: now + (ageDays === null ? FAILED_TTL_MS : FOUND_TTL_MS) });
+    return ageDays;
+  })();
+  inFlight.set(domain, lookup);
+  try { return await lookup; } finally { inFlight.delete(domain); }
 }
 
 /** A sentence for the user when this sender is on a young domain with no warm-up, else null. */

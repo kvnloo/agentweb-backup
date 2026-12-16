@@ -1122,23 +1122,12 @@ export async function sendEmailFromConfiguredSender(
 
     // ENG-3401: cold outreach to a lead must not go out unverified without the user's yes.
     {
-      const { checkOutreach, undeliverableMessage, confirmationMessage } = await import('../../services/outreachReadiness');
-      let gate;
-      try {
-        gate = await checkOutreach({ userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt });
-      } catch (e) {
-        console.error('[Emma] email validation check failed, not sending:', e);
-        return { success: false, reason: 'email_validation_unverified', code: 503, message: 'Could not check email validation', error: unverifiedContactError };
-      }
-      if (gate.undeliverable.length > 0) {
-        return { success: false, reason: 'undeliverable', code: 409, message: 'Undeliverable address', error: undeliverableMessage(gate.undeliverable) };
-      }
-      if (gate.needsConfirmation) {
-        if (params.acknowledgeUnverified !== true) {
-          return { success: false, reason: 'needs_confirmation', code: 428, message: 'Needs the user\'s confirmation', error: confirmationMessage(gate), requires_confirmation: true, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings };
-        }
-        console.warn('[outreachGate] send to unverified recipient acknowledged', { userId, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
-      }
+      const { outreachGateRefusal } = await import('../../services/outreachReadiness');
+      const refusal = await outreachGateRefusal(
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+        params.acknowledgeUnverified === true, { userId },
+      );
+      if (refusal) return refusal;
     }
 
     // ENG-265: route through sendAsSender so this chat-driven ad-hoc send is subject

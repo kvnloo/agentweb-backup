@@ -127,10 +127,11 @@ describe('POST /api/emma/email send and the outreach gate (ENG-3401)', () => {
     expect(mockSendEmail).toHaveBeenCalledTimes(1);
   });
 
-  it('does not gate a reply inside a thread', async () => {
-    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
-    const res = await post(sendBody({ reply_to_message_id: 'm0' }));
-    expect(res.status).toBe(200);
+  it('checks a reply like any other send (an earlier message id says nothing about who this one goes to)', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const res = await post(sendBody({ reply_to_message_id: 'm0', acknowledge_unverified: true }));
+    expect(res.status).toBe(409);
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
   it('refuses with 503 and sends nothing when the validation lookup fails', async () => {

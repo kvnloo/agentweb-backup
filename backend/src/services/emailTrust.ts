@@ -5,22 +5,48 @@
 
 export type EmailTrust = 'deliverable' | 'risky' | 'undeliverable' | 'unvalidated';
 
-/** Of one lead: `customFields.email_validation.status` is written by the validator (services/enrichSoLeadValidation.ts) and by nothing else. */
-export function emailTrust(lead: unknown): EmailTrust {
-  const status = (lead as { customFields?: { email_validation?: { status?: unknown } } } | null | undefined)?.customFields?.email_validation?.status;
-  if (status === 'deliverable') return 'deliverable';
-  if (status === 'undeliverable') return 'undeliverable';
-  if (status === 'risky') return 'risky';
-  return 'unvalidated'; // absent, 'unknown', or anything else
+export interface TrustReading { trust: EmailTrust; /** When validation checked it (ms), if the record says. */ checkedAt?: number }
+
+/**
+ * Of one lead: `customFields.email_validation` is written by the validator (services/enrichSoLeadValidation.ts, routes/crmEnrichSo.ts) and by nothing else
+ * (agent and API writes of that key are ignored). A result is for the address it checked: when it names one that is not the lead's address now (the lead was
+ * edited afterwards) it says nothing about this one. A "deliverable" on a catch-all domain is only "risky": such a server accepts any address.
+ */
+export function emailTrustReading(lead: unknown): TrustReading {
+  const l = lead as { email?: unknown; customFields?: { email_validation?: { status?: unknown; email?: unknown; isCatchAll?: unknown; checkedAt?: unknown } } } | null | undefined;
+  const v = l?.customFields?.email_validation;
+  if (!v || typeof v !== 'object') return { trust: 'unvalidated' };
+  if (typeof v.email === 'string' && v.email.trim().toLowerCase() !== String(l?.email ?? '').trim().toLowerCase()) return { trust: 'unvalidated' };
+  const at = typeof v.checkedAt === 'string' ? Date.parse(v.checkedAt) : typeof v.checkedAt === 'number' ? v.checkedAt : NaN;
+  const checkedAt = Number.isFinite(at) ? at : undefined;
+  if (v.status === 'deliverable') return { trust: v.isCatchAll === true ? 'risky' : 'deliverable', checkedAt };
+  if (v.status === 'undeliverable') return { trust: 'undeliverable', checkedAt };
+  if (v.status === 'risky') return { trust: 'risky', checkedAt };
+  return { trust: 'unvalidated' }; // absent, 'unknown', or anything else
+}
+
+export const emailTrust = (lead: unknown): EmailTrust => emailTrustReading(lead).trust;
+
+/**
+ * Of one ADDRESS that several leads (other lists, other copies) may carry: the newest result wins (an address revalidated after a fix must not stay blocked by
+ * its old copy, and a recent "undeliverable" must not be outvoted by an old "deliverable"). Results with no date lose to dated ones; among equals the stricter
+ * one holds (undeliverable, then risky, then deliverable). With no result at all nothing is known.
+ */
+export function addressTrust(readings: Array<EmailTrust | TrustReading>): EmailTrust {
+  const rs: TrustReading[] = readings.map((r) => (typeof r === 'string' ? { trust: r } : r)).filter((r) => r.trust !== 'unvalidated');
+  if (rs.length === 0) return 'unvalidated';
+  const rank = (t: EmailTrust) => (t === 'undeliverable' ? 0 : t === 'risky' ? 1 : 2);
+  rs.sort((a, b) => (b.checkedAt ?? -Infinity) - (a.checkedAt ?? -Infinity) || rank(a.trust) - rank(b.trust));
+  return rs[0].trust;
 }
 
 /**
- * Of one ADDRESS that several leads (other lists, other copies) may carry: a hard "undeliverable" on any copy holds for the address; otherwise a
- * "deliverable" on any copy holds; otherwise risky; otherwise nothing is known.
+ * Custom fields an agent or API caller sent, with the validation result put back to what is stored (dropped when nothing is stored). A caller can never write
+ * or erase the result; the UI round-trips the whole map, so the stored value is kept rather than the key being refused.
  */
-export function addressTrust(trusts: EmailTrust[]): EmailTrust {
-  if (trusts.includes('undeliverable')) return 'undeliverable';
-  if (trusts.includes('deliverable')) return 'deliverable';
-  if (trusts.includes('risky')) return 'risky';
-  return 'unvalidated';
+export function withStoredEmailValidation(incoming: unknown, stored: unknown): unknown {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming) || !('email_validation' in (incoming as object))) return incoming;
+  const { email_validation: _ignored, ...rest } = incoming as Record<string, unknown>;
+  const kept = stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Record<string, unknown>).email_validation : undefined;
+  return kept === undefined ? rest : { ...rest, email_validation: kept };
 }

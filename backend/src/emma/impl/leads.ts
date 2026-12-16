@@ -345,7 +345,7 @@ export async function addLeadsToList(
 
         // Put all other fields into customFields
         Object.keys(lead).forEach(key => {
-          if (!standardFields.includes(key)) {
+          if (!standardFields.includes(key) && key !== 'email_validation') { // ENG-3401: the validation result is the validator's alone
             customFields[key] = lead[key];
           }
         });
@@ -1730,6 +1730,8 @@ export async function updateLead(listId: string, leadId: string, updates: Record
       Object.entries(updates).forEach(([key, value]) => {
         if (standardFields.includes(key)) {
           dbUpdates[key] = value;
+        } else if (key === 'email_validation') {
+          // ENG-3401: the validation result is the validator's alone; an agent that could write it could mark an undeliverable address deliverable.
         } else {
           customFieldUpdates[key] = value;
         }
@@ -2610,7 +2612,7 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean } = {}): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
 
@@ -2729,6 +2731,16 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           message: 'Sender no longer available',
           error: 'This sender was removed or changed just now. Please pick a sender again and retry.',
         };
+      }
+
+      // ENG-3401: an email to a lead whose address nobody checked needs the user's yes, and an address validation found undeliverable is never sent to.
+      {
+        const { outreachGateRefusal } = await import('../../services/outreachReadiness');
+        const refusal = await outreachGateRefusal(
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+          opts.acknowledgeUnverified === true, { userId },
+        );
+        if (refusal) return refusal;
       }
 
       // ENG-2984: claim the draft atomically before the provider call. Two concurrent

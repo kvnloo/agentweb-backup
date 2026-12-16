@@ -50,6 +50,9 @@ jest.mock('../services/settingsService', () => ({
   settingsService: { getSetting: jest.fn() },
 }));
 
+const mockRecipientTrust = jest.fn();
+jest.mock('../services/contactGuard', () => ({ recipientTrust: (...a: any[]) => mockRecipientTrust(...a) }));
+
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
@@ -61,6 +64,7 @@ const mockCrmDb = crmDb as jest.Mocked<typeof crmDb>;
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
 
 const AFTER_GATE = '2026-12-20T00:00:00Z'; // the gate began 2026-12-17: an enrollment made after it is under it
+const TODAY = Date.parse('2026-12-21T00:00:00Z'); // the clock is pinned: the hold's interval depends on how old the enrollment is
 const enrollment = (over: Record<string, unknown> = {}) => ({
   enrollmentId: 'e1', sequenceId: 'seq-1', leadId: 'lead-1', listId: 'list-1', leadEmail: 'lead@acme.io', userId: 'user-1',
   currentStep: 0, status: 'active', enrolledAt: AFTER_GATE, nextSendAt: '2026-01-02T00:00:00Z', ...over,
@@ -73,6 +77,8 @@ const lead = (status?: string) => ({ leadId: 'lead-1', email: 'lead@acme.io', fi
 
 beforeEach(() => {
   jest.clearAllMocks();
+  jest.spyOn(Date, 'now').mockReturnValue(TODAY);
+  mockRecipientTrust.mockReset().mockResolvedValue([]); // by default the lookup finds nothing: the lead's own record decides
   (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
   db.claimEnrollment.mockResolvedValue(true);
   db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
@@ -136,12 +142,55 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     expect(db.snoozeEnrollment).not.toHaveBeenCalled();
   });
 
-  it('ends a hold that nothing cleared in 14 days, sending nothing', async () => {
-    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-20T00:00:00Z' }) as any]);
-    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-10T00:00:00Z')); // 21 days later
+  it('a hold is never ended by time (an exited enrollment cannot be enrolled again): after two weeks it is only looked at daily', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-18T00:00:00Z' }) as any]); // under the gate (it began 12-17)
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-10T00:00:00Z')); // 23 days later
+    await run(lead());
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    const retryAt = Date.parse((db.snoozeEnrollment as jest.Mock).mock.calls[0][1]);
+    expect(retryAt - Date.parse('2027-01-10T00:00:00Z')).toBe(24 * 3600 * 1000);
+  });
+
+  it('a hold is looked at again in six hours while the enrollment is young', async () => {
+    await run(lead());
+    const retryAt = Date.parse((db.snoozeEnrollment as jest.Mock).mock.calls[0][1]);
+    expect(retryAt - TODAY).toBe(6 * 3600 * 1000);
+  });
+
+  it('an enrollment whose date cannot be read is held, not waved through', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: 'not a date' }) as any]);
     const stats = await run(lead());
     expect(mockSendAsSender).not.toHaveBeenCalled();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
-    expect(stats.exited).toBe(1);
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(stats.errors).toBe(0);
+  });
+
+  it('judges the ADDRESS: a newer deliverable on another copy releases the hold; an undeliverable on another copy skips the step', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@acme.io', trust: 'deliverable' }]);
+    expect((await run(lead())).sent).toBe(1); // this copy has no result, another copy was validated
+    jest.clearAllMocks();
+    jest.spyOn(Date, 'now').mockReturnValue(TODAY);
+    db.claimEnrollment.mockResolvedValue(true);
+    db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
+    db.getAllDueEnrollments.mockResolvedValue([enrollment() as any]);
+    db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true }) as any);
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@acme.io', trust: 'undeliverable' }]);
+    const stats = await run(lead('deliverable'));
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(stats.skipped).toBe(1);
+  });
+
+  it('holds when the address lookup fails for an enrollment under the gate, and leaves an older enrollment to the lead\'s own record', async () => {
+    mockRecipientTrust.mockRejectedValue(new Error('dynamo'));
+    const held = await run(lead('deliverable'));
+    expect(held.sent).toBe(0);
+    jest.clearAllMocks();
+    jest.spyOn(Date, 'now').mockReturnValue(TODAY);
+    db.claimEnrollment.mockResolvedValue(true);
+    db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-01T00:00:00Z' }) as any]);
+    db.getSequence.mockResolvedValue(sequence() as any);
+    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm2' });
+    expect((await run(lead())).sent).toBe(1);
   });
 });

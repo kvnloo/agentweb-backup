@@ -27,7 +27,8 @@ import { settingsService } from './settingsService';
 import { v4 as uuidv4 } from 'uuid';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
-import { emailTrust } from './emailTrust';
+import { emailTrust, type EmailTrust } from './emailTrust';
+import { recipientTrust } from './contactGuard';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
@@ -39,10 +40,13 @@ const PINNED_ACCOUNT_SNOOZE_MS = 30 * 60 * 1000;
  * ENG-3401: an enrollment made on or after this time is held, not emailed, while its lead's address has no email validation result, unless the
  * sequence says allowUnvalidated. Enrollments made before it are unchanged (a sequence already running keeps running). Overridable per server.
  */
-const OUTREACH_GATE_FROM_MS = Number.isFinite(Date.parse(process.env.OUTREACH_GATE_FROM ?? '')) ? Date.parse(process.env.OUTREACH_GATE_FROM as string) : Date.parse('2026-12-17T00:00:00.000Z');
+/** An ISO time that names its zone (Z or an offset); anything else (a bare local time, a typo) is not trusted and the default stands. */
+const zonedTime = (v: string | undefined): number => (v && /(Z|[+-]\d\d:?\d\d)$/i.test(v.trim()) ? Date.parse(v) : NaN);
+const OUTREACH_GATE_FROM_MS = Number.isFinite(zonedTime(process.env.OUTREACH_GATE_FROM)) ? zonedTime(process.env.OUTREACH_GATE_FROM) : Date.parse('2026-12-17T00:00:00.000Z');
 const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
-/** A hold that nothing has cleared in this long ends the enrollment (visible in the log), rather than waiting for ever. */
-const OUTREACH_HOLD_GIVE_UP_MS = 14 * 24 * 60 * 60 * 1000;
+/** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
+const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
 
 class OutreachHeldError extends Error {
   constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : 'not validated'}`); this.name = 'OutreachHeldError'; }
@@ -115,17 +119,13 @@ export async function processDueEnrollments(): Promise<{
       await processEnrollment(enrollment, stats);
     } catch (err: any) {
       if (err instanceof OutreachHeldError) {
-        // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated.
-        const age = Date.now() - (Date.parse(enrollment.enrolledAt) || Date.now());
-        if (age > OUTREACH_HOLD_GIVE_UP_MS) {
-          await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
-          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: held 14 days because its lead's ${err.message}; nothing was sent`);
-          stats.exited++;
-        } else {
-          const retryAt = new Date(Date.now() + OUTREACH_HOLD_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
-          console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
-        }
+        // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
+        // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
+        // be lost to the sequence for good. After two weeks it is only looked at less often.
+        const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
+        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS)).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
       }
       stats.errors++;
@@ -275,7 +275,8 @@ async function processEnrollment(
   // mixed sequence got its email and then jammed. Configuration problems (no sender, no
   // LinkedIn account, empty message text) still throw, because those are worth retrying
   // once the user fixes them.
-  const holdUnvalidated = sequence.allowUnvalidated !== true && (Date.parse(enrollment.enrolledAt) || 0) >= OUTREACH_GATE_FROM_MS;
+  // An enrollment whose date cannot be read is held, not waved through.
+  const holdUnvalidated = sequence.allowUnvalidated !== true && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)
     : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated);
@@ -357,7 +358,15 @@ async function sendEmailStep(
 
   // ENG-3401: an address email validation has found undeliverable is never emailed; one with no validation result (or a risky one) is held when
   // this enrollment is under the outreach gate.
-  const trust = emailTrust(lead);
+  // The address, not the row: another copy of it in another list may carry a newer result. A lookup that fails holds a gated enrollment (a retry follows) and
+  // leaves an older one to this lead's own record.
+  let trust: EmailTrust = emailTrust(lead);
+  try {
+    const [byAddress] = await recipientTrust([enrollment.userId], recipient);
+    if (byAddress) trust = byAddress.trust;
+  } catch (e) {
+    if (holdUnvalidated) throw e;
+  }
   if (trust === 'undeliverable') {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: the lead's address was found undeliverable by email validation`);
     return false;

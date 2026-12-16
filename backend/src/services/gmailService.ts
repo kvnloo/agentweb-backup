@@ -557,7 +557,7 @@ export class GmailService implements IEmailService {
     const contentType = params.isHtml ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8';
     const headerLines: string[] = [
       `To: ${toStr}`,
-      `Subject: ${this.encodeMimeHeader(params.subject)}`,
+      `Subject: ${this.encodeMimeHeader(String(params.subject).replace(/[\r\n]+/g, ' '))}`, // a line break in a subject would add headers (a Bcc the recipient checks never see)
       'MIME-Version: 1.0',
       `Content-Type: ${contentType}`,
     ];
