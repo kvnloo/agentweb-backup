@@ -3,7 +3,8 @@
 const mockWaterfall = jest.fn();
 jest.mock('../services/enrichmentWaterfall', () => ({ waterfallFindEmail: (...a: any[]) => mockWaterfall(...a) }));
 const mockReverse = jest.fn();
-jest.mock('../services/enrichSoService', () => ({ getEnrichSoService: () => ({ reverseLookup: (...a: any[]) => mockReverse(...a), findEmail: jest.fn() }) }));
+let mockServiceUp = true;
+jest.mock('../services/enrichSoService', () => ({ getEnrichSoService: () => { if (!mockServiceUp) throw new Error('EnrichSoService not initialized. Call initEnrichSoService() at server boot.'); return { reverseLookup: (...a: any[]) => mockReverse(...a), findEmail: jest.fn() }; } }));
 jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn() } }));
 jest.mock('../services/crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 const registered: any[] = [];
@@ -64,6 +65,19 @@ describe('find_or_lookup_email results', () => {
     expect(r.results[0].basis).toContain('did not check deliverability');
     mockReverse.mockResolvedValue({ found: false });
     expect((await run({ email: 'nobody@acme.com' })).results[0].basis).toBeUndefined();
+  });
+
+  it('finding an address does not need enrich.so\'s own service: on a server where it did not start the waterfall still runs', async () => {
+    mockServiceUp = false;
+    try {
+      mockWaterfall.mockResolvedValue({ found: true, email: 'a@acme.com', provider: 'apollo', tier: 2, emailStatus: 'verified', confidence: 'high' });
+      const r = await run(named);
+      expect(r.results[0]).toMatchObject({ found: true, verified: true, provider: 'apollo' });
+      expect(r.results[0].error).toBeUndefined();
+      const rev = await run({ email: 'x@acme.com' }); // the profile lookup by address does need it, and says so
+      expect(rev.results[0].found).toBe(false);
+      expect(rev.results[0].error).toContain('not initialized');
+    } finally { mockServiceUp = true; }
   });
 
   it('a miss carries no provenance', async () => {
