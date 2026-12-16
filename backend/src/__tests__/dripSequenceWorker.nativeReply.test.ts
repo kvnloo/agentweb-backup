@@ -244,12 +244,14 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(db.releaseEnrollmentClaim).not.toHaveBeenCalled(); // would retry every tick
   });
 
-  const bounce = (status: string, diagnostic: string) => ({
+  const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
+  const bounce = (status: string, diagnostic: string, forged = false) => ({
     ...inbound({}, ''),
     payload: {
       mimeType: 'multipart/report',
       headers: header({
-        From: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+        ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
+        From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
         Subject: 'Delivery Status Notification (Failure)',
         'Content-Type': 'multipart/report; report-type=delivery-status',
         'X-Failed-Recipients': LEAD,
@@ -323,6 +325,24 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
     await sendStep1ThenRunStep2();
     expect(crmDb.updateLead).toHaveBeenCalledTimes(2); // first attempt failed, second marked the enrolled row
+  });
+
+  it('a notice anyone could have written (not Gmail\'s own) can end the enrollment but never writes the lead off', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.', true));
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a lead the bounce monitor already wrote off exits its enrollment as bounced, not unsubscribed', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD, contactStatus: 'do-not-contact', contactStatusReason: 'bounced' });
+    await processDueEnrollments();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   it('a bounce that reads like a dead address only from its words still stops the enrollment but does not write the lead off', async () => {

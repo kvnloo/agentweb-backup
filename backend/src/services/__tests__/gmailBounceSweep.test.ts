@@ -7,7 +7,8 @@ const LEAD = 'pat@contractor.com';
 const OUR_SUBJECT = "Your website doesn't exist on ChatGPT";
 
 const notice = (over: Record<string, unknown> = {}, status = '5.1.1', diag = '550-5.1.1 The email account that you tried to reach does not exist.') => ({
-  id: 'n1', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: `Delivery Status Notification (Failure)`,
+  id: 'n1', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: `Delivery Status Notification (Failure)`, labelIds: ['INBOX'],
+  authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601; spf=pass',
   headers: { 'in-reply-to': '<out-1@mail.gmail.com>', references: '<out-1@mail.gmail.com>' },
   bodyText: `Your message wasn't delivered to ${LEAD}.\n\nOriginal Message Details\nSubject: ${OUR_SUBJECT}\n`,
   deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}`,
@@ -34,6 +35,23 @@ describe('sweepGmailBounces', () => {
     expect(r).toMatchObject({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
     expect(p.getSentRecipients).toHaveBeenCalledWith('u1', 'me@gmail.com', 'out-1@mail.gmail.com');
     expect(suppress).toHaveBeenCalledWith({ userId: 'u1' }, LEAD, expect.stringContaining('n1'));
+  });
+
+  it('a mail written to look like a notice (another sender, Spam, no Google authentication) marks nobody, even when it names a real recipient of a real sent email', async () => {
+    for (const over of [{ from: 'postmaster@attacker.example' }, { labelIds: ['SPAM'] }, { authenticationResults: undefined }, { authenticationResults: 'attacker.example; dkim=pass header.i=@googlemail.com' }]) {
+      const r = await run(provider([notice(over)]));
+      expect(r).toMatchObject({ flagged: 0, ignored: 1 });
+    }
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice already handled is not even fetched again (the search skips its id)', async () => {
+    const seen = new Set<string>();
+    const p = provider([notice()]);
+    await run(p, seen);
+    const skip = p.findDeliveryFailures.mock.calls[0][2].skip as (id: string) => boolean;
+    expect(skip('n1')).toBe(true);
+    expect(skip('other')).toBe(false);
   });
 
   it('a notice that does not refer to a message at all marks nobody and looks nothing up', async () => {

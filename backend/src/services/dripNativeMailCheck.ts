@@ -168,6 +168,19 @@ function explicitHardCode(code: string, text: string): boolean {
 
 const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/**
+ * Whether this notice is Gmail's own: sent from Google's bounce address, passed DKIM for googlemail.com according to the FIRST Authentication-Results header (the one Google's own
+ * server added; a sender can write later ones), and not in Spam or Trash. Anyone who has seen a Message-ID we sent (every recipient has) can write a mail that looks like a
+ * notice for it, so only a notice that passes this may write a lead off as do-not-contact. A notice from another system (Exchange, Yahoo ...) still ends the enrollment; it
+ * just does not write the lead off.
+ */
+export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds' | 'authenticationResults'>): boolean {
+  if (addressOf(String(m.from ?? '')) !== 'mailer-daemon@googlemail.com') return false;
+  if ((m.labelIds ?? []).some((l) => l === 'SPAM' || l === 'TRASH')) return false;
+  const auth = String(m.authenticationResults ?? '');
+  return /^\s*mx\.google\.com\s*;/i.test(auth) && /dkim=pass[^;]*header\.[id]=@?googlemail\.com/i.test(auth);
+}
+
 /** The verdict and whether a hard one rests on a status code (`byCode`) or only on words in the notice. */
 export function classifyNativeBounceWithBasis(
   message: Pick<ThreadMessage, 'subject' | 'bodyText' | 'deliveryStatusText'>,
@@ -184,6 +197,10 @@ export function classifyNativeBounceWithBasis(
   text = text.replace(/^[ \t>]*(?:subject|betreff|objet|asunto|oggetto|assunto)[ \t]*:.*$/gim, ' ');
   const echoed = String(sentSubject ?? '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
   if (echoed.length >= 6 && echoed.length <= 300) text = text.replace(/\s+/g, ' ').replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' ');
+
+  // A refusal of OUR sender address (Exim's sender callout: "Verification failed for <me@ourco.com> ... 550 5.1.1 ... User unknown") quotes a status code that says
+  // nothing about the recipient: it is a policy refusal, whatever code it quotes.
+  if (/sender verify failed|sender address rejected|verification failed for\s*</i.test(`${report}\n${text}`)) return { kind: 'policy', byCode: false };
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';
@@ -312,7 +329,7 @@ export function evaluateSentThread(
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
       const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText.split(ORIGINAL_MESSAGE)[0]}\n${cap(m.deliveryStatusText)}`, to);
-      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode) proven = true; why.push(`bounce:${m.id}`); }
+      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m)) proven = true; why.push(`bounce:${m.id}`); }
       continue;
     }
     if (kind === 'auto_reply') continue;

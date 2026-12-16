@@ -14,6 +14,7 @@ const TAG = '[gmailBounceMonitorCron]';
 export const GMAIL_BOUNCE_WINDOW_MS = 4 * 60 * 60 * 1000;
 const READ_SCOPE = /gmail\.readonly|gmail\.modify|mail\.google\.com/;
 const seen = new Set<string>();
+let running = false; // a slow mailbox must not let runs pile up
 
 export interface GmailBounceMonitorSummary {
   accounts: number;
@@ -25,6 +26,16 @@ export interface GmailBounceMonitorSummary {
 
 export async function runGmailBounceMonitor(now: Date = new Date()): Promise<GmailBounceMonitorSummary> {
   const summary: GmailBounceMonitorSummary = { accounts: 0, scanned: 0, ours: 0, flagged: 0, failed: 0 };
+  if (running) return summary;
+  running = true;
+  try {
+    return await runOnce(summary, now);
+  } finally {
+    running = false;
+  }
+}
+
+async function runOnce(summary: GmailBounceMonitorSummary, now: Date): Promise<GmailBounceMonitorSummary> {
   let users: any[];
   try {
     users = await userDb.scanWithFilter('attribute_exists(connected_accounts)', {});
