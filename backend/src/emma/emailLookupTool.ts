@@ -59,7 +59,6 @@ interface ResolvedProfile {
   provider?: 'enrich.so' | 'apollo' | 'pattern';
   tier?: 1 | 2 | 3 | 4;
   emailStatus?: string;
-  pattern?: string;
   verified?: boolean;
   guessed?: boolean;
   basis?: string;
@@ -129,7 +128,7 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
       input,
       found: r.found,
       email,
-      ...(r.found ? { verified: false, basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
+      ...(r.found ? { basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
       firstName: r.firstName,
       lastName: r.lastName,
       displayName: r.displayName,
@@ -175,12 +174,13 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     // A miss only means "no email found" when the providers could actually search. On a server where enrich.so or Apollo did not start, the tiers that need them are
     // skipped and the answer is a bare not-found: say that, or Emma reports "no email exists" for someone nobody searched for.
     const down: string[] = [];
-    try { getEnrichSoService(); } catch { down.push('enrich.so'); }
-    try { if (!(await import('../services/apolloService')).isApolloServiceReady()) down.push('Apollo'); } catch { down.push('Apollo'); }
+    const { isVendorUnhealthy } = await import('../services/vendorCreditMonitor'); // out of credits or key rejected: the service starts fine and every call fails
+    try { getEnrichSoService(); if (isVendorUnhealthy('enrich.so')) down.push('enrich.so'); } catch { down.push('enrich.so'); }
+    try { if (!(await import('../services/apolloService')).isApolloServiceReady() || isVendorUnhealthy('apollo')) down.push('Apollo'); } catch { down.push('Apollo'); }
     if (down.length > 0) {
       return {
         input, found: false, reason: 'provider_unavailable',
-        error: `${down.join(' and ')} ${down.length > 1 ? 'are' : 'is'} not available on this server, so this search could not run fully: this is NOT evidence that no email exists. Tell the user the lookup was incomplete.`,
+        error: `${down.join(' and ')} ${down.length > 1 ? 'are' : 'is'} not available on this server (not started, out of credits or its key was rejected), so this search could not run fully: this is NOT evidence that no email exists. Tell the user the lookup was incomplete.`,
       } as any;
     }
   }
@@ -196,7 +196,6 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     provider: r.provider,
     tier: r.tier,
     emailStatus: r.emailStatus,
-    pattern: r.pattern,
     ...describeFinding(r),
   };
 }
