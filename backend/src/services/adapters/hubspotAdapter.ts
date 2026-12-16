@@ -146,39 +146,38 @@ export class HubspotAdapter implements CrmAdapter {
             ...config.contactFieldMapping,
             ...effectiveCustomMapping,
         ].filter(m => m.enabled && m.direction !== 'pull');
-        // A mapping may carry a property's LABEL instead of its internal name: when exactly one existing contact property has that
-        // label, that property is written (a label cannot be reshaped into `lead_source___campaign`). Everything else keeps the normalized
-        // name. The same name is used to ensure, to write and to judge "list identity only" below.
-        const resolvedNames = new Map<string, string>();
-        for (const m of pushContactMappings) {
-            if (resolvedNames.has(m.crmProperty)) continue;
-            try {
-                const internal = await svc.resolveContactPropertyName?.(m.crmProperty);
-                if (internal) resolvedNames.set(m.crmProperty, internal);
-            } catch (err: any) {
-                console.error(`[HubspotAdapter] cannot resolve contact property "${m.crmProperty}": ${this.formatError(err)}`);
-                throw err;
+        // A mapping key must be the property's INTERNAL name (lowercase letters, digits, underscores). A label ("Lead Source - Campaign") cannot be turned into the
+        // customer's real property name by reshaping it (their `lead_source___campaign` has three underscores), and writing a reshaped guess either creates a junk property
+        // or overwrites an unrelated one. Such a mapping is skipped, said once in the sync result, and never reaches HubSpot. (On main these keys were written raw and HubSpot
+        // refused them.)
+        const unusableKeys = [...new Set(pushContactMappings.map(m => String(m.crmProperty ?? '')).filter(k => !HubspotAdapter.isInternalName(k)))];
+        if (unusableKeys.length > 0) {
+            console.warn(`[HubspotAdapter] skipped mapping(s) whose HubSpot property is not an internal name: ${unusableKeys.map(k => JSON.stringify(k.slice(0, 60))).join(', ')}`);
+            if (!(ctx as any)?.reportedUnusableKeys) {
+                if (ctx) (ctx as any).reportedUnusableKeys = true;
+                result.errors.push(`HubSpot mapping skipped: ${unusableKeys.map(k => `"${k.slice(0, 60)}"`).join(', ')} ${unusableKeys.length === 1 ? 'is' : 'are'} not an internal property name (lowercase letters, digits and underscores). Map the property by its internal name.`);
             }
         }
-        const nameFor = (key: string): string => resolvedNames.get(key) ?? normalizeHubSpotPropertyName(key);
+        const usablePushMappings = pushContactMappings.filter(m => HubspotAdapter.isInternalName(String(m.crmProperty ?? '')));
         // CRM property names that carry only list identity — used to decide whether
         // a lead has any real content worth syncing (see the per-lead guard below).
         const listIdentityProps = new Set(
             effectiveCustomMapping
                 .filter(m => m.enabled && m.direction !== 'pull' && HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
-                .map(m => nameFor(m.crmProperty))
+                .filter(m => HubspotAdapter.isInternalName(String(m.crmProperty ?? '')))
+                .map(m => normalizeHubSpotPropertyName(m.crmProperty))
         );
 
         // ── 1. Pre-create any missing non-standard contact properties ────────────
         const ensuredProps = new Set<string>();
-        for (const m of pushContactMappings) {
-            const crmProperty = nameFor(m.crmProperty);
+        for (const m of usablePushMappings) {
+            const crmProperty = normalizeHubSpotPropertyName(m.crmProperty);
             if (HubspotAdapter.STANDARD_CONTACT_PROPS.has(crmProperty)) continue;
             if (ensuredProps.has(crmProperty)) continue;
             ensuredProps.add(crmProperty);
             const label = m.crmProperty.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
             try {
-                const propertyName = await svc.ensureContactProperty(resolvedNames.get(m.crmProperty) ?? m.crmProperty, label);
+                const propertyName = await svc.ensureContactProperty(m.crmProperty, label);
                 console.log(`[HubspotAdapter] ensured contact property "${m.crmProperty}" as "${propertyName}"`);
             } catch (err: any) {
                 console.error(`[HubspotAdapter] failed to ensure contact property "${m.crmProperty}": ${this.formatError(err)}`);
@@ -207,12 +206,12 @@ export class HubspotAdapter implements CrmAdapter {
         if (!this.batchEnabled()) {
             await this.pushLeadsPerLead(
                 svc, leads, config, result,
-                effectiveCustomMapping, listIdentityProps, resolvedListName, allContactIds, nameFor,
+                effectiveCustomMapping, listIdentityProps, resolvedListName, allContactIds,
             );
         } else {
             await this.pushLeadsBatched(
                 svc, leads, config, result, dealMappings,
-                effectiveCustomMapping, listIdentityProps, resolvedListName, allContactIds, nameFor,
+                effectiveCustomMapping, listIdentityProps, resolvedListName, allContactIds,
             );
         }
 
@@ -246,7 +245,6 @@ export class HubspotAdapter implements CrmAdapter {
         listIdentityProps: Set<string>,
         resolvedListName: string | undefined,
         contactIdCollector?: Set<string>,
-        nameFor: (key: string) => string = normalizeHubSpotPropertyName,
     ): Promise<void> {
         const dealMappings = config.dealFieldMapping.filter(m => m.enabled && m.direction !== 'pull');
         for (const lead of leads) {
@@ -277,7 +275,7 @@ export class HubspotAdapter implements CrmAdapter {
                 };
 
                 // Build contact properties from contact + custom mappings
-                const allContactProps = this.buildHubSpotProps(enrichedLead, [...config.contactFieldMapping, ...effectiveCustomMapping], nameFor);
+                const allContactProps = this.buildHubSpotProps(enrichedLead, this.contactMappingsFor(config, effectiveCustomMapping), normalizeHubSpotPropertyName);
 
                 // Skip leads with no real content. List identity is injected onto
                 // every lead, so a lead carrying ONLY list-identity props (e.g. an
@@ -447,7 +445,6 @@ export class HubspotAdapter implements CrmAdapter {
         listIdentityProps: Set<string>,
         resolvedListName: string | undefined,
         contactIdCollector?: Set<string>,
-        nameFor: (key: string) => string = normalizeHubSpotPropertyName,
     ): Promise<void> {
         const t0 = Date.now();
 
@@ -486,7 +483,7 @@ export class HubspotAdapter implements CrmAdapter {
                 listName: lead.listName ?? resolvedListName,
             };
 
-            const allContactProps = this.buildHubSpotProps(enrichedLead, [...config.contactFieldMapping, ...effectiveCustomMapping], nameFor);
+            const allContactProps = this.buildHubSpotProps(enrichedLead, this.contactMappingsFor(config, effectiveCustomMapping), normalizeHubSpotPropertyName);
 
             // Skip-empty guard: a lead carrying ONLY list-identity props has nothing
             // worth syncing — pushing it would create a junk contact tagged with a list.
@@ -709,7 +706,7 @@ export class HubspotAdapter implements CrmAdapter {
         if (emaillessLeads.length > 0) {
             await this.pushLeadsPerLead(
                 svc, emaillessLeads, config, result,
-                effectiveCustomMapping, listIdentityProps, resolvedListName, contactIdCollector, nameFor,
+                effectiveCustomMapping, listIdentityProps, resolvedListName, contactIdCollector,
             );
         }
 
@@ -1258,8 +1255,8 @@ export class HubspotAdapter implements CrmAdapter {
         const result: SyncResult = { successCount: 0, newCount: 0, updatedCount: 0, errorCount: 0, errors: [], seenExternalIds: [] };
         const svc = await this.getSvc(auth); // token resolved ONCE here
 
-        // Only a key that already IS a property's internal name is pulled. Push may resolve a label to a property (resolveContactPropertyName); pulling the
-        // reshaped label instead could read an unrelated property that happens to have that name and write its value over the customer's data.
+        // Only a key that already IS a property's internal name is pulled. A label key is skipped on push as well (pushLeads), so the two directions agree, and a
+        // reshaped label can never read an unrelated property and write its value over the customer's data.
         const isInternalName = (m: FieldMapping) => /^[a-z][a-z0-9_]*$/.test(String(m.crmProperty ?? '').trim());
         const pullContactMappings = config.contactFieldMapping.filter(m => m.enabled && m.direction !== 'push' && isInternalName(m));
         const pullDealMappings = config.dealFieldMapping.filter(m => m.enabled && m.direction !== 'push');
@@ -1546,6 +1543,16 @@ export class HubspotAdapter implements CrmAdapter {
      * Maps lead fields to a flat HubSpot properties object using the provided mapping.
      * Skips disabled mappings and pull-only mappings.
      */
+    /** A HubSpot property's internal name: lowercase letters, digits and underscores, starting with a letter (any letter case is accepted and lowercased). */
+    private static isInternalName(key: string): boolean {
+        return /^[a-z][a-z0-9_]*$/.test(String(key ?? '').trim().toLowerCase());
+    }
+
+    /** The contact + custom mappings that can be written: only keys that already are an internal name (see pushLeads). */
+    private contactMappingsFor(config: ExternalCrmSyncConfig, effectiveCustomMapping: FieldMapping[]): FieldMapping[] {
+        return [...config.contactFieldMapping, ...effectiveCustomMapping].filter(m => HubspotAdapter.isInternalName(String(m.crmProperty ?? '')));
+    }
+
     private buildHubSpotProps(lead: any, mapping: FieldMapping[], propertyName = (key: string) => key): Record<string, string> {
         const props: Record<string, string> = {};
         const active = mapping.filter(m => m.enabled && m.direction !== 'pull');

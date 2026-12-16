@@ -771,55 +771,9 @@ describe('HubSpotService — ensureContactProperty', () => {
   });
 });
 
-describe('HubSpotService — resolveContactPropertyName and empty names (ENG-3401)', () => {
+describe('HubSpotService — empty property names (ENG-3401)', () => {
   let svc: HubSpotService;
   beforeEach(() => { svc = HubSpotService.fromToken('valid-token'); });
-  const props = (list: Array<{ name: string; label: string }>) => ({ data: { results: list.map((p) => ({ ...p, type: 'string', archived: false })) } });
-
-  it('returns null for a key that already is an internal name, without listing properties', async () => {
-    expect(await svc.resolveContactPropertyName('lead_source___campaign')).toBeNull();
-    expect(await svc.resolveContactPropertyName('Lead_Source___Campaign')).toBeNull();
-    expect(mockAxiosGet).not.toHaveBeenCalled();
-  });
-
-  it('resolves a label to the one property that has it (any letter case) and lists only once per instance', async () => {
-    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source / Campaign' }, { name: 'outreach_campaign', label: 'Outreach Campaign' }]));
-    expect(await svc.resolveContactPropertyName('Lead Source / Campaign')).toBe('lead_source___campaign');
-    expect(await svc.resolveContactPropertyName('outreach CAMPAIGN')).toBe('outreach_campaign');
-    expect(mockAxiosGet).toHaveBeenCalledTimes(1);
-  });
-
-  it('returns null when no property has the label (the caller keeps the normalized name)', async () => {
-    mockAxiosGet.mockResolvedValue(props([{ name: 'a', label: 'A' }]));
-    expect(await svc.resolveContactPropertyName('Something New')).toBeNull();
-  });
-
-  it('refuses a label that matches nothing when its reshaped name already belongs to another property (an unrelated or legacy one)', async () => {
-    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source / Campaign' }, { name: 'lead_source_campaign', label: 'Lead source campaign (legacy)' }]));
-    await expect(svc.resolveContactPropertyName('Lead Source-Campaign')).rejects.toThrow(/already exists \(labelled "Lead source campaign \(legacy\)"\)/);
-  });
-
-  it('matches a label written with underscores or doubled spaces', async () => {
-    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source  /  Campaign' }, { name: 'nurture_segment', label: 'Nurture Segment' }]));
-    expect(await svc.resolveContactPropertyName('Lead Source / Campaign')).toBe('lead_source___campaign');
-    expect(await svc.resolveContactPropertyName('Nurture_Segment')).toBeNull(); // already looks like an internal name: never resolved
-  });
-
-  it('throws when two properties share the label, naming both', async () => {
-    mockAxiosGet.mockResolvedValue(props([{ name: 'seg_a', label: 'Lead Segment' }, { name: 'seg_b', label: 'lead segment' }]));
-    await expect(svc.resolveContactPropertyName('Lead Segment')).rejects.toThrow(/seg_a, seg_b/);
-  });
-
-  it.each([403, 502, 429])('fails closed when the properties cannot be listed (%s): "could not look" is not "no such label", so nothing is created from the label', async (status) => {
-    mockAxiosGet.mockRejectedValue({ response: { status } });
-    await expect(svc.resolveContactPropertyName('Some Label')).rejects.toThrow(/Could not list HubSpot contact properties/);
-    expect(mockAxiosPost).not.toHaveBeenCalled();
-  });
-
-  it('names the missing scope when HubSpot refuses the property listing', async () => {
-    mockAxiosGet.mockRejectedValue({ response: { status: 403 } });
-    await expect(svc.resolveContactPropertyName('Some Label')).rejects.toThrow(/crm\.schemas\.contacts\.read/);
-  });
 
   it('ensureContactProperty refuses a key with no usable name instead of calling HubSpot with an empty one', async () => {
     await expect(svc.ensureContactProperty('---', 'x')).rejects.toThrow(/no usable name/);
