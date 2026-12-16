@@ -19,4 +19,10 @@ describe('normalizeHubSpotPropertyName', () => {
     expect(normalizeHubSpotPropertyName('Utm__Source')).toBe('utm__source');
     expect(normalizeHubSpotPropertyName('Company_Size__Employees_')).toBe('company_size__employees_');
   });
+
+  it('keeps the exact internal names of the Keensight contact properties (three consecutive underscores included)', () => {
+    for (const name of ['lead_source___campaign', 'outreach_campaign', 'nurture_segment']) expect(normalizeHubSpotPropertyName(name)).toBe(name);
+    expect(normalizeHubSpotPropertyName('Lead_Source___Campaign')).toBe('lead_source___campaign');
+  });
 });
+
