@@ -1258,9 +1258,12 @@ export class HubspotAdapter implements CrmAdapter {
         const result: SyncResult = { successCount: 0, newCount: 0, updatedCount: 0, errorCount: 0, errors: [], seenExternalIds: [] };
         const svc = await this.getSvc(auth); // token resolved ONCE here
 
-        const pullContactMappings = config.contactFieldMapping.filter(m => m.enabled && m.direction !== 'push');
+        // Only a key that already IS a property's internal name is pulled. Push may resolve a label to a property (resolveContactPropertyName); pulling the
+        // reshaped label instead could read an unrelated property that happens to have that name and write its value over the customer's data.
+        const isInternalName = (m: FieldMapping) => /^[a-z][a-z0-9_]*$/.test(String(m.crmProperty ?? '').trim());
+        const pullContactMappings = config.contactFieldMapping.filter(m => m.enabled && m.direction !== 'push' && isInternalName(m));
         const pullDealMappings = config.dealFieldMapping.filter(m => m.enabled && m.direction !== 'push');
-        const pullCustomMappings = config.customFieldMapping.filter(m => m.enabled && m.direction !== 'push');
+        const pullCustomMappings = config.customFieldMapping.filter(m => m.enabled && m.direction !== 'push' && isInternalName(m));
 
         const contactProps = [
             ...pullContactMappings.map(m => normalizeHubSpotPropertyName(m.crmProperty)),

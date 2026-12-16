@@ -794,6 +794,17 @@ describe('HubSpotService — resolveContactPropertyName and empty names (ENG-340
     expect(await svc.resolveContactPropertyName('Something New')).toBeNull();
   });
 
+  it('refuses a label that matches nothing when its reshaped name already belongs to another property (an unrelated or legacy one)', async () => {
+    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source / Campaign' }, { name: 'lead_source_campaign', label: 'Lead source campaign (legacy)' }]));
+    await expect(svc.resolveContactPropertyName('Lead Source-Campaign')).rejects.toThrow(/already exists \(labelled "Lead source campaign \(legacy\)"\)/);
+  });
+
+  it('matches a label written with underscores or doubled spaces', async () => {
+    mockAxiosGet.mockResolvedValue(props([{ name: 'lead_source___campaign', label: 'Lead Source  /  Campaign' }, { name: 'nurture_segment', label: 'Nurture Segment' }]));
+    expect(await svc.resolveContactPropertyName('Lead Source / Campaign')).toBe('lead_source___campaign');
+    expect(await svc.resolveContactPropertyName('Nurture_Segment')).toBeNull(); // already looks like an internal name: never resolved
+  });
+
   it('throws when two properties share the label, naming both', async () => {
     mockAxiosGet.mockResolvedValue(props([{ name: 'seg_a', label: 'Lead Segment' }, { name: 'seg_b', label: 'lead segment' }]));
     await expect(svc.resolveContactPropertyName('Lead Segment')).rejects.toThrow(/seg_a, seg_b/);
@@ -803,6 +814,11 @@ describe('HubSpotService — resolveContactPropertyName and empty names (ENG-340
     mockAxiosGet.mockRejectedValue({ response: { status } });
     await expect(svc.resolveContactPropertyName('Some Label')).rejects.toThrow(/Could not list HubSpot contact properties/);
     expect(mockAxiosPost).not.toHaveBeenCalled();
+  });
+
+  it('names the missing scope when HubSpot refuses the property listing', async () => {
+    mockAxiosGet.mockRejectedValue({ response: { status: 403 } });
+    await expect(svc.resolveContactPropertyName('Some Label')).rejects.toThrow(/crm\.schemas\.contacts\.read/);
   });
 
   it('ensureContactProperty refuses a key with no usable name instead of calling HubSpot with an empty one', async () => {

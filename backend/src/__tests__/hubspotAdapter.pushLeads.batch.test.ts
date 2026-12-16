@@ -21,6 +21,7 @@ const mockCreateContact = jest.fn();
 const mockUpdateContact = jest.fn();
 const mockEnsureContactProperty = jest.fn().mockResolvedValue('prop');
 const mockEnsureDealProperty = jest.fn().mockResolvedValue('prop');
+const mockResolveContactPropertyName = jest.fn().mockResolvedValue(null);
 const mockCreateDeal = jest.fn();
 const mockUpdateDeal = jest.fn();
 const mockAssociateContactToDeal = jest.fn();
@@ -41,6 +42,7 @@ const mockSvc = {
   updateContact: mockUpdateContact,
   ensureContactProperty: mockEnsureContactProperty,
   ensureDealProperty: mockEnsureDealProperty,
+  resolveContactPropertyName: mockResolveContactPropertyName,
   createDeal: mockCreateDeal,
   updateDeal: mockUpdateDeal,
   associateContactToDeal: mockAssociateContactToDeal,
@@ -105,6 +107,22 @@ describe('HubspotAdapter.pushLeads — batched push path', () => {
     ], makeConfig());
     expect(result).toMatchObject({ successCount: 0, errorCount: 2 });
     expect(mockBatchUpsertContacts).toHaveBeenCalledTimes(1);
+  });
+
+  it('a label mapping writes to the property it resolves to on the BATCH path too, and an email-less lead in the same push does the same', async () => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'true';
+    mockResolveContactPropertyName.mockImplementation(async (k: string) => (k === 'Lead Source / Campaign' ? 'lead_source___campaign' : null));
+    mockCreateContact.mockResolvedValue({ contactId: 'hs-new' });
+    await adapter.pushLeads(auth, [
+      { leadId: 'l1', email: 'one@example.com', customFields: { src: 'AgentWeb' } },
+      { leadId: 'l2', firstName: 'Ada', customFields: { src: 'AgentWeb' } },
+    ], makeConfig({
+      customFieldMapping: [{ agentwebField: 'src', crmProperty: 'Lead Source / Campaign', direction: 'push', enabled: true }],
+    }));
+    expect(mockEnsureContactProperty).toHaveBeenCalledWith('lead_source___campaign', expect.any(String));
+    expect(mockBatchUpsertContacts.mock.calls[0][0][0].properties).toMatchObject({ lead_source___campaign: 'AgentWeb' });
+    expect(JSON.stringify(mockCreateContact.mock.calls)).toContain('lead_source___campaign'); // the email-less lead (per-lead path inside the batched push)
+    mockResolveContactPropertyName.mockReset().mockResolvedValue(null);
   });
 
   it('keeps writing to an existing property whose name already is a valid internal name, double underscore and all', async () => {

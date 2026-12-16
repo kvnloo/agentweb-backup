@@ -1328,11 +1328,23 @@ export class HubSpotService {
     } catch (err: any) {
       // Fail closed: "could not look" is not "no property has this label". Falling back to the normalized name here would create a NEW property from the label
       // and write there while the customer's real one stays empty. A key that already is an internal name never reaches this point.
-      throw new Error(`Could not list HubSpot contact properties to resolve "${trimmed}" (${err?.response?.status ?? err?.message ?? 'unknown error'}); nothing was pushed. Retry, or map this property by its internal name`);
+      const status = err?.response?.status;
+      throw new Error(`Could not list HubSpot contact properties to resolve "${trimmed}" (${status ?? err?.message ?? 'unknown error'}${status === 401 || status === 403 ? ': the connection may lack the crm.schemas.contacts.read scope' : ''}); nothing was pushed. Retry, or map this property by its internal name`);
     }
-    const wanted = trimmed.toLowerCase();
-    const matches = this._contactPropertyList.filter((p) => String(p.label ?? '').trim().toLowerCase() === wanted);
-    if (matches.length === 0) return null;
+    const wanted = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    const wantedSpaced = wanted.replace(/_/g, ' ');
+    const matches = this._contactPropertyList.filter((p) => {
+      const label = String(p.label ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+      return label === wanted || label === wantedSpaced;
+    });
+    if (matches.length === 0) {
+      // No property has this label, so the key would be reshaped into a new name and created. If that name is ALREADY a property (an unrelated or legacy one), the
+      // push would write into it: refuse, and say which property it is, rather than overwrite a value that is not ours to write.
+      const reshaped = normalizeHubSpotPropertyName(trimmed);
+      const taken = reshaped ? this._contactPropertyList.find((p) => p.name === reshaped) : undefined;
+      if (taken) throw new Error(`No HubSpot contact property is labelled "${trimmed}", and "${reshaped}" already exists (labelled "${taken.label}"); map this property by its internal name`);
+      return null;
+    }
     if (matches.length > 1) throw new Error(`HubSpot property label "${trimmed}" matches more than one contact property (${matches.map((m) => m.name).join(', ')}); map it by internal name`);
     return matches[0].name;
   }
