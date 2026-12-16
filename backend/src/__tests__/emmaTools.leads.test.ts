@@ -378,11 +378,11 @@ describe('leads/CRM cluster delegates to emma/impl/leads.ts (ENG-2103 F2)', () =
     mockLeads.sendEmailToLead.mockResolvedValue({ success: true });
     const tool = emmaToolRegistry.getTool('send_email_to_lead')!;
     await tool.execute({ list_id: 'L1', lead_id: 'LD1', acknowledge_unverified: true }, { userId: 'u1' });
-    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: true });
+    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: true, unattended: false });
     await tool.execute({ list_id: 'L1', lead_id: 'LD1', acknowledge_unverified: true }, { userId: 'u1', isUnattendedRun: true });
-    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false });
+    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false, unattended: true });
     await tool.execute({ list_id: 'L1', lead_id: 'LD1' }, { userId: 'u1' });
-    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false });
+    expect(mockLeads.sendEmailToLead).toHaveBeenLastCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false, unattended: false });
   });
 
   it('send_email_to_lead forwards list_id/lead_id/userId and returns the result unchanged', async () => {
@@ -394,7 +394,7 @@ describe('leads/CRM cluster delegates to emma/impl/leads.ts (ENG-2103 F2)', () =
       { userId: 'u1' }
     );
 
-    expect(mockLeads.sendEmailToLead).toHaveBeenCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false });
+    expect(mockLeads.sendEmailToLead).toHaveBeenCalledWith('L1', 'LD1', 'u1', { acknowledgeUnverified: false, unattended: false });
     expect(result).toBe(expected);
   });
 });
