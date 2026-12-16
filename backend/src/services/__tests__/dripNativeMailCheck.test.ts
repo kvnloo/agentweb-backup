@@ -500,6 +500,25 @@ describe('what a hard bounce rests on (only a status code is written down as do-
     expect(r.byCode).toBe(byCode);
   });
 
+  it.each([
+    ['a version number in a quoted body next to a generic server code', 'We cannot deliver. > your site still runs WordPress 5.2.1', 'Status: 5.0.0\nDiagnostic-Code: smtp; 554 Message rejected as spam'],
+    ['a clause number in an Outlook-style body with no status part', "554 5.6.0 Message rejected due to content restrictions. see clause 5.1.2 of the proposal", ''],
+  ])('%s is not a status code (never proven)', (_name, body, status) => {
+    const r = basis(body, status);
+    expect(r.byCode).toBe(false);
+  });
+
+  it("another recipient's status in the same notice does not prove THIS lead dead", () => {
+    const report = 'Final-Recipient: rfc822; pat@contractor.com\nStatus: 5.0.0\nDiagnostic-Code: smtp; 554 refused\n\nFinal-Recipient: rfc822; lee@x.com\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'Failed for pat@contractor.com and lee@x.com: 550 5.1.1 user unknown', deliveryStatusText: report }, 'pat@contractor.com');
+    expect(r.byCode).toBe(false);
+  });
+
+  it('a curly apostrophe or a wrapped line in our echoed subject is removed too', () => {
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'Message rejected due to content restrictions\nOriginal Message Details\nReason: Your website doesn’t\nexist on ChatGPT', deliveryStatusText: '' }, 'pat@contractor.com', "your website doesn't exist on chatgpt");
+    expect(r.kind).not.toBe('hard');
+  });
+
   it('evaluateSentThread reports a bounce as proven only when it rests on a status code', () => {
     const sent = { id: 's', isCorrelatedSend: true, fromMailbox: true, from: 'me@ourco.com', subject: 'Hi', headers: { 'message-id': '<out@x>' }, bodyText: 'hello', receivedAt: '2026-12-01T10:00:00Z', labelIds: ['SENT'] } as any;
     const dsn = (status: string, diag: string) => ({ id: 'b', isCorrelatedSend: false, fromMailbox: false, from: 'MAILER-DAEMON@x', subject: 'Delivery Status Notification (Failure)', headers: {}, bodyText: '', receivedAt: '2026-12-01T10:05:00Z', deliveryStatusText: `Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` } as any);
