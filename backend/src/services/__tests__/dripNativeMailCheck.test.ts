@@ -453,5 +453,11 @@ describe('ENG-3401 review round 9', () => {
     expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> (<Front desk>)', bodyText: 'Call me' })], LEAD).replied).toBe(true);
     expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> <mailto:lead@contractor.com>', bodyText: 'Call me' })], LEAD).replied).toBe(true);
   });
+
+  it('a trailing comment never replaces the address, and a subject that STARTS with ours then goes on is the sender\'s own sentence', () => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> (via <me@x.com>)', bodyText: 'Call me' })], LEAD, 'me@x.com').replied).toBe(true);
+    const oursOoo = { ...sent, subject: 'Out of office' };
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+  });
 });
 

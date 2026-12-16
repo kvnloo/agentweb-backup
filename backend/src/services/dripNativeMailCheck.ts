@@ -106,8 +106,9 @@ function addressedToMailbox(recipients: string, own: string): boolean {
 const addressOf = (value: string): string => {
   // The last `<...>` that holds an address (not a `<mailto:...>` or a name like `<Front Desk>`), else the text without a trailing comment. No leading `\s*` in the comment pattern: the header is the lead's to write, and a
   // pattern that starts with white space is quadratic on a long run of it.
-  const bracketed = [...value.matchAll(/<([^<>]+)>/g)].map((m) => m[1]).filter((x) => x.includes('@') && !/^\s*mailto:/i.test(x));
-  return (bracketed.pop() ?? value.replace(/\([^()]*\)\s*$/, '')).trim().toLowerCase();
+  const withoutComment = value.replace(/\([^()]*\)\s*$/, ''); // first: `Pat <lead@x.com> (via <me@ourco.com>)` is the lead, not the address in the comment
+  const bracketed = [...withoutComment.matchAll(/<([^<>]+)>/g)].map((m) => m[1]).filter((x) => x.includes('@') && !/^\s*mailto:/i.test(x));
+  return (bracketed.pop() ?? withoutComment).trim().toLowerCase();
 };
 
 // ── Bounce classification ──────────────────────────────────────────────────
@@ -250,7 +251,9 @@ export function evaluateSentThread(
     // put around it (`Automatic reply: `, ` [SEC=OFFICIAL]`, an unknown gateway prefix `EXTERNAL:`) is judged without our words. A subject that does not contain such wording is classified whole.
     const subjectLower = m.subject.toLowerCase();
     const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
-    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || at >= 0);
+    // An echo of ours: the whole subject is ours (after reply/forward/gateway prefixes), or ours follows something the sender put in front of it. Ours at the very START with more after it
+    // (`Out of office` + ` until Jan 5`) is the sender's own sentence, classified whole.
+    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || at > 0);
     const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
       ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
       : m.subject;
