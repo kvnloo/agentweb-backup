@@ -655,7 +655,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
     lines.push('</untrusted_data>');
   }
   if (!progress.items) {
-    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If nothing is left to do, do not repeat earlier work or write a second summary of it: give only the closing reply the request itself asked for, or one line saying everything is done. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
+    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If nothing is left to do, do not repeat earlier work or write a second summary of it: if you already gave the closing reply the request asked for, say in one line that everything is done; otherwise give only that closing reply. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
     return lines.join('\n');
   }
   lines.push('', 'Remaining items, in order:');
@@ -663,7 +663,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
   const next = progress.remaining[0];
   lines.push(
     '',
-    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
+    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it; give only the closing reply the request asked for. This never applies to creating, editing or sending: those count as done only when listed under Already completed above. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
   );
   return lines.join('\n');
 }

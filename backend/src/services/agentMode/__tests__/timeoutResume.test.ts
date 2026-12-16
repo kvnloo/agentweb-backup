@@ -201,10 +201,16 @@ describe('buildHandoffDirective', () => {
     ], intent(), ROOT));
     expect(noList).toContain('Continue the unfinished work from the saved evidence above without restarting the request.');
     expect(noList).toMatch(/If nothing is left to do, do not repeat earlier work or write a second summary of it/);
-    expect(noList).toMatch(/closing reply the request itself asked for, or one line saying everything is done/);
+    expect(noList).toMatch(/if you already gave the closing reply the request asked for, say in one line that everything is done; otherwise give only that closing reply/);
     expect(noList).toContain('Do not ask the user to reply "continue".');
-    // The listed-items branch is a different directive and is untouched.
-    expect(directive).not.toMatch(/second summary/);
+  });
+
+  it('a request with a list: research-only items already answered in the chat are not redone or re-summarised, but writes are only done when listed as completed', () => {
+    expect(directive).toMatch(/An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it; give only the closing reply the request asked for\./);
+    expect(directive).toMatch(/This never applies to creating, editing or sending: those count as done only when listed under Already completed above\./);
+    // The ordered remaining items, the next item and the no-"continue" rule are still there.
+    expect(directive).toMatch(/Start with item 3\b/);
+    expect(directive).toContain('Do not ask the user to reply "continue".');
   });
 });
 
