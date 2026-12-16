@@ -5,10 +5,12 @@
  * A notice marks a lead do-not-contact only when ALL of these hold:
  *  - it names its failed recipient in its machine-readable part (Final-Recipient / X-Failed-Recipients), never guessed from the text;
  *  - it refers (In-Reply-To / References) to an email THIS mailbox sent, and the failed address is one of that email's recipients: a forged or unrelated notice marks nobody;
+ *  - it is Gmail's own notice (sent from mailer-daemon@googlemail.com, DKIM-passed according to the first Authentication-Results header, not in Spam or Trash): anyone who has seen
+ *    a Message-ID we sent could write a mail that looks like a notice for it;
  *  - the bounce is hard AND rests on a status code that names a missing recipient (the classifier ignores our own subject echoed in the notice).
  * Anything else is only counted.
  */
-import { classifyNativeBounceWithBasis, failedRecipients } from './dripNativeMailCheck';
+import { classifyNativeBounceWithBasis, failedRecipients, isAuthenticGmailNotice } from './dripNativeMailCheck';
 import { suppressBouncedAddress } from './bounceSuppression';
 import type { IEmailService, ThreadMessage } from './emailProviderService';
 
@@ -42,7 +44,7 @@ export async function sweepGmailBounces(
 ): Promise<GmailBounceSweepResult> {
   const result: GmailBounceSweepResult = { scanned: 0, ours: 0, flagged: 0, ignored: 0, failed: 0 };
   if (!provider.findDeliveryFailures || !provider.getSentRecipients) return result;
-  const notices = await provider.findDeliveryFailures(userId, accountId, { after: opts.after, max: opts.max });
+  const notices = await provider.findDeliveryFailures(userId, accountId, { after: opts.after, max: opts.max, skip: (id) => !!opts.seen?.has(`${userId}|${accountId}|${id}`) });
   for (const notice of notices) {
     const key = `${userId}|${accountId}|${notice.id}`;
     if (opts.seen?.has(key)) continue;
@@ -58,6 +60,7 @@ export async function sweepGmailBounces(
         if (found) sent.push(found);
       }
       if (sent.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
+      if (!isAuthenticGmailNotice(notice)) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice: never writes a lead off
       let handled = true;
       for (const address of failed) {
         const original = sent.find((s) => s.recipients.includes(address));

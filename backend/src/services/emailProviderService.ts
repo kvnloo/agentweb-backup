@@ -140,6 +140,10 @@ export interface ThreadMessage {
   /** Machine-readable delivery-status part of a bounce, when the provider exposes it. */
   deliveryStatusText?: string;
   receivedAt?: string;
+  /** The provider's labels on the message (Gmail: INBOX, SPAM, TRASH ...). */
+  labelIds?: string[];
+  /** The FIRST Authentication-Results header (the one the receiving provider's own server added at the top; later ones can be written by the sender). Gmail only. */
+  authenticationResults?: string;
 }
 
 // ── Provider interface ─────────────────────────────────────────────────────
@@ -154,7 +158,7 @@ export interface IEmailService {
   /** Mail this mailbox received from one address since a time, in any conversation (a reply that changed the subject starts a new one). Optional. */
   findInboundFrom?(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]>;
   /** Delivery-failure notices (from mailer-daemon or postmaster) this mailbox received since a time, at most `max` (default 50). Optional. */
-  findDeliveryFailures?(userId: string, accountId: string, query: { after: Date; max?: number }): Promise<ThreadMessage[]>;
+  findDeliveryFailures?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]>;
   /** The subject and recipients of an email this mailbox SENT, found by its Message-ID header; null when this mailbox did not send it. Optional. */
   getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string } | null>;
 }
