@@ -82,15 +82,18 @@ export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProvide
 /** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
 const MAX_REPLY_HTML_CHARS = 8_000;
 
-/** `html` without its `<tag>...</tag>` blocks (found with indexOf, no backtracking). An unclosed block is left alone. */
+/** `html` without its `<tag>...</tag>` blocks (found with indexOf, no backtracking). An unclosed block is left alone; `<header>` is not a `<head>`. */
 function dropTagBlocks(html: string, tag: string): string {
   const lower = html.toLowerCase();
+  const isTag = (at: number) => /[\s>/]/.test(lower[at + 1 + tag.length] ?? '>');
   let out = '';
   let i = 0;
   for (;;) {
-    const open = lower.indexOf(`<${tag}`, i);
+    let open = lower.indexOf(`<${tag}`, i);
+    while (open !== -1 && !isTag(open)) open = lower.indexOf(`<${tag}`, open + 1);
     if (open === -1) return out + html.slice(i);
-    const close = lower.indexOf(`</${tag}`, open);
+    let close = lower.indexOf(`</${tag}`, open);
+    while (close !== -1 && !/[\s>]/.test(lower[close + 2 + tag.length] ?? '>')) close = lower.indexOf(`</${tag}`, close + 1);
     if (close === -1) return out + html.slice(i);
     out += html.slice(i, open);
     const gt = html.indexOf('>', close);
@@ -100,7 +103,7 @@ function dropTagBlocks(html: string, tag: string): string {
 }
 
 /** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
-function htmlReplyToText(original: string): string {
+export function htmlReplyToText(original: string): string {
   // Word and Outlook put thousands of characters of CSS ahead of the text: it goes first, or the cut below would keep the CSS and lose the words.
   const html = dropTagBlocks(dropTagBlocks(original, 'head'), 'style');
   const lower = html.toLowerCase();
