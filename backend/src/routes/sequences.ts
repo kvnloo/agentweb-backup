@@ -5,6 +5,7 @@
  */
 
 import { emailTrust } from '../services/emailTrust';
+import { isReachableEmail } from '../utils/leadReachability';
 import { outreachGateStarted, outreachGateDateText } from '../services/outreachGateConfig';
 import express, { Request, Response } from 'express';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
@@ -134,8 +135,9 @@ function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<stri
   if (!outreachGateStarted() || sequence?.allowUnvalidated === true || !channels.has('email') || !(enrolledNow > 0)) return {};
   // Only the leads this call actually enrolled (not the ones skipped as already enrolled) and only those with an email address (a LinkedIn-only lead is not held).
   const ids = Array.isArray(result.enrolledLeadIds) ? new Set(result.enrolledLeadIds) : null;
-  const candidates = leads.filter((l) => String(l?.email ?? '').trim() && (!ids || (l?.leadId !== undefined && ids.has(l.leadId))));
-  const held = Math.min(candidates.filter((l) => emailTrust(l) !== 'deliverable').length, enrolledNow);
+  // Only a lead the worker will really email once it may: a reachable address, and not one validation found undeliverable (that one is skipped for good, not held).
+  const candidates = leads.filter((l) => isReachableEmail(String(l?.email ?? '').trim()) && (!ids || (l?.leadId !== undefined && ids.has(l.leadId))));
+  const held = Math.min(candidates.filter((l) => { const t = emailTrust(l); return t === 'unvalidated' || t === 'risky'; }).length, enrolledNow);
   if (held === 0) return {};
   return {
     held,

@@ -163,6 +163,8 @@ function isPlainPiece(piece: string): boolean {
 const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu; // soft hyphen, zero-width and bidi marks, variation selectors, tag characters...
 const foldLookalikes = (text: string): string => text.replace(/[\u3002\uFF0E\uFF61]/g, ".").replace(INVISIBLE, "").normalize("NFKC");
 
+/** More addresses than this in one send are refused: each is looked up, and the parser's own work grows with them. */
+const MAX_RECIPIENT_ADDRESSES = 1000;
 const BRACKETED = /<(?:mailto:)?([^<>\s]+@[^<>\s]+)>/gi;
 const BARE = /(?:mailto:)?([^\s<>"';,:]+@[^\s<>"';,]+)/gi;
 
@@ -249,7 +251,8 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   // A piece too long to look at (a huge display name) could hide an address: not being able to check it means not sending, like a failed lookup.
   if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against do-not-contact");
   if (parsed.some(p => p.invalid)) throw new Error("A recipient could not be read as an email address, so it cannot be checked against do-not-contact");
-  const addresses = parsed.flatMap(p => p.addresses).filter((a, i, all) => all.indexOf(a) === i);
+  const addresses = [...new Set(parsed.flatMap(p => p.addresses))];
+  if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against do-not-contact");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
   const listOwners = new Map<string, string | undefined>();
@@ -275,7 +278,8 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against email validation");
   if (parsed.some(p => p.invalid)) throw new Error("A recipient could not be read as an email address, so it cannot be checked against email validation");
   // As written: `o'brien@x.com` is judged as itself, not as its truncated tail `brien@x.com` (a different person's address); do-not-contact still checks both.
-  const addresses = parsed.flatMap(p => p.strictAddresses).filter((a, i, all) => all.indexOf(a) === i);
+  const addresses = [...new Set(parsed.flatMap(p => p.strictAddresses))];
+  if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
   const listOwners = new Map<string, string | undefined>();

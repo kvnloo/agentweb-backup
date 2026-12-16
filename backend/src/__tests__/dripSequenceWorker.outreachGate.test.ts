@@ -174,6 +174,19 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     expect(db.snoozeEnrollment).not.toHaveBeenCalled();
   });
 
+  it('the exemption belongs to the address the person GAVE: a LinkedIn-only webhook lead that enrichment later gave a guessed address, or a form lead whose email was edited, is held', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, leadEmail: 'https://www.linkedin.com/in/pat/' }) as any]);
+    let stats = await run(lead());
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(stats.sent).toBe(0);
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    db.snoozeEnrollment.mockClear();
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, leadEmail: 'old@acme.io' }) as any]);
+    stats = await run(lead());
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+  });
+
   it.each(['manual', 'list_membership', 'lifecycle_change', 'linkedin_connection_accepted'])('the sequence\'s trigger type decides nothing (%s): a person or an agent picking leads is held either way', async (type) => {
     db.getSequence.mockResolvedValue(sequence({ enrollmentTrigger: { type } }) as any);
     const stats = await run(lead());
