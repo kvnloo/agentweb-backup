@@ -5,6 +5,7 @@ import { HubSpotService } from '../hubspotService';
 import { crmDb } from '../db';
 import { validateEmail } from '../../utils/validation';
 import { splitAndRetry } from '../../utils/hubspotBatchRetry';
+import { normalizeHubSpotPropertyName } from '../../utils/hubspotPropertyName';
 import { buildSyncedMetadata, buildFailedMetadata } from '../../utils/leadSyncStatus';
 
 /**
@@ -142,7 +143,7 @@ export class HubspotAdapter implements CrmAdapter {
         const listIdentityProps = new Set(
             effectiveCustomMapping
                 .filter(m => HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
-                .map(m => m.crmProperty)
+                .map(m => normalizeHubSpotPropertyName(m.crmProperty))
         );
 
         // ── 1. Pre-create any missing non-standard contact properties ────────────
@@ -156,7 +157,7 @@ export class HubspotAdapter implements CrmAdapter {
         ].filter(m => m.enabled && m.direction !== 'pull');
         const ensuredProps = new Set<string>();
         for (const m of pushContactMappings) {
-            const crmProperty = m.crmProperty.toLowerCase();
+            const crmProperty = normalizeHubSpotPropertyName(m.crmProperty);
             if (HubspotAdapter.STANDARD_CONTACT_PROPS.has(crmProperty)) continue;
             if (ensuredProps.has(crmProperty)) continue;
             ensuredProps.add(crmProperty);
@@ -260,8 +261,8 @@ export class HubspotAdapter implements CrmAdapter {
                 };
 
                 // Build contact properties from contact + custom mappings
-                const contactProps = this.buildHubSpotProps(enrichedLead, config.contactFieldMapping);
-                const customProps = this.buildHubSpotProps(enrichedLead, effectiveCustomMapping);
+                const contactProps = this.buildHubSpotProps(enrichedLead, config.contactFieldMapping, normalizeHubSpotPropertyName);
+                const customProps = this.buildHubSpotProps(enrichedLead, effectiveCustomMapping, normalizeHubSpotPropertyName);
                 const allContactProps = { ...contactProps, ...customProps };
 
                 // Skip leads with no real content. List identity is injected onto
@@ -471,8 +472,8 @@ export class HubspotAdapter implements CrmAdapter {
             };
 
             const allContactProps = {
-                ...this.buildHubSpotProps(enrichedLead, config.contactFieldMapping),
-                ...this.buildHubSpotProps(enrichedLead, effectiveCustomMapping),
+                ...this.buildHubSpotProps(enrichedLead, config.contactFieldMapping, normalizeHubSpotPropertyName),
+                ...this.buildHubSpotProps(enrichedLead, effectiveCustomMapping, normalizeHubSpotPropertyName),
             };
 
             // Skip-empty guard: a lead carrying ONLY list-identity props has nothing
@@ -567,6 +568,7 @@ export class HubspotAdapter implements CrmAdapter {
             {
                 maxBatchSize: 100,
                 concurrency: PUSH_BATCH_CONCURRENCY,
+                shouldSplit: (error) => (error as { response?: { status?: number } })?.response?.status !== 429,
                 onSplit: (n, e) => console.log(`[HubspotAdapter] batch contact upsert of ${n} failed, splitting: ${this.formatError(e)}`),
             },
         );
@@ -1529,13 +1531,13 @@ export class HubspotAdapter implements CrmAdapter {
      * Maps lead fields to a flat HubSpot properties object using the provided mapping.
      * Skips disabled mappings and pull-only mappings.
      */
-    private buildHubSpotProps(lead: any, mapping: FieldMapping[]): Record<string, string> {
+    private buildHubSpotProps(lead: any, mapping: FieldMapping[], propertyName = (key: string) => key): Record<string, string> {
         const props: Record<string, string> = {};
         for (const m of mapping) {
             if (!m.enabled || m.direction === 'pull') continue;
             const value = lead.customFields?.[m.agentwebField] ?? this.getNestedValue(lead, m.agentwebField);
             if (value != null && String(value).trim() !== '') {
-                props[m.crmProperty] = String(value);
+                props[propertyName(m.crmProperty)] = String(value);
             }
         }
         return props;

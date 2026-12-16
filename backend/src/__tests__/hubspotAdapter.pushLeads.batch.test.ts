@@ -96,6 +96,34 @@ const dealMapping: FieldMapping[] = [
 
 describe('HubspotAdapter.pushLeads — batched push path', () => {
   let adapter: HubspotAdapter;
+
+  it('does not bisect email upserts after HubSpot exhausts its 429 retry', async () => {
+    mockBatchUpsertContacts.mockRejectedValue({ response: { status: 429 } });
+    const result = await adapter.pushLeads(auth, [
+      { leadId: 'l1', email: 'one@example.com' },
+      { leadId: 'l2', email: 'two@example.com' },
+    ], makeConfig());
+    expect(result).toMatchObject({ successCount: 0, errorCount: 2 });
+    expect(mockBatchUpsertContacts).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['true', 'false'])('writes three mapped properties using their HubSpot names (batch=%s)', async (batch) => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = batch;
+    const result = await adapter.pushLeads(auth, [{
+      leadId: 'l1', email: 'one@example.com', firstName: 'Ada',
+      customFields: { sampleOne: 'A', sampleTwo: 0, sampleThree: false },
+    }], makeConfig({ customFieldMapping: [
+      { agentwebField: 'sampleOne', crmProperty: 'Sample One', direction: 'push', enabled: true },
+      { agentwebField: 'sampleTwo', crmProperty: 'sample_two', direction: 'push', enabled: true },
+      { agentwebField: 'sampleThree', crmProperty: 'sample_three', direction: 'both', enabled: true },
+    ] }));
+    expect(result.successCount).toBe(1);
+    const props = batch === 'true'
+      ? mockBatchUpsertContacts.mock.calls[0][0][0].properties
+      : mockUpsertContact.mock.calls[0][0].customFields;
+    expect(props).toMatchObject({ sample_one: 'A', sample_two: '0', sample_three: 'false' });
+    expect(props).not.toHaveProperty('Sample One');
+  });
   const ORIGINAL_FLAG = process.env.HUBSPOT_BATCH_PUSH_ENABLED;
 
   beforeEach(() => {
