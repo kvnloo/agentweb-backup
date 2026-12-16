@@ -538,7 +538,7 @@ describe('emailService.sendScheduledChatPausedForInputEmail (ENG-396)', () => {
     (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner-id', email: 'owner@example.com', isAdmin: false });
     (userDb.getUserByEmail as jest.Mock).mockResolvedValue({ isAdmin: false });
     const spy = jest.spyOn(emailService, 'sendEmail').mockResolvedValue();
-    const oncallSpy = jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue(undefined);
+    const oncallSpy = jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue('filed');
 
     await emailService.sendScheduledChatResultEmail(
       ['nonadmin@example.com'],
@@ -562,7 +562,7 @@ describe('emailService.sendScheduledChatPausedForInputEmail (ENG-396)', () => {
     (userDb.getUserById as jest.Mock).mockResolvedValue(undefined); // owner unknown
     (userDb.getUserByEmail as jest.Mock).mockResolvedValue({ isAdmin: false });
     const spy = jest.spyOn(emailService, 'sendEmail').mockResolvedValue();
-    const oncallSpy = jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue(undefined);
+    const oncallSpy = jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue('filed');
 
     await emailService.sendScheduledChatResultEmail(
       ['nonadmin@example.com'],
@@ -760,7 +760,7 @@ describe('emailService.sendScheduledChatResultEmail — empty report (ENG-1552)'
     (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner-id', email: 'owner@example.com', isAdmin: false });
     (userDb.getUserByEmail as jest.Mock).mockResolvedValue({ isAdmin: false });
     jest.spyOn(emailService, 'sendEmail').mockResolvedValue();
-    jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue(undefined);
+    jest.spyOn(emailService, 'sendOncallAlert').mockResolvedValue('filed');
 
     await emailService.sendScheduledChatResultEmail(['nonadmin@example.com'], 'Report', { ...GUARD_BASE_RESULT, runId: 'run-7' }, 'schedule-123');
 

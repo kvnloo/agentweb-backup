@@ -15,6 +15,14 @@ describe('agent guide title names the enabled platforms (pick-rate fix 7)', () =
     expect(head(out)).toContain('the Meta Marketing API, the Google Ads API or the X Ads API');
     expect(out).toContain('**Search campaign, end to end:**');
   });
+  it('Meta, Google, LinkedIn and X when all are on (LinkedIn live in prod 2026-12-16)', () => {
+    const out = head(zomaSkillDoc(doc, true, true, true, true));
+    expect(out).toMatch(/^# Zoma — Meta, Google, LinkedIn and X ads tools for your agent/);
+    expect(out).toContain('the Meta Marketing API, the Google Ads API, the LinkedIn Marketing API or the X Ads API');
+  });
+  it('Meta and LinkedIn when only LinkedIn is on', () => {
+    expect(head(zomaSkillDoc(doc, false, true, false, false))).toMatch(/^# Zoma — Meta and LinkedIn ads tools/);
+  });
   it('Meta and Google when only Google is on', () => {
     expect(head(zomaSkillDoc(doc, true, false, false, false))).toMatch(/^# Zoma — Meta and Google ads tools/);
   });

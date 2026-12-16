@@ -38,6 +38,12 @@ import {
   type EnigmaHttpClient,
 } from '../services/enigmaService';
 import { buildEnigmaHttpClient } from '../services/enigmaServiceFactory';
+const mockReportVendorFailure = jest.fn();
+const mockRecordVendorSuccess = jest.fn();
+jest.mock('../services/vendorCreditMonitor', () => ({
+  reportVendorFailure: (...a: any[]) => mockReportVendorFailure(...a),
+  recordVendorSuccess: (...a: any[]) => mockRecordVendorSuccess(...a),
+}));
 import { ENIGMA_CREDITS_PER_FILL, ENIGMA_MAX_CREDITS_PER_CALL } from '../services/enigmaService';
 import { SEARCH_BRAND_QUERY } from '../services/enigmaGraphql';
 import { getAllocatedRate } from '../utils/vendorRateCard';
@@ -337,6 +343,30 @@ describe('buildEnigmaHttpClient', () => {
     expect(err).toBeInstanceOf(ErrorType);
     if (status === 429) expect((err as EnigmaRateLimitedError).retryAfterSec).toBe(30);
     expect(mockRecordVendorUsage).not.toHaveBeenCalled();
+  });
+
+  // ENG-3401: a refused key or an exhausted account pages the on-call; an answer clears it. Nothing else does.
+  it.each([
+    [402, ['enigma', 'credits', 402]],
+    [401, ['enigma', 'key_rejected', 401]],
+    [403, ['enigma', 'key_rejected', 403]],
+    [429, null],
+    [503, null],
+  ])('HTTP %i reports to the vendor monitor: %j', async (status, reported) => {
+    mockReportVendorFailure.mockClear(); mockRecordVendorSuccess.mockClear();
+    respond(status, {}, { 'retry-after': '30' });
+    await buildEnigmaHttpClient('k').searchBrand({ website: 'popupbagels.com' }).catch(() => undefined);
+    if (reported) expect(mockReportVendorFailure).toHaveBeenCalledWith(...reported);
+    else expect(mockReportVendorFailure).not.toHaveBeenCalled();
+    expect(mockRecordVendorSuccess).not.toHaveBeenCalled();
+  });
+
+  it('a good answer records that the vendor is answering', async () => {
+    mockReportVendorFailure.mockClear(); mockRecordVendorSuccess.mockClear();
+    respond(200, { data: { search: [] } });
+    await buildEnigmaHttpClient('k').searchBrand({ website: 'nobody.com' });
+    expect(mockRecordVendorSuccess).toHaveBeenCalledWith('enigma');
+    expect(mockReportVendorFailure).not.toHaveBeenCalled();
   });
 
   it.each([
