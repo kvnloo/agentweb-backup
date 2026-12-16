@@ -182,15 +182,21 @@ export function classifyNativeBounceWithBasis(
   let text = `${report}\n${body}`.replace(/\u2019/g, "'");
   // ...and neither is a labelled `Subject:` line of the body, nor our subject wherever else it is echoed.
   text = text.replace(/^[ \t>]*(?:subject|betreff|objet|asunto|oggetto|assunto)[ \t]*:.*$/gim, ' ');
-  const echoed = String(sentSubject ?? '').trim();
-  if (echoed.length >= 6 && echoed.length <= 300) text = text.replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' ');
+  const echoed = String(sentSubject ?? '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
+  if (echoed.length >= 6 && echoed.length <= 300) text = text.replace(/\s+/g, ' ').replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' ');
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';
   for (const source of [diagnostic, report, text]) {
-    for (const [code] of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
+    for (const match of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
+      const code = match[0];
       const kind = kindOfStatus(code, text);
-      if (kind) return { kind, byCode: kind === 'hard' && explicitHardCode(code, text) };
+      if (!kind) continue;
+      // A dotted triple is the SERVER's word only when it comes from the delivery-status part of the notice, or, with no such part, right after an SMTP reply code ("550 5.1.1").
+      // A version number or a clause number in a body that quotes our own email ("WordPress 5.2.1") is not a status code.
+      const at = match.index ?? 0;
+      const serverSaid = source !== text || (!report && /(?:^|\D)5\d\d[ -]$/.test(source.slice(Math.max(0, at - 5), at)));
+      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, text) };
     }
   }
   if (POLICY_TEXT.test(text)) return { kind: 'policy', byCode: false };
@@ -212,7 +218,7 @@ export function classifyNativeBounce(
 const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].flat().join(' ');
 
 /** The addresses a bounce names as failed, where it names any. */
-function failedRecipients(m: ThreadMessage): string[] {
+export function failedRecipients(m: ThreadMessage): string[] {
   // Final-Recipient only: Original-Recipient is where the message was ADDRESSED (a list or alias that expanded to several people), not who it failed for.
   const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
