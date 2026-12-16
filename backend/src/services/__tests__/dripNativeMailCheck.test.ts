@@ -373,5 +373,22 @@ describe('ENG-3401 review round 9', () => {
     const direct = { ...dsn, deliveryStatusText: 'Final-Recipient: rfc822; lead@contractor.com\nAction: failed\nStatus: 5.1.1' };
     expect(evaluateSentThread([sent, direct], LEAD).bounce).toBe('hard');
   });
+
+  it('a reply to an unrecorded first step that arrived BEFORE the first recorded send still counts for an enrollment whose early sends were not recorded', () => {
+    const early = msg({ id: 'e', receivedAt: '2026-12-01T00:00:00Z', headers: { 'in-reply-to': '<step-1-unrecorded@x>', to: 'me@x.com' } });
+    const laterSent = { ...sent, receivedAt: '2026-12-10T00:00:00Z' };
+    const run = (relaxed: boolean) => evaluateSentThread([laterSent, early], LEAD, 'me@x.com', new Set(['e']), relaxed, Date.parse('2026-11-30T00:00:00Z')).replied;
+    expect(run(false)).toBe(false);
+    expect(run(true)).toBe(true);
+  });
+
+  it.each([
+    ['5.4.5', '550 5.4.5 Daily user sending limit exceeded.'],
+    ['5.1.90', '550 5.1.90 Daily recipient limit exceeded'],
+  ])("a sending-limit bounce (%s) is the sender's, not the recipient's: soft, nothing exits", (status, diag) => {
+    const dsn = msg({ id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Delivery Status Notification (Failure)', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'You have reached a limit for sending mail.', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
+  });
 });
 
