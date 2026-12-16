@@ -45,6 +45,21 @@ let warnedMissing = false;
 let warnedClock = false;
 const inflight = new Set();
 
+async function recordPayment(method, input) {
+  const { aim, sender } = init();
+  if (!sender) return;
+  const before = logTrouble(aim);
+  if (aim[method](input)?.ok !== true) return { ok: false };
+  await aim.flush();
+  if (logTrouble(aim) !== before) {
+    state = undefined;
+    throw new Error('Payment attribution log write failed');
+  }
+}
+
+export const paid = (input) => recordPayment('paid', input);
+export const refunded = (input) => recordPayment('refunded', input);
+
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
 const logTrouble = (aim) => {
   const s = aim.log && aim.log.stats;

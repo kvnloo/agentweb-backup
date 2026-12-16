@@ -15,6 +15,9 @@ import { safeTrackingCode } from './signupTrackingCode';
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
 export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
+export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean };
+export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
+export type SignupPaymentResult = void | { ok: boolean };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -33,6 +36,8 @@ export interface SignupAttributionSink {
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
+  paid?(input: SignupPayment): Promise<SignupPaymentResult>;
+  refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
 }
 
 /** A lease on a pending record, long enough for one send; another server can take it after that. */

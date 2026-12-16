@@ -761,6 +761,59 @@ export async function reportZomaBillableCall(
 // Webhook
 // ---------------------------------------------------------------------------------------------
 
+type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+  retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
+  retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
+};
+
+const stripeObjectId = (ref: unknown, prefix: string): string | undefined => {
+  const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
+  return typeof id === 'string' && id.startsWith(prefix) && id.length > prefix.length && SAFE_ID.test(id) ? id : undefined;
+};
+const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
+
+/** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
+export async function recordZomaStripeAttribution(
+  event: { type: string; livemode?: unknown; data: { object: any } },
+  deps: StripeAttributionDeps,
+): Promise<void> {
+  if (['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase())) return;
+  const obj = event.data.object;
+  const checkDelivery = (result: import('../services/signupAttribution').SignupPaymentResult) => {
+    if (result && result.ok === false) {
+      const error = new Error('Attribution sink refused payment event');
+      error.name = 'SignupPaymentAttributionRefused';
+      throw error;
+    }
+  };
+  const accountFor = async (payment: Pick<Stripe.PaymentIntent, 'customer'>) => {
+    const customerId = stripeObjectId(payment.customer, 'cus_');
+    if (!customerId) return;
+    const customer = await deps.retrieveCustomer(customerId);
+    if (!customer.deleted && customer.id === customerId && customer.metadata?.product === ZOMA_PLAN_PRODUCT_TAG) return customer.metadata.zomaBillingUserId || undefined;
+  };
+  if (event.type === 'payment_intent.succeeded' && deps.paid) {
+    const paymentId = stripeObjectId(obj?.id, 'pi_');
+    const currency = typeof obj?.currency === 'string' ? obj.currency.toLowerCase() : '';
+    if (!paymentId || obj.object !== 'payment_intent' || obj.status !== 'succeeded' || !positiveCents(obj.amount_received) || !/^[a-z]{3}$/.test(currency)) return;
+    const accountId = await accountFor(obj);
+    if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true }));
+  } else if (['refund.created', 'refund.updated', 'charge.refund.updated'].includes(event.type) && deps.refunded) {
+    const refundId = stripeObjectId(obj?.id, 're_');
+    const paymentId = stripeObjectId(obj?.payment_intent, 'pi_');
+    if (!refundId || !paymentId || obj.object !== 'refund' || obj.status !== 'succeeded' || !positiveCents(obj.amount)) return;
+    const payment = await deps.retrievePayment(paymentId);
+    if (payment.id !== paymentId) return;
+    const accountId = await accountFor(payment);
+    if (accountId) checkDelivery(await deps.refunded({ accountId, paymentId, refundId, amount: obj.amount }));
+  }
+}
+
+export const zomaStripeAttributionLookups = {
+  retrievePayment: (id: string) => stripe().paymentIntents.retrieve(id),
+  retrieveCustomer: (id: string) => stripe().customers.retrieve(id),
+};
+
 function subscriptionMetadataOfInvoice(invoice: any): Record<string, string> | undefined {
   return invoice?.parent?.subscription_details?.metadata ?? invoice?.subscription_details?.metadata ?? undefined;
 }
