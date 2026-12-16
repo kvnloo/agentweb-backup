@@ -25,7 +25,8 @@ import {
   PAYG_OVERAGE_PURCHASE_TYPE,
 } from '../services/stripeService';
 import { invoiceLinePriceId, invoiceSubscriptionId } from '../utils/stripeInvoiceFields';
-import { handleZomaBillingWebhookEvent } from '../mcp/zomaBilling';
+import { handleZomaBillingWebhookEvent, recordZomaStripeAttribution, zomaStripeAttributionLookups } from '../mcp/zomaBilling';
+import { signupPaymentAttribution } from '../services/signupAttributionService';
 import { emitStripeSignals, emitAccountSignal } from '../services/serverSignalEmitter';
 import {
   InMemoryPaymentFeedbackAskLedger,
@@ -108,6 +109,10 @@ export async function handleWebhook(req: Request, res: Response) {
   }
 
   try {
+    // Measurement must not affect Stripe acknowledgement or existing billing handlers.
+    await recordZomaStripeAttribution(event, { ...zomaStripeAttributionLookups, ...signupPaymentAttribution }).catch((error: unknown) => {
+      console.warn('[zoma-stripe-attribution]', error instanceof Error ? error.name : 'UnknownError');
+    });
     // ENG-3131: Zoma plan objects (own Stripe customer, tagged metadata) are handled on their own
     // and never reach the Emma subscription handlers or the CRM/billing-signal mirrors, which would
     // sync the user row's tier from a price they do not know.
