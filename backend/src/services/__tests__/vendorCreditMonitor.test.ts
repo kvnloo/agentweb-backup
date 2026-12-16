@@ -19,7 +19,7 @@ beforeEach(() => {
   __resetVendorCreditMonitorForTests();
   __setVendorPagerForTests(async (input) => { pages.push(input); return delivered; });
   mockOncallEmail.mockReset().mockResolvedValue(true);
-  mockOncallAlert.mockReset().mockResolvedValue(undefined);
+  mockOncallAlert.mockReset().mockResolvedValue('filed');
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -54,6 +54,12 @@ describe('classifyVendorFailure', () => {
     [429, 'quota exceeded: 60 requests per minute', undefined, null], // a speed limit, not credits
     [429, 'Too many requests, retry after 10 seconds', undefined, null],
     [429, 'Too many requests, slow down', undefined, null],
+    [429, '{"error":"quota exceeded","retry_after":30}', undefined, null], // underscores: still a speed limit
+    [429, '{"code":"rate_limit_exceeded","message":"You have exceeded your plan"}', undefined, null],
+    [429, 'quota exceeded: 100 requests/min', undefined, null],
+    [403, '{"error":"Invalid API key"}', undefined, 'key_rejected'],
+    [403, 'incorrect api key provided', undefined, 'key_rejected'],
+    [403, 'Forbidden: unauthorized for this plan', undefined, null], // a plan restriction, not a dead key
     [403, 'Please top up your account to continue', undefined, 'credits'],
     [429, 'please stop updating so often', undefined, null], // "top up" inside another word
     [400, 'bad address topup@acme.com', undefined, null],
@@ -91,26 +97,51 @@ describe('the answer watcher', () => {
     expect(pages).toHaveLength(2);
   });
 
-  it('a page that reached nobody does not use up the window', async () => {
+  it('a page that reached nobody does not use up the window, and is not retried on every failing call', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     delivered = false;
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'apollo');
     await c.fail(refused()); await tick();
-    await c.fail(refused()); await tick();
+    await c.fail(refused()); await tick(); // our own mail is down: do not hammer it on every failing call
+    expect(pages).toHaveLength(1);
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    await c.fail(refused()); await tick(); // retried after ten minutes
     expect(pages).toHaveLength(2);
     delivered = true;
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
     await c.fail(refused()); await tick();
-    await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(3);
+    await c.fail(refused()); await tick(); // delivered: now the window holds
     expect(pages).toHaveLength(3);
   });
 
-  it('a vendor that answers again clears, and running out again later pages again at once', async () => {
+  it('a single success does not re-open the window: a vendor with a few credits left must not email on every dear call', async () => {
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'enrich.so');
     await c.fail(refused()); await tick();
-    c.answer({ status: 200, config: {} });
+    c.answer({ status: 200, config: {} }); // a cheap call still works
     expect(isVendorUnhealthy('enrich.so')).toBe(false);
+    await c.fail(refused()); await tick(); // a dear call is refused again
+    c.answer({ status: 200, config: {} });
     await c.fail(refused()); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('a vendor that answered after the page and refuses again over an hour later pages again; with no answer in between it does not', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const c = fakeClient();
+    installVendorCreditInterceptor(c.client, 'enrich.so');
+    await c.fail(refused()); await tick();
+    jest.setSystemTime(Date.now() + 30 * 60 * 1000);
+    c.answer({ status: 200, config: {} });
+    await c.fail(refused()); await tick(); // answered, but the page is only 30 minutes old
+    expect(pages).toHaveLength(1);
+    jest.setSystemTime(Date.now() + 40 * 60 * 1000);
+    await c.fail(refused()); await tick(); // 70 minutes old and it answered since: paged again
+    expect(pages).toHaveLength(2);
+    jest.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+    await c.fail(refused()); await tick(); // two hours on, but nothing answered since the last page: still the same incident
     expect(pages).toHaveLength(2);
   });
 
@@ -155,33 +186,65 @@ describe('the answer watcher', () => {
   it('is told when a vendor is not set up on a production server', async () => {
     reportVendorFailure('enrich.so', 'unavailable');
     await tick();
-    expect(pages[0].subject).toBe('Vendor not set up on a server: enrich.so');
+    expect(pages[0].subject).toBe('Vendor not working on a server: enrich.so');
     recordVendorSuccess('enrich.so');
   });
 });
 
 describe('who is paged, and how', () => {
-  it('the on-call gets the email AND the tracked issue, and either one counts as delivered', async () => {
-    __setVendorPagerForTests(undefined);
+  beforeEach(() => { __setVendorPagerForTests(undefined); });
+
+  it('a filed issue AND an email go out, and that counts as delivered', async () => {
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
-    expect(mockOncallEmail).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.stringContaining('out of credits'));
     expect(mockOncallAlert).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.any(String), expect.objectContaining({ Vendor: 'enrich.so' }));
-    // delivered: a second failure in the window does not page again
+    expect(mockOncallEmail).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.stringContaining('out of credits'));
+    reportVendorFailure('enrich.so', 'credits', 402); // delivered: the window holds
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('when filing the issue failed and the alert emailed instead, no second copy is sent', async () => {
+    mockOncallAlert.mockResolvedValue('emailed');
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallEmail).not.toHaveBeenCalled();
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it('only the email went out: that counts as delivered', async () => {
+    mockOncallAlert.mockResolvedValue('suppressed');
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(mockOncallEmail).toHaveBeenCalledTimes(1);
   });
 
-  it('when neither the email nor the issue could be made, the next failure tries again', async () => {
-    __setVendorPagerForTests(undefined);
+  it('when nothing could be sent (sendOncallAlert RESOLVES with failed, as the real one does), it is not a page and is tried again later', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     mockOncallEmail.mockResolvedValue(false);
-    mockOncallAlert.mockRejectedValue(new Error('linear down'));
+    mockOncallAlert.mockResolvedValue('failed');
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
+    reportVendorFailure('enrich.so', 'credits', 402); // inside the retry hold: nothing
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(1);
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(mockOncallEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('a throwing mail layer is the same as nothing sent', async () => {
+    mockOncallEmail.mockRejectedValue(new Error('smtp down'));
+    mockOncallAlert.mockRejectedValue(new Error('linear down'));
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(1);
+    expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'credits' })]); // the incident stays recorded
   });
 });
 

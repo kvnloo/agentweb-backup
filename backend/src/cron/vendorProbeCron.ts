@@ -25,6 +25,11 @@ const isRefusal = (err: unknown): boolean => {
   return e?.response?.status === 402 || /status code 402|payment required|insufficient|out of credits/i.test(String(e?.message ?? ''));
 };
 
+/** Consecutive probes that failed some other way (the vendor down, DNS, our own store): after this many (about a day) the on-call is told. */
+const ERRORS_BEFORE_PAGE = 4;
+let consecutiveErrors = 0;
+export function __resetVendorProbeForTests(): void { consecutiveErrors = 0; }
+
 export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<VendorProbeSummary> {
   const now = deps.now ?? Date.now;
   let validate = deps.validate;
@@ -40,10 +45,12 @@ export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<Vendor
   try {
     await validate(`credit-probe-${now()}@agentweb.pro`);
     recordVendorSuccess('enrich.so');
+    consecutiveErrors = 0;
     return { enrichSo: 'ok' };
   } catch (err) {
-    if (isRefusal(err)) return { enrichSo: 'refused' };
+    if (isRefusal(err)) { consecutiveErrors = 0; return { enrichSo: 'refused' }; }
     console.warn('[vendorProbeCron] enrich.so probe failed:', err instanceof Error ? err.message : 'error');
+    if (++consecutiveErrors >= ERRORS_BEFORE_PAGE) reportVendorFailure('enrich.so', 'unavailable');
     return { enrichSo: 'error' };
   }
 }

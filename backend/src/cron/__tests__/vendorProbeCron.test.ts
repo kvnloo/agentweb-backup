@@ -1,8 +1,9 @@
-import { runVendorProbe } from '../vendorProbeCron';
+import { runVendorProbe, __resetVendorProbeForTests } from '../vendorProbeCron';
 import { getVendorHealth, reportVendorFailure, __resetVendorCreditMonitorForTests, __setVendorPagerForTests } from '../../services/vendorCreditMonitor';
 
 beforeEach(() => {
   __resetVendorCreditMonitorForTests();
+  __resetVendorProbeForTests();
   __setVendorPagerForTests(async () => true);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -30,6 +31,17 @@ describe('vendor probe', () => {
     const out = await runVendorProbe({ validate: async () => { throw new Error('socket hang up'); } });
     expect(out).toEqual({ enrichSo: 'error' });
     expect(getVendorHealth()).toEqual([]);
+  });
+
+  it('an error four probes running (about a day) is reported as the vendor not working; an answer or a refusal starts the count again', async () => {
+    const boom = async () => { throw new Error('getaddrinfo ENOTFOUND'); };
+    for (let i = 0; i < 3; i++) await runVendorProbe({ validate: boom });
+    expect(getVendorHealth()).toEqual([]);
+    await runVendorProbe({ validate: async () => ({}) }); // it answered: count restarts
+    for (let i = 0; i < 3; i++) await runVendorProbe({ validate: boom });
+    expect(getVendorHealth()).toEqual([]);
+    await runVendorProbe({ validate: boom });
+    expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'unavailable' })]);
   });
 
   it('skips where the service is not set up on this server', async () => {
