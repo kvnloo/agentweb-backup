@@ -142,7 +142,7 @@ export class HubspotAdapter implements CrmAdapter {
         // a lead has any real content worth syncing (see the per-lead guard below).
         const listIdentityProps = new Set(
             effectiveCustomMapping
-                .filter(m => HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
+                .filter(m => m.enabled && HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
                 .map(m => normalizeHubSpotPropertyName(m.crmProperty))
         );
 
@@ -1251,8 +1251,8 @@ export class HubspotAdapter implements CrmAdapter {
         const pullCustomMappings = config.customFieldMapping.filter(m => m.enabled && m.direction !== 'push');
 
         const contactProps = [
-            ...pullContactMappings.map(m => m.crmProperty),
-            ...pullCustomMappings.map(m => m.crmProperty),
+            ...pullContactMappings.map(m => normalizeHubSpotPropertyName(m.crmProperty)),
+            ...pullCustomMappings.map(m => normalizeHubSpotPropertyName(m.crmProperty)),
         ];
         if (contactProps.length === 0) contactProps.push('email', 'firstname', 'lastname');
 
@@ -1276,7 +1276,7 @@ export class HubspotAdapter implements CrmAdapter {
 
                 // Map standard contact fields
                 for (const m of pullContactMappings) {
-                    const val = contact.properties?.[m.crmProperty];
+                    const val = contact.properties?.[normalizeHubSpotPropertyName(m.crmProperty)];
                     if (val != null && val !== '') {
                         if (nativeFields.includes(m.agentwebField)) {
                             leadData[m.agentwebField] = val;
@@ -1288,7 +1288,7 @@ export class HubspotAdapter implements CrmAdapter {
 
                 // Map custom fields
                 for (const m of pullCustomMappings) {
-                    const val = contact.properties?.[m.crmProperty];
+                    const val = contact.properties?.[normalizeHubSpotPropertyName(m.crmProperty)];
                     if (val != null && val !== '') customFields[m.agentwebField] = val;
                 }
 
