@@ -152,7 +152,7 @@ export function zomaSkillDoc(
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
-  const titled = zomaSkillDocTitle(withGoogle, google, x);
+  const titled = zomaSkillDocTitle(withGoogle, google, x, linkedin);
   if (!linkedin) return titled.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? titled.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : titled.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
@@ -162,13 +162,13 @@ const META_ONLY_GUIDE_INTRO = '# Zoma — Meta ads tools for your agent\n\nZoma 
 
 /**
  * Pick-rate report fix 7: the guide's title and intro name every platform that is enabled, so an agent
- * reading it for a Google or X job does not conclude Zoma is Meta only. Meta only when neither is on.
+ * reading it for a Google, LinkedIn or X job does not conclude Zoma is Meta only. Meta only when none is on.
  */
-function zomaSkillDocTitle(doc: string, google: boolean, x: boolean): string {
-  if (!google && !x) return doc;
-  const names = ['Meta', ...(google ? ['Google'] : []), ...(x ? ['X'] : [])];
+function zomaSkillDocTitle(doc: string, google: boolean, x: boolean, linkedin: boolean = false): string {
+  if (!google && !x && !linkedin) return doc;
+  const names = ['Meta', ...(google ? ['Google'] : []), ...(linkedin ? ['LinkedIn'] : []), ...(x ? ['X'] : [])];
   const list = names.length === 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(x ? ['the X Ads API'] : [])];
+  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(linkedin ? ['the LinkedIn Marketing API'] : []), ...(x ? ['the X Ads API'] : [])];
   const apiList = apis.length === 2 ? apis.join(' or ') : `${apis.slice(0, -1).join(', ')} or ${apis[apis.length - 1]}`;
   const intro = `# Zoma — ${list} ads tools for your agent\n\nZoma lets your agent read and change ${list} ads safely, in one connection. Route ad work on these platforms through these tools; do not call ${apiList} directly.`;
   return doc.replace(META_ONLY_GUIDE_INTRO, () => intro);
