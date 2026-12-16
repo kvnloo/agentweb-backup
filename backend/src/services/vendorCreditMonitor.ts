@@ -48,7 +48,7 @@ export function classifyVendorFailure(status: number | undefined, text: string, 
   return null;
 }
 
-interface VendorState { kind: VendorFailureKind; since: number; lastSeen: number; count: number }
+interface VendorState { kind: VendorFailureKind; since: number; lastSeen: number; count: number; status?: number }
 const state = new Map<string, VendorState>();
 
 export interface VendorHealth { vendor: string; kind: VendorFailureKind; since: string; lastSeen: string; failures: number }
@@ -145,7 +145,15 @@ export function getVendorStateStore(): VendorStateStore | undefined {
  */
 const CLAIM_LEASE_MS = 15 * 60 * 1000;
 
-interface Claim { ok: boolean; /** What this call wrote, to confirm or release it (absent without a store). */ mine?: string }
+interface Claim {
+  ok: boolean;
+  /** What this call wrote, to confirm or release it (absent without a store). */
+  mine?: string;
+  /** Not ok because another process holds a LEASE (it may still die without paging), as opposed to a full-window page. Only a lease is worth looking at again. */
+  leased?: boolean;
+}
+
+const isLease = (held: string | null): boolean => held === null || held.includes('.');
 
 /**
  * May this process page? ok when no process has paged for `name` inside the window (this call then holds the lease), not ok when one has or holds it.
@@ -162,11 +170,11 @@ async function claimPage(name: string, now: number): Promise<Claim> {
     let held = await store.read(name);
     if (held === mine) return { ok: true, mine }; // our own write, seen again after an SDK retry
     const at = held === null ? NaN : Number(held);
-    if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return { ok: false };
+    if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return { ok: false, leased: isLease(held) };
     // An unreadable or stale row (the table never expires them): take it over, once.
     if (held === null ? await store.create(name, mine, ttl) : await store.swap(name, mine, held, ttl)) return { ok: true, mine };
     held = await store.read(name); // a lost answer to a write that landed looks like a lost race: look before giving up
-    return held === mine ? { ok: true, mine } : { ok: false };
+    return held === mine ? { ok: true, mine } : { ok: false, leased: isLease(held) };
   } catch (err) {
     console.warn('[vendorCredits] could not reach the shared page record:', err instanceof Error ? err.message : 'error');
     return { ok: true, mine }; // confirm and release are both conditional on `mine`, so this is safe even if nothing was written
@@ -178,7 +186,7 @@ async function confirmPage(name: string, claim: Claim, now: number): Promise<voi
   const store = getVendorStateStore();
   if (!store || claim.mine === undefined) return;
   try {
-    if (!(await store.swap(name, String(now), claim.mine, Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600))) console.warn(`[vendorCredits] the page claim for ${name} was replaced before it could be confirmed (a send that outlasted its 15-minute lease): one more page may follow`);
+    if (!(await store.swap(name, String(now), claim.mine, Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600))) console.warn(`[vendorCredits] the page claim for ${name} was replaced or never written before it could be confirmed (a send that outlasted its 15-minute lease, or a store that was down): one more page may follow`);
   } catch { /* the lease then runs out and the window is the process's own */ }
 }
 
@@ -216,13 +224,15 @@ const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undef
  * process alive, asks again if the vendor is still marked as failing.
  */
 const rechecks = new Map<string, NodeJS.Timeout>();
+/** A timer only asks again about a vendor that has failed within this long: a vendor nobody has called for an hour is not paged about by a timer. */
+const RECHECK_FAILURE_MAX_AGE_MS = 60 * 60 * 1000;
 function recheckLater(vendor: string, kind: VendorFailureKind, delayMs: number): void {
   const key = `${kind}:${vendor}`;
-  if (rechecks.has(key)) return;
+  clearTimeout(rechecks.get(key)); // the latest wait wins: an earlier timer would fire inside the ten-minute hold that a later failure set, and be spent
   const timer = setTimeout(() => {
     rechecks.delete(key);
     const failing = state.get(vendor);
-    if (failing && failing.kind === kind) void page(vendor, kind, undefined).catch(() => undefined);
+    if (failing && failing.kind === kind && Date.now() - failing.lastSeen < RECHECK_FAILURE_MAX_AGE_MS) void page(vendor, kind, failing.status).catch(() => undefined);
   }, delayMs);
   timer.unref?.();
   rechecks.set(key, timer);
@@ -243,7 +253,7 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   if (!claim.ok) { // another process paged, or holds the lease: look again once its lease could have run out (it may end without a page), not after a whole window
     if (lastPaged.get(key) === now) lastPaged.delete(key);
     lastFailed.set(key, now);
-    recheckLater(vendor, kind, CLAIM_LEASE_MS + 60 * 1000);
+    if (claim.leased) recheckLater(vendor, kind, CLAIM_LEASE_MS + 60 * 1000);
     return;
   }
   const { subject, message } = copyFor(vendor, kind, status);
@@ -264,7 +274,7 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
 export function reportVendorFailure(vendor: string, kind: VendorFailureKind, status?: number): void {
   const now = Date.now();
   const before = state.get(vendor);
-  if (before && before.kind === kind) { before.lastSeen = now; before.count += 1; } else state.set(vendor, { kind, since: now, lastSeen: now, count: 1 });
+  if (before && before.kind === kind) { before.lastSeen = now; before.count += 1; if (status !== undefined) before.status = status; } else state.set(vendor, { kind, since: now, lastSeen: now, count: 1, status });
   // The stable marker a log alarm can key off, said once per failure streak.
   if (!before || before.kind !== kind) console.error(`[vendorCredits] ALERT ${vendor} ${kind === 'credits' ? 'out of credits' : kind === 'key_rejected' ? 'rejected our API key' : 'not working on this server'} (HTTP ${status ?? '?'})`);
   void page(vendor, kind, status).catch((err) => {
