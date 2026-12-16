@@ -6,8 +6,7 @@
  * owner's own mailbox. Fails closed: if any of them cannot be read or understood, it throws
  * NativeMailCheckDeferredError and the caller must not send.
  */
-import type { DripSequence, SequenceEmailSend, SequenceEnrollment, SequenceStep } from './dripSequenceDb';
-import type { CrmSender } from './crmSenderTypes';
+import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
 import { classifyInboundReply } from './dripInboundReplyClassifier';
 
@@ -20,6 +19,8 @@ export class NativeMailCheckDeferredError extends Error {
   }
 }
 
+const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
+
 // ── Bounce classification ──────────────────────────────────────────────────
 
 /**
@@ -29,28 +30,49 @@ export class NativeMailCheckDeferredError extends Error {
 export type NativeBounceKind = 'hard' | 'policy' | 'soft' | 'unknown';
 
 const POLICY_TEXT = /\b(spam|blocked|block ?list(ed)?|black ?list(ed)?|polic(y|ies)|reputation|dmarc|dkim|spf|unsolicited|not authori[sz]ed)\b/i;
-const HARD_TEXT = /\b(user unknown|unknown user|no such (user|recipient|mailbox)|recipient unknown|does(n't| not) exist|address not found|(wasn't|couldn't be|could not be|not) found|invalid recipient|no longer (valid|in use)|account (is )?(disabled|deactivated))\b/i;
+const HARD_TEXT = /\b(user unknown|unknown user|no such (user|recipient|mailbox)|recipient unknown|does(n't| not) exist|address not found|(address|user|mailbox|recipient|account) (wasn't|was not|couldn't be|could not be|can ?not be|not) found|invalid recipient|no longer (valid|in use)|account (is )?(disabled|deactivated))\b/i;
 const SOFT_TEXT = /\b(mailbox (is )?full|over quota|quota exceeded|temporar(y|ily)|try again later|greylist(ed)?|delivery incomplete|delayed|message too large)\b/i;
 
-function kindOfStatus(code: string): NativeBounceKind | null {
+function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   if (code.startsWith('4.')) return 'soft';
   if (/^5\.7\.|^5\.1\.[78]$/.test(code)) return 'policy'; // 5.1.7/5.1.8 reject the SENDER's address
-  if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.(1|4|310)$/.test(code)) return 'hard';
+  // 5.4.x is a routing or relay failure ("unable to route", "relay access denied"): it names the path to the domain, not the
+  // recipient, and Exchange uses 5.4.1 for a missing recipient and for a misconfigured server alike. Treated as a soft failure
+  // (the address is not written off; nothing exits), unless the message text says the recipient does not exist.
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) ? 'hard' : 'soft';
+  if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
   if (/^5\.2\.[23]$|^5\.3\.4$/.test(code)) return 'soft'; // full mailbox, message too large
   return null; // generic (5.0.0, 5.5.0 ...): the text decides
 }
 
-export function classifyNativeBounce(message: Pick<ThreadMessage, 'subject' | 'bodyText' | 'deliveryStatusText'>): NativeBounceKind {
+/**
+ * One delivery report can hold a block per recipient. Only the block that names `to` may decide this lead's outcome: another
+ * recipient's 5.1.1 must not make a policy refusal of this lead look like a dead address. With no block naming `to`, the whole report is used.
+ */
+export function reportForRecipient(report: string, to?: string): string {
+  if (!to) return report;
+  const blocks = report.split(/\r?\n[ \t]*\r?\n/);
+  const recipientOf = (block: string) => [...block.matchAll(/^(?:final|original)-recipient:\s*(?:[\w-]+;)?\s*(\S+)/gim)].map((m) => addressOf(m[1]));
+  const mine = blocks.filter((b) => recipientOf(b).includes(to));
+  if (!mine.length || blocks.every((b) => recipientOf(b).length === 0)) return report;
+  // The per-message fields before the first recipient block (reporting MTA, arrival date) come along; they carry no status.
+  return mine.join('\n\n');
+}
+
+export function classifyNativeBounce(
+  message: Pick<ThreadMessage, 'subject' | 'bodyText' | 'deliveryStatusText'>,
+  to?: string,
+): NativeBounceKind {
   // Some bounces append the original mail as text. Its words are ours, not the server's.
   const body = message.bodyText.split(/^-{2,}\s*(?:original message|forwarded message)/im)[0];
-  const report = message.deliveryStatusText ?? '';
+  const report = reportForRecipient(message.deliveryStatusText ?? '', to ? addressOf(to) : undefined);
   const text = `${message.subject}\n${report}\n${body}`.replace(/\u2019/g, "'");
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';
   for (const source of [diagnostic, report, text]) {
     for (const [code] of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
-      const kind = kindOfStatus(code);
+      const kind = kindOfStatus(code, text);
       if (kind) return kind;
     }
   }
@@ -62,7 +84,6 @@ export function classifyNativeBounce(message: Pick<ThreadMessage, 'subject' | 'b
 
 // ── Conversation evaluation ────────────────────────────────────────────────
 
-const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
 const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].flat().join(' ');
 
 /** The addresses a bounce names as failed, where it names any. */
@@ -74,27 +95,36 @@ function failedRecipients(m: ThreadMessage): string[] {
 export interface ThreadVerdict {
   replied: boolean;
   bounce: NativeBounceKind | null;
+  /** Why, for the log: one short entry per message that counted as a reply or a bounce (message ids only, never addresses or text). */
+  why: string[];
 }
 
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
-export function evaluateSentThread(messages: ThreadMessage[], sentTo: string): ThreadVerdict {
+export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ownAddress?: string): ThreadVerdict {
   const to = addressOf(sentTo);
   const sent = messages.find((m) => m.isCorrelatedSend);
   if (!sent) throw new Error('the sent message was not found in the conversation');
   const sentMessageId = headerOf(sent, 'message-id').trim();
   const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
+  const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
+  const why: string[] = [];
   let replied = false;
 
   for (const m of messages) {
     if (m.isCorrelatedSend || m.fromMailbox) continue;
-    if (m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
+    // Written from the sending mailbox itself (a copy of our own mail, a forward, another alias of the owner): never the lead's reply.
+    if (own && addressOf(m.from) === own) continue;
+    // A message that cites our Message-ID answers our email, whatever its timestamp says (clocks differ); any other message must come after the send.
+    const answersOurs = !!sentMessageId
+      && `${headerOf(m, 'in-reply-to')} ${headerOf(m, 'references')}`.includes(sentMessageId);
+    if (!answersOurs && m.receivedAt && Date.parse(m.receivedAt) < sentAt) continue;
 
     const { kind } = classifyInboundReply(m);
     if (kind === 'bounce') {
       const failed = failedRecipients(m);
       // e.g. the owner forwarded the thread and THAT copy bounced.
-      if (failed.length === 0 || failed.includes(to)) bounces.push(classifyNativeBounce(m));
+      if (failed.length === 0 || failed.includes(to)) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
       continue;
     }
     if (kind === 'auto_reply' || kind === 'out_of_office') continue;
@@ -102,13 +132,14 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string): T
     // 'unknown' (an image-only or bottom-posted reply has no readable new text) still counts: it is
     // not an auto-reply, and stopping is the safe reading. Someone else in the thread counts only
     // when their message answers ours, which covers a lead replying from a second address.
-    const answersOurs = !!sentMessageId
-      && `${headerOf(m, 'in-reply-to')} ${headerOf(m, 'references')}`.includes(sentMessageId);
-    if (addressOf(m.from) === to || answersOurs) replied = true;
+    if (addressOf(m.from) === to || answersOurs) {
+      replied = true;
+      why.push(`reply:${m.id}:${kind}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
+    }
   }
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
-  return { replied, bounce };
+  return { replied, bounce, why };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -127,50 +158,14 @@ async function withTimeout<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-export interface NativeMailCheckDeps {
-  resolveStepSender: (step: SequenceStep) => Promise<CrmSender | null>;
-}
-
-/**
- * The mailbox messages this enrollment sent. An enrollment already in flight when send ids started
- * being recorded has none stored, so its latest email is looked up in the mailbox by recipient and
- * send time instead.
- */
-async function mailboxSends(
-  enrollment: SequenceEnrollment,
-  sequence: DripSequence,
-  deps: NativeMailCheckDeps,
-): Promise<SequenceEmailSend[]> {
+/** The mailbox messages this enrollment sent, in the provider's own ids (recorded when each step went out). */
+function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
   if (enrollment.emailSends) return enrollment.emailSends.filter((s) => s.provider !== 'resend');
-  if (!enrollment.lastEmailSentAt) return [];
-
-  const lastEmailStep = sequence.steps
-    .slice(0, enrollment.currentStep)
-    .reverse()
-    .find((s) => String(s.channel ?? 'email').trim().toLowerCase() === 'email');
-  if (!lastEmailStep) return [];
-  const sender = await deps.resolveStepSender(lastEmailStep);
-  if (!sender) throw new Error('the sender of the previous email is no longer configured');
-  if (sender.senderProvider === 'resend') return [];
-  if (!sender.connectedAccountId) throw new Error('the previous sender has no connected account');
-
-  await bootstrapEmailProviders();
-  const provider = getEmailProvider(sender.senderProvider);
-  if (!provider.findSentMessages) throw new Error(`${sender.senderProvider} cannot look up sent messages`);
-  // lastEmailSentAt is stamped just after the send returns.
-  const stampedAt = Date.parse(enrollment.lastEmailSentAt);
-  const found = await withTimeout(provider.findSentMessages(enrollment.userId, sender.connectedAccountId, {
-    to: enrollment.leadEmail,
-    from: new Date(stampedAt - 5 * 60 * 1000),
-    until: new Date(stampedAt + 60 * 1000),
-  }));
-  if (found.length !== 1) throw new Error('the previous email could not be uniquely identified in the mailbox');
-  return found.map((ref) => ({
-    ...ref,
-    provider: sender.senderProvider,
-    accountId: sender.connectedAccountId,
-    to: enrollment.leadEmail,
-  }));
+  // Started before send ids were recorded. Its last email cannot be told from any other mail the owner sent that person in the same
+  // minutes (a hand-written note would be read as its reply), and which step sent it is not stored either, so it is not guessed:
+  // such an enrollment is left as it was before ENG-3401 (no mailbox check) and says so in the log, once per enrollment pass.
+  console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId} predates send ids; mailbox replies are not checked for it`);
+  return [];
 }
 
 /**
@@ -181,14 +176,13 @@ async function mailboxSends(
 export async function checkNativeMailbox(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
-  deps: NativeMailCheckDeps,
 ): Promise<'engagement' | 'bounced' | null> {
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
   let problem: string | null = null;
 
   try {
-    for (const send of await mailboxSends(enrollment, sequence, deps)) {
+    for (const send of mailboxSends(enrollment)) {
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         await bootstrapEmailProviders();
@@ -196,7 +190,10 @@ export async function checkNativeMailbox(
         if (!provider.getSentThread) throw new Error(`${send.provider} cannot read sent threads`);
         // enrollment.userId is the sequence owner; the account lookup is scoped to them.
         const messages = await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
-        const verdict = evaluateSentThread(messages, send.to);
+        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined);
+        if (verdict.why.length) {
+          console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: thread ${send.threadId ?? '?'} of message ${send.messageId} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
+        }
 
         if (verdict.replied && exitOnReply) return 'engagement';
         if (verdict.bounce === 'hard') hardBounce = true;
@@ -206,6 +203,7 @@ export async function checkNativeMailbox(
         }
       } catch (error) {
         problem = error instanceof Error ? error.message : 'unknown error'; // a later thread may still hold a definite answer
+        console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of message ${send.messageId}: ${problem}`);
       }
     }
   } catch (error) {

@@ -412,23 +412,6 @@ export class OutlookService implements IEmailService {
     });
   }
 
-  async findSentMessages(
-    userId: string,
-    accountId: string,
-    query: { to: string; from: Date; until: Date },
-  ): Promise<SentMessageRef[]> {
-    const filter = `sentDateTime ge ${query.from.toISOString()} and sentDateTime le ${query.until.toISOString()}`;
-    const rows = await this.readAllMessages(
-      userId,
-      accountId,
-      `/me/mailFolders('SentItems')/messages?$filter=${encodeURIComponent(filter)}&$select=id,conversationId,toRecipients&$top=100`,
-    );
-    const to = query.to.toLowerCase();
-    return rows
-      .filter((m) => (m.toRecipients || []).some((r) => String(r?.emailAddress?.address || '').toLowerCase() === to))
-      .map((m) => ({ messageId: m.id, threadId: m.conversationId }));
-  }
-
   async getEmails(userId: string, accountId: string, messageIds: string[]): Promise<EmailBatchResult[]> {
     const auth = await this.authHeader(userId, accountId);
 
