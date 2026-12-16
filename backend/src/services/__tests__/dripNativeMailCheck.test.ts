@@ -165,3 +165,33 @@ describe('evaluateSentThread: the words of our own subject, bounces on providers
     expect(evaluateSentThread([sent, forLead], LEAD, OWN).bounce).toBe('hard');
   });
 });
+
+describe('ENG-3401 review: more wording and a hostile report', () => {
+  const kind = (bodyText: string, deliveryStatusText?: string) => classifyNativeBounce({ subject: 'Delivery Status Notification (Failure)', bodyText, deliveryStatusText });
+
+  it('a Final-Recipient field followed by hundreds of thousands of blanks is read in linear time', () => {
+    const evil = `Reporting-MTA: dns; x\n\nFinal-Recipient:${' '.repeat(400_000)}`;
+    const started = Date.now();
+    reportForRecipient(evil, LEAD);
+    classifyNativeBounce({ subject: 's', bodyText: 'b', deliveryStatusText: evil }, LEAD);
+    evaluateSentThread([sent, msg({ id: 'bounce', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Failure)', headers: { 'x-failed-recipients': LEAD }, deliveryStatusText: evil })], LEAD);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('reads at most 64 KB of a delivery report', () => {
+    const report = `Final-Recipient: rfc822; ${LEAD}\nStatus: 5.1.1\n` + 'x'.repeat(200_000) + '\nDiagnostic-Code: smtp; 450 4.2.2 mailbox full';
+    expect(kind('', report)).toBe('hard'); // the status in the first 64 KB decides; the tail past the cap is not read
+  });
+
+  it.each([
+    ['554 5.2.0 STOREDRV.Deliver.Exception: ... ', 'soft'],
+    ['554 5.4.14 Hop count exceeded - possible mail loop', 'soft'],
+    ['550 5.2.1 The email account that you tried to reach is receiving mail at a rate that prevents additional messages from being delivered', 'soft'],
+    ['550 5.2.1 The email account that you tried to reach is disabled', 'hard'],
+  ])('%s -> %s', (text, expected) => { expect(kind(text)).toBe(expected); });
+
+  it('an Outlook NDR whose "Original message headers" carry spf=pass is not read as a policy refusal', () => {
+    const body = 'Your message to lead@contractor.com could not be delivered.\n550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup\n\nOriginal message headers:\nAuthentication-Results: spf=pass; dkim=pass; dmarc=pass';
+    expect(kind(body)).toBe('hard');
+  });
+});

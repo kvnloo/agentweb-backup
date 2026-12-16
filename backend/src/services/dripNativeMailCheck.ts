@@ -12,12 +12,26 @@ import { classifyInboundReply } from './dripInboundReplyClassifier';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
 
+/**
+ * `Final-Recipient: rfc822; a@b`. Spaces and tabs only between the pieces (never \s, which also matches the line break and made the two optional groups
+ * ambiguous: a field followed by a long run of blanks took quadratic time, and a lead's own reply can be made to look like a delivery report).
+ */
+const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+;[ \t]*)?(\S+)/gim;
+/** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
+const MAX_STATUS_TEXT = 64 * 1024;
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT);
+
 export class NativeMailCheckDeferredError extends Error {
-  constructor(reason: string) {
+  /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
+  readonly accountLevel: boolean;
+  constructor(reason: string, accountLevel = false) {
     super(`Could not verify replies and bounces in the sending mailbox: ${reason}`);
     this.name = 'NativeMailCheckDeferredError';
+    this.accountLevel = accountLevel;
   }
 }
+const ACCOUNT_LEVEL_PROBLEM = /not connected|not found|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read/i;
+
 
 const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
 
@@ -42,7 +56,10 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // that is not in the tenant (directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27 bounces from Keensight's
   // first send looked like that and every one was an address that does not exist, so it is a dead address, not a policy block.
   if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient address rejected:?\s*access denied/i.test(text) ? 'hard' : 'soft';
+  // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
+  if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
+  if (/^5\.(2\.0|4\.14)$/.test(code)) return 'soft'; // a store or loop problem on their side (STOREDRV, hop count), not proof of a dead address
   if (/^5\.2\.[23]$|^5\.3\.4$/.test(code)) return 'soft'; // full mailbox, message too large
   return null; // generic (5.0.0, 5.5.0 ...): the text decides
 }
@@ -54,7 +71,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
 export function reportForRecipient(report: string, to?: string): string {
   if (!to) return report;
   const blocks = report.split(/\r?\n[ \t]*\r?\n/);
-  const recipientOf = (block: string) => [...block.matchAll(/^(?:final|original)-recipient:\s*(?:[\w-]+;)?\s*(\S+)/gim)].map((m) => addressOf(m[1]));
+  const recipientOf = (block: string) => [...block.matchAll(RECIPIENT_FIELD)].map((m) => addressOf(m[1]));
   const mine = blocks.filter((b) => recipientOf(b).includes(to));
   if (!mine.length || blocks.every((b) => recipientOf(b).length === 0)) return report;
   // The per-message fields before the first recipient block (reporting MTA, arrival date) come along; they carry no status.
@@ -66,8 +83,8 @@ export function classifyNativeBounce(
   to?: string,
 ): NativeBounceKind {
   // Some bounces append the original mail as text. Its words are ours, not the server's.
-  const body = message.bodyText.split(/^-{2,}\s*(?:original message|forwarded message)/im)[0];
-  const report = reportForRecipient(message.deliveryStatusText ?? '', to ? addressOf(to) : undefined);
+  const body = message.bodyText.split(/^-{2,}\s*(?:original message|forwarded message)|^original message headers:/im)[0];
+  const report = reportForRecipient(cap(message.deliveryStatusText), to ? addressOf(to) : undefined);
   const text = `${message.subject}\n${report}\n${body}`.replace(/\u2019/g, "'");
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
@@ -90,7 +107,7 @@ const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].fla
 
 /** The addresses a bounce names as failed, where it names any. */
 function failedRecipients(m: ThreadMessage): string[] {
-  const named = [...(m.deliveryStatusText ?? '').matchAll(/^(?:final|original)-recipient:\s*(?:[\w-]+;)?\s*(\S+)/gim)].map((r) => r[1]);
+  const named = [...cap(m.deliveryStatusText).matchAll(RECIPIENT_FIELD)].map((r) => r[1]);
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
 }
 
@@ -194,8 +211,10 @@ export async function checkNativeMailbox(
   let problem: string | null = null;
 
   try {
-    for (const send of mailboxSends(enrollment)) {
-      if (currentRecipient && addressOf(send.to) !== addressOf(currentRecipient)) continue;
+    for (const [sendIndex, send] of mailboxSends(enrollment).entries()) {
+      // An email that went to an address since corrected still counts for a REPLY (the lead may have answered 'use my other address'); only its bounce says
+      // nothing about the address the lead is reached at now.
+      const superseded = !!currentRecipient && currentRecipient.includes('@') && addressOf(send.to) !== addressOf(currentRecipient);
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         await bootstrapEmailProviders();
@@ -212,10 +231,11 @@ export async function checkNativeMailbox(
         const messages = [...thread, ...more];
         const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined);
         if (verdict.why.length) {
-          console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: thread ${send.threadId ?? '?'} of message ${send.messageId} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
+          console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
         if (verdict.replied && exitOnReply) return 'engagement';
+        if (superseded) continue;
         if (verdict.bounce === 'hard') hardBounce = true;
         else if (verdict.bounce === 'unknown') problem = 'a bounce could not be classified';
         else if (verdict.bounce) {
@@ -223,7 +243,7 @@ export async function checkNativeMailbox(
         }
       } catch (error) {
         problem = error instanceof Error ? error.message : 'unknown error'; // a later thread may still hold a definite answer
-        console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of message ${send.messageId}: ${problem}`);
+        console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
   } catch (error) {
@@ -231,6 +251,6 @@ export async function checkNativeMailbox(
   }
 
   if (hardBounce) return 'bounced';
-  if (problem) throw new NativeMailCheckDeferredError(problem);
+  if (problem) throw new NativeMailCheckDeferredError(problem, ACCOUNT_LEVEL_PROBLEM.test(problem));
   return null;
 }

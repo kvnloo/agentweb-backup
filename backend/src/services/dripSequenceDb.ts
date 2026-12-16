@@ -721,7 +721,7 @@ async function snoozeEnrollment(
     Key: { enrollmentId },
     UpdateExpression: mailboxUnreadable
       ? 'SET nextSendAt = :next, mailDeferredSince = if_not_exists(mailDeferredSince, :now) REMOVE claimedAt'
-      : 'SET nextSendAt = :next REMOVE claimedAt',
+      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
     ExpressionAttributeValues: { ':next': retryAt, ...(mailboxUnreadable ? { ':now': now() } : {}) },
   }).promise();
 }
