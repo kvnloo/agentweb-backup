@@ -1,5 +1,5 @@
 /** ENG-3401: pure rules — which messages count as the lead's reply, and which bounces mean a dead address. */
-import { classifyNativeBounce, evaluateSentThread, reportForRecipient } from '../dripNativeMailCheck';
+import { classifyNativeBounce, classifyNativeBounceWithBasis, evaluateSentThread, reportForRecipient } from '../dripNativeMailCheck';
 import type { ThreadMessage } from '../emailProviderService';
 
 const LEAD = 'lead@contractor.com';
@@ -464,6 +464,49 @@ describe('ENG-3401 review round 9', () => {
     const oursOoo = { ...sent, subject: 'Out of office' };
     expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Re: Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
     expect(evaluateSentThread([oursOoo, msg({ id: 'r2', subject: 'Re: Out of office [SEC=OFFICIAL]', bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+  });
+});
+
+describe('our own subject is never read as the reason (it would mark a live lead do-not-contact)', () => {
+  const SUBJECT = "Your website doesn't exist on ChatGPT";
+  const exchangeBody = (diag: string) => `Your message to Pat Contractor couldn't be delivered.\n\n${diag}\n\nOriginal Message Details\nCreated Date: 12/17/2026\nSender Address: me@ourco.com\nRecipient Address: pat@contractor.com\nSubject: ${SUBJECT}\n\nError Details\nReason: ${diag}`;
+  const kind = (diag: string, sentSubject?: string) =>
+    classifyNativeBounceWithBasis({ subject: `Undeliverable: ${SUBJECT}`, bodyText: exchangeBody(diag), deliveryStatusText: '' }, 'pat@contractor.com', sentSubject);
+
+  it('a content refusal of an email whose subject says "doesn\'t exist" is not a dead address, with or without the subject passed in', () => {
+    expect(kind('554 5.6.0 Message rejected due to content restrictions').kind).not.toBe('hard');
+    expect(kind('554 5.6.0 Message rejected due to content restrictions', SUBJECT.toLowerCase()).kind).not.toBe('hard');
+    expect(kind('554 5.4.4 Unable to route', SUBJECT.toLowerCase())).toEqual({ kind: 'soft', byCode: false });
+  });
+
+  it('a real missing recipient is still hard, and says it rests on the status code', () => {
+    expect(kind('550 5.1.1 RESOLVER.ADR.RecipNotFound; not found', SUBJECT.toLowerCase())).toEqual({ kind: 'hard', byCode: true });
+  });
+});
+
+describe('what a hard bounce rests on (only a status code is written down as do-not-contact)', () => {
+  const basis = (bodyText: string, deliveryStatusText = '') => classifyNativeBounceWithBasis({ subject: 'Undeliverable: Hi', bodyText, deliveryStatusText });
+
+  it.each([
+    ['550 5.1.1 The email account that you tried to reach does not exist', true],
+    ['550 5.1.10 RESOLVER.ADR.RecipientNotFound', true],
+    ['550 5.4.1 Recipient address rejected: Access denied', true], // Microsoft's directory-based edge blocking
+    ['550 5.4.1 the address does not exist here', false], // a routing code that is hard only through words
+    ['550 No such user here', false], // no code: words only
+    ['smtp; 550 user unknown', false],
+  ])('%s -> by code: %s', (text, byCode) => {
+    const r = basis(text);
+    expect(r.kind).toBe('hard');
+    expect(r.byCode).toBe(byCode);
+  });
+
+  it('evaluateSentThread reports a bounce as proven only when it rests on a status code', () => {
+    const sent = { id: 's', isCorrelatedSend: true, fromMailbox: true, from: 'me@ourco.com', subject: 'Hi', headers: { 'message-id': '<out@x>' }, bodyText: 'hello', receivedAt: '2026-12-01T10:00:00Z', labelIds: ['SENT'] } as any;
+    const dsn = (status: string, diag: string) => ({ id: 'b', isCorrelatedSend: false, fromMailbox: false, from: 'MAILER-DAEMON@x', subject: 'Delivery Status Notification (Failure)', headers: {}, bodyText: '', receivedAt: '2026-12-01T10:05:00Z', deliveryStatusText: `Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` } as any);
+    expect(evaluateSentThread([sent, dsn('5.1.1', '550 5.1.1 user unknown')], 'pat@contractor.com')).toMatchObject({ bounce: 'hard', bounceProven: true });
+    const textOnly = evaluateSentThread([sent, dsn('5.0.0', '550 user unknown')], 'pat@contractor.com');
+    expect(textOnly.bounce).toBe('hard');
+    expect(textOnly.bounceProven).toBeUndefined();
   });
 });
 
