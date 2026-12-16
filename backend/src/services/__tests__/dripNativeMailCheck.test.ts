@@ -390,5 +390,28 @@ describe('ENG-3401 review round 9', () => {
       bodyText: 'You have reached a limit for sending mail.', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` });
     expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
   });
+
+  it.each([
+    "Interested, but I'm out of the office until Jan 5, call me then",
+    'Remove me. Is this some auto-reply bot?',
+  ])('out-of-office wording in the body of a lead\'s own reply does not hide it: %s', (body) => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', bodyText: body, headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+  });
+
+  it('an out-of-office SUBJECT or an auto header still marks it automatic', () => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', subject: 'Automatic reply: Hi', bodyText: "I'm out of the office until Jan 5", headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([sent, msg({ id: 'r', bodyText: "I'm out of the office", headers: { 'in-reply-to': '<out-1@x>', 'auto-submitted': 'auto-replied' } })], LEAD).replied).toBe(false);
+  });
+
+  it('a read receipt is automatic', () => {
+    const rr = msg({ id: 'r', subject: 'Read: Hi', bodyText: 'Your message was read', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=disposition-notification' } });
+    expect(evaluateSentThread([sent, rr], LEAD).replied).toBe(false);
+  });
+
+  it.each(['5.4.317', '5.4.300', '5.4.7', '5.4.6', '5.2.121', '5.2.122'])('an expired-in-queue or receive-limit status (%s) is soft, not a dead address and not unknown', (status) => {
+    const dsn = msg({ id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Undeliverable', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'x', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}` });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
+  });
 });
 

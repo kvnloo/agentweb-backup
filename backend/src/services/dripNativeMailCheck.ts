@@ -104,6 +104,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
+  if (/^5\.4\.(6|7|300|316|317)$|^5\.2\.12[12]$/.test(code)) return 'soft'; // expired in queue, hop count, a receive limit: the path or the limit, not a dead address
   if (/^5\.(4\.5|1\.90)$/.test(code)) return 'soft'; // the SENDING account's daily limit (Gmail 5.4.5, Exchange Online 5.1.90): nothing is wrong with the recipient
   if (/^5\.(2\.0|4\.14)$/.test(code)) return 'soft'; // a store or loop problem on their side (STOREDRV, hop count), not proof of a dead address
   if (/^5\.2\.[23]$|^5\.3\.4$/.test(code)) return 'soft'; // full mailbox, message too large
@@ -222,7 +223,7 @@ export function evaluateSentThread(
       ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
       : m.headers;
     const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: '' } : {}) };
-    const { kind } = classifyInboundReply(forClassifier);
+    const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
       const report = cap(m.deliveryStatusText);
@@ -235,7 +236,11 @@ export function evaluateSentThread(
       if (ours) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
       continue;
     }
-    if (kind === 'auto_reply' || kind === 'out_of_office') continue;
+    if (kind === 'auto_reply') continue;
+    // Out-of-office wording in the BODY alone is not enough to ignore a message from the lead or one that answers ours ("Interested, but I'm out of the office until Jan 5,
+    // call me then"; "Remove me. Is this an auto-reply bot?"): only an auto header or an out-of-office SUBJECT says a machine wrote it. Stopping for a rare responder that
+    // has neither is safe; sending the next step to someone who answered is the bug this exists to prevent.
+    if (kind === 'out_of_office' && (!fromLeadOrAnswer || classifierReasons.includes('ooo_subject'))) continue; // otherwise it falls through and counts as a reply below
 
     // 'unknown' (an image-only or bottom-posted reply has no readable new text) still counts: it is
     // not an auto-reply, and stopping is the safe reading. Someone else in the thread counts only

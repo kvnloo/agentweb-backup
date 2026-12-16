@@ -136,6 +136,8 @@ export function classifyInboundReply(msg: InboundMessage): InboundReplyClassific
   const precedence = h.get('precedence');
   if (precedence && AUTO_PRECEDENCE.test(precedence)) autoReasons.push('precedence');
   if (h.has('x-auto-response-suppress')) autoReasons.push('x_auto_response_suppress');
+  // A read receipt (a message-disposition-notification) is the lead's mail program answering, not the lead.
+  if (/multipart\/report/i.test(contentType) && /report-type\s*=\s*"?disposition-notification/i.test(contentType)) autoReasons.push('read_receipt');
   if (autoReasons.length) return result('auto_reply', autoReasons);
 
   // 3. Out-of-office patterns in subject/body.
