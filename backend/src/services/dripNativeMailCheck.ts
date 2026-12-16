@@ -17,7 +17,7 @@ export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
  * ambiguous: a field followed by a long run of blanks took quadratic time, and a lead's own reply can be made to look like a delivery report).
  */
 /** Where a bounce quotes the mail it is about: its words, and the addresses in its headers, are ours, not the server's. */
-const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:/im;
+const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:|^[ \t]*(?:received|return-path|message-id|mime-version):/im;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
@@ -102,7 +102,8 @@ export function classifyNativeBounce(
   // Some bounces append the original mail as text. Its words are ours, not the server's.
   const body = message.bodyText.split(ORIGINAL_MESSAGE)[0];
   const report = reportForRecipient(cap(message.deliveryStatusText), to ? addressOf(to) : undefined);
-  const text = `${message.subject}\n${report}\n${body}`.replace(/\u2019/g, "'");
+  // The subject is not read: an NDR echoes OUR subject ("Undeliverable: Your website doesn't exist on ChatGPT"), whose words say nothing about why it bounced.
+  const text = `${report}\n${body}`.replace(/\u2019/g, "'");
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';
@@ -143,7 +144,7 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
   const sentMessageId = headerOf(sent, 'message-id').trim();
   const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
-  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?|caution|warning)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
+  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = baseSubject(sent.subject);
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
@@ -162,15 +163,23 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     // references, another message) or is bulk mail (a list header): a newsletter or a reply to another sequence from the same address is not this lead answering
     // this email. A fresh message with neither ("please stop emailing me") still counts.
     if (searchOnly.has(m.id) && !citesOurs && (headerOf(m, 'in-reply-to') || headerOf(m, 'references') || headerOf(m, 'list-id') || headerOf(m, 'list-unsubscribe'))) continue;
+    // ...and it must be addressed to the sending mailbox (a promotion that BCC'd it is not a message to us).
+    if (searchOnly.has(m.id) && !citesOurs && own && !`${headerOf(m, 'to')} ${headerOf(m, 'cc')}`.toLowerCase().includes(own)) continue;
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
     const echoesOurSubject = !!sentSubject && baseSubject(m.subject) === sentSubject;
-    const { kind } = classifyInboundReply(echoesOurSubject ? { ...m, subject: '' } : m);
+    // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
+    // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
+    const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
+    const headers = fromLeadOrAnswer ? Object.fromEntries(Object.entries(m.headers).filter(([k]) => k !== 'x-auto-response-suppress' && k !== 'precedence')) : m.headers;
+    const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: '' } : {}) };
+    const { kind } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
       const report = cap(m.deliveryStatusText);
       if (/^action:\s*(?:delivered|relayed|expanded)\b/im.test(report) && !/^action:\s*(?:failed|delayed)\b/im.test(report)) continue;
+      if (!report && (/^\s*(?:delivered|relayed):/i.test(m.subject) || /has been delivered to the following recipients/i.test(m.bodyText))) continue; // Exchange's own receipt has no status part
       const failed = failedRecipients(m);
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
