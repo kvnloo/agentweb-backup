@@ -127,42 +127,64 @@ const settingsStore: VendorStateStore = {
 let claimStore: VendorStateStore | undefined;
 /** Tests only. */
 export function __setVendorStateStoreForTests(store: VendorStateStore | undefined): void { claimStore = store; }
-/** The shared store, or none under jest (nothing there to talk to) unless a test supplied one. */
+/**
+ * The shared store: the AW-Settings table in production, and its Dev- table in development (the prefix settingsService itself uses for exactly those two
+ * values of NODE_ENV). Nowhere else: a box with NODE_ENV unset or "staging" would read and write production's rows. None under jest unless a test supplies one.
+ */
 export function getVendorStateStore(): VendorStateStore | undefined {
   if (claimStore) return claimStore;
-  return process.env.NODE_ENV === 'test' ? undefined : settingsStore;
+  return process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'development' ? settingsStore : undefined;
 }
 
 /**
- * May this process page? True when no process has paged for `name` inside the window (this call then holds the claim), false when one has.
- * When the shared store cannot be reached the answer is true: one extra page is better than none.
+ * A claim is a lease first: it holds the window for only 15 minutes (the row is written as if the page were 15 minutes short of a full window old),
+ * and is made a full-window page only once the delivery succeeded. A process that dies between claiming and sending (every deploy ends processes, and a
+ * page is not awaited by the shutdown) then leaves a row that expires in minutes, not a 12-hour silence with nobody told.
  */
-async function claimPage(name: string, now: number): Promise<boolean> {
+const CLAIM_LEASE_MS = 15 * 60 * 1000;
+
+interface Claim { ok: boolean; /** What this call wrote, to confirm or release it (absent without a store). */ mine?: string }
+
+/**
+ * May this process page? ok when no process has paged for `name` inside the window (this call then holds the lease), not ok when one has or holds it.
+ * When the shared store cannot be reached the answer is ok: one extra page is better than none.
+ */
+async function claimPage(name: string, now: number): Promise<Claim> {
   const store = getVendorStateStore();
-  if (!store) return true;
+  if (!store) return { ok: true };
   const ttl = Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600;
+  const mine = String(now - VENDOR_ALERT_WINDOW_MS + CLAIM_LEASE_MS);
   try {
-    if (await store.create(name, String(now), ttl)) return true;
+    if (await store.create(name, mine, ttl)) return { ok: true, mine };
     const held = await store.read(name);
+    if (held === mine) return { ok: true, mine }; // our own write, seen again after an SDK retry
     const at = held === null ? NaN : Number(held);
-    if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return false;
-    if (held === null) return await store.create(name, String(now), ttl);
-    return await store.swap(name, String(now), held, ttl); // stale row the table has not expired yet
+    if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return { ok: false };
+    const won = held === null ? await store.create(name, mine, ttl) : await store.swap(name, mine, held, ttl); // an unreadable or stale row: the table's own expiry is lazy
+    return won ? { ok: true, mine } : { ok: false };
   } catch (err) {
     console.warn('[vendorCredits] could not reach the shared page record:', err instanceof Error ? err.message : 'error');
-    return true;
+    return { ok: true };
   }
 }
 
-async function releasePage(name: string, now: number): Promise<void> {
+/** The page was delivered: the lease becomes a full-window page. */
+async function confirmPage(name: string, claim: Claim, now: number): Promise<void> {
   const store = getVendorStateStore();
-  if (!store) return;
-  try { await store.remove(name, String(now)); } catch { /* the claim then expires with the window */ }
+  if (!store || claim.mine === undefined) return;
+  try { await store.swap(name, String(now), claim.mine, Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600); } catch { /* the lease then runs out and the window is the process's own */ }
+}
+
+/** Nothing was delivered: give the claim back, unless another process has replaced it. */
+async function releasePage(name: string, claim: Claim): Promise<void> {
+  const store = getVendorStateStore();
+  if (!store || claim.mine === undefined) return;
+  try { await store.remove(name, claim.mine); } catch { /* the lease runs out in minutes */ }
 }
 
 /**
  * The on-call gets the tracked issue (sendOncallAlert) AND an email: sendOncallAlert on its own skips the email once an issue is filed, and emails
- * only when filing fails. Either one reaching someone counts as delivered; where nothing could be sent (not production, or both down) it is not.
+ * only when filing fails. Only an email counts as delivered; where none could be sent (not production, or the mail layer down) it is not.
  */
 const defaultPager: Pager = async ({ subject, message, context }) => {
   const { emailService } = await import('./emailService');
@@ -193,15 +215,23 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   if (failedAt !== undefined && now - failedAt < RETRY_AFTER_FAILED_MS) return;
   lastPaged.set(key, now); // reserved before any await, so a burst of failures pages once
   const name = `vendor-alert:page:${key}`;
-  if (!(await claimPage(name, now))) return; // another process paged inside the window
+  const claim = await claimPage(name, now);
+  if (!claim.ok) { // another process paged, or holds the lease: look again in ten minutes (its lease may end without a page), not for a whole window
+    if (lastPaged.get(key) === now) lastPaged.delete(key);
+    lastFailed.set(key, now);
+    return;
+  }
   const { subject, message } = copyFor(vendor, kind, status);
   let delivered = false;
   try { delivered = await (pager ?? defaultPager)({ subject, message, context: { Vendor: vendor, Kind: kind, 'HTTP status': status ?? 'unknown' } }); } catch { delivered = false; }
   if (!delivered) {
     if (lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: not a page
     lastFailed.set(key, now);
-    await releasePage(name, now);
-  } else lastFailed.delete(key);
+    await releasePage(name, claim);
+  } else {
+    lastFailed.delete(key);
+    await confirmPage(name, claim, Date.now());
+  }
 }
 
 /** A vendor answered in a way that means we cannot use it. Fire-and-forget; never throws. */
@@ -210,7 +240,7 @@ export function reportVendorFailure(vendor: string, kind: VendorFailureKind, sta
   const before = state.get(vendor);
   if (before && before.kind === kind) { before.lastSeen = now; before.count += 1; } else state.set(vendor, { kind, since: now, lastSeen: now, count: 1 });
   // The stable marker a log alarm can key off, said once per failure streak.
-  if (!before || before.kind !== kind) console.error(`[vendorCredits] ALERT ${vendor} ${kind === 'credits' ? 'out of credits' : kind === 'key_rejected' ? 'rejected our API key' : 'not set up on this server'} (HTTP ${status ?? '?'})`);
+  if (!before || before.kind !== kind) console.error(`[vendorCredits] ALERT ${vendor} ${kind === 'credits' ? 'out of credits' : kind === 'key_rejected' ? 'rejected our API key' : 'not working on this server'} (HTTP ${status ?? '?'})`);
   void page(vendor, kind, status).catch((err) => {
     console.warn(`[vendorCredits] could not page for ${vendor}:`, err instanceof Error ? err.message : 'error');
   });

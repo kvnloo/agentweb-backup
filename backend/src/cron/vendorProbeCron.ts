@@ -28,32 +28,49 @@ const isRefusal = (err: unknown): boolean => {
 
 /**
  * A vendor that fails some other way (down, DNS, our own store) is reported as not working once it has failed every probe for this long. The time of
- * the first failure is kept in the shared store: restarts are frequent (every deploy replaces the process and a probe counter in memory would start
- * again from zero each time). Without a store (tests) it is kept in memory.
+ * the first failure is kept in the shared store, as "first|last": restarts are frequent (every deploy replaces the process, so a counter in memory
+ * would start again from zero each time). A row whose last failure is older than a probe interval and a half is an old streak (the table's own expiry
+ * cannot be relied on), and a new one starts. Without a store (tests, other environments) it is kept in memory.
  */
 const ERROR_AGE_BEFORE_PAGE_MS = 18 * 60 * 60 * 1000;
+const STREAK_GAP_MS = 13 * 60 * 60 * 1000;
 const FIRST_ERROR_NAME = 'vendor-alert:probe-first-error:enrich.so';
+const FIRST_ERROR_TTL_SECONDS = 3 * 24 * 3600;
 let memFirstErrorAt: number | undefined;
-export function __resetVendorProbeForTests(): void { memFirstErrorAt = undefined; }
+let memLastErrorAt: number | undefined;
+export function __resetVendorProbeForTests(): void { memFirstErrorAt = undefined; memLastErrorAt = undefined; }
 
 async function firstErrorAt(now: number): Promise<number> {
   const store = getVendorStateStore();
   if (store) {
     try {
-      if (await store.create(FIRST_ERROR_NAME, String(now), 3 * 24 * 3600)) return now;
-      const held = Number(await store.read(FIRST_ERROR_NAME));
-      if (Number.isFinite(held) && held <= now) return held;
+      const fresh = `${now}|${now}`;
+      if (await store.create(FIRST_ERROR_NAME, fresh, FIRST_ERROR_TTL_SECONDS)) return now;
+      const raw = await store.read(FIRST_ERROR_NAME);
+      const m = raw === null ? null : /^(\d+)\|(\d+)$/.exec(raw);
+      if (m && now - Number(m[2]) <= STREAK_GAP_MS) {
+        const first = Math.min(Number(m[1]), now);
+        await store.swap(FIRST_ERROR_NAME, `${first}|${now}`, raw as string, FIRST_ERROR_TTL_SECONDS).catch(() => false);
+        return first;
+      }
+      // Old or unreadable: a new streak starts now (if another process got there first, its start is the one that stands).
+      if (raw === null ? await store.create(FIRST_ERROR_NAME, fresh, FIRST_ERROR_TTL_SECONDS) : await store.swap(FIRST_ERROR_NAME, fresh, raw, FIRST_ERROR_TTL_SECONDS)) return now;
+      const after = await store.read(FIRST_ERROR_NAME);
+      const m2 = after === null ? null : /^(\d+)\|(\d+)$/.exec(after);
+      return m2 ? Math.min(Number(m2[1]), now) : now;
     } catch { /* the shared store is down: fall back to this process's own record */ }
   }
-  memFirstErrorAt ??= now;
+  if (memFirstErrorAt === undefined || memLastErrorAt === undefined || now - memLastErrorAt > STREAK_GAP_MS) memFirstErrorAt = now;
+  memLastErrorAt = now;
   return memFirstErrorAt;
 }
 
 async function errorsOver(): Promise<void> {
   memFirstErrorAt = undefined;
+  memLastErrorAt = undefined;
   const store = getVendorStateStore();
   if (!store) return;
-  try { await store.remove(FIRST_ERROR_NAME); } catch { /* it expires */ }
+  try { await store.remove(FIRST_ERROR_NAME); } catch { /* the row is then treated as an old streak once it is more than 13 hours old */ }
 }
 
 export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<VendorProbeSummary> {

@@ -2,8 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import {
   classifyVendorFailure, installVendorCreditInterceptor, getVendorHealth, isVendorUnhealthy, reportVendorFailure, recordVendorSuccess,
-  __resetVendorCreditMonitorForTests, __setVendorPagerForTests, __setVendorStateStoreForTests, VENDOR_ALERT_WINDOW_MS, type VendorStateStore,
+  __resetVendorCreditMonitorForTests, __setVendorPagerForTests, __setVendorStateStoreForTests, getVendorStateStore, VENDOR_ALERT_WINDOW_MS, type VendorStateStore,
 } from '../vendorCreditMonitor';
+
+const mockSettings = {
+  setSettingIfAbsent: jest.fn(), getSettingConsistent: jest.fn(), setSettingIfValueMatches: jest.fn(), deleteSettingIfValueMatches: jest.fn(), deleteSetting: jest.fn(),
+};
+jest.mock('../settingsService', () => ({ settingsService: mockSettings }));
 
 const mockOncallEmail = jest.fn();
 const mockOncallAlert = jest.fn();
@@ -279,6 +284,9 @@ function fakeStore(): VendorStateStore & { rows: Map<string, string>; down: bool
 
 describe('one page across server processes (a deploy replaces every process)', () => {
   const key = 'vendor-alert:page:credits:enrich.so';
+  const LEASE = 15 * 60 * 1000;
+  /** A new server process: its memory is empty, the table is the same. */
+  const restart = (store: VendorStateStore) => { __resetVendorCreditMonitorForTests(); __setVendorStateStoreForTests(store); };
 
   it('a restart (empty memory) does not page again for a standing outage', async () => {
     const store = fakeStore();
@@ -287,24 +295,71 @@ describe('one page across server processes (a deploy replaces every process)', (
     await tick(); await tick();
     expect(pages).toHaveLength(1);
     expect(store.rows.has(key)).toBe(true);
-    __resetVendorCreditMonitorForTests(); __setVendorStateStoreForTests(store); // the process restarts: memory gone, the table is not
+    restart(store);
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(pages).toHaveLength(1);
   });
 
-  it('two processes failing at the same moment page once', async () => {
+  it('a delivered page holds the whole window; the claim before it was only a 15-minute lease', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    const t0 = Date.now();
+    let release: (v: boolean) => void = () => undefined;
+    __setVendorPagerForTests(() => new Promise<boolean>((r) => { release = r; })); // the send is still in flight
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(Number(store.rows.get(key))).toBe(t0 - VENDOR_ALERT_WINDOW_MS + LEASE); // a lease: it will read as a full page for 15 minutes only
+    release(true); await tick(); await tick();
+    expect(Number(store.rows.get(key))).toBeGreaterThanOrEqual(t0); // delivered: now a full page
+  });
+
+  it('a process that dies between claiming and sending leaves a claim that runs out in 15 minutes, not 12 hours', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    __setVendorPagerForTests(() => new Promise<boolean>(() => undefined)); // never answers: the process is gone
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    jest.setSystemTime(Date.now() + 1000); // a second later (the same millisecond would read as our own write)
+    restart(store); // the replacement process
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0); // the lease still holds
+    jest.setSystemTime(Date.now() + LEASE + 60 * 1000);
+    __setVendorPagerForTests(async (input) => { pages.push(input); return true; });
+    reportVendorFailure('enrich.so', 'credits', 402); // refused earlier, looks again after its ten-minute hold
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('a process that lost the claim looks again in ten minutes instead of staying silent for the window', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE)); // another process holds a lease (taken a second ago) and then fails to send
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0);
+    store.rows.delete(key); // the other process released it
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('two processes failing at the same moment page once: the loser of the conditional create does not page', async () => {
+    const store = fakeStore();
+    const realCreate = store.create.bind(store);
+    store.create = async (n, v, t) => { store.rows.set(n, String(Date.now())); return false; void realCreate; }; // the other process wins between our look and our write
     __setVendorStateStoreForTests(store);
     reportVendorFailure('apollo', 'credits', 402);
     await tick(); await tick();
-    __resetVendorCreditMonitorForTests(); __setVendorStateStoreForTests(store); // the other process, same moment
-    reportVendorFailure('apollo', 'credits', 402);
-    await tick(); await tick();
-    expect(pages.filter((p) => p.context.Vendor === 'apollo')).toHaveLength(1);
+    expect(pages).toHaveLength(0);
   });
 
-  it('takes over a row older than the window (the table expires rows lazily)', async () => {
+  it('takes over a row older than the window (the table expires rows lazily), and the stale row is replaced by this page', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const store = fakeStore();
     store.rows.set(key, String(Date.now() - VENDOR_ALERT_WINDOW_MS - 60 * 1000));
@@ -313,6 +368,16 @@ describe('one page across server processes (a deploy replaces every process)', (
     await tick(); await tick();
     expect(pages).toHaveLength(1);
     expect(Number(store.rows.get(key))).toBeGreaterThan(Date.now() - 1000);
+  });
+
+  it('our own write seen again after an SDK retry is not mistaken for another process', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.create = async (n, v) => { store.rows.set(n, v); return false; }; // the put landed, the first answer was lost, the retry said "already exists"
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
   });
 
   it('a page that reached nobody gives the shared claim back, so another process can try', async () => {
@@ -324,6 +389,18 @@ describe('one page across server processes (a deploy replaces every process)', (
     expect(store.rows.has(key)).toBe(false);
   });
 
+  it('a late release does not delete a row another process has since written', async () => {
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    let finish: (v: boolean) => void = () => undefined;
+    __setVendorPagerForTests(() => new Promise<boolean>((r) => { finish = r; }));
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    store.rows.set(key, 'someone-elses-value');
+    finish(false); await tick(); await tick();
+    expect(store.rows.get(key)).toBe('someone-elses-value');
+  });
+
   it('pages anyway when the shared record cannot be reached (one extra is better than none)', async () => {
     const store = fakeStore();
     store.down = true;
@@ -331,6 +408,45 @@ describe('one page across server processes (a deploy replaces every process)', (
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(pages).toHaveLength(1);
+  });
+});
+
+describe('which store is used where', () => {
+  const env = process.env.NODE_ENV;
+  afterEach(() => { (process.env as any).NODE_ENV = env; });
+
+  it.each([['production', true], ['development', true], ['staging', false], ['test', false], [undefined, false]])('NODE_ENV=%s -> shared store: %s', (value, expected) => {
+    if (value === undefined) delete (process.env as any).NODE_ENV; else (process.env as any).NODE_ENV = value;
+    expect(getVendorStateStore() !== undefined).toBe(expected);
+  });
+
+  it('the settings-table store passes the right arguments and maps a lost race to false', async () => {
+    (process.env as any).NODE_ENV = 'production';
+    const store = getVendorStateStore()!;
+    Object.values(mockSettings).forEach((f) => f.mockReset());
+    mockSettings.setSettingIfAbsent.mockResolvedValue(true);
+    expect(await store.create('n', 'v', 100)).toBe(true);
+    expect(mockSettings.setSettingIfAbsent).toHaveBeenCalledWith('n', 'v', expect.any(String), 'system', expect.any(Number));
+    expect(mockSettings.setSettingIfAbsent.mock.calls[0][4]).toBeGreaterThan(Math.floor(Date.now() / 1000) + 90);
+
+    mockSettings.getSettingConsistent.mockResolvedValue({ settingValue: 'held' });
+    expect(await store.read('n')).toBe('held');
+    mockSettings.getSettingConsistent.mockResolvedValue(null);
+    expect(await store.read('n')).toBeNull();
+
+    mockSettings.setSettingIfValueMatches.mockResolvedValue(undefined);
+    expect(await store.swap('n', 'next', 'expected', 100)).toBe(true);
+    expect(mockSettings.setSettingIfValueMatches).toHaveBeenCalledWith('n', 'next', 'expected', expect.any(String), 'system', expect.any(Number));
+    mockSettings.setSettingIfValueMatches.mockRejectedValue(Object.assign(new Error('x'), { code: 'ConditionalCheckFailedException' }));
+    expect(await store.swap('n', 'next', 'expected', 100)).toBe(false);
+    mockSettings.setSettingIfValueMatches.mockRejectedValue(new Error('network'));
+    await expect(store.swap('n', 'next', 'expected', 100)).rejects.toThrow('network');
+
+    mockSettings.deleteSettingIfValueMatches.mockResolvedValue(undefined);
+    await store.remove('n', 'mine');
+    expect(mockSettings.deleteSettingIfValueMatches).toHaveBeenCalledWith('n', 'mine');
+    await store.remove('n');
+    expect(mockSettings.deleteSetting).toHaveBeenCalledWith('n');
   });
 });
 
