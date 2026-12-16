@@ -3719,7 +3719,7 @@ emmaToolRegistry.register({
         },
         include_all_fields: {
           type: 'boolean',
-          description: 'If true, each lead also includes notes, linkedin, customFields, enrichmentMetadata, createdAt and updatedAt. Use for exports (e.g. CSV) instead of calling get_lead_details per lead.'
+          description: 'If true, each lead also includes notes, linkedin, customFields, enrichmentMetadata, createdAt and updatedAt. Use for exports (e.g. CSV) instead of calling get_lead_details per lead. An email address in enrichmentMetadata is NOT verified just because it is listed or marked grounded: call it verified only when the lead has an email validation result of deliverable that is not marked catch-all.'
         }
       },
       required: ['list_id']
