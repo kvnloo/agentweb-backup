@@ -17,7 +17,7 @@ export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
  * ambiguous: a field followed by a long run of blanks took quadratic time, and a lead's own reply can be made to look like a delivery report).
  */
 /** Where a bounce quotes the mail it is about: its words, and the addresses in its headers, are ours, not the server's. */
-const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:|^[ \t]*(?:received|return-path|message-id|mime-version):/im;
+const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^original message headers:|^[ \t]*(?:received|return-path|mime-version):/im;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
@@ -49,6 +49,24 @@ function mentions(text: string, address: string): boolean {
   return false;
 }
 
+/**
+ * Is one of the addresses in a To/Cc value the sending mailbox, one of its plus-tagged or Gmail-dotted spellings, or another address at the same domain (an alias,
+ * a send-as address)? A message to nobody of ours (a promotion that BCC'd it) is not.
+ */
+function addressedToMailbox(recipients: string, own: string): boolean {
+  const norm = (a: string) => {
+    const [local, domain = ''] = a.toLowerCase().split('@');
+    const gmail = domain === 'gmail.com' || domain === 'googlemail.com';
+    const base = local.split('+')[0];
+    return { local: gmail ? base.replace(/\./g, '') : base, domain: domain === 'googlemail.com' ? 'gmail.com' : domain };
+  };
+  const mine = norm(own);
+  return (recipients.toLowerCase().match(/[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? []).some((a) => {
+    const r = norm(a);
+    return r.domain === mine.domain;
+  });
+}
+
 const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
 
 // ── Bounce classification ──────────────────────────────────────────────────
@@ -72,7 +90,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // that is not in the tenant (Microsoft's documented directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27
   // bounces from Keensight's first send were that answer under Gmail's "Message blocked" heading. Treated as a dead address (blocks of the sender are normally
   // 5.7.x policy codes); the other reading, a recipient server refusing us, is not provable from the notice alone.
-  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient address rejected:?\s*access denied/i.test(text) ? 'hard' : 'soft';
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address\s+rejected:?\s*access\s+denied/i.test(text) ? 'hard' : 'soft';
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
@@ -164,7 +182,7 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     // this email. A fresh message with neither ("please stop emailing me") still counts.
     if (searchOnly.has(m.id) && !citesOurs && (headerOf(m, 'in-reply-to') || headerOf(m, 'references') || headerOf(m, 'list-id') || headerOf(m, 'list-unsubscribe'))) continue;
     // ...and it must be addressed to the sending mailbox (a promotion that BCC'd it is not a message to us).
-    if (searchOnly.has(m.id) && !citesOurs && own && !`${headerOf(m, 'to')} ${headerOf(m, 'cc')}`.toLowerCase().includes(own)) continue;
+    if (searchOnly.has(m.id) && !citesOurs && own && !addressedToMailbox(`${headerOf(m, 'to')} ${headerOf(m, 'cc')}`, own)) continue;
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
@@ -172,7 +190,11 @@ export function evaluateSentThread(messages: ThreadMessage[], sentTo: string, ow
     // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
     // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
-    const headers = fromLeadOrAnswer ? Object.fromEntries(Object.entries(m.headers).filter(([k]) => k !== 'x-auto-response-suppress' && k !== 'precedence')) : m.headers;
+    // Only a Precedence of `list` and an X-Auto-Response-Suppress that is not `All` are set on ordinary human mail; Precedence: bulk / junk / auto_reply and `All` are an auto-responder's.
+    const headerText = (v: unknown) => [v ?? ''].flat().join(' ').trim();
+    const headers = fromLeadOrAnswer
+      ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
+      : m.headers;
     const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: '' } : {}) };
     const { kind } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
@@ -243,6 +265,7 @@ export async function checkNativeMailbox(
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
   let problem: string | null = null;
+  let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
 
   try {
     for (const [sendIndex, send] of mailboxSends(enrollment).entries()) {
@@ -277,14 +300,16 @@ export async function checkNativeMailbox(
         }
       } catch (error) {
         problem = error instanceof Error ? error.message : 'unknown error'; // a later thread may still hold a definite answer
+        if (ACCOUNT_LEVEL_PROBLEM.test(problem)) accountProblem = true;
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
   } catch (error) {
     problem = error instanceof Error ? error.message : 'unknown error';
+    if (ACCOUNT_LEVEL_PROBLEM.test(problem)) accountProblem = true;
   }
 
   if (hardBounce) return 'bounced';
-  if (problem) throw new NativeMailCheckDeferredError(problem, ACCOUNT_LEVEL_PROBLEM.test(problem));
+  if (problem) throw new NativeMailCheckDeferredError(problem, accountProblem);
   return null;
 }
