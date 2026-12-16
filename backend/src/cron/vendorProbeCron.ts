@@ -9,7 +9,7 @@
  */
 
 import { getEnrichSoService } from '../services/enrichSoService';
-import { recordVendorSuccess, reportVendorFailure } from '../services/vendorCreditMonitor';
+import { classifyAxiosFailure, getVendorStateStore, recordVendorSuccess, reportVendorFailure } from '../services/vendorCreditMonitor';
 
 export type ProbeResult = 'ok' | 'refused' | 'error' | 'skipped';
 
@@ -20,15 +20,41 @@ export interface VendorProbeDeps {
   now?: () => number;
 }
 
+/** The vendor answered and said something about our account (no credits, key rejected): the answer watcher has reported it, so it is not "not working". */
 const isRefusal = (err: unknown): boolean => {
-  const e = err as { response?: { status?: number }; message?: string } | undefined;
-  return e?.response?.status === 402 || /status code 402|payment required|insufficient|out of credits/i.test(String(e?.message ?? ''));
+  const e = err as { message?: string } | undefined;
+  return classifyAxiosFailure(err, { dedicated: true }) !== null || /status code 402|payment required|insufficient|out of credits/i.test(String(e?.message ?? ''));
 };
 
-/** Consecutive probes that failed some other way (the vendor down, DNS, our own store): after this many (about a day) the on-call is told. */
-const ERRORS_BEFORE_PAGE = 4;
-let consecutiveErrors = 0;
-export function __resetVendorProbeForTests(): void { consecutiveErrors = 0; }
+/**
+ * A vendor that fails some other way (down, DNS, our own store) is reported as not working once it has failed every probe for this long. The time of
+ * the first failure is kept in the shared store: restarts are frequent (every deploy replaces the process and a probe counter in memory would start
+ * again from zero each time). Without a store (tests) it is kept in memory.
+ */
+const ERROR_AGE_BEFORE_PAGE_MS = 18 * 60 * 60 * 1000;
+const FIRST_ERROR_NAME = 'vendor-alert:probe-first-error:enrich.so';
+let memFirstErrorAt: number | undefined;
+export function __resetVendorProbeForTests(): void { memFirstErrorAt = undefined; }
+
+async function firstErrorAt(now: number): Promise<number> {
+  const store = getVendorStateStore();
+  if (store) {
+    try {
+      if (await store.create(FIRST_ERROR_NAME, String(now), 3 * 24 * 3600)) return now;
+      const held = Number(await store.read(FIRST_ERROR_NAME));
+      if (Number.isFinite(held) && held <= now) return held;
+    } catch { /* the shared store is down: fall back to this process's own record */ }
+  }
+  memFirstErrorAt ??= now;
+  return memFirstErrorAt;
+}
+
+async function errorsOver(): Promise<void> {
+  memFirstErrorAt = undefined;
+  const store = getVendorStateStore();
+  if (!store) return;
+  try { await store.remove(FIRST_ERROR_NAME); } catch { /* it expires */ }
+}
 
 export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<VendorProbeSummary> {
   const now = deps.now ?? Date.now;
@@ -45,12 +71,12 @@ export async function runVendorProbe(deps: VendorProbeDeps = {}): Promise<Vendor
   try {
     await validate(`credit-probe-${now()}@agentweb.pro`);
     recordVendorSuccess('enrich.so');
-    consecutiveErrors = 0;
+    await errorsOver();
     return { enrichSo: 'ok' };
   } catch (err) {
-    if (isRefusal(err)) { consecutiveErrors = 0; return { enrichSo: 'refused' }; }
+    if (isRefusal(err)) { await errorsOver(); return { enrichSo: 'refused' }; }
     console.warn('[vendorProbeCron] enrich.so probe failed:', err instanceof Error ? err.message : 'error');
-    if (++consecutiveErrors >= ERRORS_BEFORE_PAGE) reportVendorFailure('enrich.so', 'unavailable');
+    if (now() - (await firstErrorAt(now())) >= ERROR_AGE_BEFORE_PAGE_MS) reportVendorFailure('enrich.so', 'unavailable');
     return { enrichSo: 'error' };
   }
 }

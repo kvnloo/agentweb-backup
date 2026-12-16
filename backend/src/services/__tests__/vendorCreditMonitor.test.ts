@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   classifyVendorFailure, installVendorCreditInterceptor, getVendorHealth, isVendorUnhealthy, reportVendorFailure, recordVendorSuccess,
-  __resetVendorCreditMonitorForTests, __setVendorPagerForTests, VENDOR_ALERT_WINDOW_MS,
+  __resetVendorCreditMonitorForTests, __setVendorPagerForTests, __setVendorStateStoreForTests, VENDOR_ALERT_WINDOW_MS, type VendorStateStore,
 } from '../vendorCreditMonitor';
 
 const mockOncallEmail = jest.fn();
@@ -57,6 +57,10 @@ describe('classifyVendorFailure', () => {
     [429, '{"error":"quota exceeded","retry_after":30}', undefined, null], // underscores: still a speed limit
     [429, '{"code":"rate_limit_exceeded","message":"You have exceeded your plan"}', undefined, null],
     [429, 'quota exceeded: 100 requests/min', undefined, null],
+    [429, '{"error":"quota_exceeded","limit":"requests_per_minute"}', undefined, null],
+    [429, 'quota exceeded: 100 requests/minutes', undefined, null],
+    [403, '{"error":"invalid_api_key"}', undefined, 'key_rejected'],
+    [403, 'Invalid API-key', undefined, 'key_rejected'],
     [403, '{"error":"Invalid API key"}', undefined, 'key_rejected'],
     [403, 'incorrect api key provided', undefined, 'key_rejected'],
     [403, 'Forbidden: unauthorized for this plan', undefined, null], // a plan restriction, not a dead key
@@ -128,21 +132,17 @@ describe('the answer watcher', () => {
     expect(pages).toHaveLength(1);
   });
 
-  it('a vendor that answered after the page and refuses again over an hour later pages again; with no answer in between it does not', async () => {
+  it('one page per 12 h window however often the vendor flips between answering and refusing', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const c = fakeClient();
     installVendorCreditInterceptor(c.client, 'enrich.so');
     await c.fail(refused()); await tick();
-    jest.setSystemTime(Date.now() + 30 * 60 * 1000);
-    c.answer({ status: 200, config: {} });
-    await c.fail(refused()); await tick(); // answered, but the page is only 30 minutes old
-    expect(pages).toHaveLength(1);
-    jest.setSystemTime(Date.now() + 40 * 60 * 1000);
-    await c.fail(refused()); await tick(); // 70 minutes old and it answered since: paged again
-    expect(pages).toHaveLength(2);
-    jest.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
-    await c.fail(refused()); await tick(); // two hours on, but nothing answered since the last page: still the same incident
-    expect(pages).toHaveLength(2);
+    for (let i = 0; i < 24 * 12; i++) { // a cheap call answers and a dear one is refused, every five minutes for a day
+      jest.setSystemTime(Date.now() + 5 * 60 * 1000);
+      c.answer({ status: 200, config: {} });
+      await c.fail(refused()); await tick();
+    }
+    expect(pages).toHaveLength(3); // at the start, at 12 h and at 24 h: not one an hour, not one per answer
   });
 
   it('does not page for a plain rate limit or a server error', async () => {
@@ -194,12 +194,12 @@ describe('the answer watcher', () => {
 describe('who is paged, and how', () => {
   beforeEach(() => { __setVendorPagerForTests(undefined); });
 
-  it('a filed issue AND an email go out, and that counts as delivered', async () => {
+  it('the on-call is emailed and the issue is filed; that counts as delivered and the window holds', async () => {
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(mockOncallAlert).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.any(String), expect.objectContaining({ Vendor: 'enrich.so' }));
     expect(mockOncallEmail).toHaveBeenCalledWith('Vendor out of credits: enrich.so', expect.stringContaining('out of credits'));
-    reportVendorFailure('enrich.so', 'credits', 402); // delivered: the window holds
+    reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(mockOncallEmail).toHaveBeenCalledTimes(1);
   });
@@ -214,13 +214,21 @@ describe('who is paged, and how', () => {
     expect(mockOncallAlert).toHaveBeenCalledTimes(1);
   });
 
-  it('only the email went out: that counts as delivered', async () => {
-    mockOncallAlert.mockResolvedValue('suppressed');
+  it('a filed issue alone is NOT delivered (it may have joined an open issue with no new comment): the email decides', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    mockOncallAlert.mockResolvedValue('filed');
+    mockOncallEmail.mockResolvedValue(false);
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
-    reportVendorFailure('enrich.so', 'credits', 402);
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    mockOncallEmail.mockResolvedValue(true);
+    reportVendorFailure('enrich.so', 'credits', 402); // retried: the email goes this time
     await tick(); await tick();
-    expect(mockOncallEmail).toHaveBeenCalledTimes(1);
+    expect(mockOncallEmail).toHaveBeenCalledTimes(2);
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    reportVendorFailure('enrich.so', 'credits', 402); // delivered: now the window holds
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(2);
   });
 
   it('when nothing could be sent (sendOncallAlert RESOLVES with failed, as the real one does), it is not a page and is tried again later', async () => {
@@ -236,6 +244,14 @@ describe('who is paged, and how', () => {
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
     expect(mockOncallEmail).toHaveBeenCalledTimes(2);
+    mockOncallEmail.mockResolvedValue(true);
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    reportVendorFailure('enrich.so', 'credits', 402); // the email goes: delivered
+    await tick(); await tick();
+    jest.setSystemTime(Date.now() + 11 * 60 * 1000);
+    reportVendorFailure('enrich.so', 'credits', 402); // and the window now holds
+    await tick(); await tick();
+    expect(mockOncallEmail).toHaveBeenCalledTimes(3);
   });
 
   it('a throwing mail layer is the same as nothing sent', async () => {
@@ -245,6 +261,76 @@ describe('who is paged, and how', () => {
     await tick(); await tick();
     expect(mockOncallEmail).toHaveBeenCalledTimes(1);
     expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'credits' })]); // the incident stays recorded
+  });
+});
+
+/** An in-memory stand-in for the shared table, with the same create-only-if-absent and compare-and-swap rules. */
+function fakeStore(): VendorStateStore & { rows: Map<string, string>; down: boolean } {
+  const rows = new Map<string, string>();
+  const self: any = {
+    rows, down: false,
+    async create(n: string, v: string) { if (self.down) throw new Error('store down'); if (rows.has(n)) return false; rows.set(n, v); return true; },
+    async read(n: string) { if (self.down) throw new Error('store down'); return rows.get(n) ?? null; },
+    async swap(n: string, next: string, expected: string) { if (self.down) throw new Error('store down'); if (rows.get(n) !== expected) return false; rows.set(n, next); return true; },
+    async remove(n: string, expected?: string) { if (expected === undefined || rows.get(n) === expected) rows.delete(n); },
+  };
+  return self;
+}
+
+describe('one page across server processes (a deploy replaces every process)', () => {
+  const key = 'vendor-alert:page:credits:enrich.so';
+
+  it('a restart (empty memory) does not page again for a standing outage', async () => {
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+    expect(store.rows.has(key)).toBe(true);
+    __resetVendorCreditMonitorForTests(); __setVendorStateStoreForTests(store); // the process restarts: memory gone, the table is not
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+  });
+
+  it('two processes failing at the same moment page once', async () => {
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('apollo', 'credits', 402);
+    await tick(); await tick();
+    __resetVendorCreditMonitorForTests(); __setVendorStateStoreForTests(store); // the other process, same moment
+    reportVendorFailure('apollo', 'credits', 402);
+    await tick(); await tick();
+    expect(pages.filter((p) => p.context.Vendor === 'apollo')).toHaveLength(1);
+  });
+
+  it('takes over a row older than the window (the table expires rows lazily)', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - VENDOR_ALERT_WINDOW_MS - 60 * 1000));
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+    expect(Number(store.rows.get(key))).toBeGreaterThan(Date.now() - 1000);
+  });
+
+  it('a page that reached nobody gives the shared claim back, so another process can try', async () => {
+    const store = fakeStore();
+    __setVendorStateStoreForTests(store);
+    delivered = false;
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(store.rows.has(key)).toBe(false);
+  });
+
+  it('pages anyway when the shared record cannot be reached (one extra is better than none)', async () => {
+    const store = fakeStore();
+    store.down = true;
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
   });
 });
 

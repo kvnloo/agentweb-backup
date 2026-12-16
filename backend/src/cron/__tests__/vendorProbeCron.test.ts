@@ -1,5 +1,5 @@
 import { runVendorProbe, __resetVendorProbeForTests } from '../vendorProbeCron';
-import { getVendorHealth, reportVendorFailure, __resetVendorCreditMonitorForTests, __setVendorPagerForTests } from '../../services/vendorCreditMonitor';
+import { getVendorHealth, reportVendorFailure, __resetVendorCreditMonitorForTests, __setVendorPagerForTests, __setVendorStateStoreForTests, type VendorStateStore } from '../../services/vendorCreditMonitor';
 
 beforeEach(() => {
   __resetVendorCreditMonitorForTests();
@@ -33,15 +33,50 @@ describe('vendor probe', () => {
     expect(getVendorHealth()).toEqual([]);
   });
 
-  it('an error four probes running (about a day) is reported as the vendor not working; an answer or a refusal starts the count again', async () => {
-    const boom = async () => { throw new Error('getaddrinfo ENOTFOUND'); };
-    for (let i = 0; i < 3; i++) await runVendorProbe({ validate: boom });
+  const HOUR = 3600 * 1000;
+  const boom = async () => { throw new Error('getaddrinfo ENOTFOUND'); };
+  const at = (t: number) => ({ validate: boom, now: () => t });
+  const T0 = Date.UTC(2026, 11, 16, 9, 0, 0);
+
+  it('reports the vendor as not working once it has failed every probe for 18 hours, not before', async () => {
+    for (const h of [0, 6, 12, 17]) await runVendorProbe(at(T0 + h * HOUR));
     expect(getVendorHealth()).toEqual([]);
-    await runVendorProbe({ validate: async () => ({}) }); // it answered: count restarts
-    for (let i = 0; i < 3; i++) await runVendorProbe({ validate: boom });
-    expect(getVendorHealth()).toEqual([]);
-    await runVendorProbe({ validate: boom });
+    await runVendorProbe(at(T0 + 18 * HOUR));
     expect(getVendorHealth()).toEqual([expect.objectContaining({ vendor: 'enrich.so', kind: 'unavailable' })]);
+  });
+
+  it('an answer starts the clock again', async () => {
+    await runVendorProbe(at(T0));
+    await runVendorProbe({ validate: async () => ({}), now: () => T0 + 6 * HOUR });
+    await runVendorProbe(at(T0 + 12 * HOUR));
+    await runVendorProbe(at(T0 + 24 * HOUR)); // 12 h since the first failure of THIS streak
+    expect(getVendorHealth()).toEqual([]);
+  });
+
+  it('a refusal (the vendor answered: no credits, key rejected) starts the clock again and is never "not working"', async () => {
+    await runVendorProbe(at(T0));
+    const refusal = Object.assign(new Error('Request failed'), { response: { status: 401, data: { error: 'bad key' } } });
+    expect(await runVendorProbe({ validate: async () => { throw refusal; }, now: () => T0 + 6 * HOUR })).toEqual({ enrichSo: 'refused' });
+    await runVendorProbe(at(T0 + 12 * HOUR));
+    await runVendorProbe(at(T0 + 24 * HOUR));
+    expect(getVendorHealth()).toEqual([]);
+  });
+
+  it('the first failure time survives a restart (a deploy replaces the process): it is kept in the shared store', async () => {
+    const rows = new Map<string, string>();
+    const store: VendorStateStore = {
+      async create(n, v) { if (rows.has(n)) return false; rows.set(n, v); return true; },
+      async read(n) { return rows.get(n) ?? null; },
+      async swap(n, next, expected) { if (rows.get(n) !== expected) return false; rows.set(n, next); return true; },
+      async remove(n, expected) { if (expected === undefined || rows.get(n) === expected) rows.delete(n); },
+    };
+    __setVendorStateStoreForTests(store);
+    await runVendorProbe(at(T0));
+    __resetVendorProbeForTests(); // the process restarts: its memory is gone, the table is not
+    await runVendorProbe(at(T0 + 19 * HOUR));
+    expect(getVendorHealth()).toEqual([expect.objectContaining({ kind: 'unavailable' })]);
+    await runVendorProbe({ validate: async () => ({}), now: () => T0 + 20 * HOUR });
+    expect(rows.has('vendor-alert:probe-first-error:enrich.so')).toBe(false); // an answer clears it
   });
 
   it('skips where the service is not set up on this server', async () => {

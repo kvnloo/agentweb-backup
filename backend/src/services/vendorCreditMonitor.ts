@@ -13,7 +13,7 @@ import type { AxiosInstance } from 'axios';
 
 export type VendorFailureKind = 'credits' | 'key_rejected' | 'unavailable';
 
-/** One page per vendor and kind per window (per server process): enough to stay visible, not enough to flood. */
+/** One page per vendor and kind per window, across server processes: enough to stay visible, not enough to flood. */
 export const VENDOR_ALERT_WINDOW_MS = 12 * 60 * 60 * 1000;
 
 const CREDIT_TEXT = new RegExp([
@@ -30,10 +30,10 @@ const CREDIT_TEXT = new RegExp([
 ].join('|'), 'i');
 
 /** A 429 that says it is about speed ("per minute", "retry after") is a rate limit and clears by itself, whatever else it says. */
-const RATE_TEXT = /per (second|minute|hour)|\/\s?(s|sec|min|minute|hour)\b|rate[ _-]?limit|retry[ _-]?after|too many requests|slow down/i;
-const KEY_TEXT = /invalid (api )?key|incorrect api key|api key (is )?(invalid|revoked|expired)|unauthori[sz]ed|authentication (failed|required)|invalid authentication/i;
+const RATE_TEXT = /per[ _-]?(second|minute|hour)s?|\/\s?(s|secs?|mins?|minutes?|hours?)\b|rate[ _-]?limit|retry[ _-]?after|too many requests|slow down/i;
+const KEY_TEXT = /invalid[ _-](api[ _-]?)?key|incorrect[ _-]api[ _-]?key|api[ _-]?key (is )?(invalid|revoked|expired)|unauthori[sz]ed|authentication (failed|required)|invalid authentication/i;
 /** What a 403 says when it is our key that was refused (a plain 'unauthorized' on a 403 is a plan restriction, not a dead key). */
-const KEY_403_TEXT = /invalid (api )?key|incorrect api key|api key (is )?(invalid|revoked|expired)/i;
+const KEY_403_TEXT = /invalid[ _-](api[ _-]?)?key|incorrect[ _-]api[ _-]?key|api[ _-]?key (is )?(invalid|revoked|expired)/i;
 
 /**
  * What a failed answer says about our account with the vendor. 402 is "payment required" whatever the body says. A 400, 403, 422 or 429 only counts
@@ -67,8 +67,8 @@ export function isVendorUnhealthy(vendor: string): boolean {
 export function __resetVendorCreditMonitorForTests(): void {
   state.clear();
   lastPaged.clear();
-  answeredSincePage.clear();
   lastFailed.clear();
+  claimStore = undefined;
 }
 
 /** Delivers one page; true when it was handed to a sender. */
@@ -79,12 +79,86 @@ export function __setVendorPagerForTests(fn: Pager | undefined): void { pager = 
 
 /** When each vendor and kind was last paged, per server process. Released when a delivery fails. */
 const lastPaged = new Map<string, number>();
-/** Vendors that answered a call since their last page. Together with an hour since that page, this allows an early second page (see page()). */
-const answeredSincePage = new Set<string>();
 /** A failed delivery is not tried again for this long, so an outage of our own mail does not hit the services on every failing call. */
 const RETRY_AFTER_FAILED_MS = 10 * 60 * 1000;
-const EARLY_REPAGE_MS = 60 * 60 * 1000;
 const lastFailed = new Map<string, number>();
+
+/**
+ * What the processes share. A deploy replaces every server process, and the probe asks 2 minutes after each start, so a window kept only in memory
+ * would page again on every deploy of a standing outage. The default is the AW-Settings table (no new table): a row per vendor and kind holding the
+ * time of the page, created only if absent so two processes cannot both page, and taken over once it is older than the window (the table's expiry is lazy).
+ */
+export interface VendorStateStore {
+  /** Creates the row only if there is none. True when this call created it. */
+  create(name: string, value: string, ttlSeconds: number): Promise<boolean>;
+  read(name: string): Promise<string | null>;
+  /** Replaces the row only if it still holds `expected`. True when it did. */
+  swap(name: string, next: string, expected: string, ttlSeconds: number): Promise<boolean>;
+  /** Removes the row when it still holds `expected` (or whatever it holds when `expected` is left out). */
+  remove(name: string, expected?: string): Promise<void>;
+}
+
+const settingsStore: VendorStateStore = {
+  async create(name, value, ttlSeconds) {
+    const { settingsService } = await import('./settingsService');
+    return settingsService.setSettingIfAbsent(name, value, 'Vendor alert state (ENG-3401)', 'system', Math.floor(Date.now() / 1000) + ttlSeconds);
+  },
+  async read(name) {
+    const { settingsService } = await import('./settingsService');
+    return (await settingsService.getSettingConsistent(name))?.settingValue ?? null;
+  },
+  async swap(name, next, expected, ttlSeconds) {
+    const { settingsService } = await import('./settingsService');
+    try {
+      await settingsService.setSettingIfValueMatches(name, next, expected, 'Vendor alert state (ENG-3401)', 'system', Math.floor(Date.now() / 1000) + ttlSeconds);
+      return true;
+    } catch (err: any) {
+      if (err?.code === 'ConditionalCheckFailedException') return false;
+      throw err;
+    }
+  },
+  async remove(name, expected) {
+    const { settingsService } = await import('./settingsService');
+    if (expected !== undefined) await settingsService.deleteSettingIfValueMatches(name, expected).catch(() => undefined);
+    else await settingsService.deleteSetting(name);
+  },
+};
+
+let claimStore: VendorStateStore | undefined;
+/** Tests only. */
+export function __setVendorStateStoreForTests(store: VendorStateStore | undefined): void { claimStore = store; }
+/** The shared store, or none under jest (nothing there to talk to) unless a test supplied one. */
+export function getVendorStateStore(): VendorStateStore | undefined {
+  if (claimStore) return claimStore;
+  return process.env.NODE_ENV === 'test' ? undefined : settingsStore;
+}
+
+/**
+ * May this process page? True when no process has paged for `name` inside the window (this call then holds the claim), false when one has.
+ * When the shared store cannot be reached the answer is true: one extra page is better than none.
+ */
+async function claimPage(name: string, now: number): Promise<boolean> {
+  const store = getVendorStateStore();
+  if (!store) return true;
+  const ttl = Math.ceil(VENDOR_ALERT_WINDOW_MS / 1000) + 3600;
+  try {
+    if (await store.create(name, String(now), ttl)) return true;
+    const held = await store.read(name);
+    const at = held === null ? NaN : Number(held);
+    if (Number.isFinite(at) && now - at < VENDOR_ALERT_WINDOW_MS) return false;
+    if (held === null) return await store.create(name, String(now), ttl);
+    return await store.swap(name, String(now), held, ttl); // stale row the table has not expired yet
+  } catch (err) {
+    console.warn('[vendorCredits] could not reach the shared page record:', err instanceof Error ? err.message : 'error');
+    return true;
+  }
+}
+
+async function releasePage(name: string, now: number): Promise<void> {
+  const store = getVendorStateStore();
+  if (!store) return;
+  try { await store.remove(name, String(now)); } catch { /* the claim then expires with the window */ }
+}
 
 /**
  * The on-call gets the tracked issue (sendOncallAlert) AND an email: sendOncallAlert on its own skips the email once an issue is filed, and emails
@@ -94,8 +168,8 @@ const defaultPager: Pager = async ({ subject, message, context }) => {
   const { emailService } = await import('./emailService');
   const tracked = await emailService.sendOncallAlert(subject, message, context as Record<string, any>).catch(() => 'failed' as const);
   if (tracked === 'emailed') return true; // the issue could not be filed, so the alert itself emailed the on-call: nothing more to send
-  const emailed = await emailService.sendOncallEmailOnly(subject, message).catch(() => false); // after a filed issue the on-call also gets an email
-  return tracked === 'filed' || emailed;
+  // Only an email counts as delivered: filing can succeed without anyone being told (it joins an open issue by title and may add no comment).
+  return emailService.sendOncallEmailOnly(subject, message).catch(() => false);
 };
 
 const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undefined): { subject: string; message: string } => {
@@ -112,22 +186,21 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   const key = `${kind}:${vendor}`;
   const now = Date.now();
   const last = lastPaged.get(key);
-  if (last !== undefined) {
-    const age = now - last;
-    // Inside the window: no page, unless the vendor has answered a call since AND the last page is over an hour old (it recovered, then ran out again).
-    // Any single success is not enough: a vendor with a few credits left refuses its dear calls and accepts its cheap ones, and that must not email every time.
-    if (age < VENDOR_ALERT_WINDOW_MS && !(answeredSincePage.has(vendor) && age >= EARLY_REPAGE_MS)) return;
-  }
+  // One page per vendor and kind per window. A vendor that answers some calls and refuses others (a few credits left, dear calls refused) does not
+  // reopen it: that is one incident, and a flood of emails for it would teach the on-call to ignore them.
+  if (last !== undefined && now - last < VENDOR_ALERT_WINDOW_MS) return;
   const failedAt = lastFailed.get(key);
   if (failedAt !== undefined && now - failedAt < RETRY_AFTER_FAILED_MS) return;
-  lastPaged.set(key, now); // reserved before the send, so a burst of failures pages once
-  answeredSincePage.delete(vendor);
+  lastPaged.set(key, now); // reserved before any await, so a burst of failures pages once
+  const name = `vendor-alert:page:${key}`;
+  if (!(await claimPage(name, now))) return; // another process paged inside the window
   const { subject, message } = copyFor(vendor, kind, status);
   let delivered = false;
   try { delivered = await (pager ?? defaultPager)({ subject, message, context: { Vendor: vendor, Kind: kind, 'HTTP status': status ?? 'unknown' } }); } catch { delivered = false; }
   if (!delivered) {
     if (lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: not a page
     lastFailed.set(key, now);
+    await releasePage(name, now);
   } else lastFailed.delete(key);
 }
 
@@ -145,12 +218,19 @@ export function reportVendorFailure(vendor: string, kind: VendorFailureKind, sta
 
 /** A vendor answered a real call: if it was marked unhealthy, it has recovered. */
 export function recordVendorSuccess(vendor: string): void {
-  answeredSincePage.add(vendor);
   if (!state.delete(vendor)) return;
   console.warn(`[vendorCredits] ${vendor} is answering again`);
 }
 
 const installed = new WeakSet<object>();
+
+/** What an axios error says about our account with a vendor that is called only with our own key (null when it says nothing about it). */
+export function classifyAxiosFailure(err: unknown, opts: { dedicated?: boolean } = {}): VendorFailureKind | null {
+  try {
+    const e = err as { response?: { status?: number; data?: unknown }; message?: string } | undefined;
+    return e ? classifyVendorFailure(e.response?.status, textOf(e), opts) : null;
+  } catch { return null; }
+}
 
 /** The first 600 characters of an answer's body as text, without serialising a big or binary body. */
 const textOf = (err: { response?: { data?: unknown }; message?: string }): string => {
@@ -178,7 +258,7 @@ export function installVendorCreditInterceptor(client: Pick<AxiosInstance, 'inte
     (error) => {
       try {
         const status: number | undefined = error?.response?.status;
-        const kind = classifyVendorFailure(status, textOf(error), { dedicated: true });
+        const kind = classifyAxiosFailure(error, { dedicated: true });
         if (kind) reportVendorFailure(vendor, kind, status);
       } catch { /* never in the way of a call */ }
       return Promise.reject(error);
