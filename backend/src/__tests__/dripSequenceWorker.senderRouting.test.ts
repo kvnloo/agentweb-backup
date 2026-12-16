@@ -158,6 +158,21 @@ describe('dripSequenceWorker sender routing — FAIL cases', () => {
 });
 
 describe('dripSequenceWorker sender routing — SUCCESS cases', () => {
+  it('ENG-3401: gives an Outlook send a correlation id and records the same one', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+    senderConfigWith([{ id: 's1', email: 'me@corp.com', fromName: 'M', senderType: 'outlook', connectedAccountId: 'me@corp.com' }], 's1');
+    mockSendAsSender.mockResolvedValue({ provider: 'outlook', messageId: 'outlook-x', threadId: '' });
+    mockDripSequenceDb.getSequence.mockResolvedValue({ ...sequenceWithStep, steps: [sequenceWithStep.steps[0], sequenceWithStep.steps[0]] } as any);
+
+    await processDueEnrollments();
+
+    const { correlationId } = mockSendAsSender.mock.calls[0][2];
+    expect(correlationId).toEqual(expect.any(String));
+    expect(mockDripSequenceDb.advanceEnrollment).toHaveBeenCalledWith('enroll-1', 1, expect.any(String), 'email', true, {
+      provider: 'outlook', accountId: 'me@corp.com', messageId: 'outlook-x', correlationId, to: 'lead@acme.io',
+    });
+  });
+
   it('routes a resend-configured sender through sendAsSender identically to before', async () => {
     mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
     senderConfigWith([{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], 's1');

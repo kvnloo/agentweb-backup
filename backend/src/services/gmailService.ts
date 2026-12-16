@@ -8,7 +8,11 @@ import type {
   EmailSummary,
   EmailDetail,
   EmailBatchResult,
+  SentMessageRef,
+  ThreadMessage,
 } from './emailProviderService';
+import type { gmail_v1 } from 'googleapis';
+import { htmlToPlainText } from './dripPlainTextAlternative';
 
 // ── Custom Errors ──────────────────────────────────────────────────────────
 
@@ -508,6 +512,79 @@ export class GmailService implements IEmailService {
     // Single batch request for all metadata instead of N individual calls
     const token = await this.getValidAccessToken(userId, accountId);
     return this.batchFetchSummaries(token, messages as Array<{ id: string; threadId: string }>);
+  }
+
+  // ── Sent-message correlation (ENG-3401) ───────────────────────────────────
+
+  /** Text of a message's own parts. An attached or returned original (message/rfc822) is not its text. */
+  private collectThreadText(part: gmail_v1.Schema$MessagePart | undefined, out: { plain: string[]; html: string[]; status: string[] }): void {
+    const type = String(part?.mimeType || '').toLowerCase();
+    if (type === 'message/rfc822' || type === 'text/rfc822-headers') return;
+    if (type === 'message/delivery-status') {
+      const collect = (p: gmail_v1.Schema$MessagePart): void => {
+        for (const h of p.headers || []) out.status.push(`${h.name}: ${h.value}`);
+        if (p.body?.data) out.status.push(this.decodeBase64Url(p.body.data));
+        (p.parts || []).forEach(collect);
+      };
+      if (part) collect(part);
+      return;
+    }
+    if (part?.body?.data && !part.filename) {
+      if (type === 'text/plain') out.plain.push(this.decodeBase64Url(part.body.data));
+      if (type === 'text/html') out.html.push(this.decodeBase64Url(part.body.data));
+    }
+    for (const child of part?.parts || []) this.collectThreadText(child, out);
+  }
+
+  async getSentThread(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]> {
+    if (!ref.threadId) throw new Error('Gmail sent message has no thread id');
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.threads.get({ userId: 'me', id: ref.threadId!, format: 'full' })
+    );
+    if (!data.messages?.length) throw new Error('Gmail returned an empty thread');
+
+    return data.messages.map((m): ThreadMessage => {
+      const headers: Record<string, string | string[]> = {};
+      for (const h of m.payload?.headers || []) {
+        if (h.name) headers[h.name.toLowerCase()] = h.value || '';
+      }
+      const text = { plain: [] as string[], html: [] as string[], status: [] as string[] };
+      this.collectThreadText(m.payload, text);
+      const labels = m.labelIds || [];
+      return {
+        id: m.id || '',
+        isCorrelatedSend: m.id === ref.messageId,
+        fromMailbox: labels.includes('SENT') || labels.includes('DRAFT'),
+        from: String(headers.from || ''),
+        subject: String(headers.subject || ''),
+        headers,
+        // Quoted history sits in <blockquote>; drop it so the quoted mail is not read as the reply.
+        bodyText: text.plain.join('\n').trim()
+          || htmlToPlainText(text.html.join('\n').replace(/<blockquote\b[\s\S]*<\/blockquote\s*>/gi, ' ')),
+        deliveryStatusText: text.status.join('\n') || undefined,
+        receivedAt: this.receivedAtIso(m.internalDate),
+      };
+    });
+  }
+
+  async findSentMessages(
+    userId: string,
+    accountId: string,
+    query: { to: string; from: Date; until: Date },
+  ): Promise<SentMessageRef[]> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const seconds = (d: Date) => Math.floor(d.getTime() / 1000);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({
+        userId: 'me',
+        q: `in:sent to:${query.to} after:${seconds(query.from)} before:${seconds(query.until)}`,
+        maxResults: 50,
+      })
+    );
+    return (data.messages || [])
+      .filter((m) => m.id && m.threadId)
+      .map((m) => ({ messageId: m.id!, threadId: m.threadId! }));
   }
 
   /**
