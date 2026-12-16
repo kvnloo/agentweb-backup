@@ -8,7 +8,7 @@
  */
 import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyInboundReply } from './dripInboundReplyClassifier';
+import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
 
@@ -103,7 +103,12 @@ function addressedToMailbox(recipients: string, own: string): boolean {
   });
 }
 
-const addressOf = (value: string) => ([...value.matchAll(/<([^<>]+)>/g)].pop()?.[1] ?? value.replace(/\s*\([^()]*\)\s*$/, '')).trim().toLowerCase();
+const addressOf = (value: string): string => {
+  // The last `<...>` that holds an address (not a `<mailto:...>` or a name like `<Front Desk>`), else the text without a trailing comment. No leading `\s*` in the comment pattern: the header is the lead's to write, and a
+  // pattern that starts with white space is quadratic on a long run of it.
+  const bracketed = [...value.matchAll(/<([^<>]+)>/g)].map((m) => m[1]).filter((x) => x.includes('@') && !/^\s*mailto:/i.test(x));
+  return (bracketed.pop() ?? value.replace(/\([^()]*\)\s*$/, '')).trim().toLowerCase();
+};
 
 // ── Bounce classification ──────────────────────────────────────────────────
 
@@ -118,6 +123,7 @@ const HARD_TEXT = /\b(user unknown|unknown user|no such (user|recipient|mailbox)
 const SOFT_TEXT = /\b(mailbox (is )?full|over quota|quota exceeded|temporar(y|ily)|try again later|greylist(ed)?|delivery incomplete|delayed|message too large|daily (user )?sending limit|reached a limit for sending|sending limit exceeded)\b/i;
 
 function kindOfStatus(code: string, text: string): NativeBounceKind | null {
+  if (text.length > 65536) text = text.slice(0, 65536); // a notice's body is written by whoever sent it
   if (code.startsWith('4.')) return 'soft';
   if (/^5\.7\.|^5\.1\.[78]$/.test(code)) return 'policy'; // 5.1.7/5.1.8 reject the SENDER's address
   // 5.4.x is a routing or relay failure ("unable to route", "relay access denied"): it names the path to the domain, not the
@@ -126,7 +132,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // that is not in the tenant (Microsoft's documented directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27
   // bounces from Keensight's first send were that answer under Gmail's "Message blocked" heading. Treated as a dead address (blocks of the sender are normally
   // 5.7.x policy codes); the other reading, a recipient server refusing us, is not provable from the notice alone.
-  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address(?:es)?\s+rejected\s*:?\s*access\s+denied/i.test(text) ? 'hard' : 'soft';
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address(?:es)?\s+rejected\s*(?::\s*)?access\s+denied/i.test(text) ? 'hard' : 'soft';
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
@@ -212,6 +218,7 @@ export function evaluateSentThread(
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
   const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = baseSubject(sent.subject);
+  const sentSubjectHasOooWords = !!sentSubject && OUT_OF_OFFICE_PATTERNS.some((p) => p.test(sentSubject));
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
   const why: string[] = [];
@@ -239,12 +246,14 @@ export function evaluateSentThread(
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
-    // The subject is OURS when, after any reply/forward/gateway prefix, it is our subject; a prefix we do not know (`EXTERNAL:`, `*EXTERNAL*`, `Odp:`) must not turn our own words into
-    // out-of-office evidence, so the text before our subject is judged on its own and what follows it is our echo.
+    // Our own subject is not out-of-office evidence just because its WORDS are ("Never miss a call when you're out of the office"): when our subject contains out-of-office wording, what the sender
+    // put around it (`Automatic reply: `, ` [SEC=OFFICIAL]`, an unknown gateway prefix `EXTERNAL:`) is judged without our words. A subject that does not contain such wording is classified whole.
     const subjectLower = m.subject.toLowerCase();
     const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
-    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at >= 0 && at + sentSubject.length >= subjectLower.trimEnd().length));
-    const subjectBeforeOurs = echoesOurSubject && at > 0 ? m.subject.slice(0, at) : '';
+    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || at >= 0);
+    const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
+      ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
+      : m.subject;
     // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
     // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
@@ -253,7 +262,7 @@ export function evaluateSentThread(
     const headers = fromLeadOrAnswer
       ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
       : m.headers;
-    const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: subjectBeforeOurs } : {}) };
+    const forClassifier = { ...m, headers, subject: classifierSubject };
     const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
@@ -331,6 +340,7 @@ export async function checkNativeMailbox(
   let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
 
   try {
+    const timedOut = new Set<string>(); // a hanging mailbox is not read again for this enrollment's other sends (each wait is 30 s)
     for (const [sendIndex, send] of mailboxSends(enrollment).entries()) {
       // An email that went to an address since corrected still counts for a REPLY (the lead may have answered 'use my other address'); only its bounce says
       // nothing about the address the lead is reached at now.
@@ -338,7 +348,7 @@ export async function checkNativeMailbox(
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         // A mailbox whose provider just failed or timed out is not read again by every other enrollment in this pass: one slow account would hold up every customer's drip.
-        if ((accountDownUntil.get(downKey(enrollment, send)) ?? 0) > Date.now()) {
+        if (timedOut.has(downKey(enrollment, send)) || (accountDownUntil.get(downKey(enrollment, send)) ?? 0) > Date.now()) {
           problem = 'the mailbox provider failed a moment ago; not read again yet';
           accountProblem = true;
           continue;
@@ -370,7 +380,7 @@ export async function checkNativeMailbox(
       } catch (error) {
         const failure = describeFailure(error);
         problem = failure.message; // a later thread may still hold a definite answer
-        if (failure.unreachable) { accountProblem = true; if (send.accountId) newlyDown.add(downKey(enrollment, send)); } // marked after the loop: this enrollment still reads its other threads
+        if (failure.unreachable) { accountProblem = true; if (send.accountId) { newlyDown.add(downKey(enrollment, send)); if (/timed out/i.test(failure.message)) timedOut.add(downKey(enrollment, send)); } } // marked after the loop: this enrollment still reads its other threads
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }

@@ -427,5 +427,31 @@ describe('ENG-3401 review round 9', () => {
     expect(evaluateSentThread([sent, msg({ id: 'r', from: '"Lead <Front Desk>" <lead@contractor.com>', bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
     expect(evaluateSentThread([sent, msg({ id: 'r', from: 'lead@contractor.com (Pat)', bodyText: 'Call me' })], LEAD).replied).toBe(true);
   });
+
+  it('a long run of white space in a From or a notice body costs linear time (the lead writes both)', () => {
+    const t = Date.now();
+    const from = `lead@contractor.com (a${' '.repeat(200_000)}b)`;
+    expect(evaluateSentThread([sent, msg({ id: 'r', from, bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+    const dsn = msg({ id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Undeliverable', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'x', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 550 5.4.1 Recipient address rejected${' '.repeat(200_000)}x` });
+    evaluateSentThread([sent, dsn], LEAD);
+    expect(Date.now() - t).toBeLessThan(2000);
+  });
+
+  it('our subject only counts as out-of-office evidence when it contains such wording; a suffix the sender adds is judged on its own', () => {
+    const oursOoo = { ...sent, subject: "Never miss a call when you're out of the office" };
+    const reply = (subject: string) => evaluateSentThread([oursOoo, msg({ id: 'r', subject, bodyText: 'Please call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied;
+    expect(reply("Re: Never miss a call when you're out of the office [SEC=OFFICIAL]")).toBe(true);
+    expect(reply("Re: Never miss a call when you're out of the office (Automatic reply)")).toBe(false);
+    expect(reply("Automatic reply: Never miss a call when you're out of the office")).toBe(false);
+    // our subject has no such wording: "Office hours" inside "Out of office hours" must still be read as the responder's
+    const oursHours = { ...sent, subject: 'Office hours' };
+    expect(evaluateSentThread([oursHours, msg({ id: 'r', subject: 'Out of office hours', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+  });
+
+  it('From shapes: a mailto or a name in angle brackets after the address does not replace it', () => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> (<Front desk>)', bodyText: 'Call me' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> <mailto:lead@contractor.com>', bodyText: 'Call me' })], LEAD).replied).toBe(true);
+  });
 });
 
