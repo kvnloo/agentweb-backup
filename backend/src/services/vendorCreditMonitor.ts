@@ -226,13 +226,15 @@ const copyFor = (vendor: string, kind: VendorFailureKind, status: number | undef
 const rechecks = new Map<string, NodeJS.Timeout>();
 /** A timer only asks again about a vendor that has failed within this long: a vendor nobody has called for an hour is not paged about by a timer. */
 const RECHECK_FAILURE_MAX_AGE_MS = 60 * 60 * 1000;
-function recheckLater(vendor: string, kind: VendorFailureKind, delayMs: number): void {
+/** A page whose delivery failed (our own mail down) is retried for longer: nobody has been told yet, and a vendor with no probe has no other trigger. */
+const RECHECK_UNDELIVERED_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+function recheckLater(vendor: string, kind: VendorFailureKind, delayMs: number, maxAgeMs: number = RECHECK_FAILURE_MAX_AGE_MS): void {
   const key = `${kind}:${vendor}`;
   clearTimeout(rechecks.get(key)); // the latest wait wins: an earlier timer would fire inside the ten-minute hold that a later failure set, and be spent
   const timer = setTimeout(() => {
     rechecks.delete(key);
     const failing = state.get(vendor);
-    if (failing && failing.kind === kind && Date.now() - failing.lastSeen < RECHECK_FAILURE_MAX_AGE_MS) void page(vendor, kind, failing.status).catch(() => undefined);
+    if (failing && failing.kind === kind && Date.now() - failing.lastSeen < maxAgeMs) void page(vendor, kind, failing.status).catch(() => undefined);
   }, delayMs);
   timer.unref?.();
   rechecks.set(key, timer);
@@ -262,7 +264,7 @@ async function page(vendor: string, kind: VendorFailureKind, status: number | un
   if (!delivered) {
     if (lastPaged.get(key) === now) lastPaged.delete(key); // nothing reached anyone: not a page
     lastFailed.set(key, now);
-    recheckLater(vendor, kind, RETRY_AFTER_FAILED_MS + 1000);
+    recheckLater(vendor, kind, RETRY_AFTER_FAILED_MS + 1000, RECHECK_UNDELIVERED_MAX_AGE_MS);
     await releasePage(name, claim);
   } else {
     lastFailed.delete(key);
