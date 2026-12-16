@@ -338,7 +338,7 @@ describe('one page across server processes (a deploy replaces every process)', (
   it('a process that lost the claim looks again in ten minutes instead of staying silent for the window', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const store = fakeStore();
-    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE)); // another process holds a lease (taken a second ago) and then fails to send
+    store.rows.set(key, `${Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE}.1`); // another process holds a lease (taken a second ago) and then fails to send
     __setVendorStateStoreForTests(store);
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
@@ -415,7 +415,7 @@ describe('one page across server processes (a deploy replaces every process)', (
   it('a process that lost the claim looks again by itself when the lease could have run out, with no further failing call', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const store = fakeStore();
-    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE)); // another process's lease, which then dies
+    store.rows.set(key, `${Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE}.1`); // another process's lease, which then dies
     __setVendorStateStoreForTests(store);
     reportVendorFailure('enrich.so', 'credits', 402);
     await tick(); await tick();
@@ -425,10 +425,90 @@ describe('one page across server processes (a deploy replaces every process)', (
     expect(pages).toHaveLength(1);
   });
 
+  it("does not look again by timer when the page it lost to was a full-window page, not a lease (a vendor topped up elsewhere must not be paged about hours later)", async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, String(Date.now() - 60 * 1000)); // another process paged a minute ago and confirmed it
+    const read = jest.spyOn(store, 'read');
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(read).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(13 * 60 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0);
+    expect(read).toHaveBeenCalledTimes(1); // no timer, so no further look at the shared record
+  });
+
+  it('the latest wait wins: a second failing call while a timer is pending does not leave nobody looking', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, `${Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE}.1`); // another process's lease, which then dies
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    await jest.advanceTimersByTimeAsync(11 * 60 * 1000);
+    reportVendorFailure('enrich.so', 'credits', 402); // past the ten-minute hold: looks, loses to the same lease again
+    await tick(); await tick();
+    store.rows.delete(key); // the lease owner is gone
+    await jest.advanceTimersByTimeAsync(30 * 60 * 1000); // no further calls
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+    expect(pages[0].context['HTTP status']).toBe(402); // the page that follows a timer still says what the vendor answered
+  });
+
+  it('a failed delivery is tried again by itself, but a vendor with no failing call for an hour is left alone', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    delivered = false;
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    expect(pages).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages).toHaveLength(2); // retried with no new failing call
+    delivered = true;
+    await jest.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages).toHaveLength(3); // delivered this time
+    delivered = false;
+    reportVendorFailure('enrich.so', 'credits', 402); // within the window: nothing
+    await jest.advanceTimersByTimeAsync(3 * 60 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages).toHaveLength(3);
+  });
+
+  it('the retry loop ends: after an hour without a failing call a vendor whose pages never get through is left alone', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    delivered = false;
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    await jest.advanceTimersByTimeAsync(70 * 60 * 1000);
+    await tick(); await tick();
+    const after70 = pages.length;
+    await jest.advanceTimersByTimeAsync(3 * 60 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages.length).toBe(after70);
+    expect(after70).toBeLessThan(10);
+  });
+
+  it('a vendor that answered again before the timer fired is not paged about', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const store = fakeStore();
+    store.rows.set(key, `${Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE}.1`);
+    __setVendorStateStoreForTests(store);
+    reportVendorFailure('enrich.so', 'credits', 402);
+    await tick(); await tick();
+    recordVendorSuccess('enrich.so');
+    store.rows.delete(key);
+    await jest.advanceTimersByTimeAsync(20 * 60 * 1000);
+    await tick(); await tick();
+    expect(pages).toHaveLength(0);
+  });
+
   it('does not ask the shared record on every failing call while it waits to look again', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     const store = fakeStore();
-    store.rows.set(key, String(Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE));
+    store.rows.set(key, `${Date.now() - 1000 - VENDOR_ALERT_WINDOW_MS + LEASE}.1`);
     const read = jest.spyOn(store, 'read');
     __setVendorStateStoreForTests(store);
     reportVendorFailure('enrich.so', 'credits', 402);
@@ -448,7 +528,7 @@ describe('one page across server processes (a deploy replaces every process)', (
     store.rows.set(key, 'taken-over-by-another-process');
     finish(true); await tick(); await tick();
     expect(store.rows.get(key)).toBe('taken-over-by-another-process');
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('was replaced before it could be confirmed'));
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('was replaced or never written before it could be confirmed'));
   });
 
   it('a takeover whose answer was lost (the write landed, the retry said "changed") is not given up', async () => {
