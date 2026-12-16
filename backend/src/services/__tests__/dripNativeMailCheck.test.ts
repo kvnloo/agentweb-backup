@@ -255,3 +255,43 @@ describe('ENG-3401 review round 4: folded fields, whose address, tags, search hi
     expect(classifyNativeBounce({ subject: 'Delivery Status Notification (Failure)', bodyText: 'x', deliveryStatusText: report }, LEAD)).toBe('policy');
   });
 });
+
+describe('ENG-3401 review round 7', () => {
+  it("our own subject, echoed by a bounce, says nothing about why it bounced", () => {
+    const b = (subject: string, body: string) => classifyNativeBounce({ subject, bodyText: body, deliveryStatusText: undefined });
+    expect(b("Undeliverable: Your website doesn't exist on ChatGPT", '554 5.4.4 Unable to route')).toBe('soft');
+    expect(b('Undeliverable: Not blocked by spam filters', '550 5.0.0 User unknown')).toBe('hard');
+  });
+
+  it('a localized NDR whose quoted header block names the lead still names the lead only when the report does', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Unzustellbar', bodyText: `Ihre Nachricht an sam@corp-typo.com konnte nicht zugestellt werden. 550 5.1.10 RESOLVER.ADR.RecipientNotFound\n\nReceived: from x by y\nTo: ${LEAD}\nCc: sam@corp-typo.com` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBeNull();
+  });
+
+  it("Exchange's own 'Delivered:' receipt (no status part) is not a bounce", () => {
+    const r = msg({ id: 'r', from: 'postmaster@corp.com', subject: 'Delivered: Step 1', bodyText: `Your message has been delivered to the following recipients:\n\n${LEAD}` });
+    expect(evaluateSentThread([sent, r], LEAD).bounce).toBeNull();
+  });
+
+  it("X-Auto-Response-Suppress and Precedence: list on the lead's own reply do not make it automatic; Auto-Submitted still does", () => {
+    const reply = (headers: Record<string, string>) => msg({ id: 'x', headers: { 'in-reply-to': '<out-1@x>', ...headers }, bodyText: 'Not interested, thanks' });
+    expect(evaluateSentThread([sent, reply({ 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, reply({ precedence: 'list' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, reply({ 'auto-submitted': 'auto-replied' })], LEAD).replied).toBe(false);
+  });
+
+  it('a search-only message with no citation counts only when it is addressed to the sending mailbox', () => {
+    const own = 'me@x.com';
+    const toUs = msg({ id: 'a', subject: 'Please stop', bodyText: 'Remove me', headers: { to: 'Me <me@x.com>' } });
+    const promo = msg({ id: 'p', subject: 'Big sale', bodyText: 'Buy now', headers: { to: 'undisclosed-recipients:;' } });
+    expect(evaluateSentThread([sent, toUs], LEAD, own, new Set(['a'])).replied).toBe(true);
+    expect(evaluateSentThread([sent, promo], LEAD, own, new Set(['p'])).replied).toBe(false);
+  });
+
+  it('"[Extended Out of Office]" is not a gateway tag', () => {
+    const ooo = msg({ ...sent, id: 'o', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
+    const away = msg({ id: 'r', subject: '[Extended Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+  });
+});
+
