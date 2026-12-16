@@ -38,8 +38,10 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   if (/^5\.7\.|^5\.1\.[78]$/.test(code)) return 'policy'; // 5.1.7/5.1.8 reject the SENDER's address
   // 5.4.x is a routing or relay failure ("unable to route", "relay access denied"): it names the path to the domain, not the
   // recipient, and Exchange uses 5.4.1 for a missing recipient and for a misconfigured server alike. Treated as a soft failure
-  // (the address is not written off; nothing exits), unless the message text says the recipient does not exist.
-  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) ? 'hard' : 'soft';
+  // (the address is not written off; nothing exits), unless the message text says the recipient does not exist. Microsoft 365's own wording for a recipient
+  // that is not in the tenant (directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27 bounces from Keensight's
+  // first send looked like that and every one was an address that does not exist, so it is a dead address, not a policy block.
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient address rejected:?\s*access denied/i.test(text) ? 'hard' : 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
   if (/^5\.2\.[23]$|^5\.3\.4$/.test(code)) return 'soft'; // full mailbox, message too large
   return null; // generic (5.0.0, 5.5.0 ...): the text decides

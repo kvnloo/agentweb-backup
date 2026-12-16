@@ -75,6 +75,17 @@ describe('routing and relay failures are not proof that the address is dead', ()
     expect(kind('550 5.4.1 Recipient address rejected: user unknown')).toBe('hard');
     expect(kind('550 5.1.1 The email account that you tried to reach does not exist')).toBe('hard');
   });
+
+  // Keensight, 2026-12-15: Gmail reported 10 of the 27 bounces as "Message blocked" with this Microsoft 365 answer; the addresses do not exist in the tenant.
+  it("Microsoft 365's 'Recipient address rejected: Access denied' (5.4.1) is a dead address, even under Gmail's 'Message blocked' heading", () => {
+    const blocked = 'Message blocked\nYour message to lead@practice.com has been blocked. See technical details below for more information.\nThe response from the remote server was:\n550 5.4.1 Recipient address rejected: Access denied. AS(201806281) [BN8NAM04FT029.eop-nam04.prod.protection.outlook.com 2026-12-15T04:40:10.123Z 08DE]';
+    expect(kind(blocked)).toBe('hard');
+    expect(kind('', 'Final-Recipient: rfc822; lead@practice.com\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 550 5.4.1 Recipient address rejected: Access denied. AS(201806281)')).toBe('hard');
+  });
+
+  it("a Relay Access Denied 5.4.1 is still not a dead address (the rule is about the recipient's address)", () => {
+    expect(kind('550 5.4.1 Relay Access Denied')).toBe('soft');
+  });
 });
 
 describe('a delivery report with a block for each recipient', () => {
