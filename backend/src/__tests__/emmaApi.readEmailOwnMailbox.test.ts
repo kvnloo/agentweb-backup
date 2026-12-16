@@ -34,9 +34,13 @@ jest.mock('../services/emailProviderService', () => ({
 }));
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
+const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
+  contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
+  recipientTrust: (...a: any[]) => mockRecipientTrust(...a), // by default no recipient is a lead of ours: the outreach gate has nothing to look at
 }));
 
 import emmaApiRoutes from '../routes/emmaApi';
@@ -88,6 +92,61 @@ describe('POST /api/emma/email send and do-not-contact (ENG-673)', () => {
     const res = await post({ account_id: 'acct-1', action: 'send', to: 'ok@example.com', subject: 's', body: 'b' });
     expect(res.status).toBe(200);
     expect(mockSendEmail).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('POST /api/emma/email send and the outreach gate (ENG-3401)', () => {
+  const sendBody = (extra: Record<string, unknown> = {}) => ({ account_id: 'acct-1', action: 'send', to: 'lead@practice.com', subject: 's', body: 'b', ...extra });
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockSendEmail.mockClear();
+    mockRecipientTrust.mockReset().mockResolvedValue([]);
+  });
+
+  it('refuses with 409 an address validation found undeliverable, even with the acknowledgement', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const res = await post(sendBody({ acknowledge_unverified: true }));
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual(expect.objectContaining({ code: 'undeliverable', undeliverable: ['lead@practice.com'] }));
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('looks up the caller and the owner, and every recipient: to, cc and bcc', async () => {
+    await post(sendBody({ cc: 'c@practice.com', bcc: 'b@practice.com' }));
+    expect(mockRecipientTrust).toHaveBeenCalledWith(['caller-1', 'caller-1'], 'lead@practice.com', 'c@practice.com', 'b@practice.com');
+  });
+
+  it('asks with 428 and the numbers before sending to an unverified lead', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    const res = await post(sendBody());
+    expect(res.status).toBe(428);
+    expect(res.body).toEqual(expect.objectContaining({ code: 'needs_confirmation', unvalidated: 1 }));
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('sends once acknowledge_unverified is true', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const res = await post(sendBody({ acknowledge_unverified: true }));
+    expect(res.status).toBe(200);
+    expect(mockSendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks a reply like any other send (an earlier message id says nothing about who this one goes to)', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+    const res = await post(sendBody({ reply_to_message_id: 'm0', acknowledge_unverified: true }));
+    expect(res.status).toBe(409);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('refuses with 503 and sends nothing when the validation lookup fails', async () => {
+    mockRecipientTrust.mockRejectedValue(new Error('dynamo down'));
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const res = await post(sendBody());
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('email_validation_unverified');
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 });
 

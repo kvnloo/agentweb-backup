@@ -986,7 +986,7 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
@@ -1108,16 +1108,26 @@ export async function sendEmailFromConfiguredSender(
     const label = providerLabel(senderProvider);
 
     // ENG-673: this send names an address, not a lead, so a contact marked do-not-contact is looked up and refused here.
-    const { blockedRecipients, blockedMessage, unverifiedContactError } = await import('../../services/contactGuard');
+    const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
     let blockedTo: string[];
     try {
       blockedTo = await blockedRecipients([userId], to);
     } catch (e) {
       console.error('[Emma] do-not-contact check failed, not sending:', e);
-      return { success: false, reason: 'do_not_contact_unverified', code: 503, message: 'Could not check do-not-contact', error: unverifiedContactError };
+      return { success: false, reason: 'do_not_contact_unverified', code: 503, message: 'Could not check do-not-contact', error: contactCheckFailureMessage(e) };
     }
     if (blockedTo.length > 0) {
       return { success: false, reason: 'do_not_contact', code: 409, message: 'Do not contact', error: blockedMessage(blockedTo) };
+    }
+
+    // ENG-3401: cold outreach to a lead must not go out unverified without the user's yes.
+    {
+      const { outreachGateRefusal } = await import('../../services/outreachReadiness');
+      const refusal = await outreachGateRefusal(
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+        params.acknowledgeUnverified === true, { userId },
+      );
+      if (refusal) return refusal;
     }
 
     // ENG-265: route through sendAsSender so this chat-driven ad-hoc send is subject
