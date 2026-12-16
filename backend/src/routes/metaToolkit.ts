@@ -16,7 +16,8 @@ import {
   MetaToolkitAuthError,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -67,7 +68,13 @@ export function metaToolkitFailureMessage(error: unknown): string {
  * ENG-2823: Meta tools + Zoma tools, plus the Google Ads provider's tools while it is enabled.
  * The Google manifest is loaded lazily so the Meta-only path never imports it.
  */
-export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone(), xMedia: boolean = xAdsMediaEnabled()) {
+export function toolkitManifest(
+  measurementReports: boolean,
+  metaCatalogs: boolean = metaCatalogsOnForEveryone(),
+  xMedia: boolean = xAdsMediaEnabled(),
+  // Defaults to the flag; a signed-in caller passes linkedInAdsOfferedTo(caller) (directories still in review do not get it).
+  linkedin: boolean = linkedInAdsToolkitEnabled(),
+) {
   // ENG-2747: every advertised tool carries MCP annotations (deny-by-default; see toolkitToolAnnotations.ts).
   const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports, xMedia })];
   if (googleToolkitEnabled()) {
@@ -88,8 +95,8 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
     const { getXAdsToolkitManifest } = require('../mcp/xAdsToolkitManifest') as typeof import('../mcp/xAdsToolkitManifest');
     tools.push(...getXAdsToolkitManifest(xMedia));
   }
-  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on.
-  if (linkedInAdsToolkitEnabled()) {
+  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on (and not for a directory still reviewing Zoma).
+  if (linkedin) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getLinkedInAdsToolkitManifest } = require('../mcp/linkedInAdsToolkitManifest') as typeof import('../mcp/linkedInAdsToolkitManifest');
     tools.push(...getLinkedInAdsToolkitManifest());
@@ -103,9 +110,9 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
  * ENG-2747 (option B): Databricks-origin callers see only the tools they may call.
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
-async function toolsFor(caller: { userId: string; databricksOrigin?: boolean }) {
+async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
   const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
-  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId));
+  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
 
@@ -318,7 +325,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
-          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
+          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsOfferedTo(caller), caller?.databricksOrigin === true),
         });
       }
       case 'ping':

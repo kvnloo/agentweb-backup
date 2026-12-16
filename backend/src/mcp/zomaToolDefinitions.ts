@@ -10,6 +10,7 @@
  * docs — is Meta only. On: the Google Ads implementation is listed, routed and shown again.
  */
 import { ZOMA_INDUSTRY_BENCHMARK_DEFINITION } from './zomaIndustryBenchmark';
+import type { ZomaDirectoryClient } from './zomaDirectoryClients';
 
 export const ZOMA_GOOGLE_FLAG = 'ZOMA_GOOGLE_ENABLED';
 
@@ -92,6 +93,29 @@ export function linkedInAdsToolkitEnabled(env: NodeJS.ProcessEnv = process.env):
 /** LinkedIn Ads writes are offered: full mode only (the value "true"). */
 export function linkedInAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return linkedInAdsMode(env) === 'full';
+}
+
+/**
+ * App directories whose review of Zoma is still open. A caller connected from one of them (zomaDirectoryClients.ts:
+ * claude.ai / Claude Desktop, or ChatGPT) is not offered LinkedIn Ads even while the flag is on: no LinkedIn tools in
+ * tools/list, no routing, no LinkedIn in the server instructions or in zoma_status. Each directory's reviewers then see
+ * the tool list they scanned at submission. Every other client (Claude Code, Cursor, Codex, Databricks, Zoma tokens)
+ * gets LinkedIn. Remove a directory from this set once its verdict is in.
+ * Claude directory: submitted 2026-12-14. ChatGPT app directory: submitted 2026-12-16.
+ */
+export const LINKEDIN_HIDDEN_DIRECTORY_CLIENTS: ReadonlySet<ZomaDirectoryClient> = new Set<ZomaDirectoryClient>(['claude', 'chatgpt']);
+
+/** LinkedIn Ads is held back from callers connected from this directory (see LINKEDIN_HIDDEN_DIRECTORY_CLIENTS). */
+export function linkedInAdsHiddenFrom(directoryClient: ZomaDirectoryClient | undefined): boolean {
+  return directoryClient !== undefined && LINKEDIN_HIDDEN_DIRECTORY_CLIENTS.has(directoryClient);
+}
+
+/** LinkedIn Ads is offered to this caller: the flag is read/true and the caller's directory is not holding it back. */
+export function linkedInAdsOfferedTo(
+  caller: { directoryClient?: ZomaDirectoryClient } | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return linkedInAdsToolkitEnabled(env) && !linkedInAdsHiddenFrom(caller?.directoryClient);
 }
 
 /**
