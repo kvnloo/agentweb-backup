@@ -284,6 +284,7 @@ import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSe
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
 import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, holderRowLetsRegister, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { OutreachPausedError } from '../services/outreachPause';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6813,6 +6814,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
         text: textContent,
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send email' });
     }
@@ -6901,6 +6903,7 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
         replyToMessageId: messageId,
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending reply email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send reply email' });
     }

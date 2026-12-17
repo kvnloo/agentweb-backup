@@ -7116,6 +7116,9 @@ export class AgentModeService {
     // Session Notifications (no email integration required)
     'notify_session',
 
+    // ENG-3401: the outreach pause (pause only). Foundation so an agent can always stop outreach when asked.
+    'pause_outreach',
+
     // Ad-hoc email send via the user's CONFIGURED sender (CRM → Senders).
     // Lets the agent send a one-off email without a connected Gmail account and
     // without a CRM lead+draft. Foundation so it is always offered alongside the
@@ -7180,6 +7183,8 @@ export class AgentModeService {
     // this, users with a configured sender but no connected Gmail still cannot send
     // a one-off email from chat (the reported bug).
     'send_email_from_sender',
+    // ENG-3401: the outreach pause is an emergency stop: force-merged so a stale `foundation_tools` override cannot hide it.
+    'pause_outreach',
     // Basic file reading. Force-merged because the prod `foundation_tools`
     // AW-Settings override omits DEFAULT-only additions — without this, an
     // attached file cannot be read until the user manually installs

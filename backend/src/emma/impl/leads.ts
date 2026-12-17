@@ -2719,6 +2719,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       // (dailyLimit/warmupStartedAt included) — the same lookup crm.ts's send routes use.
       const { resolveSenderForSend } = await import('../../services/crmSenderService');
       const { sendAsSender, SenderDailyLimitExceededError } = await import('../../services/sendAsSender');
+      const { OutreachPausedError, outreachPauseRefusal } = await import('../../services/outreachPause');
       // Fail closed rather than falling back to a synthesized sender: resolveSenderForSend
       // re-reads the persisted config, so a null here means the sender that existed a moment
       // ago (from getCrmSenders) is now gone — a real (if narrow) race, not a legitimate
@@ -2756,6 +2757,12 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         if (refusal) return refusal;
       }
 
+      // ENG-3401: the account-level outreach pause, of the caller's account and the sender owner's. sendAsSender checks the sender owner's again.
+      {
+        const paused = await outreachPauseRefusal([userId, senderOwnerUserId]);
+        if (paused) return { success: false, blocked: true, reason: paused.code, code: paused.status, message: paused.status === 423 ? 'Outreach is paused' : 'Could not check the outreach pause', error: paused.message };
+      }
+
       // ENG-2984: claim the draft atomically before the provider call. Two concurrent
       // invocations both read the same draft above; only the one whose conditional claim
       // succeeds may send, so the lead gets at most one email. The draft stays stored until
@@ -2790,6 +2797,10 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           await crmDb.releaseLeadEmailDraftClaim(listId, leadId, claimToken);
         } catch (releaseError) {
           console.error('AgentMode: failed to release email draft claim after send failure (ENG-2984):', releaseError);
+        }
+        if (error instanceof OutreachPausedError) {
+          // ENG-3401: the account-level outreach pause (checked inside sendAsSender). The draft stays; nothing was sent.
+          return { success: false, blocked: true, reason: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused', message: error.unverified ? 'Could not check the outreach pause' : 'Outreach is paused', error: error.message };
         }
         if ((error as Error)?.name === 'SenderLimitUnverifiedError') {
           return { success: false, message: 'Could not check the daily sending limit, so nothing was sent', error: (error as Error).message };
