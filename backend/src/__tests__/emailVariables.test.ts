@@ -532,4 +532,12 @@ describe('substituteVariables puts values in as written (ENG-3261)', () => {
     expect(substituteVariables('{{firstName}}', { firstName: '😀'.repeat(100) }, { valueMaxChars: 80 })).toBe('😀'.repeat(80));
     expect(substituteVariables('{{company}}', { company: 'Acme\nLtd' })).toBe('Acme\nLtd'); // emails keep their values as they are
   });
+
+  it('onValueTooLong: told of each value that would be cut, and only of those', () => {
+    const long: string[] = [];
+    substituteVariables('{{firstName}} {{company}}', { firstName: 'Ada', company: 'x'.repeat(81) }, { valueMaxChars: 80, onValueTooLong: (v) => long.push(v) });
+    expect(long).toEqual(['x'.repeat(81)]);
+    substituteVariables('{{company}}', { company: ` ${'x'.repeat(80)}\n` }, { valueMaxChars: 80, onValueTooLong: (v) => long.push(v) });
+    expect(long).toHaveLength(1);
+  });
 });
