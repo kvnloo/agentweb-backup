@@ -53,6 +53,13 @@ describe('unsubscribeForDirectSend (ENG-3401)', () => {
     expect(h.body).not.toContain('from future emails');
   });
 
+  it('a huge run of spaces in a text body does not stall the server', async () => {
+    const started = Date.now();
+    const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: `Hi${' '.repeat(300000)}Pat \n ` }, deps([lead()]));
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(r.body).toMatch(/Pat\n\n--\nUnsubscribe: /);
+  });
+
   it('is_html is read like the providers read it (any truthy value is HTML)', async () => {
     const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: '<p>Hi</p>', isHtml: 'true' }, deps([lead()]));
     expect(r.body).toContain('from future emails</div>');

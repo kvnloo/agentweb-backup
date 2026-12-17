@@ -227,6 +227,45 @@ describe('ENG-3401: one opt-out covers every row of that person for this custome
     err.mockRestore();
   });
 
+  it('WITHOUT a signature only the named row is marked: anyone can add a lead to a public list and know its address', async () => {
+    mockOurLeadRowsFor.mockResolvedValue([{ listId: 'list-2', leadId: 'lead-9', email: 'user@test.com' }]);
+    const res = await request(app).post(path).send({ email: 'user@test.com' });
+    expect(res.status).toBe(200);
+    expect(mockOurLeadRowsFor).not.toHaveBeenCalled();
+    expect((crmDb.updateLead as jest.Mock).mock.calls.map(([l, id]) => `${l}/${id}`)).toEqual(['list-1/lead-1']);
+  });
+
+  it('an old link whose row now holds another address marks only that row, never the new address elsewhere', async () => {
+    (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: 'new@test.com' });
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: getSig('list-1', 'lead-1', 'user@test.com') });
+    expect(res.status).toBe(200);
+    expect(mockOurLeadRowsFor).not.toHaveBeenCalled();
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(1);
+  });
+
+  it('a row that is already do-not-contact keeps its own reason; a row that fails once is tried again', async () => {
+    mockOurLeadRowsFor.mockResolvedValue([
+      { listId: 'list-2', leadId: 'bounced', contactStatus: 'do-not-contact', contactStatusReason: 'bounced' },
+      { listId: 'list-3', leadId: 'flaky' },
+    ]);
+    let flaky = 0;
+    (crmDb.updateLead as jest.Mock).mockImplementation(async (_l: string, id: string) => { if (id === 'flaky' && flaky++ === 0) throw new Error('throttled'); return {}; });
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: getSig('list-1', 'lead-1', 'user@test.com') });
+    expect(res.status).toBe(200);
+    expect((crmDb.updateLead as jest.Mock).mock.calls.map(([, id]) => id)).toEqual(['lead-1', 'flaky', 'flaky']);
+  });
+
+  it('a row that keeps failing is logged as a count, without the address, and the request still succeeds', async () => {
+    mockOurLeadRowsFor.mockResolvedValue([{ listId: 'list-3', leadId: 'broken' }]);
+    (crmDb.updateLead as jest.Mock).mockImplementation(async (_l: string, id: string) => { if (id === 'broken') throw new Error('user@test.com'); return {}; });
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: getSig('list-1', 'lead-1', 'user@test.com') });
+    expect(res.status).toBe(200);
+    expect(err.mock.calls.flat().join(' ')).toContain('1 of 1 other rows');
+    expect(err.mock.calls.flat().join(' ')).not.toContain('user@test.com');
+    err.mockRestore();
+  });
+
   it('a forged link marks nobody, not even the other rows', async () => {
     const res = await request(app).post(path).send({ email: 'user@test.com', sig: '0'.repeat(64) });
     expect(res.status).toBe(403);

@@ -3,7 +3,7 @@ jest.mock("../db", () => ({
   userDb: { getUserById: jest.fn() },
   orgDb: { getOrgMembers: jest.fn() },
 }));
-import { addressesOf, blockedMessage, blockedRecipients, unverifiedContactError } from "../contactGuard";
+import { addressesOf, blockedMessage, blockedRecipients, ourLeadRowsFor, unverifiedContactError } from "../contactGuard";
 import { crmDb, orgDb, userDb } from "../db";
 
 const db = crmDb as unknown as { findAllLeadsByEmail: jest.Mock; getLeadListById: jest.Mock };
@@ -13,6 +13,29 @@ beforeEach(() => {
   jest.resetAllMocks();
   users.getUserById.mockResolvedValue({ userId: "u1" }); // no org by default
   orgs.getOrgMembers.mockResolvedValue([]);
+});
+
+describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
+  const row = (leadId: string, listId: string, extra = {}) => ({ leadId, listId, email: "pat@x.com", ...extra });
+  const ownersOf = (map: Record<string, string>) => db.getLeadListById.mockImplementation(async (id: string) => (map[id] ? { listId: id, userId: map[id] } : null));
+
+  it("returns our rows and our org's rows, never another customer's", async () => {
+    users.getUserById.mockResolvedValue({ userId: "u1", orgId: "org1" });
+    orgs.getOrgMembers.mockResolvedValue([{ userId: "u1" }, { userId: "mate" }]);
+    ownersOf({ mine: "u1", mates: "mate", theirs: "stranger" });
+    db.findAllLeadsByEmail.mockResolvedValue([row("a", "mine"), row("b", "mates"), row("c", "theirs"), row("d", "gone")]);
+    expect((await ourLeadRowsFor(["u1"], " Pat@X.com ")).map((r) => r.leadId)).toEqual(["a", "b"]);
+    expect(db.findAllLeadsByEmail).toHaveBeenCalledWith("pat@x.com", expect.any(Number));
+  });
+
+  it("refuses when the read may be cut short, and reads nothing for an empty address", async () => {
+    ownersOf({ mine: "u1" });
+    db.findAllLeadsByEmail.mockImplementation(async (_e: string, cap: number) => Array.from({ length: cap }, (_, i) => row(`l${i}`, "mine")));
+    await expect(ourLeadRowsFor(["u1"], "pat@x.com")).rejects.toThrow(/Too many/);
+    db.findAllLeadsByEmail.mockClear();
+    expect(await ourLeadRowsFor(["u1"], "  ")).toEqual([]);
+    expect(db.findAllLeadsByEmail).not.toHaveBeenCalled();
+  });
 });
 
 describe("addresses in a to/cc/bcc value", () => {
