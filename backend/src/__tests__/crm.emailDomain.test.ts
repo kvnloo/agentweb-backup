@@ -31,6 +31,7 @@ jest.mock('../services/emailDomainClaimService', () => ({
   claimEmailDomain: jest.fn().mockResolvedValue(undefined),
   releaseEmailDomainClaim: jest.fn().mockResolvedValue(undefined),
   recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
+  keepEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
   mayTakeUpEmailDomain: jest.fn().mockResolvedValue(true), // ENG-3401: last registered to this account (the rule itself: eng3401.emailDomainTakeUp.test.ts)
 }));
 
@@ -212,6 +213,8 @@ describe('CRM Email Domain Endpoints', () => {
       (claimEmailDomain as jest.Mock).mockRejectedValueOnce(
         new EmailDomainAlreadyClaimedError('raced.com', 'other-user-id'),
       );
+      (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id })); // the account holding the claim exists
+      (resendService.listDomains as jest.Mock).mockResolvedValue([]);
 
       const handle = getHandler('/email-domain', 'post');
       await handle(mockRequest as Request, mockResponse as Response, mockNext);
