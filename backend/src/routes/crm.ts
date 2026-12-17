@@ -278,7 +278,7 @@ import {
 import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
-import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError } from '../services/emailDomainClaimService';
+import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError, EMAIL_DOMAIN_NOT_YOURS_MESSAGE, mayTakeUpEmailDomain, recordEmailDomainHolder } from '../services/emailDomainClaimService';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6176,7 +6176,13 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     try {
       // Check if domain already exists in Resend
       const existingDomains = await resendService.listDomains();
-      const existingDomain = existingDomains.find(d => d.name === normalizedDomain);
+      const existingDomain = existingDomains.find(d => d.name.toLowerCase() === normalizedDomain);
+
+      // ENG-3401: a domain already in our Resend account is taken up only by the account (or organization) it was last registered to.
+      if (existingDomain && !usersWithDomain.some(u => u.userId === userId) && !(await mayTakeUpEmailDomain(normalizedDomain, userId))) {
+        await releaseEmailDomainClaim(normalizedDomain, userId);
+        return res.status(409).json({ code: 'domain_not_yours', message: EMAIL_DOMAIN_NOT_YOURS_MESSAGE });
+      }
 
       if (existingDomain) {
         // Domain already exists in Resend — return its current status and records
@@ -6187,6 +6193,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
         }
 
         // Save the resend domain ID and domain to the user record
+        await recordEmailDomainHolder(normalizedDomain, userId);
         await userDb.updateUser(userId, {
           emailDomain: normalizedDomain,
           resendDomainId: existingDomain.id,
@@ -6209,6 +6216,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       }
 
       // Save the resend domain ID and domain to the user record
+      await recordEmailDomainHolder(normalizedDomain, userId);
       await userDb.updateUser(userId, {
         emailDomain: normalizedDomain,
         resendDomainId: result.id,
@@ -6259,6 +6267,7 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
     // no-op if this domain predates the claim protocol and was never actually claimed) via the
     // conditional delete already inside releaseEmailDomainClaim.
     if (user.emailDomain) {
+      await recordEmailDomainHolder(user.emailDomain.trim().toLowerCase(), userId); // ENG-3401: so it can be registered again by the same account
       await releaseEmailDomainClaim(user.emailDomain, userId);
     }
 
@@ -6501,7 +6510,13 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     try {
       // Check if domain already exists in Resend
       const resendDomains = await resendService.listDomains();
-      const existingResendDomain = resendDomains.find(d => d.name === normalizedDomain);
+      const existingResendDomain = resendDomains.find(d => d.name.toLowerCase() === normalizedDomain);
+
+      // ENG-3401: a domain already in our Resend account is taken up only by the account (or organization) it was last registered to.
+      if (existingResendDomain && !usersWithDomain.some(u => u.userId === userId) && !(await mayTakeUpEmailDomain(normalizedDomain, userId))) {
+        await releaseEmailDomainClaim(normalizedDomain, userId);
+        return res.status(409).json({ code: 'domain_not_yours', message: EMAIL_DOMAIN_NOT_YOURS_MESSAGE });
+      }
 
       let domainResult: { id: string; name: string; status: string; records: any[] } | null;
       let alreadyExists = false;
@@ -6516,6 +6531,8 @@ router.post('/email-domains', async (req: Request, res: Response) => {
         await releaseEmailDomainClaim(normalizedDomain, userId);
         return res.status(500).json({ message: 'Failed to register domain in Resend' });
       }
+
+      await recordEmailDomainHolder(normalizedDomain, userId);
 
       const newEntry = {
         id: domainResult.id,
@@ -6677,6 +6694,7 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
     // ConditionalCheckFailedException is already treated as a no-op inside the service), so a
     // retry after a real failure here is always safe, whereas the reverse order risks a
     // permanent lockout with nothing to retry against.
+    await recordEmailDomainHolder(removedEntry.domain.trim().toLowerCase(), userId); // ENG-3401: so it can be registered again by the same account
     await releaseEmailDomainClaim(removedEntry.domain, userId);
 
     // The removed entry can be a legacy scalar-field domain that was never actually persisted

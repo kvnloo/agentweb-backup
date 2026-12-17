@@ -1407,6 +1407,12 @@ router.put("/users/:userId/email-sender", async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
+    // ENG-3401: staff assigning a domain makes this account the one it is registered to.
+    if (typeof emailDomain === 'string' && emailDomain.trim()) {
+      const { recordEmailDomainHolder } = await import("../services/emailDomainClaimService");
+      await recordEmailDomainHolder(emailDomain.trim().toLowerCase(), userId);
+    }
+
     // Update the user's email sender configuration
     const updatedUser = await userDb.updateUser(userId, {
       emailDomain,
