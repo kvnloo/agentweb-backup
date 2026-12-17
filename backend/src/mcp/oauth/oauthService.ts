@@ -408,10 +408,12 @@ export class McpOAuthService {
     if (clientId !== undefined && record.clientId !== clientId) return null;
     if (redirectUri !== undefined && record.redirectUri !== redirectUri) return null;
 
-    // A client verifier always wins. Without one, only a secret-authenticated client may redeem a
-    // code whose challenge the server minted itself (and the server's verifier must still match).
-    const verifier = codeVerifier
-      || (clientAuthenticated && clientId !== undefined && isServerVerifierFor(record.serverVerifier, record.codeChallenge)
+    // A client verifier always wins, even an empty one (which then fails). Only when the client sent
+    // none at all may a secret-authenticated client redeem a code whose challenge the server minted
+    // itself (and the server's verifier must still match).
+    const verifier = codeVerifier !== undefined
+      ? codeVerifier
+      : (clientAuthenticated && clientId !== undefined && isServerVerifierFor(record.serverVerifier, record.codeChallenge)
         ? record.serverVerifier : undefined);
     if (!verifier || typeof record.codeChallenge !== 'string' || record.codeChallengeMethod !== 'S256' ||
         !this.validatePkce(verifier, record.codeChallenge, record.codeChallengeMethod)) return null;
