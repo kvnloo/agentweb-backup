@@ -45,16 +45,38 @@ let warnedMissing = false;
 let warnedClock = false;
 const inflight = new Set();
 
+let warnedPayment = false;
+/**
+ * Records one payment or refund with the kit, writes it to disk, and starts a send (two passes, as for sign-ups) that shutdown waits for: a row left to the kit's hourly
+ * timer would die with the instance on a deploy, and Stripe, having got its 200, does not deliver the event again. Missing secrets are not an error here (nothing to do);
+ * only a refused input is ({ ok: false }).
+ */
 async function recordPayment(method, input) {
   const { aim, sender } = init();
   if (!sender) return;
   const before = logTrouble(aim);
-  if (aim[method](input)?.ok !== true) return { ok: false };
+  const r = aim[method](input);
+  if (r?.ok !== true) {
+    if (['missing_secret', 'skipped', 'off', 'not_set'].includes(r?.error)) {
+      if (!warnedPayment) { warnedPayment = true; console.warn(`[csuite] payments are not recorded: ${r.error}`); }
+      return;
+    }
+    return { ok: false };
+  }
   await aim.flush();
   if (logTrouble(aim) !== before) {
     state = undefined;
     throw new Error('Payment attribution log write failed');
   }
+  const run = (async () => {
+    for (let pass = 0; pass < 2; pass++) {
+      if (Date.now() < quietUntil) return;
+      const last = await sender.send();
+      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return; }
+    }
+  })().catch((e) => failOpen(e));
+  inflight.add(run);
+  run.finally(() => inflight.delete(run));
 }
 
 export const paid = (input) => recordPayment('paid', input);

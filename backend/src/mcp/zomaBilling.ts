@@ -762,13 +762,19 @@ export async function reportZomaBillableCall(
 // ---------------------------------------------------------------------------------------------
 
 type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+  /** False when nothing would be recorded (no connection key): the Stripe lookups are then skipped too. */
+  ready?: () => Promise<boolean>;
   retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
   retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
 };
 
-const stripeObjectId = (ref: unknown, prefix: string): string | undefined => {
+/** Events nothing else handles: they are acknowledged after attribution and never reach the CRM mirror (which would write a `payment.updated` row for an Emma payment). */
+export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+
+const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
   const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
-  return typeof id === 'string' && id.startsWith(prefix) && id.length > prefix.length && SAFE_ID.test(id) ? id : undefined;
+  const prefixes = typeof prefix === 'string' ? [prefix] : prefix;
+  return typeof id === 'string' && prefixes.some((p) => id.startsWith(p) && id.length > p.length) && SAFE_ID.test(id) ? id : undefined;
 };
 const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
 
@@ -778,6 +784,8 @@ export async function recordZomaStripeAttribution(
   deps: StripeAttributionDeps,
 ): Promise<void> {
   if (['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase())) return;
+  if (!ZOMA_MEASUREMENT_EVENT_TYPES.has(event.type)) return;
+  if (deps.ready && !(await deps.ready())) return; // no connection key: nothing would be recorded, so no Stripe lookups either
   const obj = event.data.object;
   const checkDelivery = (result: import('../services/signupAttribution').SignupPaymentResult) => {
     if (result && result.ok === false) {
@@ -797,9 +805,12 @@ export async function recordZomaStripeAttribution(
     const currency = typeof obj?.currency === 'string' ? obj.currency.toLowerCase() : '';
     if (!paymentId || obj.object !== 'payment_intent' || obj.status !== 'succeeded' || !positiveCents(obj.amount_received) || !/^[a-z]{3}$/.test(currency)) return;
     const accountId = await accountFor(obj);
-    if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true }));
+    const paidAt = Number.isSafeInteger(obj.created) && obj.created > 0 ? obj.created * 1000 : undefined; // when Stripe says it was paid, so a redelivery days later lands on the right day
+    if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true, ...(paidAt ? { paidAt } : {}) }));
   } else if (['refund.created', 'refund.updated', 'charge.refund.updated'].includes(event.type) && deps.refunded) {
-    const refundId = stripeObjectId(obj?.id, 're_');
+    // The kit's refunded() carries no live/test flag, so only a live-mode refund is reported (a test refund would otherwise count as real money).
+    if (event.livemode !== true) return;
+    const refundId = stripeObjectId(obj?.id, ['re_', 'pyr_']); // pyr_: the refund of a non-card (py_) payment
     const paymentId = stripeObjectId(obj?.payment_intent, 'pi_');
     if (!refundId || !paymentId || obj.object !== 'refund' || obj.status !== 'succeeded' || !positiveCents(obj.amount)) return;
     const payment = await deps.retrievePayment(paymentId);
@@ -809,9 +820,11 @@ export async function recordZomaStripeAttribution(
   }
 }
 
+/** Short and without retries: these lookups run for measurement only, so a slow Stripe must cost seconds, never minutes. */
+const ATTRIBUTION_LOOKUP = { timeout: 5000, maxNetworkRetries: 0 } as const;
 export const zomaStripeAttributionLookups = {
-  retrievePayment: (id: string) => stripe().paymentIntents.retrieve(id),
-  retrieveCustomer: (id: string) => stripe().customers.retrieve(id),
+  retrievePayment: (id: string) => stripe().paymentIntents.retrieve(id, {}, ATTRIBUTION_LOOKUP),
+  retrieveCustomer: (id: string) => stripe().customers.retrieve(id, {}, ATTRIBUTION_LOOKUP),
 };
 
 function subscriptionMetadataOfInvoice(invoice: any): Record<string, string> | undefined {

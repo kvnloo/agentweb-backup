@@ -5,7 +5,10 @@ import { signupPaymentAttribution } from '../services/signupAttributionService';
 import { stripeService } from '../services/stripeService';
 
 jest.mock('../services/stripeService', () => ({ stripeService: { constructWebhookEvent: jest.fn() } }));
+jest.mock('../services/serverSignalEmitter', () => ({ emitStripeSignals: jest.fn(), emitAccountSignal: jest.fn() }));
+import { emitStripeSignals } from '../services/serverSignalEmitter';
 
+const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
 let previousEnabled: string | undefined;
 beforeEach(() => {
   previousEnabled = process.env.SIGNUP_ATTRIBUTION_ENABLED;
@@ -20,6 +23,7 @@ const payment = { id: 'pi_1', object: 'payment_intent', status: 'succeeded', amo
 const refund = { id: 're_1', object: 'refund', status: 'succeeded', amount: 25, payment_intent: 'pi_1' };
 const event = (type: string, object: unknown, livemode: unknown = true, id = 'evt_1') => ({ id, type, livemode, data: { object } });
 const setup = () => ({
+  ready: jest.fn(async () => true),
   paid: jest.fn(async () => {}), refunded: jest.fn(async () => {}),
   retrievePayment: jest.fn(async () => payment),
   retrieveCustomer: jest.fn(async () => ({ id: 'cus_1', metadata: { product: 'zoma_plan', zomaBillingUserId: 'user_1' } })),
@@ -82,7 +86,8 @@ it('rejects invalid signatures and ACKs signed payments even when attribution th
   const stripe = new Stripe('sk_test_fixture');
   const key = 'local-signature-fixture';
   jest.mocked(stripeService.constructWebhookEvent).mockImplementation((body, signature) => stripe.webhooks.constructEvent(body, signature, key));
-  jest.spyOn(zomaStripeAttributionLookups, 'retrieveCustomer').mockResolvedValue(await setup().retrieveCustomer() as Stripe.Customer);
+  jest.spyOn(zomaStripeAttributionLookups, 'retrieveCustomer').mockResolvedValue(await setup().retrieveCustomer() as never);
+  jest.spyOn(signupPaymentAttribution, 'ready').mockResolvedValue(true);
   const paid = jest.spyOn(signupPaymentAttribution, 'paid').mockRejectedValue(new TypeError('not for logs'));
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -97,14 +102,57 @@ it('rejects invalid signatures and ACKs signed payments even when attribution th
     expect(paid).not.toHaveBeenCalled();
     const valid = response();
     await handleWebhook(request(body), valid as never);
+    await settle();
     expect(paid).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith('[zoma-stripe-attribution]', 'TypeError');
     expect(valid.json).toHaveBeenCalledWith({ received: true });
     paid.mockResolvedValue({ ok: false });
     const replay = response();
     await handleWebhook(request(body), replay as never);
+    await settle();
     expect(warn).toHaveBeenCalledWith('[zoma-stripe-attribution]', 'SignupPaymentAttributionRefused');
     expect(replay.json).toHaveBeenCalledWith({ received: true });
+  } finally {
+    jest.restoreAllMocks();
+  }
+});
+
+it('does nothing, and makes no Stripe lookup, when nothing would be recorded (no connection key)', async () => {
+  const deps = setup();
+  deps.ready.mockResolvedValue(false);
+  await recordZomaStripeAttribution(event('payment_intent.succeeded', payment), deps);
+  await recordZomaStripeAttribution(event('refund.created', refund), deps);
+  expect(deps.retrieveCustomer).not.toHaveBeenCalled();
+  expect(deps.retrievePayment).not.toHaveBeenCalled();
+  expect(deps.paid).not.toHaveBeenCalled();
+});
+
+it('reports a refund only from a live-mode event (the kit\'s refund row has no live flag), accepts a pyr_ refund id, and passes the time Stripe says it was paid', async () => {
+  const deps = setup();
+  await recordZomaStripeAttribution(event('refund.created', refund, false), deps);
+  expect(deps.refunded).not.toHaveBeenCalled();
+  await recordZomaStripeAttribution(event('refund.created', { ...refund, id: 'pyr_9' }), deps);
+  expect(deps.refunded).toHaveBeenCalledWith(expect.objectContaining({ refundId: 'pyr_9' }));
+  await recordZomaStripeAttribution(event('payment_intent.succeeded', { ...payment, created: 1_760_000_000 }), deps);
+  expect(deps.paid).toHaveBeenCalledWith(expect.objectContaining({ paidAt: 1_760_000_000_000 }));
+  await recordZomaStripeAttribution(event('payment_intent.succeeded', { ...payment, created: 'soon' }, true, 'evt_3'), deps);
+  expect((deps.paid.mock.calls[1] as unknown[])[0]).not.toHaveProperty('paidAt');
+});
+
+it('never delays the Stripe answer: a hung lookup still gets {received:true}, and a measurement-only event does not reach the CRM mirror or the signal emitter', async () => {
+  const stripe = new Stripe('sk_test_fixture');
+  const key = 'local-signature-fixture';
+  jest.mocked(stripeService.constructWebhookEvent).mockImplementation((body, signature) => stripe.webhooks.constructEvent(body, signature, key));
+  jest.spyOn(signupPaymentAttribution, 'ready').mockResolvedValue(true);
+  jest.spyOn(zomaStripeAttributionLookups, 'retrieveCustomer').mockImplementation(() => new Promise(() => {})); // Stripe never answers
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const body = JSON.stringify(event('payment_intent.succeeded', payment));
+  const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: key });
+  const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+  try {
+    await handleWebhook({ body: Buffer.from(body), headers: { 'stripe-signature': signature } } as never, res as never);
+    expect(res.json).toHaveBeenCalledWith({ received: true });
+    expect(emitStripeSignals).not.toHaveBeenCalled();
   } finally {
     jest.restoreAllMocks();
   }
