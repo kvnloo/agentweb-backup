@@ -303,7 +303,7 @@ describe('a pinned LinkedIn account must belong to the sequence owner (ENG-2205)
     expect(mockResolveLinkedInAccountForWrite).toHaveBeenCalledTimes(1);
     expect(mockResolveLinkedInAccountForWrite.mock.invocationCallOrder[0])
       .toBeGreaterThan((mockLi.resolveAccountId as jest.Mock).mock.invocationCallOrder[0]);
-    expect(mockLi.resolveAccountId).toHaveBeenCalledWith('user-1');
+    expect(mockLi.resolveAccountId).toHaveBeenCalledWith('user-1', { ownOnly: true });
     expect(stats.errors).toBe(0);
     expect(mockLi.sendMessage).toHaveBeenCalledTimes(1);
   });

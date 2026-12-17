@@ -5,6 +5,13 @@
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+// The LinkedIn account is the owner's own and the write gate has room.
+jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
+  resolveLinkedInAccountForWrite: jest.fn(async (ownerUserId: string) => ({ ownerUserId })),
+  paceLinkedInWrite: jest.fn(async () => ({ refusal: null })),
+  releaseLinkedInDailySlot: jest.fn(async () => {}),
+}));
+
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),

@@ -15,6 +15,13 @@
  */
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+// The LinkedIn account is the owner's own and the write gate has room.
+jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
+  resolveLinkedInAccountForWrite: jest.fn(async (ownerUserId: string) => ({ ownerUserId })),
+  paceLinkedInWrite: jest.fn(async () => ({ refusal: null })),
+  releaseLinkedInDailySlot: jest.fn(async () => {}),
+}));
+
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -288,11 +295,14 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
       leadId: 'lead-1', email: 'mail@x.com', linkedin: 'https://linkedin.com/in/x',
     } as any);
     mockLinkedIn.resolveAccountId.mockResolvedValue(null as any);
+    mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
 
     const stats = await processDueEnrollments();
 
     expect(stats.errors).toBe(1);
     expect(stats.skipped).toBe(0);
+    expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1); // tried again in 30 minutes, not on every tick
     // Must NOT advance past a step that could succeed once the account is connected.
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
