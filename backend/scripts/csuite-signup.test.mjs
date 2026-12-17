@@ -7,6 +7,7 @@ import path from 'node:path';
 import { makeCode } from '../src/aim/codes.mjs';
 import { createAim } from '../src/aim/index.mjs';
 
+const KEYS0 = { AIM_KEYS_SECRET: 'k'.repeat(40) };
 const kitEnv = { NODE_ENV: 'test', AIM_SALT: 's'.repeat(40), AIM_CODES_SECRET: 'c'.repeat(40) };
 const kitWith = (rows) => createAim({ config: { company: 'agentweb', paths: ['web'] }, env: kitEnv, log: { append: row => { rows.push(row.e); return true; } }, autoSend: false });
 
@@ -39,7 +40,7 @@ test('real kit deduplicates account events and omits PII; invalid codes are drop
 function runSignups(script, extraEnv = {}) {
   const logDir = mkdtempSync(path.join(tmpdir(), 'aim-send-'));
   const child = `
-    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead, paid, refunded } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead, paid, refunded, liveKeyReady } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
     const signup = (accountId, extra = {}) => deliverSignups([{ accountId, createdAt: new Date().toISOString(), ...extra }]);
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const until = async (what, done) => { for (let i = 0; i < 100 && !done(); i++) await pause(50); if (!done()) throw new Error('never happened: ' + what); };
@@ -403,3 +404,36 @@ test('a payment without the salt is not recorded and says so once, without throw
   assert.deepEqual(out, { calls: 0, warns: 1 });
 });
 
+test('a receipt write that fails, or never finishes, cannot stop or delay the sign-up send or its answer', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e.type)); return reply(200); };
+    const failing = await deliverSignups([{ accountId: 'with-a-failing-receipt', createdAt: new Date().toISOString() }], async () => { throw new Error('db is down'); });
+    const hung = await Promise.race([deliverSignups([{ accountId: 'with-a-hanging-receipt', createdAt: new Date().toISOString() }], () => new Promise(() => {})), pause(5000).then(() => 'waited')]);
+    out({ failing, hung, sent });
+  `);
+  assert.deepEqual(out.failing, ['with-a-failing-receipt']);
+  assert.deepEqual(out.hung, ['with-a-hanging-receipt']); // the answer came back though the receipt never finished
+  assert.ok(out.sent.includes('signup.created'));
+});
+
+test('a key report is sent at once, not left for the hourly timer', () => {
+  const out = runSignups(`
+    const { recordLiveKey } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e.type)); return reply(200); };
+    await recordLiveKey({ accountId: 'acct-1', keyId: 'a55f4b5b-af64-4d3d-a7c6-4f45dfb90123', path: 'web', origin: 'new', signupCodeId: null });
+    await signupSendsSettled(5000);
+    out({ sent });
+  `, KEYS0);
+  assert.ok(out.sent.includes('key.issued'));
+});
+
+test('liveKeyReady is true only when the kit is on and both the salt and the key secret are usable', () => {
+  const ask = (env) => runSignups('out({ ready: liveKeyReady() })', env).ready;
+  assert.equal(ask({}), false); // production today: no AIM_KEYS_SECRET
+  assert.equal(ask({ AIM_KEYS_SECRET: 'k'.repeat(40) }), true);
+  assert.equal(ask({ AIM_KEYS_SECRET: 'short' }), false);
+  assert.equal(ask({ AIM_KEYS_SECRET: 'k'.repeat(40), AIM_ENABLED: '0' }), false);
+  assert.equal(ask({ AIM_KEYS_SECRET: 'k'.repeat(40), AIM_SECRET: '' }), false); // no connection key: no sender
+});
