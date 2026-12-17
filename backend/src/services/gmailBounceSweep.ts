@@ -5,8 +5,10 @@
  * A notice marks a lead do-not-contact only when ALL of these hold:
  *  - it names its failed recipient in its machine-readable part (Final-Recipient / X-Failed-Recipients), never guessed from the text;
  *  - it refers (In-Reply-To / References) to an email THIS mailbox sent, and the failed address is one of that email's recipients: a forged or unrelated notice marks nobody;
- *  - it is Gmail's own notice (sent from mailer-daemon@googlemail.com, DKIM-passed according to the first Authentication-Results header, not in Spam or Trash): anyone who has seen
- *    a Message-ID we sent could write a mail that looks like a notice for it;
+ *  - it is Gmail's own notice (sent from mailer-daemon@googlemail.com, DKIM-passed according to the first Authentication-Results header, not in Spam or Trash) AND addressed to the sender
+ *    of the email it is about (a genuine notice that was sent on to us unchanged still passes DKIM, but is addressed to someone else): anyone who has seen a Message-ID we sent could write a
+ *    mail that looks like a notice for it;
+ *  - the status code that proves it comes from a Final-Recipient block of the delivery report that names the address (X-Failed-Recipients alone can end an enrollment, never write a lead off);
  *  - the bounce is hard AND rests on a status code that names a missing recipient (the classifier ignores our own subject echoed in the notice).
  * Anything else is only counted.
  */
@@ -54,17 +56,18 @@ export async function sweepGmailBounces(
       const refs = messageIdsOf(notice);
       if (failed.length === 0 || refs.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
       // The email this mailbox sent that the notice is about.
-      const sent: Array<{ recipients: string[]; subject: string }> = [];
+      const sent: Array<{ recipients: string[]; subject: string; from: string }> = [];
       for (const ref of refs) {
         const found = await provider.getSentRecipients(userId, accountId, ref);
         if (found) sent.push(found);
       }
       if (sent.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
-      if (!isAuthenticGmailNotice(notice)) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice: never writes a lead off
+      if (!isAuthenticGmailNotice(notice, sent.map((x) => x.from))) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice, or not one addressed to this mailbox: never writes a lead off
       let handled = true;
       for (const address of failed) {
         const original = sent.find((s) => s.recipients.includes(address));
         if (!original) { result.ignored++; continue; }
+        if (!isAuthenticGmailNotice(notice, [original.from])) { result.ignored++; continue; } // addressed to the sender of THAT email
         result.ours++;
         const verdict = classifyNativeBounceWithBasis(notice, address, original.subject.replace(/^\s*(?:(?:re|fw|fwd)\s*:\s*)+/i, '').trim().toLowerCase());
         if (verdict.kind !== 'hard' || !verdict.byCode) { result.ignored++; continue; }

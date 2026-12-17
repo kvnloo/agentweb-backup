@@ -596,6 +596,7 @@ export class GmailService implements IEmailService {
       receivedAt: this.receivedAtIso(m.internalDate),
       labelIds: labels,
       authenticationResults: (m.payload?.headers || []).find((h) => h.name?.toLowerCase() === 'authentication-results')?.value || undefined,
+      toHeaders: (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'to').map((h) => h.value || ''),
     };
   }
 
@@ -655,7 +656,7 @@ export class GmailService implements IEmailService {
   }
 
   /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
-  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string } | null> {
+  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string } | null> {
     const id = String(rfc822MessageId ?? '').trim().replace(/^<|>$/g, '');
     // The id goes into a Gmail search: only a plain Message-ID is searched for, never one that could carry search operators.
     if (!id || id.length > 300 || !/^[^\s<>()"{}\\:]+$/.test(id)) return null;
@@ -666,11 +667,11 @@ export class GmailService implements IEmailService {
     const ref = data.messages?.[0];
     if (!ref?.id) return null;
     const { data: m } = await this.withQuotaRetry(() =>
-      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject'] })
+      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From'] })
     );
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
     const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.matchAll(/[^\s<>,;"]+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase().replace(/^'+/, '')).filter((r) => /^[^@\s]+@[^@\s]+$/.test(r)); // an apostrophe is part of a real local part (o'brien@x.com)
-    return { recipients: [...new Set(recipients)], subject: header('subject') };
+    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from') };
   }
 
   /**
@@ -727,8 +728,8 @@ export class GmailService implements IEmailService {
     ];
     if (ccStr) headerLines.push(`Cc: ${ccStr}`);
     if (bccStr) headerLines.push(`Bcc: ${bccStr}`);
-    if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
-    if (references) headerLines.push(`References: ${references}`);
+    if (inReplyTo) headerLines.push(`In-Reply-To: ${String(inReplyTo).replace(/[\r\n]+/g, ' ')}`);
+    if (references) headerLines.push(`References: ${String(references).replace(/[\r\n]+/g, ' ')}`);
     // ENG-2367: caller-supplied headers; CR/LF stripped so a value can't inject extra headers.
     for (const [name, value] of Object.entries(params.headers || {})) {
       const safeName = name.replace(/[^A-Za-z0-9-]/g, '');

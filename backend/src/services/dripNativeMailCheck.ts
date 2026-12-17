@@ -25,7 +25,7 @@ const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
-const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r?\n[ \t]+(?=\S)/g, ' ');
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r(?!\n)|[\u2028\u2029\u0085\u000b\u000c]/g, ' ').replace(/\r?\n[ \t]+(?=\S)/g, ' ');
 
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
@@ -158,6 +158,11 @@ export function reportForRecipient(report: string, to?: string): string {
   return mine.join('\n\n');
 }
 
+/** Whether the report has a block whose Final-Recipient names `to`. Only such a block can prove a lead dead: a notice header (X-Failed-Recipients) is not part of the server's report. */
+function hasFinalRecipientBlock(report: string, to: string): boolean {
+  return report.split(/\r?\n[ \t]*\r?\n/).some((block) => [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf).includes(to));
+}
+
 /** A hard verdict that comes from an enhanced status code that names a missing recipient (not from words in the notice): the only kind that is written down as do-not-contact. */
 function explicitHardCode(code: string, text: string): boolean {
   if (/^5\.1\.(1|2|3|6|10)$|^5\.4\.310$/.test(code)) return true;
@@ -174,11 +179,17 @@ const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, 
  * notice for it, so only a notice that passes this may write a lead off as do-not-contact. A notice from another system (Exchange, Yahoo ...) still ends the enrollment; it
  * just does not write the lead off.
  */
-export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds' | 'authenticationResults'>): boolean {
+export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds' | 'authenticationResults' | 'toHeaders'>, expectedTo: readonly string[]): boolean {
   // The raw From header, strictly: `Name <mailer-daemon@googlemail.com>` or the bare address, with no comment or second address around it (a parser that reads "the last <...>"
   // would take it out of `(<mailer-daemon@googlemail.com>) postmaster@attacker.example`).
   if (!/^(?:[^()<>@,;:\\"\[\]]*|\s*"[^"\\]*"\s*)<mailer-daemon@googlemail\.com>\s*$|^\s*mailer-daemon@googlemail\.com\s*$/i.test(String(m.from ?? ''))) return false;
   if ((m.labelIds ?? []).some((l) => l === 'SPAM' || l === 'TRASH')) return false;
+  // A genuine notice is addressed to whoever sent the email it is about. A real notice that was sent on to us unchanged (a DKIM signature stays valid when a message is re-sent) is addressed to someone else.
+  // Exactly one To header holding exactly one address, and it is the mailbox or the From of the email the notice is about.
+  const toHeaders = m.toHeaders ?? [];
+  if (toHeaders.length !== 1 || expectedTo.length === 0) return false;
+  const addressed = [...String(toHeaders[0]).slice(0, 2000).matchAll(/[^\s<>,;"()]+@[^\s<>,;"()]+/g)].map((r) => r[0].toLowerCase());
+  if (addressed.length !== 1 || !expectedTo.map((a) => addressOf(a)).filter(Boolean).includes(addressed[0])) return false;
   // Google's own first result, DKIM first, signed for exactly googlemail.com (not a longer domain that starts with it).
   return /^\s*mx\.google\.com\s*;\s*dkim=pass\s+header\.i=@googlemail\.com(?=[\s;])/i.test(String(m.authenticationResults ?? ''));
 }
@@ -216,7 +227,7 @@ export function classifyNativeBounceWithBasis(
       // A version number or a clause number in a body that quotes our own email ("WordPress 5.2.1") is not a status code.
       const at = match.index ?? 0;
       const serverSaid = source !== text || (!report && /(?:^|\D)5\d\d[ -]$/.test(source.slice(Math.max(0, at - 5), at)));
-      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, text) };
+      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, text) && (!to || hasFinalRecipientBlock(cap(message.deliveryStatusText), addressOf(to))) };
     }
   }
   if (POLICY_TEXT.test(text)) return { kind: 'policy', byCode: false };
@@ -332,7 +343,7 @@ export function evaluateSentThread(
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
       const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText.split(ORIGINAL_MESSAGE)[0]}\n${cap(m.deliveryStatusText)}`, to);
-      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m)) proven = true; why.push(`bounce:${m.id}`); }
+      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m, [own, sent.from].filter(Boolean))) proven = true; why.push(`bounce:${m.id}`); }
       continue;
     }
     if (kind === 'auto_reply') continue;
