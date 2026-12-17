@@ -4,6 +4,7 @@
  *
  *   meta_catalog_create             create a catalog in the account's business       (read-back)
  *   meta_catalog_update             rename a business-owned catalog                   (read-back)
+ *   meta_catalog_delete             delete a business-owned catalog         (preview → confirm)
  *   meta_product_feed_create        create a scheduled https feed on a catalog       (read-back)
  *   meta_product_feed_update        rename / reschedule a feed                        (read-back)
  *   meta_product_feed_delete        delete a feed                          (preview → confirm)
@@ -31,9 +32,10 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_FEED_TOOL_NAMES = [
-  'meta_catalog_create', 'meta_catalog_update',
+  'meta_catalog_create', 'meta_catalog_update', 'meta_catalog_delete',
   'meta_product_feed_create', 'meta_product_feed_update', 'meta_product_feed_delete',
   'meta_feed_upload_create', 'meta_feed_upload_get',
   'meta_feed_rule_create', 'meta_feed_rule_get', 'meta_feed_rule_delete',
@@ -49,6 +51,7 @@ type Kind = { entityType: 'CATALOG' | 'PRODUCT_FEED' | 'FEED_UPLOAD' | 'FEED_RUL
 export const CATALOG_FEED_WRITE_KIND: Partial<Record<MetaCatalogFeedToolName, Kind>> = {
   meta_catalog_create: { entityType: 'CATALOG', action: 'CREATE' },
   meta_catalog_update: { entityType: 'CATALOG', action: 'UPDATE' },
+  meta_catalog_delete: { entityType: 'CATALOG', action: 'DELETE' },
   meta_product_feed_create: { entityType: 'PRODUCT_FEED', action: 'CREATE' },
   meta_product_feed_update: { entityType: 'PRODUCT_FEED', action: 'UPDATE' },
   meta_product_feed_delete: { entityType: 'PRODUCT_FEED', action: 'DELETE' },
@@ -85,6 +88,14 @@ const obj = (properties: Record<string, unknown>, required: string[]) => ({ type
 export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
   { name: 'meta_catalog_create', description: 'Create a product catalog in this ad account\'s Meta Business portfolio. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, name: { type: 'string', description: 'Catalog name.' }, vertical: { type: 'string', enum: [...VERTICALS], description: 'What the catalog sells: commerce (products), hotels, flights, destinations, home_listings or vehicles. Omit for Meta\'s default.' } }, ['name']) },
   { name: 'meta_catalog_update', description: 'Rename a catalog owned by this ad account\'s business. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'New catalog name.' } }, ['catalog_id', 'name']) },
+  {
+    name: 'meta_catalog_delete',
+    description: 'Delete a product catalog owned by this ad account\'s business, with its products, product sets and feeds. Two calls: PREVIEW + preview_token, then confirm=true with the token. Refused while ACTIVE campaigns or ad sets of this account advertise from it, unless confirm_in_use=true; Meta also blocks deleting a catalog with live product sets in any ad account of the business, and confirm_in_use lifts that block too. Verified by read-back.',
+    inputSchema: obj({
+      ...ACCOUNT_PROP, ...CATALOG_PROP, ...CONFIRM_PROPS,
+      confirm_in_use: { type: 'boolean', description: 'Delete even though ads may be using this catalog: ACTIVE campaigns or ad sets of this account, and any ads in other ad accounts of this business (Zoma cannot check those; Meta\'s own block is lifted). They stop delivering. Only after the user explicitly accepted that.' },
+    }, ['catalog_id']),
+  },
   { name: 'meta_product_feed_create', description: 'Create a product feed on an owned catalog, optionally fetched on a schedule from an https URL. Verified by read-back. List feeds with meta_list_product_feeds.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Feed name.' }, ...SCHEDULE_PROPS }, ['catalog_id', 'name']) },
   { name: 'meta_product_feed_update', description: 'Rename or reschedule a product feed of an owned catalog. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, name: { type: 'string', description: 'New feed name. Omit to keep the current one.' }, ...SCHEDULE_PROPS }, ['catalog_id', 'feed_id']) },
   { name: 'meta_product_feed_delete', description: 'Delete a product feed (its products stop updating from it). Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id']) },
@@ -95,7 +106,9 @@ export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
   { name: 'meta_feed_rule_delete', description: 'Delete a feed rule. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, rule_id: { type: 'string', description: 'Feed rule ID, from meta_feed_rule_get.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'rule_id']) },
 ];
 
-const READ_PATH_RE = /^(act_\d+|\d+(\/(owned_product_catalogs|client_product_catalogs|product_feeds|uploads|rules))?)$/;
+const READ_PATH_RE = /^(act_\d+(\/(campaigns|adsets))?|\d+(\/(owned_product_catalogs|client_product_catalogs|product_feeds|product_sets|uploads|rules))?)$/;
+/** Ad sets / campaigns scanned for in-use checks; more than this and the check cannot prove "unused". */
+const IN_USE_SCAN_LIMIT = '500';
 const WRITE_PATH_RE = { POST: /^\d+(\/(owned_product_catalogs|product_feeds|uploads|rules))?$/, DELETE: /^\d+$/ };
 
 export interface MetaCatalogFeedDeps {
@@ -105,6 +118,36 @@ export interface MetaCatalogFeedDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3270: shadow-only risk telemetry on delete PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+const DELETE_FIELD: Partial<Record<MetaCatalogFeedToolName, 'catalog' | 'product_feed' | 'feed_rule'>> = {
+  meta_catalog_delete: 'catalog', meta_product_feed_delete: 'product_feed', meta_feed_rule_delete: 'feed_rule',
+};
+
+/**
+ * ENG-3270 (child of ENG-1970): map a catalog / product feed / feed rule delete to a risk-policy
+ * change. Deletes are irreversible. Shadow/telemetry only; returns null for non-delete tools.
+ */
+export function metaCatalogFeedDeleteToCampaignChange(
+  name: MetaCatalogFeedToolName, userId: string, accountId: string, input: Record<string, unknown>,
+): CampaignChange | null {
+  const field = DELETE_FIELD[name];
+  if (!field) return null;
+  const id = String(field === 'catalog' ? input.catalogId : field === 'product_feed' ? input.feedId : input.ruleId);
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:${field}:${id}`,
+    kind: 'delete', field, value: input, reversible: false,
+  };
+}
+
+function defaultMetaCatalogFeedShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -166,7 +209,7 @@ const scheduleUrl = (feed: any): string | undefined => feed?.schedule?.url ?? fe
 export async function runMetaCatalogFeedTool(
   name: MetaCatalogFeedToolName, userId: string, accountId: string, rawArgs: any, deps: MetaCatalogFeedDeps = defaultDeps,
 ) {
-  const { confirm, preview_token: previewToken, ...args } = rawArgs ?? {};
+  const { confirm, preview_token: previewToken, confirm_in_use: confirmInUse, ...args } = rawArgs ?? {};
   const read = async (path: string, params: Record<string, string>) => {
     if (!READ_PATH_RE.test(path)) throw new MetaToolkitRefusal('Unsupported catalog feed read.');
     try {
@@ -237,7 +280,19 @@ export async function runMetaCatalogFeedTool(
     const now = deps.now();
     const secret = deps.secret();
     const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
-    if (confirm !== true) return freshPreview();
+    if (confirm !== true) {
+      // Shadow mode (ENG-3270): no standing authorization is passed; classification is telemetry only.
+      try {
+        const change = metaCatalogFeedDeleteToCampaignChange(name, userId, accountId, fingerprintInput);
+        if (change) {
+          const pending = (deps.shadowClassify ?? defaultMetaCatalogFeedShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        }
+      } catch {
+        /* telemetry must never break a preview */
+      }
+      return freshPreview();
+    }
     if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
       return {
         ...freshPreview(),
@@ -253,7 +308,13 @@ export async function runMetaCatalogFeedTool(
     return rememberTokenOutcome(deps.tokenOutcomes, previewToken, await run());
   };
   if (confirm !== undefined || previewToken !== undefined) {
-    if (name !== 'meta_product_feed_delete' && name !== 'meta_feed_rule_delete') throw new MetaToolkitRefusal(`${name} takes no confirm / preview_token.`);
+    if (name !== 'meta_product_feed_delete' && name !== 'meta_feed_rule_delete' && name !== 'meta_catalog_delete') {
+      throw new MetaToolkitRefusal(`${name} takes no confirm / preview_token.`);
+    }
+  }
+  if (confirmInUse !== undefined) {
+    if (name !== 'meta_catalog_delete') throw new MetaToolkitRefusal('confirm_in_use applies only to meta_catalog_delete.');
+    if (typeof confirmInUse !== 'boolean') throw new MetaToolkitRefusal('confirm_in_use must be true or false.');
   }
 
   switch (name) {
@@ -280,6 +341,44 @@ export async function runMetaCatalogFeedTool(
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: after.catalogs.get(catalogId)?.name === catalogName };
       }, { id: catalogId });
+    }
+
+    case 'meta_catalog_delete': {
+      assertOnlyKeys(args, ['account_id', 'catalog_id']);
+      const catalogId = ownedCatalog(args.catalog_id, true);
+      const catalog = catalogs.get(catalogId);
+      const act = `act_${String(accountId).replace(/^act_/, '')}`;
+      const isActive = (o: any) => o?.status === 'ACTIVE' || o?.effective_status === 'ACTIVE';
+      // In use = an ACTIVE campaign of this account promoting the catalog, or an ACTIVE ad set promoting
+      // one of its product sets. Other ad accounts of the business are covered by Meta's own guard, which
+      // blocks deleting a catalog with live product sets unless allow_delete_catalog_with_live_product_set.
+      const [feeds, sets, campaigns, adsets] = await Promise.all([
+        feedsOf(catalogId),
+        read(`${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
+        read(`${act}/campaigns`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
+        read(`${act}/adsets`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
+      ]);
+      const setIds = new Set(list(sets).map((p) => String(p?.id)));
+      const users = [
+        ...list(campaigns).filter((c) => isActive(c) && String(c?.promoted_object?.product_catalog_id ?? '') === catalogId),
+        ...list(adsets).filter((a) => isActive(a) && setIds.has(String(a?.promoted_object?.product_set_id ?? ''))),
+      ];
+      const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next || sets?.paging?.next);
+      if ((users.length || scanIncomplete) && confirmInUse !== true) {
+        throw new MetaToolkitRefusal(users.length
+          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+          : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, or the catalog has more than 100 product sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
+      }
+      const preview = [
+        'PREVIEW — nothing has changed yet.',
+        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
+        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
+      ].join('\n');
+      const params: Record<string, string> = confirmInUse === true ? { allow_delete_catalog_with_live_product_set: 'true' } : {};
+      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort() }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
+        const after = await readBusinessCatalogs(read, accountId);
+        return { ok: !after.catalogs.has(catalogId) };
+      }, { id: catalogId }));
     }
 
     case 'meta_product_feed_create': {

@@ -15,7 +15,8 @@ import { mcpToolRegistry } from '../mcp/server/registry';
 // Both layers, mirroring how mcpServerCore populates the registry. The
 // additive assertions below are meaningless without the granular tools present.
 import '../mcp/server/apiTools';
-import { WORKFLOW_TOOL_NAMES } from '../mcp/server/workflowTools';
+import { WORKFLOW_TOOL_NAMES, usageWithoutBlockWhenAllowed } from '../mcp/server/workflowTools';
+import { toCustomerTokenUsage } from '../services/tokenUsageService';
 
 const CALLER = { userId: 'user-1', sessionId: 'sess-1' };
 
@@ -429,6 +430,88 @@ describe('ENG-982: responses are high-signal', () => {
     });
     // Passing the raw record through would hand internal fields to any caller.
     expect(res.content[0].text).not.toContain('passwordHash');
+  });
+
+  describe('emma_get_account_status: usageBlock only while the account is actually paused', () => {
+    const BLOCK = { headline: 'AI usage is paused', body: 'You have used your included usage.', message: 'AI usage is paused until 2027-01-01.', resetDate: '2027-01-01', resetSentence: null };
+    const run = async (usage: any) => {
+      mockMcpFetch
+        .mockResolvedValueOnce({ email: 'a@b.com', subscriptionType: 'Starter', hasBrandGuidelines: true })
+        .mockResolvedValueOnce(usage);
+      const res: any = await tool('emma_get_account_status').execute({}, CALLER);
+      return JSON.parse(res.content[0].text);
+    };
+
+    it('an account that is allowed is not told "AI usage is paused": usageBlock is left out, the rest of usage is unchanged', async () => {
+      const body = await run({ allowed: true, month: '2026-12', costPercentUsed: 12, usageBlock: BLOCK });
+      expect(body.usage).toEqual({ allowed: true, month: '2026-12', costPercentUsed: 12 });
+      expect(JSON.stringify(body)).not.toContain('paused');
+    });
+
+    it('a paused account (allowed: false) still gets the full usageBlock, unchanged', async () => {
+      const body = await run({ allowed: false, month: '2026-12', usageBlock: BLOCK });
+      expect(body.usage).toEqual({ allowed: false, month: '2026-12', usageBlock: BLOCK });
+    });
+
+    it.each([
+      ['no allowed field', { month: '2026-12', usageBlock: BLOCK }],
+      ['allowed not a boolean true', { allowed: 'true', usageBlock: BLOCK }],
+      ['allowed null', { allowed: null, usageBlock: BLOCK }],
+    ])('usage with %s is passed through untouched (only an explicit allowed: true drops it)', async (_label, usage) => {
+      const body = await run(usage);
+      expect(body.usage).toEqual(usage);
+    });
+
+    it('an allowed account whose usage has no usageBlock key is unchanged', async () => {
+      expect((await run({ allowed: true, month: '2026-12' })).usage).toEqual({ allowed: true, month: '2026-12' });
+    });
+
+    it('a failed usage lookup (null) is still reported as null', async () => {
+      expect((await run(null)).usage).toBeNull();
+    });
+
+    it('a usage value that is not an object is passed through by the helper', () => {
+      expect(usageWithoutBlockWhenAllowed('plain')).toBe('plain');
+      expect(usageWithoutBlockWhenAllowed(undefined)).toBeUndefined();
+      expect(usageWithoutBlockWhenAllowed([1, 2])).toEqual([1, 2]);
+    });
+
+    describe('with the real /api/subscription/usage producer (toCustomerTokenUsage), not a hand-written payload', () => {
+      const STATUS: any = {
+        allowed: true, warning: false, used: 0, allowance: null, bonus: 0, effectiveAllowance: null, percentUsed: 0, month: '2026-12',
+        costUsed: 1.5, costAllowance: 40, costPercentUsed: 4, costEnforced: true,
+      };
+
+      it('a paused account keeps the whole usageBlock the endpoint built', async () => {
+        const wire = JSON.parse(JSON.stringify(toCustomerTokenUsage({ ...STATUS, allowed: false, costPercentUsed: 106 })));
+        const body = await run(wire);
+        expect(wire.usageBlock.headline).toMatch(/paused/i);
+        expect(body.usage.usageBlock).toEqual(wire.usageBlock);
+      });
+
+      it('a pay-as-you-go account whose cap is reached keeps its block, with the reason', async () => {
+        const wire = JSON.parse(JSON.stringify(toCustomerTokenUsage({ ...STATUS, allowed: false, paygBlock: { reason: 'payg_cap_reached' } })));
+        const body = await run(wire);
+        expect(body.usage.usageBlock).toEqual(wire.usageBlock);
+        expect(body.usage.usageBlock.reason).toBe('payg_cap_reached');
+      });
+
+      it('a pay-as-you-go account past its plan pool but covered (allowed, overage active) is not told it is paused; overage stays', async () => {
+        const wire = JSON.parse(JSON.stringify(toCustomerTokenUsage({ ...STATUS, allowed: true, costPercentUsed: 120, overage: { active: true, percentOfCap: 30 } })));
+        expect(wire.usageBlock.headline).toMatch(/paused/i); // the endpoint still builds it; the tool must not repeat it
+        const body = await run(wire);
+        expect(body.usage.usageBlock).toBeUndefined();
+        expect(body.usage.overage).toEqual({ active: true, percentOfCap: 30 });
+        expect(body.usage.allowed).toBe(true);
+        expect(JSON.stringify(body)).not.toMatch(/paused/i);
+      });
+    });
+
+    it('does not change the object it was given', () => {
+      const original = { allowed: true, usageBlock: BLOCK };
+      usageWithoutBlockWhenAllowed(original);
+      expect(original).toEqual({ allowed: true, usageBlock: BLOCK });
+    });
   });
 
   it('emma_get_account_status still reports the account when the usage lookup fails', async () => {

@@ -8,6 +8,7 @@ import { agentModeService } from '../services/agentModeService';
 import { resendService } from '../services/resendService';
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { externalCrmSyncService } from '../services/externalCrmSyncService';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 // Mock dependencies
 jest.mock('../services/orgLeadNotificationService', () => ({
@@ -1114,6 +1115,46 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
           expect.objectContaining({ autoSendStatus: 'skipped_smartlead' }),
           expect.any(String),
         );
+      });
+
+      describe('a lead in a Lemlist campaign', () => {
+        const CAMPAIGN = 'cam_abcd1234';
+        const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+        // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+        const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+          ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+          ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+          ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+          ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+          ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+        ];
+        const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+        beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+        afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+        const submit = async (system: Record<string, unknown>) => {
+          (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+          (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_pushed', listId: 'list_123', email: 'pushed@example.com' });
+          (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead_pushed', email: 'pushed@example.com', system });
+          await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'pushed@example.com', firstName: 'Pushed' });
+          await new Promise((r) => setTimeout(r, 200));
+        };
+        // This lead's own alert: a slow alert of an earlier test can land in the mock while this one waits.
+        const alertStatus = () => (leadListAlertService.notifyLeadListOwnerIfConfigured as jest.Mock).mock.calls.filter(c => c[1]?.leadId === 'lead_pushed').at(-1)?.[3]?.autoSendStatus;
+
+        it('is not auto-emailed when its marker is signed', async () => {
+          await submit({ [`lemlist_${CAMPAIGN}`]: signed('pushed@example.com') });
+          expect(resendService.sendEmail).not.toHaveBeenCalled();
+          expect(alertStatus()).toBe('skipped_lemlist');
+        });
+
+        it('is not held back by a released or forged marker', async () => {
+          for (const [what, system] of [['released', { [`lemlist_${CAMPAIGN}`]: signed('pushed@example.com', 'released') }], ...forged('pushed@example.com')] as Array<[string, Record<string, unknown>]>) {
+            await submit(system);
+            expect([what, alertStatus() === 'skipped_lemlist']).toEqual([what, false]);
+            expect([what, alertStatus() === undefined]).toEqual([what, false]); // the auto-send step was reached
+          }
+        });
       });
 
       it('skips auto-send for a lead that is do-not-contact (an unsubscribed lead resubmitting a form must not be emailed)', async () => {

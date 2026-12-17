@@ -19,7 +19,7 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { metaService } from './metaService';
 import { chatbotDb } from './chatbotService';
-import { preflightMetaTrackingGate } from './metaTrackingPreflight';
+import { buildMetaPreflightMessage, isUnmeasurableByDesign, preflightMetaTrackingGate } from './metaTrackingPreflight';
 
 /** Entity types whose activation actually starts (or resumes) paid delivery. */
 const SPEND_ENTITIES = new Set(['CAMPAIGN', 'AD_SET', 'AD']);
@@ -138,6 +138,72 @@ export interface MetaGateDeps {
    * unchanged from before this field existed — the real `defaultFetchHtml` runs.
    */
   fetchHtml?: (url: string, deadlineAt?: number) => Promise<string>;
+  /**
+   * ENG-3358: read ad sets (status, optimization goal, destination type, promoted object) from
+   * Meta at check time. Injectable for tests. Must throw when the read fails — an unreadable
+   * goal falls back to the full pixel check, never to an exemption. `deadlineAt` is the launch
+   * budget; a read that cannot finish inside it must throw.
+   */
+  readAdSets?: (query: MetaAdSetQuery, creds: MetaGateCredentials, deadlineAt?: number) => Promise<MetaGateAdSet[]>;
+  /**
+   * ENG-3358: the hosts a pixel recorded events from in the last 7 days (Meta `/stats`,
+   * aggregation=host). Injectable for tests. Throws when the stats cannot be read. May stop paging
+   * as soon as `stopAt` matches a host, and returns what it read when `deadlineAt` passes.
+   */
+  pixelEventHosts?: (
+    pixelId: string, accessToken: string, deadlineAt?: number, stopAt?: (host: string) => boolean,
+  ) => Promise<Array<{ host: string; count: number }>>;
+}
+
+/** ENG-3358: which ad sets a launch check reads. */
+export type MetaAdSetQuery = { campaignId: string } | { adSetId: string } | { adId: string };
+
+/** ENG-3358: the ad set fields the launch check decides on, as read from Meta. */
+export interface MetaGateAdSet {
+  id: string;
+  name?: string;
+  status?: string;
+  campaignStatus?: string;
+  optimizationGoal?: string;
+  destinationType?: string;
+  promotedObject?: Record<string, any>;
+}
+
+/**
+ * ENG-3358: what the write is, so the gate can find the ad sets it puts live. Without a scope the
+ * gate runs the plain pixel check on every destination, exactly as before.
+ */
+export interface MetaGateScope {
+  entityType: string;
+  action: string;
+  adSetId?: string;
+  adId?: string;
+  params?: any;
+  /** Preview-time check (Meta Toolkit): decide, but write no ledger row. */
+  dryRun?: boolean;
+}
+
+/**
+ * ENG-3358: optimization goals that Meta optimizes without a pixel event, so a page with no pixel
+ * does not block them. An explicit allowlist: any other goal — including one Meta adds later,
+ * LANDING_PAGE_VIEWS, OFFSITE_CONVERSIONS and VALUE — keeps the pixel check.
+ */
+export const META_GOALS_WITHOUT_PIXEL: ReadonlySet<string> = new Set([
+  'LINK_CLICKS', 'IMPRESSIONS', 'REACH', 'POST_ENGAGEMENT', 'THRUPLAY',
+  'TWO_SECOND_CONTINUOUS_VIDEO_VIEWS', 'PAGE_LIKES', 'EVENT_RESPONSES', 'AD_RECALL_LIFT',
+  'LEAD_GENERATION', 'QUALITY_LEAD', 'CONVERSATIONS', 'QUALITY_CALL', 'VISIT_INSTAGRAM_PROFILE',
+  'REMINDERS_SET',
+]);
+
+/** ENG-3358: an UPDATE that changes an existing ad set's optimization goal. */
+export function isMetaOptimizationGoalChange(entityType: string, action: string, params: any): boolean {
+  return entityType === 'AD_SET' && action === 'UPDATE' &&
+    typeof params?.optimization_goal === 'string' && params.optimization_goal.trim() !== '';
+}
+
+/** ENG-3358: an app destination is measured by the app SDK, not a web pixel. */
+function isAppDestination(adSet: MetaGateAdSet): boolean {
+  return String(adSet.destinationType ?? '').toUpperCase() === 'APP' || !!adSet.promotedObject?.application_id;
 }
 
 /** How far back counts as "recent" when explaining a block. */
@@ -293,6 +359,211 @@ async function defaultPixelHasRecentActivity(pixelId: string, accessToken: strin
     deadlineAt,
   );
   return Array.isArray(res.data?.data) && res.data.data.length > 0;
+}
+
+const GATE_ADSET_FIELDS = 'id,name,status,optimization_goal,destination_type,promoted_object,account_id,campaign{status}';
+/** Pages of a campaign's ad sets the check reads; past this it cannot see them all, so it fails closed. */
+const GATE_ADSET_MAX_PAGES = 10;
+
+function toGateAdSet(data: any, accountId: string): MetaGateAdSet {
+  if (!data?.id) throw new Error('Meta returned an ad set without an id');
+  // An ad set from another ad account is not this launch's ad set; its goal must not exempt anything.
+  const owner = String(data.account_id ?? '').replace(/^act_/, '');
+  if (owner && owner !== String(accountId).replace(/^act_/, '')) throw new Error('the ad set belongs to a different ad account');
+  return {
+    id: String(data.id),
+    name: typeof data.name === 'string' ? data.name : undefined,
+    status: data.status != null ? String(data.status).toUpperCase() : undefined,
+    campaignStatus: data.campaign?.status != null ? String(data.campaign.status).toUpperCase() : undefined,
+    optimizationGoal: data.optimization_goal != null ? String(data.optimization_goal).toUpperCase() : undefined,
+    destinationType: data.destination_type != null ? String(data.destination_type).toUpperCase() : undefined,
+    promotedObject: data.promoted_object && typeof data.promoted_object === 'object' ? data.promoted_object : undefined,
+  };
+}
+
+/** Per-call Graph timeout clamped to what is left of the caller's budget. */
+function clampedTimeout(deadlineAt?: number): number {
+  return deadlineAt !== undefined
+    ? Math.max(1_000, Math.min(GATE_GRAPH_CALL_TIMEOUT_MS, deadlineAt - Date.now()))
+    : GATE_GRAPH_CALL_TIMEOUT_MS;
+}
+
+/**
+ * ENG-3358 default: read the ad sets a launch puts live, straight from Graph. Throws on any
+ * failure, including running out of the launch budget, so the caller runs the full pixel check.
+ */
+async function defaultReadAdSets(query: MetaAdSetQuery, creds: MetaGateCredentials, deadlineAt?: number): Promise<MetaGateAdSet[]> {
+  const axios = (await import('axios')).default;
+  const apiVersion = process.env.META_API_VERSION || 'v25.0';
+  const get = (path: string, params: Record<string, any>) => {
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      return Promise.reject(new Error('the ad set read ran out of the launch time budget'));
+    }
+    return withOneTransientRetry(async () => axios.get(
+      `https://graph.facebook.com/${apiVersion}/${path}`,
+      { params: { ...params, access_token: creds.accessToken }, timeout: clampedTimeout(deadlineAt) },
+    ), deadlineAt);
+  };
+  if ('adId' in query) {
+    const { data } = await get(query.adId, { fields: 'adset_id' });
+    if (!data?.adset_id) throw new Error('the ad reported no ad set');
+    return defaultReadAdSets({ adSetId: String(data.adset_id) }, creds, deadlineAt);
+  }
+  if ('adSetId' in query) {
+    const { data } = await get(query.adSetId, { fields: GATE_ADSET_FIELDS });
+    return [toGateAdSet(data, creds.accountId)];
+  }
+  const out: MetaGateAdSet[] = [];
+  let after: string | undefined;
+  for (let page = 0; page < GATE_ADSET_MAX_PAGES; page++) {
+    const { data } = await get(`${query.campaignId}/adsets`, { fields: GATE_ADSET_FIELDS, limit: 100, ...(after ? { after } : {}) });
+    out.push(...((data?.data ?? []) as any[]).map(a => toGateAdSet(a, creds.accountId)));
+    after = data?.paging?.next ? data?.paging?.cursors?.after : undefined;
+    if (!after) return out;
+  }
+  throw new Error('the campaign has more ad sets than the launch check can read');
+}
+
+/** Pages of a pixel's `/stats` the lift reads before giving up on finding the domain. */
+const GATE_PIXEL_STATS_MAX_PAGES = 20;
+
+/**
+ * ENG-3358 default: the hosts a pixel recorded events from, following `/stats` paging. Stops at
+ * the first host `stopAt` accepts, at the page cap, or when `deadlineAt` passes — returning what
+ * it read so far, which only ever means less evidence, never more.
+ */
+async function defaultPixelEventHosts(
+  pixelId: string, accessToken: string, deadlineAt?: number, stopAt?: (host: string) => boolean,
+): Promise<Array<{ host: string; count: number }>> {
+  const axios = (await import('axios')).default;
+  const apiVersion = process.env.META_API_VERSION || 'v25.0';
+  const since = Math.floor(Date.now() / 1000) - ACTIVITY_WINDOW_DAYS * 86400;
+  const out: Array<{ host: string; count: number }> = [];
+  let after: string | undefined;
+  for (let page = 0; page < GATE_PIXEL_STATS_MAX_PAGES; page++) {
+    if (page > 0 && deadlineAt !== undefined && Date.now() >= deadlineAt) break;
+    const res = await withOneTransientRetry(async () => axios.get(
+      `https://graph.facebook.com/${apiVersion}/${pixelId}/stats`,
+      {
+        params: { aggregation: 'host', start_time: since, access_token: accessToken, ...(after ? { after } : {}) },
+        timeout: clampedTimeout(deadlineAt),
+      },
+    ), deadlineAt);
+    const rows: any[] = Array.isArray((res.data as any)?.data) ? (res.data as any).data : [];
+    const hosts = rows.flatMap(row => (Array.isArray(row?.data) ? row.data : []))
+      .map((e: any) => ({ host: String(e?.value ?? ''), count: Number(e?.count ?? 0) }))
+      .filter(e => e.host);
+    out.push(...hosts);
+    if (stopAt && hosts.some(h => h.count > 0 && stopAt(h.host))) break;
+    const paging = (res.data as any)?.paging;
+    after = paging?.next ? paging?.cursors?.after : undefined;
+    if (!after) break;
+  }
+  return out;
+}
+
+function domainOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * ENG-3358: the first pixel that recorded events from this destination's domain in the last 7
+ * days. Domain-level, unlike the account-level hint below: a dark lander on a domain the pixel
+ * never saw stays blocked. Unreadable stats count as nothing seen.
+ */
+async function pixelSeeingDomain(
+  pixelIds: string[], url: string, accessToken: string, deps: MetaGateDeps, deadlineAt: number,
+): Promise<{ pixelId: string; domain: string } | undefined> {
+  const domain = domainOf(url);
+  if (!domain) return undefined;
+  const read = deps.pixelEventHosts ?? defaultPixelEventHosts;
+  const onDomain = (host: string) => {
+    const h = host.toLowerCase().replace(/^www\./, '');
+    return h === domain || h.endsWith(`.${domain}`);
+  };
+  for (const pixelId of pixelIds) {
+    if (Date.now() >= deadlineAt) return undefined;
+    try {
+      const hosts = await read(pixelId, accessToken, deadlineAt, onDomain);
+      if (hosts.some(({ host, count }) => count > 0 && onDomain(host))) return { pixelId, domain };
+    } catch {
+      // Unreadable stats are not evidence the pixel is installed.
+    }
+  }
+  return undefined;
+}
+
+/** ENG-3358: an ad set Meta reports as not ACTIVE. Missing status is not known to be off. */
+function isKnownOff(adSet: MetaGateAdSet): boolean {
+  return !!adSet.status && adSet.status !== 'ACTIVE';
+}
+
+/**
+ * ENG-3358: the ad sets a plan puts live. A campaign activation starts every ad set not known to
+ * be off (an unreadable status is gated, not skipped); ad set and ad writes start the one they name.
+ */
+function adSetsInScope(plan: Extract<GoalPlan, { kind: 'goals' }>): MetaGateAdSet[] {
+  return plan.level === 'CAMPAIGN' ? plan.adSets.filter(a => !isKnownOff(a)) : plan.adSets;
+}
+
+type GoalPlan =
+  | { kind: 'legacy' }
+  | { kind: 'not_delivering' }
+  | { kind: 'goals'; level: 'CAMPAIGN' | 'AD_SET' | 'AD'; adSets: MetaGateAdSet[]; targetAdSetId?: string; newGoal?: string };
+
+/**
+ * ENG-3358: find the ad sets this write puts live, read from Meta (never from caller params).
+ * Campaign activation: every ad set in it not known to be off. Ad set activation or goal change: that ad set.
+ * Ad activation / CREATE / COPY_AD: the ad's ad set. Any read failure returns `legacy`, which is
+ * the full pixel check on every destination — the check never relaxes on information it lacks.
+ */
+async function planGoalCheck(
+  scope: MetaGateScope | undefined, campaignId: string | undefined, creds: MetaGateCredentials, deps: MetaGateDeps,
+  deadlineAt: number,
+): Promise<GoalPlan> {
+  const legacy: GoalPlan = { kind: 'legacy' };
+  if (!scope) return legacy;
+  const readAdSets = deps.readAdSets ?? defaultReadAdSets;
+  // Out of launch budget is a failed read: the full pixel check runs, nothing is exempted.
+  const read = (query: MetaAdSetQuery, c: MetaGateCredentials) => {
+    if (Date.now() >= deadlineAt) throw new Error('the launch time budget ran out before the ad sets could be read');
+    return readAdSets(query, c, deadlineAt);
+  };
+  const { entityType, action, params } = scope;
+  try {
+    if (entityType === 'CAMPAIGN') {
+      if (action === 'CREATE' || !campaignId) return legacy;
+      return { kind: 'goals', level: 'CAMPAIGN', adSets: await read({ campaignId }, creds) };
+    }
+    if (entityType === 'AD_SET') {
+      if (action !== 'UPDATE' || !scope.adSetId) return legacy;
+      const [adSet] = await read({ adSetId: scope.adSetId }, creds);
+      if (!adSet) return legacy;
+      const newGoal = isMetaOptimizationGoalChange(entityType, action, params)
+        ? String(params.optimization_goal).trim().toUpperCase() : undefined;
+      const activating = String(params?.status ?? '').toUpperCase() === 'ACTIVE';
+      // A goal change on an ad set that is not delivering starts nothing; activating it later is
+      // its own gated write. Unknown status counts as delivering.
+      const paused = (adSet.status && adSet.status !== 'ACTIVE') || (adSet.campaignStatus && adSet.campaignStatus !== 'ACTIVE');
+      if (newGoal && !activating && paused) return { kind: 'not_delivering' };
+      return { kind: 'goals', level: 'AD_SET', adSets: [adSet], targetAdSetId: adSet.id, newGoal };
+    }
+    if (entityType === 'AD') {
+      const named = action === 'CREATE' ? (scope.adSetId || params?.adset_id) : action === 'COPY_AD' ? params?.adset_id : undefined;
+      const query: MetaAdSetQuery | undefined = named ? { adSetId: String(named) } : scope.adId ? { adId: scope.adId } : undefined;
+      if (!query) return legacy;
+      const [adSet] = await read(query, creds);
+      if (!adSet) return legacy;
+      return { kind: 'goals', level: 'AD', adSets: [adSet], targetAdSetId: adSet.id };
+    }
+  } catch (err: any) {
+    console.warn('[META GATE] could not read ad set goals; running the full pixel check:', err?.message || err);
+  }
+  return legacy;
 }
 
 /**
@@ -552,6 +823,22 @@ export function computeMetaWriteManifestDigest(secret: string, payload: Record<s
   return computeTrackingOverrideDigest(secret, { ...call, params: metaParams });
 }
 
+/**
+ * ENG-3358: binds a Meta Toolkit tracking waiver to the exact write whose preview disclosed it.
+ * Same HMAC as the Emma override (computeTrackingOverrideDigest), over the dispatch the toolkit's
+ * preview_token already bound. Only the toolkit mints it, and only after a confirm matched a preview
+ * that stated the waiver; the dispatcher honours a waiver only when this digest matches.
+ */
+export function computeToolkitTrackingWaiverDigest(
+  secret: string,
+  dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+): string {
+  const { entity_type, action, account_id, resolvedAccountId, campaign_id, ad_set_id, ad_id, params } = dispatch;
+  return computeTrackingOverrideDigest(secret, {
+    kind: 'meta_toolkit_tracking_waiver', entity_type, action, account_id, resolvedAccountId, campaign_id, ad_set_id, ad_id, params,
+  });
+}
+
 /** Constant-time compare that tolerates a caller-supplied value of any shape/length. */
 export function trackingOverrideTokenMatches(supplied: unknown, expected: string): boolean {
   if (typeof supplied !== 'string' || supplied.length !== expected.length) return false;
@@ -576,8 +863,12 @@ export async function runMetaTrackingGate(
   adId?: string,
   pendingDestinations: string[] = [],
   pendingCreativeIds: string[] = [],
-): Promise<{ proceed: boolean; blockResult?: any }> {
+  scope?: MetaGateScope,
+): Promise<{ proceed: boolean; blockResult?: any; notes?: string[] }> {
   const { accountId, accessToken } = creds;
+  // A preview-time check (Meta Toolkit) decides without writing a ledger row; the real launch records.
+  const record = (sid: string | undefined, rec: MetaMeasurementCheckRecord) =>
+    scope?.dryRun ? Promise.resolve() : recordCheck(sid, rec);
   /*
    * ONE launch budget for the whole gate, not one per read.
    *
@@ -596,6 +887,29 @@ export async function runMetaTrackingGate(
   const gateDeadlineAt = Date.now() + META_LAUNCH_READ_MAX_MS;
   /** Budget still available to a Meta read in this gate call; floored so it is never <= 0. */
   const remainingLaunchBudgetMs = () => Math.max(1_000, gateDeadlineAt - Date.now());
+
+  // ENG-3358: which ad sets this write puts live, and what each optimizes for. Reads share the
+  // launch budget above; running out of it falls back to the full pixel check.
+  const goalPlan = await planGoalCheck(scope, campaignId, creds, deps, gateDeadlineAt);
+  if (goalPlan.kind === 'not_delivering') return { proceed: true };
+  /*
+   * Every ad set this write puts live is a verified app ad set. Its ads may carry only an app store
+   * link or no web URL at all, so "no destination" is not a failure to verify for them. It is NOT an
+   * exemption from reading the ads: an app ad set's ad can still link to a web page, and that page is
+   * checked like any other below. Ad list and creative read failures still block.
+   */
+  const live = goalPlan.kind === 'goals' ? adSetsInScope(goalPlan) : [];
+  const allLiveAreApp = live.length > 0 && live.every(isAppDestination);
+  if (goalPlan.kind === 'goals' && goalPlan.adSets.length > 0) {
+    // A complete read in which every ad set is off means the campaign activation starts nothing.
+    if (live.length === 0) {
+      await record(sessionId, {
+        accountId, campaignId, ...(adId && { adId }), action, outcome: 'passed',
+        urlResults: [], checkedAt: new Date().toISOString(),
+      });
+      return { proceed: true, notes: [] };
+    }
+  }
 
   /*
    * A CREATE that references an existing creative by id carries its destination nowhere in
@@ -657,6 +971,8 @@ export async function runMetaTrackingGate(
           failure = metaErr?.error_user_msg || metaErr?.message || err?.message || String(err);
         }
       }
+      // An app ad set's creative may have no web destination at all; a read FAILURE still blocks.
+      if (!failure && urls.length === 0 && allLiveAreApp) continue;
       if (failure || urls.length === 0) {
         const message =
           // No raw id: same rule as the sibling blocks in this function, which had theirs
@@ -721,6 +1037,11 @@ export async function runMetaTrackingGate(
   let adsTruncated = false;
   let accountWideTruncated = false;
   let destinationCameFromRequest = false;
+  // ENG-3358: the ads in scope (with their ad set) and the request's own destinations, for the goal check.
+  let scopedAds: any[] = [];
+  let requestUrls: string[] = [];
+  // Whether the ad this write names was actually read from Meta (it may have no web URL).
+  let namedAdFound = false;
   try {
     const [{ items: ads, truncated: adsListTruncated }, { pixels }] = await Promise.all([
       /*
@@ -744,6 +1065,7 @@ export async function runMetaTrackingGate(
      * level still check the campaign, since either can put several ads live at once.
      */
     const scoped = adId ? (ads ?? []).filter((a: any) => String(a?.adId) === String(adId)) : (ads ?? []);
+    namedAdFound = !!adId && scoped.length > 0;
     /*
      * `pendingDestinations` carries the destination of an ad being CREATED. It cannot come
      * from the ad list — the ad does not exist yet — so an ad created directly as ACTIVE
@@ -754,6 +1076,8 @@ export async function runMetaTrackingGate(
     // Recorded for the truncation check below: when the destination came from the REQUEST, the
     // ad list did not decide anything and its completeness is irrelevant.
     destinationCameFromRequest = fromRequest.length > 0;
+    scopedAds = scoped;
+    requestUrls = fromRequest;
     /*
      * When this write names ONE ad and carries its own destination — a creative swap, most
      * often — that destination is what will actually serve after the write, and the ad list
@@ -803,6 +1127,7 @@ export async function runMetaTrackingGate(
         await metaService.listAdsForUtmAudit(accountId, accessToken, undefined as any, { maxMs: remainingLaunchBudgetMs() });
       accountWideTruncated = !!accountWideListTruncated;
       const named = (accountWide ?? []).filter((a: any) => String(a?.adId) === String(adId));
+      namedAdFound = namedAdFound || named.length > 0;
       const found = named.flatMap((a: any) => a?.destinationUrls ?? []).filter(Boolean);
       if (found.length > 0) {
         destinationUrls = found;
@@ -810,6 +1135,16 @@ export async function runMetaTrackingGate(
     } catch {
       // Fall through to the block below: a lookup that failed is not a lookup that passed.
     }
+  }
+  /*
+   * The ad was read and has no web URL, and its ad set is a verified app ad set: an app store link
+   * or deep link only, measured by the app SDK. An ad that was NOT found still blocks below.
+   */
+  if (adId && destinationUrls.length === 0 && namedAdFound && allLiveAreApp) {
+    await record(sessionId, {
+      accountId, campaignId, adId, action, outcome: 'passed', urlResults: [], checkedAt: new Date().toISOString(),
+    });
+    return { proceed: true, notes: [] };
   }
   if (adId && destinationUrls.length === 0) {
     /*
@@ -916,6 +1251,14 @@ export async function runMetaTrackingGate(
 
   if (destinationUrls.length === 0) return { proceed: true };
 
+  if (goalPlan.kind === 'goals') {
+    const decided = await decideWithGoals({
+      plan: goalPlan, destinationUrls, scopedAds, requestUrls, pixelIds, override, deps, accessToken,
+      record: (rec) => record(sessionId, { accountId, campaignId, ...(adId && { adId }), action, checkedAt: new Date().toISOString(), ...rec }),
+    });
+    if (decided) return decided;
+  }
+
   /*
    * Its OWN budget, started here — deliberately not `gateDeadlineAt`.
    *
@@ -961,8 +1304,170 @@ export async function runMetaTrackingGate(
   };
 }
 
+/**
+ * ENG-3358: decide a launch per ad set from its optimization goal.
+ *
+ * - App ad sets skip the web pixel check only for app store links, deep links and other non-web
+ *   destinations. A web page an app ad set's ad links to is checked by that ad set's goal, like any other.
+ * - Ad sets on an allowlisted goal (META_GOALS_WITHOUT_PIXEL) are never blocked by a missing
+ *   pixel; the decision says so for each page without one.
+ * - Every other ad set keeps the pixel check. A page with no pixel in its HTML still passes for an
+ *   ad set when that ad set's own pixel (promoted_object.pixel_id, else the account's pixels)
+ *   recorded events from the page's domain in the last 7 days. Otherwise the launch blocks and
+ *   names only the ad sets still failing.
+ *
+ * Returns undefined when no ad set in scope was found, so the caller runs the full pixel check.
+ */
+async function decideWithGoals(input: {
+  plan: Extract<GoalPlan, { kind: 'goals' }>;
+  destinationUrls: string[];
+  scopedAds: any[];
+  requestUrls: string[];
+  pixelIds: string[];
+  override: boolean;
+  deps: MetaGateDeps;
+  accessToken: string;
+  record: (rec: Pick<MetaMeasurementCheckRecord, 'outcome' | 'urlResults'>) => Promise<void>;
+}): Promise<{ proceed: boolean; blockResult?: any; notes?: string[] } | undefined> {
+  const { plan, destinationUrls, scopedAds, requestUrls, pixelIds, override, deps, accessToken, record } = input;
+  const inScope = adSetsInScope(plan);
+  if (inScope.length === 0) return undefined;
+  const inScopeIds = new Set(inScope.map(a => a.id));
+  const known = new Map(plan.adSets.map(a => [a.id, a]));
+  const goalOf = (a: MetaGateAdSet) => (plan.newGoal && a.id === plan.targetAdSetId ? plan.newGoal : a.optimizationGoal);
+  const goalKind = (a: MetaGateAdSet): 'clicks' | 'gated' =>
+    META_GOALS_WITHOUT_PIXEL.has(goalOf(a) ?? '') ? 'clicks' : 'gated';
+  // How one ad set's traffic to one destination is judged.
+  const kindOf = (a: MetaGateAdSet, url: string): 'app' | 'clicks' | 'gated' =>
+    isAppDestination(a) && isUnmeasurableByDesign(url) ? 'app' : goalKind(a);
+
+  // Destination -> the ad sets that send traffic to it; null = an ad set we could not identify (gated).
+  const owners = new Map<string, Array<MetaGateAdSet | null>>();
+  const own = (url: string, owner: MetaGateAdSet | null) => {
+    if (!url) return;
+    owners.set(url, [...(owners.get(url) ?? []), owner]);
+  };
+  if (plan.level === 'AD') {
+    destinationUrls.forEach(u => own(u, inScope[0]));
+  } else {
+    for (const ad of scopedAds) {
+      const adSetId = ad?.adSetId ? String(ad.adSetId) : '';
+      let owner: MetaGateAdSet | null = null;
+      if (adSetId) {
+        if (plan.level === 'AD_SET' && !inScopeIds.has(adSetId)) continue;      // a sibling ad set
+        const adSet = known.get(adSetId);
+        if (adSet && !inScopeIds.has(adSetId)) continue;                      // not delivering
+        owner = adSet ?? null;
+      }
+      for (const u of ad?.destinationUrls ?? []) own(u, owner);
+    }
+    requestUrls.forEach(u => own(u, null));
+  }
+  const urlKind = (url: string): 'app' | 'clicks' | 'gated' => {
+    const os = owners.get(url) ?? [null];
+    if (os.some(o => !o || kindOf(o, url) === 'gated')) return 'gated';
+    return os.every(o => kindOf(o!, url) === 'app') ? 'app' : 'clicks';
+  };
+
+  const toCheck = [...owners.keys()].filter(u => urlKind(u) !== 'app');
+  if (toCheck.length === 0) {
+    await record({ outcome: 'passed', urlResults: [] });
+    return { proceed: true, notes: [] };
+  }
+  const gate = await preflightMetaTrackingGate(
+    toCheck, pixelIds, { fetchHtml: deps.fetchHtml }, Date.now() + META_LAUNCH_PREFLIGHT_MAX_MS,
+  );
+  const urlResults = gate.results.map(r => ({ url: r.url, status: r.status, mechanisms: r.mechanisms, error: r.error }));
+  const notes: string[] = [];
+  const addNote = (n: string) => { if (!notes.includes(n)) notes.push(n); };
+  const blocked: typeof gate.results = [];
+  // Per blocked destination, the gated ad sets (null = unidentified) still failing it.
+  const failing = new Map<string, Array<MetaGateAdSet | null>>();
+  const liftDeadline = Date.now() + META_LAUNCH_HINT_MAX_MS;
+  // One stats lookup per (pixels, destination), however many ad sets share them.
+  const liftCache = new Map<string, Promise<{ pixelId: string; domain: string } | undefined>>();
+  const lift = (pixels: string[], url: string) => {
+    const key = `${pixels.join(',')}|${url}`;
+    if (!liftCache.has(key)) liftCache.set(key, pixelSeeingDomain(pixels, url, accessToken, deps, liftDeadline));
+    return liftCache.get(key)!;
+  };
+  for (const r of gate.results) {
+    if (r.status === 'measured') continue;
+    if (urlKind(r.url) === 'clicks') {
+      addNote(
+        r.status === 'unverifiable'
+          ? `Could not check ${r.url} for a Meta pixel, so only clicks and impressions are sure to be measured.`
+          : r.mechanisms.length > 0
+            ? `The pixel on ${r.url} is not this account's, so only clicks and impressions will be measured.`
+            : `No Meta pixel found on ${r.url}, so only clicks and impressions will be measured.`,
+      );
+      continue;
+    }
+    const gatedOwners = (owners.get(r.url) ?? [null]).filter(o => !o || kindOf(o, r.url) === 'gated');
+    if (r.status !== 'unmeasured') {
+      failing.set(r.url, gatedOwners);
+      blocked.push(r);
+      continue;
+    }
+    // Each gated ad set needs its OWN pixel to have seen this domain: its promoted pixel, or the
+    // account's pixels when it promotes none. Evidence for one ad set never clears another.
+    const stillFailing: Array<MetaGateAdSet | null> = [];
+    for (const o of gatedOwners) {
+      const promoted = o?.promotedObject?.pixel_id ? [String(o.promotedObject.pixel_id)] : [];
+      const seen = await lift(promoted.length ? promoted : pixelIds, r.url);
+      if (seen) {
+        addNote(
+          `Pixel ${seen.pixelId} received events from ${seen.domain} in the last ${ACTIVITY_WINDOW_DAYS} days, ` +
+          `so it is installed in a way the page check cannot see.`,
+        );
+      } else {
+        stillFailing.push(o);
+      }
+    }
+    if (stillFailing.length > 0) {
+      failing.set(r.url, stillFailing);
+      blocked.push(r);
+    }
+  }
+
+  if (blocked.length === 0) {
+    await record({ outcome: 'passed', urlResults });
+    return { proceed: true, notes };
+  }
+  if (override) {
+    await record({ outcome: 'overridden', urlResults });
+    return { proceed: true, notes };
+  }
+  await record({ outcome: 'blocked', urlResults });
+  const blockingAdSets = [...new Map(
+    blocked.flatMap(r => failing.get(r.url) ?? [])
+      .filter((o): o is MetaGateAdSet => !!o)
+      .map(o => [o.id, o] as const),
+  ).values()];
+  const named = blockingAdSets
+    .map(a => `ad set "${a.name || a.id}" (optimizing for ${goalOf(a) || 'an unreadable goal'})`)
+    .join(', ');
+  const others = inScope.some(a => goalKind(a) !== 'gated')
+    ? ' Other ad sets in this launch optimize for clicks, reach or similar goals and do not need the pixel.'
+    : '';
+  const head = named
+    ? `Launch blocked by ${named}: that goal needs conversion tracking, and its landing page could not be confirmed to report to this account's pixel.${others}\n`
+    : '';
+  return {
+    proceed: false,
+    blockResult: {
+      success: false,
+      blocked: true,
+      reason: 'tracking_preflight',
+      error: head + buildMetaPreflightMessage(blocked, new Set(pixelIds)),
+      trackingCheck: { measured: false, urlResults },
+      ...(notes.length ? { trackingNotes: notes } : {}),
+    },
+  };
+}
+
 /** Audit trail is best-effort: losing the record must never break or block a launch. */
-async function record(sessionId: string | undefined, rec: MetaMeasurementCheckRecord): Promise<void> {
+async function recordCheck(sessionId: string | undefined, rec: MetaMeasurementCheckRecord): Promise<void> {
   try {
     await chatbotDb.recordMetaMeasurementCheck(sessionId || '', rec);
   } catch (err) {

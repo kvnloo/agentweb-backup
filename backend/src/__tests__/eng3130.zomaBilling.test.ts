@@ -730,3 +730,22 @@ describe('ENG-3131 funnel dedupe key', () => {
     await expect(recordZomaBillingFunnel({ ...input, dedupeKey: 'sub_1#2026-11-13T06' }, store)).resolves.toBe(true);
   });
 });
+
+describe('plan summary for zoma_status wait polling (mintLink: false)', () => {
+  it('no plan: reads the state but creates no Checkout session, customer or funnel event', async () => {
+    const d = billingDeps();
+    const summary = await getZomaPlanSummary('u1', d, { mintLink: false });
+    expect(summary).toMatchObject({ status: 'none', publish_enabled: false });
+    expect(summary?.link).toBeUndefined();
+    expect(d.createCheckoutSession).not.toHaveBeenCalled();
+    expect(d.createCustomer).not.toHaveBeenCalled();
+    expect(d.recordFunnel).not.toHaveBeenCalled();
+  });
+
+  it('control: the normal summary still mints the trial link', async () => {
+    const d = billingDeps();
+    const summary = await getZomaPlanSummary('u1', d);
+    expect(summary?.link).toBe('https://api.example.com/api/zoma/billing/checkout/cs_test_1');
+    expect(d.createCheckoutSession).toHaveBeenCalledTimes(1);
+  });
+});

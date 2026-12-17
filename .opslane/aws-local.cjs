@@ -3,6 +3,13 @@
 const endpoint = process.env.DYNAMODB_ENDPOINT;
 if (endpoint) {
   const AWS = require(require.resolve("aws-sdk", { paths: [process.cwd(), "/app"] }));
-  AWS.config.update({ dynamodb: { endpoint } });
+  const dynamodb = { endpoint };
+  // The app gives every AWS client one keep-alive https agent (backend/src/utils/awsHttpOptions.ts), which cannot
+  // send a request to a plain http endpoint: every read and write fails before it leaves. DynamoDB clients built
+  // with an agent of their own do not inherit that one.
+  if (/^http:\/\//i.test(endpoint.trim())) {
+    dynamodb.httpOptions = { agent: new (require("node:http").Agent)({ keepAlive: true }) };
+  }
+  AWS.config.update({ dynamodb });
   console.error(`[opslane-local] DynamoDB -> ${endpoint}`);
 }

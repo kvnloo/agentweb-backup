@@ -34,7 +34,7 @@ describe('agentModeAlerts utils', () => {
 
   describe('sendAgentModeOncallAlert', () => {
     it('should send alert without session ID', async () => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -53,7 +53,7 @@ describe('agentModeAlerts utils', () => {
 
     it('should create ishare link when session ID is provided', async () => {
       mockedChatbotDb.createOrReuseInteractiveShare.mockResolvedValue('https://share.example.com/abc123');
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -74,7 +74,7 @@ describe('agentModeAlerts utils', () => {
 
     it('should fallback to direct URL when ishare creation fails', async () => {
       mockedChatbotDb.createOrReuseInteractiveShare.mockRejectedValue(new Error('Failed to create share'));
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -95,7 +95,7 @@ describe('agentModeAlerts utils', () => {
     it('should use default frontend URL when env var is not set', async () => {
       delete process.env.CUSTOMER_FRONTEND_URL;
       mockedChatbotDb.createOrReuseInteractiveShare.mockRejectedValue(new Error('Failed'));
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test',
@@ -113,7 +113,7 @@ describe('agentModeAlerts utils', () => {
     });
 
     it('should include additional context in the alert', async () => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -137,7 +137,7 @@ describe('agentModeAlerts utils', () => {
     });
 
     it('should not override Session ID if provided in context', async () => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -157,7 +157,7 @@ describe('agentModeAlerts utils', () => {
     });
 
     it('should not override iShare Link if provided in context', async () => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       await sendAgentModeOncallAlert({
         subject: 'Test Subject',
@@ -179,7 +179,7 @@ describe('agentModeAlerts utils', () => {
 
   describe('dedupe / rate-limit (per user + errorClass window)', () => {
     beforeEach(() => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
     });
 
     // AC: a test firing N context-limit errors in the window files <=1 alert.
@@ -273,7 +273,7 @@ describe('agentModeAlerts utils', () => {
         now: ts,
       })).rejects.toThrow('SMTP down');
 
-      mockedEmailService.sendOncallAlert.mockResolvedValueOnce(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValueOnce('filed');
       const delivered = await sendAgentModeOncallAlert({
         subject: 'Test',
         message: 'retry, still inside the same window',
@@ -296,7 +296,7 @@ describe('agentModeAlerts utils', () => {
 
     it('a successful send still dedupes normally (failure-clear does not leak into the happy path)', async () => {
       const ts = 1_700_000_000_000;
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
 
       const first = await sendAgentModeOncallAlert({
         subject: 'Test', message: 'first', dedupeKey: 'happy-path', dedupeWindowMs: 60_000, now: ts,
@@ -353,7 +353,7 @@ describe('agentModeAlerts utils', () => {
     const EVAL_USER = 'eval_9f8e7d6c-0000-4000-8000-000000000000';
 
     beforeEach(() => {
-      mockedEmailService.sendOncallAlert.mockResolvedValue(undefined);
+      mockedEmailService.sendOncallAlert.mockResolvedValue('filed');
       mockedChatbotDb.createOrReuseInteractiveShare.mockResolvedValue('https://share.example.com/x');
     });
 

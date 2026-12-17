@@ -4,6 +4,7 @@
  */
 const mockQuery = jest.fn();
 const mockPut = jest.fn();
+const mockScan = jest.fn();
 jest.mock("aws-sdk", () => ({
   __esModule: true,
   default: {
@@ -14,7 +15,7 @@ jest.mock("aws-sdk", () => ({
         get: jest.fn().mockReturnValue({ promise: () => Promise.resolve({}) }),
         update: jest.fn().mockReturnValue({ promise: () => Promise.resolve() }),
         delete: jest.fn().mockReturnValue({ promise: () => Promise.resolve() }),
-        scan: jest.fn().mockReturnValue({ promise: () => Promise.resolve({ Items: [] }) }),
+        scan: (...a: unknown[]) => mockScan(...a),
       })),
     },
     config: { update: jest.fn() },
@@ -77,6 +78,8 @@ beforeEach(() => {
   ownsProject();
   mockPut.mockReturnValue({ promise: () => Promise.resolve() });
   mockGetVercelToken.mockResolvedValue("vercel-token");
+  // No other account holds anything: addCustomDomain asks before it calls Vercel.
+  mockScan.mockReturnValue({ promise: () => Promise.resolve({ Items: [] }) });
 });
 
 describe("POST /api/domains/custom: AgentWeb's own domains", () => {

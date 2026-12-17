@@ -32,7 +32,7 @@ import { META_TOOLKIT_MCP_RESOURCE_PATH, MCP_RESOURCE_PATH, getBackendUrl } from
 
 export type JourneyProduct = 'zoma' | 'emma_mcp' | 'emma_web' | 'unknown';
 export type KnownProduct = Exclude<JourneyProduct, 'unknown'>;
-export type SignupPath = 'oauth_direct' | 'zoma_device' | 'api_key' | 'webapp';
+export type SignupPath = 'oauth_direct' | 'zoma_device' | 'zoma_web_plan' | 'api_key' | 'webapp';
 /**
  * Internal derivation confidence. explicit: the client/user told us (resource, setup endpoint,
  * web form); inferred: from a reliable endpoint hint; unknown: no signal.
@@ -83,6 +83,12 @@ export const MCP_CONSENT_SIGNUP_SOURCE = 'mcp';
 /** First-party OAuth client used by the Zoma device flow (zomaDeviceFlow re-exports it). */
 export const ZOMA_DEVICE_OAUTH_CLIENT_ID = 'zoma-device-setup';
 
+/**
+ * First-party OAuth client for starting a Zoma plan from the website (zomaPlanStart re-exports it).
+ * Its sign-in issues no token, so it is not an MCP connection.
+ */
+export const ZOMA_PLAN_OAUTH_CLIENT_ID = 'zoma-plan-start';
+
 export const REF_PATTERN = /^[a-z0-9_-]{1,64}$/;
 export const PRODUCT_TOUCH_THROTTLE_MS = 3600 * 1000;
 
@@ -109,6 +115,12 @@ export function userHasProduct(user: { signupProduct?: unknown; products?: unkno
   if (user.signupProduct === product) return true;
   const products = user.products;
   return !!products && typeof products === 'object' && Object.prototype.hasOwnProperty.call(products, product);
+}
+
+/** Answers to "how did the assistant pick Zoma?"; anything else is dropped, never rejected. */
+export const SIGNUP_CHOICES = ['user_named', 'searched', 'memory', 'in_project', 'unsure'] as const;
+export function validateChoice(raw: unknown): string | undefined {
+  return typeof raw === 'string' && (SIGNUP_CHOICES as readonly string[]).includes(raw) ? raw : undefined;
 }
 
 export function validateRef(raw: unknown): string | undefined {
@@ -170,6 +182,8 @@ export interface SignupAttribution {
   path: SignupPath;
   client: string;
   ref?: string;
+  /** Attribution PDF 23-27: how the caller says the assistant chose Zoma (validateChoice). */
+  choice?: string;
   confidence: AttributionConfidence;
 }
 
@@ -219,6 +233,8 @@ export function createJourneyAttribution(deps: JourneyAttributionDeps): JourneyA
       if (confidence) fields.attributionConfidence = confidence;
       const ref = validateRef(attribution.ref);
       if (ref) fields.signupRef = ref;
+      const choice = validateChoice(attribution.choice);
+      if (choice) fields.signupChoice = choice;
       const names: Record<string, string> = { '#email': 'email' };
       const values: Record<string, string> = {};
       const sets = Object.entries(fields).map(([k, v]) => {

@@ -44,8 +44,9 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const CREATIVE_ASSET_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'CREATE', 'BULK_CREATE'] as const;
 /** ENG-2915: most creatives one BULK_CREATE call may build. */
@@ -96,6 +97,56 @@ export interface MetaToolkitCreativeDeps {
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   videoWaitMs: number;
+  /** ENG-3290: shadow risk telemetry for AD_CREATIVE CREATE; never changes the outcome. */
+  shadowClassify?: (change: CampaignChange, c: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/** ENG-3290: the creative a CREATE is about to send, as a CampaignChange for the risk policy. */
+export function metaCreativeCreateToCampaignChange(userId: string, accountId: string, params: any): CampaignChange {
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${String(accountId).replace(/^act_/, '')}:creative:new`,
+    kind: 'creative_copy_edit', field: 'creative',
+    value: { name: params?.name ?? null }, reversible: true,
+  };
+}
+
+function defaultMetaCreativeShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
+
+function shadowClassifyCreative(userId: string, accountId: string, params: any, deps: MetaToolkitCreativeDeps): void {
+  try {
+    const change = metaCreativeCreateToCampaignChange(userId, accountId, params);
+    const pending = (deps.shadowClassify ?? defaultMetaCreativeShadowClassify)(change, classifyCampaignChange(change, null));
+    if (pending) pending.catch(() => undefined);
+  } catch {
+    /* telemetry must never break a create */
+  }
+}
+
+/**
+ * zoma_prepare_upload readiness: a staged file can feed Meta, a Google Ads ASSET UPLOAD (ENG-2928) or
+ * an X Ads MEDIA UPLOAD (ENG-3231), so a user ready on any enabled one of them may stage.
+ */
+export async function assertZomaUploadReady(userId: string, check: typeof assertZomaWriteReady = assertZomaWriteReady): Promise<void> {
+  const xMedia = xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId);
+  try {
+    await check(userId);
+  } catch (error) {
+    if (!(error instanceof ZomaNotReadyError) || (!googleToolkitEnabled() && !xMedia)) throw error;
+    if (googleToolkitEnabled()) {
+      try {
+        await check(userId, undefined, 'google_ads');
+        return;
+      } catch (googleError) {
+        if (!(googleError instanceof ZomaNotReadyError) || !xMedia) throw googleError;
+      }
+    }
+    await check(userId, undefined, 'x_ads');
+  }
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -103,15 +154,7 @@ const s3 = async () => import('../utils/s3Utils');
 
 export const defaultDeps: MetaToolkitCreativeDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
-  // ENG-2928: a staged file can also feed a Google Ads ASSET UPLOAD, so a Google-only user may stage.
-  assertUploadReady: async (userId) => {
-    try {
-      await assertZomaWriteReady(userId);
-    } catch (error) {
-      if (!(error instanceof ZomaNotReadyError) || !googleToolkitEnabled()) throw error;
-      await assertZomaWriteReady(userId, undefined, 'google_ads');
-    }
-  },
+  assertUploadReady: (userId) => assertZomaUploadReady(userId),
   listAccounts: getAccountsByUserIdIncludingOrgShared,
   bucket: () => process.env.AWS_S3_BUCKET || 'agentweb-user-files',
   presignPut: () => {
@@ -303,6 +346,12 @@ export async function resolveZomaImageUrl(userId: string, raw: unknown, field: s
   return (await resolveAssetUrl(userId, raw, 'image', deps, field)).fetchUrl;
 }
 
+/** ENG-3231: the same rule for an X Ads video (own staged file or public https video URL). */
+export async function resolveZomaVideoUrl(userId: string, raw: unknown, field: string, depsIn: MetaToolkitCreativeDeps = defaultDeps): Promise<string> {
+  const deps = await withS3Defaults(depsIn);
+  return (await resolveAssetUrl(userId, raw, 'video', deps, field)).fetchUrl;
+}
+
 /** zoma_prepare_upload: presigned PUT for a local file under the caller's own prefix. */
 export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaToolkitCreativeDeps = defaultDeps) {
   const deps = await withS3Defaults(depsIn);
@@ -320,6 +369,7 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
   if (size !== undefined && (!Number.isFinite(size) || size <= 0 || size > max)) {
     throw new MetaToolkitRefusal(`size_bytes must be between 1 and ${max} for a ${kind}.`);
   }
+  const xLimit = kind === 'video' ? X_MEDIA_MAX_VIDEO_BYTES : ext === 'gif' ? X_MEDIA_MAX_GIF_BYTES : X_MEDIA_MAX_IMAGE_BYTES;
   try {
     await (deps.assertUploadReady ?? deps.assertReady)(userId);
   } catch (error) {
@@ -345,6 +395,10 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       // Google image assets accept PNG, JPG and GIF only, so a WebP file is not offered to Google.
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
+      // X Ads video accepts MP4/MOV only, so a WebM file is not offered to X.
+      // ...and only within X's own size limit when the size is known (a larger file would be refused after the user uploaded it).
+      (xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId) && ext !== 'webm' && (size === undefined || size <= xLimit)
+        ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads; at most ${xLimit / 1048576} MB for this file type)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }
@@ -611,6 +665,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     return { success: false, status: 'FAILED', message: `Not created, nothing was sent to Meta: ${String(preview?.error || preview?.message || 'the creative could not be prepared.')}` };
   }
+  shadowClassifyCreative(userId, accountId, params, deps);
   // ENG-2931: a transport throw, or an accepted request with no id, may still have created the
   // creative at Meta: UNCONFIRMED (check before retrying), never success and never "not created".
   let dispatched: { result: any; createdId?: string | null };

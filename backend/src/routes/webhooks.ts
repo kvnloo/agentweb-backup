@@ -24,6 +24,7 @@ import { emmaEmailService } from '../services/emmaEmailService';
 import { TEMP_EMAIL_PREFIX, TEMP_EMAIL_DOMAIN } from '../config';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
+import { isPushedToLemlist } from '../services/lemlistMarkers';
 import { pruneClickIds } from '../utils/leadSchema';
 import { resolveClientIdentityWithForwarded } from '../utils/clientIdentity';
 import { normalizeAttribution, promoteAttributionFromCustomFields } from '../types/attribution';
@@ -156,6 +157,8 @@ export async function autoEnrollLeadInSequences(
   listId: string,
   leadId: string,
   lead: { email?: string; linkedin?: string } | string,
+  /** `isNew`: the lead was created by this post. A post that merely UPDATES a lead already on the list (a cold lead imported while the sequence was a draft) is not a person giving their address. */
+  opts: { isNew?: boolean } = {},
 ): Promise<void> {
   // Channel-aware, matching the enrol routes and crm.ts's copy of this function.
   //
@@ -180,6 +183,7 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
+        ...(opts.isNew === true ? { autoEnrolled: true } : {}), // a lead that arrived by this post (ENG-3401: the outreach gate does not hold these); an update to a lead already there is held like any other
       }]);
     }
   } catch (err) {
@@ -1473,7 +1477,7 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
       // LinkedIn-only.
       void autoEnrollLeadInSequences(leadList.userId, leadList.listId, lead.leadId, {
         email: (lead as any).email ?? '', linkedin: (lead as any).linkedin ?? '',
-      });
+      }, { isNew });
 
       void (async () => {
         try {
@@ -1545,6 +1549,11 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                     if (!autoSendStatus && isPushedToSmartlead(freshLead ?? lead)) {
                       console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Smartlead`);
                       autoSendStatus = 'skipped_smartlead';
+                    }
+
+                    if (!autoSendStatus && isPushedToLemlist(freshLead ?? lead)) {
+                      console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Lemlist`);
+                      autoSendStatus = 'skipped_lemlist';
                     }
 
                     if (!autoSendStatus) {

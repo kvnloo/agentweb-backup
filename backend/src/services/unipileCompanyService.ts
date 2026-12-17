@@ -21,6 +21,7 @@ import {
   unipileCompanyCacheKey,
   type UnipileCompanyCacheKey,
 } from './unipileCompanyCacheKeys';
+import { isCacheableUnipileLookupFailure } from '../utils/unipileLookupFailure';
 
 // ─── TTLs ────────────────────────────────────────────────────────────────────
 
@@ -43,6 +44,8 @@ export interface UnipileCompanyCacheRow {
   rawData: any;
   status: 'hit' | 'not_found' | 'error';
   errorMessage?: string;
+  /** On a failed row, the id as the provider was asked for it. */
+  askedFor?: string;
   expiresAt: number;
   fetchedAt: string;
 }
@@ -142,10 +145,13 @@ export class UnipileCompanyService {
   constructor(private deps: UnipileCompanyServiceDeps) {}
 
   async getCompany(
-    identifier: string,
+    rawIdentifier: string,
     accountId: string,
     opts: GetCompanyOptions = {},
   ): Promise<GetCompanyResult> {
+    // The cache key ignores surrounding spaces, so the provider is asked without them too:
+    // the failure a padded id gets back would otherwise be cached for the real one (ENG-2840).
+    const identifier = String(rawIdentifier ?? '').trim();
     const key = unipileCompanyCacheKey(identifier);
     if (!key) {
       throw new Error('UnipileCompanyService.getCompany: invalid identifier');
@@ -154,13 +160,17 @@ export class UnipileCompanyService {
       throw new Error('UnipileCompanyService.getCompany: account_id is required');
     }
     const mk = memKey(key);
+    // The key lower-cases ids and not every provider id ignores case, so a cached failure
+    // answers only for the spelling that got it (ENG-2840).
+    const answers = (row: UnipileCompanyCacheRow) =>
+      row.status === 'hit' || row.askedFor === undefined || row.askedFor === identifier;
 
     if (!opts.forceRefresh) {
       const lruHit = memGet(mk);
-      if (lruHit) return this.rowToResult(lruHit, true);
+      if (lruHit && answers(lruHit)) return this.rowToResult(lruHit, true);
 
       const ddbHit = await this.deps.store.get(key.canonicalId, key.sk);
-      if (ddbHit) {
+      if (ddbHit && answers(ddbHit)) {
         memSet(mk, ddbHit);
         return this.rowToResult(ddbHit, true);
       }
@@ -170,6 +180,9 @@ export class UnipileCompanyService {
     try {
       apiData = await this.deps.http.fetchCompany(identifier, accountId);
     } catch (err: any) {
+      // The same rule as the profile cache. It matters for a refused request too: a company
+      // URL keys on its slug, so an error row would answer for the real company.
+      if (!isCacheableUnipileLookupFailure(err)) throw err;
       const errorRow: UnipileCompanyCacheRow = {
         canonicalId: key.canonicalId,
         fieldGroup: key.sk,
@@ -177,6 +190,7 @@ export class UnipileCompanyService {
         rawData: null,
         status: 'error',
         errorMessage: err?.message ?? String(err),
+        askedFor: identifier,
         expiresAt: Math.floor(Date.now() / 1000) + ERROR_TTL_SECONDS,
         fetchedAt: new Date().toISOString(),
       };
@@ -195,6 +209,7 @@ export class UnipileCompanyService {
       cacheType: 'unipile_company',
       rawData: persisted,
       status: negative ? 'not_found' : 'hit',
+      ...(negative ? { askedFor: identifier } : {}),
       expiresAt:
         Math.floor(Date.now() / 1000) +
         (negative ? NEGATIVE_TTL_SECONDS : HIT_TTL_SECONDS),

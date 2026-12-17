@@ -394,3 +394,49 @@ describe('expired OAuth grant → config (ENG-3191)', () => {
     expect(classifyToolFailureType('Error', 'Meta insights returned an unexpected payload')).toBe('bug');
   });
 });
+
+describe('load_browser_cookies unavailable results → config (ENG-3216)', () => {
+  it.each([
+    'Browser tools are not available in this session, so the saved cookies cannot be loaded. Do not tell the user their saved session is active; explain that browsing is unavailable here.',
+    "This session's browser cannot receive saved cookies, so the 12 saved cookies were not loaded. Do not tell the user their saved session is active; if a site asks for login, tell the user they need to sign in.",
+  ])('classifies %j as config', (m) => {
+    expect(classifyToolFailureType('Error', m)).toBe('config');
+  });
+  it('keeps a real cookie-injection failure as bug', () => {
+    expect(classifyToolFailureType('Error', 'page.context().addCookies: Invalid cookie fields')).toBe('bug');
+  });
+});
+
+describe('LinkedIn post no longer reachable → config (ENG-3256)', () => {
+  // Exact production sample (Dev-AW-LoopEvents, 2026-12-03..07): a daily scheduled list_comments
+  // on a share LinkedIn can no longer resolve (deleted or inaccessible post). Missing resource, not a handler bug.
+  it('classifies "Unable to obtain activity for urn" as config', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        "Failed to list comments: LinkedIn Error: Unable to obtain activity for urn: 'urn:li:share:7527955882241044480'",
+      ),
+    ).toBe('config');
+  });
+  it('keeps the ENG-3176 path-variable syntax error as bug', () => {
+    expect(
+      classifyToolFailureType('Error', 'Failed to list comments: LinkedIn Error: Syntax exception in path variables'),
+    ).toBe('bug');
+  });
+  it('does not misfile our own post_urn refusal that quotes the phrase', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        'Invalid post_urn "unable to obtain activity for urn". post_urn must be a LinkedIn post URN such as urn:li:share:123',
+      ),
+    ).not.toBe('config');
+  });
+  it('does not misfile a 500 carrying the phrase', () => {
+    expect(
+      classifyToolFailureType(
+        'Error',
+        'LinkedIn Error: Unable to obtain activity for urn: urn:li:share:1 (status 500 Internal Server Error)',
+      ),
+    ).not.toBe('config');
+  });
+});

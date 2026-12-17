@@ -13,6 +13,7 @@
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
+import { META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 
 export type ZomaPlatform = 'meta' | 'google_ads' | 'x_ads' | 'linkedin_ads';
 
@@ -26,6 +27,8 @@ export interface ZomaProvider {
   accountArg: string;
   isAdAccount(account: ConnectedAccount): boolean;
   isUsable(account: ConnectedAccount, now: number): boolean;
+  /** ENG-3246: provider-specific refusal for an unusable connection, when the generic "revoked or expired" text would be wrong. */
+  unusableMessage?(account: ConnectedAccount, now: number): string | undefined;
   normalizeId(raw: unknown): string;
   /** Normalized ids this connection answers to. */
   accountIds(account: ConnectedAccount): string[];
@@ -39,6 +42,16 @@ export function metaConnectionIsUsable(account: ConnectedAccount, now: number): 
   return !(typeof expiresAt === 'number' && expiresAt < now);
 }
 
+/**
+ * ENG-3246: an asset-tier refusal (app grant present, ad account never shared
+ * with this person) is not fixed by reconnecting; say who can fix it instead.
+ */
+export function metaUnusableMessage(account: ConnectedAccount, _now: number): string | undefined {
+  const config: any = account.config;
+  if (config?.ads_scope_revoked_at && config?.ads_scope_tier === 'asset') return META_ADS_ASSET_ACCESS_MESSAGE;
+  return undefined;
+}
+
 const normalizeMetaId = (id: unknown) => String(id ?? '').trim().replace(/^act_/, '');
 
 export const META_PROVIDER: ZomaProvider = {
@@ -48,6 +61,7 @@ export const META_PROVIDER: ZomaProvider = {
   accountArg: 'account_id',
   isAdAccount: isMetaAdAccount,
   isUsable: metaConnectionIsUsable,
+  unusableMessage: metaUnusableMessage,
   normalizeId: normalizeMetaId,
   // Ordered: ad_account_id is the canonical id when an account is auto-selected.
   accountIds: (a) => [normalizeMetaId((a.config as any)?.ad_account_id), normalizeMetaId(a.account_id)].filter(Boolean),
@@ -172,6 +186,8 @@ export function resolveProviderAccount(
     const match = own.find((a) => provider.accountIds(a).includes(requested));
     if (!match) return { ok: false, kind: 'forbidden', message: `That ${provider.accountNoun} is not connected to this account.` };
     if (!provider.isUsable(match, now)) {
+      const specific = provider.unusableMessage?.(match, now);
+      if (specific) return { ok: false, kind: 'forbidden', message: specific };
       return { ok: false, kind: 'forbidden', message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
@@ -179,6 +195,8 @@ export function resolveProviderAccount(
 
   const usable = own.filter((a) => provider.isUsable(a, now));
   if (usable.length === 0) {
+    const specific = own.length === 1 ? provider.unusableMessage?.(own[0], now) : undefined;
+    if (specific) return { ok: false, kind: 'forbidden', message: specific };
     return { ok: false, kind: 'forbidden', message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
   }
   if (usable.length > 1) {

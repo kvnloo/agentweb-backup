@@ -20,6 +20,7 @@ import { EvaluationDenied, isEvaluationUser, requireActiveEvaluation, sandboxInf
 import { sanitizeUserForResponse } from '../utils/accountSecretRedaction';
 import { modelCompareEntitlement } from '../services/agentMode/modelCompareEntitlement';
 import { getTierCompareBlock, modelAccess } from '../services/agentMode/modelAccessInstance';
+import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 
 const router = express.Router();
 
@@ -338,7 +339,7 @@ router.get('/google', (req: Request, res: Response, next: NextFunction) => {
   passport.authenticate('google', { 
     scope: ['profile', 'email'], 
     // ENG-3124: a Zoma sign-in carries its signed signup intent through Google in the state.
-    state: encodeGoogleOAuthState(portal, req.query.signupIntent)
+    state: encodeGoogleOAuthState(portal, req.query.signupIntent, req.query[TRACKING_CODE_PARAM])
   })(req, res, next);
 });
 

@@ -55,6 +55,17 @@ describe('advanceEnrollment — the sent-timestamp is a record of a real send', 
     await dripSequenceDb.advanceEnrollment('e1', 1, '2026-01-02T00:00:00Z', 'linkedin', true);
     expect(lastCall().UpdateExpression).toContain('lastLinkedInSentAt = :sent');
   });
+
+  it('ENG-3401: appends the sent message ids in the same write, and only for a delivered step', async () => {
+    const send = { provider: 'gmail' as const, accountId: 'a', messageId: 'm', threadId: 't', to: 'x@y.com' };
+    await dripSequenceDb.advanceEnrollment('e1', 1, '2026-01-02T00:00:00Z', 'email', true, send);
+    expect(lastCall().UpdateExpression).toContain('emailSends = list_append(if_not_exists(emailSends, :none), :send)');
+    expect(lastCall().ExpressionAttributeValues).toMatchObject({ ':none': [], ':send': [send] });
+
+    await dripSequenceDb.advanceEnrollment('e1', 1, '2026-01-02T00:00:00Z', 'email', false, send);
+    expect(lastCall().UpdateExpression).not.toContain('emailSends');
+    expect(lastCall().ExpressionAttributeValues).not.toHaveProperty(':send');
+  });
 });
 
 describe('completeEnrollment — same contract on the terminal write', () => {
@@ -80,6 +91,7 @@ describe('exitEnrollment — an exit sends nothing', () => {
     ['unsubscribed', 'unsubscribed'],
     ['converted', 'exited'],
     ['engagement', 'exited'],
+    ['bounced', 'bounced'],
   ])('%s never records a send', async (reason, expectedStatus) => {
     await dripSequenceDb.exitEnrollment('e1', reason as any);
     const p = lastCall();

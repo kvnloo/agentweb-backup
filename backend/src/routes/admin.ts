@@ -12,6 +12,7 @@ import { userDb, taskDb, subscriberDb, crmDb, orgDb } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
 import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
+import { isValidUnipileAccountId } from "../utils/unipileIds";
 import { deleteAccountById, createAccount } from "../services/connectedAccountsDb";
 import { sanitizeUserForResponse } from "../utils/accountSecretRedaction";
 import { waitlistDb, WaitlistCapacityCounterError } from "../services/waitlistDb";
@@ -479,6 +480,10 @@ router.post("/unipile-accounts/:accountId/assign", async (req, res) => {
 
   if (!email || typeof email !== 'string') {
     return res.status(400).json({ message: 'email is required' });
+  }
+  // ENG-2840: a bound id is later used with the platform key, so only a well-formed one is stored.
+  if (!isValidUnipileAccountId(accountId)) {
+    return res.status(400).json({ message: 'Invalid Unipile account id' });
   }
 
   const normalizedEmail = email.trim().toLowerCase();

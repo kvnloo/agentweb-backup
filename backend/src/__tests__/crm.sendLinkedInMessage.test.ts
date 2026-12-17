@@ -62,6 +62,8 @@ const mockGetLinkedInProfile = jest.fn();
 jest.mock('../services/linkedInOutreachService', () => ({
   linkedInOutreachService: {
     resolveAccountId: (...args: any[]) => mockResolveAccountId(...args),
+    // ENG-2840: a typed message resolves the sender's own account only.
+    resolveUserOwnedAccountId: (...args: any[]) => mockResolveAccountId(...args),
     getLinkedInProfile: (...args: any[]) => mockGetLinkedInProfile(...args),
     sendMessage: (...args: any[]) => mockSendMessage(...args),
   },

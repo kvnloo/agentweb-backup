@@ -25,6 +25,7 @@ import {
   unipileCacheKey,
   type UnipileCacheKey,
 } from './unipileProfileCacheKeys';
+import { isCacheableUnipileLookupFailure } from '../utils/unipileLookupFailure';
 
 // ─── TTLs ────────────────────────────────────────────────────────────────────
 
@@ -52,6 +53,8 @@ export interface UnipileCacheRow {
   rawData: any;
   status: 'hit' | 'not_found' | 'error';
   errorMessage?: string;
+  /** On a failed row, the id as the provider was asked for it. */
+  askedFor?: string;
   expiresAt: number;           // epoch seconds
   fetchedAt: string;
 }
@@ -160,16 +163,25 @@ function stripViewerRelativeFields(raw: any): any {
   return out;
 }
 
+/** The id the provider is asked for: the input itself, or the segment after /in/ of a URL. */
+function providerSpelling(identifierOrUrl: string): string {
+  const marker = identifierOrUrl.indexOf('/in/');
+  return marker < 0 ? identifierOrUrl : identifierOrUrl.slice(marker + '/in/'.length).split(/[/?#]/)[0];
+}
+
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 export class UnipileProfileService {
   constructor(private deps: UnipileProfileServiceDeps) {}
 
   async getProfile(
-    identifierOrUrl: string,
+    rawIdentifierOrUrl: string,
     accountId: string,
     opts: GetProfileOptions = {},
   ): Promise<GetProfileResult> {
+    // The cache key ignores surrounding spaces, so the provider is asked without them too:
+    // the failure a padded id gets back would otherwise be cached for the real one (ENG-2840).
+    const identifierOrUrl = String(rawIdentifierOrUrl ?? '').trim();
     const key = unipileCacheKey(identifierOrUrl);
     if (!key) {
       throw new Error('UnipileProfileService.getProfile: invalid identifier');
@@ -178,16 +190,21 @@ export class UnipileProfileService {
       throw new Error('UnipileProfileService.getProfile: account_id is required');
     }
     const mk = memKey(key);
+    // The key lower-cases ids and the provider's own are case-sensitive, so a cached failure
+    // answers only for the spelling that got it (ENG-2840).
+    const askedFor = providerSpelling(identifierOrUrl);
+    const answers = (row: UnipileCacheRow) =>
+      row.status === 'hit' || row.askedFor === undefined || row.askedFor === askedFor;
 
     if (!opts.forceRefresh) {
       const lruHit = memGet(mk);
-      if (lruHit) {
+      if (lruHit && answers(lruHit)) {
         if (lruHit.status === 'error') throw new Error(lruHit.errorMessage || 'cached upstream error');
         return this.rowToResult(lruHit, true);
       }
 
       const ddbHit = await this.deps.store.get(key.canonicalId, key.sk);
-      if (ddbHit) {
+      if (ddbHit && answers(ddbHit)) {
         memSet(mk, ddbHit);
         if (ddbHit.status === 'error') throw new Error(ddbHit.errorMessage || 'cached upstream error');
         return this.rowToResult(ddbHit, true);
@@ -200,27 +217,7 @@ export class UnipileProfileService {
       apiData = await this.deps.http.fetchProfile(identifierOrUrl, accountId);
     } catch (err: any) {
       const message = err?.message ?? String(err);
-      // Do NOT cache errors that are transient or that are NOT about this profile —
-      // caching them under the profile key traps the identifier behind the 1h
-      // ERROR_TTL and keeps serving a stale failure long after the real cause clears:
-      //   • Timeout (ENG-144): the same profile usually succeeds again in minutes.
-      //   • Account-level failure (disconnected/expired session, auth): this describes
-      //     the ACCOUNT, not the profile. A dead session poisons EVERY profile looked
-      //     up through it, and stays poisoned even after the account reconnects and
-      //     the very same profile fetches fine live (observed: get-profile kept
-      //     returning "Disconnected account" while account.getOne=OK and a
-      //     forceRefresh fetch succeeded). Both self-heal, so let the next lookup
-      //     re-hit Unipile live instead of caching. Only durable, profile-specific
-      //     failures (5xx / validation) get the error-row backoff.
-      const cls = err?.classification || err?.structuredError?.classification;
-      const doNotCache =
-        err?.isTimeout === true ||
-        cls === 'TIMEOUT_ERROR' ||
-        cls === 'AUTH_ERROR' ||
-        /disconnected|session (?:expired|invalid)|not connected|please reconnect/i.test(message);
-      if (doNotCache) {
-        throw err;
-      }
+      if (!isCacheableUnipileLookupFailure(err)) throw err;
       const errorRow: UnipileCacheRow = {
         canonicalId: key.canonicalId,
         fieldGroup: key.sk,
@@ -228,6 +225,7 @@ export class UnipileProfileService {
         rawData: null,
         status: 'error',
         errorMessage: message,
+        askedFor,
         expiresAt: Math.floor(Date.now() / 1000) + ERROR_TTL_SECONDS,
         fetchedAt: new Date().toISOString(),
       };
@@ -246,6 +244,7 @@ export class UnipileProfileService {
       cacheType: 'unipile',
       rawData: persisted,
       status: negative ? 'not_found' : 'hit',
+      ...(negative ? { askedFor } : {}),
       expiresAt:
         Math.floor(Date.now() / 1000) +
         (negative ? NEGATIVE_TTL_SECONDS : HIT_TTL_SECONDS),

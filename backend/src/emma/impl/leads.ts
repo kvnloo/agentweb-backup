@@ -345,7 +345,7 @@ export async function addLeadsToList(
 
         // Put all other fields into customFields
         Object.keys(lead).forEach(key => {
-          if (!standardFields.includes(key)) {
+          if (!standardFields.includes(key) && key !== 'email_validation') { // ENG-3401: the validation result is the validator's alone
             customFields[key] = lead[key];
           }
         });
@@ -1155,6 +1155,7 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
         isConnected: boolean;
         connectedAt?: string;
         connectedAtTimestamp?: number;
+        note?: string;
       } | null = null;
       if (lead.linkedin) {
         // Prefer the account explicitly assigned to the list; fall back to the
@@ -1162,7 +1163,13 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
         // account assigned (list.linkedInAccountId is null), so without this
         // fallback every lead reports "not connected" even when the user is a
         // genuine 1st-degree connection — the misinformation reported in ENG-376.
-        let accountId: string | null = (list as any).linkedInAccountId ?? null;
+        const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+        let listAccountUnchecked = false;
+        let accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+          console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+          listAccountUnchecked = true;
+          return null;
+        });
         if (!accountId) {
           const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
           accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
@@ -1182,6 +1189,10 @@ export async function getLeadDetails(listId: string, leadId: string, userId: str
             : { isConnected: false };
         } else {
           linkedInConnectionStatus = { isConnected: false };
+        }
+        // ENG-2840: without the list's account, "not connected" is not established.
+        if (listAccountUnchecked && !linkedInConnectionStatus.isConnected) {
+          linkedInConnectionStatus.note = "The LinkedIn account assigned to this list could not be checked right now, so this may be wrong. Try again later.";
         }
       }
 
@@ -1304,10 +1315,24 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
       // ENG-2937: most lists never get an explicit linkedInAccountId, which made
       // this tool fail 100% of the time. Fall back to the caller's own connected
       // LinkedIn account — the same resolution the CRM routes use (crm.ts).
-      let accountId: string | null = (list as any).linkedInAccountId ?? null;
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+      // ENG-2840: whether the assigned account still holds takes account reads; if they fail, say the results may be short.
+      let listAccountUnchecked = false;
+      let accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+        console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+        listAccountUnchecked = true;
+        return null;
+      });
       if (!accountId) {
         const { linkedInOutreachService } = await import('../../services/linkedInOutreachService');
         accountId = await linkedInOutreachService.resolveUserOwnedAccountId(userId).catch(() => null);
+      }
+      if (!accountId && listAccountUnchecked) {
+        return {
+          success: false,
+          message: 'LinkedIn account could not be checked',
+          error: 'The LinkedIn account assigned to this list could not be checked right now. Try again later.',
+        };
       }
       if (!accountId) {
         return {
@@ -1429,6 +1454,7 @@ export async function getLeadsNeedingFollowup(listId: string, userId: string, op
         listName: list.name,
         scannedLeads: scanned,
         scannedAllLeads: scannedAll,
+        ...(listAccountUnchecked ? { warning: "The LinkedIn account assigned to this list could not be checked right now, so these results use the user's own account and may miss people. Try again later." } : {}),
       };
     } catch (error) {
       console.error('AgentMode: Error getting leads needing follow-up:', error);
@@ -1482,7 +1508,14 @@ export async function getLeadConversationStatuses(listId: string, userId: string
       }
 
       // --- Constant-query signal loading (NO per-lead fan-out) ---
-      const accountId: string | null = (list as any).linkedInAccountId ?? null;
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
+      // ENG-2840: whether the assigned account still holds takes account reads; if they fail, say so rather than call it lapsed.
+      let listAccountUnchecked = false;
+      const accountId = await resolveListLinkedInAccountId(list as any).catch((err) => {
+        console.warn("AgentMode: the list's LinkedIn account could not be checked:", err);
+        listAccountUnchecked = true;
+        return null;
+      });
       const { emailEventsDb } = await import('../../services/emailEventsDb');
       const { getAllConnectionsByAccount, normalizeLinkedInUrl } = await import('../../services/unipileConnectionsDb');
       const user = await userDb.getUserById(userId);
@@ -1554,7 +1587,13 @@ export async function getLeadConversationStatuses(listId: string, userId: string
       const base = {
         listName: list.name,
         linkedInAccountAssigned: !!accountId,
-        ...(accountId ? {} : { note: 'No LinkedIn account on this list, so connectionState is "unknown"; message history is still reported.' }),
+        ...(accountId ? {} : {
+          note: listAccountUnchecked
+            ? 'The LinkedIn account assigned to this list could not be checked right now, so connectionState is "unknown"; message history is still reported. Try again later.'
+            : (list as any).linkedInAccountId
+            ? 'The LinkedIn account assigned to this list is no longer available, so connectionState is "unknown"; message history is still reported. The user can assign another account in the list settings.'
+            : 'No LinkedIn account on this list, so connectionState is "unknown"; message history is still reported.',
+        }),
         ...(unavailableSignals.length ? { unavailableSignals, warning: `Signal read failed (${unavailableSignals.join(', ')}); affected fields are reported as "unknown", not as confirmed negatives.` } : {}),
       };
 
@@ -1691,6 +1730,8 @@ export async function updateLead(listId: string, leadId: string, updates: Record
       Object.entries(updates).forEach(([key, value]) => {
         if (standardFields.includes(key)) {
           dbUpdates[key] = value;
+        } else if (key === 'email_validation') {
+          // ENG-3401: the validation result is the validator's alone; an agent that could write it could mark an undeliverable address deliverable.
         } else {
           customFieldUpdates[key] = value;
         }
@@ -2571,7 +2612,7 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean } = {}): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
 
@@ -2606,6 +2647,11 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       const { isPushedToSmartlead } = await import('../../services/smartleadMarkers');
       if (isPushedToSmartlead(lead)) {
         return { success: false, message: 'Lead is in a Smartlead campaign', error: "This lead is being emailed through the customer's Smartlead campaign, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
+      }
+      // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only).
+      const { isPushedToLemlist } = await import('../../services/lemlistMarkers');
+      if (isPushedToLemlist(lead)) {
+        return { success: false, message: 'Lead is in a Lemlist campaign', error: "This lead is in one of the customer's Lemlist campaigns, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
       }
 
       if (!lead.emailDraft) {
@@ -2685,6 +2731,16 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           message: 'Sender no longer available',
           error: 'This sender was removed or changed just now. Please pick a sender again and retry.',
         };
+      }
+
+      // ENG-3401: an email to a lead whose address nobody checked needs the user's yes, and an address validation found undeliverable is never sent to.
+      {
+        const { outreachGateRefusal } = await import('../../services/outreachReadiness');
+        const refusal = await outreachGateRefusal(
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
+          opts.acknowledgeUnverified === true, { userId },
+        );
+        if (refusal) return refusal;
       }
 
       // ENG-2984: claim the draft atomically before the provider call. Two concurrent
@@ -3158,8 +3214,9 @@ ${emailDraftFormat === 'text'
       // direction, so nothing caught it.
       const wantsLinkedInNote = !!String((lead as any).linkedin ?? '').trim();
       const { linkedInOutreachService, LinkedInOutreachService } = await import('../../services/linkedInOutreachService');
+      const { resolveListLinkedInAccountId } = await import('../../services/unipileAccountOwnership');
       const inviteAccountId = wantsLinkedInNote
-        ? ((list as any)?.linkedInAccountId
+        ? ((await resolveListLinkedInAccountId(list as any).catch(() => null))
           || await linkedInOutreachService.resolveUserOwnedAccountId(userId))
         : null;
       const inviteCharLimit = inviteAccountId

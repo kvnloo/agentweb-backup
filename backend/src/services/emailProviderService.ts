@@ -107,11 +107,39 @@ export interface SendEmailParams {
   replyToMessageId?: string; // provider-native message handle (NOT an RFC Message-ID)
   isHtml?: boolean;          // true = text/html body, false (default) = text/plain
   headers?: Record<string, string>; // ENG-2367: extra headers; Gmail honours, Outlook (Graph) ignores non-x- headers
+  signal?: AbortSignal;              // ENG-3236: aborts the provider HTTP request (sendAsSender's per-send timeout)
+  /** ENG-3401: opaque id stamped on the sent item so it can be found again. Only Outlook needs it (Graph's sendMail returns no id). */
+  correlationId?: string;
 }
 
 export interface SentEmailResult {
   messageId: string;
   threadId: string;
+}
+
+// ── Sent-message correlation (ENG-3401) ────────────────────────────────────
+
+/** Identifies one message we sent, in the provider's own ids. */
+export interface SentMessageRef {
+  messageId: string;
+  threadId?: string;
+  correlationId?: string;
+}
+
+/** One message of the conversation a sent message belongs to. */
+export interface ThreadMessage {
+  id: string;
+  /** This is the exact message the ref points at. */
+  isCorrelatedSend: boolean;
+  /** Written by the mailbox owner (sent or draft), so never a reply to them. */
+  fromMailbox: boolean;
+  from: string;
+  subject: string;
+  headers: Record<string, string | string[]>;
+  bodyText: string;
+  /** Machine-readable delivery-status part of a bounce, when the provider exposes it. */
+  deliveryStatusText?: string;
+  receivedAt?: string;
 }
 
 // ── Provider interface ─────────────────────────────────────────────────────
@@ -121,6 +149,10 @@ export interface IEmailService {
   listEmails(userId: string, accountId: string, folder: string, maxResults: number): Promise<EmailSummary[]>;
   getEmails(userId: string, accountId: string, messageIds: string[]): Promise<EmailBatchResult[]>;
   sendEmail(userId: string, accountId: string, params: SendEmailParams): Promise<SentEmailResult>;
+  /** Every message in the conversation of one sent message. Throws when it cannot be read in full. */
+  getSentThread?(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]>;
+  /** Mail this mailbox received from one address since a time, in any conversation (a reply that changed the subject starts a new one). Optional. */
+  findInboundFrom?(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]>;
 }
 
 // ── Supported email platforms ──────────────────────────────────────────────

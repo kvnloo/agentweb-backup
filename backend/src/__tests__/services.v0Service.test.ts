@@ -1261,6 +1261,18 @@ describe("v0Service - commitFilesToRepoMain (retry + rebase)", () => {
     await expect(commitFilesToRepoMain("o/r", {}, files, "msg", 2)).rejects.toThrow(/fetch failed/);
   });
 
+  it("retries a 404 on a branch the caller has just created", async () => {
+    mockAxiosGet
+      .mockRejectedValueOnce({ response: { status: 404, data: {} }, message: "Not Found" })
+      .mockResolvedValue(ref);
+    mockAxiosPost.mockResolvedValue(post);
+    mockAxiosPatch.mockResolvedValue({ data: {} });
+
+    const res = await commitFilesToRepoMain("o/r", {}, files, "msg", 4, "draft/agentweb-preview", undefined, true);
+    expect(res.pushedCommitSha).toBe("new-sha");
+    expect(mockAxiosGet).toHaveBeenCalledTimes(2);
+  });
+
   it("does NOT retry a non-retryable error (e.g. 404) — fails fast", async () => {
     mockAxiosGet.mockRejectedValue({ response: { status: 404, data: {} }, message: "Not Found" });
     await expect(commitFilesToRepoMain("o/r", {}, files, "msg")).rejects.toBeDefined();

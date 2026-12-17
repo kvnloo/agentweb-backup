@@ -29,6 +29,8 @@ import {
   previewTokenMatches, rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
+
 export const META_BOOST_TOOL_NAMES = ['ads_boost_ig_post'] as const;
 export type MetaBoostToolName = (typeof META_BOOST_TOOL_NAMES)[number];
 
@@ -90,6 +92,28 @@ export interface MetaBoostDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3271: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3271 (child of ENG-1970): map an IG boost to risk-policy changes. A boost is a new daily
+ * spend commitment (from zero) plus a new audience; everything is created PAUSED, so reversible.
+ * The audience itself is not logged. Shadow/telemetry only.
+ */
+export function metaBoostToCampaignChanges(userId: string, accountId: string, igMediaId: string, dailyBudgetMinor: unknown): CampaignChange[] {
+  const base = { orgId: userId, provider: 'meta_ads', objectId: `${String(accountId).replace(/^act_/, '')}:boost:${igMediaId}`, reversible: true };
+  return [
+    { ...base, kind: 'budget_increase', field: 'daily_budget', value: dailyBudgetMinor },
+    { ...base, kind: 'targeting', field: 'targeting', value: null },
+  ];
+}
+
+function defaultMetaBoostShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 // agentModeService is loaded lazily: it is the monolith and the toolkit's tests must not import it.
@@ -246,7 +270,22 @@ export async function runMetaBoostTool(
   ].join('\n');
   const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), boost_spec: spec });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3271): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaBoostToCampaignChanges(userId, accountId, spec.ig_media_id, money.params.daily_budget)) {
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaBoostShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
     return {
       ...freshPreview(),

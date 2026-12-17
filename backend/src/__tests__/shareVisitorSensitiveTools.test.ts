@@ -66,7 +66,7 @@ describe('isSensitiveToolCall (what counts as sensitive)', () => {
       // the exhaustive pass over every registered tool (2026-11-24)
       'create_image_task_from_prompt', 'generate_landing_page', 'duplicate_landing_page', 'create_skill', 'save_work_plan',
       'attach_knowledge_base_files', 'create_knowledge_base', 'create_html_template', 'create_book_outline', 'update_google_doc', 'update_google_sheet',
-      'report_product_issues', 'write_clickup_doc', 'create_clickup_task', 'coding_agent', 'list_test_accounts', 'open_site_signin',
+      'report_product_issues', 'write_clickup_doc', 'create_clickup_task', 'update_clickup_task', 'coding_agent', 'list_test_accounts', 'open_site_signin',
       // the third review round: the mailbox is where a login code or reset link would be read from
       'email',
       // the fifth round: it inherits the template's recipients when none are given

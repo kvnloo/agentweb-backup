@@ -492,6 +492,7 @@ describe('AgentModeService.executeTool: sensitive actions on a share link (ENG-3
       ['report_product_issues', { issues: [{ type: 'feature_request', title: 't', description: 'd' }] }],
       ['write_clickup_doc', { title: 't', content: 'c' }],
       ['create_clickup_task', { list_id: 'l', name: 'n' }],
+      ['update_clickup_task', { task_id: 't', status: 'Possible' }],
       ['coding_agent', { instruction: 'edit the page' }],
       ['list_test_accounts', {}],
       ['open_site_signin', { url: 'https://example.com' }],

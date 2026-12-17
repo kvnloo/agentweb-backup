@@ -47,6 +47,7 @@ Design doc only. No runtime change. Snapshot of `origin/main` on 2026-11-04.
 | `create_book_outline` | Own DynamoDB (insert / enqueue) | KEY-OWN (needs toolCallId-keyed insert; not wired) | no | `backend/src/emma/tools.ts` |
 | `create_character` | Own DynamoDB (insert / enqueue) | KEY-OWN (needs toolCallId-keyed insert; not wired) | no | `backend/src/emma/tools.ts` |
 | `create_clickup_task` | ClickUp API | RACE | no | `backend/src/emma/tools.ts` |
+| `update_clickup_task` | ClickUp API | IDEMPOTENT | no | `backend/src/emma/tools.ts` |
 | `create_google_doc` | Google Drive/Docs/Sheets | RACE | no | `backend/src/emma/tools.ts` |
 | `create_google_sheet` | Google Drive/Docs/Sheets | RACE | no | `backend/src/emma/tools.ts` |
 | `create_gtm_plan` | Own DynamoDB (insert / enqueue) | KEY-OWN (needs toolCallId-keyed insert; not wired) | no | `backend/src/emma/tools.ts` |

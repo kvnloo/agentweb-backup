@@ -393,6 +393,14 @@ describe('MetaService', () => {
             expect(ids).toEqual(['page_9']);
         });
 
+        it('getExistingAdPageIds tells a failed lookup (undefined) apart from an account with no ads ([])', async () => {
+            const mockGetCreatives = jest.fn().mockRejectedValueOnce(new Error('rate limited')).mockResolvedValueOnce([]);
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({ getAdCreatives: mockGetCreatives }));
+
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toBeUndefined();
+            await expect(service.getExistingAdPageIds(mockAdAccountId, mockAccessToken)).resolves.toEqual([]);
+        });
+
         it('should create an ad creative', async () => {
             const mockCreativeData = { id: 'creative_new', name: 'New Creative' };
             const mockCreateCreative = jest.fn().mockResolvedValue({ _data: mockCreativeData });
@@ -1838,6 +1846,26 @@ describe('MetaService', () => {
                 expect(sweep.pageIds).toHaveLength(51);
                 const connect = await service.getPageAccess(mockAccessToken, { capGranularPages: true });
                 expect(connect.pagesError).toMatch(/> 50/);
+            });
+
+            it('ENG-3244 getGrantedPages: no 50-Page cap, reads up to maxReads, never returns Page tokens', async () => {
+                const ids = Array.from({ length: 60 }, (_, n) => String(n + 1));
+                mockFetch.mockImplementation(async (url: any) => {
+                    const u = String(url);
+                    if (u.includes('/debug_token')) return { json: async () => ({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any;
+                    const id = u.split('graph.facebook.com/v25.0/')[1].split('?')[0];
+                    return { json: async () => ({ id, name: 'P' + id, access_token: 'PAGE_TOKEN_' + id }) } as any;
+                });
+                const r = await service.getGrantedPages(mockAccessToken, { maxReads: 55 });
+                expect(r.total).toBe(60);
+                expect(r.pages).toHaveLength(55);
+                expect(r.incomplete).toBe(false);
+                expect(JSON.stringify(r)).not.toContain('PAGE_TOKEN');
+            });
+
+            it('ENG-3244 getGrantedPages throws when debug_token fails (never a confirmed zero)', async () => {
+                mockFetch.mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'Invalid OAuth access token' } }) } as any);
+                await expect(service.getGrantedPages(mockAccessToken)).rejects.toThrow(/Invalid OAuth/);
             });
 
             it('getPages (sweep) never truncates the granular list', async () => {

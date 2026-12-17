@@ -52,6 +52,7 @@ import {
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, stableStringify, type WriteVerification,
 } from './zomaWriteGuard';
@@ -176,6 +177,8 @@ export interface LinkedInAdsWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   writesEnabled: () => boolean;
+  /** ENG-3263: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
 }
 
 export const defaultLinkedInAdsWriteDeps: LinkedInAdsWriteDeps = {
@@ -187,6 +190,44 @@ export const defaultLinkedInAdsWriteDeps: LinkedInAdsWriteDeps = {
   consumedTokens: defaultConsumedTokenStore,
   writesEnabled: () => linkedInAdsWritesEnabled(),
 };
+
+/**
+ * ENG-3263 (child of ENG-1970): map a LinkedIn write on an existing entity to risk-policy changes.
+ * CREATE makes a DRAFT object (never serving) and is not classified. Shadow/telemetry only.
+ */
+export function linkedInWriteToCampaignChanges(
+  userId: string,
+  accountId: string,
+  v: { action: string; target?: { kind: string; id: string }; dailyMicros?: number; totalMicros?: number; unitCostMicros?: number; params?: Record<string, any> },
+  prior: any,
+): CampaignChange[] {
+  if (!v.target || v.action === 'CREATE') return [];
+  const base = { orgId: userId, provider: 'linkedin_ads', objectId: `${accountId}:${v.target.kind}:${v.target.id}` };
+  if (v.action === 'PAUSE') return [{ ...base, kind: 'pause', field: 'status', value: 'PAUSED', reversible: true }];
+  if (v.action === 'ACTIVATE') return [{ ...base, kind: 'activation', field: 'status', value: 'ACTIVE', reversible: true }];
+  const out: CampaignChange[] = [];
+  const budget = (field: string, proposed: number | undefined, priorAmount: unknown) => {
+    if (proposed === undefined) return;
+    const was = amountToMicros(priorAmount as any);
+    const kind = was !== undefined && proposed <= was ? 'budget_decrease' : 'budget_increase';
+    out.push({ ...base, kind, field, value: proposed, reversible: true });
+  };
+  budget('daily_budget', v.dailyMicros, prior?.dailyBudget?.amount);
+  budget('total_budget', v.totalMicros, prior?.totalBudget?.amount);
+  if (v.unitCostMicros !== undefined && v.params?.unit_cost_amount !== undefined) {
+    out.push({ ...base, kind: 'bid_adjustment', field: 'unit_cost', value: v.unitCostMicros, reversible: true });
+  }
+  const other = Object.keys(v.params ?? {}).filter((k) => !/budget|unit_cost/.test(k));
+  if (other.length) out.push({ ...base, kind: 'creative_copy_edit', field: other.sort().join(','), value: null, reversible: true });
+  return out;
+}
+
+function defaultLinkedInShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
+}
 
 // ── Validation ────────────────────────────────────────────────────────────────
 
@@ -817,7 +858,17 @@ export async function executeLinkedInAdsWrite(
   const fingerprint = previewFingerprint({ platform: 'linkedin_ads', userId, accountId: acct, op: v.op, params: v.params, state, currency: cur });
   const now = deps.now();
   const secret = deps.secret();
-  if (confirm !== true) return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+  if (confirm !== true) {
+    // Shadow mode (ENG-3263): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of linkedInWriteToCampaignChanges(userId, acct, v, (state as any).prior)) {
+        (deps.shadowClassify ?? defaultLinkedInShadowClassify)(change, classifyCampaignChange(change, null));
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     throw new MetaToolkitRefusal('preview_token is missing, expired, or does not match these arguments (or the object changed since the preview). Get a fresh PREVIEW. Nothing was sent.');
   }

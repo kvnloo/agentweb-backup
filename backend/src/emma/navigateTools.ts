@@ -40,7 +40,10 @@ emmaToolRegistry.register({
           description: 'Brief explanation of why we are navigating there (shown to user).',
         },
       },
-      required: ['destination'],
+      // ENG-3243: not required — the handler defaults to connected_accounts (the only
+      // destination). Declaring it required made the gateway reject 4/6 real calls
+      // ("Missing required argument \"destination\"") before the handler could default it.
+      required: [],
     },
   },
   execute: async (args: { destination?: string; platform?: string; reason?: string }) => {

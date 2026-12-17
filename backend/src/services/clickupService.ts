@@ -1,6 +1,8 @@
 import axios from 'axios';
 import { userDb, orgDb } from './db';
 import { decryptPassword } from '../utils/crypto';
+import { formatClickUpCustomFields } from '../utils/clickUpCustomFields';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const CLICKUP_API_V2 = 'https://api.clickup.com/api/v2';
 const CLICKUP_API_V3 = 'https://api.clickup.com/api/v3';
@@ -92,7 +94,7 @@ export async function getAccessToken(userId: string): Promise<string | null> {
 export async function getWorkspaces(accessToken: string): Promise<ClickUpWorkspace[]> {
   const response = await axios.get<{ teams: any[] }>(`${CLICKUP_API_V2}/team`, {
     headers: { Authorization: accessToken },
-  });
+  }).catch(rethrowWithoutRequest);
   return (response.data.teams || []).map((team: any) => ({
     id: team.id,
     name: team.name,
@@ -113,7 +115,7 @@ export async function listDocs(accessToken: string, workspaceId: string): Promis
     const response = await axios.get<{ docs: any[]; next_cursor?: string }>(
       `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs?${params.toString()}`,
       { headers }
-    );
+    ).catch(rethrowWithoutRequest);
     allDocs.push(...(response.data.docs || []));
     cursor = response.data.next_cursor || undefined;
   } while (cursor);
@@ -138,7 +140,7 @@ export async function readDocContent(accessToken: string, workspaceId: string, d
   const listResponse = await axios.get<any>(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages`,
     { headers }
-  );
+  ).catch(rethrowWithoutRequest);
   // The v3 API returns a raw array, not { pages: [...] }
   const pagesList: any[] = Array.isArray(listResponse.data)
     ? listResponse.data
@@ -159,7 +161,7 @@ export async function readDocContent(accessToken: string, workspaceId: string, d
         const pageResponse = await axios.get<any>(
           `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages/${pageId}`,
           { headers }
-        );
+        ).catch(rethrowWithoutRequest);
         const pageData = pageResponse.data as any;
         pageContent = pageData.content || pageData.body || '';
         if (!pageTitle) pageTitle = pageData.name || pageData.title || '';
@@ -199,24 +201,28 @@ function mapTask(task: any): ClickUpTask {
   };
 }
 
-/**
- * Fetch a single task by ID (returns full details including attachments).
- */
-export async function getTask(accessToken: string, taskId: string): Promise<ClickUpTask> {
+async function fetchRawTask(accessToken: string, taskId: string): Promise<any> {
   const headers = { Authorization: accessToken };
   const response = await axios.get<any>(
     `${CLICKUP_API_V2}/task/${taskId}`,
     { headers }
-  );
-  return mapTask(response.data);
+  ).catch(rethrowWithoutRequest);
+  return response.data;
 }
 
 /**
- * List all tasks in a workspace (paginated via v2 API).
- * Enriches each task with attachment data from individual task fetches,
- * since the list endpoint may not include attachments.
+ * Fetch a single task by ID (returns full details including attachments).
  */
-export async function listTasks(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
+export async function getTask(accessToken: string, taskId: string): Promise<ClickUpTask> {
+  return mapTask(await fetchRawTask(accessToken, taskId));
+}
+
+/**
+ * List all tasks in a workspace from the list pages alone (paginated via v2 API, one
+ * request per 100 tasks). Do not rely on `attachments` here: the list pages may not carry
+ * them. Use this to find or enumerate tasks, and fetch the ones you need by id (ENG-3229).
+ */
+export async function listTaskSummaries(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
   const allTasks: any[] = [];
   let page = 0;
   const headers = { Authorization: accessToken };
@@ -226,13 +232,23 @@ export async function listTasks(accessToken: string, teamId: string): Promise<Cl
     const response = await axios.get<{ tasks: any[]; last_page: boolean }>(
       `${CLICKUP_API_V2}/team/${teamId}/task?${params.toString()}`,
       { headers }
-    );
+    ).catch(rethrowWithoutRequest);
     allTasks.push(...(response.data.tasks || []));
     lastPage = response.data.last_page !== false;
     page++;
   } while (!lastPage);
 
-  const mapped = allTasks.map(mapTask);
+  return allTasks.map(mapTask);
+}
+
+/**
+ * List all tasks in a workspace WITH their attachments, for the Knowledge Bases page.
+ * Costs one extra request per task whose list entry has no attachments, so in a large
+ * workspace this is hundreds of requests and more than a minute. Never call it to look up
+ * a single task or from an agent turn (ENG-3229).
+ */
+export async function listTasks(accessToken: string, teamId: string): Promise<ClickUpTask[]> {
+  const mapped = await listTaskSummaries(accessToken, teamId);
 
   // Enrich tasks that have no attachments from the list response
   // by fetching individual task details (the single-task endpoint returns attachments).
@@ -268,7 +284,7 @@ export async function listSpaces(accessToken: string, workspaceId: string): Prom
   const response = await axios.get<{ spaces: any[] }>(
     `${CLICKUP_API_V2}/team/${workspaceId}/space?archived=false`,
     { headers: { Authorization: accessToken } }
-  );
+  ).catch(rethrowWithoutRequest);
   return (response.data.spaces || []).map((space: any) => ({
     id: space.id,
     name: space.name,
@@ -282,7 +298,7 @@ export async function listFolders(accessToken: string, spaceId: string): Promise
   const response = await axios.get<{ folders: any[] }>(
     `${CLICKUP_API_V2}/space/${spaceId}/folder?archived=false`,
     { headers: { Authorization: accessToken } }
-  );
+  ).catch(rethrowWithoutRequest);
   return (response.data.folders || []).map((folder: any) => ({
     id: folder.id,
     name: folder.name,
@@ -301,7 +317,7 @@ export async function createDoc(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs`,
     { name, create_page: false },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
   return { id: response.data.id, name: response.data.name };
 }
 
@@ -322,7 +338,7 @@ export async function createPageInDoc(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages`,
     { name, content },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
   return {
     id: response.data.id || response.data.doc_id || docId,
     name: response.data.name || name,
@@ -343,14 +359,15 @@ export async function editPage(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages/${pageId}`,
     { content },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
 }
 
 /**
  * Read a single task and format it as markdown.
  */
 export async function readTaskContent(accessToken: string, taskId: string): Promise<string> {
-  const task = await getTask(accessToken, taskId);
+  const raw = await fetchRawTask(accessToken, taskId);
+  const task = mapTask(raw);
 
   const parts: string[] = [];
   parts.push(`# ${task.name}`);
@@ -372,6 +389,14 @@ export async function readTaskContent(accessToken: string, taskId: string): Prom
   }
   if (task.tags.length > 0) {
     parts.push(`**Tags:** ${task.tags.join(', ')}`);
+  }
+
+  const customFields = formatClickUpCustomFields(raw.custom_fields);
+  if (customFields.length > 0) {
+    parts.push('');
+    parts.push('## Custom Fields');
+    parts.push('');
+    parts.push(...customFields);
   }
 
   // Description
@@ -400,7 +425,7 @@ export async function readTaskContent(accessToken: string, taskId: string): Prom
 // ENG-755: create tasks in a ClickUp List with custom-field values.
 // ---------------------------------------------------------------------------
 
-export type ClickUpTaskErrorCode = 'AUTH_FAILED' | 'UNKNOWN_FIELD' | 'INVALID_VALUE' | 'LIST_NOT_FOUND' | 'API_ERROR';
+export type ClickUpTaskErrorCode = 'AUTH_FAILED' | 'UNKNOWN_FIELD' | 'INVALID_VALUE' | 'LIST_NOT_FOUND' | 'TASK_NOT_FOUND' | 'API_ERROR';
 
 export class ClickUpTaskError extends Error {
   constructor(public readonly code: ClickUpTaskErrorCode, message: string) {
@@ -445,7 +470,7 @@ export async function getListCustomFields(accessToken: string, listId: string): 
   try {
     const response = await axios.get<any>(`${CLICKUP_API_V2}/list/${encodeURIComponent(listId)}/field`, {
       headers: clickupHeaders(accessToken),
-    });
+    }).catch(rethrowWithoutRequest);
     return (response.data?.fields || []).map((f: any) => ({
       id: f.id,
       name: f.name,
@@ -543,9 +568,90 @@ export async function createTaskInList(
   try {
     const response = await axios.post<any>(`${CLICKUP_API_V2}/list/${encodeURIComponent(listId)}/task`, body, {
       headers: clickupHeaders(accessToken),
-    });
+    }).catch(rethrowWithoutRequest);
     return { id: response.data.id, name: response.data.name, url: response.data.url };
   } catch (error) {
     throw toTaskError(error);
   }
+}
+
+export interface UpdateClickUpTaskInput {
+  name?: string;
+  description?: string;
+  status?: string;
+  priority?: number;
+  dueDate?: number;
+  /** Keyed by custom field name (case-insensitive) or id; validated against the task's List schema. */
+  customFields?: Record<string, unknown>;
+}
+
+function toTaskNotFound(error: any): ClickUpTaskError {
+  const mapped = toTaskError(error);
+  if (mapped.code === 'LIST_NOT_FOUND' && error?.response?.status === 404) {
+    return new ClickUpTaskError('TASK_NOT_FOUND', mapped.message.replace('ClickUp list not found', 'ClickUp task not found'));
+  }
+  return mapped;
+}
+
+/**
+ * Update an existing task (ENG-3230): standard fields via PUT /task/{id}, then each custom
+ * field via POST /task/{id}/field/{field_id}. Custom-field values are validated against the
+ * task's List schema before any write, so an invalid value changes nothing.
+ */
+export async function updateTask(
+  accessToken: string,
+  taskId: string,
+  input: UpdateClickUpTaskInput
+): Promise<{ id: string; name: string; url?: string; updatedFields: string[] }> {
+  if (input.name !== undefined && !input.name.trim()) throw new ClickUpTaskError('INVALID_VALUE', 'Task name cannot be empty');
+  const body: Record<string, unknown> = {};
+  if (input.name !== undefined) body.name = input.name;
+  if (input.description !== undefined) body.markdown_content = input.description;
+  if (input.status !== undefined) body.status = input.status;
+  if (input.priority !== undefined) body.priority = input.priority;
+  if (input.dueDate !== undefined) body.due_date = input.dueDate;
+  const hasCustom = !!input.customFields && Object.keys(input.customFields).length > 0;
+  if (Object.keys(body).length === 0 && !hasCustom) {
+    throw new ClickUpTaskError('INVALID_VALUE', 'Nothing to update: pass at least one field or custom field');
+  }
+
+  const id = encodeURIComponent(taskId);
+  let customFields: Array<{ id: string; value: unknown }> = [];
+  let task: any;
+  try {
+    if (hasCustom) {
+      task = (await axios.get<any>(`${CLICKUP_API_V2}/task/${id}`, { headers: clickupHeaders(accessToken) }).catch(rethrowWithoutRequest)).data;
+    }
+  } catch (error) {
+    throw toTaskNotFound(error);
+  }
+  if (hasCustom) {
+    const listId = task?.list?.id;
+    if (!listId) throw new ClickUpTaskError('API_ERROR', `ClickUp task ${taskId} has no List; cannot resolve custom fields`);
+    customFields = mapCustomFieldValues(await getListCustomFields(accessToken, String(listId)), input.customFields!);
+  }
+
+  const updatedFields: string[] = [];
+  try {
+    if (Object.keys(body).length > 0) {
+      const response = await axios.put<any>(`${CLICKUP_API_V2}/task/${id}`, body, { headers: clickupHeaders(accessToken) }).catch(rethrowWithoutRequest);
+      task = response.data;
+      updatedFields.push(...Object.keys(body));
+    }
+    for (const field of customFields) {
+      await axios.post<any>(
+        `${CLICKUP_API_V2}/task/${id}/field/${encodeURIComponent(field.id)}`,
+        { value: field.value },
+        { headers: clickupHeaders(accessToken) }
+      ).catch(rethrowWithoutRequest);
+      updatedFields.push(`custom_field:${field.id}`);
+    }
+  } catch (error) {
+    const mapped = toTaskNotFound(error);
+    if (updatedFields.length > 0) {
+      throw new ClickUpTaskError(mapped.code, `${mapped.message} (partially applied: ${updatedFields.join(', ')})`);
+    }
+    throw mapped;
+  }
+  return { id: task?.id ?? taskId, name: task?.name, url: task?.url, updatedFields };
 }
