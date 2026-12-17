@@ -236,6 +236,21 @@ describe('recipientTrust', () => {
     expect(unreadableRecipientError).not.toMatch(/another way/);
   });
 
+  it('a recipient entry that is too long to read gets the same "write a plain address" message (a retry cannot fix it), from either guard', () => {
+    const { contactCheckFailureMessage, unreadableRecipientError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against do-not-contact'))).toBe(unreadableRecipientError);
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against email validation'))).toBe(unreadableRecipientError);
+    expect(unreadableRecipientError).toMatch(/very long entry/);
+  });
+
+  it('more than 1,000 recipients get the "split it into smaller sends" message from either guard, not "could not check"', () => {
+    const { contactCheckFailureMessage, unverifiedContactError, tooManyRecipientsError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against do-not-contact'))).toBe(tooManyRecipientsError);
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against email validation'))).toBe(tooManyRecipientsError);
+    expect(tooManyRecipientsError).toMatch(/smaller sends/);
+    expect(tooManyRecipientsError).not.toBe(unverifiedContactError);
+  });
+
   it.each([
     'dead\uFF20lead.com',
     'Ok <ok@x.com>, dead\uFE6Blead.com',
@@ -249,6 +264,22 @@ describe('recipientTrust', () => {
   it('an address with a decomposed accent (o + combining diaeresis) is still read', async () => {
     mockFind.mockResolvedValue([]);
     await expect(recipientTrust(['u1'], 'jo\u0308rg@m\u00FCnchen.de')).resolves.toBeDefined();
+  });
+
+  it('variation selectors and other default-ignorable characters hide nothing: the address is refused', async () => {
+    mockFind.mockResolvedValue([]);
+    await expect(recipientTrust(['u1'], 'dead@le\uFE0Fad.com')).rejects.toThrow('could not be read');
+    await expect(recipientTrust(['u1'], 'dead@lead.com\u{E0020}')).rejects.toThrow('could not be read');
+  });
+
+  it("an apostrophe address is looked up as written AND as its tail (it may be quoting): both for validation and for do-not-contact, failing safe", async () => {
+    const { blockedRecipients } = require('../services/contactGuard');
+    mockFind.mockResolvedValue([]);
+    await recipientTrust(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
+    mockFind.mockClear();
+    await blockedRecipients(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
   });
 });
 

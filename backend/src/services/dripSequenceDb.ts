@@ -580,9 +580,10 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
  */
 async function bulkEnroll(
   inputs: CreateEnrollmentInput[],
-): Promise<{ enrolled: number; skipped: number }> {
+): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[] }> {
   let enrolled = 0;
   let skipped = 0;
+  const enrolledLeadIds: string[] = [];
 
   for (const input of inputs) {
     // Check every identity the lead could already be stored under, not just the one we
@@ -604,9 +605,10 @@ async function bulkEnroll(
       continue;
     }
     enrolled++;
+    enrolledLeadIds.push(input.leadId);
   }
 
-  return { enrolled, skipped };
+  return { enrolled, skipped, enrolledLeadIds };
 }
 
 /**
@@ -713,16 +715,25 @@ async function getDueEnrollments(userId: string): Promise<SequenceEnrollment[]> 
 async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
   // We scan with a filter. Acceptable because the table stays small and the
   // worker runs every few minutes — no hot-path concern.
-  const result = await dynamodb.scan({
-    TableName: ENROLLMENTS_TABLE,
-    FilterExpression: '#s = :active AND nextSendAt <= :now',
-    ExpressionAttributeNames: { '#s': 'status' },
-    ExpressionAttributeValues: {
-      ':active': 'active',
-      ':now': now(),
-    },
-  }).promise();
-  return (result.Items ?? []) as SequenceEnrollment[];
+  // DynamoDB applies its 1 MB page limit BEFORE the filter: follow LastEvaluatedKey, or due rows past the first page are never processed (silently).
+  const items: SequenceEnrollment[] = [];
+  let startKey: any = undefined;
+  const nowIso = now();
+  do {
+    const result: any = await dynamodb.scan({
+      TableName: ENROLLMENTS_TABLE,
+      FilterExpression: '#s = :active AND nextSendAt <= :now',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: {
+        ':active': 'active',
+        ':now': nowIso,
+      },
+      ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+    }).promise();
+    items.push(...((result.Items ?? []) as SequenceEnrollment[]));
+    startKey = result.LastEvaluatedKey;
+  } while (startKey);
+  return items;
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */

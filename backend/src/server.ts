@@ -1569,6 +1569,24 @@ createTestAccount().then(async () => {
         console.error('[outlookBounceMonitorCron] Failed to initialize:', error);
       }
 
+      // Gmail Bounce Monitor (ENG-3401 / ENG-2981) — every 15 minutes. A bounce of an email sent directly from a connected Gmail mailbox (Emma's own sends)
+      // lands in the inbox and nothing marked the address do-not-contact; this reads the delivery-failure notices and applies the same suppression for a bounce
+      // that provably names a missing recipient of an email that mailbox sent. Read-only on the mailbox, nothing stored.
+      try {
+        const { runGmailBounceMonitor } = await import('./cron/gmailBounceMonitorCron');
+        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 15 * 60 * 1000;
+        cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+          .catch(e => console.error('[gmailBounceMonitorCron] Error on first run:', e));
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+            .catch(e => console.error('[gmailBounceMonitorCron] Error:', e));
+        }, GMAIL_BOUNCE_MONITOR_INTERVAL_MS);
+        console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
+      }
+
       // Onboarding stuck-user detector — DISABLED 2026-05-07. Was posting one
       // Notion oncall task per day grouped by stage. The cron itself is well-
       // designed but the broader telemetry pipeline (incl. per-event UI Error

@@ -5,7 +5,8 @@
  */
 
 import { emailTrust } from '../services/emailTrust';
-import { outreachGateStarted } from '../services/outreachGateConfig';
+import { isReachableEmail } from '../utils/leadReachability';
+import { outreachGateStarted, outreachGateDateText } from '../services/outreachGateConfig';
 import express, { Request, Response } from 'express';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import {
@@ -127,16 +128,27 @@ async function getAllLeadsByStatus(
 /**
  * ENG-3401: enrolling is not sending. From the gate date on, email steps to a lead whose address has no passing validation are HELD by the drip worker (nothing is sent) unless
  * the sequence allows unvalidated leads, so the answer to an enrol says how many of the NEWLY enrolled leads that is: an enrolled count alone reads as "being emailed".
- * Older enrolments and leads that came in by a form or webhook are not held, and are not counted here.
+ * Older enrolments and leads that came in by a form or webhook with an email address are not held, and are not counted here (a webhook lead that came with only a LinkedIn profile is held).
  */
-function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, enrolledNow: number): { held?: number; heldNote?: string } {
+function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, result: { enrolled: number; enrolledLeadIds?: string[] }): { held?: number; heldNote?: string } {
+  const enrolledNow = result.enrolled;
   if (!outreachGateStarted() || sequence?.allowUnvalidated === true || !channels.has('email') || !(enrolledNow > 0)) return {};
-  const held = Math.min(leads.filter((l) => emailTrust(l) !== 'deliverable').length, enrolledNow);
-  if (held === 0) return {};
-  return {
-    held,
-    heldNote: `Up to ${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled earlier, or that came in by a form or webhook, are not held.`,
-  };
+  // Only the leads this call actually enrolled (not the ones skipped as already enrolled) and only those with an email address (a LinkedIn-only lead is not held).
+  const ids = Array.isArray(result.enrolledLeadIds) ? new Set(result.enrolledLeadIds) : null;
+  // Only a lead the worker will really email once it may: a reachable address, and not one validation found undeliverable (that one is skipped for good, not held).
+  const candidates = leads.filter((l) => isReachableEmail(String(l?.email ?? '').trim()) && (!ids || (l?.leadId !== undefined && ids.has(l.leadId))));
+  const trusts = candidates.map((l) => emailTrust(l));
+  const held = Math.min(trusts.filter((t) => t === 'unvalidated' || t === 'risky').length, enrolledNow);
+  // A lead whose address validation found undeliverable is not held, it is skipped for good: say so too, or it reads as "being emailed".
+  const dead = Math.min(trusts.filter((t) => t === 'undeliverable').length, Math.max(enrolledNow - held, 0));
+  if (held === 0 && dead === 0) return {};
+  const heldPart = held > 0
+    ? `${ids ? '' : 'Up to '}${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before ${outreachGateDateText()}, or that came in by a form or webhook, are not held.`
+    : '';
+  const deadPart = dead > 0
+    ? `${ids ? '' : 'Up to '}${dead} of the ${enrolledNow} newly enrolled leads have an address that email validation found undeliverable: they will not be emailed (their enrollment ends with no emails sent).`
+    : '';
+  return { ...(held > 0 ? { held } : {}), heldNote: [heldPart, deadPart].filter(Boolean).join(' ') };
 }
 
 const router = express.Router();
@@ -455,9 +467,10 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const skipKey = skipKeyForChannels(channels);
-      const held = heldUnvalidated(sequence, enrollable.map((r) => r.lead), channels, result.enrolled);
+      const held = heldUnvalidated(sequence, enrollable.map((r) => ({ ...r.lead, leadId: r.input.leadId })), channels, result);
+      const { enrolledLeadIds: _enrolledLeadIds, ...resultCounts } = result; // the ids are for the held count only: a 10k list would send 10k ids back
       res.json({
-        ...result,
+        ...resultCounts,
         ...held,
         ...(skippedUnreachable > 0 ? { [skipKey]: skippedUnreachable } : {}),
         ...(skippedReadFailed > 0 ? { skippedReadFailed } : {}),
@@ -645,7 +658,7 @@ router.post(
 
       const result = await dripSequenceDb.bulkEnroll(inputs);
       const counts = {
-        ...heldUnvalidated(sequence, leads, channels, result.enrolled),
+        ...heldUnvalidated(sequence, leads, channels, result),
         totalLeads,
         enrollableLeads,
         ...(totalLeads > enrollableLeads ? { [skipKeyForChannels(channels)]: totalLeads - enrollableLeads } : {}),
@@ -663,7 +676,8 @@ router.post(
         }).catch((e) => console.error('[sequences] autoEnrollListIds update error:', e));
       }
 
-      res.json({ ...result, ...counts });
+      const { enrolledLeadIds: _enrolledLeadIds, ...resultCounts } = result;
+      res.json({ ...resultCounts, ...counts });
     } catch (err: any) {
       if (err instanceof SequenceNotFoundError) return res.status(404).json({ error: err.message });
       if (err instanceof SequenceAuthError) return res.status(403).json({ error: err.message });

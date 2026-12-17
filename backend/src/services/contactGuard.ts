@@ -160,14 +160,16 @@ function isPlainPiece(piece: string): boolean {
 }
 
 /** Characters that other software folds into an ordinary domain: an ideographic or fullwidth full stop for `.`, compatibility forms (`ｌead`), and invisible characters. */
-const INVISIBLE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu; // soft hyphen, zero-width and bidi marks, variation selectors, tag characters...
 const foldLookalikes = (text: string): string => text.replace(/[\u3002\uFF0E\uFF61]/g, ".").replace(INVISIBLE, "").normalize("NFKC");
 
+/** More addresses than this in one send are refused: each is looked up, and the parser's own work grows with them. */
+const MAX_RECIPIENT_ADDRESSES = 1000;
 const BRACKETED = /<(?:mailto:)?([^<>\s]+@[^<>\s]+)>/gi;
 const BARE = /(?:mailto:)?([^\s<>"';,:]+@[^\s<>"';,]+)/gi;
 
 /** The addresses in one piece (the same reading as before: a bracketed address wins over bare ones in the same piece), and whether a piece with text has none. */
-function addressesInPiece(piece: string): { addresses: string[]; readable: boolean; commented: boolean } {
+function addressesInPiece(piece: string): { addresses: string[]; tails: string[]; forTrust: string[]; readable: boolean; commented: boolean } {
   // Both readings, unioned: a comment or a display name can carry a bracketed address next to the one that is really addressed (`dead@lead.com (<ok@x.com>)`).
   // A quoted display name directly before <...> is a name, not a recipient: an address written inside it (`"john@oldco.com" <john@newco.com>`) is not looked up as one.
   // Only when the WHOLE piece is `"name" <addr>`: anything stranger is read raw (a pair of comments can make a quote that is not a name: `(") dead@lead.com ("< ok@x.com)`).
@@ -184,17 +186,21 @@ function addressesInPiece(piece: string): { addresses: string[]; readable: boole
     if (cleaned.includes("@")) addresses.push(cleaned);
   }
   // Added on top, never instead: see apostropheReadings.
+  // The apostrophe readings are returned apart: do-not-contact must not miss anyone, and validation looks them up too (see forTrust), because which reading is meant cannot be known.
   const apostrophe = apostropheReadings(piece);
-  addresses.push(...apostrophe);
-  return { addresses, readable: found.length > 0 || apostrophe.length > 0, commented };
+  // Both readings stay for validation too: an apostrophe can be part of the address (o'brien@x.com) or quoting around it (name='a@x.com'), and which is meant cannot be known; the price of the wrong
+  // extra reading is a refusal naming the other address, which fails safe and is rare.
+  const forTrust = [...addresses, ...apostrophe];
+  return { addresses, tails: apostrophe, forTrust, readable: found.length > 0 || apostrophe.length > 0, commented };
 }
 
 /** Addresses from a to/cc/bcc value, and whether any piece was too long to look at (see MAX_PIECE) or could not be read as an address. */
-function parseAddresses(value: unknown): { addresses: string[]; oversize: boolean; invalid: boolean } {
+function parseAddresses(value: unknown): { addresses: string[]; strictAddresses: string[]; oversize: boolean; invalid: boolean } {
   let oversize = false;
   let invalid = false; // a line break (it would add headers the check never sees), a comment inside an address, or a piece with no address in it (`"dead"@x.com`): nothing is guessed, the send is refused
   const parts = Array.isArray(value) ? value.flat(Infinity) : typeof value === "string" ? [value] : [];
   const out = new Set<string>();
+  const strict = new Set<string>(); // the addresses as written (an apostrophe address once, with its apostrophe), for validation verdicts
   for (const part of parts) {
     if (typeof part !== "string") continue;
     if (/[\r\n]/.test(part)) { invalid = true; continue; }
@@ -202,7 +208,10 @@ function parseAddresses(value: unknown): { addresses: string[]; oversize: boolea
     for (const piece of part.split(/[;,]/)) {
       // No address is longer than 254 characters: a longer piece is not matched (the regexes are quadratic on long input with no address).
       if (piece.length > MAX_PIECE) { oversize = true; continue; }
-      for (const a of addressesInPiece(piece).addresses) out.add(a);
+      const first = addressesInPiece(piece);
+      for (const a of first.addresses) out.add(a);
+      for (const a of first.tails) out.add(a);
+      for (const a of first.forTrust) strict.add(a);
     }
     // 2. The structure-aware split: it can only ADD addresses and decide that something could not be read.
     const { pieces, wellFormed } = splitRecipients(part);
@@ -214,6 +223,8 @@ function parseAddresses(value: unknown): { addresses: string[]; oversize: boolea
       if (piece.length > MAX_PIECE) { oversize = true; continue; }
       const read = addressesInPiece(piece);
       for (const a of read.addresses) out.add(a);
+      for (const a of read.tails) out.add(a);
+      for (const a of read.forTrust) strict.add(a);
       const foldedPiece = foldLookalikes(piece);
       if (foldedPiece.split("@").length !== piece.split("@").length) invalid = true; // a fullwidth or small at-sign (＠ ﹫) is an at-sign once folded: the piece holds an address the lookup did not read
       if (read.commented || HIDING_AT_SIGN.test(piece) || (read.readable && !isPlainPiece(piece))) invalid = true; // white space or a comment around the at-sign hides the real address from both readings
@@ -226,7 +237,7 @@ function parseAddresses(value: unknown): { addresses: string[]; oversize: boolea
       if (!isGroupName && !nameBeforeAddress) invalid = true;
     }
   }
-  return { addresses: [...out], oversize, invalid };
+  return { addresses: [...out], strictAddresses: [...strict], oversize, invalid };
 }
 
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
@@ -240,7 +251,8 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   // A piece too long to look at (a huge display name) could hide an address: not being able to check it means not sending, like a failed lookup.
   if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against do-not-contact");
   if (parsed.some(p => p.invalid)) throw new Error("A recipient could not be read as an email address, so it cannot be checked against do-not-contact");
-  const addresses = parsed.flatMap(p => p.addresses).filter((a, i, all) => all.indexOf(a) === i);
+  const addresses = [...new Set(parsed.flatMap(p => p.addresses))];
+  if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against do-not-contact");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
   const listOwners = new Map<string, string | undefined>();
@@ -265,7 +277,9 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   const parsed = recipients.map(parseAddresses);
   if (parsed.some(p => p.oversize)) throw new Error("A recipient is too long to check against email validation");
   if (parsed.some(p => p.invalid)) throw new Error("A recipient could not be read as an email address, so it cannot be checked against email validation");
-  const addresses = parsed.flatMap(p => p.addresses).filter((a, i, all) => all.indexOf(a) === i);
+  // `o'brien@x.com` is looked up as itself AND as its tail `brien@x.com` (which one is meant cannot be known); the price is a refusal naming the other address, which fails safe.
+  const addresses = [...new Set(parsed.flatMap(p => p.strictAddresses))];
+  if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
   const listOwners = new Map<string, string | undefined>();
@@ -285,6 +299,7 @@ export const blockedMessage = (blocked: string[]): string =>
 
 /** What the agent is told when the check itself could not be completed (the send is refused, not attempted). */
 /** A recipient written in a way the guard cannot read safely: a different message from "could not check" (the agent can fix it by writing a plain address, and is told not to reach the person another way when the check itself failed). */
-export const unreadableRecipientError = "Not sent: a recipient is not written as a plain email address that can be read safely (a comment, quotes or an extra @ sign in the name, or a look-alike character). Write each recipient as a plain address (name@domain.com, one per recipient) and send again. This is not a do-not-contact result.";
-export const contactCheckFailureMessage = (e: unknown): string => (e instanceof Error && /could not be read/.test(e.message) ? unreadableRecipientError : unverifiedContactError);
+export const unreadableRecipientError = "Not sent: a recipient is not written as a plain email address that can be read safely (a comment, quotes or an extra @ sign in the name, a look-alike character, or a very long entry). Write each recipient as a plain address (name@domain.com, one per recipient) and send again. This is not a do-not-contact result.";
+export const tooManyRecipientsError = "Not sent: too many recipients in one send to check (the limit is 1,000 addresses). Split it into smaller sends.";
+export const contactCheckFailureMessage = (e: unknown): string => (e instanceof Error && /could not be read|is too long/.test(e.message) ? unreadableRecipientError : e instanceof Error && /Too many recipients/.test(e.message) ? tooManyRecipientsError : unverifiedContactError);
 export const unverifiedContactError = "Not sent: could not check whether this contact is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not try to reach this person another way.";

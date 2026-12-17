@@ -28,6 +28,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { recipientTrust } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
@@ -49,6 +50,7 @@ const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
 
 const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
+const OUTREACH_HOLD_JITTER_MS = 2 * 60 * 60 * 1000;
 /** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
 const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
@@ -152,7 +154,8 @@ async function runDuePass(): Promise<DripPassStats> {
         // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
         // be lost to the sequence for good. After two weeks it is only looked at less often.
         const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
-        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS)).toISOString();
+        const jitter = Math.floor(Math.random() * OUTREACH_HOLD_JITTER_MS); // so a bulk enrol does not wake all its held leads in the same tick, four times a day
+        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS) + jitter).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
@@ -289,7 +292,7 @@ async function processEnrollment(
   // right before the send, so it cannot be skipped by a second read failing.
   if (!lead || isDoNotContact(lead)) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${lead ? 'lead is marked do-not-contact' : 'lead no longer exists'}`);
-    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, lead ? 'unsubscribed' : 'manual');
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, lead ? ((lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed') : 'manual'); // a lead the bounce monitor wrote off exits as bounced
     stats.exited++;
     return;
   }
@@ -331,7 +334,11 @@ async function processEnrollment(
   // would stop the flow for good: they are not held, but never get an address validation found undeliverable. The record of HOW it was enrolled is on the enrollment: the
   // sequence's trigger type cannot say (every sequence defaults to 'manual' and is auto-enrolled through its list), and it can be edited.
   // An enrollment whose date cannot be read is held, not waved through.
-  const holdUnvalidated = sequence.allowUnvalidated !== true && enrollment.autoEnrolled !== true && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
+  // The exemption belongs to an address a PERSON gave: the enrollment was made under an email address (a form lead). A LinkedIn-only webhook lead is enrolled under its LinkedIn identity, not an
+  // address; if enrichment later gives it a guessed address, nobody gave that address, so it is held like any other. A form lead whose email the customer later corrects keeps the exemption
+  // (it began as a person's own address, and a correction by the customer is not a guess).
+  const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
+  const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
   const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated);
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)
@@ -633,7 +640,7 @@ async function checkExitConditions(
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
   if (exitConditions.onUnsubscribe && lead && isDoNotContact(lead)) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: lead ${enrollment.leadEmail} has unsubscribed`);
-    return 'unsubscribed';
+    return (lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed'; // a lead the bounce monitor wrote off is a bounce, not an opt-out
   }
 
   // Check lifecycle-based exit (e.g. lead became "paying")
@@ -763,10 +770,27 @@ async function checkExitConditions(
   // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
   // Where the lead is reached NOW decides whether a bounce is theirs; a failed read of the lead is not a reason to guess from the address the enrollment started with.
   if (leadReadFailed) throw new Error('the lead record could not be read'); // an error like any other failed read of the lead here: nothing is sent, the claim is released, the next tick tries again
-  const native = await checkNativeMailbox(enrollment, sequence, String((lead as any)?.email ?? '').trim() || enrollment.leadEmail);
+  const reachedAt = String((lead as any)?.email ?? '').trim() || enrollment.leadEmail;
+  const native = await checkNativeMailbox(enrollment, sequence, reachedAt);
   if (native) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
-    return native;
+    // The enrollment stops for either kind of hard bounce; only one that rests on a status code naming a missing recipient is written off as do-not-contact.
+    if (native === 'bounced') {
+      // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
+      // Awaited before the exit and retried a few times (a throttled write must not silently leave the address contactable); a failure never blocks the exit itself.
+      const note = `Delivery failure on a sequence email sent from a connected mailbox (address ${String(reachedAt).trim().toLowerCase()}, sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { flagged, failed } = await suppressBouncedAddress({ userId: enrollment.userId, listId: enrollment.listId, leadId: enrollment.leadId }, reachedAt, note);
+          console.log(`[dripWorker] bounce of ${enrollment.enrollmentId}: ${flagged} lead(s) marked do-not-contact${failed ? `, ${failed} step(s) failed (attempt ${attempt})` : ''}`);
+          if (failed === 0) break;
+        } catch (err) {
+          console.error(`[dripWorker] bounce of ${enrollment.enrollmentId}: could not mark the lead do-not-contact (attempt ${attempt}):`, (err as Error).message);
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
+      }
+    }
+    return native === 'bounced_unproven' ? 'bounced' : native;
   }
 
   // Check LinkedIn reply exit — fetch messages and look for inbound after enrollment
