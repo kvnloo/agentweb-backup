@@ -153,10 +153,11 @@ export async function senderAddressProblem(userId: string | undefined, address: 
     if (!user) return UNCONFIRMED;
     const account = { userId: user.userId ?? userId, orgId: user.orgId };
     const allowed = new Set<string>();
-    let records: Set<string> | null = null;
+    const own = ownedSendingDomains(user);
+    let records: Set<string> | null = null; // the teammates' too, read only when needed
     for (const d of new Set([plainAddressDomain(address)!, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
       const holder = await emailDomainHolder(d);
-      const ok = holder ? await mayUseHeldDomain(holder, account) : (records ??= await sendingDomainsOf(user)).has(d);
+      const ok = holder ? await mayUseHeldDomain(holder, account) : own.has(d) || (records ??= await sendingDomainsOf(user)).has(d);
       if (ok) allowed.add(d);
     }
     return senderAddressProblemFor(allowed, address, name);

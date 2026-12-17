@@ -7,9 +7,12 @@ export const isPublicMailDomain = (domain: string): boolean => !isCompanyEmail(`
 export const publicMailDomainAdvice = (domain: string): string =>
   `${domain} is a public email service, so it cannot be used as a sending domain. Connect your Gmail or Outlook mailbox in Settings → Connected Accounts and pick it as the sender, or use an address on your own domain.`;
 
-/** The domains AgentWeb itself sends and receives mail on, and everything under them. */
-const OWN_ROOTS = new Set([RESEND_SYSTEM_EMAIL, EMMA_EMAIL_ADDRESS, TEMP_EMAIL_DOMAIN].map((a) => a.split('@').pop()!.toLowerCase().split('.').slice(-2).join('.')));
-export const isAgentWebDomain = (domain: string): boolean => OWN_ROOTS.has(domain.toLowerCase().split('.').slice(-2).join('.'));
+const rootOf = (domain: string) => domain.toLowerCase().split('.').slice(-2).join('.');
+/** The domains AgentWeb itself sends and receives mail on, and everything under them: agentweb.pro always, and those of the configured system addresses. */
+export const isAgentWebDomain = (domain: string): boolean => {
+  const configured = [RESEND_SYSTEM_EMAIL, EMMA_EMAIL_ADDRESS, TEMP_EMAIL_DOMAIN].filter((a): a is string => typeof a === 'string' && a.length > 0);
+  return new Set(['agentweb.pro', ...configured.map((a) => rootOf(a.split('@').pop()!))]).has(rootOf(domain));
+};
 
 /** Why a domain can never be a customer's sending domain, or null. */
 export function reservedDomainProblem(domain: string): { code: 'public_mail_domain' | 'agentweb_domain'; message: string } | null {

@@ -165,7 +165,7 @@ async function takeOffAccount(user: User, domain: string): Promise<void> {
  */
 export async function assignEmailDomain(domain: string, target: User, transfer: boolean): Promise<string[]> {
   assertRegistrableDomain(domain);
-  const [registered, claimOwner, holder] = await Promise.all([userDb.getUsersByEmailDomain(domain), emailDomainClaimOwner(domain), emailDomainHolder(domain)]);
+  const [registered, claimOwner, holder] = await Promise.all([userDb.getUsersByEmailDomainAnyCase(domain), emailDomainClaimOwner(domain), emailDomainHolder(domain)]);
   const holders = registered.filter((u) => u.userId !== target.userId);
   const claimUser = claimOwner && claimOwner !== target.userId ? holders.find((u) => u.userId === claimOwner) ?? ((await userDb.getUserById(claimOwner)) as User | undefined) : null;
   if (claimUser && !holders.includes(claimUser)) holders.push(claimUser);
