@@ -35,19 +35,16 @@ const same = (a: unknown, b: unknown): boolean =>
  * The sender settings, read consistently, and REFUSING what cannot be read (the shared loader turns a corrupt value into "no senders", which for a
  * limit would mean "no limit"). No settings at all is an empty list (nothing configured, nothing to limit).
  */
-export async function loadSenderConfigStrict(userId: string): Promise<CrmSenderConfig> {
+export async function loadSenderConfigStrict(userId: string): Promise<CrmSenderConfig & { rawSenders?: any[] }> {
   const setting = await settingsService.getSettingConsistent(senderSettingName(userId));
-  if (!setting?.settingValue) return { senders: [], defaultSenderId: null, defaultLinkedInAccountId: null };
-  const raw = JSON.parse(setting.settingValue); // throws on a corrupt value: the caller refuses
+  if (!setting?.settingValue) return { senders: [], defaultSenderId: null, defaultLinkedInAccountId: null, rawSenders: [] };
+  const raw = JSON.parse(setting.settingValue); // throws on a corrupt value: the caller refuses (no mailbox's limit can be known)
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || (raw.senders !== undefined && !Array.isArray(raw.senders))) {
     throw new Error('Sender settings have an unexpected shape');
   }
-  // The shared normalizer drops a limit that is not a number (a "0" string would become "no limit"): a stored limit must be a whole number.
-  for (const entry of (raw.senders ?? []) as any[]) {
-    if (entry === null || typeof entry !== 'object') throw new Error('Sender settings have an unexpected shape');
-    if (entry.dailyLimit != null && !isWholeNumber(entry.dailyLimit)) throw new Error('A sender limit is not a whole number');
-  }
-  return normalizeSenderConfig(raw);
+  // The raw entries are kept: the shared normalizer drops a limit that is not a number (a "0" string would become "no limit"), so the limit of the
+  // mailbox being sent from is checked on its raw entry. Another sender's bad entry does not stop this mailbox.
+  return { ...normalizeSenderConfig(raw), rawSenders: Array.isArray(raw.senders) ? raw.senders : [] };
 }
 
 /** The configured MAILBOX senders (Gmail/Outlook entries) that are this mailbox, by its address or its connected account id. */
@@ -67,14 +64,19 @@ export async function reserveDirectSend(
   deps: { load?: typeof loadSenderConfigStrict; tracker?: Pick<typeof senderUsageTracker, 'reserveSend' | 'releaseSend'>; now?: Date } = {},
 ): Promise<DirectSendRefusal | null> {
   let senders: CrmSender[];
+  let rawSenders: any[];
   try {
-    senders = (await (deps.load ?? loadSenderConfigStrict)(ownerUserId)).senders;
+    const loaded = await (deps.load ?? loadSenderConfigStrict)(ownerUserId);
+    senders = loaded.senders;
+    rawSenders = (loaded as { rawSenders?: any[] }).rawSenders ?? senders;
   } catch {
     return UNVERIFIED;
   }
   const entries = sendersForMailbox(senders, accountId);
-  // A limit field that is set but is not a whole number cannot be read as a limit: refuse rather than guess (a "0" string must not mean unlimited).
-  if (entries.some((s) => s.dailyLimit != null && !isWholeNumber(s.dailyLimit))) return UNVERIFIED;
+  // A limit on THIS mailbox's entry that is set but is not a whole number cannot be read as a limit: refuse rather than guess (a "0" string must not
+  // mean unlimited). Checked on the raw stored entry, since the normalizer drops it.
+  const rawById = new Map(rawSenders.filter((r) => r && typeof r === 'object' && typeof r.id === 'string').map((r) => [r.id, r]));
+  if (entries.some((s) => { const r = rawById.get(s.id) ?? s; return r.dailyLimit != null && !isWholeNumber(r.dailyLimit); })) return UNVERIFIED;
   // The strictest limit of every entry that is this mailbox (two entries for one mailbox must not double its allowance).
   let chosen: { sender: CrmSender; limit: number } | null = null;
   for (const sender of entries) {

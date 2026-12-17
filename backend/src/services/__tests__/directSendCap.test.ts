@@ -85,9 +85,21 @@ describe('loadSenderConfigStrict: what cannot be read is an error, not "no sende
     mockGetSettingConsistent.mockResolvedValueOnce(null);
     expect((await loadSenderConfigStrict('u1')).senders).toEqual([]);
   });
-  it.each(['{not json', '[]', 'null', '"x"', JSON.stringify({ senders: 'nope' }), JSON.stringify({ senders: [null] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: '0' }] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: -1 }] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: 2.5 }] })])('refuses %j', async (value) => {
+  it.each(['{not json', '[]', 'null', '"x"', JSON.stringify({ senders: 'nope' })])('refuses %j', async (value) => {
     mockGetSettingConsistent.mockResolvedValueOnce({ settingValue: value });
     await expect(loadSenderConfigStrict('u1')).rejects.toThrow();
+  });
+  const stored = (senders: any[]) => mockGetSettingConsistent.mockResolvedValueOnce({ settingValue: JSON.stringify({ senders }) });
+  it.each(['0', -1, 2.5, 'ten'])('a stored limit %j on THIS mailbox refuses with 503 (the normalizer would drop it and read no limit)', async (bad) => {
+    stored([{ id: 's1', email: 'rep@keensight.example', senderType: 'gmail', connectedAccountId: 'rep@keensight.example', dailyLimit: bad }]);
+    expect((await reserveDirectSend('u1', 'rep@keensight.example', ONE, { tracker: new InMemorySenderUsageTracker() }))?.status).toBe(503);
+  });
+  it("another sender's bad entry does not stop a mailbox that has a clean entry or none (Opslane P1)", async () => {
+    const others = [{ id: 'bad', email: 'other@keensight.example', senderType: 'gmail', connectedAccountId: 'other@keensight.example', dailyLimit: '0' }, null, 'junk'];
+    stored([...others, { id: 's1', email: 'rep@keensight.example', senderType: 'gmail', connectedAccountId: 'rep@keensight.example', dailyLimit: 0 }]);
+    expect((await reserveDirectSend('u1', 'rep@keensight.example', ONE, { tracker: new InMemorySenderUsageTracker() }))?.status).toBe(429); // its own 0 still pauses it
+    stored(others);
+    expect(await reserveDirectSend('u1', 'free@keensight.example', ONE, { tracker: new InMemorySenderUsageTracker() })).toBeNull(); // not a configured sender: unchanged
   });
   it('a corrupt value makes a direct send refuse with 503 (it must not read as "no limit")', async () => {
     mockGetSettingConsistent.mockResolvedValueOnce({ settingValue: '{broken' });
