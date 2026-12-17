@@ -18,6 +18,7 @@ jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
     updateLead: jest.fn(),
+    getLeadListById: jest.fn(),
   },
   taskDb: {},
   subscriberDb: {},
@@ -32,6 +33,9 @@ jest.mock('../services/contactCaptureHooks', () => ({
 jest.mock('../services/contactEventsDb', () => ({
   PUBLIC_LOGGABLE_EVENT_TYPES: new Set(['form.submitted', 'page.visited']),
 }));
+
+const mockOurLeadRowsFor = jest.fn();
+jest.mock('../services/contactGuard', () => ({ ourLeadRowsFor: (...a: any[]) => mockOurLeadRowsFor(...a) }));
 
 const ORIGINAL_SECRET = process.env.JWT_SECRET;
 
@@ -61,6 +65,8 @@ beforeEach(() => {
     email: 'user@test.com',
   });
   (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+  (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'owner-1' });
+  mockOurLeadRowsFor.mockResolvedValue([]);
 });
 
 const path = '/api/crm/public/lists/list-1/leads/lead-1/group-email-unsubscribe';
@@ -195,3 +201,37 @@ describe('POST /api/crm/public/.../group-email-resubscribe (HMAC fix)', () => {
     expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 });
+
+describe('ENG-3401: one opt-out covers every row of that person for this customer', () => {
+  it("marks the named row and every other row of ours with the same address (other lists keep sending otherwise)", async () => {
+    mockOurLeadRowsFor.mockResolvedValue([
+      { listId: 'list-1', leadId: 'lead-1', email: 'user@test.com' },
+      { listId: 'list-2', leadId: 'lead-9', email: 'user@test.com' },
+      { listId: 'list-3', leadId: 'lead-7', email: 'user@test.com' },
+    ]);
+    const sig = getSig('list-1', 'lead-1', 'user@test.com');
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig });
+    expect(res.status).toBe(200);
+    expect(mockOurLeadRowsFor).toHaveBeenCalledWith(['owner-1'], 'user@test.com');
+    const marked = (crmDb.updateLead as jest.Mock).mock.calls.map(([l, id, f]) => `${l}/${id}/${f.contactStatus}/${f.contactStatusUpdatedBy}`);
+    expect(marked.sort()).toEqual(['list-1/lead-1/unsubscribed/lead-self', 'list-2/lead-9/unsubscribed/lead-self', 'list-3/lead-7/unsubscribed/lead-self']);
+  });
+
+  it('a failure on the other rows does not fail the request (the named row is done) and nothing names the address in the log', async () => {
+    mockOurLeadRowsFor.mockRejectedValue(new Error('user@test.com lookup failed'));
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: getSig('list-1', 'lead-1', 'user@test.com') });
+    expect(res.status).toBe(200);
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', expect.objectContaining({ contactStatus: 'unsubscribed' }));
+    expect(err.mock.calls.flat().join(' ')).not.toContain('user@test.com');
+    err.mockRestore();
+  });
+
+  it('a forged link marks nobody, not even the other rows', async () => {
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: '0'.repeat(64) });
+    expect(res.status).toBe(403);
+    expect(mockOurLeadRowsFor).not.toHaveBeenCalled();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+});
+
