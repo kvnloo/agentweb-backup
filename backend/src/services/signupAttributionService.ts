@@ -9,6 +9,7 @@ const sink: SignupAttributionSink = csuiteSink;
 const flow = createSignupAttributionFlow({ sink });
 
 export const recordSignupAttribution = flow.recordSignupAttribution;
+export const recordSignupLiveKey = flow.recordSignupLiveKey;
 export const recordToolListRead = flow.recordToolListRead;
 export const recoverSignupAttribution = flow.recoverSignupAttribution;
 export const settleSignupAttribution = flow.settleSignupAttribution;

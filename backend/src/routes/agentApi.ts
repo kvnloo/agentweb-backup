@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
+import { recordSignupLiveKey } from "../services/signupAttributionService";
 import { agentApiKeyService, type ApiKeyProvenance } from "../services/agentApiKeyService";
 import { roleOf } from "../services/orgAuthz";
 import {
@@ -165,6 +166,12 @@ router.post(
       const { rawKey, keyRecord } = provenance
         ? await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiresAt, provenance)
         : await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiresAt);
+
+      // Knowledge-scoped keys are not minted for Zoma. Only pass the DB identifier, never the credential.
+      if (!requestedKnowledgeScope && !authReq.delegateInfo?.isDelegated &&
+          (keyScopes === undefined || keyScopes.some(scope => scope === "tools:read" || scope === "tools:execute"))) {
+        void recordSignupLiveKey({ accountId: authReq.user.userId, keyId: keyRecord.keyId });
+      }
 
       // Strip hash from response
       const { keyHash, ...safeRecord } = keyRecord;

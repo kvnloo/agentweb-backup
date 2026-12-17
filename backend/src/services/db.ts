@@ -285,6 +285,10 @@ async function ensureLeadSystemMap(listId: string, leadId: string, caller: strin
 
 // Ensure the User interface is exported
 export interface User {
+  /** Attribution receipt for a newly created Zoma account; not a tracking token. */
+  zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
+  /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
+  zomaLiveKeysReported?: number;
   userId: string;
   email: string;
   password: string;
