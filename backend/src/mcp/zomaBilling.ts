@@ -780,7 +780,7 @@ const positiveCents = (amount: unknown): amount is number => typeof amount === '
 
 /** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
 export async function recordZomaStripeAttribution(
-  event: { type: string; livemode?: unknown; data: { object: any } },
+  event: { type: string; livemode?: unknown; created?: unknown; data: { object: any } },
   deps: StripeAttributionDeps,
 ): Promise<void> {
   if (['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase())) return;
@@ -805,7 +805,8 @@ export async function recordZomaStripeAttribution(
     const currency = typeof obj?.currency === 'string' ? obj.currency.toLowerCase() : '';
     if (!paymentId || obj.object !== 'payment_intent' || obj.status !== 'succeeded' || !positiveCents(obj.amount_received) || !/^[a-z]{3}$/.test(currency)) return;
     const accountId = await accountFor(obj);
-    const paidAt = Number.isSafeInteger(obj.created) && obj.created > 0 ? obj.created * 1000 : undefined; // when Stripe says it was paid, so a redelivery days later lands on the right day
+    // The envelope's `created` is when Stripe reported the payment succeeded (the PaymentIntent's own `created` is when it was opened: a renewal recovered by dunning days later would be dated days early), and it is the same on every redelivery.
+    const paidAt = typeof event.created === 'number' && Number.isSafeInteger(event.created) && event.created > 0 ? event.created * 1000 : undefined;
     if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true, ...(paidAt ? { paidAt } : {}) }));
   } else if (['refund.created', 'refund.updated', 'charge.refund.updated'].includes(event.type) && deps.refunded) {
     // The kit's refunded() carries no live/test flag, so only a live-mode refund is reported (a test refund would otherwise count as real money).
