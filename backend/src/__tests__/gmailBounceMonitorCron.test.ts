@@ -7,6 +7,8 @@ jest.mock('../services/gmailService', () => ({ gmailService: { name: 'gmail' } }
 jest.mock('../services/gmailBounceSweep', () => ({ sweepGmailBounces: (...a: any[]) => mockSweep(...a) }));
 jest.mock('../services/gmailOptOutSweep', () => ({ sweepGmailOptOuts: (...a: any[]) => mockOptOutSweep(...a) }));
 jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode() }));
+const mockCronEnabled = jest.fn();
+jest.mock('../utils/instanceState', () => ({ isCronEnabled: () => mockCronEnabled() }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: (id: string) => id.startsWith('eval-') }));
 
 import { runGmailBounceMonitor, GMAIL_BOUNCE_WINDOW_MS } from '../cron/gmailBounceMonitorCron';
@@ -15,6 +17,7 @@ const gmail = (id: string, scopes: string[] = ['gmail.send', 'gmail.readonly'], 
 
 beforeEach(() => {
   jest.resetAllMocks();
+  mockCronEnabled.mockReturnValue(true);
   mockSweep.mockResolvedValue({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
   mockMode.mockResolvedValue('off');
   mockOptOutSweep.mockResolvedValue({ scanned: 3, replies: 2, optOuts: 1, unclear: 1, flagged: 0, failed: 0 });
@@ -110,6 +113,13 @@ describe('the opt-out pass of the same run', () => {
     expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
     expect(mockOptOutSweep).toHaveBeenCalledTimes(2);
     expect((console.error as jest.Mock).mock.calls.flat().join(' ')).not.toContain('a@x.com');
+  });
+
+  it('begins no mailbox once the server is shutting down', async () => {
+    mockMode.mockResolvedValue('mark');
+    mockCronEnabled.mockReturnValueOnce(false);
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    expect(mockOptOutSweep).not.toHaveBeenCalled();
   });
 
   it('a mailbox whose notices could not be read is left out of it', async () => {

@@ -12,6 +12,7 @@ describe('readOptOut: requests', () => {
     "Don't contact me", 'Don’t email me anymore', 'Stop sending me emails', 'Opt out', 'Opt-out please', 'I would like to unsubscribe', "I'd like to be removed from your list", 'No more emails please',
     'Can you please take me off your list?', 'Could you remove me from this mailing list?', 'Not interested. Please remove me.', 'No thanks, unsubscribe', 'I never signed up for this. Remove me from your list.',
     'Hi Sam,\n\nPlease remove me from your list.\n\nThanks,\nPat', 'Hello, please unsubscribe me', 'Please unsubscribe.\n\nThank you!', 'I want you to stop emailing me',
+    'Please remove me from your list and do not contact me again.', 'unsubscribe and stop emailing me', "We're all set, please remove me",
   ])('%j', (text) => { expect(readOptOut(text, FROM)).toBe('opt_out'); });
 
   it.each([
@@ -19,6 +20,7 @@ describe('readOptOut: requests', () => {
     ['an attribution wrapped over two lines', `Unsubscribe\n\nOn Wed, Dec 17, 2026 at 3:04 PM Sam Longname <\nsam.longname@gmail.com> wrote:\n\n> Hi Pat`],
     ['history after the attribution that is not marked line by line', `Please remove me\n\nOn Dec 17, 2026, at 3:04 PM, Sam <sam@gmail.com> wrote:\n\nHi Pat, shall we talk?\n${FOOTER}`],
     ['an Outlook header block', `Please remove me.\r\n\r\n________________________________\r\nFrom: Sam <sam@gmail.com>\r\nSent: Wednesday, December 17, 2026 3:04 PM\r\nTo: Pat <pat@acme.com>\r\nSubject: Idea\r\n\r\nHi Pat, shall we talk?`],
+    ['an iPhone Outlook reply (the shape of a real one)', `Unsubscribe\r\n\r\nGet Outlook for iOS<https://aka.ms/o0ukef>\r\n________________________________\r\nFrom: Sam Lee <sam@gmail.com>\r\nSent: Wednesday, December 16, 2026 5:04:11 PM\r\nTo: Pat Smith <pat@acme.com>\r\nSubject: Idea\r\n\r\nHi Pat,\r\n\r\nshall we talk?`],
     ['a German attribution', `Unsubscribe\n\nAm Mi., 17. Dez. 2026 um 15:04 Uhr schrieb Sam <sam@gmail.com>:\n> Hi`.replace('schrieb Sam <sam@gmail.com>:', 'Sam <sam@gmail.com> schrieb:')],
     ['a signature after a sign-off', 'Please remove me from your list.\n\nBest regards,\n\nPat Smith\nDirector of Operations | Acme Health\n(555) 123-4567\nwww.acme.com'],
     ['a signature that starts with the name', 'Unsubscribe\n\nPat Smith\nAcme Roofing LLC\n12 Main St, Austin TX'],
@@ -34,6 +36,7 @@ describe('readOptOut: anything else is only counted', () => {
     'How do I unsubscribe my patients from our newsletter?', 'how do I unsubscribe', 'Unsubscribe?', 'Can you unsubscribe?', 'Do you want me to unsubscribe?',
     'Do not unsubscribe me', "Please don't remove me from your list", "I can't unsubscribe", 'Unsubscribe my patients', 'Unsubscribe John instead', 'Please remove me from the CC and call me on Friday',
     'Remove me from your list if you cannot do it for under 5k', "Don't email me, call me", 'Please remove me. Actually, wait, tell me more', 'Unsubscribe - just kidding, call me', 'Unsubscribe\n\nOn second thought, call me',
+    'Remove me and my wife from your list', "Don't email me and call me instead", 'Please remove me from your list and add my colleague', 'unsubscribe and', 'We are all set',
     'Stop the emails', 'Stop', 'Remove', 'Remove from the list', 'Do not contact', 'Remove this contact from the list', 'Remove her from your list', 'Remove my name from the slide',
     'Not interested', 'No thanks', 'We already unsubscribed our list, what else can you do?', 'Your unsubscribe link is broken', 'Unsubscribe https://x.example/u', 'Please add an unsubscribe option to the page', 'Stop by on Friday', '', '   ',
     "Please don't email me before Friday", 'Take me off hold', 'Opt out of what', 'You said to reply "unsubscribe" to opt out', 'unsubscribe 👍 great product',
@@ -89,11 +92,20 @@ describe('isSenderAuthenticated', () => {
     expect(ok(`mx.google.com; dkim=pass header.i=@acme.onmicrosoft.com header.s=s header.b=x; arc=pass (i=1 spf=pass spfdomain=acme.com); ${SPF}; ${DMARC}`)).toBe(true);
     expect(ok(`mx.google.com; ${DKIM}; ${SPF}`)).toBe(true); // no DMARC policy: the aligned DKIM signature
     expect(ok(`mx.google.com; ${DKIM}; ${SPF}`, 'pat@mail.acme.com')).toBe(true); // signed by the parent domain
+    // no DMARC policy and no DKIM of the customer's own (Microsoft 365 and Google Workspace sign with their own domain): the SPF pass for exactly the From domain
+    expect(ok(`mx.google.com; ${SPF}`)).toBe(true);
+    expect(ok(`mx.google.com; dkim=pass header.i=@acme.onmicrosoft.com header.s=s header.b=x; arc=pass (i=1 spf=pass spfdomain=acme.com); ${SPF}`)).toBe(true);
+    expect(ok(`mx.google.com;\r\n       dkim=pass header.i=@acme-com.20230601.gappssmtp.com header.s=20230601 header.b=x;\r\n       ${SPF};\r\n       dara=pass header.i=@acme.com`)).toBe(true);
   });
 
   it.each([
     ['no header', undefined], ['another server first', `attacker.example; ${DKIM}; ${DMARC}`], ['a server that only starts like Google', `mx.google.com.evil.example; ${DMARC}`],
-    ['SPF alone', `mx.google.com; ${SPF}`], ['DMARC fail with a DKIM pass', `mx.google.com; ${DKIM}; ${SPF}; dmarc=fail (p=NONE) header.from=acme.com`], ['DMARC pass for another domain', `mx.google.com; ${DKIM}; dmarc=pass header.from=evil.example`],
+    ['SPF pass of another domain (a forwarder)', 'mx.google.com; spf=pass smtp.mailfrom=pat@forwarder.example'], ['SPF pass of a longer domain', 'mx.google.com; spf=pass smtp.mailfrom=pat@acme.com.evil.example'],
+    ['SPF pass of a subdomain', 'mx.google.com; spf=pass smtp.mailfrom=pat@mail.acme.com'], ['an envelope address with two domains', 'mx.google.com; spf=pass smtp.mailfrom=pat@acme.com@evil.example'], ['an envelope that is only a host (HELO)', 'mx.google.com; spf=pass smtp.helo=acme.com'],
+    ['an empty envelope', 'mx.google.com; spf=pass smtp.mailfrom=@acme.com'], ['SPF softfail', `mx.google.com; ${SPF.replace('pass', 'softfail')}`], ['SPF neutral', `mx.google.com; ${SPF.replace('pass', 'neutral')}`], ['SPF with one more property', `mx.google.com; ${SPF} smtp.helo=evil.example`],
+    ['two SPF results', `mx.google.com; ${SPF}; spf=pass smtp.mailfrom=x@evil.example`], ['an SPF result written by a DKIM identity, then the real one', 'mx.google.com; dkim=pass header.i=x; spf=pass smtp.mailfrom=pat@acme.com; spf=fail smtp.mailfrom=x@evil.example'],
+    ['an SPF result that is not the last one', `mx.google.com; ${SPF}; dkim=pass header.i=@evil.example header.s=a header.b=b`], ['SPF pass but a failed signature', `mx.google.com; dkim=fail header.i=@evil.example; ${SPF}`],
+    ['DMARC fail with an SPF pass', `mx.google.com; ${SPF}; dmarc=fail (p=NONE) header.from=acme.com`], ['DMARC fail with a DKIM pass', `mx.google.com; ${DKIM}; ${SPF}; dmarc=fail (p=NONE) header.from=acme.com`], ['DMARC pass for another domain', `mx.google.com; ${DKIM}; dmarc=pass header.from=evil.example`],
     ['DMARC pass for a longer domain', 'mx.google.com; dmarc=pass header.from=acme.com.evil.example'], ['DKIM fail', `mx.google.com; ${DKIM.replace('pass', 'fail')}; ${SPF}`], ['DKIM of another domain', 'mx.google.com; dkim=pass header.i=@evil.example header.s=a header.b=b'],
     ['DKIM of a subdomain', 'mx.google.com; dkim=pass header.i=@x.acme.com header.s=a header.b=b'], ['DKIM of a look-alike', 'mx.google.com; dkim=pass header.i=@notacme.com header.s=a header.b=b'], ['two DKIM results and no DMARC', `mx.google.com; ${DKIM}; dkim=pass header.i=@evil.example header.s=a header.b=b`],
     ['a result inside a comment', 'mx.google.com; spf=pass (dmarc=pass header.from=acme.com) smtp.mailfrom=x@evil.example'], ['an unbalanced comment', `mx.google.com; spf=pass (x; ${DMARC}`], ['a comment closed twice', `mx.google.com; spf=pass (x)) ; ${DMARC}`],
