@@ -175,3 +175,15 @@ describe('sweepGmailBounces: a mixed notice', () => {
   });
 });
 
+describe('sweepGmailBounces: a notice ahead of the Sent search index', () => {
+  it('a young notice whose sent email cannot be found yet is looked at again by the next run; an older one is remembered', async () => {
+    const seen = new Set<string>();
+    const young = notice({ receivedAt: new Date(Date.now() - 60_000).toISOString() });
+    await run(provider([young], {}), seen);
+    expect(seen.size).toBe(0);
+    const old = notice({ receivedAt: new Date(Date.now() - 3 * 3600_000).toISOString() });
+    await run(provider([old], {}), seen);
+    expect(seen.size).toBe(1);
+  });
+});
+

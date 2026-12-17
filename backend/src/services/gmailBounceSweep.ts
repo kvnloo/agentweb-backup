@@ -61,7 +61,12 @@ export async function sweepGmailBounces(
         const found = await provider.getSentRecipients(userId, accountId, ref);
         if (found) sent.push(found);
       }
-      if (sent.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
+      if (sent.length === 0) {
+        result.ignored++;
+        // A young notice may be ahead of the Sent search index: look again at the next run. An older one is not about an email this mailbox can find: remember it.
+        if (!(Date.now() - (Date.parse(notice.receivedAt ?? '') || 0) < 30 * 60 * 1000)) opts.seen?.add(key);
+        continue;
+      }
       if (!isAuthenticGmailNotice(notice, [...sent.map((x) => x.from), accountId])) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice, or not one addressed to this mailbox: never writes a lead off
       let handled = true;
       for (const address of failed) {
