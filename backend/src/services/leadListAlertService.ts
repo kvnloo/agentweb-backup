@@ -355,8 +355,8 @@ export const leadListAlertService = {
     const customerFrontendUrl = process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174';
     const crmUrl = `${customerFrontendUrl}/crm?listId=${encodeURIComponent(list.listId)}`;
     const listName = list.name || 'Lead List';
-    // Same test the email uses: only a reply that came back through Smartlead or Lemlist gets the plain-language wording below.
-    const outreachReply = !!replyAlertProduct(normalizedEventType, eventData);
+    // Same test the email uses: only a reply that came back through Smartlead, Lemlist or LinkedIn gets the plain-language wording below.
+    const outreachReply = replyAlertProduct(normalizedEventType, eventData);
 
     // Send Slack notification if the user has a slackChannel configured.
     // Deliberately still reading the deprecated singular `slackChannel` rather than
@@ -389,7 +389,7 @@ export const leadListAlertService = {
           timestamp: createdAt || new Date().toISOString(),
           compact: isCompactLeadNotificationUser(list.userId),
           // A Smartlead or Lemlist reply reads as a sentence, not the raw event name. Every other event leaves this out.
-          ...(outreachReply ? { headline: smartleadReplyHeadline(smartleadReplyName(lead), lead.email) } : {}),
+          ...(outreachReply ? { headline: smartleadReplyHeadline(smartleadReplyName(lead), lead.email, outreachReply) } : {}),
         });
       } catch (slackError) {
         // Log but don't fail — email was already sent successfully
@@ -411,7 +411,7 @@ export const leadListAlertService = {
         if (outreachReply) {
           // The same sentence the email subject and the Slack header use (the contact's name is their own words: it comes out as one safe
           // line), then the list and the CRM link, which Slack shows in its fields and button.
-          const sentence = smartleadReplyHeadline(smartleadReplyName(lead), lead.email);
+          const sentence = smartleadReplyHeadline(smartleadReplyName(lead), lead.email, outreachReply);
           const detail = `List: ${listName}. ${crmUrl}`;
           await getMessagingChannel('whatsapp').sendMessage({
             destination: whatsappTo,

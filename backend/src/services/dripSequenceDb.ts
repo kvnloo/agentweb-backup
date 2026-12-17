@@ -257,6 +257,8 @@ export interface SequenceEnrollment {
   linkedInSenderMemberId?: string;
   /** Since when the due LinkedIn step has been waiting; cleared when the step is done with. */
   linkedInWaitSince?: string;
+  /** When the lead answered on LinkedIn, once the reply watch has dealt with it (see linkedInReplyWatch.ts). */
+  linkedInReplyAt?: string;
   /** What the owner should know about a LinkedIn step that was passed over or did not go out as written, in plain words. One per step. */
   stepNotes?: SequenceStepNote[];
 
@@ -1272,6 +1274,54 @@ async function releaseLinkedInInviteClaim(userId: string, profileUrl: string, en
   }).promise();
 }
 
+/** ENG-3261: every sequence with a connection-request step that stops at a LinkedIn reply, whatever its status: a reply can come after it was paused or ended. */
+async function getSequencesThatInvite(): Promise<DripSequence[]> {
+  const found: DripSequence[] = [];
+  let from: any;
+  do {
+    const page = await dynamodb.scan({
+      TableName: SEQUENCES_TABLE,
+      FilterExpression: 'exitConditions.onLinkedInReply = :true',
+      ExpressionAttributeValues: { ':true': true },
+      ExclusiveStartKey: from,
+    }).promise();
+    found.push(...((page.Items ?? []) as DripSequence[]).filter((s) => hasInviteStep(s.steps)));
+    from = page.LastEvaluatedKey;
+  } while (from);
+  return found;
+}
+
+const replyAlertKey = (userId: string, providerId: string): string => `claim#linkedin-reply#${userId}#${providerId}`;
+
+/** True for the one caller that may tell this owner about a reply of this person today. */
+async function claimLinkedInReplyAlert(userId: string, providerId: string): Promise<boolean> {
+  try {
+    await dynamodb.put({
+      TableName: ENROLLMENTS_TABLE,
+      Item: { enrollmentId: replyAlertKey(userId, providerId), createdAt: now() },
+      ConditionExpression: 'attribute_not_exists(enrollmentId) OR createdAt < :dayAgo',
+      ExpressionAttributeValues: { ':dayAgo': new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() },
+    }).promise();
+    return true;
+  } catch (error: any) {
+    if (error?.code === 'ConditionalCheckFailedException') return false;
+    throw error;
+  }
+}
+
+async function releaseLinkedInReplyAlert(userId: string, providerId: string): Promise<void> {
+  await dynamodb.delete({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId: replyAlertKey(userId, providerId) } }).promise();
+}
+
+async function markLinkedInReply(enrollmentId: string, at: string): Promise<void> {
+  await dynamodb.update({
+    TableName: ENROLLMENTS_TABLE,
+    Key: { enrollmentId },
+    UpdateExpression: 'SET linkedInReplyAt = :at',
+    ExpressionAttributeValues: { ':at': at },
+  }).promise();
+}
+
 /**
  * Returns all active sequences for a user that have autoEnrollListIds containing listId.
  * Called when a new lead is added to a list to auto-enroll them.
@@ -1346,6 +1396,10 @@ export const dripSequenceDb = {
   getLinkedInInviteClaim,
   claimLinkedInInvite,
   releaseLinkedInInviteClaim,
+  getSequencesThatInvite,
+  claimLinkedInReplyAlert,
+  releaseLinkedInReplyAlert,
+  markLinkedInReply,
   snoozeEnrollment,
   noteSenderRefusal,
   claimSenderRefusalEmail,

@@ -30,7 +30,8 @@ export function linkedInErrorKind(err: any): 'account' | 'recipient' | 'unknown'
 
 export interface LinkedInReply { id: string; provider_id: string; text: string | null; timestamp: string }
 
-async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean): Promise<string | null> {
+/** The account whose conversations with this lead can be trusted, or null. `strict`: one that is proven signed in. */
+export async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean): Promise<string | null> {
   const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
   const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
   const wrote = enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId;
