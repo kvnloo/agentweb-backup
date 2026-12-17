@@ -20,7 +20,7 @@ import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
-import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
+import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
 import { CrmSender } from './crmSenderTypes';
 import { settingsService } from './settingsService';
@@ -82,6 +82,25 @@ export function linkedInDeferRetryAt(gate: string, now: Date = new Date()): stri
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
   }
   return new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString();
+}
+
+/**
+ * ENG-3401: the step holds a merge token the renderer does not fill ({{companyName}}, {{signature}}), so sending it would
+ * put the literal braces in front of the lead. The routes refuse to enrol into or activate such a sequence; this is the
+ * backstop for what they cannot see: older sequences, and leads auto-enrolled when they arrive (a form, a webhook, an
+ * import), whose creation is never blocked. The step is held (not sent, not advanced, not skipped) until the owner fixes it.
+ */
+export class UnsupportedStepVariablesError extends Error {
+  constructor(public readonly stepNumber: number, public readonly tokens: string[]) {
+    super(`step ${stepNumber} contains merge variables that would be sent as literal text: ${tokens.join(', ')}`);
+    this.name = 'UnsupportedStepVariablesError';
+  }
+}
+
+/** Throws UnsupportedStepVariablesError before anything is rendered or sent for a step the renderer cannot fill. */
+function assertStepRenderable(step: any): void {
+  const tokens = unsupportedVariablesInStep(step);
+  if (tokens.length > 0) throw new UnsupportedStepVariablesError(step?.stepNumber, tokens);
 }
 
 /** A LinkedIn step pins an account the sequence owner no longer owns or shares. */
@@ -169,6 +188,12 @@ async function runDuePass(): Promise<DripPassStats> {
         const retryAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (not yet connected)`);
+      } else if (err instanceof UnsupportedStepVariablesError) {
+        // ENG-3401: a config problem the owner has to fix (edit the step). Nothing was sent. Retrying every tick cannot
+        // succeed, so back off; kept SHORT for the same reason as the pinned account below (an edit does not reset nextSendAt).
+        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
       } else if (err instanceof PinnedLinkedInAccountNotConnectedError) {
         // A config problem the owner has to fix (re-pick or reconnect the account). Retrying every 5-minute
         // tick cannot succeed and only burns claims and log noise, so back off. Deliberately SHORT (30 min,
@@ -449,6 +474,8 @@ async function sendEmailStep(
     throw new OutreachHeldError(trust);
   }
 
+  assertStepRenderable({ ...step, channel: 'email' }); // ENG-3401: before anything is rendered or sent
+
   // Load configured senders for this user
   const senderConfig = await loadSenderConfig(enrollment.userId);
 
@@ -563,6 +590,7 @@ async function sendLinkedInStep(
     throw new Error(`No LinkedIn account available for user ${enrollment.userId}`);
   }
 
+  assertStepRenderable({ ...step, channel: 'linkedin' }); // ENG-3401: before the daily slot is reserved and anything is sent
   const messageText = substituteVariables(step.messageText ?? '', msgVars);
   if (!messageText.trim()) {
     throw new Error(`LinkedIn step ${step.stepNumber} has empty message text`);
