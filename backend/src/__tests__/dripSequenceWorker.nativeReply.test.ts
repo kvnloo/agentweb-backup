@@ -143,6 +143,8 @@ beforeEach(() => {
       defaultSenderId: 'g1',
     }),
   });
+  // the sender settings read the same either way; the reply mode has no stored value (= detect)
+  (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) => (name === 'reply_opt_out_mode' ? null : settingsService.getSetting(name)));
   mockGetAccountById.mockImplementation(async (accountId: string, userId: string, platform: string) =>
     accountId === MAILBOX && userId === 'user-1' && platform === 'gmail'
       ? { config: { email: MAILBOX, access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } }
@@ -697,7 +699,8 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
   const AUTH = 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b; spf=pass smtp.mailfrom=lead@contractor.com; dmarc=pass (p=NONE) header.from=contractor.com';
   const replyWith = (body: string, headers: Record<string, string> = {}) =>
     mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH, ...headers }, body)] } });
-  const setMode = (settingValue: string | null) => (settingsService.getSettingConsistent as jest.Mock).mockResolvedValue(settingValue === null ? null : { settingValue });
+  const setMode = (settingValue: string | null) => (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+    (name !== 'reply_opt_out_mode' ? settingsService.getSetting(name) : settingValue === null ? null : { settingValue }));
   const marked = () => (crmDb.updateLead as jest.Mock).mock.calls.map((c) => [c[0], c[1], c[2].contactStatus, c[2].contactStatusReason]);
   beforeEach(() => {
     (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
