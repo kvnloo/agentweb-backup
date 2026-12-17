@@ -13,7 +13,9 @@ const USERS: Record<string, any> = {
 };
 
 const mockStopped = jest.fn().mockResolvedValue([]);
-jest.mock('../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a), authorOfMessage: async (_p: any, owner: string, account: string, id: any) => `author of ${owner}|${account}|${id}` }));
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+const mockRecord = jest.fn();
+jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
 jest.mock('../services/db', () => ({
   userDb: { getUserById: jest.fn(async (id: string) => USERS[id] ?? null) },
 }));
@@ -309,8 +311,10 @@ describe('POST /api/emma/email send to somebody who replied to our outreach (ENG
   const send = (extra: Record<string, unknown> = {}) => post({ account_id: 'acct-1', action: 'send', to: 'lead@practice.com', subject: 's', body: 'b', ...extra });
   beforeEach(() => {
     mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
-    mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm1', threadId: 't1' });
     mockRecipientTrust.mockReset().mockResolvedValue([]);
+    mockStopped.mockReset().mockResolvedValue([]);
+    mockRecord.mockReset();
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
   afterEach(() => jest.restoreAllMocks());
@@ -323,11 +327,20 @@ describe('POST /api/emma/email send to somebody who replied to our outreach (ENG
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
-  it('a new email is marked as outreach; an answer to a message is not, and its author is read from the mailbox that sends', async () => {
-    await send();
-    expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
+  it('never makes the exception for answering a stopped person: this route cannot tell whether a person is present', async () => {
     await send({ reply_to_message_id: 'm7' });
+    expect(mockStopped.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('outreach by default (an answer too), recorded with its purpose; transactional is not checked for replies nor recorded as outreach; anything else is refused', async () => {
+    expect(await send({ reply_to_message_id: 'm7' })).toMatchObject({ status: 200, body: { purpose: 'outreach' } });
+    expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'outreach', adapter: 'emmaApi:email' }));
+    mockStopped.mockClear();
+    expect(await send({ purpose: 'transactional' })).toMatchObject({ status: 200, body: { purpose: 'transactional' } });
     expect(mockSendEmail.mock.calls[1][2]).not.toHaveProperty('outreach');
-    expect(await mockStopped.mock.calls[1][2]()).toBe('author of caller-1|acct-1|m7');
+    expect(mockStopped).not.toHaveBeenCalled();
+    expect(await send({ purpose: 'cold' })).toMatchObject({ status: 400, body: { code: 'purpose_invalid' } });
+    expect(mockSendEmail).toHaveBeenCalledTimes(2);
   });
 });

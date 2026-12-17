@@ -162,3 +162,16 @@ describe('sendAsSender: a limit that cannot be checked refuses, and nothing is s
     expect(mockProviderSend).not.toHaveBeenCalled();
   });
 });
+
+describe('sendAsSender: what the send was for is kept on its record (ENG-3401)', () => {
+  const record = () => jest.requireMock('../services/sentMessageShadow').recordSuccessfulSend as jest.Mock;
+  it('a mailbox send and a Resend send carry the purpose they were given, and nothing when none was given', async () => {
+    store('u1', entry());
+    await sendAsSender('u1', handed(), msg('pat@clinic.example', { purpose: 'transactional' }));
+    expect(record()).toHaveBeenLastCalledWith(expect.objectContaining({ adapter: 'sendAsSender:gmail', purpose: 'transactional' }));
+    await sendAsSender('u1', { id: 'r1', email: 'news@agentweb.example', fromName: 'N', senderProvider: 'resend' } as any, msg('pat@clinic.example', { purpose: 'outreach' }));
+    expect(record()).toHaveBeenLastCalledWith(expect.objectContaining({ adapter: 'sendAsSender:resend', purpose: 'outreach' }));
+    await sendAsSender('u1', handed(), msg('sam@clinic.example'));
+    expect(record().mock.calls.at(-1)[0]).not.toHaveProperty('purpose');
+  });
+});

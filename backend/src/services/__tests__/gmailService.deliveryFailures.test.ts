@@ -12,6 +12,7 @@ jest.mock('../connectedAccountsDb', () => ({
   updateAccountTokens: jest.fn(),
   getAccountsWithOwnerIncludingOrgShared: jest.fn(),
 }));
+jest.mock('../outreachStopStore', () => ({ recordOutreachSent: jest.fn() }));
 
 import { gmailService } from '../gmailService';
 
@@ -40,7 +41,7 @@ describe('gmailService.getSentRecipients', () => {
     mockGet.mockResolvedValue({ data: { id: 's1', labelIds: ['SENT'], payload: { headers: [{ name: 'Message-ID', value: '<out-1@mail.gmail.com>' }, { name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }, { name: 'From', value: 'Me <me@gmail.com>' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<out-1@mail.gmail.com>');
     expect(mockList.mock.calls[0][0].q).toBe('rfc822msgid:out-1@mail.gmail.com in:sent');
-    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>' });
+    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>', id: 's1' });
   });
 
   it('returns null when the Sent folder has no such message', async () => {
@@ -169,36 +170,47 @@ describe('gmailService: reading replies (ENG-3401)', () => {
   });
 });
 
-describe('gmailService: the outreach mark', () => {
-  const { outreachMark } = require('../../utils/outreachMark');
+describe('gmailService: an outreach send is recorded, nothing is added to it (ENG-3401)', () => {
   const mockSend = jest.fn();
+  const record = () => jest.requireMock('../outreachStopStore').recordOutreachSent as jest.Mock;
   beforeEach(() => {
-    process.env.JWT_SECRET ||= 'test-secret';
     jest.requireMock('googleapis').google.gmail.mockImplementation(() => ({ users: { messages: { list: (...a: any[]) => mockList(...a), get: (...a: any[]) => mockGet(...a), send: (...a: any[]) => mockSend(...a) } } }));
     mockSend.mockReset().mockResolvedValue({ data: { id: 's1', threadId: 't1' } });
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    record().mockReset().mockResolvedValue(undefined);
+    require('../connectedAccountsDb').getAccountById.mockResolvedValue({ config: { email: 'me@gmail.com', access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } });
   });
-  const sentWith = async (marks: string[], labelIds = ['SENT']) => {
-    mockGet.mockResolvedValue({ data: { id: 's1', labelIds, payload: { headers: [{ name: 'Message-ID', value: '<o@x>' }, { name: 'To', value: 'pat@x.com' }, ...marks.map((value) => ({ name: 'x-send-ref', value }))] } } });
-    return gmailService.getSentRecipients('u1', 'me@gmail.com', '<o@x>');
+  const raw = async (over: object) => {
+    await gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', ...over } as any);
+    return Buffer.from(mockSend.mock.calls.pop()[0].requestBody.raw, 'base64url').toString();
   };
 
-  it('an outreach send carries it, any other send is exactly as before', async () => {
-    const raw = async (over: object) => {
-      require('../connectedAccountsDb').getAccountById.mockResolvedValue({ config: { email: 'me@gmail.com', access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } });
-      await gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', ...over } as any);
-      return Buffer.from(mockSend.mock.calls.pop()[0].requestBody.raw, 'base64url').toString();
-    };
+  it('an outreach send is recorded by the id Gmail returned; the message is byte for byte what any other send is; other sends record nothing', async () => {
     const plain = await raw({});
-    const marked = await raw({ outreach: true });
-    expect(plain).not.toContain('X-Send-Ref');
-    expect(marked.replace(`X-Send-Ref: ${outreachMark('u1')}\r\n`, '')).toBe(plain);
+    expect(record()).not.toHaveBeenCalled();
+    const outreach = await raw({ outreach: true });
+    expect(record()).toHaveBeenCalledWith('me@gmail.com', 's1', 'u1');
+    const strip = (m: string) => m.replace(/^(Message-ID|Date):.*\r\n/gim, '').replace(/boundary_[\w.-]+/g, 'B');
+    expect(strip(outreach)).toBe(strip(plain));
+    expect(outreach).not.toMatch(/X-Send-Ref/i);
   });
 
-  it('is read only from the Sent copy, once, and only this user\'s', async () => {
-    expect((await sentWith([outreachMark('u1')]))?.outreach).toBe(true);
-    expect(await sentWith([])).not.toHaveProperty('outreach');
-    for (const marks of [[outreachMark('u2')], [outreachMark('u1'), outreachMark('u1')], ['x']]) expect((await sentWith(marks))?.outreach).toBeUndefined();
-    expect(await sentWith([outreachMark('u1')], ['INBOX'])).toBeNull(); // a stranger's copy of our header
+  it('a record that fails is logged without the address, and the send still counts', async () => {
+    record().mockRejectedValue(Object.assign(new Error('pat@x.com'), { name: 'ThrottlingException' }));
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', outreach: true } as any)).resolves.toEqual({ messageId: 's1', threadId: 't1' });
+    expect(err.mock.calls.flat().join(' ')).toContain('ThrottlingException');
+    expect(err.mock.calls.flat().join(' ')).not.toContain('pat@');
+    err.mockRestore();
+  });
+
+  it('the Sent copy is found by Message-ID and its Gmail id returned, only from Sent', async () => {
+    const sent = (labelIds: string[]) => {
+      mockGet.mockResolvedValue({ data: { id: 's1', labelIds, payload: { headers: [{ name: 'Message-ID', value: '<o@x>' }, { name: 'To', value: 'pat@x.com' }] } } });
+      return gmailService.getSentRecipients('u1', 'me@gmail.com', '<o@x>');
+    };
+    expect(await sent(['SENT'])).toEqual({ recipients: ['pat@x.com'], subject: '', from: '', id: 's1' });
+    expect(mockGet.mock.calls[0][0].metadataHeaders).not.toContain('X-Send-Ref');
+    expect(await sent(['INBOX'])).toBeNull();
   });
 });

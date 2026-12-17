@@ -54,18 +54,25 @@ import express from 'express';
 import request from 'supertest';
 import router from '../routes/crm';
 import { crmDb } from '../services/db';
+import { getStop, markStop, setOutreachStoreClient } from '../services/outreachStopStore';
+import { fakeOutreachStoreClient, type FakeStoreClient } from '../services/__tests__/helpers/fakeOutreachStoreClient';
 
 const app = express();
 app.use(express.json());
 app.use('/api/crm', router);
 const db = crmDb as any;
-const STOP = { at: '2026-12-18T01:00:00.000Z', kind: 'not_interested' };
-const lead = (over = {}) => ({ listId: 'l1', leadId: 'a', userId: 'user-A', email: 'pat@acme.com', outreachStop: STOP, ...over });
+const SCOPE = 'user:user-A'; // the account has no organisation
+const lead = (over = {}) => ({ listId: 'l1', leadId: 'a', userId: 'user-A', email: 'Pat@Acme.com', outreachStop: { at: '2026-12-18T01:00:00.000Z', kind: 'not_interested' }, ...over });
 const resume = () => request(app).post('/api/crm/lists/l1/leads/a/resume-outreach').send({});
+let store: FakeStoreClient;
 
-beforeEach(() => {
+beforeEach(async () => {
   jest.clearAllMocks();
   jest.spyOn(console, 'error').mockImplementation(() => {});
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  store = fakeOutreachStoreClient();
+  setOutreachStoreClient(store as any);
+  await markStop(SCOPE, 'pat@acme.com', { at: '2026-12-18T01:00:00.000Z', kind: 'not_interested', replyId: 'r1' });
   who = { user: { userId: 'user-A' } };
   mockAllowed.mockResolvedValue(true);
   mockMode.mockResolvedValue('mark');
@@ -74,20 +81,23 @@ beforeEach(() => {
   db.findAllLeadsByEmail.mockResolvedValue([lead()]);
   db.setLeadOutreachStop.mockResolvedValue(true);
 });
+afterEach(() => setOutreachStoreClient(null));
 
 describe('POST resume-outreach', () => {
-  it('a person brings them back; a delegated admin is recorded as who did it', async () => {
+  it('a person brings them back: the address\'s stop is lifted (who did it is recorded, a delegated admin as the admin) and the contact\'s copy is cleared', async () => {
     expect(await resume()).toMatchObject({ status: 200, body: { resumed: 1 } });
-    expect(db.setLeadOutreachStop.mock.calls[0][1]).toMatchObject({ ...STOP, resumedBy: 'user-A' });
+    expect(await getStop(SCOPE, 'pat@acme.com')).toMatchObject({ resumedBy: 'user-A' });
+    expect(db.setLeadOutreachStop).toHaveBeenCalledWith(expect.objectContaining({ listId: 'l1', leadId: 'a' }), null);
+    await markStop(SCOPE, 'pat@acme.com', { at: '2099-01-01T00:00:00.000Z', kind: 'replied', replyId: 'r2' }); // a later reply
     who = { user: { userId: 'user-A' }, delegateInfo: { adminUserId: 'admin-1', isDelegated: true } };
-    await resume();
-    expect(db.setLeadOutreachStop.mock.calls[1][1]).toMatchObject({ resumedBy: 'admin-1' });
+    expect(await resume()).toMatchObject({ status: 200, body: { resumed: 1 } });
+    expect(await getStop(SCOPE, 'pat@acme.com')).toMatchObject({ resumedBy: 'admin-1' });
   });
 
-  it('an agent or an API key cannot, whatever the reply was', async () => {
+  it('an agent or an API key cannot, whatever the reply was, and is told where a person can', async () => {
     who = { user: { userId: 'user-A' }, isSelfCall: true };
-    expect(await resume()).toMatchObject({ status: 403, body: { code: 'person_only' } });
-    expect(db.setLeadOutreachStop).not.toHaveBeenCalled();
+    expect(await resume()).toMatchObject({ status: 403, body: { code: 'person_only', message: 'Only a person can bring this contact back, on the contact page in the CRM.' } });
+    expect(await getStop(SCOPE, 'pat@acme.com')).not.toHaveProperty('resumedAt');
   });
 
   it('nor can somebody without edit rights on the list, and a missing lead or list is a 404', async () => {
@@ -98,26 +108,27 @@ describe('POST resume-outreach', () => {
     expect((await resume()).status).toBe(404);
     db.getLeadListById.mockResolvedValueOnce(null);
     expect((await resume()).status).toBe(404);
-    expect(db.setLeadOutreachStop).not.toHaveBeenCalled();
+    expect(await getStop(SCOPE, 'pat@acme.com')).not.toHaveProperty('resumedAt');
   });
 
-  it('says so when they are still kept out', async () => {
-    db.setLeadOutreachStop.mockResolvedValue(false);
+  it('says so when they are still kept out: a reply arrived meanwhile, or the stop could not be read', async () => {
+    store.fail.update = { code: 'ConditionalCheckFailedException', times: 1 };
     expect(await resume()).toMatchObject({ status: 503, body: { code: 'not_resumed', failed: 1 } });
-    db.findAllLeadsByEmail.mockRejectedValue(new Error('down'));
+    store.fail.get = { code: 'InternalServerError', times: 1 };
+    expect(await resume()).toMatchObject({ status: 503, body: { code: 'not_resumed', failed: 1 } });
+    db.getLeadById.mockRejectedValueOnce(new Error('down'));
     expect((await resume()).status).toBe(500);
+    expect(await getStop(SCOPE, 'pat@acme.com')).not.toHaveProperty('resumedAt');
   });
 });
 
 describe('GET the contact', () => {
   const get = async () => (await request(app).get('/api/crm/lists/l1/leads/a')).body;
-  it('says in plain words why they are kept out, and nothing new while the setting stops nobody', async () => {
+  it('says in plain words why they are kept out, read from the address\'s stop (not the row\'s copy); nothing new while the setting stops nobody', async () => {
     expect((await get()).outreachStopNotice).toContain('answered one of your outreach emails on 18 Dec 2026 that they are not interested');
+    db.getLeadById.mockImplementation(async () => lead({ outreachStop: undefined })); // a contact imported again: no copy, still kept out
+    expect((await get()).outreachStopNotice).toContain('that they are not interested');
     mockMode.mockResolvedValue('detect');
     expect(await get()).not.toHaveProperty('outreachStopNotice');
-    mockMode.mockClear();
-    db.getLeadById.mockResolvedValue(lead({ outreachStop: undefined }));
-    expect(await get()).not.toHaveProperty('outreachStopNotice');
-    expect(mockMode).not.toHaveBeenCalled();
   });
 });
