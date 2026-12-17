@@ -1,0 +1,694 @@
+/**
+ * ENG-3261: the connection-request step and the LinkedIn reply check, driven through the real worker pass. The sequence store is an in-memory one that keeps
+ * the same promises as the table (claims are conditional), so restarts, double ticks and two instances can be played out. LinkedIn itself is the only fake.
+ */
+jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
+jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), updateLead: jest.fn(), addLeadEngagement: jest.fn() }, userDb: { getUserById: jest.fn() } }));
+jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
+jest.mock('../services/settingsService', () => ({ settingsService: { getSetting: jest.fn(), getSettingConsistent: jest.fn() } }));
+jest.mock('../services/linkedInInviteCrmMirror', () => ({ mirrorLinkedInInviteToCrm: jest.fn() }));
+jest.mock('../services/unipileSentInvitationsDb', () => ({
+  getSentInvitationByProfileUrlAndAccount: jest.fn(),
+  upsertSentInvitation: jest.fn(),
+  profileUrlFromPublicId: (id: string) => `https://www.linkedin.com/in/${id}/`,
+}));
+jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
+  resolveLinkedInAccountForWrite: jest.fn(), paceLinkedInWrite: jest.fn(), releaseLinkedInDailySlot: jest.fn(),
+}));
+jest.mock('../services/linkedInOutreachService', () => ({
+  linkedInOutreachService: {
+    resolveAccountId: jest.fn(), resolveProviderId: jest.fn(), sendMessage: jest.fn(), getMessagesWithContact: jest.fn(), probeAccountSession: jest.fn(),
+    getLinkedInProfile: jest.fn(), getInviteCharLimitForAccount: jest.fn(), isUnderInvitationCooldown: jest.fn(), sendInvitation: jest.fn(),
+    getAccountMemberId: jest.fn(), listUserOwnedUnipileAccountIds: jest.fn(),
+  },
+}));
+jest.mock('../services/sendAsSender', () => ({ sendAsSender: jest.fn(), SenderDailyLimitExceededError: class extends Error {}, SenderLimitUnverifiedError: class extends Error {} }));
+jest.mock('../services/dripSequenceDb', () => ({ dripSequenceDb: {} }));
+
+import { processDueEnrollments } from '../services/dripSequenceWorker';
+import { dripSequenceDb } from '../services/dripSequenceDb';
+import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import { crmDb, userDb } from '../services/db';
+import { emailEventsDb } from '../services/emailEventsDb';
+import { mirrorLinkedInInviteToCrm } from '../services/linkedInInviteCrmMirror';
+import { getSentInvitationByProfileUrlAndAccount } from '../services/unipileSentInvitationsDb';
+import * as gate from '../services/agentMode/linkedInDailyVolumeGate';
+
+const li = linkedInOutreachService as any;
+const db = dripSequenceDb as any;
+const g = gate as any;
+const HOUR = 3600 * 1000;
+const NOW = Date.parse('2026-12-20T10:00:00Z');
+const URL = 'https://www.linkedin.com/in/ada-lovelace/';
+
+const invite = (over = {}) => ({ stepId: 'i', stepNumber: 1, name: 'Invite', channel: 'linkedin', delayDays: 0, linkedInAction: 'invite', messageText: 'Hi {{firstName}}, shall we connect?', ...over });
+const dm = (over = {}) => ({ stepId: 'm', stepNumber: 2, name: 'DM', channel: 'linkedin', delayDays: 0, messageText: 'Thanks {{firstName}}', ...over });
+const profile = (over = {}) => ({ provider_id: 'prov-ada', public_identifier: 'ada-lovelace', first_name: 'Ada', last_name: 'Lovelace', headline: 'Engineer at Engines Ltd', network_distance: 'SECOND_DEGREE', ...over });
+
+let seq: any; let rows: Record<string, any>; let claims: Record<string, any>; let lead: any; let replies: any[]; let clock: number;
+
+const enrollment = (over: any = {}) => ({
+  enrollmentId: 'e1', sequenceId: 'seq-1', leadId: 'lead-1', listId: 'list-1', leadEmail: 'ada@engines.io', userId: 'user-1', currentStep: 0, status: 'active',
+  enrolledAt: '2026-12-10T00:00:00Z', nextSendAt: '2026-12-20T09:00:00Z', ...over,
+});
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
+  clock = NOW;
+  jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
+  seq = { sequenceId: 'seq-1', userId: 'user-1', name: 'S', status: 'active', campaignType: 'custom', enrollmentTrigger: { type: 'manual' }, exitConditions: { onUnsubscribe: true, onLinkedInReply: true }, steps: [invite(), dm()] };
+  rows = { e1: enrollment() };
+  claims = {};
+  lead = { leadId: 'lead-1', linkedin: URL, email: 'ada@engines.io', firstName: 'Ada', lastName: 'Lovelace', company: 'Engines Ltd' };
+  replies = [];
+
+  Object.assign(db, {
+    getAllDueEnrollments: jest.fn(async () => Object.values(rows).filter((r: any) => r.status === 'active' && Date.parse(r.nextSendAt) <= clock).map((r: any) => ({ ...r }))),
+    getSequence: jest.fn(async () => seq),
+    claimEnrollment: jest.fn(async () => true),
+    releaseEnrollmentClaim: jest.fn(async () => {}),
+    exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; }),
+    completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => { rows[id].status = status; if (delivered) rows[id].lastLinkedInSentAt = new Date(clock).toISOString(); }),
+    advanceEnrollment: jest.fn(async (id: string, step: number, next: string, channel: string, delivered: boolean) => {
+      Object.assign(rows[id], { currentStep: step, nextSendAt: next });
+      delete rows[id].linkedInWaitSince;
+      if (delivered && channel === 'linkedin') rows[id].lastLinkedInSentAt = new Date(clock).toISOString();
+    }),
+    snoozeEnrollment: jest.fn(async (id: string, at: string) => { rows[id].nextSendAt = at; }),
+    waitForLinkedIn: jest.fn(async (id: string, at: string, since: string) => { Object.assign(rows[id], { nextSendAt: at, linkedInWaitSince: since }); }),
+    getEnrollment: jest.fn(async (id: string) => ({ ...rows[id] })),
+    setEnrollmentStepNotes: jest.fn(async (id: string, stepNotes: any[]) => { rows[id].stepNotes = stepNotes; }),
+    setEnrollmentLinkedInProviderId: jest.fn(async (id: string, p: string) => { rows[id].linkedInProviderId = p; }),
+    setEnrollmentLinkedInSender: jest.fn(async (id: string, s: any) => {
+      Object.assign(rows[id], { linkedInAccountId: s.accountId, linkedInSenderMemberId: s.senderMemberId ?? undefined, ...(s.providerId ? { linkedInProviderId: s.providerId } : {}) });
+    }),
+    getLinkedInInviteClaim: jest.fn(async (u: string, url: string) => claims[`${u}#${url}`] ?? null),
+    claimLinkedInInvite: jest.fn(async (u: string, url: string, c: any) => { const held = claims[`${u}#${url}`]; if (held) return held; claims[`${u}#${url}`] = c; return null; }),
+    releaseLinkedInInviteClaim: jest.fn(async (u: string, url: string, e: string) => { if (claims[`${u}#${url}`]?.claimedEnrollmentId === e) delete claims[`${u}#${url}`]; }),
+  });
+
+  (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'user-1', email: 's@acme.io' });
+  (crmDb.getLeadById as jest.Mock).mockImplementation(async () => lead);
+  (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+  (crmDb.addLeadEngagement as jest.Mock).mockResolvedValue(undefined);
+  (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
+  (mirrorLinkedInInviteToCrm as jest.Mock).mockResolvedValue(undefined);
+  (getSentInvitationByProfileUrlAndAccount as jest.Mock).mockResolvedValue(null);
+  g.resolveLinkedInAccountForWrite.mockImplementation(async (_u: string, id: string) => (id.startsWith('own') ? { ownerUserId: 'user-1', configuredDailyInviteCap: 10, dailyVolumeState: null, connectedAt: null } : null));
+  g.paceLinkedInWrite.mockResolvedValue({ refusal: null, reservedWindowStartedAt: 1 });
+  li.resolveAccountId.mockResolvedValue('own-1');
+  li.resolveProviderId.mockResolvedValue('prov-ada');
+  li.probeAccountSession.mockResolvedValue('connected');
+  li.getAccountMemberId.mockImplementation(async (id: string) => `member-of-${id}`);
+  li.listUserOwnedUnipileAccountIds.mockResolvedValue(['own-1']);
+  li.getLinkedInProfile.mockImplementation(async () => profile());
+  li.getInviteCharLimitForAccount.mockResolvedValue(200);
+  li.isUnderInvitationCooldown.mockReturnValue(false);
+  li.sendInvitation.mockResolvedValue({ invitation_id: 'inv-1' });
+  li.sendMessage.mockResolvedValue(undefined);
+  li.getMessagesWithContact.mockImplementation(async () => replies);
+});
+afterEach(() => { jest.restoreAllMocks(); delete process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX; });
+
+/** One worker pass at the time the enrollment is next due. */
+const tick = async (at?: number) => { clock = at ?? Math.max(clock, Date.parse(rows.e1.nextSendAt)); return processDueEnrollments(); };
+const passedOver = () => { expect(li.sendInvitation).not.toHaveBeenCalled(); expect(rows.e1.currentStep).toBe(1); expect(rows.e1.lastLinkedInSentAt).toBeUndefined(); };
+/** What the owner reads, on the enrollment and on the contact's timeline. */
+const told = (sentence: string | RegExp) => {
+  const note = rows.e1.stepNotes?.at(-1)?.note;
+  if (typeof sentence === 'string') expect(note).toBe(sentence); else expect(note).toMatch(sentence);
+  const [listId, leadId, event] = (crmDb.addLeadEngagement as jest.Mock).mock.calls.at(-1);
+  expect([listId, leadId, event.eventType]).toEqual(['list-1', 'lead-1', 'linkedin.sequence.note']);
+  expect(event.eventData.message).toBe(`${note} (Sequence step ${rows.e1.stepNotes.at(-1).stepNumber})`);
+  expect(`${event.eventType} ${JSON.stringify(event.eventData)}`).not.toMatch(/open|click|repl|receiv|respon/i); // words that would mark the contact as engaged
+};
+const waiting = () => { expect(rows.e1.currentStep).toBe(0); expect(rows.e1.status).toBe('active'); expect(rows.e1.linkedInWaitSince).toBeDefined(); };
+const apiError = (message: string, status?: number) => Object.assign(new Error(message), { structuredError: { message, status } });
+
+describe('sending a connection request', () => {
+  it('sends the note filled in for the lead, through the shared limit, and remembers who wrote to whom', async () => {
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(li.sendInvitation.mock.calls[0].slice(0, 4)).toEqual(['own-1', 'prov-ada', false, 'Hi Ada, shall we connect?']);
+    expect(li.sendInvitation.mock.calls[0][5]).toEqual({ onNoteQuota: 'skip' });
+    expect(g.paceLinkedInWrite).toHaveBeenCalledWith('send-invite', expect.anything(), 'own-1');
+    expect(rows.e1).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1' });
+    expect(rows.e1.lastLinkedInSentAt).toBeDefined();
+    expect(mirrorLinkedInInviteToCrm).toHaveBeenCalledWith(expect.objectContaining({ invitationId: 'inv-1', note: 'Hi Ada, shall we connect?', accountId: 'own-1' }));
+    expect(li.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([['absent', undefined], ['empty', ''], ['only spaces and invisible characters', ' \u200b\u2060 ']])('a step whose note is %s sends a plain request', async (_n, messageText) => {
+    seq.steps[0] = invite({ messageText });
+    await tick();
+    expect(li.sendInvitation.mock.calls[0][3]).toBeUndefined();
+  });
+
+  it('a request that is out stays sent when the CRM records cannot be written', async () => {
+    (mirrorLinkedInInviteToCrm as jest.Mock).mockRejectedValue(new Error('table down'));
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('table down'));
+    await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(rows.e1.lastLinkedInSentAt).toBeDefined();
+  });
+
+  it('an action this version does not know is passed over, never sent as a message', async () => {
+    seq.steps[0] = invite({ linkedInAction: 'follow' });
+    await tick();
+    passedOver();
+    expect(li.sendMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('a person gets one request, and only the right person', () => {
+  const NO_PROFILE = 'Connection request not sent: this contact has no personal LinkedIn profile saved.';
+  const INVITED = 'Connection request not sent: this person was already invited.';
+  it.each([
+    ['a company page', { linkedin: 'https://www.linkedin.com/company/engines' }, NO_PROFILE],
+    ['no profile', { linkedin: undefined }, NO_PROFILE],
+    ['an address with more behind the profile', { linkedin: 'https://www.linkedin.com/in/ada-lovelace/detail/contact-info' }, NO_PROFILE],
+    ['text around the address', { linkedin: 'https://www.linkedin.com/in/ada-lovelace, call first' }, NO_PROFILE],
+    ['a company page, with a profile in a custom field', { linkedin: 'https://www.linkedin.com/company/engines', customFields: { linkedin: URL } }, NO_PROFILE],
+    ['only the company\'s address in a custom field', { linkedin: '', customFields: { 'Company Linkedin Url': URL } }, NO_PROFILE],
+    ['two different profiles in custom fields', { linkedin: '', customFields: { linkedin: URL, 'Person Linkedin Url': 'https://linkedin.com/in/somebody-else' } }, NO_PROFILE],
+    ['invited by hand from the CRM (also when withdrawn since)', { linkedInInviteSentAt: '2026-12-01T00:00:00Z' }, INVITED],
+  ])('%s: passed over, and the owner is told why', async (_n, over, sentence) => {
+    lead = { ...lead, ...over };
+    await tick();
+    passedOver();
+    told(sentence);
+    expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+  });
+
+  it.each(['Person Linkedin Url', 'linkedin', 'LinkedIn Profile', 'li_url'])('the profile is in the custom field "%s": used, and saved on the contact for the records that need it', async (name) => {
+    lead = { ...lead, linkedin: '', customFields: { [name]: 'https://linkedin.com/in/ada-lovelace?trk=x', 'Company Linkedin Url': 'https://linkedin.com/company/engines' } };
+    await tick();
+    expect(li.getLinkedInProfile).toHaveBeenCalledWith(URL, 'own-1');
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', { linkedin: URL });
+  });
+
+  const CONNECTED = 'Connection request not sent: you are already connected to this person.';
+  const WRONG = 'Connection request not sent: the LinkedIn profile does not appear to belong to this contact.';
+  const GONE = 'Connection request not sent: LinkedIn does not show this profile. It may have been removed or renamed.';
+  it.each([
+    ['already connected', { network_distance: 'FIRST_DEGREE' }, CONNECTED],
+    ['already connected (other spelling)', { network_distance: 'DISTANCE_1' }, CONNECTED],
+    ['a request pending on LinkedIn itself', { invitation: { type: 'SENT', status: 'PENDING' } }, INVITED],
+    ['a request withdrawn on LinkedIn itself', { invitation: { type: 'SENT', status: 'WITHDRAWN' } }, INVITED],
+    ['a request the person declined', { invitation: { type: 'SENT', status: 'IGNORED' } }, INVITED],
+    ['another person\'s profile', { first_name: 'Charles', last_name: 'Babbage' }, WRONG],
+    ['another company', { headline: 'Baker at Bread Inc' }, WRONG],
+    ['no id', { provider_id: undefined }, GONE],
+  ])('%s: passed over, no slot used', async (_n, over, sentence) => {
+    li.getLinkedInProfile.mockImplementation(async () => profile(over));
+    await tick();
+    passedOver();
+    told(sentence);
+    expect(g.paceLinkedInWrite).not.toHaveBeenCalled();
+  });
+
+  it('a profile that is gone (404): passed over', async () => {
+    li.getLinkedInProfile.mockRejectedValue(apiError('not found', 404));
+    await tick();
+    passedOver();
+    told(GONE);
+  });
+
+  it.each([
+    ['opted out', () => { lead = { ...lead, contactStatus: 'do-not-contact' }; }, 'exited:unsubscribed'],
+    ['was deleted or moved', () => { lead = null; }, 'exited:manual'],
+    ['was invited by hand', () => { lead = { ...lead, linkedInInviteSentAt: 'x' }; }, 'active'],
+    ['replied by email', () => { (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([{ eventType: 'email.received', createdAt: '2026-12-20T10:00:30Z', emailDomain: 'acme.io' }]); }, 'exited:engagement'],
+  ])('the contact %s while the request was being prepared: nothing is sent, the slot is given back, and the next look decides', async (_n, change, status) => {
+    seq.exitConditions.onEmailEngagement = ['replied'];
+    (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'user-1', email: 's@acme.io', emailDomain: 'acme.io' });
+    g.paceLinkedInWrite.mockImplementation(async () => { change(); return { refusal: null, reservedWindowStartedAt: 1 }; });
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    expect(claims).toEqual({});
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(rows.e1.status).toBe(status);
+  });
+
+  it.each([
+    ['paused', () => { seq = { ...seq, status: 'paused' }; }],
+    ['archived', () => { seq = { ...seq, status: 'archived' }; }],
+    ['edited', () => { seq = { ...seq, steps: [invite({ messageText: 'New words' }), dm()] }; }],
+    ['left by the contact (removed by the owner)', () => { rows.e1.status = 'exited:manual'; }],
+  ])('the sequence is %s while the request was being prepared: the old request is not sent', async (_n, change) => {
+    g.paceLinkedInWrite.mockImplementationOnce(async () => { change(); return { refusal: null, reservedWindowStartedAt: 1 }; });
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(claims).toEqual({});
+  });
+
+  it('a mismatch is refused even when the shared check cannot read the profile a second time', async () => {
+    li.getLinkedInProfile.mockResolvedValueOnce(profile({ first_name: 'Charles', last_name: 'Babbage' })).mockRejectedValue(new Error('timeout'));
+    await tick();
+    passedOver();
+  });
+
+  it('a request pending under the profile\'s present address is found', async () => {
+    li.getLinkedInProfile.mockImplementation(async () => profile({ public_identifier: 'ada-renamed' }));
+    (getSentInvitationByProfileUrlAndAccount as jest.Mock).mockImplementation(async (url: string) => (url.includes('ada-renamed') ? { invitationId: 'x' } : null));
+    await tick();
+    passedOver();
+  });
+
+  it('tracking parameters in the saved address do not make it another person', async () => {
+    lead.linkedin = 'linkedin.com/in/Ada-Lovelace?utm_source=x&miniProfileUrn=urn%3Ali#about';
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(Object.keys(claims)).toHaveLength(1);
+    rows = { e1: enrollment(), e2: enrollment({ enrollmentId: 'e2' }) };
+    lead.linkedin = URL;
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1); // the claim of the first one covers both
+  });
+
+  it('only the profile name is taken from an address on another site, and the profile still has to be the lead\'s', async () => {
+    lead.linkedin = 'https://linkedin.com.evil.io/in/ada-lovelace';
+    li.getLinkedInProfile.mockImplementation(async () => profile({ first_name: 'Charles', last_name: 'Babbage' }));
+    await tick();
+    passedOver();
+    expect(li.getLinkedInProfile).toHaveBeenCalledWith(URL, 'own-1');
+  });
+
+  it('two sequences with the same person: one request, and the second one still watches the conversation the first one started', async () => {
+    rows.e2 = enrollment({ enrollmentId: 'e2' });
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e2).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada' });
+    expect(rows.e2.lastLinkedInSentAt).toBeUndefined();
+  });
+
+  it('a contact who opted out gets nothing', async () => {
+    lead.contactStatus = 'do-not-contact';
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(rows.e1.status).toBe('exited:unsubscribed');
+  });
+});
+
+describe('the note', () => {
+  it.each([
+    ['empty for this lead', { messageText: '{{company}}' }, { company: '' }, 'the note is empty for this contact'],
+    ['too long for this lead', { messageText: 'Hi {{firstName}}' }, { firstName: 'Ada'.repeat(90) }, 'the note is too long for this contact (273 characters, your LinkedIn account allows 200)'],
+  ])('%s: passed over by default, sent without a note when the step says so; never cut; told both times', async (_n, step, over, why) => {
+    lead = { ...lead, ...over, linkedinIdentityVerifiedAt: 'x', linkedinIdentityVerifiedUrl: URL };
+    seq.steps[0] = invite(step);
+    await tick();
+    passedOver();
+    told(`Connection request not sent: ${why}.`);
+    rows.e1 = enrollment();
+    seq.steps[0] = invite({ ...step, onNoteRefused: 'send_without_note' });
+    await tick();
+    expect(li.sendInvitation.mock.calls[0][3]).toBeUndefined();
+    told(`Connection request sent without the note: ${why}.`);
+  });
+
+  it('LinkedIn refuses the note: passed over, the slot and the person are given back', async () => {
+    li.sendInvitation.mockRejectedValue(Object.assign(new Error('note quota'), { noteQuotaExceeded: true }));
+    await tick();
+    expect(rows.e1).toMatchObject({ currentStep: 1 });
+    expect(rows.e1.lastLinkedInSentAt).toBeUndefined();
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    expect(claims).toEqual({});
+    told('Connection request not sent: LinkedIn did not accept a note from your account. Free accounts can add a note to only a few requests a month.');
+  });
+
+  it('with Premium the same account may send up to 300 characters', async () => {
+    lead = { ...lead, customFields: { hook: 'x'.repeat(250) } };
+    seq.steps[0] = invite({ messageText: '{{customFields.hook}}' });
+    li.getInviteCharLimitForAccount.mockResolvedValue(300);
+    await tick();
+    expect(li.sendInvitation.mock.calls[0][3]).toHaveLength(250);
+  });
+
+  it('LinkedIn refuses the note and the step allows none: the timeline does not claim the note was sent', async () => {
+    seq.steps[0] = invite({ onNoteRefused: 'send_without_note' });
+    li.sendInvitation.mockResolvedValue({ invitation_id: 'inv-1', note_dropped: true });
+    await tick();
+    expect(li.sendInvitation.mock.calls[0][5]).toEqual({ onNoteQuota: 'send_without_note' });
+    expect((mirrorLinkedInInviteToCrm as jest.Mock).mock.calls[0][0].note).toBeUndefined();
+    told(/^Connection request sent without the note: LinkedIn did not accept a note/);
+  });
+
+  it.each(['Hi {{nope}}', 'Hi {{', '{{ firstName | upper }}'])('%s: braces never reach a person', async (messageText) => {
+    seq.steps[0] = invite({ messageText });
+    await tick();
+    for (const call of li.sendInvitation.mock.calls) expect(call[3] ?? '').not.toMatch(/\{\{.*\}\}/);
+  });
+});
+
+describe('waiting is bounded at 3 days, and nothing is asked of LinkedIn while the limit is used up', () => {
+  const full = (windowStartedAt: number) => g.resolveLinkedInAccountForWrite.mockImplementation(async () => ({
+    ownerUserId: 'user-1', configuredDailyInviteCap: 10, connectedAt: null, dailyVolumeState: { invite: { count: 10, windowStartedAt } },
+  }));
+
+  it('waits until the window renews, then sends', async () => {
+    full(NOW - 20 * HOUR);
+    await tick();
+    waiting();
+    expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+    expect(Date.parse(rows.e1.nextSendAt)).toBe(NOW + 4 * HOUR);
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1.linkedInWaitSince).toBeUndefined();
+  });
+
+  it('tries one last time at 3 days, then passes over and goes on', async () => {
+    for (let i = 0; i < 50 && rows.e1.currentStep === 0; i++) {
+      clock = Math.max(clock, Date.parse(rows.e1.nextSendAt));
+      full(clock - HOUR);
+      await tick();
+    }
+    passedOver();
+    expect(clock - NOW).toBe(72 * HOUR);
+    told('Connection request not sent after 3 days of trying: the daily limit of your LinkedIn account was used up.');
+  });
+
+  it.each([
+    ['a limit of 0 set by the owner', { configuredDailyInviteCap: 0 }],
+    ['an account still warming up (connected yesterday, 5 sent today)', { configuredDailyInviteCap: 10, connectedAt: new Date(NOW - 24 * HOUR).toISOString(), dailyVolumeState: { invite: { count: 5, windowStartedAt: NOW } } }],
+  ])('%s: waits', async (_n, over) => {
+    g.resolveLinkedInAccountForWrite.mockResolvedValue({ ownerUserId: 'user-1', dailyVolumeState: null, connectedAt: null, ...over });
+    await tick();
+    waiting();
+    expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+  });
+
+  it('time the sequence was paused is not a wait: the 3 days begin again', async () => {
+    full(NOW);
+    await tick();
+    seq.status = 'paused';
+    await tick(NOW + 5 * 24 * HOUR);
+    seq.status = 'active';
+    full(NOW + 10 * 24 * HOUR);
+    await tick(NOW + 10 * 24 * HOUR);
+    waiting();
+    expect(Date.parse(rows.e1.linkedInWaitSince)).toBe(NOW + 10 * 24 * HOUR);
+  });
+
+  it.each([['unreadable', 'not a date'], ['in the future (another server\'s clock)', '2027-01-01T00:00:00Z'], ['with a time zone, the same moment', '2026-12-17T15:30:00+05:30']])('a start of the wait that is %s', async (n, linkedInWaitSince) => {
+    rows.e1 = enrollment({ linkedInWaitSince, nextSendAt: new Date(NOW).toISOString() });
+    full(NOW);
+    await tick();
+    if (n.startsWith('with')) passedOver(); else waiting();
+  });
+
+  it.each([
+    ['no account of their own', () => li.resolveAccountId.mockResolvedValue(null), 'your LinkedIn account is not connected'],
+    ['a pinned account that is gone (disconnected, or connected again under a new id)', () => { seq.steps[0] = invite({ linkedInAccountId: 'gone' }); }, 'your LinkedIn account is not connected'],
+    ['an account that is signed out', () => li.getLinkedInProfile.mockRejectedValue(apiError('disconnected', 401)), 'LinkedIn could not be read'],
+    ['a LinkedIn outage', () => li.getLinkedInProfile.mockRejectedValue(new Error('timed out')), 'LinkedIn could not be read'],
+    ['the invitation cooldown', () => li.isUnderInvitationCooldown.mockReturnValue(true), 'LinkedIn is not accepting new requests from your account for now'],
+    ['the write pacer', () => g.paceLinkedInWrite.mockResolvedValue({ refusal: { gate: 'write_pacer', error: 'busy' } }), 'the daily limit of your LinkedIn account was used up'],
+    ['a refusal to invite again for weeks', () => li.sendInvitation.mockRejectedValue(apiError('Cannot resend yet', 422)), 'LinkedIn is not accepting new requests from your account for now'],
+    ['a rate limit at the send', () => li.sendInvitation.mockRejectedValue(apiError('Too many requests', 429)), 'LinkedIn is not accepting new requests from your account for now'],
+    ['merge fields nothing can fill', () => { seq.steps[0] = invite({ messageText: 'Hi {{nope}}' }); }, 'the note has merge fields that cannot be filled'],
+    ['our own table failing', () => db.claimLinkedInInvite.mockRejectedValue(new Error('throttled')), 'it could not be checked or sent because of a technical problem'],
+  ])('%s: waits, then passes over, and nobody is left claimed', async (_n, arrange, why) => {
+    arrange();
+    await tick();
+    waiting();
+    for (let i = 0; i < 200 && rows.e1.currentStep === 0; i++) await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(clock - NOW).toBe(72 * HOUR);
+    expect(claims).toEqual({});
+    expect(rows.e1.lastLinkedInSentAt).toBeUndefined();
+    told(`Connection request not sent after 3 days of trying: ${why}.`);
+  });
+
+  it('a person LinkedIn refuses is passed over at once and the slot is given back', async () => {
+    li.sendInvitation.mockRejectedValue(apiError('Should delay new invitation to this recipient', 422));
+    await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    told('Connection request not sent: LinkedIn refused the request for this person.');
+  });
+});
+
+describe('never two requests to one person, whatever fails', () => {
+  it('the process dies after LinkedIn accepted and before anything was saved: not sent again, and the lead is watched', async () => {
+    db.setEnrollmentLinkedInSender.mockRejectedValueOnce(new Error('process died'));
+    await tick();
+    expect(rows.e1.currentStep).toBe(0);
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada' });
+    expect(rows.e1.lastLinkedInSentAt).toBeDefined();
+  });
+
+  it.each(['socket hang up', 'timed out after 30000ms'])('no clear answer (%s): counted as sent, the slot stays used', async (message) => {
+    li.sendInvitation.mockRejectedValue(new Error(message));
+    await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(rows.e1.lastLinkedInSentAt).toBeDefined();
+    expect(g.releaseLinkedInDailySlot).not.toHaveBeenCalled();
+    expect(mirrorLinkedInInviteToCrm).not.toHaveBeenCalled();
+    told('LinkedIn did not confirm the connection request. It may have been sent, so it will not be sent again.');
+  });
+
+  // Every write the step makes, failing once: before it took effect, and after (the answer was lost).
+  it.each(['getLinkedInInviteClaim', 'claimLinkedInInvite', 'setEnrollmentLinkedInSender', 'setEnrollmentStepNotes', 'advanceEnrollment', 'waitForLinkedIn', 'getEnrollment', 'getSequence'].flatMap((m) => [[m, 'before'], [m, 'after']]))('%s fails once, %s taking effect: one request in the end, and the sequence goes on', async (method, when) => {
+    const real = db[method].getMockImplementation();
+    let left = 1;
+    db[method].mockImplementation(async (...a: any[]) => {
+      if (left-- > 0) { if (when === 'after') await real(...a); throw new Error('table down'); }
+      return real(...a);
+    });
+    seq.steps = [invite(), dm({ delayDays: 30 })];
+    for (let i = 0; i < 4 && rows.e1.currentStep === 0; i++) { clock += 10 * 60 * 1000; await tick(); }
+    expect(li.sendInvitation.mock.calls.length).toBe(1);
+    expect(rows.e1.currentStep).toBe(1);
+  });
+
+  it('a pass that died after telling the owner does not tell them twice', async () => {
+    lead.linkedin = undefined;
+    db.advanceEnrollment.mockRejectedValueOnce(new Error('table down'));
+    await tick(); await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(rows.e1.stepNotes).toHaveLength(1);
+    expect(crmDb.addLeadEngagement).toHaveBeenCalledTimes(1);
+  });
+
+  it('an owner who cannot be told (the contact\'s record is full or gone) still has the sequence go on', async () => {
+    lead.linkedin = undefined;
+    (crmDb.addLeadEngagement as jest.Mock).mockRejectedValue(new Error('item too large'));
+    await tick();
+    expect(rows.e1.currentStep).toBe(1);
+    expect(rows.e1.stepNotes).toHaveLength(1);
+  });
+
+  it('two instances at the same moment: the second one finds the claim and gives its slot back', async () => {
+    db.getLinkedInInviteClaim.mockResolvedValueOnce(null);
+    claims[`user-1#${URL}`] = { claimedEnrollmentId: 'other', claimedStep: 0, accountId: 'own-1', providerId: 'prov-ada', senderMemberId: null };
+    await tick();
+    passedOver();
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+  });
+
+  it('two leads with the same profile: one request', async () => {
+    rows.e2 = enrollment({ enrollmentId: 'e2', leadId: 'lead-2', leadEmail: 'a.lovelace@engines.io' });
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(Object.values(rows).map((r: any) => r.currentStep)).toEqual([1, 1]);
+  });
+
+  it('a request step alone in a sequence, passed over: the contact can be enrolled again', async () => {
+    seq.steps = [invite()];
+    lead.linkedin = undefined;
+    await tick();
+    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false);
+  });
+
+  it('a step put in before the request after it went out: the request is not sent again from its new place', async () => {
+    await tick();
+    seq.steps = [dm({ delayDays: 0 }), invite(), dm()];
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1.currentStep).toBe(2);
+  });
+
+  it('a second request step of the same sequence is passed over', async () => {
+    seq.steps = [invite(), invite({ stepNumber: 2 })];
+    await tick(); await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1.status).toBe('completed');
+  });
+});
+
+describe('a message step after a request', () => {
+  const notConnected = () => li.sendMessage.mockRejectedValue(new Error('Recipient is not a 1st-degree connection'));
+  beforeEach(() => { rows.e1 = enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1' }); });
+
+  it('with steps after it: waits 3 days for the acceptance, then goes on', async () => {
+    seq.steps = [invite(), dm(), dm({ stepNumber: 3 })];
+    notConnected();
+    for (let i = 0; i < 50 && rows.e1.currentStep === 1; i++) await tick();
+    expect(rows.e1.currentStep).toBe(2);
+    expect(clock - NOW).toBe(72 * HOUR);
+    told('LinkedIn message not sent after 3 days of trying: this person is not connected to you yet.');
+  });
+
+  it('accepted in time: the message goes out', async () => {
+    await tick();
+    expect(li.sendMessage).toHaveBeenCalledWith('own-1', URL, true, 'Thanks Ada');
+    expect(rows.e1.stepNotes).toBeUndefined();
+  });
+
+  it('as the last step: keeps waiting for the acceptance, as today', async () => {
+    notConnected();
+    for (let i = 0; i < 20; i++) await tick();
+    expect(clock - NOW).toBeGreaterThan(72 * HOUR);
+    expect(rows.e1).toMatchObject({ currentStep: 1, status: 'active' });
+    expect(db.waitForLinkedIn).not.toHaveBeenCalled();
+  });
+
+  it('in a sequence without a request step: keeps waiting, as today', async () => {
+    seq.steps = [dm(), dm(), dm()];
+    notConnected();
+    for (let i = 0; i < 20; i++) await tick();
+    expect(rows.e1).toMatchObject({ currentStep: 1, status: 'active' });
+    expect(db.waitForLinkedIn).not.toHaveBeenCalled();
+  });
+});
+
+describe('a LinkedIn reply stops the sequence', () => {
+  const reply = { id: 'm1', provider_id: 'pm1', is_sender: 0, text: 'Yes please', timestamp: '2026-12-19T12:00:00Z' };
+  const written = (over = {}) => enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1', ...over });
+  const held = (hours: number) => { expect(li.sendMessage).not.toHaveBeenCalled(); expect(rows.e1).toMatchObject({ status: 'active', currentStep: 1 }); expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(hours * HOUR); };
+  beforeEach(() => { rows.e1 = written(); });
+
+  it('is read on the account that wrote, not on the default one', async () => {
+    li.resolveAccountId.mockResolvedValue('own-2');
+    replies = [reply];
+    await tick();
+    expect(li.getMessagesWithContact).toHaveBeenCalledWith('prov-ada', 'own-1');
+    expect(rows.e1.status).toBe('exited:engagement');
+    expect(li.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['our own note in the conversation', { is_sender: 1 }],
+    ['our own message reported as inbound', { sender_id: 'member-of-own-1' }],
+    ['a message from before the enrollment', { timestamp: '2026-12-01T00:00:00Z' }],
+  ])('%s is not a reply', async (_n, over) => {
+    replies = [{ ...reply, ...over }];
+    await tick();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['the read fails', () => li.getMessagesWithContact.mockRejectedValue(new Error('timed out')), 6],
+    ['the session cannot be checked', () => li.probeAccountSession.mockResolvedValue('unknown'), 6],
+    ['the account is signed out', () => li.probeAccountSession.mockResolvedValue('disconnected'), 6],
+    ['LinkedIn refuses this one person', () => li.getMessagesWithContact.mockRejectedValue(apiError('bad request', 400)), 0.5],
+  ])('%s: the step waits, nothing is sent on a guess', async (_n, arrange, hours) => {
+    arrange();
+    await tick();
+    held(hours);
+  });
+
+  it('LinkedIn connected again under a new account id: the same member is found and the reply is read there', async () => {
+    g.resolveLinkedInAccountForWrite.mockImplementation(async (_u: string, id: string) => (id === 'own-new' ? { ownerUserId: 'user-1' } : null));
+    li.listUserOwnedUnipileAccountIds.mockResolvedValue(['own-other', 'own-new']);
+    li.getAccountMemberId.mockImplementation(async (id: string) => (id === 'own-new' ? 'member-of-own-1' : 'somebody-else'));
+    replies = [reply];
+    await tick();
+    expect(li.getMessagesWithContact).toHaveBeenCalledWith('prov-ada', 'own-new');
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  it.each([
+    ['several replies', () => [{ ...reply, id: 'm2', timestamp: '2026-12-19T13:00:00Z' }, reply]],
+    ['a file or picture without text', () => [{ ...reply, text: null }]],
+    ['a reply in a conversation older than the sequence', () => [{ ...reply, id: 'm0', timestamp: '2025-01-01T00:00:00Z' }, reply]],
+  ])('%s: the sequence stops', async (_n, messages) => {
+    replies = messages();
+    await tick();
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  it('the profile was removed from the contact, or changed, since: the conversation is still watched', async () => {
+    lead.linkedin = undefined;
+    replies = [reply];
+    await tick();
+    expect(li.getMessagesWithContact).toHaveBeenCalledWith('prov-ada', 'own-1');
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  it('an enrollment from before this version, written to from an account nobody noted: read on the owner\'s live account, and held when there is none', async () => {
+    rows.e1 = written({ linkedInAccountId: undefined, linkedInSenderMemberId: undefined });
+    li.resolveAccountId.mockResolvedValue(null);
+    await tick();
+    held(6);
+    li.resolveAccountId.mockResolvedValue('own-1');
+    replies = [reply];
+    await tick();
+    expect(li.resolveAccountId).toHaveBeenLastCalledWith('user-1', { ownOnly: true, verifiedOnly: true });
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  it('only another member\'s account is left: it proves nothing, the step waits', async () => {
+    g.resolveLinkedInAccountForWrite.mockResolvedValue(null);
+    li.listUserOwnedUnipileAccountIds.mockResolvedValue(['own-other']);
+    li.getAccountMemberId.mockResolvedValue('somebody-else');
+    await tick();
+    expect(li.getMessagesWithContact).not.toHaveBeenCalled();
+    held(6);
+  });
+
+  it('before anybody was written to: no profile lookup for the whole list, and nothing is held', async () => {
+    rows.e1 = enrollment();
+    li.getMessagesWithContact.mockRejectedValue(new Error('down'));
+    await tick();
+    expect(li.resolveProviderId).not.toHaveBeenCalled();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+  });
+
+  it('a person passed over as already connected is still watched', async () => {
+    rows.e1 = enrollment();
+    li.getLinkedInProfile.mockImplementation(async () => profile({ network_distance: 'FIRST_DEGREE' }));
+    await tick();
+    expect(rows.e1).toMatchObject({ currentStep: 1, linkedInProviderId: 'prov-ada' });
+    replies = [reply];
+    await tick();
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  describe('a sequence with messages only', () => {
+    beforeEach(() => { seq.steps = [dm(), dm()]; });
+    it('goes on when LinkedIn cannot be read, as before', async () => {
+      li.getMessagesWithContact.mockRejectedValue(new Error('timed out'));
+      await tick();
+      expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    });
+    it('reads the account its step is pinned to', async () => {
+      seq.steps = [dm({ linkedInAccountId: 'own-9' }), dm()];
+      rows.e1 = written({ linkedInAccountId: undefined, linkedInSenderMemberId: undefined });
+      await tick();
+      expect(li.getMessagesWithContact).toHaveBeenCalledWith('prov-ada', 'own-9');
+    });
+    it('reads the owner\'s own account when nothing is remembered, never a shared one', async () => {
+      rows.e1 = written({ linkedInAccountId: undefined, linkedInSenderMemberId: undefined });
+      li.resolveAccountId.mockResolvedValue(null);
+      await tick();
+      expect(li.resolveAccountId).toHaveBeenCalledWith('user-1', { ownOnly: true });
+      expect(li.getMessagesWithContact).not.toHaveBeenCalled();
+    });
+  });
+
+  it('onLinkedInReply off: LinkedIn is not read at all', async () => {
+    seq.exitConditions.onLinkedInReply = false;
+    await tick();
+    expect(li.getMessagesWithContact).not.toHaveBeenCalled();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});
