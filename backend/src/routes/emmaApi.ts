@@ -425,7 +425,7 @@ router.post('/email', async (req: Request, res: Response) => {
         let unsubscribe: { body: string; headers?: Record<string, string> };
         try {
           const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
-          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html === true });
+          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html });
         } catch (e) {
           console.error('[emmaApi] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
           return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
