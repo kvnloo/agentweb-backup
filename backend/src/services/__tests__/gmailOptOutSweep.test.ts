@@ -1,6 +1,9 @@
 /** ENG-3401: which reply in a Gmail mailbox may mark a person do-not-contact. */
 jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
 jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
+let outreachIds: Set<string>;
+const mockIsOutreach = jest.fn();
+jest.mock('../outreachStopStore', () => ({ isOutreachSent: (...a: any[]) => mockIsOutreach(...a) }));
 import { suppressAddress } from '../bounceSuppression';
 import { sweepGmailOptOuts } from '../gmailOptOutSweep';
 import { markOutreachStop } from '../outreachStop';
@@ -12,8 +15,9 @@ const reply = (over: Record<string, unknown> = {}) => ({
   id: 'r1', isCorrelatedSend: false, fromMailbox: false, from: `Pat <${PAT}>`, fromHeaders: [`Pat <${PAT}>`], subject: 'Re: Idea', labelIds: ['INBOX'], authenticationResults: AUTH,
   headers: { 'in-reply-to': '<out-1@mail.gmail.com>' }, bodyText: 'Unsubscribe', receivedAt: '2026-12-17T01:00:00Z', ...over,
 }) as any;
-const SENT = { 'out-1@mail.gmail.com': { recipients: [PAT], subject: 'Idea', from: 'me@gmail.com' } } as Record<string, any>;
-const provider = (mails: any[], sent = SENT) => ({
+const SENT = { 'out-1@mail.gmail.com': { recipients: [PAT], subject: 'Idea', from: 'me@gmail.com', id: 'g-out-1' } } as Record<string, any>;
+/** `outreach: true` on a sent email: it was recorded as outreach (outreachStopStore), by its Gmail id. */
+const provider = (mails: any[], sent = SENT) => (Object.values(sent).forEach((m: any) => m.outreach && outreachIds.add(m.id)), {
   listInboundHeaders: jest.fn().mockImplementation(async (_u: string, _a: string, q: any) => mails.filter((m) => !q.skip(m.id)).map((m) => ({ ...m, bodyText: '' }))),
   getInboundMessage: jest.fn().mockImplementation(async (_u: string, _a: string, id: string) => mails.find((m) => m.id === id)),
   getSentRecipients: jest.fn().mockImplementation(async (_u: string, _a: string, id: string) => sent[id] ?? null),
@@ -24,6 +28,8 @@ let logged: string[];
 beforeEach(() => {
   jest.resetAllMocks();
   suppress.mockResolvedValue({ flagged: 2, failed: 0 });
+  outreachIds = new Set();
+  mockIsOutreach.mockImplementation(async (account: string, id: string) => account === 'me@gmail.com' && outreachIds.has(id));
   logged = [];
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation((...a: any[]) => { logged.push(a.map(String).join(' ')); });
 });
@@ -121,7 +127,7 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['a question', 'Who are you?', 'replied'], ['a later time', 'Not interested right now, ask me in March', 'replied'], ['a clear no', 'No thanks', 'not_interested'],
   ])('%s stops automated outreach', async (_n, bodyText, kind) => {
     expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1, flagged: 0, complete: true });
-    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind });
+    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind, replyId: 'r1' });
     expect(suppress).not.toHaveBeenCalled();
   });
 
@@ -136,21 +142,44 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
       jest.clearAllMocks();
       await sweep(provider([reply({ bodyText: 'Stop' })], OURS), 'mark', mode);
       expect(suppress).not.toHaveBeenCalled();
-      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'not_interested' });
+      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'not_interested', replyId: 'r1' });
     }
   });
 
-  it('ordinary correspondence (an email without our mark: written by hand, a group email, sent before this shipped) never stops anybody, whatever they answer', async () => {
+  it('ordinary correspondence (an email not recorded as outreach: written by hand, a group email, sent before this shipped) never stops anybody, whatever they answer', async () => {
     for (const bodyText of ['Call me Friday', 'No thanks', 'Stop']) expect(await sweep(provider([reply({ bodyText })]))).toMatchObject({ replies: 1, outreachReplies: 0, stopped: 0, flagged: 0 });
     expect(stop).not.toHaveBeenCalled();
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it('an earlier email of the same conversation may be the outreach; one that was outreach to somebody else is not', async () => {
+  it('only the email actually answered counts: a reply to a hand-written email is not made outreach by an older outreach email of the conversation', async () => {
+    const hand = { recipients: [PAT], subject: 'Re: Idea', from: 'me@gmail.com', id: 'g-hand' };
     const mail = reply({ headers: { 'in-reply-to': '<hand@x>', references: '<out-1@mail.gmail.com> <hand@x>' }, bodyText: 'ok' });
-    const hand = { recipients: [PAT], subject: 'Re: Idea', from: 'me@gmail.com', outreach: false };
-    expect(await sweep(provider([mail], { ...OURS, 'hand@x': hand }))).toMatchObject({ outreachReplies: 1 });
-    expect(await sweep(provider([mail], { 'out-1@mail.gmail.com': { ...OURS['out-1@mail.gmail.com'], recipients: ['bob@acme.com'] }, 'hand@x': hand }))).toMatchObject({ outreachReplies: 0 });
+    expect(await sweep(provider([mail], { ...OURS, 'hand@x': hand }))).toMatchObject({ replies: 1, outreachReplies: 0 });
+    expect(stop).not.toHaveBeenCalled();
+    expect(mockIsOutreach).toHaveBeenCalledWith('me@gmail.com', 'g-hand');
+    expect(mockIsOutreach).not.toHaveBeenCalledWith('me@gmail.com', 'g-out-1');
+  });
+
+  it('no In-Reply-To: the last id of References is the email answered', async () => {
+    const hand = { recipients: [PAT], subject: 'Re: Idea', from: 'me@gmail.com', id: 'g-hand' };
+    const answersOutreach = reply({ headers: { references: '<hand@x> <out-1@mail.gmail.com>' }, bodyText: 'ok' });
+    expect(await sweep(provider([answersOutreach], { ...OURS, 'hand@x': hand }))).toMatchObject({ outreachReplies: 1 });
+    const answersHand = reply({ headers: { references: '<out-1@mail.gmail.com> <hand@x>' }, bodyText: 'ok' });
+    expect(await sweep(provider([answersHand], { ...OURS, 'hand@x': hand }))).toMatchObject({ outreachReplies: 0 });
+  });
+
+  it('an outreach email sent to somebody else is not theirs to answer', async () => {
+    expect(await sweep(provider([reply({ bodyText: 'ok' })], { 'out-1@mail.gmail.com': { ...OURS['out-1@mail.gmail.com'], recipients: ['bob@acme.com'] } }))).toMatchObject({ outreachReplies: 0 });
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('whether the email was outreach cannot be read: the reply is read again next run, nobody is marked', async () => {
+    const seen = new Set<string>();
+    mockIsOutreach.mockRejectedValueOnce(new Error('down'));
+    expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false });
+    expect(stop).not.toHaveBeenCalled();
+    expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 0, stopped: 1 });
   });
 
   it.each([
@@ -174,6 +203,7 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     jest.clearAllMocks();
     expect(await sweep(provider([reply({ bodyText: 'No thanks' })], OURS), 'off')).toEqual({ scanned: 1, replies: 1, optOuts: 0, unclear: 0, flagged: 0, failed: 0 });
     expect(stop).not.toHaveBeenCalled();
+    expect(mockIsOutreach).not.toHaveBeenCalled();
   });
 
   it('a mark that fails or half-fails is tried again by the next run, and the window is not called complete', async () => {

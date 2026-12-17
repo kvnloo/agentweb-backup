@@ -37,4 +37,9 @@ describe('completionRouting (ENG-2504)', () => {
   it('unknown outcome fails closed', () => {
     expect(completionRouting('mystery' as any, true, config)).toEqual({ action: 'none', reason: 'unknown_outcome' });
   });
+
+  it('ENG-3401: somebody who replied to our outreach is never added to a newsletter segment; not given, exactly as before', () => {
+    expect(completionRouting('no_response', true, config, true)).toEqual({ action: 'none', reason: 'replied' });
+    expect(completionRouting('no_response', true, config, false)).toEqual({ action: 'add_to_segment', segment: 'newsletter-haven' });
+  });
 });

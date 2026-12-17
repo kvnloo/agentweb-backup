@@ -41,6 +41,9 @@ const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }));
 const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
 jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
+// ENG-3401: who replied to our outreach (the store has its own tests): nobody unless a test says so.
+const mockStoppedRecipients = jest.fn(async (..._a: any[]): Promise<string[]> => []);
+jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), stoppedRecipients: (...a: any[]) => mockStoppedRecipients(...a) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
   recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
@@ -2288,6 +2291,21 @@ describe('AgentModeService - CRM Tools', () => {
         mockRecipientTrust.mockReset().mockResolvedValue([]);
       });
 
+      it('ENG-3401: outreach by default, kept from somebody who replied; transactional is not checked for replies; any other purpose is refused', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue(['john@acme.com']);
+        expect(await service.sendEmailToLead(listId, leadId, userId)).toMatchObject({ success: false, reason: 'replied', code: 409 });
+        expect(mockStoppedRecipients).toHaveBeenCalledWith(expect.arrayContaining([userId]), ['john@acme.com'], undefined);
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        expect(await service.sendEmailToLead(listId, leadId, userId, { purpose: 'newsletter' } as any)).toMatchObject({ success: false, error: expect.stringContaining('purpose must be "outreach" or "transactional"') });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        mockStoppedRecipients.mockClear();
+        expect(await service.sendEmailToLead(listId, leadId, userId, { purpose: 'transactional' } as any)).toMatchObject({ success: true, purpose: 'transactional' });
+        expect(mockStoppedRecipients).not.toHaveBeenCalled();
+        expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
+        mockStoppedRecipients.mockResolvedValue([]);
+      });
+
       it('refuses an address validation found undeliverable, even with the acknowledgement, and sends nothing', async () => {
         mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'undeliverable' }]);
         const result: any = await service.sendEmailToLead(listId, leadId, userId, { acknowledgeUnverified: true });
@@ -2653,6 +2671,19 @@ describe('AgentModeService - CRM Tools', () => {
         jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue(resendSenders);
         mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
         mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('ENG-3401: outreach by default, kept from somebody who replied; transactional is not checked for replies; any other purpose is refused', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue(['lead@practice.com']);
+        expect(await send()).toMatchObject({ success: false, reason: 'replied', code: 409 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        expect(await send({ purpose: 'cold' })).toMatchObject({ success: false, reason: 'purpose_invalid', code: 400 });
+        mockStoppedRecipients.mockClear();
+        expect(await send({ purpose: 'transactional' })).toMatchObject({ success: true, purpose: 'transactional' });
+        expect(mockStoppedRecipients).not.toHaveBeenCalled();
+        expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
+        mockStoppedRecipients.mockResolvedValue([]);
       });
 
       it('refuses an address validation found undeliverable, even when the user said yes', async () => {

@@ -1,157 +1,104 @@
-/** ENG-3401: the mark that keeps a person who replied out of automated outreach, against an in-memory CRM whose writer keeps the real one's conditions. */
+/**
+ * ENG-3401: who a reply to our outreach keeps out of automated outreach, on the real store (outreachStopStore) over an in-memory table that keeps DynamoDB's conditions,
+ * and an in-memory CRM for the display copies.
+ */
 let rows: any[];
-let users: Record<string, any>;
 const mockMode = jest.fn();
 jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
 jest.mock('../db', () => ({
   crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn() },
   userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
 }));
+jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 import { crmDb, orgDb, userDb } from '../db';
-import { activeStop, authorOfMessage, enrollmentStopCheck, isEnrollmentStopped, leftOutNote, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedRecipients } from '../outreachStop';
+import { canAccessCrmList } from '../crmAccessControl';
+import {
+  answeredMessage, enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients,
+  type Answering,
+} from '../outreachStop';
+import { getStop, markStop, setOutreachStoreClient } from '../outreachStopStore';
+import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
 
 const db = crmDb as any;
 const PAT = 'pat@acme.com';
 const T = (h: number) => new Date(Date.parse('2026-12-18T00:00:00Z') + h * 3600_000).toISOString();
 const row = (leadId: string, over: Record<string, unknown> = {}) => ({ listId: 'l1', leadId, userId: 'owner', email: PAT, ...over });
 const find = (leadId: string) => rows.find((r) => r.leadId === leadId);
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const reply = (h: number, kind: 'replied' | 'not_interested' = 'replied') => markOutreachStop('owner', PAT, { receivedAt: T(h), kind });
+const reply = (h: number, kind: 'replied' | 'not_interested' = 'replied', replyId = `r${h}`) => markOutreachStop('owner', PAT, { receivedAt: T(h), kind, replyId });
+let store: FakeStoreClient;
 
 beforeEach(() => {
   jest.resetAllMocks();
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
-  jest.useFakeTimers({ now: Date.parse(T(100)), doNotFake: ['setImmediate', 'nextTick'] });
+  jest.useFakeTimers({ now: Date.parse(T(100)), doNotFake: ['setImmediate', 'nextTick', 'setTimeout'] });
+  store = fakeOutreachStoreClient();
+  setOutreachStoreClient(store as any);
   mockMode.mockResolvedValue('mark');
-  users = { owner: { orgId: 'org' } };
-  (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => users[id]);
+  (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (id === 'owner' || id === 'mate' ? { orgId: 'org' } : { userId: id }));
   (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'owner' }, { userId: 'mate' }]);
   rows = [row('a'), row('b', { listId: 'l2' }), row('c', { listId: 'l3', userId: 'mate' }), row('x', { listId: 'theirs', userId: 'another-customer' })];
   db.findAllLeadsByEmail.mockImplementation(async (email: string) => structuredClone(rows.filter((r) => r.email === email)));
   db.getLeadById.mockImplementation(async (listId: string, leadId: string) => structuredClone(rows.find((r) => r.listId === listId && r.leadId === leadId) ?? null));
   db.setLeadOutreachStop.mockImplementation(async (read: any, stop: any) => {
     const r = rows.find((x) => x.listId === read.listId && x.leadId === read.leadId);
-    if (!r || r.email !== read.email || !same(r.outreachStop, read.outreachStop)) return false;
-    r.outreachStop = stop;
+    if (!r || r.email !== read.email) return false;
+    if (stop) r.outreachStop = stop; else delete r.outreachStop;
     return true;
   });
 });
-afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
+afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); setOutreachStoreClient(null); });
 
-describe('marking', () => {
-  it('several lists, and two owners in one organisation: every row of ours is marked, another customer\'s never; letter case does not matter', async () => {
-    expect(await markOutreachStop('owner', 'Pat@Acme.com', { receivedAt: T(1), kind: 'replied' })).toEqual({ stopped: 3, failed: 0 });
+describe('recording a reply', () => {
+  it('one row for the organisation and address is the stop; every lead row of ours gets the display copy, another customer\'s never; letter case does not matter', async () => {
+    expect(await markOutreachStop('owner', 'Pat@Acme.com', { receivedAt: T(1), kind: 'replied', replyId: 'r1' })).toEqual({ stopped: 1, failed: 0 });
+    expect(await getStop('org:org', PAT)).toMatchObject({ at: T(1), kind: 'replied', replyId: 'r1' });
     for (const id of ['a', 'b', 'c']) expect(find(id).outreachStop).toEqual({ at: T(1), kind: 'replied' });
     expect(find('x').outreachStop).toBeUndefined();
   });
 
-  it('the same reply read twice, or by two instances at once, writes the same mark', async () => {
-    await Promise.all([reply(1), reply(1)]);
-    const before = structuredClone(rows);
-    expect(await reply(1)).toEqual({ stopped: 0, failed: 0 });
-    expect(rows).toEqual(before);
-  });
-
-  it('replies that disagree: "not interested" is never softened by a later or an earlier reply, and the time is the latest one\'s', async () => {
-    await reply(1, 'not_interested');
-    await reply(5, 'replied');
-    expect(find('a').outreachStop).toEqual({ at: T(5), kind: 'not_interested' });
-    rows.forEach((r) => delete r.outreachStop);
-    await reply(5, 'replied'); // the mailbox is read newest first
-    await reply(1, 'not_interested');
-    expect(find('a').outreachStop).toEqual({ at: T(5), kind: 'not_interested' });
-  });
-
-  it('marking that half-fails reports it, the person is stopped already, and the next try completes it', async () => {
-    const write = db.setLeadOutreachStop.getMockImplementation();
-    db.setLeadOutreachStop.mockImplementation(async (r: any, s: any) => { if (r.leadId === 'b') throw new Error('throttled'); return write(r, s); });
-    expect(await reply(1)).toEqual({ stopped: 2, failed: 1 });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
-    db.setLeadOutreachStop.mockImplementation(write);
-    expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
-  });
-
-  it('a row deleted, or given another address, after the lookup is neither written nor created', async () => {
-    const stale = structuredClone(rows);
-    db.findAllLeadsByEmail.mockResolvedValue(stale);
-    rows = rows.filter((r) => r.leadId !== 'a');
-    find('b').email = 'other@acme.com';
-    expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
-    expect(find('a')).toBeUndefined();
-    expect(find('b').outreachStop).toBeUndefined();
-  });
-
-  it('a row that changes under the write is read again', async () => {
-    db.setLeadOutreachStop.mockImplementationOnce(async () => false);
-    expect(await reply(1)).toEqual({ stopped: 3, failed: 0 });
-  });
-
-  it('a lookup that fails, or is full, throws: the caller tries again', async () => {
+  it('a display copy that cannot be written does not fail the stop', async () => {
+    db.setLeadOutreachStop.mockRejectedValue(new Error('throttled'));
     db.findAllLeadsByEmail.mockRejectedValueOnce(new Error('down'));
-    await expect(reply(1)).rejects.toThrow();
-    db.findAllLeadsByEmail.mockResolvedValueOnce(Array.from({ length: 200 }, (_, i) => row(`n${i}`)));
-    await expect(reply(1)).rejects.toThrow();
-  });
-});
-
-describe('activeStop', () => {
-  it.each([
-    ['no mark', undefined, null], ['null', null, null], ['a reply', { at: T(1), kind: 'replied' }, 'replied'], ['brought back', { at: T(1), kind: 'replied', resumedAt: T(2) }, null],
-    ['a reply after being brought back', { at: T(3), kind: 'replied', resumedAt: T(2) }, 'replied'], ['an unreadable value', 'yes', 'not_interested'], ['no time, brought back', { kind: 'replied', resumedAt: T(2) }, 'replied'],
-    ['an unreadable resume', { at: T(1), kind: 'replied', resumedAt: 'soon' }, 'replied'], ['an unknown kind', { at: T(1), kind: '?' }, 'not_interested'],
-  ])('%s', (_n, outreachStop, kind) => expect(activeStop({ outreachStop })?.kind ?? null).toBe(kind));
-});
-
-describe('bringing back', () => {
-  it('clears every row, records who, and reading the old reply again (a restart) does not stop them, not even on a row imported since', async () => {
-    await reply(1, 'not_interested');
-    expect(await resumeOutreach(['owner'], find('a'), 'person-1')).toEqual({ resumed: 3, failed: 0 });
-    expect(find('b').outreachStop).toEqual({ at: T(1), kind: 'not_interested', resumedAt: T(100), resumedBy: 'person-1' });
-    rows.push(row('new', { listId: 'l9' }));
-    expect(await reply(1, 'not_interested')).toEqual({ stopped: 0, failed: 0, lifted: true });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
-  });
-
-  it('they reply again: stopped again; also when that reply came before they were brought back and nobody had read it yet', async () => {
-    await reply(1, 'not_interested');
-    await resumeOutreach(['owner'], find('a'), 'p');
-    await reply(50); // before the resume at 100, not counted until now
-    expect(find('a').outreachStop).toEqual({ at: T(50), kind: 'replied' });
+    expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
+    expect(await reply(2)).toEqual({ stopped: 1, failed: 0 });
     expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
   });
 
-  it('a row that fails, or a reply that arrives meanwhile, is reported and keeps them out', async () => {
-    await reply(1);
-    const write = db.setLeadOutreachStop.getMockImplementation();
-    db.setLeadOutreachStop.mockImplementation(async (r: any, s: any) => { if (r.leadId === 'b') find('b').outreachStop = { at: T(99), kind: 'replied' }; return write(r, s); });
-    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 2, failed: 1 });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+  it('the stop itself cannot be written: failed, so the caller tries again', async () => {
+    store.fail.get = { code: 'InternalServerError', times: 1 };
+    expect(await reply(1)).toEqual({ stopped: 0, failed: 1 });
+    expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
   });
 
-  it('a mark nobody can read can still be lifted by a person', async () => {
-    find('a').outreachStop = 'garbage';
-    await resumeOutreach(['owner'], find('a'), 'p');
-    expect(activeStop(find('a'))).toBeNull();
+  it('an address that is not one plain mailbox is not recorded', async () => {
+    expect(await markOutreachStop('owner', 'a@b.com, c@d.com', { receivedAt: T(1), kind: 'replied', replyId: 'r' })).toEqual({ stopped: 0, failed: 0 });
+    expect(store.items.size).toBe(0);
   });
 });
 
 describe('who is kept out', () => {
   const enrollment = (over = {}) => ({ userId: 'owner', enrolledAt: T(0), ...over });
 
-  it('imported again into another list: kept out, and the new row shows why', async () => {
+  it('before every step: one read, whatever the lead rows say; deleted and imported again, or never a lead row at all, still kept out', async () => {
     await reply(1);
-    rows.push(row('new', { listId: 'l9' }));
-    expect(await isEnrollmentStopped(enrollment({ enrolledAt: T(9) }), find('new'))).toBe(true);
-    expect(find('new').outreachStop).toEqual({ at: T(1), kind: 'replied' });
+    store.calls = {};
+    rows = [];
+    expect(await isEnrollmentStopped(enrollment({ enrolledAt: T(9) }), row('new', { listId: 'l9' }))).toBe(true);
+    expect(store.calls).toEqual({ get: 1 });
+    expect(db.findAllLeadsByEmail).toHaveBeenCalledTimes(1); // the display copy only, at the reply
+    expect(await isEnrollmentStopped(enrollment(), row('teammate', { userId: 'mate' }))).toBe(true);
   });
 
-  it('rows deleted or merged: one row left is enough; the row itself is enough when its address was changed', async () => {
+  it('a teammate\'s sequence is stopped too; another customer\'s is not', async () => {
     await reply(1);
-    rows = rows.filter((r) => r.leadId === 'c');
-    expect(await isEnrollmentStopped(enrollment(), row('merged', { listId: 'l7' }))).toBe(true);
-    find('c').email = 'pat.new@acme.com';
-    expect(await isEnrollmentStopped(enrollment(), find('c'))).toBe(true);
-    expect(await isEnrollmentStopped(enrollment(), { ...find('c'), email: undefined })).toBe(true);
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate' }), find('c'))).toBe(true);
+    expect(await isEnrollmentStopped(enrollment({ userId: 'another-customer' }), find('x'))).toBe(false);
+  });
+
+  it('a lead whose address was changed is judged by the new address (see the dev note); a LinkedIn-only lead has none', async () => {
+    await reply(1);
+    expect(await isEnrollmentStopped(enrollment(), { ...find('a'), email: 'pat.new@acme.com' })).toBe(false);
+    expect(await isEnrollmentStopped(enrollment(), { ...find('a'), email: undefined })).toBe(false);
   });
 
   it('a form they fill in afterwards goes on; one from before the reply does not, and they stay out of everything else', async () => {
@@ -165,69 +112,175 @@ describe('who is kept out', () => {
     expect(await isEnrollmentStopped(enrollment({ inbound: true, enrolledAt: T(6) }), find('a'))).toBe(true);
   });
 
-  it.each(['off', 'detect'])('setting %s: nobody is kept out, even with marks from before, and nothing is looked up', async (mode) => {
+  it.each(['off', 'detect'])('setting %s: nobody is kept out, even with stops from before, and nothing is read', async (mode) => {
     await reply(1);
-    jest.clearAllMocks();
+    store.calls = {};
     mockMode.mockResolvedValue(mode);
     expect(await isEnrollmentStopped(enrollment(), find('a'))).toBe(false);
     expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
-    expect(await enrollmentStopCheck('owner')).toBeNull();
-    expect(await outreachStopNotice(find('a'))).toBeNull();
-    expect(db.findAllLeadsByEmail).not.toHaveBeenCalled();
+    expect(await enrollmentStops('owner', [{ leadEmail: PAT }])).toBeNull();
+    expect(await outreachStopNotice(['owner'], find('a'))).toBeNull();
+    expect(store.calls).toEqual({});
   });
 
-  it('setting unreadable: somebody marked is still kept out, nobody else; a failed lookup throws so that the send waits', async () => {
+  it('setting unreadable: somebody stopped is still kept out, nobody else; a failed read throws so that the send waits', async () => {
     mockMode.mockResolvedValue('unknown');
     expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
     await reply(1);
     expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
-    db.findAllLeadsByEmail.mockRejectedValue(new Error('down'));
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
     await expect(stoppedRecipients(['owner'], [PAT])).rejects.toThrow();
+    store.fail.get = { code: 'ThrottlingException', times: 1 };
     await expect(isEnrollmentStopped(enrollment(), find('a'))).rejects.toThrow();
   });
 
-  it('enrolling: tells which, skips nobody when the lookup fails (the worker checks again), and leaves a LinkedIn identity alone', async () => {
+  it('enrolling many: one batch read for all of them, tells which, enrols when the read fails (the worker checks again), leaves a LinkedIn identity alone', async () => {
     await reply(1, 'not_interested');
-    const check = (await enrollmentStopCheck('owner'))!;
-    expect(await check({ listId: 'l1', leadId: 'a', leadEmail: PAT })).toBe('not_interested');
-    expect(await check({ listId: 'l1', leadId: 'a', leadEmail: 'https://www.linkedin.com/in/pat/' })).toBeNull();
-    db.findAllLeadsByEmail.mockRejectedValue(new Error('down'));
-    expect(await check({ listId: 'l1', leadId: 'a', leadEmail: PAT })).toBeNull();
+    await markOutreachStop('owner', 'lee@acme.com', { receivedAt: T(1), kind: 'replied', replyId: 'l' });
+    store.calls = {};
+    const inputs = [PAT, 'lee@acme.com', 'new@acme.com', 'https://www.linkedin.com/in/pat/', ...Array.from({ length: 50 }, (_, i) => `n${i}@x.com`)].map((leadEmail) => ({ leadEmail }));
+    const check = (await enrollmentStops('owner', inputs))!;
+    expect(store.calls).toEqual({ batchGet: 1 });
+    expect(inputs.slice(0, 4).map(check)).toEqual(['not_interested', 'replied', null, null]);
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    expect(await enrollmentStops('owner', inputs)).toBeNull();
   });
 
-  it('answering them is allowed only when every stopped recipient is the author, who is read only when somebody is stopped', async () => {
-    const author = jest.fn().mockResolvedValue(PAT);
-    expect(await stoppedRecipients(['owner'], [PAT], author)).toEqual([]);
-    expect(author).not.toHaveBeenCalled();
+  it('for a push: which addresses, as given', async () => {
     await reply(1);
-    rows.push(row('bob', { email: 'bob@acme.com', outreachStop: { at: T(1), kind: 'replied' } }));
-    expect(await stoppedRecipients(['owner'], [PAT, ['new@x.com']], author)).toEqual([]);
-    expect(await stoppedRecipients(['owner'], [PAT, 'Bob <bob@acme.com>'], author)).toEqual([PAT, 'bob@acme.com']);
-    expect(await stoppedRecipients(['owner'], [PAT], async () => null)).toEqual([PAT]);
+    expect([...(await stoppedEmails(['owner'], ['Pat@Acme.com ', 'new@acme.com']))]).toEqual(['pat@acme.com']);
   });
 });
 
-describe('authorOfMessage', () => {
-  const AUTH = 'mx.google.com; dkim=pass header.i=@acme.com header.s=s header.b=b; spf=pass smtp.mailfrom=pat@acme.com; dmarc=pass (p=NONE) header.from=acme.com';
-  const gmail = (over = {}) => ({ getInboundMessage: jest.fn().mockResolvedValue({ id: 'm1', fromHeaders: [`Pat <${PAT}>`], authenticationResults: AUTH, ...over }), getEmails: jest.fn() }) as any;
+describe('an agent answering a stopped person', () => {
+  const answering = (over: Partial<Answering> = {}, message: any = { id: 'r1', author: PAT, at: Date.parse(T(1)) }): Answering => ({
+    accountId: 'me@ours.com', messageId: message?.id ?? 'm', unattended: false, read: jest.fn().mockResolvedValue(message), ...over,
+  });
+
+  it('the reply that stopped them, or a later message of theirs, may be answered: nobody is refused and the caller is told to claim it', async () => {
+    await reply(1);
+    const a = answering();
+    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([]);
+    expect(a.answered).toEqual({ accountId: 'me@ours.com', messageId: 'r1' });
+    const later = answering({}, { id: 'm9', author: PAT, at: Date.parse(T(9)) });
+    expect(await stoppedRecipients(['owner'], [PAT], later)).toEqual([]);
+  });
+
+  it('nobody stopped: the message is not read and nothing is claimed', async () => {
+    const a = answering();
+    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([]);
+    expect(a.read).not.toHaveBeenCalled();
+    expect(a.answered).toBeUndefined();
+  });
+
   it.each([
-    ['their own message', {}, PAT], ['a forged From', { authenticationResults: AUTH.replace('dmarc=pass', 'dmarc=fail') }, null], ['our own sent message (no result from Google)', { authenticationResults: undefined }, null],
-    ['two From headers', { fromHeaders: [PAT, 'eve@evil.example'] }, null], ['another message than asked for', { id: 'm2' }, null],
-  ])('Gmail: %s', async (_n, over, expected) => expect(await authorOfMessage(gmail(over), 'owner', 'me', 'm1')).toBe(expected));
-  it('Outlook: its one plain From; an error, a missing id or no message is nobody', async () => {
-    const outlook = (result: any) => ({ getEmails: jest.fn().mockResolvedValue(result) }) as any;
-    expect(await authorOfMessage(outlook([{ id: 'm1', from: `Pat <${PAT}>` }]), 'o', 'me', 'm1')).toBe(PAT);
-    expect(await authorOfMessage(outlook([{ id: 'm1', error: 'gone' }]), 'o', 'me', 'm1')).toBeNull();
-    expect(await authorOfMessage({ getEmails: jest.fn().mockRejectedValue(new Error('x')) } as any, 'o', 'me', 'm1')).toBeNull();
-    expect(await authorOfMessage(outlook([]), 'o', 'me', undefined)).toBeNull();
+    ['in an unattended run', { unattended: true }, undefined],
+    ['an older message of theirs, from before the stop', {}, { id: 'old', author: PAT, at: Date.parse(T(0)) }],
+    ['a message somebody else wrote', {}, { id: 'r1x', author: 'eve@evil.example', at: Date.parse(T(9)) }],
+    ['a message whose author could not be verified', {}, { id: 'r1x', author: null, at: Date.parse(T(9)) }],
+    ['a message that could not be read', {}, null],
+  ])('refused %s', async (_n, over, message) => {
+    await reply(1);
+    const a = answering(over, message === undefined ? { id: 'r1', author: PAT, at: Date.parse(T(1)) } : message);
+    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([PAT]);
+    expect(a.answered).toBeUndefined();
+  });
+
+  it('refused when they said they are not interested, even answering that very reply', async () => {
+    await reply(1, 'not_interested');
+    expect(await stoppedRecipients(['owner'], [PAT], answering())).toEqual([PAT]);
+  });
+
+  it('refused when somebody else stopped is also a recipient', async () => {
+    await reply(1);
+    await markOutreachStop('owner', 'bob@acme.com', { receivedAt: T(1), kind: 'replied', replyId: 'b' });
+    expect(await stoppedRecipients(['owner'], [PAT, 'Bob <bob@acme.com>', ['new@x.com']], answering())).toEqual(['bob@acme.com']);
+  });
+
+  describe('answeredMessage', () => {
+    const AUTH = 'mx.google.com; dkim=pass header.i=@acme.com header.s=s header.b=b; spf=pass smtp.mailfrom=pat@acme.com; dmarc=pass (p=NONE) header.from=acme.com';
+    const gmail = (over = {}) => ({ getInboundMessage: jest.fn().mockResolvedValue({ id: 'm1', fromHeaders: [`Pat <${PAT}>`], authenticationResults: AUTH, receivedAt: T(3), ...over }), getEmails: jest.fn() }) as any;
+    it.each([
+      ['their own message', {}, PAT], ['a forged From', { authenticationResults: AUTH.replace('dmarc=pass', 'dmarc=fail') }, null], ['our own sent message (no result from Google)', { authenticationResults: undefined }, null],
+      ['two From headers', { fromHeaders: [PAT, 'eve@evil.example'] }, null],
+    ])('Gmail: %s', async (_n, over, author) => expect(await answeredMessage(gmail(over), 'owner', 'me', 'm1')).toEqual({ id: 'm1', author, at: Date.parse(T(3)) }));
+    it('Gmail: another message than asked for is nothing', async () => expect(await answeredMessage(gmail({ id: 'm2' }), 'owner', 'me', 'm1')).toBeNull());
+    it('Outlook: its one plain From and its time; an error, a missing id or no message is nothing', async () => {
+      const outlook = (result: any) => ({ getEmails: jest.fn().mockResolvedValue(result) }) as any;
+      expect(await answeredMessage(outlook([{ id: 'm1', from: `Pat <${PAT}>`, date: T(4) }]), 'o', 'me', 'm1')).toEqual({ id: 'm1', author: PAT, at: Date.parse(T(4)) });
+      expect(await answeredMessage(outlook([{ id: 'm1', error: 'gone' }]), 'o', 'me', 'm1')).toBeNull();
+      expect(await answeredMessage({ getEmails: jest.fn().mockRejectedValue(new Error('x')) } as any, 'o', 'me', 'm1')).toBeNull();
+      expect(await answeredMessage(outlook([]), 'o', 'me', undefined)).toBeNull();
+    });
+  });
+});
+
+describe('bringing back', () => {
+  it('for the whole organisation: the stop is lifted, who is recorded, the display copies cleared; the old reply read again (a restart) does not stop them', async () => {
+    await reply(1, 'not_interested');
+    expect(await resumeOutreach(['mate'], find('c'), 'person-1')).toEqual({ resumed: 1, failed: 0 });
+    expect(await getStop('org:org', PAT)).toMatchObject({ resumedBy: 'person-1', resumedAt: T(100) });
+    for (const id of ['a', 'b', 'c']) expect(find(id).outreachStop).toBeUndefined();
+    expect(await reply(1, 'not_interested')).toEqual({ stopped: 0, failed: 0, lifted: true });
+    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
+  });
+
+  it('they reply after being brought back: stopped again', async () => {
+    await reply(1, 'not_interested');
+    await resumeOutreach(['owner'], find('a'), 'p');
+    jest.setSystemTime(Date.parse(T(120)));
+    await reply(110);
+    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+    expect(find('a').outreachStop).toEqual({ at: T(110), kind: 'replied' });
+  });
+
+  it('a reply recorded between the read and the write wins and is reported', async () => {
+    await reply(1);
+    const update = store.update;
+    store.update = (p: any) => ({ promise: async () => { await markStop('org:org', PAT, { at: T(99), kind: 'replied', replyId: 'late' }); return update(p).promise(); } });
+    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 0, failed: 1 });
+    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+  });
+
+  it('nothing to lift: nothing changes', async () => {
+    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 0, failed: 0 });
+  });
+});
+
+describe('LinkedIn sends to a lead', () => {
+  beforeEach(() => {
+    db.getLeadListById.mockResolvedValue({ listId: 'l1', userId: 'owner' });
+    (canAccessCrmList as jest.Mock).mockResolvedValue(true);
+  });
+  it('refused for somebody who replied, or who is do-not-contact; goes for anybody else', async () => {
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
+    await reply(1);
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toMatchObject({ blocked: true, reason: 'replied' });
+    find('b').contactStatus = 'do-not-contact';
+    find('b').listId = 'l1';
+    expect(await linkedInLeadRefusal('owner', 'l1', 'b')).toMatchObject({ blocked: true, reason: 'do_not_contact' });
+  });
+  it('no lead named, or a list the caller cannot see: nothing to check here', async () => {
+    await reply(1);
+    expect(await linkedInLeadRefusal('owner', undefined, 'a')).toBeNull();
+    (canAccessCrmList as jest.Mock).mockResolvedValue(false);
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
+  });
+  it('a read that fails refuses', async () => {
+    db.getLeadById.mockRejectedValue(new Error('down'));
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toMatchObject({ blocked: true, reason: 'replied_unverified' });
   });
 });
 
 describe('what the customer reads', () => {
-  it('on the contact', async () => {
-    expect(await outreachStopNotice({ outreachStop: { at: T(1), kind: 'replied' } })).toBe('This person replied to one of your outreach emails on 18 Dec 2026, so they get no more automated outreach. You can still write to them yourself, or bring them back.');
-    expect(await outreachStopNotice({ outreachStop: { at: T(1), kind: 'not_interested' } })).toContain('Only a person on your team can bring them back.');
-    expect(await outreachStopNotice({})).toBeNull();
+  it('on the contact, from the address\'s stop even when the row has no copy', async () => {
+    await reply(1);
+    expect(await outreachStopNotice(['owner'], { email: PAT })).toBe('This person replied to one of your outreach emails on 18 Dec 2026, so they get no more automated outreach. You can still write to them yourself, or bring them back.');
+    await reply(2, 'not_interested');
+    expect(await outreachStopNotice(['owner'], { email: PAT })).toContain('Only a person on your team can bring them back.');
+    expect(await outreachStopNotice(['owner'], { email: 'new@acme.com', outreachStop: { at: T(1), kind: 'replied' } })).toBeNull(); // a stale copy says nothing
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    expect(await outreachStopNotice(['owner'], { email: PAT })).toBeNull();
   });
   it('on enrolling', () => {
     expect(leftOutNote(1, 0)).toMatch(/^1 person was not enrolled because they already replied to one of your outreach emails\./);

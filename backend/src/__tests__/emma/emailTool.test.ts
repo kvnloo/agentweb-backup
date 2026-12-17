@@ -18,7 +18,12 @@ const mockSendEmail = jest.fn();
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 const mockRecipientTrust = jest.fn().mockResolvedValue([]);
 const mockStopped = jest.fn().mockResolvedValue([]);
-jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a), authorOfMessage: async (_p: any, owner: string, account: string, id: any) => `author of ${owner}|${account}|${id}` }));
+jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a), answeredMessage: async (_p: any, owner: string, account: string, id: any) => ({ id, author: `author of ${owner}|${account}|${id}`, at: 0 }) }));
+const mockClaim = jest.fn().mockResolvedValue(true);
+const mockRelease = jest.fn().mockResolvedValue(undefined);
+jest.mock('../../services/outreachStopStore', () => ({ claimAnswer: (...a: any[]) => mockClaim(...a), releaseAnswer: (...a: any[]) => mockRelease(...a) }));
+const mockRecord = jest.fn();
+jest.mock('../../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
 jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -151,7 +156,7 @@ describe('email tool — org-shared mailbox resolution', () => {
       ACCOUNT_ID,
       expect.objectContaining({ to: 'someone@example.com', subject: 'Hi', body: 'Hello' })
     );
-    expect(result).toEqual({ success: true, messageId: 'msg-sent', threadId: 't-1' });
+    expect(result).toEqual({ success: true, messageId: 'msg-sent', threadId: 't-1', purpose: 'outreach' });
   });
 
   it('refuses to send to a do-not-contact address (to, cc or bcc), checking the caller and the mailbox owner (ENG-673)', async () => {
@@ -341,6 +346,10 @@ describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
     mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm', threadId: 't' });
     mockResolveEmailAccount.mockReset().mockResolvedValue({ ...ORG_SHARED_ACCOUNT, ownerUserId: OWNER_USER_ID });
     mockStopped.mockReset().mockResolvedValue([]);
+    mockBlockedRecipients.mockReset().mockResolvedValue([]);
+    mockClaim.mockReset().mockResolvedValue(true);
+    mockRelease.mockReset().mockResolvedValue(undefined);
+    mockRecord.mockReset();
   });
 
   it.each([['with a user', false], ['in a scheduled run', true]])('refuses %s, acknowledged or not', async (_n, isUnattendedRun) => {
@@ -349,12 +358,54 @@ describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
-  it('marks a new email as outreach, an answer not, and checks whose message is answered in the owner\'s mailbox', async () => {
-    await send();
+  it('outreach is the default, also for an answer: recorded as outreach, checked for replies, and the purpose is kept on the send\'s record', async () => {
+    expect(await send()).toMatchObject({ success: true, purpose: 'outreach' });
     expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
     await send({ reply_to_message_id: 'm7' });
-    expect(mockSendEmail.mock.calls[1][2]).not.toHaveProperty('outreach');
-    expect(mockStopped.mock.calls[1][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
-    expect(await mockStopped.mock.calls[1][2]()).toBe(`author of ${OWNER_USER_ID}|${ACCOUNT_ID}|m7`);
+    expect(mockSendEmail.mock.calls[1][2]).toMatchObject({ outreach: true });
+    expect(mockStopped).toHaveBeenCalledTimes(2);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ channel: 'email', purpose: 'outreach', adapter: 'emma:email', userId: OWNER_USER_ID }));
+  });
+
+  it('transactional: not recorded as outreach and not checked for replies, still refused to do-not-contact', async () => {
+    expect(await send({ purpose: 'transactional' })).toMatchObject({ success: true, purpose: 'transactional' });
+    expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
+    expect(mockStopped).not.toHaveBeenCalled();
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'transactional' }));
+    mockBlockedRecipients.mockResolvedValue(['someone@example.com']);
+    expect(await send({ purpose: 'transactional' })).toMatchObject({ blocked: ['someone@example.com'] });
+    expect(mockSendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('any other purpose is refused and nothing is sent', async () => {
+    expect(await send({ purpose: 'newsletter' })).toMatchObject({ success: false, reason: 'purpose_invalid' });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('the message answered is read in the owner\'s mailbox; whether the run is attended is passed on', async () => {
+    await send({ reply_to_message_id: 'm7' }, { isUnattendedRun: true });
+    const answering = mockStopped.mock.calls[0][2];
+    expect(mockStopped.mock.calls[0][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(answering).toMatchObject({ accountId: ACCOUNT_ID, messageId: 'm7', unattended: true });
+    expect(await answering.read()).toMatchObject({ id: 'm7', author: `author of ${OWNER_USER_ID}|${ACCOUNT_ID}|m7` });
+  });
+
+  describe('answering a stopped person\'s own message', () => {
+    beforeEach(() => mockStopped.mockImplementation(async (_u: any, _r: any, a: any) => { a.answered = { accountId: a.accountId, messageId: a.messageId }; return []; }));
+    it('the answer is claimed right before the send', async () => {
+      expect(await send({ reply_to_message_id: 'm7' })).toMatchObject({ success: true });
+      expect(mockClaim).toHaveBeenCalledWith(ACCOUNT_ID, 'm7');
+      expect(mockClaim.mock.invocationCallOrder[0]).toBeLessThan(mockSendEmail.mock.invocationCallOrder[0]);
+    });
+    it('a message an agent already answered is refused, and nothing is sent', async () => {
+      mockClaim.mockResolvedValue(false);
+      expect(await send({ reply_to_message_id: 'm7' })).toMatchObject({ success: false, blocked: true, reason: 'already_answered' });
+      expect(mockSendEmail).not.toHaveBeenCalled();
+    });
+    it('a send that fails frees the message again', async () => {
+      mockSendEmail.mockRejectedValue(new Error('provider down'));
+      await expect(send({ reply_to_message_id: 'm7' })).rejects.toThrow('provider down');
+      expect(mockRelease).toHaveBeenCalledWith(ACCOUNT_ID, 'm7');
+    });
   });
 });

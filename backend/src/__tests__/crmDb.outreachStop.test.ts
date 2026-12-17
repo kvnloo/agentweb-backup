@@ -33,17 +33,25 @@ import { crmDb } from '../services/db';
 const STOP = { at: '2026-12-18T01:00:00.000Z', kind: 'replied' };
 beforeEach(() => { jest.clearAllMocks(); updatePromiseMock.mockResolvedValue({ Attributes: {} }); jest.spyOn(console, 'error').mockImplementation(() => {}); });
 
-it('writes only while the row exists, with the address and the mark that were read', async () => {
+it('a display copy: written only while the row exists and still has the address that was read; a newer copy simply replaces an older one', async () => {
   expect(await crmDb.setLeadOutreachStop({ listId: 'l', leadId: 'a', email: 'pat@acme.com' }, STOP)).toBe(true);
-  expect(updateSpy.mock.calls[0][0]).toMatchObject({
+  expect(updateSpy.mock.calls[0][0]).toEqual(expect.objectContaining({
     Key: { listId: 'l', leadId: 'a' }, UpdateExpression: 'SET outreachStop = :stop',
-    ConditionExpression: 'attribute_exists(leadId) AND email = :email AND attribute_not_exists(outreachStop)',
+    ConditionExpression: 'attribute_exists(leadId) AND email = :email',
     ExpressionAttributeValues: { ':stop': STOP, ':email': 'pat@acme.com' },
-  });
-  await crmDb.setLeadOutreachStop({ listId: 'l', leadId: 'a', outreachStop: STOP }, { ...STOP, resumedAt: 'x', resumedBy: 'p' });
-  expect(updateSpy.mock.calls[1][0]).toMatchObject({
-    ConditionExpression: 'attribute_exists(leadId) AND attribute_not_exists(email) AND outreachStop = :read', ExpressionAttributeValues: { ':read': STOP },
-  });
+  }));
+  // ENG-3401 review: no condition on the old copy any more (the address's row is the stop; this is display only)
+  expect(updateSpy.mock.calls[0][0].ConditionExpression).not.toMatch(/outreachStop/);
+});
+
+it('a person brought them back: the copy is removed, under the same address condition', async () => {
+  expect(await crmDb.setLeadOutreachStop({ listId: 'l', leadId: 'a', email: 'pat@acme.com' }, null)).toBe(true);
+  expect(updateSpy.mock.calls[0][0]).toEqual(expect.objectContaining({
+    UpdateExpression: 'REMOVE outreachStop', ConditionExpression: 'attribute_exists(leadId) AND email = :email', ExpressionAttributeValues: { ':email': 'pat@acme.com' },
+  }));
+  await crmDb.setLeadOutreachStop({ listId: 'l', leadId: 'a' }, null);
+  expect(updateSpy.mock.calls[1][0]).not.toHaveProperty('ExpressionAttributeValues');
+  expect(updateSpy.mock.calls[1][0].ConditionExpression).toBe('attribute_exists(leadId) AND attribute_not_exists(email)');
 });
 
 it('answers false when the row changed, and throws on any other failure', async () => {
