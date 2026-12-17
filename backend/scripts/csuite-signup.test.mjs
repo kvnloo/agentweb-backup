@@ -39,7 +39,7 @@ test('real kit deduplicates account events and omits PII; invalid codes are drop
 function runSignups(script, extraEnv = {}) {
   const logDir = mkdtempSync(path.join(tmpdir(), 'aim-send-'));
   const child = `
-    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead, paid, refunded } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
     const signup = (accountId, extra = {}) => deliverSignups([{ accountId, createdAt: new Date().toISOString(), ...extra }]);
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const until = async (what, done) => { for (let i = 0; i < 100 && !done(); i++) await pause(50); if (!done()) throw new Error('never happened: ' + what); };
@@ -345,3 +345,61 @@ test('a well-formed connection-test ticket skips the read limit without starting
   `);
   assert.deepEqual(out, { reads: 1, trailPosts: 1 });
 });
+
+test('a payment and a refund are sent as soon as they are written, and shutdown waits for that send', () => {
+  const out = runSignups(`
+    const sent = [];
+    let calls = 0, release, settled = false;
+    const held = new Promise((r) => { release = r; });
+    globalThis.fetch = async (url, opts) => {
+      if (++calls === 1) await held;
+      sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e));
+      return reply(200);
+    };
+    const first = paid({ accountId: 'acct-1', paymentId: 'pi_abc', amount: 500, currency: 'usd', livemode: true, paidAt: Date.now() });
+    await until('the send', () => calls > 0);
+    const shutdown = signupSendsSettled(5000).then(() => { settled = true; });
+    await pause(200);
+    const settledEarly = settled;
+    release();
+    const firstResult = await first;
+    await shutdown;
+    const refundResult = await refunded({ accountId: 'acct-1', paymentId: 'pi_abc', refundId: 're_abc', amount: 100 });
+    await signupSendsSettled(5000);
+    out({ settledEarly, firstResult, refundResult, types: sent.map((r) => r.type).filter((t) => t.startsWith('payment.')).sort() });
+  `);
+  assert.deepEqual(out.types, ['payment.paid', 'payment.refunded']);
+  assert.equal(out.settledEarly, false);
+  assert.equal(out.firstResult, undefined);
+  assert.equal(out.refundResult, undefined);
+});
+
+test('a payment offered twice is written once, and nothing personal is in the row', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    const input = { accountId: 'acct-private-1', paymentId: 'pi_dup', amount: 700, currency: 'usd', livemode: true };
+    await paid(input);
+    await paid(input);
+    await signupSendsSettled(5000);
+    out({ rows: sent.filter((r) => r.type === 'payment.paid').length, text: JSON.stringify(sent) });
+  `);
+  assert.equal(out.rows, 1);
+  assert.ok(!out.text.includes('acct-private-1'));
+});
+
+test('a payment without the salt is not recorded and says so once, without throwing or sending', () => {
+  const out = runSignups(`
+    const warns = [];
+    console.warn = (line) => warns.push(String(line));
+    let calls = 0;
+    globalThis.fetch = async () => { calls += 1; return reply(200); };
+    const input = (id) => ({ accountId: 'acct-1', paymentId: id, amount: 500, currency: 'usd', livemode: true });
+    const a = await paid(input('pi_1'));
+    const b = await paid(input('pi_2'));
+    const c = await refunded({ accountId: 'acct-1', paymentId: 'pi_1', refundId: 're_1', amount: 10 });
+    out({ a, b, c, calls, warns: warns.filter((w) => w.includes('payments are not recorded')).length });
+  `, { AIM_SALT: '' });
+  assert.deepEqual(out, { calls: 0, warns: 1 });
+});
+

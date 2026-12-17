@@ -13,7 +13,8 @@ export const recordToolListRead = flow.recordToolListRead;
 export const recoverSignupAttribution = flow.recoverSignupAttribution;
 export const settleSignupAttribution = flow.settleSignupAttribution;
 
-export const signupPaymentAttribution: Pick<SignupAttributionSink, 'paid' | 'refunded'> = {
+export const signupPaymentAttribution: Pick<SignupAttributionSink, 'paid' | 'refunded'> & { ready: () => Promise<boolean> } = {
+  ready: () => sink.ready(),
   paid: (input) => sink.paid?.(input) ?? Promise.resolve(),
   refunded: (input) => sink.refunded?.(input) ?? Promise.resolve(),
 };
