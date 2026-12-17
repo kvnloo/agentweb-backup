@@ -37,7 +37,7 @@ describe('gmailService.findDeliveryFailures', () => {
 describe('gmailService.getSentRecipients', () => {
   it('finds the sent message by its Message-ID and returns its subject and every recipient, lowercased and de-duplicated', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }, { name: 'From', value: 'Me <me@gmail.com>' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'Message-ID', value: '<out-1@mail.gmail.com>' }, { name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }, { name: 'From', value: 'Me <me@gmail.com>' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<out-1@mail.gmail.com>');
     expect(mockList.mock.calls[0][0].q).toBe('rfc822msgid:out-1@mail.gmail.com in:sent');
     expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>' });
@@ -54,17 +54,40 @@ describe('gmailService.getSentRecipients', () => {
   });
 });
 
+describe('gmailService.getSentRecipients: the search result is only a candidate', () => {
+  const sent = (headers: Array<{ name: string; value: string }>) => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'victim@lead.com' }, { name: 'Subject', value: 'Hi' }, { name: 'From', value: 'me@gmail.com' }, ...headers] } } });
+  };
+  it('asks Gmail for the Message-ID header and accepts the hit only when it is exactly the cited id', async () => {
+    sent([{ name: 'Message-Id', value: '<zz|victim@lead.com>' }]);
+    const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<zz|victim@lead.com>');
+    expect(mockGet.mock.calls[0][0].metadataHeaders).toContain('Message-ID');
+    expect(r?.recipients).toEqual(['victim@lead.com']);
+  });
+  it.each([
+    ['a different Message-ID (the search was read as OR, or as a pattern)', [{ name: 'Message-ID', value: '<real@mail.gmail.com>' }]],
+    ['no Message-ID header', []],
+    ['two Message-ID headers', [{ name: 'Message-ID', value: '<zz|victim@lead.com>' }, { name: 'Message-ID', value: '<other@x>' }]],
+    ['the id with another case', [{ name: 'Message-ID', value: '<ZZ|VICTIM@lead.com>' }]],
+    ['the id with something appended', [{ name: 'Message-ID', value: '<zz|victim@lead.com.evil>' }]],
+  ])('finds nothing when the hit carries %s', async (_why, headers) => {
+    sent(headers as Array<{ name: string; value: string }>);
+    expect(await gmailService.getSentRecipients('u1', 'me@gmail.com', '<zz|victim@lead.com>')).toBeNull();
+  });
+});
+
 describe('gmailService.getSentRecipients and findDeliveryFailures details', () => {
   it('keeps an apostrophe in a local part (o\'brien@x.com is one address, not "brien@x.com")', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: "\"Pat O'Brien\" <o'brien@x.com>, lee@y.com" }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'Message-ID', value: '<a@b>' }, { name: 'To', value: "\"Pat O'Brien\" <o'brien@x.com>, lee@y.com" }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
     expect(r?.recipients).toEqual(["o'brien@x.com", 'lee@y.com']);
   });
 
   it('an entry that is not plainly written (a comment, an address-shaped word inside a display name) is not a recipient', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Eve (was victim@x.com ) <eve@e.com>, Pat <pat@contractor.com>' }, { name: 'Cc', value: 'victim@y.com <eve2@e.com>, Lee <lee@x.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'Message-ID', value: '<a@b>' }, { name: 'To', value: 'Eve (was victim@x.com ) <eve@e.com>, Pat <pat@contractor.com>' }, { name: 'Cc', value: 'victim@y.com <eve2@e.com>, Lee <lee@x.com>' }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
     // A header with a comment is not read at all; an address-shaped word in a display name is not an address (the entry is not plainly written).
     expect(r?.recipients).toEqual(['lee@x.com']);
@@ -85,7 +108,7 @@ describe('gmailService.getSentRecipients and findDeliveryFailures details', () =
 
   it('a quoted local part is not read as the address inside it, and a quoted display name that contains an address is not a recipient', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: '"x<victim@live.example>"@evil.example, "x, victim@live.example, y"@evil.example' }, { name: 'Cc', value: '"boss@corp.com" <pat@contractor.com>, "Lee, Kim" <kim@y.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'Message-ID', value: '<a@b>' }, { name: 'To', value: '"x<victim@live.example>"@evil.example, "x, victim@live.example, y"@evil.example' }, { name: 'Cc', value: '"boss@corp.com" <pat@contractor.com>, "Lee, Kim" <kim@y.com>' }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
     expect(r?.recipients).toEqual(['pat@contractor.com', 'kim@y.com']); // nothing from the header with quoted local parts; display names are fine
   });
