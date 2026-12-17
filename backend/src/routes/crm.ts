@@ -6162,7 +6162,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     // consistent scan, TOCTOU-prone on its own); claimForRegistration() below is the actual
     // cross-user correctness guarantee (ENG-265: this legacy singular route previously bypassed
     // that protocol entirely, letting it race the plural route's own protection).
-    const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
+    const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
     if (otherUserWithDomain) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
@@ -6456,7 +6456,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     // Check if another user already has this domain (legacy scalar or emailDomains[]).
     // This is a fast-fail UX check only (eventually-consistent scan, TOCTOU-prone on its
     // own) — claimForRegistration() below is the actual cross-user correctness guarantee.
-    const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
+    const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
     if (otherUserWithDomain) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });

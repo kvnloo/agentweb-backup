@@ -1588,18 +1588,16 @@ export class UserDB {
           TableName: this.tableName,
           // ENG-265: also matches a domain registered as one of several entries in emailDomains[]
           // via the denormalized emailDomainList — see the field comment on User.emailDomainList.
-          // ENG-3401: matched in code, without regard to case (a domain stored as "Corp.com" is the same domain); the scan reads every row either way.
-          FilterExpression: '(attribute_exists(emailDomain) OR attribute_exists(emailDomainList) OR attribute_exists(emailDomains)) AND NOT begins_with(userId, :tombstone)',
+          FilterExpression: '(emailDomain = :emailDomain OR contains(emailDomainList, :emailDomain)) AND NOT begins_with(userId, :tombstone)',
           ExpressionAttributeValues: {
+            ':emailDomain': normalizedDomain,
             ':tombstone': 'deleted_',
           },
           ExclusiveStartKey: lastEvaluatedKey,
         };
 
         const result = await this.docClient.scan(params).promise();
-        const same = (d: unknown) => typeof d === 'string' && d.trim().toLowerCase() === normalizedDomain;
-        results.push(...((result.Items || []) as User[]).filter((u: any) =>
-          same(u.emailDomain) || (Array.isArray(u.emailDomainList) && u.emailDomainList.some(same)) || (Array.isArray(u.emailDomains) && u.emailDomains.some((e: any) => same(e?.domain)))));
+        results.push(...((result.Items || []) as User[]));
         lastEvaluatedKey = result.LastEvaluatedKey;
       } while (lastEvaluatedKey);
 
@@ -1609,6 +1607,29 @@ export class UserDB {
       throw error;
     }
   }
+  /**
+   * ENG-3401: the accounts that have this domain on their record, whatever the case it was stored in ("Corp.com" is corp.com). For deciding who may register
+   * a domain; getUsersByEmailDomain matches the lowercased value only. Reads every account that has any domain.
+   */
+  async getUsersByEmailDomainAnyCase(emailDomain: string): Promise<User[]> {
+    const normalizedDomain = emailDomain.trim().toLowerCase();
+    const same = (d: unknown) => typeof d === 'string' && d.trim().toLowerCase() === normalizedDomain;
+    const results: User[] = [];
+    let lastEvaluatedKey: AWS.DynamoDB.DocumentClient.Key | undefined;
+    do {
+      const result = await this.docClient.scan({
+        TableName: this.tableName,
+        FilterExpression: '(attribute_exists(emailDomain) OR attribute_exists(emailDomainList) OR attribute_exists(emailDomains)) AND NOT begins_with(userId, :tombstone)',
+        ExpressionAttributeValues: { ':tombstone': 'deleted_' },
+        ExclusiveStartKey: lastEvaluatedKey,
+      }).promise();
+      results.push(...((result.Items || []) as User[]).filter((u: any) =>
+        same(u.emailDomain) || (Array.isArray(u.emailDomainList) && u.emailDomainList.some(same)) || (Array.isArray(u.emailDomains) && u.emailDomains.some((e: any) => same(e?.domain)))));
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+    return results;
+  }
+
 
   // Throwaway / disposable email provider domains. Bot signups use these
   // because they don't require real inbox access. List sourced from the
