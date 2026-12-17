@@ -1,6 +1,7 @@
 import { createAim, senderFor } from './aim/index.mjs';
 import { logDir } from './aim/log.mjs';
 import { trailFrom } from './aim/trail.mjs';
+import { enabled, withSecret } from './aim/safe.mjs';
 import { readFileSync } from 'node:fs';
 
 // What the C-suite kit needs from us for a Zoma sign-up, in one place. The caller (services/signupAttribution.ts, through the sink in services/signupAttributionCsuite.ts) keeps the record in its
@@ -16,7 +17,7 @@ function init() {
     const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
     const keyed = !!process.env.AIM_SECRET;
     const aim = createAim({ config });
-    state = { aim, sender: senderFor(logDir(config)), keyed, viaSignup: new Set() };
+    state = { aim, sender: senderFor(logDir(config)), keyed, viaSignup: new Map(), webReceipts: new Map() };
   }
   return state;
 }
@@ -113,31 +114,43 @@ const logTrouble = (aim) => {
  * kit's signup()); any other is 'web' (the kit's seen()). The kit gives a signup() row a fresh id each time, so an account is handed to
  * it once per kit instance (viaSignup); a record offered again after a failed send is only sent again, never written again.
  */
-export function deliverSignups(items) {
+export function deliverSignups(items, keepSignup) {
   const run = (async () => {
     const { aim, sender } = init();
     if (!sender) return []; // no connection key: the kit runs no sender
     const before = logTrouble(aim);
     const recorded = [];
+    const receipts = [];
     for (const it of items) {
       const carried = it.code ? aim.codeFrom({ aim_code: it.code }) : null;
       let r;
       if (it.path === 'mcp') {
         const created = Date.parse(it.createdAt);
         r = state.viaSignup.has(it.accountId)
-          ? { ok: true }
+          ? state.viaSignup.get(it.accountId)
           : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}) });
-        if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.add(it.accountId); }
+        if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.set(it.accountId, r); }
         // The kit does not take the mcp path (aim.config.json does not list it): the sign-up is still counted, as a web one, never lost.
         else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
       } else {
-        r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+        r = state.webReceipts.get(it.accountId) ?? aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+        if (r?.ok && !r.repeat) {
+          if (state.webReceipts.size >= 5000) state.webReceipts.clear();
+          state.webReceipts.set(it.accountId, r);
+        }
       }
-      if (r && r.ok === true) recorded.push(it.accountId); // ok also for a repeat: the row is already in the log
+      if (r?.ok === true) {
+        recorded.push(it.accountId);
+        if (!r.repeat) receipts.push([it, r.code_id]);
+      }
     }
     if (!recorded.length) return [];
     await aim.flush();
     if (logTrouble(aim) !== before) { state = undefined; return []; } // a write failed: start the kit afresh, so it forgets these accounts
+    // The receipt is bookkeeping for later key reports: it is written beside the send and can never stop or delay it (a failed write used to cancel the whole batch's send).
+    // It is tracked, so shutdown waits for it, but the answer to the caller does not; allSettled never rejects.
+    const kept = keepSignup ? Promise.allSettled(receipts.map(async ([it, codeId]) => keepSignup(it, codeId))) : Promise.resolve([]);
+    inflight.add(kept); void kept.finally(() => inflight.delete(kept)); // tracked from the start (shutdown waits for it) but never awaited here: the caller's answer does not wait for a receipt
     let last;
     let refusedNow = false;
     let clockAhead = false;
@@ -171,6 +184,28 @@ export function deliverSignups(items) {
   inflight.add(run);
   run.finally(() => inflight.delete(run));
   return run;
+}
+
+/** True when a live-key report could be recorded at all: the kit is on, a connection key is set, and the salt and the key secret are usable. Checked before any database read. */
+export function liveKeyReady() {
+  try {
+    const { sender } = init();
+    const e = withSecret({ AIM_ENABLED: process.env.AIM_ENABLED, AIM_SECRET: process.env.AIM_SECRET, AIM_SALT: process.env.AIM_SALT, AIM_KEYS_SECRET: process.env.AIM_KEYS_SECRET });
+    const usable = (v) => typeof v === 'string' && v.length >= 32;
+    return !!sender && enabled(e) && usable(e.AIM_SALT) && usable(e.AIM_KEYS_SECRET);
+  } catch (e) { failOpen(e); return false; }
+}
+
+/** Only the adapter supplies these fields, from persisted account and key records. */
+export function recordLiveKey(input) {
+  const { aim, sender } = init();
+  const before = logTrouble(aim);
+  const result = aim.liveKey(input);
+  if (!result?.ok) throw new Error('Key attribution was not recorded');
+  return aim.flush().then(() => {
+    if (logTrouble(aim) !== before) { state = undefined; throw new Error('Key attribution log write failed'); }
+    void sendQueuedNow(sender); // sent now, not on the kit's hourly timer (which dies with the instance on a deploy, with the key's slot already spent)
+  });
 }
 
 let lastToolListRead = 0;
