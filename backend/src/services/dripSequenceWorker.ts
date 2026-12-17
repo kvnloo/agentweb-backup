@@ -34,6 +34,9 @@ import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { findLinkedInReply } from './dripLinkedInReply';
+import { LIMIT_USED_UP, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInStepWaitError, NOT_CONNECTED, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
+import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
@@ -241,6 +244,12 @@ async function runDuePass(): Promise<DripPassStats> {
         console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
         continue;
       }
+      if (err instanceof LinkedInStepWaitError) {
+        const retryAt = new Date(Date.now() + err.retryMs).toISOString();
+        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(linkedInWaitStart(enrollment)).toISOString()).catch(() => {});
+        console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
+        continue;
+      }
       stats.errors++;
       console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, withoutAddresses(err));
       // Not-connected: snooze 6 hours so we stop hammering every 5 minutes.
@@ -440,9 +449,9 @@ async function processEnrollment(
     stats.exited++;
     return;
   }
-  const delivered = channel === 'linkedin'
-    ? await sendLinkedInStep(enrollment, step, lead, msgVars)
-    : emailSend !== null;
+  const linkedIn = channel === 'linkedin' ? await runLinkedInStep(enrollment, sequence, step, lead, msgVars) : null;
+  const delivered = linkedIn ? linkedIn.delivered : emailSend !== null;
+  if (linkedIn?.note) await recordStepNote(enrollment, step, linkedIn.note);
 
   // Advance or complete either way — a skipped step is done with, not pending.
   const nextStepIndex = enrollment.currentStep + 1;
@@ -761,6 +770,108 @@ function resolveStepSender(
   return config.senders.find((s) => s.id === config.defaultSenderId) ?? legacyDefaultSender(user);
 }
 
+/** When the wait of the due LinkedIn step began. Anew when nobody looked at the step for a day (the sequence was paused): that time is not a wait. */
+function linkedInWaitStart(enrollment: SequenceEnrollment): number {
+  const since = Date.parse(enrollment.linkedInWaitSince ?? '');
+  const unattended = Date.now() - Date.parse(enrollment.nextSendAt) > 24 * 60 * 60 * 1000;
+  return Number.isFinite(since) && since <= Date.now() && !unattended ? since : Date.now();
+}
+
+/**
+ * ENG-3261: a LinkedIn step, and for how long it may hold up the steps after it. A connection request waits at most LINKEDIN_STEP_MAX_WAIT_MS, whatever is in
+ * its way, and is then passed over; every attempt, the last one too, first tries to send. In a sequence with a connection-request step the same bound holds
+ * for a message the lead cannot get yet (not connected, or no account to send from). A sequence with messages only keeps waiting, as before.
+ */
+async function runLinkedInStep(
+  enrollment: SequenceEnrollment,
+  sequence: DripSequence,
+  step: SequenceStep,
+  lead: any,
+  msgVars: Record<string, any>,
+): Promise<LinkedInStepOutcome> {
+  const invite = isInviteStep(step);
+  if (!invite && step.linkedInAction && step.linkedInAction !== 'message') {
+    console.error(`[dripWorker] LinkedIn step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: unknown action`);
+    return { delivered: false, note: 'LinkedIn step not sent: its action is not known.' };
+  }
+  try {
+    if (!invite) {
+      const delivered = await sendLinkedInStep(enrollment, step, lead, msgVars);
+      return { delivered, ...(!delivered && hasInviteStep(sequence.steps) ? { note: 'LinkedIn message not sent: this contact has no personal LinkedIn profile saved.' } : {}) };
+    }
+    return await sendLinkedInInviteStep({
+      enrollment, step, lead, msgVars,
+      resolveAccount: () => resolveStepLinkedInAccount(enrollment, step),
+      pace: (accountId) => paceDripLinkedInWrite(enrollment.userId, accountId, 'send-invite'),
+      stillWanted: () => stillWanted(enrollment, step),
+    });
+  } catch (err: any) {
+    const notAccepted = !!err?.message?.includes('not a 1st-degree connection');
+    const noAccount = err instanceof NoOwnLinkedInAccountError || err instanceof PinnedLinkedInAccountNotConnectedError;
+    const bounded = invite || (hasInviteStep(sequence.steps) && enrollment.currentStep + 1 < sequence.steps.length && (notAccepted || noAccount));
+    if (!bounded) throw err;
+    const why = err instanceof LinkedInStepWaitError ? err.why
+      : notAccepted ? 'this person is not connected to you yet'
+        : noAccount ? NOT_CONNECTED
+          : err instanceof LinkedInWriteDeferredError ? LIMIT_USED_UP
+            : 'it could not be checked or sent because of a technical problem';
+    const left = linkedInWaitStart(enrollment) + LINKEDIN_STEP_MAX_WAIT_MS - Date.now();
+    if (left <= 0) {
+      console.warn(`[dripWorker] LinkedIn step ${step.stepNumber} passed over for enrollment ${enrollment.enrollmentId} after waiting since ${enrollment.linkedInWaitSince}: ${err?.message}`);
+      return { delivered: false, note: `${invite ? 'Connection request' : 'LinkedIn message'} not sent after 3 days of trying: ${why}.` };
+    }
+    const retryMs = err instanceof LinkedInStepWaitError ? err.retryMs : notAccepted ? 6 * 60 * 60 * 1000 : LINKEDIN_PACER_DEFER_MS;
+    throw new LinkedInStepWaitError(why, Math.min(retryMs, left), err);
+  }
+}
+
+/** Nothing changed since this pass began: the enrollment and the sequence still run, the step is the same, and the lead has not opted out, gone, replied or been invited by hand. */
+async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): Promise<boolean> {
+  const [current, sequence, lead] = await Promise.all([
+    dripSequenceDb.getEnrollment(enrollment.enrollmentId),
+    dripSequenceDb.getSequence(enrollment.sequenceId),
+    crmDb.getLeadById(enrollment.listId, enrollment.leadId, { consistentRead: true }) as Promise<any>,
+  ]);
+  if (current?.status !== 'active' || sequence?.status !== 'active' || !lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
+  if (JSON.stringify(sequence.steps[enrollment.currentStep]) !== JSON.stringify(step)) return false;
+  return !(await checkExitConditions(enrollment, sequence));
+}
+
+/** Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step. */
+async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string): Promise<void> {
+  const stepNumber = enrollment.currentStep + 1;
+  if (enrollment.stepNotes?.some((n) => n.stepNumber === stepNumber)) return; // told already, by a pass that died before it could go on
+  const at = new Date().toISOString();
+  try {
+    await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, [...(enrollment.stepNotes ?? []), { stepNumber, stepName: step.name, note, at }]);
+    await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
+      eventType: 'linkedin.sequence.note',
+      eventData: { message: `${note} (Sequence step ${stepNumber})`, sequenceId: enrollment.sequenceId }, // no sequence name: db.ts scans this text for words like "reply" and marks the contact engaged
+      createdAt: at,
+    });
+  } catch (err: any) {
+    console.warn(`[dripWorker] Step note of enrollment ${enrollment.enrollmentId} not recorded: ${err?.message}`);
+  }
+}
+
+/** The account a LinkedIn step sends from: the pinned one, or one of the owner's own. Never one from the site-wide shared pool: nothing goes out under a stranger's name. */
+async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: SequenceStep): Promise<string> {
+  if (step.linkedInAccountId) {
+    // ENG-2205: a pinned account must be the sequence owner's own or org-shared one. Checked here
+    // as well as on sequence write because sequences saved before that check may name any account.
+    // A config problem, so it throws (retried once the user fixes the step) rather than skipping.
+    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
+    if (!(await resolveLinkedInAccountForWrite(enrollment.userId, step.linkedInAccountId))) {
+      console.error(`[dripWorker] LinkedIn step ${step.stepNumber} for enrollment ${enrollment.enrollmentId}: pinned account is not connected to user ${enrollment.userId}`);
+      throw new PinnedLinkedInAccountNotConnectedError(step.stepNumber, enrollment.userId);
+    }
+    return step.linkedInAccountId;
+  }
+  const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
+  if (!accountId) throw new NoOwnLinkedInAccountError(enrollment.userId);
+  return accountId;
+}
+
 async function sendLinkedInStep(
   enrollment: SequenceEnrollment,
   step: any,
@@ -795,21 +906,7 @@ async function sendLinkedInStep(
     return false;
   }
 
-  // Resolve which LinkedIn account to send from
-  if (step.linkedInAccountId) {
-    // ENG-2205: a pinned account must be the sequence owner's own or org-shared one. Checked here
-    // as well as on sequence write because sequences saved before that check may name any account.
-    // A config problem, so it throws (retried once the user fixes the step) rather than skipping.
-    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
-    if (!(await resolveLinkedInAccountForWrite(enrollment.userId, step.linkedInAccountId))) {
-      console.error(`[dripWorker] LinkedIn step ${step.stepNumber} for enrollment ${enrollment.enrollmentId}: pinned account is not connected to user ${enrollment.userId}`);
-      throw new PinnedLinkedInAccountNotConnectedError(step.stepNumber, enrollment.userId);
-    }
-  }
-  // ownOnly: a message must never go out under a stranger's name, so never from the site-wide shared pool.
-  const accountId = step.linkedInAccountId
-    || await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
-  if (!accountId) throw new NoOwnLinkedInAccountError(enrollment.userId);
+  const accountId = await resolveStepLinkedInAccount(enrollment, step);
 
   assertStepRenderable({ ...step, channel: 'linkedin' }); // ENG-3401: before the daily slot is reserved and anything is sent
   const messageText = substituteVariables(step.messageText ?? '', msgVars);
@@ -828,6 +925,11 @@ async function sendLinkedInStep(
     throw err;
   }
   console.log(`[dripWorker] Sent LinkedIn step ${step.stepNumber} to ${linkedInUrl} (account: ${accountId})`);
+
+  // ENG-3261: a reply is looked up on the account that wrote. Never fails the step: the message is out.
+  try {
+    await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await linkedInOutreachService.getAccountMemberId(accountId) });
+  } catch { /* non-critical */ }
 
   // Cache the provider_id so reply-exit checks don't need to re-resolve the URL
   if (!enrollment.linkedInProviderId) {
@@ -1049,31 +1151,10 @@ async function checkExitConditions(
     // field holds the canonical profile URL — it IS the dedup identity.
     const linkedInUrl = canonicalLinkedInProfile(lead?.linkedin)
       ?? canonicalLinkedInProfile(enrollment.leadEmail);
-    if (linkedInUrl) {
-      try {
-        const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
-        if (accountId) {
-          let providerId = enrollment.linkedInProviderId;
-          if (!providerId) {
-            providerId = await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => null) ?? undefined;
-            // Saved the first time it is resolved: a HELD email step never reaches the LinkedIn send that used to cache it, and each look would fetch the profile again.
-            if (providerId) void Promise.resolve().then(() => dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId as string)).catch(() => {});
-          }
-          if (providerId) {
-            const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
-            const enrolledAt = new Date(enrollment.enrolledAt).getTime();
-            const hasReply = messages.some(
-              (m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt,
-            );
-            if (hasReply) {
-              console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl}`);
-              return 'engagement';
-            }
-          }
-        }
-      } catch (err) {
-        console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
-        // Don't exit on error — fail open (continue sending)
+    if (linkedInUrl || enrollment.linkedInAccountId) { // an address removed from the lead since does not end the watch
+      if (await findLinkedInReply(enrollment, sequence, linkedInUrl)) {
+        console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl ?? enrollment.linkedInProviderId}`);
+        return 'engagement';
       }
     }
   }
