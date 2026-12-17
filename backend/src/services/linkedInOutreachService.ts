@@ -1641,7 +1641,10 @@ export class LinkedInOutreachService {
   async getMessagesWithContact(
     attendeeId: string,
     account_id: string,
-    /** `oneToOne` (ENG-3261): look at several conversations with this person and read the first that has only them in it; a group is never read. */
+    /**
+   * `oneToOne` (ENG-3261): look at up to 10 conversations with this person and read every one that has only them in it, merged newest first, each message
+   * once; with none marked so, the first whose type is not given. A group is never read.
+   */
     opts?: { after?: string; oneToOne?: boolean }
   ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
     const client = await this.getClient();
@@ -1677,7 +1680,24 @@ export class LinkedInOutreachService {
     }
 
     const items: any[] = chatsResult.items;
-    const chat = opts?.oneToOne ? items.find((c) => c?.type === 0) ?? items.find((c) => c?.type == null) : items[0];
+    if (opts?.oneToOne) {
+      // Every conversation with only this person (LinkedIn can keep more than one), merged: newest first, each message once.
+      const oneToOne = items.filter((c) => c?.type === 0 && c.id);
+      if (oneToOne.length > 0) {
+        const seen = new Set<string>();
+        const merged: any[] = [];
+        for (const c of oneToOne) {
+          for (const m of await this.getMessagesInChat(c.id, 0, opts)) {
+            const key = m.id ?? m.provider_id;
+            if (key && seen.has(key)) continue;
+            if (key) seen.add(key);
+            merged.push(m);
+          }
+        }
+        return merged.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+      }
+    }
+    const chat = opts?.oneToOne ? items.find((c) => c?.type == null) : items[0];
     if (!chat) {
       this.log('getMessagesWithContact: only group conversations with this attendee', { attendeeId, account_id });
       return [];
