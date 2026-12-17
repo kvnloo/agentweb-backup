@@ -19,7 +19,8 @@ jest.mock('aws-sdk', () => {
         failing('put', p.Item.configId);
         const before = mockRows.get(key(p.Item));
         const values = Object.entries(p.ExpressionAttributeValues ?? {}).filter(([k]) => k !== ':staleBefore').map(([, v]) => v);
-        if (p.ConditionExpression && before && !values.includes(before.ownerUserId)) throw conditional();
+        if (p.ConditionExpression === 'writeId = :writeId') { if (before?.writeId !== p.ExpressionAttributeValues[':writeId']) throw conditional(); }
+        else if (p.ConditionExpression && before && !values.includes(before.ownerUserId)) throw conditional();
         mockRows.set(key(p.Item), p.Item);
         return {};
       });
@@ -36,7 +37,10 @@ jest.mock('aws-sdk', () => {
       return run(() => {
         if (p.Key.email) { if (mockFail.has('delete:user')) throw new Error('throttled'); for (const [id, u] of Object.entries(mockUsers)) if (u.email === p.Key.email) delete mockUsers[id]; return {}; }
         failing('delete', p.Key.configId);
-        const r = mockRows.get(key(p.Key)); if (!r || r.ownerUserId !== p.ExpressionAttributeValues[':ownerUserId']) throw conditional(); mockRows.delete(key(p.Key)); return {};
+        const r = mockRows.get(key(p.Key));
+        const writeId = p.ExpressionAttributeValues[':writeId'];
+        if (!r || (writeId ? r.writeId !== writeId : r.ownerUserId !== p.ExpressionAttributeValues[':ownerUserId'])) throw conditional();
+        mockRows.delete(key(p.Key)); return {};
       });
     }
     query() { return run(() => ({ Items: [] })); }
@@ -220,6 +224,57 @@ describe.each([
     expect((await register('mine.com')).status).toBe(200);
     expect(await sends('user-a', 'mine.com')).toBe(true);
     expect(claimRow('mine.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true });
+  });
+
+  describe('a registration that fails puts back whose the domain was', () => {
+    const holderRow = (domain: string) => mockRows.get(`__system__:emailDomainClaims|emailDomainHolder:${domain}`);
+    const setHolder = (domain: string, row: Record<string, unknown>) => mockRows.set(`__system__:emailDomainClaims|emailDomainHolder:${domain}`, { userId: '__system__:emailDomainClaims', configId: `emailDomainHolder:${domain}`, recordedAt: '2026-12-01T00:00:00.000Z', writeId: 'w-old', ...row });
+    beforeEach(() => { inOrg('org-1', 'user-c'); as('user-b'); });
+
+    it.each<[string, Record<string, unknown> | null]>([
+      ['an organization', { holderUserId: 'user-gone', orgId: 'org-1' }],
+      ['an account', { holderUserId: 'user-c' }],
+      ['nobody', null],
+    ])('Resend refuses to create it: the record of %s comes back exactly, and the claim is freed', async (_name, previous) => {
+      if (previous) setHolder('kept.com', previous);
+      const before = previous && { ...holderRow('kept.com') };
+      mockResend.failCreate = true;
+      expect((await register('kept.com')).status).toBe(500);
+      expect(holderRow('kept.com')).toEqual(before ?? undefined);
+      expect(claimRow('kept.com')).toBeUndefined();
+      if (previous?.orgId) expect(await sends('user-c', 'kept.com')).toBe(true);
+    });
+
+    it.each(['put:Claim', 'update:user'])('a later step that fails (%s) puts it back too', async (at) => {
+      setHolder('kept.com', { holderUserId: 'user-gone', orgId: 'org-1' });
+      const before = { ...holderRow('kept.com') };
+      mockFail.add(at);
+      expect((await register('kept.com')).status).toBe(500);
+      expect(holderRow('kept.com')).toEqual(before);
+    });
+
+    it('a record written by somebody else in the meantime is left as it is', async () => {
+      setHolder('kept.com', { holderUserId: 'user-gone', orgId: 'org-1' });
+      (resendService.createDomain as jest.Mock).mockImplementationOnce(async () => { setHolder('kept.com', { holderUserId: 'user-c', writeId: 'w-newer' }); return null; });
+      expect((await register('kept.com')).status).toBe(500);
+      expect(holderRow('kept.com')).toMatchObject({ holderUserId: 'user-c', writeId: 'w-newer' });
+    });
+
+    it('when it cannot be put back, the answer is still the failure and the claim is still freed', async () => {
+      setHolder('kept.com', { holderUserId: 'user-gone', orgId: 'org-1' });
+      (resendService.createDomain as jest.Mock).mockImplementationOnce(async () => { mockFail.add('put:Holder'); return null; });
+      expect((await register('kept.com')).status).toBe(500);
+      expect(claimRow('kept.com')).toBeUndefined();
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('CRITICAL: could not put back the holder record'), expect.anything());
+    });
+
+    it('a domain the organization keeps that is gone from Resend goes to whoever registers it; the organization stops sending from it', async () => {
+      setHolder('kept.com', { holderUserId: 'user-gone', orgId: 'org-1' });
+      expect((await register('kept.com')).status).toBe(200);
+      expect(await emailDomainHolder('kept.com')).toEqual({ holderUserId: 'user-b' });
+      expect(await sends('user-c', 'kept.com')).toBe(false);
+      expect(await sends('user-b', 'kept.com')).toBe(true);
+    });
   });
 
   it('a domain is registered even when its claim cannot be confirmed', async () => {
