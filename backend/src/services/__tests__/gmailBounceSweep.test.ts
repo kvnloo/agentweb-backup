@@ -7,7 +7,7 @@ const LEAD = 'pat@contractor.com';
 const OUR_SUBJECT = "Your website doesn't exist on ChatGPT";
 
 const notice = (over: Record<string, unknown> = {}, status = '5.1.1', diag = '550-5.1.1 The email account that you tried to reach does not exist.') => ({
-  id: 'n1', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: `Delivery Status Notification (Failure)`, labelIds: ['INBOX'],
+  id: 'n1', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: `Delivery Status Notification (Failure)`, labelIds: ['INBOX'], toHeaders: ['me@gmail.com'],
   authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601; spf=pass',
   headers: { 'in-reply-to': '<out-1@mail.gmail.com>', references: '<out-1@mail.gmail.com>' },
   bodyText: `Your message wasn't delivered to ${LEAD}.\n\nOriginal Message Details\nSubject: ${OUR_SUBJECT}\n`,
@@ -15,7 +15,7 @@ const notice = (over: Record<string, unknown> = {}, status = '5.1.1', diag = '55
   receivedAt: '2026-12-17T01:00:00Z', ...over,
 }) as any;
 
-const provider = (notices: any[], sent: Record<string, { recipients: string[]; subject: string } | null> = { 'out-1@mail.gmail.com': { recipients: [LEAD], subject: OUR_SUBJECT } }) => ({
+const provider = (notices: any[], sent: Record<string, { recipients: string[]; subject: string; from: string } | null> = { 'out-1@mail.gmail.com': { recipients: [LEAD], subject: OUR_SUBJECT, from: 'Me <me@gmail.com>' } }) => ({
   findDeliveryFailures: jest.fn().mockResolvedValue(notices),
   getSentRecipients: jest.fn().mockImplementation(async (_u: string, _a: string, id: string) => sent[id] ?? null),
 });
@@ -68,7 +68,7 @@ describe('sweepGmailBounces', () => {
   });
 
   it('a failed address that is not a recipient of that sent email marks nobody', async () => {
-    const p = provider([notice()], { 'out-1@mail.gmail.com': { recipients: ['someone.else@x.com'], subject: OUR_SUBJECT } });
+    const p = provider([notice()], { 'out-1@mail.gmail.com': { recipients: ['someone.else@x.com'], subject: OUR_SUBJECT, from: 'me@gmail.com' } });
     expect(await run(p)).toMatchObject({ ours: 0, flagged: 0 });
     expect(suppress).not.toHaveBeenCalled();
   });
@@ -114,3 +114,30 @@ describe('sweepGmailBounces', () => {
     expect(await sweepGmailBounces('u1', 'me@gmail.com', {} as any, { after: new Date() })).toEqual({ scanned: 0, ours: 0, flagged: 0, ignored: 0, failed: 0 });
   });
 });
+
+describe('sweepGmailBounces: notices that are real or look real but are not about this mailbox\'s mail', () => {
+  it('a genuine Google notice that was addressed to someone else and sent on to this mailbox (a replay) marks nobody', async () => {
+    const r = await run(provider([notice({ toHeaders: ['eve@other.example'] })]));
+    expect(r).toMatchObject({ flagged: 0, ignored: 1 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice with two To headers marks nobody', async () => {
+    const r = await run(provider([notice({ toHeaders: ['me@gmail.com', 'me@gmail.com'] })]));
+    expect(r).toMatchObject({ flagged: 0 });
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a lead named only in X-Failed-Recipients, while the delivery report is about another address, marks nobody', async () => {
+    const other = notice({ headers: { 'in-reply-to': '<out-1@mail.gmail.com>', references: '<out-1@mail.gmail.com>', 'x-failed-recipients': LEAD }, deliveryStatusText: 'Final-Recipient: rfc822; nobody@evil.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown' });
+    const r = await run(provider([other]));
+    expect(r.flagged).toBe(0);
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice sent to the From address of the email it is about passes (a send-as address)', async () => {
+    const p = provider([notice({ toHeaders: ['sales@ourco.com'] })], { 'out-1@mail.gmail.com': { recipients: [LEAD], subject: OUR_SUBJECT, from: 'Sales <sales@ourco.com>' } });
+    expect(await run(p)).toMatchObject({ flagged: 1 });
+  });
+});
+

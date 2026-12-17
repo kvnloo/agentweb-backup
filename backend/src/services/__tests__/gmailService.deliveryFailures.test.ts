@@ -37,10 +37,10 @@ describe('gmailService.findDeliveryFailures', () => {
 describe('gmailService.getSentRecipients', () => {
   it('finds the sent message by its Message-ID and returns its subject and every recipient, lowercased and de-duplicated', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }, { name: 'From', value: 'Me <me@gmail.com>' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<out-1@mail.gmail.com>');
     expect(mockList.mock.calls[0][0].q).toBe('rfc822msgid:out-1@mail.gmail.com in:sent');
-    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello' });
+    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>' });
   });
 
   it('returns null when the Sent folder has no such message', async () => {

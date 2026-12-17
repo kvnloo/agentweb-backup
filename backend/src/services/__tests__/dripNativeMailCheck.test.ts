@@ -480,7 +480,9 @@ describe('our own subject is never read as the reason (it would mark a live lead
   });
 
   it('a real missing recipient is still hard, and says it rests on the status code', () => {
-    expect(kind('550 5.1.1 RESOLVER.ADR.RecipNotFound; not found', SUBJECT.toLowerCase())).toEqual({ kind: 'hard', byCode: true });
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'Delivery has failed', deliveryStatusText: 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 RESOLVER.ADR.RecipNotFound; not found' }, 'pat@contractor.com', SUBJECT.toLowerCase());
+    expect(r).toEqual({ kind: 'hard', byCode: true });
+    expect(kind('550 5.1.1 RESOLVER.ADR.RecipNotFound; not found', SUBJECT.toLowerCase())).toEqual({ kind: 'hard', byCode: false }); // the same words with no report that names the lead: not proof
   });
 });
 
@@ -521,7 +523,7 @@ describe('what a hard bounce rests on (only a status code is written down as do-
 
   it('evaluateSentThread reports a bounce as proven only when it rests on a status code', () => {
     const sent = { id: 's', isCorrelatedSend: true, fromMailbox: true, from: 'me@ourco.com', subject: 'Hi', headers: { 'message-id': '<out@x>' }, bodyText: 'hello', receivedAt: '2026-12-01T10:00:00Z', labelIds: ['SENT'] } as any;
-    const dsn = (status: string, diag: string) => ({ id: 'b', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: 'Delivery Status Notification (Failure)', headers: {}, bodyText: '', receivedAt: '2026-12-01T10:05:00Z', labelIds: ['INBOX'], authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=x', deliveryStatusText: `Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` } as any);
+    const dsn = (status: string, diag: string) => ({ id: 'b', isCorrelatedSend: false, fromMailbox: false, from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', subject: 'Delivery Status Notification (Failure)', headers: {}, bodyText: '', receivedAt: '2026-12-01T10:05:00Z', labelIds: ['INBOX'], toHeaders: ['me@ourco.com'], authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=x', deliveryStatusText: `Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` } as any);
     expect(evaluateSentThread([sent, dsn('5.1.1', '550 5.1.1 user unknown')], 'pat@contractor.com')).toMatchObject({ bounce: 'hard', bounceProven: true });
     const textOnly = evaluateSentThread([sent, dsn('5.0.0', '550 user unknown')], 'pat@contractor.com');
     expect(textOnly.bounce).toBe('hard');
@@ -530,10 +532,11 @@ describe('what a hard bounce rests on (only a status code is written down as do-
 });
 
 describe('only Gmail\'s own notice can write a lead off', () => {
-  const ok = { from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', labelIds: ['INBOX'], authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=x; spf=pass' };
+  const ME = ['me@ourco.com'];
+  const ok = { from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', labelIds: ['INBOX'], toHeaders: ['Me <me@ourco.com>'], authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=x; spf=pass' };
 
   it('accepts a notice from Google\'s bounce address that passed DKIM for googlemail.com in Google\'s own first Authentication-Results header', () => {
-    expect(isAuthenticGmailNotice(ok)).toBe(true);
+    expect(isAuthenticGmailNotice(ok, ME)).toBe(true);
   });
 
   it.each([
@@ -550,10 +553,23 @@ describe('only Gmail\'s own notice can write a lead off', () => {
     ['the bounce address inside a comment, with the real sender after it', { ...ok, from: '(<mailer-daemon@googlemail.com>) postmaster@attacker.example' }],
     ['the bounce address in a trailing comment', { ...ok, from: 'postmaster@attacker.example (<mailer-daemon@googlemail.com>) (x)' }],
     ['two addresses', { ...ok, from: 'Mail <mailer-daemon@googlemail.com>, postmaster@attacker.example' }],
-  ])('refuses %s', (_name, m) => expect(isAuthenticGmailNotice(m as any)).toBe(false));
+      ['a genuine notice that was addressed to someone else and sent on to us unchanged (a replay: the DKIM signature stays valid)', { ...ok, toHeaders: ['eve@other.example'] }],
+    ['no To header', { ...ok, toHeaders: [] }],
+    ['two To headers', { ...ok, toHeaders: ['me@ourco.com', 'me@ourco.com'] }],
+    ['a To header with two addresses', { ...ok, toHeaders: ['me@ourco.com, eve@other.example'] }],
+    ['a To header with our address only in a display name', { ...ok, toHeaders: ['"me@ourco.com" <eve@other.example>'] }],
+  ])('refuses %s', (_name, m) => expect(isAuthenticGmailNotice(m as any, ME)).toBe(false));
+
+  it('refuses everything when nobody is known to have been the sender of the email the notice is about', () => {
+    expect(isAuthenticGmailNotice(ok, [])).toBe(false);
+  });
+
+  it('accepts a notice addressed to the From of the email it is about (a send-as address), in any case', () => {
+    expect(isAuthenticGmailNotice({ ...ok, toHeaders: ['Sales Team <SALES@ourco.com>'] }, ['Sales <sales@ourco.com>'])).toBe(true);
+  });
 
   it.each(['mailer-daemon@googlemail.com', 'MAILER-DAEMON@GOOGLEMAIL.COM', '"Mail Delivery Subsystem" <mailer-daemon@googlemail.com>', 'Mail Delivery Subsystem <Mailer-Daemon@googlemail.com>'])('accepts the From %j', (from) => {
-    expect(isAuthenticGmailNotice({ ...ok, from })).toBe(true);
+    expect(isAuthenticGmailNotice({ ...ok, from }, ME)).toBe(true);
   });
 
   it('a hard bounce from anyone else is still a hard bounce for the enrollment but is never proven', () => {
@@ -581,10 +597,37 @@ describe('details of the classifier that decide whether a lead is written off', 
   });
 
   it('a one-word subject never deletes words from the server\'s own text (an "Address" subject must not turn "Recipient address rejected: Access denied" soft)', () => {
-    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: '' }, 'pat@contractor.com', 'address');
+    const report = 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 550 5.4.1 Recipient address rejected: Access denied';
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: report }, 'pat@contractor.com', 'address');
     expect(r).toEqual({ kind: 'hard', byCode: true });
-    const r2 = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: '' }, 'pat@contractor.com', 'access');
+    const r2 = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: report }, 'pat@contractor.com', 'access');
     expect(r2).toEqual({ kind: 'hard', byCode: true });
+  });
+});
+
+describe('a notice only proves a lead dead through a delivery-status block that names that lead', () => {
+  const genuine5 = (to: string, report: string) => classifyNativeBounceWithBasis({ subject: 'Delivery Status Notification (Failure)', bodyText: '', deliveryStatusText: report }, to);
+
+  it('a block that names the lead and says 5.1.1 proves it', () => {
+    expect(genuine5('pat@contractor.com', 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown')).toEqual({ kind: 'hard', byCode: true });
+  });
+
+  it('another recipient\'s 5.1.1 does not prove this lead: its name is only in a header, not in a block of the report', () => {
+    // A genuine report about somebody else's dead address; the lead was added to X-Failed-Recipients (which failedRecipients reads) but no block names the lead.
+    const r = genuine5('pat@contractor.com', 'Final-Recipient: rfc822; nobody@evil.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown');
+    expect(r.kind).toBe('hard');
+    expect(r.byCode).toBe(false);
+  });
+
+  it('a status code that only follows an SMTP reply code in the body, with no delivery-status block, is not proof either', () => {
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'Remote server said: 550 5.1.1 user unknown', deliveryStatusText: '' }, 'pat@contractor.com');
+    expect(r.kind).toBe('hard');
+    expect(r.byCode).toBe(false);
+  });
+
+  it('a carriage return, line or paragraph separator inside report text does not start a new field', () => {
+    const forged = 'Action: failed\nStatus: 5.0.0\nDiagnostic-Code: smtp; 554 blocked\rFinal-Recipient: rfc822; pat@contractor.com\u2028Status: 5.1.1';
+    expect(genuine5('pat@contractor.com', forged).byCode).toBe(false);
   });
 });
 
