@@ -5,6 +5,7 @@
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
 // Mock all external dependencies
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),

@@ -72,6 +72,7 @@ describe('webhook auto-enroll is channel-aware', () => {
     await autoEnrollLeadInSequences('user-1', 'list-1', 'lead-2', { linkedin: 'https://www.linkedin.com/in/bob' } as any);
     expect(mockBulkEnroll.mock.calls[0][0][0]).not.toHaveProperty('autoEnrolled');
     expect(mockBulkEnroll.mock.calls[1][0][0]).not.toHaveProperty('autoEnrolled');
+    expect(mockBulkEnroll.mock.calls[0][0][0].inbound).toBe(true); // ENG-3401: but it is the person's own action, so an earlier reply of theirs does not stop it
   });
 
   it('keys the enrollment on the CANONICAL profile, so two spellings are one person', async () => {

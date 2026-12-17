@@ -70,6 +70,12 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     expect(classOf(r)).toBe('rate_limit');
   });
 
+  it('what it sends is marked as outreach (ENG-3401)', async () => {
+    mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: true });
+  });
+
   it('no senders -> no_sender classified not_found, nothing sent', async () => {
     const r = await sendEmailFromConfiguredSender('u1', valid, senders([]));
     expect(r).toMatchObject({ success: false, reason: 'no_sender' });
