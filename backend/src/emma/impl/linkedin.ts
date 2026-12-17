@@ -1310,10 +1310,11 @@ export async function linkedinOutreach(
   const lapsedList = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
   if (lapsedList) return lapsedList;
 
-  // ENG-3401: a send to a CRM lead (list_id + lead_id) is refused when the lead is do-not-contact or replied to our outreach. Without lead context there is no address to check.
+  // ENG-3401: a send to a CRM lead (list_id + lead_id, or found by profile_url) is refused when the lead is do-not-contact or replied to our outreach; while that
+  // setting stops anybody, a send by provider id alone is refused too (nobody to look up).
   if (action === 'send-invite' || action === 'send-message' || action === 'send-inmail') {
     const { linkedInLeadRefusal } = await import('../../services/outreachStop');
-    const refusal = await linkedInLeadRefusal(userId, args.list_id, args.lead_id);
+    const refusal = await linkedInLeadRefusal(userId, args.list_id, args.lead_id, profile_url);
     if (refusal) return refusal;
   }
 

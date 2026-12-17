@@ -41,8 +41,6 @@ export interface SendAsSenderParams {
   correlationId?: string;
   /** ENG-3401: see SendEmailParams.outreach. */
   outreach?: boolean;
-  /** ENG-3401: what an agent said this email is (its `purpose` argument), kept on the send's record so it can be seen. */
-  purpose?: 'outreach' | 'transactional';
 }
 
 export interface SendAsSenderResult {
@@ -173,7 +171,7 @@ export async function sendAsSender(
     if (!result || !result.id) {
       throw new SenderSendError(sender, 'Resend did not return a message id — the send may have failed.');
     }
-    recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.id, adapter: 'sendAsSender:resend', ...(params.purpose ? { purpose: params.purpose } : {}) });
+    recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.id, adapter: 'sendAsSender:resend' });
     return { provider: 'resend', messageId: result.id };
   }
 
@@ -211,7 +209,7 @@ export async function sendAsSender(
     clearTimeout(timer);
   }
 
-  recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.messageId, adapter: `sendAsSender:${sender.senderProvider}`, ...(params.purpose ? { purpose: params.purpose } : {}) });
+  recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.messageId, adapter: `sendAsSender:${sender.senderProvider}` });
   return { provider: sender.senderProvider, messageId: result.messageId, threadId: result.threadId };
 }
 

@@ -960,6 +960,21 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
 }
 
 /**
+ * ENG-3401: whether an email from a configured sender goes to a CRM lead of this user, which makes it outreach (a reply to it stops automated outreach to them).
+ * When that cannot be read it counts as yes: recording a send that was not outreach only lets a reply stop someone, never lets anything through.
+ */
+async function isToOurLead(userId: string, to: string): Promise<boolean> {
+  try {
+    const { addressesOf, ourLeadRowsFor } = await import('../../services/contactGuard');
+    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) return true;
+    return false;
+  } catch (err) {
+    console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', (err as Error)?.name);
+    return true;
+  }
+}
+
+/**
  * Send a one-off / ad-hoc email using the user's configured CRM sender(s).
  *
  * This is the counterpart to sendEmailToLead for emails that are NOT tied to a
@@ -986,14 +1001,10 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean; purpose?: unknown },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
-    // ENG-3401: outreach (the default) is kept from people who replied to earlier outreach; transactional is not, and is still refused to do-not-contact.
-    const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../../services/outreachReadiness');
-    const purpose = sendPurposeOf(params.purpose);
-    if (!purpose) return { success: false, reason: 'purpose_invalid', code: 400, message: 'Invalid purpose', error: PURPOSE_INVALID_MESSAGE };
     const to = (params.to || '').trim();
     if (!to) {
       return { success: false, reason: 'missing_field', code: 400, message: 'Recipient required', error: 'A recipient email address ("to") is required' };
@@ -1128,7 +1139,7 @@ export async function sendEmailFromConfiguredSender(
     {
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
-        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, purpose },
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
         params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
@@ -1157,8 +1168,7 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
-        ...(purpose === 'outreach' ? { outreach: true } : {}),
-        purpose,
+        ...((await isToOurLead(userId, to)) ? { outreach: true } : {}),
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
@@ -1213,7 +1223,6 @@ export async function sendEmailFromConfiguredSender(
       to,
       from: sender.email,
       subject: params.subject,
-      purpose,
     };
   } catch (error) {
     console.error('AgentMode: Error sending email from configured sender:', error);

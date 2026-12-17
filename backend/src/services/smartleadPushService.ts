@@ -211,7 +211,7 @@ export class SmartleadPushService {
         return fail(503, "unavailable", "Smartlead pushing is temporarily unavailable. Nothing was sent. Try again shortly.");
       }
       if (error instanceof PreviewError) {
-        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : 400;
+        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : error.code === "replied_unverified" ? 503 : 400;
         return fail(status, error.code, error.message);
       }
       if (error instanceof BusyError) return fail(429, "busy", "Several previews are running. Try again in a moment.");
