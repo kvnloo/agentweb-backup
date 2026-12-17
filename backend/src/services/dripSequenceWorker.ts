@@ -16,6 +16,7 @@ import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachab
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
+import { SenderLimitUnverifiedError } from './senderUsageTracker';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
@@ -38,6 +39,8 @@ import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 const INSTANCE_ID = uuidv4();
 
 const PINNED_ACCOUNT_SNOOZE_MS = 30 * 60 * 1000;
+/** ENG-3401: back-off when a mailbox's daily limit could not be checked (see the catch below). */
+const SENDER_LIMIT_UNVERIFIED_SNOOZE_MS = 30 * 60 * 1000;
 const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
 /**
  * ENG-3401: an enrollment whose mailbox has been unreadable this long is stopped rather than retried for ever (a disconnected account, a
@@ -243,6 +246,13 @@ async function runDuePass(): Promise<DripPassStats> {
           await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart').catch(() => {});
           console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
         }
+      } else if (err instanceof SenderLimitUnverifiedError) {
+        // ENG-3401: the mailbox's limit could not be checked (settings unreadable, a limit that is not a whole number, the sender gone from the
+        // settings, the counter failing). Nothing was sent. Not a midnight snooze (it may clear in minutes, or once the settings are fixed), and
+        // not a released claim (that retries every 5-minute tick): a short back-off.
+        const retryAt = new Date(Date.now() + SENDER_LIMIT_UNVERIFIED_SNOOZE_MS).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: ${err.message}`);
       } else if (err instanceof SenderDailyLimitExceededError) {
         // ENG-265: the sender's daily counter resets at UTC midnight — releasing
         // the claim here would just re-fail on the very next 5-minute tick until

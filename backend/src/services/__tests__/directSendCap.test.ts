@@ -46,6 +46,15 @@ describe('reserveDirectSend: a direct send uses the mailbox daily limit, from th
     expect((await tracker.getUsage('u1', 's1')).sentCount).toBe(1);
   });
 
+  it('a hostile list of 40,000 addresses is refused at once, not compared pair by pair', async () => {
+    const tracker = new InMemorySenderUsageTracker();
+    const to = Array.from({ length: 40_000 }, (_, i) => `a'b${i}@x.example`).join(',');
+    const started = Date.now();
+    const r = await reserveDirectSend('u1', 'rep@keensight.example', [to], { load: config([sender({ dailyLimit: 5 })]), tracker });
+    expect(r).toMatchObject({ status: 429, code: 'mailbox_daily_limit' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
   it("o'neil@ and neil@ in one send are two recipients, not one (a tail reading must not hide a real person)", async () => {
     const tracker = new InMemorySenderUsageTracker();
     expect((await reserveDirectSend('u1', 'rep@keensight.example', ["o'neil@acme.example, neil@acme.example"], { load: config([sender({ dailyLimit: 1 })]), tracker }))?.status).toBe(429);

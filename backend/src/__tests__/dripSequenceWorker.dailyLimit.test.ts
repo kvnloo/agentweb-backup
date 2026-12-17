@@ -7,7 +7,7 @@
  */
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
-import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
+import { SenderDailyLimitExceededError, SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
@@ -138,6 +138,24 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
     expect(retryDate.getUTCHours()).toBe(0);
     expect(retryDate.getUTCMinutes()).toBe(0);
     expect(retryDate.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('ENG-3401: a limit that could not be checked backs off about 30 minutes: not retried next tick, not held until midnight, not advanced', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue(emailSequence as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    mockSendAsSender.mockRejectedValue(new SenderLimitUnverifiedError('s-1', 'the sender settings could not be read'));
+
+    const stats = await processDueEnrollments();
+
+    expect(stats.sent).toBe(0);
+    expect(mockDb.releaseEnrollmentClaim).not.toHaveBeenCalled();
+    expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    const wait = Date.parse(mockDb.snoozeEnrollment.mock.calls[0][1] as string) - Date.now();
+    expect(wait).toBeGreaterThan(25 * 60 * 1000);
+    expect(wait).toBeLessThanOrEqual(30 * 60 * 1000);
   });
 
   it('releases the claim (immediate retry) for an unrelated send failure', async () => {

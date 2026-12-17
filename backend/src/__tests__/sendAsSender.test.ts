@@ -28,6 +28,18 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
   },
 }));
 
+// ENG-3401: a mailbox (Gmail/Outlook) send reads its limit fresh from the owner's sender settings. These suites hand in the
+// entries below with their limits set on the handed copy, so the stored entries carry no limit and the handed limit governs
+// (it is the floor). The fresh-settings rules have their own suite: sendAsSender.mailboxLimit.test.ts.
+jest.mock('../services/settingsService', () => ({
+  settingsService: {
+    getSettingConsistent: jest.fn(async () => ({ settingValue: JSON.stringify({ senders: [
+      { id: 's2', email: 'me@gmail.com', senderType: 'gmail', connectedAccountId: 'gm-acct-1' },
+      { id: 's3', email: 'hunter.alsaeed@baldwin.com', senderType: 'outlook', connectedAccountId: 'ol-acct-1' },
+    ] }) })),
+  },
+}));
+
 import { sendAsSender, SenderSendError, SenderSendTimeoutError, MAILBOX_SEND_TIMEOUT_MS } from '../services/sendAsSender';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { CrmSender } from '../services/crmSenderTypes';
