@@ -183,9 +183,7 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
-        // A lead that arrived by this post (ENG-3401: the outreach gate does not hold these, and their own new action is not held back by an earlier reply's stop); an update
-        // to a lead already there is held like any other, and a stopped person stays stopped.
-        ...(opts.isNew === true ? { autoEnrolled: true, inbound: true } : {}),
+        ...(opts.isNew === true ? { autoEnrolled: true } : {}), // a lead that arrived by this post (ENG-3401: the outreach gate does not hold these); an update to a lead already there is held like any other
       }]);
     }
   } catch (err) {
@@ -1556,6 +1554,21 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                     if (!autoSendStatus && isPushedToLemlist(freshLead ?? lead)) {
                       console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Lemlist`);
                       autoSendStatus = 'skipped_lemlist';
+                    }
+
+                    // ENG-3401: a person who replied to our outreach gets no automated email, this one included: a form post proves nothing about who sent
+                    // it (anybody can post anybody's address), so it does not bring them back. When that cannot be read, nothing is sent.
+                    if (!autoSendStatus) {
+                      try {
+                        const { stoppedAmong, isStoppedLead } = await import('../services/outreachStop');
+                        if (isStoppedLead(await stoppedAmong([leadList.userId], [leadEmail]), { email: leadEmail })) {
+                          console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} replied to earlier outreach`);
+                          autoSendStatus = 'skipped_replied';
+                        }
+                      } catch (err) {
+                        console.error(`Auto send skipped: could not check whether lead ${lead.leadId} replied to earlier outreach:`, (err as Error)?.name);
+                        autoSendStatus = 'skipped_replied_unverified';
+                      }
                     }
 
                     if (!autoSendStatus) {

@@ -168,7 +168,7 @@ export interface IEmailService {
   /** The subject and recipients of an email this mailbox SENT, found by its Message-ID header; null when this mailbox did not send it. Optional. */
   getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; /** The From header of that sent email: a notice about it is addressed to this address. */ from: string; /** Its Gmail id (outreachStopStore.isOutreachSent). */ id: string } | null>;
   /** The HEADERS (no body) of mail this mailbox received since a time, newest first, outside Spam and Trash: at most `max`. Optional. */
-  listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]>;
+  listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean; /** ENG-3401: set true when the listing stopped before the end of the window (a cap). */ cut?: { value: boolean } }): Promise<ThreadMessage[]>;
   /** One message in full, by the provider's own id. Optional. */
   getInboundMessage?(userId: string, accountId: string, messageId: string): Promise<ThreadMessage>;
 }

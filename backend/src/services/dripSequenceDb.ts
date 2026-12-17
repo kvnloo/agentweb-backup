@@ -225,8 +225,6 @@ export interface SequenceEnrollment {
   enrolledAt: string;
   /** Set only when the list's auto-enrolment created it (ENG-3401). */
   autoEnrolled?: boolean;
-  /** Set when the person's own action (a form) enrolled them: an earlier reply of theirs does not stop it (ENG-3401). */
-  inbound?: boolean;
   lastEmailSentAt?: string;
   /** Absent on enrollments whose emails all predate ENG-3401. */
   emailSends?: SequenceEmailSend[];
@@ -255,8 +253,6 @@ export interface CreateEnrollmentInput {
   identityCandidates?: string[];
   /** Enrolled by the list's auto-enrolment when a lead arrived (a form, a webhook, the CRM), not picked by a person or an agent: see the outreach gate in the worker. */
   autoEnrolled?: boolean;
-  /** Enrolled because the person sent a form, whether or not they were already a lead. */
-  inbound?: boolean;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -537,7 +533,6 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
     status: 'active',
     enrolledAt: ts,
     ...(input.autoEnrolled ? { autoEnrolled: true } : {}),
-    ...(input.inbound ? { inbound: true } : {}),
   };
 
   const candidates = allEnrollmentCandidates(input);
@@ -607,7 +602,7 @@ async function bulkEnroll(
       skipped++;
       continue;
     }
-    const stop = input.inbound ? null : stopOf?.(input);
+    const stop = stopOf?.(input);
     if (stop) {
       skipped++;
       leftOut[stop]++;
@@ -632,15 +627,18 @@ async function bulkEnroll(
   };
 }
 
-/** ENG-3401: who replied to our outreach is not enrolled (services/outreachStop, imported here because that module reads the CRM): one batch read for all of them. Null when nobody is stopped. */
+/**
+ * ENG-3401: who replied to our outreach is not enrolled, however the enrolment came (a form post too: anybody can post one with anybody's address), until a person
+ * brings them back (services/outreachStop, imported here because that module reads the CRM). One batch read for all of them. Null when nobody is stopped.
+ */
 async function stopCheck(inputs: CreateEnrollmentInput[]) {
-  if (inputs.length === 0 || inputs.every((i) => i.inbound)) return null;
+  if (inputs.length === 0) return null;
   return (await import('./outreachStop')).enrollmentStops(inputs[0].userId, inputs);
 }
 
 /** enrollLead for a caller with one lead: null also when the person replied to our outreach. */
 async function enrollOneLead(input: CreateEnrollmentInput): Promise<SequenceEnrollment | null> {
-  if (!input.inbound && (await stopCheck([input]))?.(input)) return null;
+  if ((await stopCheck([input]))?.(input)) return null;
   return enrollLead(input);
 }
 

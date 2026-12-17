@@ -1,32 +1,29 @@
 /**
  * ENG-3401: a person who replied to our outreach is kept out of automated outreach (setting `reply_stops_outreach_mode`: off, detect, mark; see replyOptOutMode).
- * The stop is one row per organisation (or user with none) and address (outreachStopStore): every check is one read, it survives deleting and importing the
- * contact again, and it covers people an agent emailed who are not in the CRM. `outreachStop` on the lead rows is a copy for display only, written best effort.
+ * The stop is one row per scope (an organisation, or a user with none) and address (outreachStopStore): it survives deleting and importing the contact again, and
+ * it covers people an agent emailed who are not in the CRM. `outreachStop` on the lead rows is a copy for display only, written best effort.
  * What proves a reply is decided in optOutReply, gmailOptOutSweep and dripNativeMailCheck; here: the stop, who it stops, and bringing back.
  * Only `mark` stops anybody. When the setting cannot be read nobody is marked, but somebody already marked is still not written to.
  */
 import { crmDb } from './db';
 import { canAccessCrmList } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
+import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
-import type { IEmailService } from './emailProviderService';
-import { isSenderAuthenticated, senderOf } from './optOutReply';
-import { getActiveStops, getStop, isActive, markStop, resumeStop, scopeOf, scopesOf, type OutreachStopKind, type StopRow } from './outreachStopStore';
+import { getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
 import { getReplyStopMode } from './replyOptOutMode';
-import { plainMailbox } from './strictAddress';
 
 export type { OutreachStopKind } from './outreachStopStore';
 
 const time = (v: unknown): number => { const t = Date.parse(String(v ?? '')); return Number.isFinite(t) ? t : NaN; };
 const enforced = async (): Promise<boolean> => { const mode = await getReplyStopMode(); return mode === 'mark' || mode === 'unknown'; };
-const lower = (a: unknown) => String(a ?? '').trim().toLowerCase();
 
 /**
- * Records that this person replied to our outreach (`replyId`: the provider id of their reply). A reply already counted, or one older than a person's decision to bring
- * them back, changes nothing (`lifted`). `failed` > 0: call again.
+ * Records that this person replied to our outreach (`replyId`: the provider id of their reply), in the scope of the user whose outreach it answered. A reply already
+ * counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted`). `failed` > 0: call again.
  */
 export async function markOutreachStop(userId: string, address: string, reply: { receivedAt?: string; kind: OutreachStopKind; replyId: string }): Promise<{ stopped: number; failed: number; lifted?: true }> {
-  const email = plainMailbox(address);
+  const email = stopAddress(address);
   if (!email) return { stopped: 0, failed: 0 };
   const at = new Date(Number.isNaN(time(reply.receivedAt)) ? Date.now() : time(reply.receivedAt)).toISOString();
   let result: { changed: boolean; lifted?: true };
@@ -41,11 +38,10 @@ export async function markOutreachStop(userId: string, address: string, reply: {
   return { stopped: result.changed ? 1 : 0, failed: 0 };
 }
 
-/** The display copy on the person's lead rows: what the address row says now. Best effort, never fails the caller. */
+/** The display copy on the person's lead rows: what the stop rows say now. Best effort, never fails the caller. */
 async function copyToLeads(userIds: Array<string | undefined>, email: string): Promise<void> {
   try {
-    const stops = await getActiveStops(await scopesOf(userIds), [email], true);
-    const stop = stops.get(email);
+    const stop = (await getActiveStops(await scopesOf(userIds), [email], true)).get(email);
     for (const row of await ourLeadRowsFor(userIds, email)) {
       await crmDb.setLeadOutreachStop(row, stop ? { at: stop.at, kind: stop.kind } : null)
         .catch((err) => console.warn(`[outreachStop] could not update the display copy on lead ${row.leadId}:`, (err as Error).name));
@@ -55,37 +51,40 @@ async function copyToLeads(userIds: Array<string | undefined>, email: string): P
   }
 }
 
-/** The stops in force for these addresses, by lower-cased address; empty when the setting stops nobody. Throws when it cannot be sure. */
+/** The stops in force for these addresses, by address in its stop form (stopAddress); empty when the setting stops nobody. Throws when it cannot be sure. */
 export async function stoppedAmong(userIds: Array<string | undefined>, addresses: unknown[]): Promise<Map<string, StopRow>> {
   return (await enforced()) ? activeStopsOf(userIds, addresses) : new Map();
 }
 
 async function activeStopsOf(userIds: Array<string | undefined>, addresses: unknown[]): Promise<Map<string, StopRow>> {
-  const plain = [...new Set(addresses.map((a) => plainMailbox(String(a ?? ''))).filter((a): a is string => !!a))];
+  const plain = [...new Set(addresses.map(stopAddress).filter((a): a is string => !!a))];
   if (plain.length === 0) return new Map();
   return getActiveStops(await scopesOf(userIds), plain);
 }
 
 /** Whether a lead's address is among the stops `stoppedAmong` found. */
-export const isStoppedLead = (stops: Map<string, unknown>, lead: { email?: unknown }): boolean => { const email = plainMailbox(String(lead?.email ?? '')); return !!email && stops.has(email); };
+export const isStoppedLead = (stops: Map<string, unknown>, lead: { email?: unknown }): boolean => { const email = stopAddress(lead?.email); return !!email && stops.has(email); };
 
 /** For pushes to Smartlead and Lemlist: which of these addresses (lower-cased as given) are stopped. Throws when it cannot be sure. */
 export async function stoppedEmails(userIds: Array<string | undefined>, emails: string[]): Promise<Set<string>> {
   const stops = await stoppedAmong(userIds, emails);
-  return new Set(emails.filter((e) => isStoppedLead(stops, { email: e })).map(lower));
+  return new Set(emails.filter((e) => isStoppedLead(stops, { email: e })).map((e) => String(e ?? '').trim().toLowerCase()));
 }
 
-/** For enrolling many: the stop of each lead, read in one batch. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before every send. */
-export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; inbound?: boolean }>): Promise<((input: { leadEmail: string }) => OutreachStopKind | null) | null> {
+/**
+ * For enrolling many: the stop of each lead, read in one batch. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before
+ * every send, and holds the step when it cannot.
+ */
+export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string }>): Promise<((input: { leadEmail: string }) => OutreachStopKind | null) | null> {
   if ((await getReplyStopMode()) !== 'mark') return null;
   let stops: Map<string, StopRow>;
   try {
-    stops = await getActiveStops([await scopeOf(userId)], inputs.filter((i) => !i.inbound).map((i) => plainMailbox(i.leadEmail)).filter((a): a is string => !!a));
+    stops = await getActiveStops(await scopesOf([userId]), inputs.map((i) => i.leadEmail));
   } catch (err) {
     console.error('[outreachStop] could not check the leads at enrolment:', (err as Error).name);
     return null;
   }
-  return (input) => { const email = plainMailbox(input.leadEmail); return (email && stops.get(email)?.kind) || null; }; // enrolled under a LinkedIn profile: no address
+  return (input) => { const email = stopAddress(input.leadEmail); return (email && stops.get(email)?.kind) || null; }; // enrolled under a LinkedIn profile: no address
 }
 
 /** What enrolling tells the customer about the people left out. */
@@ -99,74 +98,29 @@ export function leftOutNote(replied: number, notInterested: number): string {
 }
 
 /**
- * Whether the person of this enrollment is stopped: checked before every step, one read. A sequence that the person's own later action started (a form) goes on.
- * Throws when it cannot be read.
+ * Whether the person of this enrollment is stopped: checked before every step, one read. However the enrollment came (a form post proves nothing about who sent it),
+ * only a person bringing them back lets it go on. Throws when it cannot be read.
  */
-export async function isEnrollmentStopped(enrollment: { userId: string; enrolledAt: string; inbound?: boolean; autoEnrolled?: boolean }, lead: any): Promise<boolean> {
+export async function isEnrollmentStopped(enrollment: { userId: string }, lead: any): Promise<boolean> {
   if (!(await enforced())) return false;
-  const email = plainMailbox(String(lead?.email ?? ''));
+  const email = stopAddress(lead?.email);
   if (!email) return false; // no address: a LinkedIn-only lead
-  const stop = await getStop(await scopeOf(enrollment.userId), email);
-  if (!isActive(stop)) return false;
-  return !((enrollment.inbound === true || enrollment.autoEnrolled === true) && time(enrollment.enrolledAt) > time(stop.at));
+  return (await getActiveStops(await scopesOf([enrollment.userId]), [email])).has(email);
 }
 
-/** The message an agent's send answers, as the mailbox says. */
-export interface AnsweredMessage { id: string; author: string | null; at: number }
-/**
- * An agent's send that answers a message. `answered` is set when the send may go only because it answers a stopped person's own message: the caller must
- * claim it (outreachStopStore.claimAnswer) right before sending, and release it if the send does not go out.
- */
-export interface Answering { accountId: string; messageId: string; unattended: boolean; read: () => Promise<AnsweredMessage | null>; answered?: { accountId: string; messageId: string } }
-
-/**
- * The recipients of an agent's direct send who are stopped. An agent may answer a stopped person only in an attended run, only someone who replied (never "not
- * interested"), only their own message (its verified author), only the reply that stopped them or a later message, and only once per message (claimed by the caller).
- * Throws when it cannot be sure.
- */
-export async function stoppedRecipients(userIds: Array<string | undefined>, recipients: unknown[], answering?: Answering): Promise<string[]> {
+/** The recipients of an agent's direct send who are stopped, with why. Nothing is read when the setting stops nobody. Throws when it cannot be sure. */
+export async function stoppedRecipients(userIds: Array<string | undefined>, recipients: unknown[]): Promise<Array<{ address: string; kind: OutreachStopKind }>> {
   if (!(await enforced())) return []; // nothing else is read or parsed: exactly as before this setting
-  const addresses = [...new Set(recipients.flatMap((r) => addressesOf(r)).map(lower))];
+  const addresses = [...new Set(recipients.flatMap((r) => addressesOf(r)).map(stopAddress).filter((a): a is string => !!a))];
   const stops = await activeStopsOf(userIds, addresses);
-  const stopped = addresses.filter((a) => stops.has(a));
-  if (stopped.length === 0 || !answering || answering.unattended) return stopped;
-  const message = await answering.read();
-  const mayAnswer = (a: string) => {
-    const stop = stops.get(a)!;
-    return stop.kind === 'replied' && !!message && message.author === a && (message.id === stop.replyId || message.at >= time(stop.at));
-  };
-  const rest = stopped.filter((a) => !mayAnswer(a));
-  if (rest.length === 0) answering.answered = { accountId: answering.accountId, messageId: answering.messageId };
-  return rest;
+  return addresses.filter((a) => stops.has(a)).map((a) => ({ address: a, kind: stops.get(a)!.kind }));
 }
 
-/**
- * The message being answered: who wrote it, as the mailbox says (verified by Google, or, Outlook handing over no such result, its one plainly written From), and when
- * it arrived. Null when not certain.
- */
-export async function answeredMessage(provider: Pick<IEmailService, 'getInboundMessage' | 'getEmails'>, ownerUserId: string, accountId: string, messageId: unknown): Promise<AnsweredMessage | null> {
-  if (typeof messageId !== 'string' || !messageId) return null;
-  try {
-    if (provider.getInboundMessage) {
-      const message = await provider.getInboundMessage(ownerUserId, accountId, messageId);
-      const author = senderOf(message);
-      if (message.id !== messageId) return null;
-      return { id: message.id, author: author && isSenderAuthenticated(message.authenticationResults, author) ? author : null, at: time(message.receivedAt) };
-    }
-    const [message] = await provider.getEmails(ownerUserId, accountId, [messageId]);
-    if (!message || !('from' in message) || message.id !== messageId) return null;
-    return { id: message.id, author: plainMailbox(message.from), at: time(message.receivedAt ?? message.date) };
-  } catch (err) {
-    console.warn('[outreachStop] could not read the message being answered:', (err as Error).name);
-    return null;
-  }
-}
-
-/** The sentence a customer reads on a contact that is kept out, from the address row; null when nothing stops them or it cannot be read. */
+/** The sentence a customer reads on a contact that is kept out, from the stop rows; null when nothing stops them or it cannot be read. */
 export async function outreachStopNotice(userIds: Array<string | undefined>, lead: any): Promise<string | null> {
   let stop: StopRow | undefined;
   try {
-    const email = plainMailbox(String(lead?.email ?? ''));
+    const email = stopAddress(lead?.email);
     stop = email ? (await stoppedAmong(userIds, [email])).get(email) : undefined;
   } catch (err) {
     console.warn('[outreachStop] could not read the stop for the contact page:', (err as Error).name);
@@ -180,18 +134,24 @@ export async function outreachStopNotice(userIds: Array<string | undefined>, lea
 }
 
 /**
- * A person brings somebody back, for their whole organisation: the stop row of every scope involved, each only while it is as read (a reply that arrives meanwhile
- * wins and counts as failed: look again). The display copies on the lead rows are cleared best effort.
+ * A person brings somebody back, for their whole organisation: the stop row of every scope that is read for them (the organisation's and each user's own), each
+ * only while it is as read (a reply that arrives meanwhile wins and counts as failed: look again). The display copies on the lead rows are cleared best effort.
  */
 export async function resumeOutreach(userIds: Array<string | undefined>, lead: any, by: string): Promise<{ resumed: number; failed: number }> {
-  const email = plainMailbox(String(lead?.email ?? ''));
+  const email = stopAddress(lead?.email);
   let resumed = 0;
   let failed = 0;
   if (email) {
-    for (const scope of await scopesOf(userIds)) {
+    let rows: StopRow[] = [];
+    try {
+      const scopes = await scopesOf(userIds);
+      rows = (await Promise.all(scopes.map((scope) => getActiveStops([scope], [email], true)))).flatMap((m) => [...m.values()]);
+    } catch (err) {
+      failed++;
+      console.error('[outreachStop] could not read the stop to bring a contact back:', (err as Error).name);
+    }
+    for (const row of rows) {
       try {
-        const row = await getStop(scope, email, true);
-        if (!isActive(row)) continue;
         if (await resumeStop(row, by)) resumed++;
         else failed++;
       } catch (err) {
@@ -207,24 +167,71 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
   return { resumed, failed };
 }
 
+type LinkedInRefusal = { success: false; blocked: true; reason: string; error: string };
+const LINKEDIN_PROFILE_ROWS = 10; // what crmDb.findLeadsByLinkedin returns at most, across every customer
+
 /**
- * A LinkedIn send an agent makes to a CRM lead: refused when the lead is do-not-contact or replied to our outreach (a LinkedIn message is automated outreach too).
- * Null when it may go, or when no lead of the caller is named (there is then no address to check; see the dev note). Refused when it cannot be checked.
+ * The CRM leads of this user a LinkedIn send is to: the one named by list_id and lead_id, or, without them, those whose stored profile URL is this profile (as given,
+ * and in its canonical form with and without the trailing slash). Throws when that cannot be sure (a read failed, or so many rows share the profile that ours may
+ * be missing).
  */
-export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown): Promise<{ success: false; blocked: true; reason: string; error: string } | null> {
-  if (typeof listId !== 'string' || !listId || typeof leadId !== 'string' || !leadId) return null;
-  try {
+async function linkedInLeadsOf(userId: string, listId: unknown, leadId: unknown, profileUrl: unknown): Promise<any[]> {
+  if (typeof listId === 'string' && listId && typeof leadId === 'string' && leadId) {
     const list: any = await crmDb.getLeadListById(listId);
-    if (!list || !(await canAccessCrmList(userId, list))) return null; // not a lead of this user: the action's own checks answer that
+    if (!list || !(await canAccessCrmList(userId, list))) return []; // not a lead of this user: the action's own checks answer that
     const lead: any = await crmDb.getLeadById(listId, leadId, { consistentRead: true } as any);
-    if (!lead) return null;
-    if (isDoNotContact(lead)) return { success: false, blocked: true, reason: 'do_not_contact', error: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(lead) ?? 'do-not-contact'}). Change their status first if that is wrong.` };
-    if (isStoppedLead(await stoppedAmong([userId, list.userId], [lead.email]), lead)) {
+    return lead ? [{ ...lead, listOwner: list.userId }] : [];
+  }
+  const raw = typeof profileUrl === 'string' ? profileUrl.trim() : '';
+  if (!raw || raw.length > 500) return [];
+  const canonical = normalizeLinkedInUrl(raw);
+  const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
+  const seen = new Set<string>();
+  const ours: any[] = [];
+  const lists = new Map<string, any>();
+  for (const form of forms) {
+    const rows = ((await crmDb.findLeadsByLinkedin(form)) || []) as any[];
+    if (rows.length >= LINKEDIN_PROFILE_ROWS) throw new Error('Too many contacts share this profile to find ours');
+    for (const row of rows) {
+      const key = `${row?.listId}#${row?.leadId}`;
+      if (!row?.listId || seen.has(key)) continue;
+      seen.add(key);
+      if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
+      const list = lists.get(row.listId);
+      if (list && (await canAccessCrmList(userId, list))) ours.push({ ...row, listOwner: list.userId });
+    }
+  }
+  return ours;
+}
+
+/**
+ * A LinkedIn send an agent makes (invite, message, InMail): refused when the person is a CRM lead of the caller that is do-not-contact or, while the setting stops
+ * anybody, replied to our outreach (a LinkedIn message is automated outreach too). The lead is the one named by list_id and lead_id, or, without them, found by
+ * profile URL; without either, and while the setting stops anybody, the send is refused, since who it reaches cannot be checked. Refused when it cannot be checked.
+ */
+export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown, profileUrl?: unknown): Promise<LinkedInRefusal | null> {
+  const named = typeof listId === 'string' && !!listId && typeof leadId === 'string' && !!leadId;
+  let stopsOn = true; // until the setting is read: a failure to read it is answered as one that may involve the stop
+  try {
+    stopsOn = await enforced();
+    // Without a lead or a profile URL (a provider id only) the person cannot be looked up. As before this setting, unless it stops anybody.
+    if (!named && !(typeof profileUrl === 'string' && profileUrl.trim())) {
+      return stopsOn ? { success: false, blocked: true, reason: 'replied_unverified', error: 'Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.' } : null;
+    }
+    if (!named && !stopsOn) return null; // a profile-only send in off or detect: exactly as before this setting
+    const leads = await linkedInLeadsOf(userId, listId, leadId, profileUrl);
+    const dnc = leads.find((l) => isDoNotContact(l));
+    if (dnc) return { success: false, blocked: true, reason: 'do_not_contact', error: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(dnc) ?? 'do-not-contact'}). Change their status first if that is wrong.` };
+    if (!stopsOn || leads.length === 0) return null;
+    const stops = await activeStopsOf([userId, ...leads.map((l) => l.listOwner)], leads.map((l) => l.email));
+    if (leads.some((l) => isStoppedLead(stops, l))) {
       return { success: false, blocked: true, reason: 'replied', error: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user: a person can write to them, or bring them back on the contact page in the CRM.' };
     }
     return null;
   } catch (err) {
     console.error('[outreachStop] could not check a LinkedIn send:', (err as Error).name);
-    return { success: false, blocked: true, reason: 'replied_unverified', error: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' };
+    return stopsOn
+      ? { success: false, blocked: true, reason: 'replied_unverified', error: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' }
+      : { success: false, blocked: true, reason: 'do_not_contact_unverified', error: 'Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' };
   }
 }
