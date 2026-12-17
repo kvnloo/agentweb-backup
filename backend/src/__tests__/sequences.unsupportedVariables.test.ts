@@ -178,6 +178,15 @@ describe('activating a sequence with an unsupported token', () => {
     expect((await request(app).put('/seq_1').send({ name: 'Renamed' })).status).toBe(200);
   });
 
+  it('a client that sends the status back with a rename of an active sequence is not refused; resuming a paused one still is', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([{ ...badStep, senderId: 'deleted' }], { status: 'active' }));
+    expect((await request(app).put('/seq_1').send({ name: 'Renamed', status: 'active' })).status).toBe(200);
+    const steps = await request(app).put('/seq_1').send({ status: 'active', steps: [badStep] });
+    expect([steps.status, steps.body.code]).toEqual([422, 'unsupported_variables']);
+    dripSequenceDb.getSequence.mockResolvedValue(seq([badStep], { status: 'paused' }));
+    expect((await request(app).put('/seq_1').send({ name: 'Renamed', status: 'active' })).status).toBe(422);
+  });
+
   it("another user's sequence: no 422 (its stored steps are not judged or echoed); updateSequence decides", async () => {
     dripSequenceDb.getSequence.mockResolvedValue(seq([badStep], { userId: 'someone-else' }));
     await request(app).put('/seq_1').send({ status: 'active' });
