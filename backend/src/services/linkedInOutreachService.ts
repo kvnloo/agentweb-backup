@@ -1616,9 +1616,9 @@ export class LinkedInOutreachService {
    * ENG-3261: the one-to-one conversations of an account that moved since `sinceMs`, newest first. At most five pages: a busier account is read again a
    * quarter of an hour later. The list is cut by the time of each conversation, not by the API's `after`, whose meaning for chats is not documented.
    */
-  async listRecentChats(account_id: string, sinceMs: number): Promise<Array<{ id: string; attendee_provider_id: string; timestamp: string }>> {
+  async listRecentChats(account_id: string, sinceMs: number): Promise<Array<{ id: string; attendee_provider_id: string; timestamp: string; type?: number }>> {
     const client = await this.getClient();
-    const chats: Array<{ id: string; attendee_provider_id: string; timestamp: string }> = [];
+    const chats: Array<{ id: string; attendee_provider_id: string; timestamp: string; type?: number }> = [];
     let cursor: string | undefined;
     for (let page = 0; page < 5; page++) {
       const result: any = await client.messaging.getAllChats({ account_id, limit: 100, ...(cursor ? { cursor } : {}) });
@@ -1641,7 +1641,8 @@ export class LinkedInOutreachService {
   async getMessagesWithContact(
     attendeeId: string,
     account_id: string,
-    opts?: { after?: string }
+    /** `oneToOne` (ENG-3261): look at several conversations with this person and read the first that has only them in it; a group is never read. */
+    opts?: { after?: string; oneToOne?: boolean }
   ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
     const client = await this.getClient();
 
@@ -1656,7 +1657,7 @@ export class LinkedInOutreachService {
       chatsResult = await client.messaging.getAllChatsFromAttendee({
         attendee_id: attendeeId,
         account_id,
-        limit: 1,
+        limit: opts?.oneToOne ? 10 : 1,
       });
     } catch (error: any) {
       try {
@@ -1675,7 +1676,13 @@ export class LinkedInOutreachService {
       return [];
     }
 
-    const chatId = chatsResult.items[0]?.id;
+    const items: any[] = chatsResult.items;
+    const chat = opts?.oneToOne ? items.find((c) => c?.type === 0) ?? items.find((c) => c?.type == null) : items[0];
+    if (!chat) {
+      this.log('getMessagesWithContact: only group conversations with this attendee', { attendeeId, account_id });
+      return [];
+    }
+    const chatId = chat?.id;
     // Defense-in-depth: never call getAllMessagesFromChat without a concrete chat_id.
     // An empty/undefined chat_id makes Unipile return account-wide messages, which would
     // dump unrelated conversations onto a single lead.
@@ -1684,9 +1691,19 @@ export class LinkedInOutreachService {
       return [];
     }
     this.log('getMessagesWithContact: found chat', { chatId, attendeeId });
-    const chatType = typeof (chatsResult.items[0] as any)?.type === 'number' ? (chatsResult.items[0] as any).type : undefined;
+    return this.getMessagesInChat(chatId, typeof chat?.type === 'number' ? chat.type : undefined, opts);
+  }
 
-    // Step 2: fetch messages from the chat — is_sender is correctly set by Unipile
+  /** ENG-3261: the messages of a known conversation (events left out), each marked with the conversation's type: 0 is one with only this person. */
+  async getMessagesInChat(
+    chatId: string,
+    chatType?: number,
+    opts?: { after?: string },
+  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
+    if (!chatId) return []; // never an empty chat_id: Unipile would answer with the whole account's messages
+    const client = await this.getClient();
+
+    // Fetch messages from the chat — is_sender is correctly set by Unipile
     const MAX_PAGES = 10;
     const messages: any[] = [];
     let cursor: string | undefined;

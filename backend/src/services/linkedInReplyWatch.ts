@@ -57,7 +57,7 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
       if (enrollment.linkedInProviderId !== chat.attendee_provider_id || seen.has(mark)) continue;
       try {
         result.read++;
-        const reply = await findLinkedInReply(enrollment, sequence, null);
+        const reply = await findLinkedInReply(enrollment, sequence, null, { id: chat.id, type: chat.type }); // the conversation that moved, read directly
         if (reply) {
           result.replies++;
           if (await handleReply(enrollment, sequence, reply)) result.alerts++;
@@ -75,7 +75,11 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
 /** Every step can be repeated. The enrollment is marked last, so a run that fails half-way is finished by the next one. True when the owner was told. */
 async function handleReply(enrollment: SequenceEnrollment, sequence: DripSequence, reply: LinkedInReply): Promise<boolean> {
   const { userId, listId, leadId, enrollmentId } = enrollment;
-  if ((await dripSequenceDb.getEnrollment(enrollmentId))?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement');
+  const current = await dripSequenceDb.getEnrollment(enrollmentId);
+  // The reply came after the sequence had already ended for this person (every step done, or ended for another reason): the alert says so, not "stopped".
+  // Ended for engagement is a stop by a reply, maybe this one by a run that failed half-way: "stopped". Judged before this run changes anything.
+  const sequenceEnded = !!current && current.status !== 'active' && current.exitReason !== 'engagement';
+  if (current?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement');
 
   const { crmDb } = await import('./db');
   const [list, lead] = await Promise.all([crmDb.getLeadListById(listId), crmDb.getLeadById(listId, leadId, { consistentRead: true })]) as [any, any];
@@ -93,7 +97,7 @@ async function handleReply(enrollment: SequenceEnrollment, sequence: DripSequenc
     if (await dripSequenceDb.claimLinkedInReplyAlert(userId, enrollment.linkedInProviderId as string)) {
       try {
         const { leadListAlertService } = await import('./leadListAlertService');
-        await leadListAlertService.notifyLeadListOwnerIfConfigured(list, lead, 'email.received', { source: 'linkedin', replyText: reply.text ?? undefined, campaign: sequence.name }, new Date(reply.timestamp).toISOString());
+        await leadListAlertService.notifyLeadListOwnerIfConfigured(list, lead, 'email.received', { source: 'linkedin', replyText: reply.text ?? undefined, campaign: sequence.name, ...(sequenceEnded ? { sequenceEnded: true } : {}) }, new Date(reply.timestamp).toISOString());
         told = true;
       } catch (error) {
         await dripSequenceDb.releaseLinkedInReplyAlert(userId, enrollment.linkedInProviderId as string);
