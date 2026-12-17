@@ -9,6 +9,8 @@
 import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
 import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { plainAddress, plainMailbox } from './strictAddress';
+export { plainMailbox } from './strictAddress';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
 
@@ -22,6 +24,8 @@ const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^origi
 export const NATIVE_SENDS_RECORDED_FROM_MS = Date.parse('2026-12-17T00:00:00Z');
 const FINAL_RECIPIENT_FIELD = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
+/** The whole value of a Final-Recipient field (to the end of the line): read by plainAddress, never cut at a space-like character. */
+const FINAL_RECIPIENT_LINE = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?([^\r\n]*)$/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
@@ -111,20 +115,6 @@ const addressOf = (value: string): string => {
   return (bracketed.pop() ?? withoutComment).trim().toLowerCase();
 };
 
-/**
- * Strict address reading for the PROOF path (what may write a lead off). `addressOf` is lenient on purpose (it finds the person in `Name <a@b> (comment)`), which lets a quoted local part
- * such as `"x<victim@live.example>"@evil.example` read as `victim@live.example`. Here a mailbox is either a bare address or one name plus ONE `<address>`, and an address has no quotes,
- * brackets, comments, commas or second at-sign; anything else is not an address for this purpose.
- */
-const ADDR_SRC = String.raw`[^\s<>()"\\,;:@\[\]]+@[^\s<>()"\\,;:@\[\]]+`;
-const BARE_ADDRESS = new RegExp(`^(${ADDR_SRC})$`);
-const SINGLE_MAILBOX = new RegExp(String.raw`^\s*(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"\s*)<(${ADDR_SRC})>)\s*$`);
-export const plainMailbox = (value: string | undefined): string | null => {
-  const m = SINGLE_MAILBOX.exec(String(value ?? '').slice(0, 2000));
-  return (m?.[1] ?? m?.[2])?.toLowerCase() ?? null;
-};
-const plainAddress = (value: string | undefined): string | null => BARE_ADDRESS.exec(String(value ?? '').trim().slice(0, 500).replace(/^<|>$/g, ''))?.[1]?.toLowerCase() ?? null;
-
 // ── Bounce classification ──────────────────────────────────────────────────
 
 /**
@@ -176,9 +166,30 @@ export function reportForRecipient(report: string, to?: string): string {
   return mine.join('\n\n');
 }
 
-/** Whether the report has a block whose Final-Recipient names `to`. Only such a block can prove a lead dead: a notice header (X-Failed-Recipients) is not part of the server's report. */
-function hasFinalRecipientBlock(report: string, to: string): boolean {
-  return report.split(/\r?\n[ \t]*\r?\n/).some((block) => [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => plainAddress(m[1])).includes(to));
+/**
+ * The ONE block of a delivery report whose Final-Recipient (a single field, read whole and strictly) is `to`, or null. Only that block may prove the lead dead: another recipient's block
+ * (even one that LOOKS like it names the lead, such as a quoted local part holding the lead's address), a header of the notice (X-Failed-Recipients) or the body are not the server's word
+ * about this address.
+ */
+function leadBlock(report: string, to: string): string | null {
+  const mine = report.split(/\r?\n[ \t]*\r?\n/).filter((block) => {
+    const finals = [...block.matchAll(FINAL_RECIPIENT_LINE)].map((m) => plainAddress(m[1]));
+    return finals.length === 1 && finals[0] === to;
+  });
+  return mine.length === 1 ? mine[0] : null;
+}
+
+/** Whether this block (the lead's own) carries a status code that names a missing recipient, read from the block alone. */
+function provenFromBlock(block: string): boolean {
+  const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(block)?.[1] ?? '';
+  for (const source of [diagnostic, block]) {
+    for (const match of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
+      const kind = kindOfStatus(match[0], block);
+      if (!kind) continue;
+      return kind === 'hard' && explicitHardCode(match[0], block);
+    }
+  }
+  return false;
 }
 
 /** A hard verdict that comes from an enhanced status code that names a missing recipient (not from words in the notice): the only kind that is written down as do-not-contact. */
@@ -245,8 +256,11 @@ export function classifyNativeBounceWithBasis(
       // A version number or a clause number in a body that quotes our own email ("WordPress 5.2.1") is not a status code.
       const at = match.index ?? 0;
       const serverSaid = source !== text || (!report && /(?:^|\D)5\d\d[ -]$/.test(source.slice(Math.max(0, at - 5), at)));
-      // The proof's words are read from the report block of THIS lead when there is one (a co-recipient's text in the body must not supply them).
-      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, report || text) && (!to || hasFinalRecipientBlock(cap(message.deliveryStatusText), addressOf(to))) };
+      // With a lead named, the proof comes from THAT lead's own report block alone (a co-recipient's block, the body and the notice's headers never supply it); with none (a caller that only
+      // wants the verdict) the old reading applies.
+      if (!to) return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, report || text) };
+      const own = leadBlock(cap(message.deliveryStatusText), addressOf(to));
+      return { kind, byCode: kind === 'hard' && !!own && provenFromBlock(own) };
     }
   }
   if (POLICY_TEXT.test(text)) return { kind: 'policy', byCode: false };
@@ -276,7 +290,7 @@ export function failedRecipients(m: ThreadMessage): string[] {
 
 /** The addresses a notice names as failed, read strictly (see plainMailbox): the only list that may write a lead off. */
 export function provableFailedRecipients(m: ThreadMessage): string[] {
-  const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => plainAddress(r[1]));
+  const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_LINE)].map((r) => plainAddress(r[1]));
   const header = headerOf(m, 'x-failed-recipients').split(',').map((t) => plainMailbox(t));
   return [...new Set([...named, ...header].filter((a): a is string => !!a))];
 }
