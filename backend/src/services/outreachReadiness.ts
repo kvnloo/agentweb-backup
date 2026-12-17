@@ -1,4 +1,5 @@
 import { recipientTrust } from './contactGuard';
+import { stoppedRecipients } from './outreachStop';
 import { youngSenderWarning } from './senderDomainAge';
 import type { EmailTrust } from './emailTrust';
 
@@ -10,6 +11,7 @@ import type { EmailTrust } from './emailTrust';
  * - An address validation has found undeliverable is refused outright.
  * - An address with no validation result (or a risky one), or a sender on a young domain with no warm-up, needs the user's yes: the answer says how
  *   many, and the caller must ask the user and send again with `acknowledge_unverified`.
+ * - A person who replied to our outreach is not written to by an agent, except to answer their own message (setting `reply_stops_outreach_mode`, see outreachStop).
  */
 
 export interface OutreachCheck {
@@ -20,6 +22,10 @@ export interface OutreachCheck {
   unvalidated: string[];
   senderWarnings: string[];
   needsConfirmation: boolean;
+  /** Recipients kept out of automated outreach because they replied; only there when there are any. */
+  stopped?: string[];
+  /** Whether they replied could not be read: nothing may be sent. */
+  stopUnverified?: true;
 }
 
 export interface OutreachInput {
@@ -31,11 +37,26 @@ export interface OutreachInput {
   leadTrust?: EmailTrust;
   /** Judge only this address: a send to ONE lead's address (o'brien@ also reads as brien@, which may be another lead's). */
   exactAddress?: string;
+  /** Reads who wrote the message this send answers (outreachStop.authorOfMessage); asked only when a recipient is stopped. */
+  answering?: () => Promise<string | null>;
 }
 
 export const EMPTY_OUTREACH_CHECK: OutreachCheck = { leads: 0, undeliverable: [], risky: [], unvalidated: [], senderWarnings: [], needsConfirmation: false };
 
 export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck> {
+  const check = await checkTrust(input);
+  try {
+    const exact = input.exactAddress?.trim().toLowerCase();
+    const stopped = await stoppedRecipients(input.userIds, input.recipients, input.answering);
+    const theirs = exact && stopped.includes(exact) ? [exact] : stopped;
+    return theirs.length > 0 ? { ...check, stopped: theirs } : check;
+  } catch (e) {
+    console.error('[outreachGate] could not check who replied, not sending:', e instanceof Error ? e.name : 'UnknownError');
+    return { ...check, stopUnverified: true };
+  }
+}
+
+async function checkTrust(input: OutreachInput): Promise<OutreachCheck> {
   // A reply is checked like any other send: the id of an earlier message proves nothing about who the new message goes to (Outlook ignores it, and Gmail does
   // not compare the recipients with that message), so it cannot waive the check.
   let trusts = await recipientTrust(input.userIds, ...input.recipients);
@@ -54,6 +75,13 @@ export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck
 export const undeliverableMessage = (addresses: string[]): string =>
   `Not sent: ${addresses.join(', ')} ${addresses.length === 1 ? 'was' : 'were'} checked by email validation and cannot receive mail (the address does not exist or is refused). `
   + 'Take them out of this send and tell the user which addresses were refused and why; do not retry them.';
+
+/** What an agent is told when somebody it wants to write to has replied to our outreach. */
+export const stoppedMessage = (addresses: string[]): string =>
+  `Not sent: ${addresses.join(', ')} replied to an earlier outreach email, so automated outreach to ${addresses.length === 1 ? 'this person is' : 'these people is'} stopped. `
+  + 'Do not try to reach them another way. To answer what they wrote, reply to their own message (the email tool with reply_to_message_id set to its id, to nobody else who is stopped). '
+  + 'For anything else tell the user: a person can bring them back on the contact page in the CRM.';
+export const stopUnverifiedMessage = 'Not sent: could not check whether a recipient has replied to earlier outreach, so nothing was sent. Tell the user and let them decide; do not retry in a loop and do not try to reach this person another way.';
 
 /** What the agent is told when the validation lookup itself failed (the send is refused, not attempted). */
 export const validationLookupFailedMessage = 'Not sent: could not check whether the recipient addresses have been verified, so nothing was sent. Tell the user and let them decide; do not retry in a loop.';
@@ -76,7 +104,7 @@ export interface GateRefusal {
   success: false;
   /** Not a failure of the tool: it declined. Keeps it out of the repeated-failure breaker and out of "the step was done" counts. */
   blocked: true;
-  reason: 'undeliverable' | 'needs_confirmation' | 'email_validation_unverified';
+  reason: 'undeliverable' | 'needs_confirmation' | 'email_validation_unverified' | 'replied' | 'replied_unverified';
   code: 409 | 428 | 503;
   message: string;
   error: string;
@@ -102,6 +130,8 @@ export async function outreachGateRefusal(input: OutreachInput, acknowledged: bo
     if (/Too many recipients/.test(why)) return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Too many recipients', error: 'Not sent: too many recipients in one send to check. Split it into smaller sends.' };
     return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Could not check email validation', error: validationLookupFailedMessage };
   }
+  if (gate.stopUnverified) return { success: false, blocked: true, reason: 'replied_unverified', code: 503, message: 'Could not check earlier replies', error: stopUnverifiedMessage };
+  if (gate.stopped) return { success: false, blocked: true, reason: 'replied', code: 409, message: 'Replied to earlier outreach', error: stoppedMessage(gate.stopped) };
   if (gate.undeliverable.length > 0) return { success: false, blocked: true, reason: 'undeliverable', code: 409, message: 'Undeliverable address', error: undeliverableMessage(gate.undeliverable) };
   if (!gate.needsConfirmation) return null;
   if (!acknowledged) {

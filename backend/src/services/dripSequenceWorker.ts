@@ -35,6 +35,7 @@ import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEng
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { suppressBouncedAddress } from './bounceSuppression';
+import { isEnrollmentStopped } from './outreachStop';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
@@ -379,6 +380,23 @@ async function processEnrollment(
     return;
   }
 
+  // ENG-3401: nor one who replied to any outreach of ours (setting reply_stops_outreach_mode). When that cannot be read the step waits.
+  let stopped: boolean;
+  try {
+    stopped = await isEnrollmentStopped(enrollment, lead);
+  } catch (err) {
+    const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt);
+    console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
+    return;
+  }
+  if (stopped) {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead replied to an outreach email`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'replied');
+    stats.exited++;
+    return;
+  }
+
   // Check enrollment condition — exit (not just skip) if lead no longer meets it
   if (sequence.enrollmentCondition) {
     if (!evaluateCondition(sequence.enrollmentCondition, lead)) {
@@ -708,6 +726,7 @@ async function sendEmailStep(
       subject,
       html: bodyHtml,
       headers: unsubscribeHeaders,
+      outreach: true,
       ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {

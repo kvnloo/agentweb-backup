@@ -12,8 +12,9 @@ import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReply
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { citedMessageIds } from './gmailOptOutSweep';
-import { isPersonalMail, isSenderAuthenticated, readOptOut, senderOf } from './optOutReply';
-import { getReplyOptOutMode } from './replyOptOutMode';
+import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
+import { markOutreachStop } from './outreachStop';
+import { getReplyOptOutMode, getReplyStopMode } from './replyOptOutMode';
 export { plainMailbox } from './strictAddress';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
@@ -442,17 +443,49 @@ function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
  */
 export function provenOptOutReply(messages: ThreadMessage[], sentTo: string, enrolledAtMs: number): { address: string; message: ThreadMessage } | null {
   const person = plainMailbox(sentTo);
-  if (!person) return null;
+  const message = person && provenReplies(messages, person, enrolledAtMs, () => true).find((m) => readOptOut(m.bodyText, m.from) === 'opt_out');
+  return message ? { address: person, message } : null;
+}
+
+/** The replies the person wrote, with those proofs, to the emails sent to them that `which` accepts. */
+function provenReplies(messages: ThreadMessage[], person: string, enrolledAtMs: number, which: (sent: ThreadMessage) => boolean): ThreadMessage[] {
   const sentToThem = new Set(messages
-    .filter((m) => m.labelIds?.includes('SENT') && [...(m.toHeaders ?? []), headerOf(m, 'cc'), headerOf(m, 'bcc')].some((h) => plainMailboxList(h).includes(person)))
+    .filter((m) => m.labelIds?.includes('SENT') && which(m) && [...(m.toHeaders ?? []), headerOf(m, 'cc'), headerOf(m, 'bcc')].some((h) => plainMailboxList(h).includes(person)))
     .map((m) => headerOf(m, 'message-id').trim().replace(/^<|>$/g, '')).filter(Boolean));
-  const message = messages.find((m) => senderOf(m) === person
+  return messages.filter((m) => senderOf(m) === person
     && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs) // a request made before this enrollment was the earlier one's
     && isPersonalMail(m)
     && citedMessageIds(m).some((id) => sentToThem.has(id))
-    && isSenderAuthenticated(m.authenticationResults, person)
-    && readOptOut(m.bodyText, m.from) === 'opt_out');
-  return message ? { address: person, message } : null;
+    && isSenderAuthenticated(m.authenticationResults, person));
+}
+
+/**
+ * The person answered the very email this enrollment sent (its recorded id): they are kept out of automated outreach, whatever they wrote and whatever this sequence does on a reply
+ * (setting `reply_stops_outreach_mode` = mark). Throws when that could not be recorded, so that nothing more is sent until it is.
+ */
+async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmailSend, messages: ThreadMessage[]): Promise<'engagement' | 'unsubscribed' | null> {
+  const person = plainMailbox(send.to);
+  const sent = messages.find((m) => m.id === send.messageId);
+  if (!person || !sent) return null;
+  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId).filter((m) => !isAbsenceSubject(m.subject, sent.subject));
+  const mode = replies.length > 0 ? await getReplyStopMode() : 'off';
+  if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
+  if (mode !== 'mark') return null;
+  const answers = replies.map((m) => readOutreachReply(m.bodyText, m.from));
+  const stop = replies[answers.indexOf('stop')];
+  if (stop && (await getReplyOptOutMode()) === 'mark') {
+    await markOptedOut(enrollment, person, stop);
+    return 'unsubscribed';
+  }
+  let inForce = false;
+  for (const [i, m] of replies.entries()) {
+    const marked = await markOutreachStop(enrollment.userId, person, { receivedAt: m.receivedAt, kind: answers[i] === 'other' ? 'replied' : 'not_interested' })
+      .catch(() => ({ stopped: 0, failed: 1, lifted: undefined })); // our database, not the mailbox: its error must not count as an outage of the mailbox
+    if (marked.failed) throw new Error('a reply could not be recorded on the lead');
+    if (marked.stopped) console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply stops automated outreach to this person (${marked.stopped} lead(s) marked)`);
+    if (!marked.lifted) inForce = true;
+  }
+  return inForce ? 'engagement' : null;
 }
 
 /** Marks the person do-not-contact everywhere, trying up to three times; a failure is logged and does not keep the enrollment going. */
@@ -530,6 +563,8 @@ export async function checkNativeMailbox(
             return 'unsubscribed';
           }
           if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
+          const stopped = await stopAfterReply(enrollment, send, messages);
+          if (stopped) return stopped;
           if (exitOnReply) return 'engagement';
         }
         if (superseded) continue;

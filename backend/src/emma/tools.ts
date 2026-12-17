@@ -6873,6 +6873,7 @@ emmaToolRegistry.register({
           // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
           {
             const { outreachGateRefusal } = await import('../services/outreachReadiness');
+            const { authorOfMessage } = await import('../services/outreachStop');
             let sender: any;
             try {
               const { loadSenderConfig } = await import('../services/crmSenderService');
@@ -6883,6 +6884,7 @@ emmaToolRegistry.register({
               userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
               senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
+              answering: () => authorOfMessage(provider, ownerUserId, args.account_id, args.reply_to_message_id),
             }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
             if (refusal) {
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
@@ -6911,6 +6913,7 @@ emmaToolRegistry.register({
             cc: args.cc,
             bcc: args.bcc,
             replyToMessageId: args.reply_to_message_id,
+            ...(args.reply_to_message_id ? {} : { outreach: true }), // ENG-3401: answering a message is a conversation, not outreach
             isHtml: args.is_html,
           });
           return { success: true, messageId: result.messageId, threadId: result.threadId };

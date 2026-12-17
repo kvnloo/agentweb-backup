@@ -2,11 +2,14 @@
  * ENG-3401: reads the replies a connected Gmail mailbox received and finds the people who answered an email it sent with a request to stop. Runs beside the bounce sweep
  * (cron/gmailBounceMonitorCron). What counts as proof and as a request is decided in optOutReply; here: the reply cites an email THIS mailbox sent (exact Message-ID, SENT label) and its
  * author is a recipient of that email. The headers are read first; the body is fetched only for a reply that passed every other check. Mode `detect` only counts.
+ * With `stopMode` (setting `reply_stops_outreach_mode`) the same pass also looks at every reply to an email that carries our outreach mark: whatever it says, the person is kept out of
+ * automated outreach (outreachStop); a bare "stop" is a request to stop there.
  * Logs carry counts and Gmail message ids, never an address or text.
  */
 import { suppressAddress } from './bounceSuppression';
 import type { IEmailService, ThreadMessage } from './emailProviderService';
-import { isPersonalMail, isSenderAuthenticated, readOptOut, senderOf } from './optOutReply';
+import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
+import { markOutreachStop } from './outreachStop';
 import type { ReplyOptOutMode } from './replyOptOutMode';
 
 export interface GmailOptOutSweepResult {
@@ -22,10 +25,21 @@ export interface GmailOptOutSweepResult {
   flagged: number;
   /** Messages whose reading or marking failed: looked at again by the next run. */
   failed: number;
+  /** The rest only with a `stopMode`. Replies by a person to an email that was our outreach... */
+  outreachReplies?: number;
+  /** ...of which a request to stop, or clearly not interested. */
+  stops?: number;
+  notInterested?: number;
+  /** Leads marked as kept out of automated outreach (`stopMode` mark only). */
+  stopped?: number;
+  /** Every message of the window was looked at. */
+  complete?: boolean;
 }
 
 type Provider = Pick<IEmailService, 'listInboundHeaders' | 'getInboundMessage' | 'getSentRecipients'>;
 
+/** The most new messages one pass looks at. */
+const MAX_MESSAGES = 100;
 const SEEN_LIMIT = 50_000;
 /** A reply may be ahead of the Sent search index: one that cites an email not found yet is looked at again until it is this old. */
 const YOUNG_MS = 30 * 60 * 1000;
@@ -40,15 +54,19 @@ export async function sweepGmailOptOuts(
   userId: string,
   accountId: string,
   provider: Provider,
-  opts: { after: Date; mode: Exclude<ReplyOptOutMode, 'off'>; seen: Set<string>; max?: number; /** No new message is begun after this time (ms). */ deadline?: number },
+  opts: { after: Date; mode: ReplyOptOutMode; stopMode?: ReplyOptOutMode; seen: Set<string>; max?: number; /** No new message is begun after this time (ms). */ deadline?: number },
 ): Promise<GmailOptOutSweepResult> {
   const result: GmailOptOutSweepResult = { scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0 };
+  const stopMode = opts.stopMode ?? 'off';
+  const outreach = { replies: 0, stops: 0, notInterested: 0, stopped: 0 };
+  let complete = true;
   if (!provider.listInboundHeaders || !provider.getInboundMessage || !provider.getSentRecipients) return result;
-  // The mode is part of the key: what `detect` only counted is read again after a switch to `mark`.
-  const keyOf = (id: string) => `${opts.mode}|${userId}|${accountId}|${id}`;
-  const inbound = await provider.listInboundHeaders(userId, accountId, { after: opts.after, max: opts.max, skip: (id) => opts.seen.has(keyOf(id)) });
+  // The modes are part of the key: what `detect` only counted is read again after a switch to `mark`.
+  const keyOf = (id: string) => `${opts.mode}/${stopMode}|${userId}|${accountId}|${id}`;
+  const inbound = await provider.listInboundHeaders(userId, accountId, { after: opts.after, max: opts.max ?? MAX_MESSAGES, skip: (id) => opts.seen.has(keyOf(id)) });
+  if (inbound.length >= (opts.max ?? MAX_MESSAGES)) complete = false;
   for (const head of inbound) {
-    if (opts.deadline !== undefined && Date.now() > opts.deadline) break;
+    if (opts.deadline !== undefined && Date.now() > opts.deadline) { complete = false; break; }
     result.scanned++;
     try {
       const refs = citedMessageIds(head);
@@ -57,11 +75,15 @@ export async function sweepGmailOptOuts(
 
       let foundSent = false;
       let isRecipient = false;
+      let ourOutreach: { subject: string } | null = null; // the cited email that was sent to them as outreach
       for (const ref of refs) {
         const sent = await provider.getSentRecipients(userId, accountId, ref);
         if (!sent) continue;
         foundSent = true;
-        if (sent.recipients.includes(sender)) { isRecipient = true; break; }
+        if (!sent.recipients.includes(sender)) continue;
+        isRecipient = true;
+        if (sent.outreach) ourOutreach = sent;
+        if (ourOutreach || stopMode === 'off') break; // otherwise an earlier email of the conversation may have been the outreach
       }
       if (!isRecipient) {
         const young = !foundSent && Date.now() - (Date.parse(head.receivedAt ?? '') || 0) < YOUNG_MS;
@@ -72,7 +94,7 @@ export async function sweepGmailOptOuts(
       const reply = await provider.getInboundMessage(userId, accountId, head.id);
       if (reply.id !== head.id || senderOf(reply) !== sender || !isPersonalMail(reply)) { opts.seen.add(keyOf(head.id)); continue; }
       result.replies++;
-      const reading = readOptOut(reply.bodyText, reply.from);
+      const reading = opts.mode === 'off' ? 'none' : readOptOut(reply.bodyText, reply.from);
       if (reading === 'unclear') result.unclear++;
       if (reading === 'opt_out') {
         result.optOuts++;
@@ -84,6 +106,26 @@ export async function sweepGmailOptOuts(
           if (failed > 0) { result.failed++; continue; } // not remembered: the next run tries again
         }
       }
+      if (ourOutreach && stopMode !== 'off' && !isAbsenceSubject(reply.subject, ourOutreach.subject)) {
+        const answer = readOutreachReply(reply.bodyText, reply.from);
+        outreach.replies++;
+        if (answer === 'stop') outreach.stops++;
+        if (answer === 'not_interested') outreach.notInterested++;
+        const doNotContact = opts.mode === 'mark' && answer === 'stop';
+        if (stopMode === 'mark' && !(doNotContact && reading === 'opt_out')) { // a clear request was just marked above
+          let failed: number;
+          if (doNotContact) {
+            const r = await suppressAddress({ userId }, sender, { reason: 'opted-out', note: `Asked to stop in a reply to an outreach email sent from a connected Gmail mailbox (message ${reply.id})`, askedAt: reply.receivedAt });
+            result.flagged += r.flagged;
+            failed = r.failed;
+          } else {
+            const r = await markOutreachStop(userId, sender, { receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : 'not_interested' });
+            outreach.stopped += r.stopped;
+            failed = r.failed;
+          }
+          if (failed > 0) { result.failed++; continue; }
+        }
+      }
       opts.seen.add(keyOf(head.id));
     } catch (error) {
       result.failed++;
@@ -91,5 +133,6 @@ export async function sweepGmailOptOuts(
     }
   }
   for (const key of opts.seen) { if (opts.seen.size <= SEEN_LIMIT) break; opts.seen.delete(key); } // oldest first
+  if (stopMode !== 'off') Object.assign(result, { outreachReplies: outreach.replies, stops: outreach.stops, notInterested: outreach.notInterested, stopped: outreach.stopped, complete: complete && result.failed === 0 });
   return result;
 }

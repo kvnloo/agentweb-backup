@@ -86,6 +86,7 @@ export type ExitReason =
   | 'completed_no_sends'
   | 'converted'
   | 'engagement'
+  | 'replied' // to another outreach email of ours (services/outreachStop)
   | 'unsubscribed'
   | 'bounced'
   | 'manual'
@@ -246,6 +247,8 @@ export interface SequenceEnrollment {
   enrolledAt: string;
   /** Set only when the list's auto-enrolment created it (ENG-3401). */
   autoEnrolled?: boolean;
+  /** Set when the person's own action (a form) enrolled them: an earlier reply of theirs does not stop it (ENG-3401). */
+  inbound?: boolean;
   lastEmailSentAt?: string;
   /** Absent on enrollments whose emails all predate ENG-3401. */
   emailSends?: SequenceEmailSend[];
@@ -280,6 +283,8 @@ export interface CreateEnrollmentInput {
   identityCandidates?: string[];
   /** Enrolled by the list's auto-enrolment when a lead arrived (a form, a webhook, the CRM), not picked by a person or an agent: see the outreach gate in the worker. */
   autoEnrolled?: boolean;
+  /** Enrolled because the person sent a form, whether or not they were already a lead. */
+  inbound?: boolean;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -561,6 +566,7 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
     status: 'active',
     enrolledAt: ts,
     ...(input.autoEnrolled ? { autoEnrolled: true } : {}),
+    ...(input.inbound ? { inbound: true } : {}),
   };
 
   const candidates = allEnrollmentCandidates(input);
@@ -609,9 +615,11 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
  */
 async function bulkEnroll(
   inputs: CreateEnrollmentInput[],
-): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[] }> {
+): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[]; skippedReplied?: number; skippedNotInterested?: number; skippedNote?: string }> {
   let enrolled = 0;
   let skipped = 0;
+  const leftOut = { replied: 0, not_interested: 0 };
+  const stopOf = await stopCheck(inputs);
   const enrolledLeadIds: string[] = [];
 
   for (const input of inputs) {
@@ -628,6 +636,12 @@ async function bulkEnroll(
       skipped++;
       continue;
     }
+    const stop = input.inbound ? null : await stopOf?.(input);
+    if (stop) {
+      skipped++;
+      leftOut[stop]++;
+      continue;
+    }
     const result = await enrollLead(input);
     if (!result) {
       skipped++;
@@ -637,7 +651,26 @@ async function bulkEnroll(
     enrolledLeadIds.push(input.leadId);
   }
 
-  return { enrolled, skipped, enrolledLeadIds };
+  if (leftOut.replied + leftOut.not_interested === 0) return { enrolled, skipped, enrolledLeadIds };
+  const { leftOutNote } = await import('./outreachStop');
+  return {
+    enrolled, skipped, enrolledLeadIds,
+    ...(leftOut.replied ? { skippedReplied: leftOut.replied } : {}),
+    ...(leftOut.not_interested ? { skippedNotInterested: leftOut.not_interested } : {}),
+    skippedNote: leftOutNote(leftOut.replied, leftOut.not_interested),
+  };
+}
+
+/** ENG-3401: who replied to our outreach is not enrolled (services/outreachStop; imported here because that module reads the CRM). Null when nobody is stopped. */
+async function stopCheck(inputs: CreateEnrollmentInput[]) {
+  if (inputs.length === 0 || inputs.every((i) => i.inbound)) return null;
+  return (await import('./outreachStop')).enrollmentStopCheck(inputs[0].userId);
+}
+
+/** enrollLead for a caller with one lead: null also when the person replied to our outreach. */
+async function enrollOneLead(input: CreateEnrollmentInput): Promise<SequenceEnrollment | null> {
+  if (await (await stopCheck([input]))?.(input)) return null;
+  return enrollLead(input);
 }
 
 /**
@@ -1133,7 +1166,7 @@ export const dripSequenceDb = {
   getAllSequencesByTriggerType,
 
   // Enrollments
-  enrollLead,
+  enrollLead: enrollOneLead,
   bulkEnroll,
   getEnrollment,
   getActiveEnrollment,

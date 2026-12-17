@@ -1153,6 +1153,7 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
+        outreach: true,
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
