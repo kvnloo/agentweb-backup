@@ -17,6 +17,8 @@ const seen = new Set<string>();
 let running = false; // a slow mailbox must not let runs pile up
 /** One mailbox gets this long per run: a hung Gmail call must not stop the monitor for every mailbox until the server restarts. */
 const ACCOUNT_TIMEOUT_MS = 3 * 60 * 1000;
+/** Mailboxes whose sweep is still running (a timed-out sweep is not cancelled): they are skipped until it ends, so a hung mailbox never collects a second sweep. */
+const inFlight = new Set<string>();
 const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => new Promise<T>((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error(`timed out after ${Math.round(ms / 1000)} s`)), ms);
   work.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
@@ -56,8 +58,13 @@ async function runOnce(summary: GmailBounceMonitorSummary, now: Date): Promise<G
       && Array.isArray(a.config.granted_scopes) && a.config.granted_scopes.some((s: string) => READ_SCOPE.test(String(s))));
     for (const account of accounts) {
       summary.accounts++;
+      const flight = `${user.userId}|${account.account_id}`;
+      if (inFlight.has(flight)) continue;
       try {
-        const r = await withTimeout(sweepGmailBounces(user.userId, account.account_id, gmailService, { after, seen }), ACCOUNT_TIMEOUT_MS);
+        const sweep = sweepGmailBounces(user.userId, account.account_id, gmailService, { after, seen });
+        inFlight.add(flight);
+        sweep.then(() => inFlight.delete(flight), () => inFlight.delete(flight));
+        const r = await withTimeout(sweep, ACCOUNT_TIMEOUT_MS);
         summary.scanned += r.scanned; summary.ours += r.ours; summary.flagged += r.flagged; summary.failed += r.failed;
       } catch (error) {
         summary.failed++;

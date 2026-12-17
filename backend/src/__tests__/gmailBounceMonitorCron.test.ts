@@ -42,12 +42,13 @@ describe('runGmailBounceMonitor', () => {
   it('a mailbox whose Gmail call never returns is given up after the limit, so the next mailbox is still read and the monitor is not stuck', async () => {
     jest.useFakeTimers();
     try {
-      mockScan.mockResolvedValue([{ userId: 'u1', connected_accounts: [gmail('a@x.com'), gmail('b@x.com')] }]);
+      mockScan.mockResolvedValue([{ userId: 'u9', connected_accounts: [gmail('hung@x.com'), gmail('ok@x.com')] }]);
       mockSweep.mockImplementationOnce(() => new Promise(() => {})).mockResolvedValueOnce({ scanned: 1, ours: 0, flagged: 0, ignored: 1, failed: 0 });
       const run = runGmailBounceMonitor();
       await jest.advanceTimersByTimeAsync(3 * 60 * 1000 + 1000);
       expect(await run).toMatchObject({ accounts: 2, scanned: 1, failed: 1 });
-      expect(await runGmailBounceMonitor()).toMatchObject({ accounts: 2, failed: 0 }); // the next run is not blocked by the hung one
+      expect(await runGmailBounceMonitor()).toMatchObject({ accounts: 2, failed: 0 }); // the next run is not blocked by the hung one...
+      expect(mockSweep.mock.calls.map((c) => c[1])).toEqual(['hung@x.com', 'ok@x.com', 'ok@x.com']); // ...and the hung mailbox is not swept again while its first sweep is still running
     } finally {
       jest.useRealTimers();
     }
