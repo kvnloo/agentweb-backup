@@ -89,8 +89,8 @@ export async function reserveDirectSend(
   const read = new Set(recipients.flatMap((r) => addressesOf(r)));
   const people = [...read].filter((a) => ![...read].some((b) => b !== a && b.endsWith(`'${a}`))).length;
   // ...but a real second recipient can look like such a tail (o'neil@x and neil@x): also count the written pieces that hold an address, and take the higher.
-  const pieces = recipients.flatMap((r) => (Array.isArray(r) ? r.flat(Infinity) : [r])).filter((r): r is string => typeof r === 'string')
-    .flatMap((r) => r.split(/[,;]/)).filter((p) => p.includes('@')).length;
+  const pieces = new Set(recipients.flatMap((r) => (Array.isArray(r) ? r.flat(Infinity) : [r])).filter((r): r is string => typeof r === 'string')
+    .flatMap((r) => r.split(/[,;]/)).map((p) => p.trim().toLowerCase()).filter((p) => p.includes('@'))).size;
   const recipientCount = Math.max(people, pieces);
   const mailbox = chosen.sender.email;
   const refusal = (limit: number): DirectSendRefusal => ({
