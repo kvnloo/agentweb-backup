@@ -79,7 +79,7 @@ describe('loadSenderConfigStrict: what cannot be read is an error, not "no sende
     mockGetSettingConsistent.mockResolvedValueOnce(null);
     expect((await loadSenderConfigStrict('u1')).senders).toEqual([]);
   });
-  it.each(['{not json', '[]', 'null', '"x"', JSON.stringify({ senders: 'nope' })])('refuses %j', async (value) => {
+  it.each(['{not json', '[]', 'null', '"x"', JSON.stringify({ senders: 'nope' }), JSON.stringify({ senders: [null] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: '0' }] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: -1 }] }), JSON.stringify({ senders: [{ id: 's1', email: 'a@x', dailyLimit: 2.5 }] })])('refuses %j', async (value) => {
     mockGetSettingConsistent.mockResolvedValueOnce({ settingValue: value });
     await expect(loadSenderConfigStrict('u1')).rejects.toThrow();
   });
