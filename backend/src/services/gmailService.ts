@@ -676,6 +676,8 @@ export class GmailService implements IEmailService {
     // bring back an unrelated sent email, whose recipients would then be taken as proof.)
     const ids = (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'message-id').map((h) => String(h.value ?? '').trim().replace(/^<|>$/g, ''));
     if (ids.length !== 1 || ids[0] !== id) return null;
+    // And it must really be in Sent by its label, not only because the search said `in:sent` (the search text holds the stranger's id).
+    if (!(m.labelIds || []).includes('SENT')) return null;
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
     // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
     const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
