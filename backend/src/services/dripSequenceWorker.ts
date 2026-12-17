@@ -17,6 +17,7 @@ import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
 import { SenderLimitUnverifiedError } from './senderUsageTracker';
+import { SenderAddressNotAllowedError } from './senderAddressPolicy';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
@@ -194,7 +195,7 @@ async function runDuePass(): Promise<DripPassStats> {
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
       }
-      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError) {
+      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError || err instanceof SenderAddressNotAllowedError) {
         // ENG-3401: a step the owner has to fix. Nothing was sent. Retrying every tick cannot succeed, so back off; kept SHORT for the same reason as
         // the pinned account below (an edit does not reset nextSendAt). One line, not an error with a stack: a large sequence holds many leads at once.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();

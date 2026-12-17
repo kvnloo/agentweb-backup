@@ -17,6 +17,7 @@ import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type Sen
 import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM, isMailboxSender } from './crmSenderTypes';
 import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifiedError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
+import { assertSenderAddressAllowed, formatFromLine } from './senderAddressPolicy';
 
 export { SenderDailyLimitExceededError };
 
@@ -107,6 +108,8 @@ export async function sendAsSender(
     if (params.bcc) {
       throw new SenderSendError(sender, 'This Resend sender does not support bcc.');
     }
+    // ENG-3401: an address sent through AgentWeb's Resend account must be on one of this account's own sending domains (see senderAddressPolicy).
+    await assertSenderAddressAllowed(userId, sender.email, sender.fromName);
   } else {
     const platform = resolvePlatform(sender);
     await bootstrapEmailProviders();
@@ -149,7 +152,7 @@ export async function sendAsSender(
   // in senderUsageTrackerFactory.ts's release(): a reservation left consumed despite an
   // unclear outcome is the safe direction to be wrong in.
   if (sender.senderProvider === 'resend') {
-    const from = sender.fromName ? `${sender.fromName} <${sender.email}>` : sender.email;
+    const from = formatFromLine(sender.email, sender.fromName);
     const result = await resendService.sendEmail({
       from,
       to: params.to,

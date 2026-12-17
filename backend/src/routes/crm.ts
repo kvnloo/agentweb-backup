@@ -271,9 +271,10 @@ import {
   serializeSender,
   validateSender,
   senderSettingName,
-  resolveSenderForSend,
+  resolveSenderForRouteSend,
   normalizeSender,
 } from '../services/crmSenderService';
+import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError } from '../services/emailDomainClaimService';
@@ -6798,15 +6799,12 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     }
 
     // ENG-266 Part 3: route through the sender's real provider. If senderId/senderEmail
-    // don't resolve to a configured sender (an older client, or an ad-hoc address),
-    // fall back to a synthesized resend sender from the raw fields — same as before.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    // don't resolve to a configured sender (an older client, or an ad-hoc address), the
+    // raw fields are used as a resend sender. ENG-3401: an ad-hoc sender address must
+    // belong to the account; resolveSenderForRouteSend refuses it otherwise.
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    const sender: CrmSender = senderChoice.sender;
 
     let sendResult;
     try {
@@ -6881,16 +6879,12 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
       return res.status(409).json({ code: 'do_not_contact', message: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(lead) ?? 'do-not-contact'}). Change their status first if that is wrong.` });
     }
 
-    // ENG-266 Part 3: route through the sender's real provider, same fallback as send-email.
+    // ENG-266 Part 3: route through the sender's real provider, same fallback (and ENG-3401 check) as send-email.
     // messageId here is best-effort (see sendAsSender's replyToMessageId docs) — it only
     // "worked" as an RFC In-Reply-To before because every send was hardcoded to Resend.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    const sender: CrmSender = senderChoice.sender;
 
     let sendResult;
     try {
@@ -7577,14 +7571,11 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
 
     // ENG-266 Part 3: route through the sender's real provider. senderId is preferred and
     // unambiguous; senderEmail is the legacy fallback for older clients — falls back to a
-    // synthesized resend sender if nothing configured matches (same as before).
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    // resend sender from the raw fields if nothing configured matches, and only when that
+    // address belongs to the account (ENG-3401).
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    const sender: CrmSender = senderChoice.sender;
 
     const list = await crmDb.getLeadListById(listId);
     if (!list) {
@@ -7986,13 +7977,9 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback as the
     // other send sites). No lead cap here — test sends are inherently small.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    const sender: CrmSender = senderChoice.sender;
 
     let sent = 0;
     let failedCount = 0;
