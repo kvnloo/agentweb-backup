@@ -85,6 +85,7 @@ jest.mock('../services/db', () => ({
       row.claimToken = null;
     }),
   },
+  userDb: { getUserById: jest.fn(async () => ({ userId: OWNER, emailDomains: [{ domain: 'acme.com' }] })) }, // ENG-3401: the sender's domain is the account's own
 }));
 
 import { agentModeService } from '../services/agentModeService';

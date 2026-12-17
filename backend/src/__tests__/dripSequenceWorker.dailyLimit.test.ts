@@ -64,6 +64,7 @@ jest.mock('../services/sendAsSender', () => {
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
+import { SenderAddressNotAllowedError } from '../services/senderAddressPolicy';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
 
@@ -156,6 +157,25 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
     const wait = Date.parse(mockDb.snoozeEnrollment.mock.calls[0][1] as string) - Date.now();
     expect(wait).toBeGreaterThan(25 * 60 * 1000);
     expect(wait).toBeLessThanOrEqual(30 * 60 * 1000);
+  });
+
+  it('ENG-3401: waits 30 minutes, without advancing, when the sender address is not on a domain of the account', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue(emailSequence as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    mockSendAsSender.mockRejectedValue(new SenderAddressNotAllowedError('Not sent: pick another sender'));
+
+    const before = Date.now();
+    const stats = await processDueEnrollments();
+
+    expect(stats).toMatchObject({ errors: 0, sent: 0 }); // held for the owner to fix, like an unknown step sender
+    expect(mockDb.releaseEnrollmentClaim).not.toHaveBeenCalled();
+    expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    const wait = new Date(mockDb.snoozeEnrollment.mock.calls[0][1]).getTime() - before;
+    expect(wait).toBeGreaterThanOrEqual(30 * 60 * 1000);
+    expect(wait).toBeLessThan(31 * 60 * 1000);
   });
 
   it('releases the claim (immediate retry) for an unrelated send failure', async () => {

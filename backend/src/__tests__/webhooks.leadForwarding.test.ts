@@ -23,6 +23,8 @@ jest.mock('../services/db', () => ({
     updateLead: jest.fn(),
     getLeadById: jest.fn(),
   },
+  // ENG-3401: the auto-reply's sender must be on a domain registered to the list owner.
+  userDb: { getUserById: jest.fn(async () => ({ userId: 'user_123', emailDomains: [{ domain: 'acme.com' }] })) },
 }));
 
 jest.mock('../services/dripSequenceDb', () => ({
@@ -1064,6 +1066,22 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
           'list_123',
           'lead_auto',
           expect.objectContaining({ emailDraft: null, lastAutoSendAt: expect.any(String) })
+        );
+      });
+
+      it('ENG-3401: skips auto-send when the sender is not on a sending domain of the list owner', async () => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+        (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
+        (agentModeService.getCrmSenders as jest.Mock).mockResolvedValue({ ...mockSenders, senders: [{ id: 'sender_1', email: 'sales@other.com', fromName: 'Acme Sales' }] });
+
+        await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'lead@example.com', firstName: 'Auto' });
+        await new Promise((r) => setTimeout(r, 200));
+
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(leadListAlertService.notifyLeadListOwnerIfConfigured).toHaveBeenCalledWith(
+          expect.anything(), expect.anything(), 'api.lead_added',
+          expect.objectContaining({ autoSendStatus: 'skipped_sender_not_allowed' }),
+          expect.any(String),
         );
       });
 
