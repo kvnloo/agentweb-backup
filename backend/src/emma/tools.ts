@@ -6888,6 +6888,15 @@ emmaToolRegistry.register({
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
+          // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
+          let unsubscribe: { body: string; headers?: Record<string, string> };
+          try {
+            const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
+            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html });
+          } catch (e) {
+            console.error('[Emma] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+            return { success: false, blocked: true, error: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.', reason: 'unsubscribe_unavailable' };
+          }
           // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
           {
             const { reserveDirectSend } = await import('../services/directSendCap');
@@ -6897,7 +6906,8 @@ emmaToolRegistry.register({
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,
             subject: args.subject,
-            body: args.body,
+            body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
+            ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
             cc: args.cc,
             bcc: args.bcc,
             replyToMessageId: args.reply_to_message_id,
