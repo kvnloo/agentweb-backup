@@ -45,15 +45,22 @@ let warnedMissing = false;
 let warnedClock = false;
 const inflight = new Set();
 
-/** Starts a send of what is queued and already on disk (two passes: the second takes what arrived during the first), tracked so that shutdown waits for it. Never throws. */
+/**
+ * Starts a send of what is queued and already on disk (two passes: the second takes what arrived during the first), tracked so that shutdown waits for it. Never throws.
+ * Resolves true only when the platform handled our rows (the rule deliverSignups uses): a refusal for a reason that is not ours, a busy answer, a timeout or an outage is false,
+ * so a caller that must not lose its rows (the daily usage job) can try again.
+ */
 function sendQueuedNow(sender) {
   const run = (async () => {
+    let last;
     for (let pass = 0; pass < 2; pass++) {
-      if (Date.now() < quietUntil) return;
-      const last = await sender.send();
-      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return; }
+      if (Date.now() < quietUntil) return false;
+      last = await sender.send();
+      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return false; }
     }
-  })().catch((e) => failOpen(e));
+    if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return false;
+    return last.ok === true || ['rows_refused', 'refused_before', 'rows_missing'].includes(last.error);
+  })().catch((e) => { failOpen(e); return false; });
   inflight.add(run);
   run.finally(() => inflight.delete(run));
   return run;
