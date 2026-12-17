@@ -607,7 +607,7 @@ async function bulkEnroll(
       skipped++;
       continue;
     }
-    const stop = input.inbound ? null : await stopOf?.(input);
+    const stop = input.inbound ? null : stopOf?.(input);
     if (stop) {
       skipped++;
       leftOut[stop]++;
@@ -632,15 +632,15 @@ async function bulkEnroll(
   };
 }
 
-/** ENG-3401: who replied to our outreach is not enrolled (services/outreachStop; imported here because that module reads the CRM). Null when nobody is stopped. */
+/** ENG-3401: who replied to our outreach is not enrolled (services/outreachStop, imported here because that module reads the CRM): one batch read for all of them. Null when nobody is stopped. */
 async function stopCheck(inputs: CreateEnrollmentInput[]) {
   if (inputs.length === 0 || inputs.every((i) => i.inbound)) return null;
-  return (await import('./outreachStop')).enrollmentStopCheck(inputs[0].userId);
+  return (await import('./outreachStop')).enrollmentStops(inputs[0].userId, inputs);
 }
 
 /** enrollLead for a caller with one lead: null also when the person replied to our outreach. */
 async function enrollOneLead(input: CreateEnrollmentInput): Promise<SequenceEnrollment | null> {
-  if (await (await stopCheck([input]))?.(input)) return null;
+  if (!input.inbound && (await stopCheck([input]))?.(input)) return null;
   return enrollLead(input);
 }
 

@@ -1,6 +1,6 @@
 import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
 import { recipientTrust } from '../services/contactGuard';
-import { outreachStopNotice, resumeOutreach } from '../services/outreachStop';
+import { outreachStopNotice, resumeOutreach, stoppedAmong, isStoppedLead } from '../services/outreachStop';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -2837,7 +2837,7 @@ router.get('/lists/:listId/leads/:leadId', async (req: Request, res: Response) =
       return res.status(404).json({ message: 'Lead not found' });
     }
 
-    const notice = await outreachStopNotice(lead); // ENG-3401: why this person gets no automated outreach, in words
+    const notice = await outreachStopNotice([userId, list.userId], lead); // ENG-3401: why this person gets no automated outreach, in words (from the address's stop)
     res.json(notice ? { ...sanitizeLeadForResponse(lead, userId), outreachStopNotice: notice } : sanitizeLeadForResponse(lead, userId));
   } catch (error: any) {
     console.error('Error fetching lead:', error);
@@ -3184,7 +3184,7 @@ router.post('/lists/:listId/leads/:leadId/resume-outreach', async (req: Request,
     const userId = authReq.user?.userId;
     const { listId, leadId } = req.params;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
-    if (authReq.isSelfCall === true) return res.status(403).json({ code: 'person_only', message: 'This person replied to your outreach. Only a person can bring them back, on the contact page in the CRM.' });
+    if (authReq.isSelfCall === true) return res.status(403).json({ code: 'person_only', message: 'Only a person can bring this contact back, on the contact page in the CRM.' });
     const list = await crmDb.getLeadListById(listId);
     if (!list) return res.status(404).json({ message: 'Lead list not found' });
     if (!(await canDestructiveCrmList(userId, list))) return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
@@ -7238,8 +7238,11 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
     const smartlead = leads.filter((l: any) => l.email && !isDoNotContact(l) && isPushedToSmartlead(l)).length;
     // Lemlist the same way; a lead in both is counted under Smartlead only, as the send does.
     const lemlist = leads.filter((l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && isPushedToLemlist(l)).length;
+    // ENG-3401: people who replied to the customer's outreach are left out like do-not-contact (the send does the same), and counted.
+    const stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    const repliedCount = leads.filter((l: any) => l.email && !isDoNotContact(l) && isStoppedLead(stopped, l)).length;
     const sendable = leads.filter((l: any) =>
-      l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && validationStatus(l) !== 'undeliverable' && isEligibleGroupEmailRecipient(l.email),
+      l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && validationStatus(l) !== 'undeliverable' && isEligibleGroupEmailRecipient(l.email),
     );
     // ENG-2996: mirrors the send's opt-in excludeUnvalidated filter.
     const unvalidatedCount = excludeUnvalidated === true ? sendable.filter((l: any) => !isValidatedDeliverable(l)).length : 0;
@@ -7260,6 +7263,8 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
       smartleadCount: smartlead,
       /** Left out because they are in one of the customer's Lemlist campaigns. */
       lemlistCount: lemlist,
+      /** Left out because they replied to one of the customer's outreach emails (ENG-3401). */
+      repliedCount,
       noEmailCount,
       undeliverableCount,
       riskyCount,
@@ -7309,8 +7314,9 @@ router.post('/lists/:listId/group-email/prepare', async (req: Request, res: Resp
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
     // Only consider eligible leads (have email, not do-not-contact/unsubscribed, valid syntax/domain)
+    const stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email)); // ENG-3401, as the send
     const eligibleLeads = leads.filter(
-      (l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && isEligibleGroupEmailRecipient(l.email),
+      (l: any) => l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && isEligibleGroupEmailRecipient(l.email),
     );
     const eligibleCount = eligibleLeads.length;
 
@@ -7651,6 +7657,18 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     eligibleLeads = eligibleLeads.filter((l: any) => !isPushedToLemlist(l));
     const skippedLemlist = beforeLemlistCount - eligibleLeads.length;
 
+    // ENG-3401: people who replied to the customer's outreach are left out like do-not-contact, and counted. A person writing to one of them uses the one-off send.
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>;
+    try {
+      stopped = await stoppedAmong([userId, list.userId], eligibleLeads.map((l: any) => l.email));
+    } catch (e) {
+      console.error('[crm] group email: could not check who replied, nothing sent:', (e as Error).name);
+      return res.status(503).json({ code: 'replied_unverified', message: 'Nothing was sent: could not check who has replied to your earlier outreach. Try again in a minute.' });
+    }
+    const beforeRepliedCount = eligibleLeads.length;
+    eligibleLeads = eligibleLeads.filter((l: any) => !isStoppedLead(stopped, l));
+    const skippedReplied = beforeRepliedCount - eligibleLeads.length;
+
     // ENG-1194: malformed addresses and provider-disallowed test domains (e.g.
     // example.com) always fail at the provider — same validator preview uses,
     // so preview's eligible count matches what's actually attempted here.
@@ -7740,6 +7758,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         skippedDoNotContact,
         skippedSmartlead,
         skippedLemlist,
+        skippedReplied,
         skippedMissingVars,
         skippedUndeliverable,
         ...(excludeUnvalidated === true ? { skippedUnvalidated } : {}),
@@ -7871,6 +7890,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       skippedDoNotContact,
       skippedSmartlead,
       skippedLemlist,
+      skippedReplied,
       skippedMissingVars,
       skippedUndeliverable,
       ...(excludeUnvalidated === true ? { skippedUnvalidated } : {}),

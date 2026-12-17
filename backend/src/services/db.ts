@@ -11649,21 +11649,18 @@ export const crmDb = {
   },
 
   /**
-   * ENG-3401: writes whether replies keep this lead out of automated outreach (services/outreachStop), only while the row exists and still has the address and the mark that were
-   * read. False when it changed. Touches only `outreachStop` (no updatedAt, like claimLeadEmailDraft).
+   * ENG-3401: the display copy of a reply stop on a lead (the stop itself is a row of its own, services/outreachStopStore). Written only while the row exists and still
+   * has the address that was read, so a copy never lands on a contact whose address changed; null removes it. False when the row changed. Touches only `outreachStop`
+   * (no updatedAt, like claimLeadEmailDraft).
    */
-  async setLeadOutreachStop(
-    read: { listId: string; leadId: string; email?: string; outreachStop?: unknown },
-    stop: { at: string; kind: string; resumedAt?: string; resumedBy?: string },
-  ): Promise<boolean> {
-    const had = read.outreachStop !== undefined;
+  async setLeadOutreachStop(read: { listId: string; leadId: string; email?: string }, stop: { at: string; kind: string } | null): Promise<boolean> {
     try {
       await dynamodb.update({
         TableName: `${TABLE_PREFIX}AW-Leads`,
         Key: { listId: read.listId, leadId: read.leadId },
-        UpdateExpression: 'SET outreachStop = :stop',
-        ConditionExpression: `attribute_exists(leadId) AND ${read.email !== undefined ? 'email = :email' : 'attribute_not_exists(email)'} AND ${had ? 'outreachStop = :read' : 'attribute_not_exists(outreachStop)'}`,
-        ExpressionAttributeValues: { ':stop': stop, ...(read.email !== undefined ? { ':email': read.email } : {}), ...(had ? { ':read': read.outreachStop } : {}) },
+        UpdateExpression: stop ? 'SET outreachStop = :stop' : 'REMOVE outreachStop',
+        ConditionExpression: `attribute_exists(leadId) AND ${read.email !== undefined ? 'email = :email' : 'attribute_not_exists(email)'}`,
+        ...(stop || read.email !== undefined ? { ExpressionAttributeValues: { ...(stop ? { ':stop': stop } : {}), ...(read.email !== undefined ? { ':email': read.email } : {}) } } : {}),
       }).promise();
       return true;
     } catch (err) {

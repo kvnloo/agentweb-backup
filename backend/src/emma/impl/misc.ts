@@ -986,10 +986,14 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean; purpose?: unknown },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
+    // ENG-3401: outreach (the default) is kept from people who replied to earlier outreach; transactional is not, and is still refused to do-not-contact.
+    const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../../services/outreachReadiness');
+    const purpose = sendPurposeOf(params.purpose);
+    if (!purpose) return { success: false, reason: 'purpose_invalid', code: 400, message: 'Invalid purpose', error: PURPOSE_INVALID_MESSAGE };
     const to = (params.to || '').trim();
     if (!to) {
       return { success: false, reason: 'missing_field', code: 400, message: 'Recipient required', error: 'A recipient email address ("to") is required' };
@@ -1124,7 +1128,7 @@ export async function sendEmailFromConfiguredSender(
     {
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
-        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, purpose },
         params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
@@ -1153,7 +1157,8 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
-        outreach: true,
+        ...(purpose === 'outreach' ? { outreach: true } : {}),
+        purpose,
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
@@ -1208,6 +1213,7 @@ export async function sendEmailFromConfiguredSender(
       to,
       from: sender.email,
       subject: params.subject,
+      purpose,
     };
   } catch (error) {
     console.error('AgentMode: Error sending email from configured sender:', error);

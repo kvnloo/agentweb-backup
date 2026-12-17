@@ -1310,6 +1310,13 @@ export async function linkedinOutreach(
   const lapsedList = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
   if (lapsedList) return lapsedList;
 
+  // ENG-3401: a send to a CRM lead (list_id + lead_id) is refused when the lead is do-not-contact or replied to our outreach. Without lead context there is no address to check.
+  if (action === 'send-invite' || action === 'send-message' || action === 'send-inmail') {
+    const { linkedInLeadRefusal } = await import('../../services/outreachStop');
+    const refusal = await linkedInLeadRefusal(userId, args.list_id, args.lead_id);
+    if (refusal) return refusal;
+  }
+
   // Write actions must use an account that is either owned by the calling user or
   // explicitly shared with the org (sharedWithOrg: true). This prevents an LLM from
   // reusing a shared enrichment account_id from a prior get-profile call.

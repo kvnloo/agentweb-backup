@@ -5,7 +5,7 @@
 import { settingsService } from './settingsService';
 
 export const REPLY_OPT_OUT_SETTING = 'reply_opt_out_mode';
-/** The same three values, set the same way: whether a reply to our outreach stops automated outreach to that person (services/replyStop). */
+/** The same three values, set the same way: whether a reply to our outreach stops automated outreach to that person (services/outreachStop). */
 export const REPLY_STOP_SETTING = 'reply_stops_outreach_mode';
 /** `detect` reads and logs counts only; `mark` also sets the person do-not-contact. */
 export type ReplyOptOutMode = 'off' | 'detect' | 'mark';
@@ -30,5 +30,19 @@ export async function getReplyOptOutMode(): Promise<ReplyOptOutMode> {
   return mode === 'unknown' ? 'off' : mode;
 }
 
-/** As above, but a failed read is `unknown`: it marks nobody, and a send to somebody who is already marked is still refused. */
-export const getReplyStopMode = (): Promise<ReplyOptOutMode | 'unknown'> => readMode(REPLY_STOP_SETTING);
+const STOP_MODE_CACHE_MS = 60_000;
+let stopMode: { mode: ReplyOptOutMode; until: number } | null = null;
+
+/**
+ * As above, but a failed read is `unknown`: it marks nobody, and a send to somebody who is already marked is still refused. Read before every step and every agent send,
+ * so a value read is kept a minute (a change takes up to a minute to apply); a failed read is not kept.
+ */
+export async function getReplyStopMode(): Promise<ReplyOptOutMode | 'unknown'> {
+  if (stopMode && stopMode.until > Date.now()) return stopMode.mode;
+  const mode = await readMode(REPLY_STOP_SETTING);
+  stopMode = mode === 'unknown' ? null : { mode, until: Date.now() + STOP_MODE_CACHE_MS };
+  return mode;
+}
+
+/** Tests only: forget the kept value. */
+export function resetReplyStopModeCache(): void { stopMode = null; }

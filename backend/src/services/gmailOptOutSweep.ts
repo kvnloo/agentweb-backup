@@ -2,7 +2,8 @@
  * ENG-3401: reads the replies a connected Gmail mailbox received and finds the people who answered an email it sent with a request to stop. Runs beside the bounce sweep
  * (cron/gmailBounceMonitorCron). What counts as proof and as a request is decided in optOutReply; here: the reply cites an email THIS mailbox sent (exact Message-ID, SENT label) and its
  * author is a recipient of that email. The headers are read first; the body is fetched only for a reply that passed every other check. Mode `detect` only counts.
- * With `stopMode` (setting `reply_stops_outreach_mode`) the same pass also looks at every reply to an email that carries our outreach mark: whatever it says, the person is kept out of
+ * With `stopMode` (setting `reply_stops_outreach_mode`) the same pass also looks at every reply that answers an email recorded as our outreach (outreachStopStore, by its Gmail id): only the
+ * email actually answered (In-Reply-To, or the last References id when that is missing) counts, never an older one of the conversation. Whatever the reply says, the person is kept out of
  * automated outreach (outreachStop); a bare "stop" is a request to stop there.
  * Logs carry counts and Gmail message ids, never an address or text.
  */
@@ -10,6 +11,7 @@ import { suppressAddress } from './bounceSuppression';
 import type { IEmailService, ThreadMessage } from './emailProviderService';
 import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop } from './outreachStop';
+import { isOutreachSent } from './outreachStopStore';
 import type { ReplyOptOutMode } from './replyOptOutMode';
 
 export interface GmailOptOutSweepResult {
@@ -50,6 +52,16 @@ export const citedMessageIds = (m: Pick<ThreadMessage, 'headers'>): string[] => 
   return [...new Set([...raw.matchAll(/<([^<>\s]{1,300})>/g)].map((r) => r[1]))].slice(0, 5);
 };
 
+/** The Message-ID of the email a message answers: its In-Reply-To, or the last id of its References when In-Reply-To is missing. Null when it cites none. */
+export const answeredMessageId = (m: Pick<ThreadMessage, 'headers'>): string | null => {
+  const text = (name: string) => [m.headers[name] ?? ''].flat().join(' ');
+  const ids = (t: string) => [...t.matchAll(/<([^<>\s]{1,300})>/g)].map((r) => r[1]);
+  const inReplyTo = ids(text('in-reply-to').slice(0, 8000));
+  if (inReplyTo.length > 0) return inReplyTo[0];
+  const refs = ids(text('references').slice(-8000)); // the end of a long References is the newest
+  return refs.length > 0 ? refs[refs.length - 1] : null;
+};
+
 export async function sweepGmailOptOuts(
   userId: string,
   accountId: string,
@@ -75,15 +87,23 @@ export async function sweepGmailOptOuts(
 
       let foundSent = false;
       let isRecipient = false;
-      let ourOutreach: { subject: string } | null = null; // the cited email that was sent to them as outreach
-      for (const ref of refs) {
+      const answered = answeredMessageId(head);
+      type Sent = Awaited<ReturnType<NonNullable<Provider['getSentRecipients']>>>;
+      let answeredSent: Sent | undefined; // undefined: not read yet
+      for (const ref of refs) { // the opt-out proof: any email of the conversation this mailbox sent to them (unchanged)
         const sent = await provider.getSentRecipients(userId, accountId, ref);
+        if (ref === answered) answeredSent = sent;
         if (!sent) continue;
         foundSent = true;
         if (!sent.recipients.includes(sender)) continue;
         isRecipient = true;
-        if (sent.outreach) ourOutreach = sent;
-        if (ourOutreach || stopMode === 'off') break; // otherwise an earlier email of the conversation may have been the outreach
+        break;
+      }
+      let ourOutreach: { subject: string } | null = null; // the email answered, sent to them as outreach
+      if (stopMode !== 'off' && answered) {
+        if (answeredSent === undefined) answeredSent = await provider.getSentRecipients(userId, accountId, answered);
+        if (answeredSent) foundSent = true;
+        if (answeredSent && answeredSent.recipients.includes(sender) && await isOutreachSent(accountId, answeredSent.id)) { ourOutreach = answeredSent; isRecipient = true; }
       }
       if (!isRecipient) {
         const young = !foundSent && Date.now() - (Date.parse(head.receivedAt ?? '') || 0) < YOUNG_MS;
@@ -119,7 +139,7 @@ export async function sweepGmailOptOuts(
             result.flagged += r.flagged;
             failed = r.failed;
           } else {
-            const r = await markOutreachStop(userId, sender, { receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : 'not_interested' });
+            const r = await markOutreachStop(userId, sender, { receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : 'not_interested', replyId: reply.id });
             outreach.stopped += r.stopped;
             failed = r.failed;
           }
