@@ -46,10 +46,10 @@ export async function unsubscribeForDirectSend(
   // replaced; otherwise the standard footer (HTML) or a last line (text) is added.
   const html = !!input.isHtml; // the same truthiness the mailbox providers use
   let body: string;
-  if (PLACEHOLDER.test(input.body)) body = input.body.replace(PLACEHOLDER, unsubscribeUrl);
+  if (PLACEHOLDER.test(input.body)) body = input.body.replace(PLACEHOLDER, () => unsubscribeUrl);
   else if (html) {
     const footer = defaultUnsubscribeFooterHtml(unsubscribeUrl);
-    body = /<\/body>/i.test(input.body) ? input.body.replace(/<\/body>/i, `${footer}</body>`) : `${input.body}${footer}`;
-  } else body = `${input.body.replace(/\s+$/, '')}\n\n--\nUnsubscribe: ${unsubscribeUrl}\n`;
+    body = /<\/body>/i.test(input.body) ? input.body.replace(/<\/body>/i, () => `${footer}</body>`) : `${input.body}${footer}`;
+  } else body = `${input.body.trimEnd()}\n\n--\nUnsubscribe: ${unsubscribeUrl}\n`; // trimEnd: /\s+$/ is quadratic on a long run of spaces
   return { body, headers: listUnsubscribeHeaders(oneClickUrl) };
 }

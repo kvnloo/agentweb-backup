@@ -240,7 +240,6 @@ function parseAddresses(value: unknown): { addresses: string[]; strictAddresses:
   return { addresses: [...out], strictAddresses: [...strict], oversize, invalid };
 }
 
-/** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
 /**
  * The lead rows of ours (the caller's or the mailbox owner's, or their org's) that carry exactly this address (ENG-3401: the unsubscribe link of a
  * direct send names one of them). Same ownership rule as blockedRecipients; lower-cased exact match; at most `cap` rows read.
@@ -258,6 +257,7 @@ export async function ourLeadRowsFor(userIds: Array<string | undefined>, address
   return mine;
 }
 
+/** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
 export function addressesOf(value: unknown): string[] {
   return parseAddresses(value).addresses;
 }

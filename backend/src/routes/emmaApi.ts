@@ -439,7 +439,7 @@ router.post('/email', async (req: Request, res: Response) => {
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {
           to: req.body.to,
           subject: req.body.subject,
-          body: unsubscribe.body,
+          body: unsubscribe.headers ? unsubscribe.body : req.body.body, // exactly as sent when no link was added
           ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
           cc: req.body.cc,
           bcc: req.body.bcc,

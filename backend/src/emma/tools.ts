@@ -6906,7 +6906,7 @@ emmaToolRegistry.register({
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,
             subject: args.subject,
-            body: unsubscribe.body,
+            body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
             ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
             cc: args.cc,
             bcc: args.bcc,
