@@ -15,6 +15,12 @@ export const GMAIL_BOUNCE_WINDOW_MS = 4 * 60 * 60 * 1000;
 const READ_SCOPE = /gmail\.readonly|gmail\.modify|mail\.google\.com/;
 const seen = new Set<string>();
 let running = false; // a slow mailbox must not let runs pile up
+/** One mailbox gets this long per run: a hung Gmail call must not stop the monitor for every mailbox until the server restarts. */
+const ACCOUNT_TIMEOUT_MS = 3 * 60 * 1000;
+const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => new Promise<T>((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(`timed out after ${Math.round(ms / 1000)} s`)), ms);
+  work.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+});
 
 export interface GmailBounceMonitorSummary {
   accounts: number;
@@ -51,7 +57,7 @@ async function runOnce(summary: GmailBounceMonitorSummary, now: Date): Promise<G
     for (const account of accounts) {
       summary.accounts++;
       try {
-        const r = await sweepGmailBounces(user.userId, account.account_id, gmailService, { after, seen });
+        const r = await withTimeout(sweepGmailBounces(user.userId, account.account_id, gmailService, { after, seen }), ACCOUNT_TIMEOUT_MS);
         summary.scanned += r.scanned; summary.ours += r.ours; summary.flagged += r.flagged; summary.failed += r.failed;
       } catch (error) {
         summary.failed++;
