@@ -44,7 +44,7 @@ beforeEach(() => {
   chats = [{ id: 'chat-1', attendee_provider_id: 'prov-ada', timestamp: `${ago(0.1)}#${n++}` }, { id: 'chat-2', attendee_provider_id: 'a-friend', timestamp: ago(0.1) }];
   Object.assign(db, {
     getSequencesThatInvite: jest.fn(async () => sequences),
-    listEnrollmentsForSequence: jest.fn(async (id: string) => Object.values(rows).filter((r: any) => r.sequenceId === id).map((r: any) => ({ ...r }))),
+    listWatchedLinkedInEnrollments: jest.fn(async (id: string) => Object.values(rows).filter((r: any) => r.sequenceId === id).map((r: any) => ({ ...r }))),
     getEnrollment: jest.fn(async (id: string) => rows[id]),
     exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; }),
     claimLinkedInReplyAlert: jest.fn(async (u: string, p: string) => { if (alertClaims[`${u}#${p}`]) return false; alertClaims[`${u}#${p}`] = 1; return true; }),
@@ -69,7 +69,7 @@ it('a reply ends the enrollment, is on the timeline once, and the owner is told 
   expect(event).toHaveBeenCalledTimes(1);
   expect(event.mock.calls[0][0]).toMatchObject({ eventId: 'linkedin_msg_pm1', emailDomain: 'linkedin-list-1', leadEmail: 'https://www.linkedin.com/in/ada/', eventType: 'linkedin.message.received', text: 'Yes, call me' });
   expect(alert).toHaveBeenCalledTimes(1);
-  expect(alert.mock.calls[0].slice(2, 4)).toEqual(['email.received', { source: 'linkedin', replyText: 'Yes, call me' }]);
+  expect(alert.mock.calls[0].slice(2, 4)).toEqual(['email.received', { source: 'linkedin', replyText: 'Yes, call me', campaign: 'S' }]);
 });
 
 it.each([['completed'], ['exited'], ['completed_no_sends']])('a reply after the sequence ended (%s): told, and the enrollment is left as it is', async (status) => {
@@ -100,7 +100,7 @@ it('the same person in two customers\' accounts: each owner is told of their own
 it('a file without text is a reply; the alert has no words to quote', async () => {
   messages[0].text = null;
   await runLinkedInReplyWatch();
-  expect(alert.mock.calls[0][3]).toEqual({ source: 'linkedin', replyText: undefined });
+  expect(alert.mock.calls[0][3]).toEqual({ source: 'linkedin', replyText: undefined, campaign: 'S' });
 });
 
 it('an alert that fails is tried again by the next run; nothing is lost and nothing is doubled', async () => {
@@ -117,6 +117,17 @@ it.each(['getEnrollment', 'exitEnrollment', 'claimLinkedInReplyAlert', 'markLink
   await runLinkedInReplyWatch(); await runLinkedInReplyWatch();
   expect(alert).toHaveBeenCalledTimes(1);
   expect(rows.e1).toMatchObject({ status: 'exited:engagement', linkedInReplyAt: expect.any(String) });
+});
+
+it.each([
+  ['our own note', { is_sender: 1 }],
+  ['somebody else in the conversation', { sender_id: 'prov-other' }],
+  ['a group the lead is in', { chat_type: 1 }],
+])('%s is not a reply', async (_n, over) => {
+  messages = [{ ...messages[0], ...over }];
+  await runLinkedInReplyWatch();
+  expect(rows.e1.status).toBe('active');
+  expect(alert).not.toHaveBeenCalled();
 });
 
 it('a conversation that moved without a reply (our own note) is read once, not every run', async () => {
@@ -160,13 +171,14 @@ it('the contact was deleted since: nobody to tell about, and it is not looked at
 describe('the words the owner reads', () => {
   it('a LinkedIn reply', () => {
     expect(replyAlertProduct('email.received', { source: 'linkedin' })).toBe('LinkedIn');
-    const mail = buildSmartleadReplyAlertEmail({ product: 'LinkedIn', leadName: 'Ada Lovelace', leadEmail: 'ada@engines.io', listName: 'Leads', replyText: 'Yes <b>call</b> me', receivedAt: '2026-12-20T10:00:00Z' });
+    const mail = buildSmartleadReplyAlertEmail({ product: 'LinkedIn', leadName: 'Ada Lovelace', leadEmail: 'ada@engines.io', listName: 'Leads', campaignName: 'Spring outreach', replyText: 'Yes <b>call</b> me', receivedAt: '2026-12-20T10:00:00Z' });
     expect(mail.subject).toBe('A new lead "Ada Lovelace" replied to you on LinkedIn');
     expect(mail.text).toContain('"Ada Lovelace" (ada@engines.io) replied to you on LinkedIn.');
-    expect(mail.text).toContain('The sequence has stopped for this contact. Open LinkedIn to answer.');
+    expect(mail.text).toContain('This sequence has stopped for this contact. Open LinkedIn to answer.');
+    expect(mail.text).toContain('Sequence: Spring outreach');
     expect(mail.text).not.toMatch(/campaign|inbox/i);
     expect(mail.html).not.toContain('<b>call</b>');
-    expect(buildSmartleadReplyAlertEmail({ product: 'LinkedIn', leadName: '', listName: 'Leads' }).text).toContain('Open LinkedIn to read the reply and answer.');
+    expect(buildSmartleadReplyAlertEmail({ product: 'LinkedIn', leadName: '', listName: 'Leads' }).text).toContain('This sequence has stopped for this contact. Open LinkedIn to read the reply and answer.');
   });
   it('the other products read as before', () => {
     expect(smartleadReplyHeadline('Ada', '')).toBe('A new lead "Ada" replied to your campaign');

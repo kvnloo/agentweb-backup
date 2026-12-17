@@ -23,7 +23,12 @@ jest.mock('aws-sdk', () => {
       }
       return done({ Attributes: row });
     },
-    delete: (p: any) => { delete table[p.Key.enrollmentId]; return done({}); },
+    delete: (p: any) => {
+      const row = table[p.Key.enrollmentId];
+      if (p.ConditionExpression && (!row || row.token !== p.ExpressionAttributeValues[':t'])) return { promise: () => Promise.reject(Object.assign(new Error('not ours'), { code: 'ConditionalCheckFailedException' })) };
+      delete table[p.Key.enrollmentId];
+      return done({});
+    },
   });
   const known: any = { DynamoDB: { DocumentClient: jest.fn().mockImplementation(client) }, config: { update: jest.fn() } };
   const sdk = new Proxy(known, { get: (t, k) => t[k] ?? class {}, has: () => true });
@@ -43,7 +48,7 @@ jest.mock('../services/agentModeService', () => ({ agentModeService: { getUnasso
 import request from 'supertest';
 import express from 'express';
 import sequenceRoutes from '../routes/sequences';
-import { dripSequenceDb } from '../services/dripSequenceDb';
+import { dripSequenceDb, linkedInInviteClaimKey } from '../services/dripSequenceDb';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { computeSequencePreviewToken, buildActivationQuestion } from '../services/crmSequenceActivationGate';
 import { computeExternalVersionHash } from '../services/externalActivationPreview';
@@ -127,13 +132,22 @@ describe('what may be saved', () => {
   it('steps without the new fields are never judged', async () => {
     expect((await create([email, { ...dm, messageText: 'a'.repeat(5000) }, null as any])).status).not.toBe(400);
   });
+
+  it.each([
+    ['an email step that still carries a request', { ...email, linkedInAction: 'invite' }, 'Step 2: only a LinkedIn step can send a LinkedIn message or a connection request. Make it a LinkedIn step again, or set it up anew as an email.'],
+    ['an action nobody knows', { ...invite, linkedInAction: 'follow' }, 'Step 2: the LinkedIn action is not known. Choose a LinkedIn message or a connection request.'],
+    ['a message that still carries the refused-note choice', { ...dm, onNoteRefused: 'skip' }, 'Step 2: only a connection request has a choice for a refused note. Make it a connection request again, or set the step up anew.'],
+    ['a refused-note choice nobody knows', { ...invite, onNoteRefused: 'drop' }, 'Step 2: the choice for a refused note is not known. Choose to skip the request or to send it without the note.'],
+  ])('%s: the sentence a person in the portal can act on', async (_n, step, sentence) => {
+    expect((await create([email, step])).body.error).toBe(sentence);
+  });
 });
 
 describe('a LinkedIn reply stops the sequence unless the caller says otherwise', () => {
   const exits = (id: string) => table[id].exitConditions.onLinkedInReply;
   it.each([
     ['email only', [email], undefined, undefined],
-    ['with a message step', [email, dm], undefined, true],
+    ['with a message step (sequences with messages only are not touched)', [email, dm], undefined, undefined],
     ['with a request step', [email, invite], undefined, true],
     ['said false', [email, invite], { onLinkedInReply: false }, false],
     ['other conditions given', [invite], { onEmailEngagement: ['replied'] }, true],
@@ -144,7 +158,8 @@ describe('a LinkedIn reply stops the sequence unless the caller says otherwise',
 
   const stored = (over = {}) => { table.old = { sequenceId: 'old', userId: 'user-1', name: 'S', status: 'paused', exitConditions: { onUnsubscribe: true }, steps: [email], ...over }; };
   it.each([
-    ['adding the first LinkedIn step turns it on', {}, { steps: [email, dm] }, true],
+    ['adding a message step changes nothing', {}, { steps: [email, dm] }, undefined],
+    ['adding the first request turns it on', {}, { steps: [email, invite] }, true],
     ['adding the first request to a sequence with messages turns it on', { steps: [dm] }, { steps: [dm, invite] }, true],
     ['saving a sequence that had messages already changes nothing', { steps: [dm] }, { steps: [dm, email] }, undefined],
     ['renaming changes nothing', { steps: [dm] }, { name: 'New' }, undefined],
@@ -154,6 +169,15 @@ describe('a LinkedIn reply stops the sequence unless the caller says otherwise',
     stored(before);
     expect((await update('old', body)).status).toBe(200);
     expect(exits('old')).toBe(expected);
+  });
+
+  it('an explicit false (the person unticked the box) is stored and stays, through every later save', async () => {
+    const id = (await create([email, invite], { exitConditions: { onLinkedInReply: false } })).body.sequence.sequenceId;
+    expect(exits(id)).toBe(false);
+    for (const body of [{ steps: [email, invite, invite] }, { steps: [invite] }, { name: 'New' }, { exitConditions: { onEmailEngagement: ['replied'] } }]) {
+      expect((await update(id, body)).status).toBe(200);
+      expect(exits(id)).toBe(false);
+    }
   });
 });
 
@@ -167,6 +191,26 @@ describe('the activation approvals cover what the step does', () => {
   it('the question names connection requests only when there are any', () => {
     expect(buildActivationQuestion(seq(dm), 't', 'l').question).toMatch(/\. Real emails will be sent\.$/);
     expect(buildActivationQuestion(seq(invite), 't', 'l').question).toMatch(/\. Real emails and LinkedIn connection requests will be sent\.$/);
+  });
+
+  it('it says so when more people wait than the account can invite in 3 days', async () => {
+    const { inviteBacklogWarning } = await import('../services/dripLinkedInInvite');
+    const gate = await import('../services/agentMode/linkedInDailyVolumeGate');
+    (gate.resolveLinkedInAccountForWrite as jest.Mock).mockResolvedValue({ ownerUserId: 'user-1', configuredDailyInviteCap: 10, connectedAt: null });
+    process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
+    try {
+      const waiting = (n: number) => jest.spyOn(dripSequenceDb, 'listEnrollmentsForSequence').mockResolvedValue(Array.from({ length: n }, () => ({})) as any);
+      const sequence = { sequenceId: 's', userId: 'user-1', steps: [email, invite] } as any;
+      waiting(30);
+      expect(await inviteBacklogWarning(sequence)).toBeNull();
+      waiting(120);
+      const warning = await inviteBacklogWarning(sequence);
+      expect(warning).toBe('Your LinkedIn account sends at most 10 connection requests a day, and a request waits at most 3 days, so about 90 of the 120 contacts will not get one: that step is passed over for them and the sequence goes on.');
+      expect(buildActivationQuestion(seq(invite), 't', 'l', warning).question).toMatch(/will be sent\. Your LinkedIn account sends at most 10 .* goes on\.$/);
+      expect(await inviteBacklogWarning({ ...sequence, steps: [email, dm] })).toBeNull();
+    } finally {
+      delete process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX;
+    }
   });
 });
 
@@ -191,25 +235,47 @@ describe('the MCP tool', () => {
 });
 
 describe('the request claim in the enrollments table', () => {
-  const claim = { claimedEnrollmentId: 'e1', claimedStep: 2, accountId: 'own-1', providerId: 'p', senderMemberId: 'm' };
-  it('the first one holds, the next one is told who holds it, and a refused request frees it', async () => {
-    expect(await dripSequenceDb.claimLinkedInInvite('user-1', 'https://x/in/a/', claim)).toBeNull();
-    expect(await dripSequenceDb.claimLinkedInInvite('user-1', 'https://x/in/a/', { ...claim, claimedEnrollmentId: 'e2' })).toMatchObject(claim);
-    expect(await dripSequenceDb.claimLinkedInInvite('user-2', 'https://x/in/a/', claim)).toBeNull();
-    await dripSequenceDb.releaseLinkedInInviteClaim('user-1', 'https://x/in/a/', 'e1');
-    expect(await dripSequenceDb.getLinkedInInviteClaim('user-1', 'https://x/in/a/')).toBeNull();
+  const claim = { claimedEnrollmentId: 'e1', claimedStep: 2, accountId: 'own-1', providerId: 'p', senderMemberId: 'm', token: 't1' };
+  const key = linkedInInviteClaimKey.byProfile('user-1', 'https://x/in/a/');
+  it('the first one holds, the next one is told who holds it, ours is ours even when the answer was lost, and only our token frees it', async () => {
+    expect(await dripSequenceDb.claimLinkedInInvite(key, claim)).toBeNull();
+    expect(await dripSequenceDb.claimLinkedInInvite(key, { ...claim, claimedEnrollmentId: 'e2', token: 't2' })).toMatchObject(claim);
+    expect(await dripSequenceDb.claimLinkedInInvite(key, claim)).toBeNull(); // our write went through before
+    expect(await dripSequenceDb.claimLinkedInInvite(linkedInInviteClaimKey.byProfile('user-2', 'https://x/in/a/'), claim)).toBeNull();
+    await dripSequenceDb.releaseLinkedInInviteClaim(key, 't2');
+    expect(await dripSequenceDb.getLinkedInInviteClaim(key)).toMatchObject(claim);
+    await dripSequenceDb.releaseLinkedInInviteClaim(key, 't1');
+    expect(await dripSequenceDb.getLinkedInInviteClaim(key)).toBeNull();
+  });
+
+  it('keys are hashes: no address in the table, the same person under another spelling is the same key, the member claim is not per owner', () => {
+    expect(key).toMatch(/^claim#invite#user-1#[0-9a-f]{64}$/);
+    expect(key).not.toContain('x/in/a');
+    expect(linkedInInviteClaimKey.byProfile('user-1', ' HTTPS://X/in/A/ ')).toBe(key);
+    expect(linkedInInviteClaimKey.byMember('m', 'p')).toMatch(/^claim#invite-member#[0-9a-f]{64}$/);
+    expect(linkedInInviteClaimKey.byMember('m', 'p')).not.toBe(linkedInInviteClaimKey.byMember('m', 'q'));
   });
 
   it('has none of the attributes the table\'s queries look for', async () => {
-    await dripSequenceDb.claimLinkedInInvite('user-1', 'u', claim);
+    await dripSequenceDb.claimLinkedInInvite(key, claim);
     const row = Object.values(table)[0];
     for (const k of ['sequenceId', 'leadEmail', 'status', 'nextSendAt', 'userId']) expect(row).not.toHaveProperty(k);
   });
 
   it('the start of a wait is kept over retries and cleared when the step is done', async () => {
-    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z');
-    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toBe('SET nextSendAt = :next, linkedInWaitSince = :since REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3);
+    expect(mockUpdate.mock.calls[0][0]).toMatchObject({
+      UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt',
+      ExpressionAttributeValues: { ':step': 3 },
+    });
     await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', false);
-    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/REMOVE .*linkedInWaitSince/);
+    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/REMOVE .*linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt/);
+  });
+
+  it('an unreadable LinkedIn conversation keeps its own streak; the mailbox\'s is over then', async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-21T00:00:00Z', 'continue', 'linkedIn');
+    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toBe('SET nextSendAt = :next, linkedInDeferredAt = :now, linkedInDeferredSince = if_not_exists(linkedInDeferredSince, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-21T00:00:00Z', 'restart');
+    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toBe('SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = :now REMOVE claimedAt');
   });
 });
