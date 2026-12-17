@@ -26,6 +26,8 @@ const UNVERIFIED: DirectSendRefusal = {
   message: "Not sent: could not check this mailbox's daily sending limit, so nothing was sent. Try again shortly.",
 };
 
+const isWholeNumber = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
 const same = (a: unknown, b: unknown): boolean =>
   typeof a === 'string' && typeof b === 'string' && a.trim() !== '' && a.trim().toLowerCase() === b.trim().toLowerCase();
 
@@ -40,6 +42,11 @@ export async function loadSenderConfigStrict(userId: string): Promise<CrmSenderC
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || (raw.senders !== undefined && !Array.isArray(raw.senders))) {
     throw new Error('Sender settings have an unexpected shape');
   }
+  // The shared normalizer drops a limit that is not a number (a "0" string would become "no limit"): a stored limit must be a whole number.
+  for (const entry of (raw.senders ?? []) as any[]) {
+    if (entry === null || typeof entry !== 'object') throw new Error('Sender settings have an unexpected shape');
+    if (entry.dailyLimit != null && !isWholeNumber(entry.dailyLimit)) throw new Error('A sender limit is not a whole number');
+  }
   return normalizeSenderConfig(raw);
 }
 
@@ -47,8 +54,6 @@ export async function loadSenderConfigStrict(userId: string): Promise<CrmSenderC
 export function sendersForMailbox(senders: CrmSender[], accountId: unknown): CrmSender[] {
   return senders.filter((s) => isMailboxSender(s) && (same(s.email, accountId) || same(s.connectedAccountId, accountId)));
 }
-
-const isWholeNumber = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 /**
  * Reserves one slot per recipient from the mailbox's daily limit, or says why the send must not happen. Call it AFTER every other refusal
