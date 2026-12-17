@@ -24,6 +24,8 @@ export interface SmartleadReplyAlertInput {
   listName: string;
   /** The campaign; for a LinkedIn reply, the sequence. */
   campaignName?: string;
+  /** LinkedIn (ENG-3261): the reply came after the sequence had already ended for this contact. */
+  sequenceEnded?: boolean;
   /** The subject of the reply. */
   replySubject?: string;
   /** What the contact wrote (plain text, no quoted thread). Shown in a quoted block, shortened; omitted when absent. */
@@ -88,8 +90,9 @@ export const formatUtcTime = (iso: string | undefined): string | undefined => {
 };
 
 const FOOTER = "You are getting this because this lead list sends an alert for new replies. You can turn it off in the lead list's settings in AgentWeb.";
-const noteWithReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "This sequence has stopped for this contact. Open LinkedIn to answer." : `${product} keeps the full thread. Open your ${product} inbox to answer.`;
-const noteWithoutReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "This sequence has stopped for this contact. Open LinkedIn to read the reply and answer." : `${product} keeps the full reply. Open your ${product} inbox to read it and answer.`;
+const linkedInState = (ended?: boolean) => ended ? "This contact has finished this sequence." : "This sequence has stopped for this contact.";
+const noteWithReply = (product: ReplyAlertProduct, ended?: boolean) => product === "LinkedIn" ? `${linkedInState(ended)} Open LinkedIn to answer.` : `${product} keeps the full thread. Open your ${product} inbox to answer.`;
+const noteWithoutReply = (product: ReplyAlertProduct, ended?: boolean) => product === "LinkedIn" ? `${linkedInState(ended)} Open LinkedIn to read the reply and answer.` : `${product} keeps the full reply. Open your ${product} inbox to read it and answer.`;
 /** The most of a reply the email shows. */
 const REPLY_SHOWN_MAX = 600;
 const REPLY_SHOWN_LINES = 15;
@@ -141,7 +144,7 @@ export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): 
   if (received) rows.push(["Received", received]);
 
   const reply = shownReply(input.replyText);
-  const note = reply ? noteWithReply(product) : noteWithoutReply(product);
+  const note = reply ? noteWithReply(product, input.sequenceEnded) : noteWithoutReply(product, input.sequenceEnded);
   const url = input.contactUrl && /^https?:\/\//i.test(input.contactUrl) ? input.contactUrl : "";
 
   const text = [

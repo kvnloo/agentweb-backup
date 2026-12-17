@@ -36,6 +36,14 @@ export class ProfileReadHeldError extends Error {
   }
 }
 
+/**
+ * A LinkedIn person id of the form a conversation shows its other person under (`attendee_provider_id`): "ACo" and 36 more letters, digits, "_" or "-"
+ * (39 in all; seen on a real account 2026-12-18). The connection list may hold another form (a public name); that one is not used as a person id.
+ */
+export function looksLikeLinkedInPersonId(id: unknown): id is string {
+  return typeof id === 'string' && /^ACo[A-Za-z0-9_-]{36}$/.test(id);
+}
+
 const readsThisPass = new Map<string, number>();
 const backingOffUntil = new Map<string, number>();
 
