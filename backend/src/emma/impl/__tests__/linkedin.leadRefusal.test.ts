@@ -11,7 +11,13 @@ afterEach(() => jest.restoreAllMocks());
 it.each(['send-invite', 'send_message', 'send-inmail'])('%s to a stopped lead is refused before any account is touched', async (action) => {
   mockRefusal.mockResolvedValue(REFUSED);
   expect(await linkedinOutreach(jest.fn() as any, 'u1', { action, list_id: 'l1', lead_id: 'a', account_id: 'acc', message: 'hi' })).toBe(REFUSED);
-  expect(mockRefusal).toHaveBeenCalledWith('u1', 'l1', 'a');
+  expect(mockRefusal).toHaveBeenCalledWith('u1', 'l1', 'a', undefined);
+});
+
+it('without a lead, the profile URL is handed over so the lead can be found by it', async () => {
+  mockRefusal.mockResolvedValue(REFUSED);
+  expect(await linkedinOutreach(jest.fn() as any, 'u1', { action: 'send-invite', profile_url: 'https://www.linkedin.com/in/pat', account_id: 'acc' })).toBe(REFUSED);
+  expect(mockRefusal).toHaveBeenCalledWith('u1', undefined, undefined, 'https://www.linkedin.com/in/pat');
 });
 
 it('a read action is not checked', async () => {

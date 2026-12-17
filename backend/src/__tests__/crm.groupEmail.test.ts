@@ -420,6 +420,15 @@ describe('CRM Group Email Endpoints', () => {
       expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ total: 1, sent: 1, skippedReplied: 1 });
     });
 
+    it.each([['preview', '/lists/:listId/group-email/preview', {}], ['prepare', '/lists/:listId/group-email/prepare', { subject: 'Hello', htmlContent: '<p>Hi</p>' }]])(
+      '%s: when who replied cannot be checked, 503 replied_unverified (not a 500)', async (_n, path, body) => {
+        mockStoppedAmong.mockRejectedValue(new Error('down'));
+        mockReq.body = body;
+        await findHandler(path, 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(503);
+        expect(mockRes.json).toHaveBeenCalledWith({ code: 'replied_unverified', message: 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.' });
+      });
+
     it('send: when who replied cannot be checked, nothing is sent and the customer is told why', async () => {
       mockStoppedAmong.mockRejectedValue(new Error('down'));
       mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
