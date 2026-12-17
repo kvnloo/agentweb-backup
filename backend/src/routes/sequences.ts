@@ -128,7 +128,7 @@ async function getAllLeadsByStatus(
 /**
  * ENG-3401: enrolling is not sending. From the gate date on, email steps to a lead whose address has no passing validation are HELD by the drip worker (nothing is sent) unless
  * the sequence allows unvalidated leads, so the answer to an enrol says how many of the NEWLY enrolled leads that is: an enrolled count alone reads as "being emailed".
- * Older enrolments and leads that came in by a form or webhook are not held, and are not counted here.
+ * Older enrolments and leads that came in by a form or webhook with an email address are not held, and are not counted here (a webhook lead that came with only a LinkedIn profile is held).
  */
 function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<string>, result: { enrolled: number; enrolledLeadIds?: string[] }): { held?: number; heldNote?: string } {
   const enrolledNow = result.enrolled;

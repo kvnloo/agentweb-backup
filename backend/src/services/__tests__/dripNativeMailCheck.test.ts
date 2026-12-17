@@ -1,5 +1,6 @@
 /** ENG-3401: pure rules — which messages count as the lead's reply, and which bounces mean a dead address. */
 import { classifyNativeBounce, classifyNativeBounceWithBasis, evaluateSentThread, isAuthenticGmailNotice, plainMailbox, provableFailedRecipients, reportForRecipient } from '../dripNativeMailCheck';
+import { plainAddress } from '../strictAddress';
 import type { ThreadMessage } from '../emailProviderService';
 
 const LEAD = 'lead@contractor.com';
@@ -652,6 +653,17 @@ describe('strict address reading in the proof path', () => {
     '<a@b.com> <c@d.com>',
     '',
   ])('plainMailbox refuses %j', (value) => expect(plainMailbox(value)).toBeNull());
+
+  it('plainMailbox and plainAddress answer in linear time on hostile input of every length up to the cap (long runs of blanks, with and without an address, line ends, brackets)', () => {
+    const shapes = (n: number) => [
+      ' '.repeat(n), `a${' '.repeat(n)}`, `${' '.repeat(n)}a`, `<${' '.repeat(n)}`, `"${' '.repeat(n)}`, `x@y.com${' '.repeat(n)}z`, `${'\t'.repeat(n)}x@y.com${' \r\n'.repeat(n)}`,
+      `${' '.repeat(n)}me@ourco.com`, `Name <x@y.com>${' '.repeat(n)}`, `${'<'.repeat(n)}`, `${'a '.repeat(n)}`,
+    ];
+    const started = Date.now();
+    for (const n of [500, 1000, 1500, 1999]) for (const value of shapes(n)) { plainMailbox(value); plainAddress(value); }
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(plainMailbox(`${' \t'.repeat(900)}pat@contractor.com${'\r\n '.repeat(50)}`)).toBe('pat@contractor.com'); // the blanks around a plain address are still allowed
+  });
 
   const notice = (over: Record<string, unknown>) => ({ id: 'n', isCorrelatedSend: false, fromMailbox: false, from: 'x', subject: 's', headers: {}, bodyText: '', ...over }) as any;
 
