@@ -1,6 +1,6 @@
 import { blockedMessage, blockedRecipients, contactCheckFailureMessage, recipientTrust, tooManyRecipientsError, unreadableRecipientError } from './contactGuard';
-import { loadSenderConfig } from './crmSenderService';
-import { orgDb, userDb } from './db';
+import { PROVIDER_TO_PLATFORM } from './crmSenderTypes';
+import { userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { plainAddressDomain, senderAddressProblem, sendingDomainsOf } from './senderAddressPolicy';
@@ -70,8 +70,10 @@ export async function isReplyToReceivedEmail(userIds: string[], address: string,
 }
 
 /**
- * A test send: to the sender's own addresses it always goes (their login, a teammate's login, a configured sender), even when that address is also a lead that
- * unsubscribed while testing the link. Any other address is checked like a real send, so a test cannot reach a contact a real send may not. Keyed by the recipient as given.
+ * A test send: to the sender's own addresses it always goes (their login, and the address of a mailbox they connected), even when that address is also a lead
+ * that unsubscribed while testing the link. Any other address, a configured sender's included (its address is not tied to anything when it was saved outside
+ * the senders screen, or before that screen checked it), is checked like a real send, so a test cannot reach a contact a real send may not. Keyed by the
+ * recipient as given.
  */
 export async function testRecipientRefusals(userIds: string[], callerEmail: string | undefined, recipients: string[]): Promise<Map<string, SendRefusal>> {
   const own = new Set<string>();
@@ -80,9 +82,8 @@ export async function testRecipientRefusals(userIds: string[], callerEmail: stri
   try {
     const user = await userDb.getUserById(userIds[0]);
     add(user?.email);
-    if (user?.orgId) for (const m of await orgDb.getOrgMembers(user.orgId)) add(m.email);
-    const domains = await sendingDomainsOf(user);
-    for (const s of (await loadSenderConfig(userIds[0])).senders) if (s.senderProvider !== 'resend' || domains.has(plainAddressDomain(s.email) ?? '')) add(s.email);
+    const mailboxPlatforms = new Set(Object.values(PROVIDER_TO_PLATFORM));
+    for (const a of (user?.connected_accounts ?? []) as any[]) if (mailboxPlatforms.has(a?.platform)) add(a?.config?.email || a?.account_id); // the mailbox address, as validateSender reads it
   } catch (e) {
     console.error('[crmSendGuard] could not read the account\'s own addresses, checking every test recipient:', e instanceof Error ? e.message : e);
   }

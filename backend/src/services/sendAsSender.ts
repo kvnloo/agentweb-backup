@@ -101,6 +101,7 @@ export async function sendAsSender(
   // client-init failure proves just as little was dispatched as a missing connectedAccountId
   // does, so it shouldn't needlessly consume a reservation either.
   let mailboxProvider: IEmailService | null = null;
+  let checkedFrom: { address: string; name?: string } | null = null;
   if (sender.senderProvider === 'resend') {
     // resendService has never supported bcc (checked as of this branch: neither the
     // service nor any pre-existing caller ever wired it up) — fail loud instead of
@@ -109,7 +110,9 @@ export async function sendAsSender(
       throw new SenderSendError(sender, 'This Resend sender does not support bcc.');
     }
     // ENG-3401: an address sent through AgentWeb's Resend account must be on one of this account's own sending domains (see senderAddressPolicy).
-    await assertSenderAddressAllowed(userId, sender.email, sender.fromName);
+    // The From line is built from exactly what was checked.
+    checkedFrom = { address: sender.email, name: sender.fromName };
+    await assertSenderAddressAllowed(userId, checkedFrom.address, checkedFrom.name);
   } else {
     const platform = resolvePlatform(sender);
     await bootstrapEmailProviders();
@@ -152,7 +155,7 @@ export async function sendAsSender(
   // in senderUsageTrackerFactory.ts's release(): a reservation left consumed despite an
   // unclear outcome is the safe direction to be wrong in.
   if (sender.senderProvider === 'resend') {
-    const from = formatFromLine(sender.email, sender.fromName);
+    const from = formatFromLine(checkedFrom!.address, checkedFrom!.name);
     const result = await resendService.sendEmail({
       from,
       to: params.to,

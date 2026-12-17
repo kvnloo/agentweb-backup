@@ -17,7 +17,7 @@
 
 import AWS from 'aws-sdk';
 import { randomUUID } from 'crypto';
-import { orgDb } from './db';
+import { userDb } from './db';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
 const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
@@ -170,8 +170,32 @@ export async function moveEmailDomainClaim(normalizedDomain: string, userId: str
     .promise();
 }
 
-/** The account a domain is (or was last) registered to, and the organization that account belonged to then. */
-export interface EmailDomainHolder { holderUserId: string; orgId?: string }
+/** ENG-3401: an account re-registering a domain whose finished claim it already holds keeps that claim; only its time is renewed. False when it is not theirs. */
+export async function refreshEmailDomainClaim(normalizedDomain: string, userId: string): Promise<boolean> {
+  try {
+    await client()
+      .update({
+        TableName: CONFIGS_TABLE,
+        Key: { userId: CLAIM_PARTITION, configId: claimConfigId(normalizedDomain) },
+        UpdateExpression: 'SET claimedAt = :now',
+        ConditionExpression: 'ownerUserId = :userId',
+        ExpressionAttributeValues: { ':now': new Date().toISOString(), ':userId': userId },
+      })
+      .promise();
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * ENG-3401: whose a sending domain is. Once this row exists it is the only owner of the domain: an organization (`orgId`, the registering account's
+ * organization when it registered), or else one account. It is written when a domain is registered, taken up or assigned by staff, and it never changes
+ * because somebody joins or leaves an organization. A domain given up keeps its row, marked `released`: nobody may use it until it is registered or assigned
+ * again (without the row, the accounts that still have it on their records would decide again).
+ */
+export interface EmailDomainHolder { holderUserId: string; orgId?: string; released?: true }
 type Account = { userId: string; orgId?: string | null };
 
 const holderKey = (normalizedDomain: string) => ({ userId: CLAIM_PARTITION, configId: `emailDomainHolder:${normalizedDomain}` });
@@ -183,31 +207,36 @@ async function holderRow(normalizedDomain: string): Promise<AWS.DynamoDB.Documen
 function asHolder(item: AWS.DynamoDB.DocumentClient.AttributeMap | null): EmailDomainHolder | null {
   const holderUserId = item?.holderUserId;
   if (typeof holderUserId !== 'string' || !holderUserId) return null;
-  return { holderUserId, ...(typeof item!.orgId === 'string' && item!.orgId ? { orgId: item!.orgId } : {}) };
+  return { holderUserId, ...(typeof item!.orgId === 'string' && item!.orgId ? { orgId: item!.orgId } : {}), ...(item!.released === true ? { released: true as const } : {}) };
 }
 
 export async function emailDomainHolder(normalizedDomain: string): Promise<EmailDomainHolder | null> {
   return asHolder(await holderRow(normalizedDomain));
 }
 
+/**
+ * May this account send from (and take up) a domain with this holder row? An organization's domain: its current members. One account's: that account, and
+ * the current members of the organization that account is in now (looked up, so leaving ends it without a write). A domain given up: nobody. A failed read
+ * throws.
+ */
+export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { userId?: string; orgId?: string | null }): Promise<boolean> {
+  if (holder.released) return false;
+  if (holder.orgId) return !!account.orgId && account.orgId === holder.orgId;
+  if (account.userId && holder.holderUserId === account.userId) return true;
+  if (!account.orgId) return false;
+  const holderAccount = await userDb.getUserById(holder.holderUserId);
+  return !!holderAccount?.orgId && holderAccount.orgId === account.orgId;
+}
+
 /** What recordEmailDomainHolder replaced, so that a registration that fails afterwards can put it back. */
 export interface EmailDomainHolderWrite { previous: AWS.DynamoDB.DocumentClient.AttributeMap | null; writeId: string }
 
-/**
- * ENG-3401: remember which account, and which organization, a domain is registered to. A domain taken off an account stays in Resend and its claim row is
- * deleted, so this row is what says whose it is afterwards; it is never deleted. A failed read or write throws: the caller stops before changing anything.
- *
- * An organization keeps its domain: while that organization exists, the account that registered the domain in it does not take the organization off the row
- * by leaving, joining another one, or removing the domain. `reassign` (staff moving the domain) starts afresh.
- */
-export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, opts: { reassign?: boolean } = {}): Promise<EmailDomainHolderWrite> {
+/** Writes the holder row for this account: its organization if it is in one, else the account alone. A failed read or write throws. */
+export async function recordEmailDomainHolder(normalizedDomain: string, account: Account): Promise<EmailDomainHolderWrite> {
   const previous = await holderRow(normalizedDomain);
-  const before = opts.reassign ? null : asHolder(previous);
-  let orgId = account.orgId || undefined;
-  if (before?.holderUserId === account.userId && before.orgId && before.orgId !== orgId && (await orgDb.getOrgById(before.orgId))) orgId = before.orgId;
   const writeId = randomUUID();
   await client()
-    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(orgId ? { orgId } : {}), recordedAt: new Date().toISOString(), writeId } })
+    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(account.orgId ? { orgId: account.orgId } : {}), recordedAt: new Date().toISOString(), writeId } })
     .promise();
   return { previous, writeId };
 }
@@ -223,17 +252,19 @@ export async function putBackEmailDomainHolder(normalizedDomain: string, write: 
   }
 }
 
-/**
- * The same, for an account that is letting a domain go or leaving its organization: fills in a domain registered before this row existed, or before the
- * account joined. A row that names another account is the later registration and is left alone.
- */
-export async function keepEmailDomainHolder(normalizedDomain: string, account: Account): Promise<void> {
-  const before = await emailDomainHolder(normalizedDomain);
-  if (!before || before.holderUserId === account.userId) await recordEmailDomainHolder(normalizedDomain, account);
-}
-
-/** May this account take up a domain that is in our Resend account and that no account holds now? Only the one it was last registered to, or its organization. */
-export async function mayTakeUpEmailDomain(normalizedDomain: string, account: Account): Promise<boolean> {
-  const holder = await emailDomainHolder(normalizedDomain);
-  return !!holder && (holder.holderUserId === account.userId || (!!holder.orgId && holder.orgId === account.orgId));
+/** Marks the domain given up, only if the row still names this holder (a row written since by somebody else stays as it is). */
+export async function releaseEmailDomainHolder(normalizedDomain: string, holder: EmailDomainHolder): Promise<void> {
+  try {
+    await client()
+      .update({
+        TableName: CONFIGS_TABLE,
+        Key: holderKey(normalizedDomain),
+        UpdateExpression: 'SET released = :released, releasedAt = :now',
+        ConditionExpression: holder.orgId ? 'holderUserId = :h AND orgId = :o' : 'holderUserId = :h AND attribute_not_exists(orgId)',
+        ExpressionAttributeValues: { ':released': true, ':now': new Date().toISOString(), ':h': holder.holderUserId, ...(holder.orgId ? { ':o': holder.orgId } : {}) },
+      })
+      .promise();
+  } catch (err: any) {
+    if (err?.code !== 'ConditionalCheckFailedException') throw err;
+  }
 }

@@ -1588,16 +1588,18 @@ export class UserDB {
           TableName: this.tableName,
           // ENG-265: also matches a domain registered as one of several entries in emailDomains[]
           // via the denormalized emailDomainList — see the field comment on User.emailDomainList.
-          FilterExpression: '(emailDomain = :emailDomain OR contains(emailDomainList, :emailDomain)) AND NOT begins_with(userId, :tombstone)',
+          // ENG-3401: matched in code, without regard to case (a domain stored as "Corp.com" is the same domain); the scan reads every row either way.
+          FilterExpression: '(attribute_exists(emailDomain) OR attribute_exists(emailDomainList) OR attribute_exists(emailDomains)) AND NOT begins_with(userId, :tombstone)',
           ExpressionAttributeValues: {
-            ':emailDomain': normalizedDomain,
             ':tombstone': 'deleted_',
           },
           ExclusiveStartKey: lastEvaluatedKey,
         };
 
         const result = await this.docClient.scan(params).promise();
-        results.push(...((result.Items || []) as User[]));
+        const same = (d: unknown) => typeof d === 'string' && d.trim().toLowerCase() === normalizedDomain;
+        results.push(...((result.Items || []) as User[]).filter((u: any) =>
+          same(u.emailDomain) || (Array.isArray(u.emailDomainList) && u.emailDomainList.some(same)) || (Array.isArray(u.emailDomains) && u.emailDomains.some((e: any) => same(e?.domain)))));
         lastEvaluatedKey = result.LastEvaluatedKey;
       } while (lastEvaluatedKey);
 
@@ -2487,7 +2489,8 @@ export class UserDB {
         };
       }
 
-      // ENG-3401: its sending domains stay with its organization, and their claims are freed. If that fails the account is not deleted.
+      // ENG-3401: a sending domain it holds alone is given up, one its organization holds stays with the organization; its claims are freed. If that
+      // fails the account is not deleted.
       const domains = await sendingDomainsOfAccount(user as User);
       if (domains.length > 0) {
         const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
@@ -2704,13 +2707,6 @@ export class UserDB {
     }
     const orgId = user.orgId;
     if (!orgId) return; // Already cleared, e.g. by a concurrent call — nothing to do.
-
-    // ENG-3401: the organization keeps the sending domains this member registered. Recorded before the membership goes; a failure leaves the member in.
-    const domains = await sendingDomainsOfAccount(user as User);
-    if (domains.length > 0) {
-      const { keepEmailDomainHolder } = await import('./emailDomainClaimService');
-      for (const domain of domains) await keepEmailDomainHolder(domain, user as User);
-    }
 
     try {
       await this.docClient
