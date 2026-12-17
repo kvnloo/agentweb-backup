@@ -125,6 +125,16 @@ describe('LinkedInOutreachService', () => {
     expect(getAllChats).toHaveBeenCalledTimes(5);
   });
 
+  it('listRecentChats: only conversations with one person; a group is not a reply to us (ENG-3261)', async () => {
+    (mockUnipileClient.messaging as any).getAllChats = jest.fn().mockResolvedValue({ items: [
+      { id: '1', attendee_provider_id: 'p1', timestamp: '2026-12-20T10:00:00Z', type: 0 },
+      { id: '2', attendee_provider_id: 'p2', timestamp: '2026-12-20T10:00:00Z', type: 1 },
+      { id: '3', attendee_provider_id: 'p3', timestamp: '2026-12-20T10:00:00Z', type: 2 },
+      { id: '4', attendee_provider_id: 'p4', timestamp: '2026-12-20T10:00:00Z' },
+    ] });
+    expect((await linkedInOutreachService.listRecentChats('a', 0)).map((c) => c.id)).toEqual(['1', '4']);
+  });
+
   describe('credentials caching', () => {
     it('should cache credentials and not call getUnipileCredentials on subsequent calls', async () => {
       // First call should fetch credentials
@@ -204,6 +214,18 @@ describe('LinkedInOutreachService', () => {
         provider_id: 'provider-id',
         message: 'Hello',
       });
+    });
+
+    it('targetChecked: the caller read this profile just now, so there is no second read (ENG-3261)', async () => {
+      await linkedInOutreachService.sendInvitation('account-id', 'provider-id', false, 'Hi', undefined, { targetChecked: true });
+      expect(mockUnipileClient.request.send).not.toHaveBeenCalled();
+      expect(mockUnipileClient.users.sendInvitation).toHaveBeenCalledWith(expect.objectContaining({ provider_id: 'provider-id', message: 'Hi' }));
+    });
+
+    it('targetChecked is ignored for an address: that still needs the read that resolves it', async () => {
+      (mockUnipileClient.request.send as jest.Mock).mockResolvedValueOnce({ provider_id: 'prov-x', network_distance: 'DISTANCE_2' });
+      await linkedInOutreachService.sendInvitation('account-id', 'https://www.linkedin.com/in/x/', true, 'Hi', undefined, { targetChecked: true });
+      expect(mockUnipileClient.request.send).toHaveBeenCalled();
     });
 
     it('should reject with a helpful error when target is already a 1st-degree connection (FIRST_DEGREE)', async () => {
@@ -2413,7 +2435,7 @@ describe('LinkedInOutreachService', () => {
         { id: 'm2', provider_id: 'prov-2', text: 'Hi back!', is_sender: 0, is_event: 0, sender_id: 'lead-1', timestamp: '2026-01-01T10:01:00.000Z' },
       ];
       (mockUnipileClient.messaging.getAllChatsFromAttendee as jest.Mock).mockResolvedValueOnce({
-        items: [{ id: 'chat-456' }],
+        items: [{ id: 'chat-456', type: 0 }],
       });
       (mockUnipileClient.messaging.getAllMessagesFromChat as jest.Mock).mockResolvedValueOnce({
         items: mockMessages,
@@ -2433,6 +2455,7 @@ describe('LinkedInOutreachService', () => {
       expect(result[0].provider_id).toBe('prov-1');
       expect(result[0].is_sender).toBe(1);
       expect(result[1].is_sender).toBe(0);
+      expect(result.map((m) => m.chat_type)).toEqual([0, 0]); // ENG-3261: whether this is a conversation with only this person
     });
 
     it('returns empty array when no chat found for attendee', async () => {

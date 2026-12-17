@@ -272,14 +272,15 @@ describe('a pinned LinkedIn account must belong to the sequence owner (ENG-2205)
     expect(mockLi.sendMessage).toHaveBeenCalledWith('owned-acct', expect.any(String), true, expect.any(String));
   });
 
-  it('refuses to send, and SNOOZES (not retry every tick) when the pinned account is not theirs', async () => {
+  it('refuses to send, and WAITS (not retry every tick) when the pinned account is not theirs', async () => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue(null);
     mockDb.getSequence.mockResolvedValue(pinned('pool-or-foreign-acct') as any);
-    const stats = await processDueEnrollments();
+    const waitForLinkedIn = (mockDb as any).waitForLinkedIn = jest.fn().mockResolvedValue(undefined);
+    await processDueEnrollments();
     expect(mockLi.sendMessage).not.toHaveBeenCalled();
-    expect(stats.errors).toBe(1);
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
-    const retryAt = new Date(mockDb.snoozeEnrollment.mock.calls[0][1]).getTime();
+    // ENG-3261: a wait bounded at 3 days (then passed over with a note to the owner), retried every 30 minutes.
+    expect(waitForLinkedIn).toHaveBeenCalledTimes(1);
+    const retryAt = new Date(waitForLinkedIn.mock.calls[0][1]).getTime();
     // Backed off (well past the next 5-minute tick) but short, so a fixed step resumes soon: editing a
     // sequence does not reset nextSendAt.
     expect(retryAt - Date.now()).toBeGreaterThan(20 * 60 * 1000);

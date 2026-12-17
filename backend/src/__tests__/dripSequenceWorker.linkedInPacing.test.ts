@@ -121,6 +121,7 @@ describe('ENG-2529 AC1: drip LinkedIn sends call the shared gate before sending'
 
   it('an account the owner neither holds nor shares is refused at the gate: nothing is sent, the step waits', async () => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue(null);
+    (mockDb as any).waitForLinkedIn = jest.fn().mockResolvedValue(undefined);
 
     await processDueEnrollments();
 
@@ -129,7 +130,7 @@ describe('ENG-2529 AC1: drip LinkedIn sends call the shared gate before sending'
     expect(mockReserveWriteSlot).not.toHaveBeenCalled();
     expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect((mockDb as any).waitForLinkedIn).toHaveBeenCalledTimes(1); // ENG-3261: a bounded wait, then passed over with a note
   });
 });
 
