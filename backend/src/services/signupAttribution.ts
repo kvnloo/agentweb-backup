@@ -15,7 +15,7 @@ import { safeTrackingCode } from './signupTrackingCode';
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
 export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
-export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean };
+export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean; paidAt?: number };
 export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
 export type SignupPaymentResult = void | { ok: boolean };
 

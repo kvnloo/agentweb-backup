@@ -133,9 +133,9 @@ it('reports a refund only from a live-mode event (the kit\'s refund row has no l
   expect(deps.refunded).not.toHaveBeenCalled();
   await recordZomaStripeAttribution(event('refund.created', { ...refund, id: 'pyr_9' }), deps);
   expect(deps.refunded).toHaveBeenCalledWith(expect.objectContaining({ refundId: 'pyr_9' }));
-  await recordZomaStripeAttribution(event('payment_intent.succeeded', { ...payment, created: 1_760_000_000 }), deps);
-  expect(deps.paid).toHaveBeenCalledWith(expect.objectContaining({ paidAt: 1_760_000_000_000 }));
-  await recordZomaStripeAttribution(event('payment_intent.succeeded', { ...payment, created: 'soon' }, true, 'evt_3'), deps);
+  await recordZomaStripeAttribution({ ...event('payment_intent.succeeded', { ...payment, created: 1_000 }), created: 1_760_000_000 }, deps);
+  expect(deps.paid).toHaveBeenCalledWith(expect.objectContaining({ paidAt: 1_760_000_000_000 })); // the event's time, not the PaymentIntent's own
+  await recordZomaStripeAttribution({ ...event('payment_intent.succeeded', payment, true, 'evt_3'), created: 'soon' }, deps);
   expect((deps.paid.mock.calls[1] as unknown[])[0]).not.toHaveProperty('paidAt');
 });
 
