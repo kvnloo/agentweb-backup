@@ -51,6 +51,11 @@ export interface ResolveAccountOptions {
    * against an unproven account.
    */
   verifiedOnly?: boolean;
+  /**
+   * Only the user's own accounts, never one from the site-wide shared pool; null when every one of
+   * them is proven dead. For anything written in the user's name, or read as their conversation.
+   */
+  ownOnly?: boolean;
 }
 
 export class LinkedInOutreachService {
@@ -1826,6 +1831,8 @@ export class LinkedInOutreachService {
         this.log(`User account ${account.account_id} is ${state} — trying next own account`);
       }
     } catch { /* ignore */ }
+
+    if (opts?.ownOnly) return { accountId: opts.verifiedOnly ? null : ownUnknown, usedSharedAccount: false };
 
     // 2. Site-wide accounts — verify each one is still connected before returning
     let sharedUnknown: string | null = null;
