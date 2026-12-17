@@ -10,7 +10,7 @@ import { EMMA_EMAIL_ADDRESS, RESEND_SYSTEM_EMAIL, TEMP_EMAIL_DOMAIN } from '../c
 import { orgDb, userDb, type User } from './db';
 import {
   claimEmailDomain, EmailDomainAlreadyClaimedError, emailDomainClaimOwner, emailDomainHolder, keepEmailDomainHolder, mayTakeUpEmailDomain,
-  moveEmailDomainClaim, recordEmailDomainHolder, releaseEmailDomainClaim,
+  moveEmailDomainClaim, putBackEmailDomainHolder, recordEmailDomainHolder, releaseEmailDomainClaim, type EmailDomainHolderWrite,
 } from './emailDomainClaimService';
 import { isPublicMailDomain, publicMailDomainAdvice } from './publicMailDomains';
 import { resendService } from './resendService';
@@ -38,7 +38,8 @@ const isAgentWebDomain = (domain: string) => OWN_ROOTS.has(domain.split('.').sli
 
 type Account = Pick<User, 'userId'> & { orgId?: string | null };
 type ResendDomain = NonNullable<Awaited<ReturnType<typeof resendService.getDomain>>>;
-export type EmailDomainPlan = { kind: 'create' } | { kind: 'take' | 'replace'; resendId: string };
+/** `written`: set once the holder row was written for it, so that a failure can put the old row back. */
+export type EmailDomainPlan = ({ kind: 'create' } | { kind: 'take' | 'replace'; resendId: string }) & { written?: EmailDomainHolderWrite };
 
 /**
  * `not_started` (the domain was added and nobody ever asked Resend to check it) is the only status a domain that was once verified cannot have: a verified
@@ -73,17 +74,28 @@ export async function claimForRegistration(domain: string, userId: string): Prom
   }
 }
 
-/** Does it. The caller holds the claim and releases it when this throws or answers null (Resend did not create or return the domain). */
+/** Does it. The caller holds the claim; when this throws or answers null (Resend did not create or return the domain), or a later step fails, it calls abandonEmailDomainRegistration. */
 export async function carryOutEmailDomainPlan(plan: EmailDomainPlan, domain: string, account: Account): Promise<ResendDomain | null> {
   if (plan.kind === 'replace') {
     const now = await resendService.getDomain(plan.resendId); // looked at again right before deleting it, while we hold the claim
     if (!now) return null;
     if (!neverVerified(now)) throw notYours();
   }
-  await recordEmailDomainHolder(domain, account);
+  plan.written = await recordEmailDomainHolder(domain, account);
   if (plan.kind === 'take') return resendService.getDomain(plan.resendId);
   if (plan.kind === 'replace' && !(await resendService.removeDomain(plan.resendId))) return null;
   return resendService.createDomain(domain);
+}
+
+/** A registration that failed after the claim: the holder row it wrote is put back as it was, then the claim is freed. Never throws. */
+export async function abandonEmailDomainRegistration(plan: EmailDomainPlan, domain: string, userId: string): Promise<void> {
+  if (plan.written) {
+    await putBackEmailDomainHolder(domain, plan.written).catch((e) =>
+      console.error(`CRITICAL: could not put back the holder record of "${domain}" after a failed registration by ${userId}:`, e instanceof Error ? e.message : e));
+    plan.written = undefined;
+  }
+  await releaseEmailDomainClaim(domain, userId).catch((e) =>
+    console.error(`Failed to release email domain claim for "${domain}" after a failed registration:`, e instanceof Error ? e.message : e));
 }
 
 /** Before a domain is taken off an account (removed, replaced, moved, or the account deleted): remember whose it was, then free the claim. */

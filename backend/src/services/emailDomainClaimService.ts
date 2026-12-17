@@ -16,6 +16,7 @@
  */
 
 import AWS from 'aws-sdk';
+import { randomUUID } from 'crypto';
 import { orgDb } from './db';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
@@ -175,12 +176,22 @@ type Account = { userId: string; orgId?: string | null };
 
 const holderKey = (normalizedDomain: string) => ({ userId: CLAIM_PARTITION, configId: `emailDomainHolder:${normalizedDomain}` });
 
-export async function emailDomainHolder(normalizedDomain: string): Promise<EmailDomainHolder | null> {
-  const row = await client().get({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ConsistentRead: true }).promise();
-  const holderUserId = row?.Item?.holderUserId;
-  if (typeof holderUserId !== 'string' || !holderUserId) return null;
-  return { holderUserId, ...(typeof row.Item!.orgId === 'string' && row.Item!.orgId ? { orgId: row.Item!.orgId } : {}) };
+async function holderRow(normalizedDomain: string): Promise<AWS.DynamoDB.DocumentClient.AttributeMap | null> {
+  return (await client().get({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ConsistentRead: true }).promise())?.Item ?? null;
 }
+
+function asHolder(item: AWS.DynamoDB.DocumentClient.AttributeMap | null): EmailDomainHolder | null {
+  const holderUserId = item?.holderUserId;
+  if (typeof holderUserId !== 'string' || !holderUserId) return null;
+  return { holderUserId, ...(typeof item!.orgId === 'string' && item!.orgId ? { orgId: item!.orgId } : {}) };
+}
+
+export async function emailDomainHolder(normalizedDomain: string): Promise<EmailDomainHolder | null> {
+  return asHolder(await holderRow(normalizedDomain));
+}
+
+/** What recordEmailDomainHolder replaced, so that a registration that fails afterwards can put it back. */
+export interface EmailDomainHolderWrite { previous: AWS.DynamoDB.DocumentClient.AttributeMap | null; writeId: string }
 
 /**
  * ENG-3401: remember which account, and which organization, a domain is registered to. A domain taken off an account stays in Resend and its claim row is
@@ -189,13 +200,27 @@ export async function emailDomainHolder(normalizedDomain: string): Promise<Email
  * An organization keeps its domain: while that organization exists, the account that registered the domain in it does not take the organization off the row
  * by leaving, joining another one, or removing the domain. `reassign` (staff moving the domain) starts afresh.
  */
-export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, opts: { reassign?: boolean } = {}): Promise<void> {
-  const before = opts.reassign ? null : await emailDomainHolder(normalizedDomain);
+export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, opts: { reassign?: boolean } = {}): Promise<EmailDomainHolderWrite> {
+  const previous = await holderRow(normalizedDomain);
+  const before = opts.reassign ? null : asHolder(previous);
   let orgId = account.orgId || undefined;
   if (before?.holderUserId === account.userId && before.orgId && before.orgId !== orgId && (await orgDb.getOrgById(before.orgId))) orgId = before.orgId;
+  const writeId = randomUUID();
   await client()
-    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(orgId ? { orgId } : {}), recordedAt: new Date().toISOString() } })
+    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(orgId ? { orgId } : {}), recordedAt: new Date().toISOString(), writeId } })
     .promise();
+  return { previous, writeId };
+}
+
+/** Undoes recordEmailDomainHolder after a registration failed: the row it replaced comes back exactly (or none), unless the row has changed since. */
+export async function putBackEmailDomainHolder(normalizedDomain: string, write: EmailDomainHolderWrite): Promise<void> {
+  const unchanged = { ConditionExpression: 'writeId = :writeId', ExpressionAttributeValues: { ':writeId': write.writeId } };
+  try {
+    if (write.previous) await client().put({ TableName: CONFIGS_TABLE, Item: write.previous, ...unchanged }).promise();
+    else await client().delete({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ...unchanged }).promise();
+  } catch (err: any) {
+    if (err?.code !== 'ConditionalCheckFailedException') throw err;
+  }
 }
 
 /**

@@ -278,8 +278,8 @@ import {
 import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
-import { releaseEmailDomainClaim, confirmEmailDomainClaim } from '../services/emailDomainClaimService';
-import { assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
+import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6176,7 +6176,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     try {
       const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
       if (!domainDetails) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
+        await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
         return res.status(500).json({ message: plan.kind === 'take' ? 'Failed to retrieve existing domain details' : 'Failed to create domain in Resend' });
       }
 
@@ -6195,8 +6195,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     } catch (innerError) {
       // The claim succeeded but a later step didn't — release it so the domain isn't
       // permanently stuck unclaimable by anyone.
-      await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-        console.error(`Failed to release email domain claim for "${normalizedDomain}" after a failed registration:`, e));
+      await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
       throw innerError;
     }
   } catch (error: any) {
@@ -6474,7 +6473,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       const alreadyExists = plan.kind === 'take';
       const domainResult = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
       if (!domainResult) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
+        await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
         return res.status(500).json({ message: 'Failed to register domain in Resend' });
       }
 
@@ -6523,8 +6522,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
           // against a fresh array that's now one bigger, pushing the account over the limit.
           // Effective (not just stored) count, so a legacy scalar-field domain is still counted.
           if (getEffectiveDomains(freshUser).length >= MAX_EMAIL_DOMAINS_PER_ACCOUNT) {
-            await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-              console.error(`Failed to release email domain claim for "${normalizedDomain}" after hitting the cap on retry:`, e));
+            await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
             return res.status(400).json({
               message: `You've reached the limit of ${MAX_EMAIL_DOMAINS_PER_ACCOUNT} sending domains per account. Remove one before adding another.`,
               code: 'EMAIL_DOMAIN_CAP_EXCEEDED',
@@ -6561,8 +6559,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       // here is a genuine unexpected failure (not routine) and worth surfacing: an unreleased
       // claim after a failed registration leaves the domain unclaimable by anyone, including
       // the user who just failed to register it, until the 10-minute staleness window passes.
-      await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-        console.error(`Failed to release email domain claim for "${normalizedDomain}" after a failed registration:`, e));
+      await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
       throw innerError;
     }
   } catch (error: any) {
