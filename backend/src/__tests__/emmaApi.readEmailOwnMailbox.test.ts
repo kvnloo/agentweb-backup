@@ -12,6 +12,8 @@ const USERS: Record<string, any> = {
   'caller-1': { userId: 'caller-1', email: 'caller@example.com', isAdmin: false, roles: ['customer'] },
 };
 
+const mockStopped = jest.fn().mockResolvedValue([]);
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a), authorOfMessage: async (_p: any, owner: string, account: string, id: any) => `author of ${owner}|${account}|${id}` }));
 jest.mock('../services/db', () => ({
   userDb: { getUserById: jest.fn(async (id: string) => USERS[id] ?? null) },
 }));
@@ -301,4 +303,31 @@ describe('acknowledge_unverified is a person\'s yes', () => {
       expect(res.status).toBe(200);
       expect(mockSendEmail).toHaveBeenCalledTimes(1);
     });
+});
+
+describe('POST /api/emma/email send to somebody who replied to our outreach (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}) => post({ account_id: 'acct-1', action: 'send', to: 'lead@practice.com', subject: 's', body: 'b', ...extra });
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockRecipientTrust.mockReset().mockResolvedValue([]);
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('refuses with its own code, whatever is acknowledged, and refuses when that cannot be checked', async () => {
+    mockStopped.mockResolvedValueOnce(['lead@practice.com']);
+    expect(await send({ acknowledge_unverified: true })).toMatchObject({ status: 409, body: { code: 'replied', stopped: ['lead@practice.com'] } });
+    mockStopped.mockRejectedValueOnce(new Error('down'));
+    expect(await send()).toMatchObject({ status: 503, body: { code: 'replied_unverified' } });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('a new email is marked as outreach; an answer to a message is not, and its author is read from the mailbox that sends', async () => {
+    await send();
+    expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
+    await send({ reply_to_message_id: 'm7' });
+    expect(mockSendEmail.mock.calls[1][2]).not.toHaveProperty('outreach');
+    expect(await mockStopped.mock.calls[1][2]()).toBe('author of caller-1|acct-1|m7');
+  });
 });

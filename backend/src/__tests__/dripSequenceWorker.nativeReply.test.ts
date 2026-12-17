@@ -768,3 +768,124 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
   });
 });
+
+describe('a reply to the sequence keeps the person out of all outreach (ENG-3401, setting reply_stops_outreach_mode)', () => {
+  const AUTH = 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b; spf=pass smtp.mailfrom=lead@contractor.com; dmarc=pass (p=NONE) header.from=contractor.com';
+  const replyWith = (body: string, headers: Record<string, string> = {}) => mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH, ...headers }, body)] } });
+  const REPLIED_AT = '2026-12-02T10:00:00.000Z';
+  let lead: any;
+  const setModes = (stop: string | null | Error, optOut = 'mark') => (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) => {
+    if (name === 'reply_opt_out_mode') return { settingValue: optOut };
+    if (name !== 'reply_stops_outreach_mode') return settingsService.getSetting(name);
+    if (stop instanceof Error) throw stop;
+    return stop === null ? null : { settingValue: stop };
+  });
+  const write = () => (crmDb as any).setLeadOutreachStop as jest.Mock;
+  beforeEach(() => {
+    lead = { listId: 'list-1', leadId: 'lead-1', userId: 'user-1', email: LEAD };
+    (crmDb as any).setLeadOutreachStop = jest.fn().mockImplementation(async (_r: any, stop: any) => { lead.outreachStop = stop; return true; });
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async () => ({ ...lead }));
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([]);
+    (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementation(async () => [{ ...lead }]);
+    setModes('mark');
+  });
+
+  it.each([['with', ['replied']], ['without', [] as string[]]])('mark: a sequence %s "stop on reply" ends, and the contact says why', async (_n, onReply) => {
+    db.getSequence.mockResolvedValue(sequence(onReply) as any);
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(lead.outreachStop).toEqual({ at: REPLIED_AT, kind: 'replied' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it('mark: a bare "stop" is do-not-contact', async () => {
+    replyWith('Stop');
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatus: 'do-not-contact', contactStatusReason: 'opted-out' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  });
+
+  it.each([['detect', 'detect'], ['off', 'off'], ['never set', null]])('%s: exactly as before, with and without "stop on reply"', async (_n, mode) => {
+    setModes(mode);
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+    db.exitEnrollment.mockClear(); mockSend.mockClear();
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: a mark that cannot be written makes the sequence wait, and nothing is sent', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    write().mockRejectedValue(new Error('ETIMEDOUT'));
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+  });
+
+  it('mark: a forged sender, a colleague, an absence notice and a reply to another email mark nobody', async () => {
+    for (const headers of [{ 'Authentication-Results': AUTH.replace('dmarc=pass', 'dmarc=fail') }, { From: 'boss@contractor.com' }, { Subject: 'Abwesenheitsnotiz: Step 1' }, { 'In-Reply-To': '<other@x>' }] as Array<Record<string, string>>) {
+      enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+      mockSend.mockClear();
+      replyWith('ok', headers);
+      await sendStep1ThenRunStep2();
+    }
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: after a person brought them back, the old reply does not end a sequence that goes on after replies', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    lead.outreachStop = { at: REPLIED_AT, kind: 'replied', resumedAt: '2026-12-03T00:00:00.000Z', resumedBy: 'p' };
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: a reply to other outreach ends this sequence before its first email; a form they sent afterwards goes on', async () => {
+    lead.outreachStop = { at: '2026-11-30T00:00:00.000Z', kind: 'not_interested' };
+    await processDueEnrollments();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+    enrollment = { ...enrollment, status: 'active', inbound: true };
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    lead.contactStatus = 'do-not-contact'; // unless they are do-not-contact
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenLastCalledWith('e1', 'unsubscribed');
+  });
+
+  it('mark: when the mark cannot be looked up the step waits half an hour; with the setting unreadable only somebody marked is stopped', async () => {
+    (crmDb.findAllLeadsByEmail as jest.Mock).mockRejectedValue(new Error('down'));
+    await processDueEnrollments();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    const wait = Date.parse(db.snoozeEnrollment.mock.calls[0][1]) - Date.now();
+    expect(wait).toBeGreaterThan(25 * 60_000);
+    expect(wait).toBeLessThan(35 * 60_000);
+
+    (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementation(async () => [{ ...lead }]);
+    setModes(new Error('settings down'));
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    lead.outreachStop = { at: REPLIED_AT, kind: 'replied' };
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+  });
+
+  it('what a sequence sends carries the outreach mark', async () => {
+    process.env.JWT_SECRET ||= 'test-secret';
+    await processDueEnrollments();
+    expect(Buffer.from(mockSend.mock.calls[0][0].requestBody.raw, 'base64url').toString()).toMatch(/\r\nX-Send-Ref: [0-9a-f]{64}\r\n/);
+  });
+});

@@ -168,3 +168,37 @@ describe('gmailService: reading replies (ENG-3401)', () => {
     expect(mockGet.mock.calls[0][0]).toMatchObject({ id: 'n1', format: 'full' });
   });
 });
+
+describe('gmailService: the outreach mark', () => {
+  const { outreachMark } = require('../../utils/outreachMark');
+  const mockSend = jest.fn();
+  beforeEach(() => {
+    process.env.JWT_SECRET ||= 'test-secret';
+    jest.requireMock('googleapis').google.gmail.mockImplementation(() => ({ users: { messages: { list: (...a: any[]) => mockList(...a), get: (...a: any[]) => mockGet(...a), send: (...a: any[]) => mockSend(...a) } } }));
+    mockSend.mockReset().mockResolvedValue({ data: { id: 's1', threadId: 't1' } });
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+  });
+  const sentWith = async (marks: string[], labelIds = ['SENT']) => {
+    mockGet.mockResolvedValue({ data: { id: 's1', labelIds, payload: { headers: [{ name: 'Message-ID', value: '<o@x>' }, { name: 'To', value: 'pat@x.com' }, ...marks.map((value) => ({ name: 'x-send-ref', value }))] } } });
+    return gmailService.getSentRecipients('u1', 'me@gmail.com', '<o@x>');
+  };
+
+  it('an outreach send carries it, any other send is exactly as before', async () => {
+    const raw = async (over: object) => {
+      require('../connectedAccountsDb').getAccountById.mockResolvedValue({ config: { email: 'me@gmail.com', access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } });
+      await gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', ...over } as any);
+      return Buffer.from(mockSend.mock.calls.pop()[0].requestBody.raw, 'base64url').toString();
+    };
+    const plain = await raw({});
+    const marked = await raw({ outreach: true });
+    expect(plain).not.toContain('X-Send-Ref');
+    expect(marked.replace(`X-Send-Ref: ${outreachMark('u1')}\r\n`, '')).toBe(plain);
+  });
+
+  it('is read only from the Sent copy, once, and only this user\'s', async () => {
+    expect((await sentWith([outreachMark('u1')]))?.outreach).toBe(true);
+    expect(await sentWith([])).not.toHaveProperty('outreach');
+    for (const marks of [[outreachMark('u2')], [outreachMark('u1'), outreachMark('u1')], ['x']]) expect((await sentWith(marks))?.outreach).toBeUndefined();
+    expect(await sentWith([outreachMark('u1')], ['INBOX'])).toBeNull(); // a stranger's copy of our header
+  });
+});

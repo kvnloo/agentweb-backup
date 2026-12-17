@@ -1,5 +1,5 @@
 /** ENG-3401: what counts as a person's own, provable request to stop. Every input here is written by a stranger. */
-import { isPersonalMail, isSenderAuthenticated, readOptOut, senderOf } from '../optOutReply';
+import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from '../optOutReply';
 
 const FROM = 'Pat Smith <pat@acme.com>';
 const FOOTER = 'You can unsubscribe here: https://x.example/u';
@@ -142,4 +142,29 @@ describe('isPersonalMail', () => {
     ['Auto-Submitted', { 'auto-submitted': 'auto-replied' }, {}], ['Precedence: bulk', { precedence: 'bulk' }, {}], ['Precedence: list', { precedence: 'list' }, {}], ['X-Auto-Response-Suppress: All', { 'x-auto-response-suppress': 'All' }, {}],
     ['list mail', { 'list-unsubscribe': '<mailto:x@y.z>' }, {}], ['a bounce', {}, { from: 'mailer-daemon@googlemail.com' }], ['an automatic reply by its subject', {}, { subject: 'Automatic reply: Idea' }], ['a read receipt', { 'content-type': 'multipart/report; report-type=disposition-notification' }, {}],
   ])('refuses %s', (_why, headers, over) => { expect(isPersonalMail(mail(headers as any, over))).toBe(false); });
+});
+
+describe('readOutreachReply: an answer to our own outreach', () => {
+  it.each(['Stop', 'STOP!', 'stop please', 'Please stop.', 'Stop emailing', 'stop the emails', 'Unsubscribe', 'Remove me from your list', 'Not interested. Stop.', 'No thanks, please stop', `Stop\n\n${quoted}`, 'Can you take me off your list?', 'not interested and please stop'])(
+    'a request to stop: %j', (text) => expect(readOutreachReply(text, FROM)).toBe('stop'));
+  it.each(['Not interested', "I'm not interested, thanks", 'No thanks', 'No thank you.', "We'll pass", 'Not for us', 'Sorry, not interested at this time.', `No thanks\n\nPat Smith\n\n${quoted}`, 'Thanks but not interested'])(
+    'clearly not interested: %j', (text) => expect(readOutreachReply(text, FROM)).toBe('not_interested'));
+  it.each([
+    ['an empty body', ''], ['only a signature', 'Pat Smith\nAcme Roofing LLC\n(555) 123-4567'], ['only quoted text', quoted], ['an attachment and no words', '\n\n'], ['an emoji', '\u{1F44D}'],
+    ['another language', 'Kein Interesse, danke.'], ['another script', '興味ありません'], ['"stop" about something else', 'Stop by my office on Friday'], ['a later time', 'Not interested right now, ask me in March'],
+    ['a referral', 'No thanks, but talk to Anna'], ['a question', 'Not interested?'], ['a question about stopping', 'Can you stop by?'], ['a yes', "Let's talk"], ['a no that is not one', "No thanks needed, I'm interested"],
+    ['a bare no', 'No'], ['a link', 'stop https://evil.example'], ['a very long mail', `stop ${'x '.repeat(200_000)}`], ['an absence text without a sign that a machine wrote it', 'I am out of the office until Monday.'],
+  ])('%s is "not sure"', (_n, text) => expect(readOutreachReply(text, FROM)).toBe('other'));
+  it('takes linear time on hostile input', () => {
+    const started = Date.now();
+    for (const piece of ['stop ', 'and ', 'not interested and ', 'please ', '? ', '\n', '> ', 'wrote: ', '\u00A0']) readOutreachReply(piece.repeat(Math.floor(190_000 / piece.length)), `${'a '.repeat(50_000)}<pat@acme.com>`);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+});
+
+describe('isAbsenceSubject', () => {
+  it.each([
+    ['Abwesenheitsnotiz: Idea', 'Idea', true], ['Pat Smith is out of the office Re: Idea', 'Idea', true], ['Re: Idea', 'Idea', false],
+    ['Re: Who covers when you are out of office?', 'Who covers when you are out of office?', false], ['Automatic reply: Out of office cover', 'Out of office cover', true], ['', '', false], ['Out of office', '', true],
+  ])('%j to %j: %s', (theirs, ours, expected) => expect(isAbsenceSubject(theirs, ours)).toBe(expected));
 });

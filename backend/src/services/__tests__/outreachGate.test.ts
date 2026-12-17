@@ -4,6 +4,9 @@ import { domainAgeDays, youngSenderWarning, __resetSenderDomainAgeForTests } fro
 
 const mockTrust = jest.fn();
 jest.mock('../contactGuard', () => ({ recipientTrust: (...a: any[]) => mockTrust(...a) }));
+const mockStopped = jest.fn();
+jest.mock('../outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+beforeEach(() => mockStopped.mockReset().mockResolvedValue([]));
 const mockGet = jest.fn();
 jest.mock('axios', () => ({ __esModule: true, default: { get: (...a: any[]) => mockGet(...a) } }));
 
@@ -244,3 +247,25 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
   });
 });
 
+describe('a recipient who replied to our outreach', () => {
+  const input = { userIds: ['u1'], recipients: ['a@x.com'], answering: async () => null };
+  beforeEach(() => { mockTrust.mockReset().mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]); jest.spyOn(console, 'error').mockImplementation(() => {}); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('is refused, with or without the acknowledgement, and the agent is told what it may do', async () => {
+    mockStopped.mockResolvedValue(['a@x.com']);
+    for (const ack of [true, false]) expect(await outreachGateRefusal(input, ack, { userId: 'u1' })).toMatchObject({ success: false, blocked: true, reason: 'replied', code: 409 });
+    expect((await outreachGateRefusal(input, true, {}))!.error).toMatch(/Do not try to reach them another way.*reply_to_message_id.*a person can bring them back/);
+    expect(mockStopped).toHaveBeenLastCalledWith(['u1'], ['a@x.com'], input.answering);
+  });
+
+  it('a check that fails refuses too', async () => {
+    mockStopped.mockRejectedValue(new Error('down'));
+    expect(await outreachGateRefusal(input, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });
+  });
+
+  it('a send to one lead is judged by its own address when that one is stopped', async () => {
+    mockStopped.mockResolvedValue(["o'brien@x.com", 'brien@x.com']);
+    expect((await checkOutreach({ userIds: ['u1'], recipients: ["o'brien@x.com"], exactAddress: "O'Brien@x.com" })).stopped).toEqual(["o'brien@x.com"]);
+  });
+});
