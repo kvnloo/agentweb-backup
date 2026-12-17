@@ -24,7 +24,9 @@ export async function unsubscribeForDirectSend(
   input: { userIds: Array<string | undefined>; to: unknown; cc?: unknown; bcc?: unknown; body: string; isHtml?: boolean },
   deps: { leadRows?: typeof ourLeadRowsFor; customerFrontendUrl?: string; backendUrl?: string } = {},
 ): Promise<DirectSendUnsubscribe> {
-  const recipients = addressesOf(input.to);
+  // The guard's reader also returns the part after an apostrophe (o'brien@ is looked up as brien@ too): that reading is not a second person.
+  const read = addressesOf(input.to);
+  const recipients = read.filter((a) => !read.some((b) => b !== a && b.endsWith(`'${a}`)));
   if (recipients.length !== 1 || hasRecipients(input.cc) || hasRecipients(input.bcc)) return { body: input.body };
   const rows = await (deps.leadRows ?? ourLeadRowsFor)(input.userIds, recipients[0]);
   // The newest row when the address is in several of our lists (the public route marks the row it names; the do-not-contact guard reads every row).
