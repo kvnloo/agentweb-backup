@@ -235,3 +235,23 @@ export function enrollmentIdentityCandidates(lead: any): string[] {
   if (email && !out.includes(email)) out.push(email);
   return out;
 }
+
+/** Names an import gives to the person's own profile ("Person Linkedin Url", "LinkedIn Profile", "li_url"). Never the company's. */
+const PERSON_LINKEDIN_COLUMN = /^(?:person(?:al)?|contact|lead)?(?:linkedin|li)(?:profile)?(?:url|link)?$/;
+
+/**
+ * ENG-3261: the lead's personal profile, or null. Many imports leave `lead.linkedin` empty and the address in a custom field: used when the field is empty and
+ * the custom fields named as the person's own hold exactly one profile. Anything written in `lead.linkedin` is the owner's answer and is never overruled.
+ */
+export function leadLinkedInProfile(lead: any): string | null {
+  if (String(lead?.linkedin ?? '').trim()) return canonicalLinkedInProfile(lead.linkedin);
+  const custom = lead?.customFields;
+  if (!custom || typeof custom !== 'object') return null;
+  const found = new Set<string>();
+  for (const [name, value] of Object.entries(custom)) {
+    if (typeof value !== 'string' || !/linkedin\.com\//i.test(value) || !PERSON_LINKEDIN_COLUMN.test(name.toLowerCase().replace(/[^a-z]/g, ''))) continue;
+    const url = canonicalLinkedInProfile(value);
+    if (url) found.add(url);
+  }
+  return found.size === 1 ? [...found][0] : null;
+}

@@ -369,6 +369,20 @@ export class LinkedInOutreachService {
   }
 
   /**
+   * The LinkedIn member an account signs in as. It stays the same when the member connects again under a new account id. Null when it cannot be read.
+   */
+  async getAccountMemberId(accountId: string): Promise<string | null> {
+    try {
+      const account: any = await LinkedInOutreachService.withTimeout(
+        this.getAccount(accountId), LinkedInOutreachService.CONNECTIVITY_CHECK_TIMEOUT_MS, `LinkedIn account lookup for ${accountId}`,
+      );
+      return account?.connection_params?.im?.id || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Fetch live connectivity status for a set of Unipile account IDs.
    * Returns a map of account_id → "OK" (connected) or "ERROR" (disconnected/not found).
    * Uses a self-profile lookup per account to verify the LinkedIn session is active,
