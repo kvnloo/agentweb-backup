@@ -83,7 +83,9 @@ export async function reserveDirectSend(
   }
   if (!chosen) return null; // no limit configured for this mailbox: unchanged
   // One slot per distinct recipient across to, cc and bcc.
-  const recipientCount = new Set(recipients.flatMap((r) => addressesOf(r))).size;
+  // The guard's reader also returns the part after an apostrophe (o'brien@ is looked up as brien@ too): that reading is not a second person.
+  const read = new Set(recipients.flatMap((r) => addressesOf(r)));
+  const recipientCount = [...read].filter((a) => ![...read].some((b) => b !== a && b.endsWith(`'${a}`))).length;
   const mailbox = chosen.sender.email;
   const refusal = (limit: number): DirectSendRefusal => ({
     status: 429,
