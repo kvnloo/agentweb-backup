@@ -3,11 +3,17 @@
  * connected Gmail mailbox used to be read by nobody. Every run scans each connected Gmail mailbox with read access for the delivery-failure notices of the last
  * WINDOW_MS and lets sweepGmailBounces decide (see there for what marks a lead). Nothing is stored: the windows overlap and the marking is idempotent.
  * Read-only on the mailbox. A failure on one account never stops the others.
+ *
+ * When the notices of every mailbox are done, the same run reads the replies of the last WINDOW_MS for requests to unsubscribe (sweepGmailOptOuts; setting `reply_opt_out_mode`: off,
+ * detect, mark). That pass has its own guard, time limit and error handling: however slow it is and whatever happens in it, the bounce pass runs as before.
  */
 import { userDb } from '../services/db';
 import { gmailService } from '../services/gmailService';
 import { sweepGmailBounces } from '../services/gmailBounceSweep';
+import { sweepGmailOptOuts, type GmailOptOutSweepResult } from '../services/gmailOptOutSweep';
+import { getReplyOptOutMode, type ReplyOptOutMode } from '../services/replyOptOutMode';
 import { isEvaluationUser } from '../services/evaluationPolicy';
+import { isCronEnabled } from '../utils/instanceState';
 
 const TAG = '[gmailBounceMonitorCron]';
 /** Notices of the last four hours; the run interval is 15 minutes, so every notice is looked at many times and the marking must be (and is) idempotent. */
@@ -24,6 +30,52 @@ const withTimeout = <T>(work: Promise<T>, ms: number): Promise<T> => new Promise
   work.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
 });
 
+const seenReplies = new Set<string>();
+const optOutInFlight = new Set<string>();
+/** The opt-out pass begins no new message after this much time in one mailbox, well before ACCOUNT_TIMEOUT_MS gives the mailbox up. */
+const OPT_OUT_BUDGET_MS = 2 * 60 * 1000;
+
+let optOutRunning = false;
+
+interface Mailbox { userId: string; accountId: string }
+
+/** The replies of every mailbox whose notices could be read. Never throws. The log carries counts, never an address or text. */
+async function runOptOutPass(mailboxes: Mailbox[], after: Date): Promise<void> {
+  if (optOutRunning || mailboxes.length === 0) return;
+  optOutRunning = true;
+  const totals: GmailOptOutSweepResult = { scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0 };
+  let mode: ReplyOptOutMode = 'off';
+  try {
+    mode = await withTimeout(getReplyOptOutMode(), 30 * 1000);
+    if (mode === 'off') return;
+    for (const { userId, accountId } of mailboxes) {
+      if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
+      mode = await withTimeout(getReplyOptOutMode(), 30 * 1000); // read again for each mailbox: switching it off stops a pass that is under way
+      if (mode === 'off') break;
+      const flight = `${userId}|${accountId}`;
+      if (optOutInFlight.has(flight)) continue;
+      try {
+        const sweep = sweepGmailOptOuts(userId, accountId, gmailService, { after, mode, seen: seenReplies, deadline: Date.now() + OPT_OUT_BUDGET_MS });
+        optOutInFlight.add(flight);
+        sweep.then(() => optOutInFlight.delete(flight), () => optOutInFlight.delete(flight));
+        const r = await withTimeout(sweep, ACCOUNT_TIMEOUT_MS);
+        for (const k of Object.keys(totals) as Array<keyof GmailOptOutSweepResult>) totals[k] += r[k];
+      } catch (error) {
+        totals.failed++;
+        console.error(`${TAG} Opt-out pass of a mailbox of ${userId} failed:`, (error as Error)?.name);
+      }
+    }
+  } catch (error) {
+    totals.failed++;
+    console.error(`${TAG} Opt-out pass failed:`, (error as Error)?.name);
+  } finally {
+    optOutRunning = false;
+  }
+  if (totals.scanned > 0 || totals.failed > 0) {
+    console.log(`${TAG} Opt-out replies (${mode}) — scanned=${totals.scanned} replies=${totals.replies} optOuts=${totals.optOuts} unclear=${totals.unclear} flagged=${totals.flagged} failed=${totals.failed}`);
+  }
+}
+
 export interface GmailBounceMonitorSummary {
   accounts: number;
   scanned: number;
@@ -36,14 +88,17 @@ export async function runGmailBounceMonitor(now: Date = new Date()): Promise<Gma
   const summary: GmailBounceMonitorSummary = { accounts: 0, scanned: 0, ours: 0, flagged: 0, failed: 0 };
   if (running) return summary;
   running = true;
+  const readable: Mailbox[] = [];
   try {
-    return await runOnce(summary, now);
+    await runOnce(summary, now, readable);
   } finally {
     running = false;
   }
+  await runOptOutPass(readable, new Date(now.getTime() - GMAIL_BOUNCE_WINDOW_MS)); // after `running` is released: a slow opt-out pass never makes the next bounce run skip
+  return summary;
 }
 
-async function runOnce(summary: GmailBounceMonitorSummary, now: Date): Promise<GmailBounceMonitorSummary> {
+async function runOnce(summary: GmailBounceMonitorSummary, now: Date, readable: Mailbox[]): Promise<GmailBounceMonitorSummary> {
   let users: any[];
   try {
     users = await userDb.scanWithFilter('attribute_exists(connected_accounts)', {});
@@ -66,6 +121,7 @@ async function runOnce(summary: GmailBounceMonitorSummary, now: Date): Promise<G
         sweep.then(() => inFlight.delete(flight), () => inFlight.delete(flight));
         const r = await withTimeout(sweep, ACCOUNT_TIMEOUT_MS);
         summary.scanned += r.scanned; summary.ours += r.ours; summary.flagged += r.flagged; summary.failed += r.failed;
+        readable.push({ userId: user.userId, accountId: account.account_id });
       } catch (error) {
         summary.failed++;
         console.error(`${TAG} Account ${account.account_id} of ${user.userId}:`, (error as Error).message);

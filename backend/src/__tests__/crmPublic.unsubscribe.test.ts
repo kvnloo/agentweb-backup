@@ -105,6 +105,15 @@ describe('ENG-2367: RFC 8058 one-click POST to the List-Unsubscribe header URL',
 });
 
 describe('POST /api/crm/public/.../group-email-unsubscribe (HMAC fix)', () => {
+  it('a signed link still marks its row after the address was changed, and no other row', async () => {
+    (crmDb.getLeadById as jest.Mock).mockResolvedValueOnce({ leadId: 'lead-1', email: 'new@test.com' });
+    const res = await request(app).post(path).send({ email: 'user@test.com', sig: getSig('list-1', 'lead-1', 'user@test.com') });
+    expect(res.status).toBe(200);
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(1);
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', expect.objectContaining({ contactStatus: 'unsubscribed' }));
+    expect(mockOurLeadRowsFor).not.toHaveBeenCalled();
+  });
+
   it('accepts a valid signature regardless of the email-match check', async () => {
     const sig = getSig('list-1', 'lead-1', 'user@test.com');
     const res = await request(app).post(path).send({
