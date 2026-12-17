@@ -30,7 +30,15 @@ jest.mock('aws-sdk', () => {
       return run(() => {
         if (p.UpdateExpression === 'REMOVE orgId, orgRole') { const u: any = Object.values(mockUsers).find((x: any) => x.email === p.Key.email); delete u.orgId; return {}; }
         failing('update', p.Key.configId);
-        const r = mockRows.get(key(p.Key)); if (!r) throw conditional(); r.confirmed = true; return {};
+        const r = mockRows.get(key(p.Key));
+        if (p.UpdateExpression.startsWith('SET released')) {
+          const v = p.ExpressionAttributeValues;
+          if (!r || r.holderUserId !== v[':h'] || r.orgId !== v[':o']) throw conditional();
+          Object.assign(r, { released: true, releasedAt: v[':now'] }); return {};
+        }
+        if (!r || r.ownerUserId !== p.ExpressionAttributeValues[':ownerUserId'] && r.ownerUserId !== p.ExpressionAttributeValues[':userId']) throw conditional();
+        if (p.UpdateExpression === 'SET claimedAt = :now') r.claimedAt = p.ExpressionAttributeValues[':now']; else r.confirmed = true;
+        return {};
       });
     }
     delete(p: any) {
@@ -44,7 +52,7 @@ jest.mock('aws-sdk', () => {
       });
     }
     query() { return run(() => ({ Items: [] })); }
-    scan() { return run(() => ({ Items: [] })); }
+    scan(p: any) { return run(() => ({ Items: /Users$/.test(p.TableName) ? Object.values(mockUsers).map((u) => ({ ...u })) : [] })); }
   }
   const actual = jest.requireActual('aws-sdk');
   return Object.assign(Object.create(actual), { DynamoDB: Object.assign(class {}, { DocumentClient }), config: actual.config });
@@ -58,7 +66,7 @@ const mockUsers: Record<string, any> = {};
 const mockOrgs = new Set<string>();
 const mockCaller = { id: 'user-a' };
 jest.mock('../services/db', () => {
-  const real = new (jest.requireActual('../services/db').UserDB)(); // the real clearOrgMembership and deleteUserById
+  const real = new (jest.requireActual('../services/db').UserDB)(); // the real clearOrgMembership, deleteUserById and getUsersByEmailDomain
   return {
     crmDb: {}, taskDb: {}, subscriberDb: {},
     orgDb: {
@@ -71,7 +79,6 @@ jest.mock('../services/db', () => {
         if (mockFail.has('update:user')) throw new Error('throttled');
         return Object.assign(mockUsers[id], Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined)));
       }),
-      getUsersByEmailDomain: jest.fn(async (d: string) => Object.values(mockUsers).filter((u: any) => u.emailDomain === d || (u.emailDomains ?? []).some((e: any) => e.domain === d)).map((u: any) => ({ ...u }))),
     }),
   };
 });
@@ -169,15 +176,28 @@ describe.each([
     expectNotYours(await register('old.com'), 'user-a');
   });
 
-  it('a removed domain is registered again by the same account, not by another one', async () => {
+  it('a verified domain its holder removed is given up: registering it again goes through support, for everybody', async () => {
     expect((await register('old.com')).status).toBe(200);
     verify('old.com');
     expect((await remove('old.com')).status).toBe(200);
+    mockUsers['user-c'].emailDomain = 'old.com'; // a record written before it was given up decides nothing
+    expect(await sends('user-c', 'old.com')).toBe(false);
+    delete mockUsers['user-c'].emailDomain;
+    expect(await emailDomainHolder('old.com')).toMatchObject({ holderUserId: 'user-a', released: true });
+    expect(await sends('user-a', 'old.com')).toBe(false);
     as('user-b');
     expectNotYours(await register('old.com'), 'user-b');
     expectNotYours(await register('old.com'), 'user-b'); // the refusal leaves no claim or record behind
     as('user-a');
+    expectNotYours(await register('old.com'), 'user-a');
+  });
+
+  it('a domain its holder removed before verifying it is made anew for whoever registers it next', async () => {
+    await register('old.com');
+    await remove('old.com');
+    as('user-b');
     expect((await register('old.com')).status).toBe(200);
+    expect(await emailDomainHolder('old.com')).toEqual({ holderUserId: 'user-b' });
   });
 
   it('a removed domain is registered by a member of the same organization', async () => {
@@ -188,12 +208,18 @@ describe.each([
     expect((await register('old.com')).status).toBe(200);
   });
 
-  it('a domain registered before this record existed can be removed and registered again', async () => {
+  it('a domain registered before holder records existed: sent from by its record, and removing it gives it up', async () => {
     verifiedInResend('old.com');
-    if (path === 'email-domain') Object.assign(mockUsers['user-a'], { emailDomain: 'old.com', resendDomainId: 'r-old.com' });
-    else mockUsers['user-a'].emailDomains = [{ id: 'r-old.com', domain: 'old.com', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }];
+    if (path === 'email-domain') Object.assign(mockUsers['user-a'], { emailDomain: 'Old.com', resendDomainId: 'r-old.com' });
+    else mockUsers['user-a'].emailDomains = [{ id: 'r-old.com', domain: 'Old.com', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }];
+    expect(await sends('user-a', 'old.com')).toBe(true);
+    as('user-b');
+    expect((await register('old.com')).body.message).toBe('This domain is already in use by another account'); // found whatever its case
+    as('user-a');
+    expect((await register('old.com')).status).toBe(200); // taken up: the holder record is written
+    expect(await emailDomainHolder('old.com')).toEqual({ holderUserId: 'user-a' });
     expect((await remove('old.com')).status).toBe(200);
-    expect((await register('old.com')).status).toBe(200);
+    expectNotYours(await register('old.com'), 'user-a');
   });
 
   it.each<[string, () => void]>([
@@ -283,12 +309,12 @@ describe.each([
     expect(await sends('user-a', 'mine.com')).toBe(true);
   });
 
-  it.each(['put:Holder', 'delete:Claim', 'update:user'])('a removal that fails at %s leaves the domain on the account, and can be repeated', async (at) => {
+  it.each([['get:Holder', true], ['update:Holder', true], ['delete:Claim', false], ['update:user', false]])('a removal that fails at %s leaves the domain on the account (given up already: %s is whether it still sends), and can be repeated', async (at, stillSends) => {
     await register('mine.com');
-    mockFail.add(at);
+    mockFail.add(at as string);
     expect((await remove('mine.com')).status).toBe(500);
-    expect(await sends('user-a', 'mine.com')).toBe(true);
     mockFail.clear();
+    expect(await sends('user-a', 'mine.com')).toBe(stillSends);
     expect((await remove('mine.com')).status).toBe(200);
     expect(await sends('user-a', 'mine.com')).toBe(false);
     expect((await register('mine.com')).status).toBe(200);
@@ -344,9 +370,12 @@ describe.each([
       expect(claimRow('real.com')).toBeUndefined();
     });
 
-    it.each(['agentweb.pro', 'updates.agentweb.pro', 'new.updates.agentweb.pro', 'AgentWeb.pro'])('is never when it is %s, which AgentWeb sends from', async (name) => {
+    it.each(['agentweb.pro', 'updates.agentweb.pro', 'new.updates.agentweb.pro', 'AgentWeb.pro'])('is never when it is %s, which AgentWeb sends from: refused before anything is looked up', async (name) => {
       inResend(name.toLowerCase(), 'not_started');
-      expectNotYours(await register(name), 'user-a');
+      const res = await register(name);
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ code: 'agentweb_domain', message: `${name.trim().toLowerCase()} belongs to AgentWeb, so it cannot be used as a sending domain. Use an address on your own domain.` });
+      expect(resendService.listDomains).not.toHaveBeenCalled();
       expect(resendService.removeDomain).not.toHaveBeenCalled();
     });
 
@@ -381,6 +410,20 @@ describe.each([
     expect(resendService.createDomain).not.toHaveBeenCalled();
   });
 
+  it('an account registering again a domain it has finished registering keeps its claim, even when the attempt fails', async () => {
+    await register('mine.com');
+    const before = { ...claimRow('mine.com') };
+    mockResend.failGet = true;
+    if (path === 'email-domain') {
+      expect((await register('mine.com')).status).toBe(500); // the single-domain route takes it up again
+      expect(claimRow('mine.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true });
+      expect(claimRow('mine.com').claimedAt >= before.claimedAt).toBe(true);
+    } else {
+      expect((await register('mine.com')).status).toBe(409);
+      expect(claimRow('mine.com')).toEqual(before);
+    }
+  });
+
   it('a claim left behind by an account that is gone does not block the organization it belonged to', async () => {
     inOrg('org-1', 'user-a');
     verifiedInResend('old.com');
@@ -400,81 +443,91 @@ describe.each([
   });
 
   describe('in an organization', () => {
+    const holderRowNow = () => ({ ...mockRows.get('__system__:emailDomainClaims|emailDomainHolder:corp.com') });
     beforeEach(() => inOrg('org-1', 'user-a', 'user-b'));
 
-    it('keeps the domain when the member who registered it leaves; that member keeps it too', async () => {
+    it('belongs to the organization: its members send from it; a member who leaves stops, and nothing is written', async () => {
       await register('corp.com');
+      expect(await emailDomainHolder('corp.com')).toEqual({ holderUserId: 'user-a', orgId: 'org-1' });
+      const row = holderRowNow();
       expect(await sends('user-b', 'corp.com')).toBe(true);
       await userDb.clearOrgMembership('user-a');
-      expect(mockUsers['user-a'].orgId).toBeUndefined();
-      expect(await sends('user-a', 'corp.com')).toBe(true);
+      expect(await sends('user-a', 'corp.com')).toBe(false); // on their record, but the holder record decides
       expect(await sends('user-b', 'corp.com')).toBe(true);
-      expect(await sends('user-c', 'corp.com')).toBe(false);
+      expect(holderRowNow()).toEqual(row);
     });
 
-    it('a domain registered before its member joined, or before this record existed, is kept as well', async () => {
-      verifiedInResend('corp.com');
-      mockUsers['user-a'].emailDomains = [{ id: 'r-corp.com', domain: 'Corp.com', status: 'verified', addedAt: '' }];
-      await userDb.clearOrgMembership('user-a');
-      expect(await sends('user-b', 'corp.com')).toBe(true);
-    });
-
-    it('a member who cannot be recorded does not leave', async () => {
-      await register('corp.com');
-      mockFail.add('put:Holder');
-      await expect(userDb.clearOrgMembership('user-a')).rejects.toThrow();
-      expect(mockUsers['user-a'].orgId).toBe('org-1');
-      mockFail.clear();
-      await userDb.clearOrgMembership('user-a');
-      expect(await sends('user-b', 'corp.com')).toBe(true);
-    });
-
-    it('leaving, joining and leaving another organization does not take it along', async () => {
+    it('a member who leaves and joins another organization takes nothing along, neither does that organization', async () => {
       await register('corp.com');
       await userDb.clearOrgMembership('user-a');
       inOrg('org-2', 'user-a', 'user-c');
-      expect(await sends('user-c', 'corp.com')).toBe(true); // a current member's domain
-      await userDb.clearOrgMembership('user-a');
+      expect(await sends('user-a', 'corp.com')).toBe(false);
       expect(await sends('user-c', 'corp.com')).toBe(false);
       expect(await sends('user-b', 'corp.com')).toBe(true);
+      as('user-c');
+      expect((await register('corp.com')).status).toBe(409);
     });
 
-    it('leaving and coming back changes nothing', async () => {
+    it('a member who comes back sends from it again', async () => {
       await register('corp.com');
       await userDb.clearOrgMembership('user-a');
       inOrg('org-1', 'user-a');
-      expect(await sends('user-b', 'corp.com')).toBe(true);
+      expect(await sends('user-a', 'corp.com')).toBe(true);
+    });
+
+    it('two organizations: one cannot send from or register the other one\'s domain', async () => {
+      await register('corp.com');
+      verify('corp.com');
+      inOrg('org-2', 'user-c');
+      expect(await sends('user-c', 'corp.com')).toBe(false);
+      as('user-c');
+      expect((await register('corp.com')).status).toBe(409);
+    });
+
+    it('a domain somebody registered alone stays theirs: an organization they join sends from it while they are in it, and never keeps it', async () => {
+      delete mockUsers['user-a'].orgId;
+      await register('solo.com');
+      expect(await emailDomainHolder('solo.com')).toEqual({ holderUserId: 'user-a' });
+      inOrg('org-1', 'user-a');
+      expect(await sends('user-b', 'solo.com')).toBe(true);
       await userDb.clearOrgMembership('user-a');
+      expect(await sends('user-b', 'solo.com')).toBe(false);
+      expect(await sends('user-a', 'solo.com')).toBe(true);
+      expect(await emailDomainHolder('solo.com')).toEqual({ holderUserId: 'user-a' });
+    });
+
+    it.each([['a member', undefined], ['a member who left', 'left']])('removed by %s who does not run the organization: only their entry goes, the organization keeps it', async (_n, left) => {
+      await register('corp.com');
+      if (left) await userDb.clearOrgMembership('user-a');
+      expect((await remove('corp.com')).status).toBe(200);
+      expect(await emailDomainHolder('corp.com')).toEqual({ holderUserId: 'user-a', orgId: 'org-1' });
+      expect(await sends('user-b', 'corp.com')).toBe(true);
+      as('user-b');
+      expect((await register('corp.com')).status).toBe(200); // a member takes it up; the holder record stays as it is
       expect(await emailDomainHolder('corp.com')).toEqual({ holderUserId: 'user-a', orgId: 'org-1' });
     });
 
-    it('removed by the member after leaving: the organization sends on and a member registers it', async () => {
+    it.each(['owner', 'admin'])('removed by an organization %s: it is given up, also for members and former members who still have it on their records', async (role) => {
+      mockUsers['user-a'].orgRole = role;
+      inOrg('org-1', 'user-c');
       await register('corp.com');
       verify('corp.com');
-      await userDb.clearOrgMembership('user-a');
+      for (const id of ['user-b', 'user-c']) mockUsers[id].emailDomain = 'corp.com'; // on their records too, as when written by an earlier take-up
+      expect(await sends('user-c', 'corp.com')).toBe(true);
+      await userDb.clearOrgMembership('user-c');
+      inOrg('org-2', 'user-c');
       expect((await remove('corp.com')).status).toBe(200);
-      expect(await sends('user-b', 'corp.com')).toBe(true);
-      as('user-c');
-      expectNotYours(await register('corp.com'), 'user-c');
-      as('user-b');
-      expect((await register('corp.com')).status).toBe(200);
-      expect(await emailDomainHolder('corp.com')).toEqual({ holderUserId: 'user-b', orgId: 'org-1' });
+      for (const id of ['user-b', 'user-c']) expect(await sends(id, 'corp.com')).toBe(false);
+      expect(await emailDomainHolder('corp.com')).toMatchObject({ holderUserId: 'user-a', orgId: 'org-1', released: true });
+      expect(await sends('user-b', 'corp.com')).toBe(false);
     });
 
-    it('an organization that no longer exists keeps nothing', async () => {
-      await register('corp.com');
-      mockOrgs.delete('org-1');
-      inOrg('org-2', 'user-a');
-      await userDb.clearOrgMembership('user-a');
-      expect((await emailDomainHolder('corp.com'))?.orgId).toBe('org-2');
-    });
-
-    it.each([['as a member', false], ['after leaving', true]])('the account that registered it is deleted %s: the claim is freed, the organization sends on and takes it up', async (_name, leaveFirst) => {
+    it('the account that registered it is deleted: the organization keeps it and a member takes it up', async () => {
       await register('corp.com');
       verify('corp.com');
-      if (leaveFirst) await userDb.clearOrgMembership('user-a');
       expect((await deleteAccount('user-a')).status).toBe(200);
       expect(claimRow('corp.com')).toBeUndefined();
+      expect(await emailDomainHolder('corp.com')).toEqual({ holderUserId: 'user-a', orgId: 'org-1' });
       expect(await sends('user-b', 'corp.com')).toBe(true);
       as('user-c');
       expectNotYours(await register('corp.com'), 'user-c');
@@ -482,11 +535,25 @@ describe.each([
       expect((await register('corp.com')).status).toBe(200);
     });
 
-    it.each(['get:Holder', 'put:Holder', 'delete:Claim', 'delete:user'])('an account deletion that fails at %s keeps the account, and can be repeated', async (at) => {
+    it('the organization is deleted: nobody sends from it, and staff can assign it without a transfer', async () => {
+      await register('corp.com');
+      verify('corp.com');
+      mockOrgs.delete('org-1');
+      delete mockUsers['user-a'].orgId;
+      delete mockUsers['user-b'].orgId;
+      expect(await sends('user-a', 'corp.com')).toBe(false);
+      expect(await sends('user-b', 'corp.com')).toBe(false);
+      expect((await remove('corp.com')).status).toBe(200); // only their entry: they do not run an organization that no longer exists
+      expectNotYours(await register('corp.com'), 'user-a');
+      expect((await assign('user-a', { emailDomain: 'corp.com' })).status).toBe(200);
+      expect(await sends('user-a', 'corp.com')).toBe(true);
+    });
+
+    it.each(['get:Holder', 'delete:Claim', 'delete:user'])('an account deletion that fails at %s keeps the account, and can be repeated', async (at) => {
       await register('corp.com');
       mockFail.add(at);
       expect((await deleteAccount('user-a')).status).toBe(500);
-      expect(await sends('user-a', 'corp.com')).toBe(true);
+      expect(mockUsers['user-a']).toBeDefined();
       mockFail.clear();
       expect((await deleteAccount('user-a')).status).toBe(200);
       expect(await sends('user-b', 'corp.com')).toBe(true);
@@ -505,12 +572,12 @@ describe.each([
 describe('POST /email-domain replacing the domain registered before', () => {
   const register = (domain: string) => request(app).post('/api/crm/email-domain').send({ domain });
 
-  it('remembers whose the old one was and frees its claim', async () => {
+  it('gives the old one up and frees its claim', async () => {
     await register('one.com');
     expect((await register('two.com')).status).toBe(200);
-    expect(await emailDomainHolder('one.com')).toEqual({ holderUserId: 'user-a' });
+    expect(await emailDomainHolder('one.com')).toMatchObject({ holderUserId: 'user-a', released: true });
     expect(claimRow('one.com')).toBeUndefined();
-    expect((await register('one.com')).status).toBe(200);
+    expect((await register('one.com')).status).toBe(200); // never verified, so made anew
   });
 
   it('keeps the old one when it is still one of several', async () => {
@@ -527,9 +594,22 @@ describe('a domain assigned by staff', () => {
     mockRows.set(`__system__:emailDomainClaims|emailDomainClaim:${domain}`, { userId: '__system__:emailDomainClaims', configId: `emailDomainClaim:${domain}`, ownerUserId: userId, confirmed: true });
   };
 
-  it('that nobody holds: normalized, claimed, and registered to that account from then on', async () => {
+  it.each(['gmail.com', 'agentweb.pro'])('%s is refused', async (emailDomain) => {
+    expect((await assign('user-a', { emailDomain })).status).toBe(400);
+    expect(userDb.updateUser).not.toHaveBeenCalled();
+  });
+
+  it('that an account holds alone needs transfer', async () => {
     verifiedInResend('old.com');
     await recordEmailDomainHolder('old.com', { userId: 'user-b' });
+    expect((await assign('user-a', { emailDomain: 'old.com' })).body.code).toBe('domain_held_elsewhere');
+    expect((await assign('user-a', { emailDomain: 'old.com', transfer: true })).status).toBe(200);
+    expect(await emailDomainHolder('old.com')).toEqual({ holderUserId: 'user-a' });
+  });
+
+  it('that nobody holds: normalized, claimed, and registered to that account from then on', async () => {
+    verifiedInResend('old.com');
+    await recordEmailDomainHolder('old.com', { userId: 'user-gone' });
     const res = await assign('user-a', { emailDomain: ' Old.com ' });
     expect(res.status).toBe(200);
     expect(mockUsers['user-a']).toMatchObject({ emailDomain: 'old.com', resendDomainId: 'r-old.com', defaultSenderUsername: 'hi' });
@@ -594,11 +674,11 @@ describe('a domain assigned by staff', () => {
     expect(await sends('user-b', 'old.com')).toBe(false);
   });
 
-  it('replaced or cleared by staff: the old one is remembered and its claim freed', async () => {
+  it('replaced or cleared by staff: the old one is given up and its claim freed', async () => {
     await assign('user-a', { emailDomain: 'one.com' });
     await assign('user-a', { emailDomain: 'two.com' });
     expect(claimRow('one.com')).toBeUndefined();
-    expect(await emailDomainHolder('one.com')).toEqual({ holderUserId: 'user-a' });
+    expect(await emailDomainHolder('one.com')).toMatchObject({ holderUserId: 'user-a', released: true });
     expect((await assign('user-a', { emailDomain: '' })).status).toBe(200);
     expect(claimRow('two.com')).toBeUndefined();
     expect(mockUsers['user-a'].emailDomain).toBe('');

@@ -158,6 +158,26 @@ describe('dripSequenceWorker sender routing — FAIL cases', () => {
   });
 });
 
+describe('ENG-3401: the send logs name no address', () => {
+  const logged = (spies: jest.SpyInstance[]) => JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map((c) => c.map((a: unknown) => (a instanceof Error ? a.message : a)))));
+  it.each([
+    ['a send', () => mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'resend-1' })],
+    ['a failed send whose error quotes the recipient', () => mockSendAsSender.mockRejectedValue(new Error('550 mailbox unavailable: <lead@acme.io>'))],
+  ])('%s', async (_name, arrange) => {
+    const spies = (['log', 'error', 'warn'] as const).map((m) => jest.spyOn(console, m).mockImplementation(() => undefined));
+    try {
+      mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+      senderConfigWith([{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], 's1');
+      arrange();
+      await processDueEnrollments();
+      expect(mockSendAsSender).toHaveBeenCalled();
+      expect(logged(spies)).not.toMatch(/lead@acme\.io/);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
+});
+
 describe('dripSequenceWorker sender routing — SUCCESS cases', () => {
   it('ENG-3401: the unsubscribe link is signed for this row and address, and the one-click header goes with it', async () => {
     mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);

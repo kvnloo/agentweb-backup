@@ -15,6 +15,8 @@ jest.mock('../controllers/templates', () => ({
 }));
 
 const mockUser: { current: any } = { current: null };
+/** Other accounts, by id; any other id reads as the caller. */
+const mockOthers: Record<string, any> = {};
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
@@ -26,7 +28,7 @@ jest.mock('../services/db', () => ({
   orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]), getOrgById: jest.fn() },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
-  userDb: { getUserById: jest.fn(async () => mockUser.current) },
+  userDb: { getUserById: jest.fn(async (id: string) => (id in mockOthers ? mockOthers[id] : mockUser.current)) },
 }));
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomain: jest.fn(), getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: { searchWeb: jest.fn() } }));
@@ -55,13 +57,13 @@ jest.mock('../middleware/auth', () => ({
   AuthenticatedRequest: {},
 }));
 
-const mockHolders: Record<string, { holderUserId: string; orgId?: string }> = {};
+const mockHolders: Record<string, { holderUserId: string; orgId?: string; released?: true }> = {};
 const mockHolder = jest.fn(async (domain: string) => mockHolders[domain] ?? null);
 jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: (d: string) => mockHolder(d) }));
 
 import crmRouter from '../routes/crm';
 import sequenceRouter from '../routes/sequences';
-import { crmDb, orgDb } from '../services/db';
+import { crmDb, orgDb, userDb } from '../services/db';
 import { getEmailProvider } from '../services/emailProviderService';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { senderAddressProblem, taskCustomFromLine } from '../services/senderAddressPolicy';
@@ -95,6 +97,7 @@ function senderConfig(senders: any[]) {
 beforeEach(() => {
   jest.clearAllMocks();
   for (const d of Object.keys(mockHolders)) delete mockHolders[d];
+  for (const id of Object.keys(mockOthers)) delete mockOthers[id];
   mockHolder.mockImplementation(async (domain) => mockHolders[domain] ?? null);
   mockUser.current = TENANT_A;
   (crmDb.getLeadById as jest.Mock).mockResolvedValue({ ...LEAD });
@@ -145,6 +148,8 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     ['quoted local part', '"me"@tenant-a.com'],
     ['two at-signs', 'me@tenant-b.com@tenant-a.com'],
     ['surrounding white space', ' me@tenant-a.com '],
+    ['a KELVIN SIGN that lowercases to k', 'm\u212Ae@tenant-a.com'],
+    ['an accented local part', 'm\u00e9@tenant-a.com'],
   ])('refuses %s', async (_label, senderEmail) => {
     const res = await send({ senderEmail, senderName: 'Me' });
     expectRefused(res);
@@ -174,10 +179,51 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expectRefused(res);
   });
 
-  it("refuses when the account's domains cannot be read", async () => {
+  it("refuses when the account's domains cannot be read, saying so with its own code and never that the domain is not theirs", async () => {
     mockUser.current = null;
     const res = await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' });
     expectRefused(res);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ code: 'sender_check_unavailable', message: 'Not sent: could not confirm that this sender address belongs to your account. Try again.' });
+  });
+
+  it('refuses a sender the account may not use with 403 and its own code', async () => {
+    const res = await send({ senderEmail: 'info@tenant-b.com', senderName: 'Info' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('sender_not_allowed');
+  });
+
+  it.each([
+    ['too long', 'x'.repeat(201)],
+    ['with a line break', 'Me\nBcc: x@y.com'],
+    ['with four domains written in it', 'a@one.com b@two.com c@three.com d@four.com'],
+    ['with a domain written in it that nobody may send from', 'Me at me@agentweb.pro'],
+  ])('refuses a name %s without reading anything', async (_label, senderName) => {
+    expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName }));
+    expect(mockHolder).not.toHaveBeenCalled();
+    (userDb.getUserById as jest.Mock).mockClear();
+    expect(await senderAddressProblem('user-a', 'me@tenant-a.com', senderName)).toMatch(/^Not sent: /);
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+    expect(orgDb.getOrgMembers).not.toHaveBeenCalled();
+  });
+
+  it('looks up at most three domains written in a name, and sends when they are all the account\'s', async () => {
+    mockUser.current = { ...TENANT_A, emailDomains: ['tenant-a.com', 'one.com', 'two.com'].map((domain, i) => ({ id: `d${i}`, domain, status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' })) };
+    const res = await send({ senderEmail: 'me@tenant-a.com', senderName: 'me@one.com or me@two.com' });
+    expect(res.status).toBe(200);
+    expect([...new Set(mockHolder.mock.calls.map((c) => c[0]))].sort()).toEqual(['one.com', 'tenant-a.com', 'two.com']);
+  });
+
+  it.each([
+    ['agentweb.pro', /agentweb\.pro belongs to AgentWeb, so it cannot be used as a sending domain\. Use an address on your own domain\./],
+    ['updates.agentweb.pro', /updates\.agentweb\.pro belongs to AgentWeb/],
+    ['gmail.com', /gmail\.com is a public email service/],
+  ])('refuses %s even when the account has it on its record or holds it', async (domain, message) => {
+    mockUser.current = { ...TENANT_A, emailDomains: [{ id: 'dx', domain, status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }] };
+    mockHolders[domain] = { holderUserId: 'user-a' };
+    const res = await send({ senderEmail: `me@${domain}`, senderName: 'Me' });
+    expectRefused(res);
+    expect(JSON.stringify(res.body)).toMatch(message);
   });
 
   it.each([
@@ -209,6 +255,37 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expectRefused(refused);
     expect((await send({ senderEmail: 'me@kept.com', senderName: 'Me' })).status).toBe(200);
     expect(fromLines()).toEqual(['Me <me@kept.com>']);
+  });
+
+  it('a domain held by another account is refused even when it is on the account\'s own record', async () => {
+    mockHolders['tenant-a.com'] = { holderUserId: 'user-b' };
+    mockOthers['user-b'] = { userId: 'user-b' };
+    const res = await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' });
+    expectRefused(res);
+    expect(res.status).toBe(403);
+  });
+
+  it('a domain an account holds alone: its organization sends from it while the holder is a member, and not after', async () => {
+    mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com', orgId: 'org-a' };
+    mockHolders['solo.com'] = { holderUserId: 'user-h' };
+    mockOthers['user-h'] = { userId: 'user-h', orgId: 'org-a' };
+    expect((await send({ senderEmail: 'me@solo.com', senderName: 'Me' })).status).toBe(200);
+    (resendService.sendEmail as jest.Mock).mockClear();
+    mockOthers['user-h'] = { userId: 'user-h' }; // left
+    expectRefused(await send({ senderEmail: 'me@solo.com', senderName: 'Me' }));
+    mockOthers['user-h'] = null; // deleted
+    expectRefused(await send({ senderEmail: 'me@solo.com', senderName: 'Me' }));
+  });
+
+  it('a domain given up is refused, even to the account that held it and has it on its record', async () => {
+    mockHolders['tenant-a.com'] = { holderUserId: 'user-a', released: true };
+    expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' }));
+  });
+
+  it('a domain an organization holds: a member who left stops sending from it, even with it still on their record', async () => {
+    mockUser.current = { ...TENANT_A, orgId: undefined };
+    mockHolders['tenant-a.com'] = { holderUserId: 'user-a', orgId: 'org-a' };
+    expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' }));
   });
 
   it('sends nothing when the record of who keeps the domain cannot be read', async () => {
@@ -311,6 +388,19 @@ describe('who a CRM send may reach', () => {
     expect((await send(GROUP, { includeUndeliverableEmails: ['dead@realcorp.io'] })).body.sent).toBe(2);
   });
 
+  it('a group send that fails logs no address, even when the error quotes it', async () => {
+    const spies = (['log', 'error', 'warn'] as const).map((m) => jest.spyOn(console, m).mockImplementation(() => undefined));
+    try {
+      (resendService.sendEmail as jest.Mock).mockRejectedValue(new Error('550 mailbox unavailable: <prospect@realcorp.io>'));
+      expect((await send(GROUP)).body).toMatchObject({ sent: 0 });
+      const logged = JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map((c) => c.map((a: unknown) => (a instanceof Error ? a.message : a)))));
+      expect(logged).toMatch(/lead-1/);
+      expect(logged).not.toMatch(/prospect@realcorp\.io/);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
+
   it('answers an email the address really sent, even when validation called it undeliverable', async () => {
     twin(DEAD);
     (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([{ eventType: 'email.received', data: { email_id: 'evt-1' } }, { eventType: 'email.delivered', data: { email_id: 'evt-2' } }]);
@@ -341,8 +431,17 @@ describe('who a CRM send may reach', () => {
     expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['Owner@tenant-a.com']);
   });
 
-  it('a prospect listed as a sender does not become one of the user\'s own addresses', async () => {
-    senderConfig([{ id: 's', email: 'prospect@realcorp.io', fromName: 'x' }]);
+  it.each([GROUP_TEST, SEQ_TEST])('test send %#: the address of a connected mailbox counts as the user\'s own; a teammate\'s login does not', async (i) => {
+    mockUser.current = { ...TENANT_A, orgId: 'org-a', connected_accounts: [{ platform: 'gmail', account_id: 'acct-1', config: { email: 'Me@MyMailbox.com' } }, { platform: 'linkedin', account_id: 'li@realcorp.io' }] };
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-t', email: 'mate@realcorp.io' }]);
+    twin(OPTED_OUT);
+    const res = await send(i, { recipients: ['me@mymailbox.com', 'mate@realcorp.io', 'li@realcorp.io'] });
+    expect(res.body).toMatchObject({ total: 3, sent: 1, failed: 2 });
+    expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['me@mymailbox.com']);
+  });
+
+  it('a prospect listed as a sender, even as a mailbox sender, does not become one of the user\'s own addresses', async () => {
+    senderConfig([{ id: 's', email: 'prospect@realcorp.io', fromName: 'x' }, { id: 'g', email: 'prospect@realcorp.io', fromName: 'x', senderType: 'gmail', connectedAccountId: 'acct-1' }]);
     twin(OPTED_OUT);
     expect((await send(GROUP_TEST, toProspect)).body.code).toBe('do_not_contact');
   });

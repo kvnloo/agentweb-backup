@@ -26,7 +26,7 @@ jest.mock('../services/emailDomainClaimService', () => ({
   ...jest.requireActual('../services/emailDomainClaimService'),
   releaseEmailDomainClaim: jest.fn().mockResolvedValue(undefined),
   recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
-  keepEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
+  releaseEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../services/db', () => ({
