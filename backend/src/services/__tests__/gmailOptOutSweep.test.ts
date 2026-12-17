@@ -58,6 +58,13 @@ describe('sweepGmailOptOuts', () => {
     expect(suppress).not.toHaveBeenCalled();
   });
 
+  it.each([['an automatic reply', { 'auto-submitted': 'auto-replied' }], ['list mail', { 'list-id': '<news.acme.com>' }], ['bulk mail', { precedence: 'bulk' }]])('%s costs no lookup and its body is never fetched', async (_why, extra) => {
+    const p = provider([reply({ headers: { 'in-reply-to': '<out-1@mail.gmail.com>', ...extra } })]);
+    expect(await run(p)).toMatchObject({ scanned: 1, replies: 0 });
+    expect(p.getSentRecipients).not.toHaveBeenCalled();
+    expect(p.getInboundMessage).not.toHaveBeenCalled();
+  });
+
   it('an unclear request is only counted', async () => {
     expect(await run(provider([reply({ bodyText: 'How do I unsubscribe my patients?' })]))).toMatchObject({ replies: 1, optOuts: 0, unclear: 1, flagged: 0 });
     expect(suppress).not.toHaveBeenCalled();
