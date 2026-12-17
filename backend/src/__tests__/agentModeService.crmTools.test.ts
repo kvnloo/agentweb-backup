@@ -145,7 +145,7 @@ describe('AgentModeService - CRM Tools', () => {
   const orgId = 'org-A';
   function setSameOrgUsers() {
     mockUserDb.getUserById.mockImplementation((id: string) =>
-      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId } as any) : ({ userId: id, orgId } as any))
+      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId, emailDomains: [{ domain: 'acme.com' }] } as any) : ({ userId: id, orgId } as any))
     );
   }
   function orgWithCrm(overrides: Record<string, any> = {}) {
@@ -2234,6 +2234,7 @@ describe('AgentModeService - CRM Tools', () => {
 
   describe('sendEmailToLead', () => {
     beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
       (mockCrmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
     });
 
@@ -2616,6 +2617,10 @@ describe('AgentModeService - CRM Tools', () => {
   // fix for "Configured email sender cannot send email from Emma chat".
 
   describe('sendEmailFromConfiguredSender', () => {
+    beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
+    });
+
     const resendSenders = {
       success: true,
       senders: [
