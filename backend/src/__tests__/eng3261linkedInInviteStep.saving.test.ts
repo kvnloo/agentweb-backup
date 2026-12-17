@@ -203,6 +203,11 @@ describe('the activation approvals cover what the step does', () => {
       const sequence = { sequenceId: 's', userId: 'user-1', steps: [email, invite] } as any;
       waiting(30);
       expect(await inviteBacklogWarning(sequence)).toBeNull();
+      // Only people the request is still ahead of: 200 past it and 20 before it is no warning.
+      jest.spyOn(dripSequenceDb, 'listEnrollmentsForSequence').mockResolvedValue([
+        ...Array.from({ length: 200 }, () => ({ currentStep: 2 })), ...Array.from({ length: 20 }, () => ({ currentStep: 1 })),
+      ] as any);
+      expect(await inviteBacklogWarning(sequence)).toBeNull();
       waiting(120);
       const warning = await inviteBacklogWarning(sequence);
       expect(warning).toBe('Your LinkedIn account sends at most 10 connection requests a day, and a request waits at most 3 days, so about 90 of the 120 contacts will not get one: that step is passed over for them and the sequence goes on.');

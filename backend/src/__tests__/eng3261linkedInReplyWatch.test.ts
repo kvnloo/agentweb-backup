@@ -6,7 +6,7 @@ jest.mock('../services/leadListAlertService', () => ({ leadListAlertService: { n
 jest.mock('../utils/instanceState', () => ({ isCronEnabled: jest.fn() }));
 jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({ resolveLinkedInAccountForWrite: jest.fn() }));
 jest.mock('../services/linkedInOutreachService', () => ({
-  linkedInOutreachService: { probeAccountSession: jest.fn(), getMessagesWithContact: jest.fn(), listRecentChats: jest.fn(), getAccountMemberId: jest.fn(), listUserOwnedUnipileAccountIds: jest.fn() },
+  linkedInOutreachService: { probeAccountSession: jest.fn(), getMessagesWithContact: jest.fn(), getMessagesInChat: jest.fn(), listRecentChats: jest.fn(), getAccountMemberId: jest.fn(), listUserOwnedUnipileAccountIds: jest.fn() },
 }));
 jest.mock('../services/dripSequenceDb', () => ({ dripSequenceDb: {} }));
 
@@ -41,7 +41,7 @@ beforeEach(() => {
   sequences = [sequence()];
   alertClaims = {};
   messages = [{ id: 'm', provider_id: 'pm1', is_sender: 0, sender_id: 'prov-ada', text: 'Yes, call me', timestamp: ago(0.1) }];
-  chats = [{ id: 'chat-1', attendee_provider_id: 'prov-ada', timestamp: `${ago(0.1)}#${n++}` }, { id: 'chat-2', attendee_provider_id: 'a-friend', timestamp: ago(0.1) }];
+  chats = [{ id: 'chat-1', attendee_provider_id: 'prov-ada', timestamp: `${ago(0.1)}#${n++}`, type: 0 }, { id: 'chat-2', attendee_provider_id: 'a-friend', timestamp: ago(0.1), type: 0 }];
   Object.assign(db, {
     getSequencesThatInvite: jest.fn(async () => sequences),
     listWatchedLinkedInEnrollments: jest.fn(async (id: string) => Object.values(rows).filter((r: any) => r.sequenceId === id).map((r: any) => ({ ...r }))),
@@ -59,6 +59,7 @@ beforeEach(() => {
   li.probeAccountSession.mockResolvedValue('connected');
   li.listRecentChats.mockImplementation(async () => chats);
   li.getMessagesWithContact.mockImplementation(async () => messages);
+  li.getMessagesInChat.mockImplementation(async (_id: string, type?: number) => messages.map((m) => ({ chat_type: type, ...m })));
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -72,12 +73,25 @@ it('a reply ends the enrollment, is on the timeline once, and the owner is told 
   expect(alert.mock.calls[0].slice(2, 4)).toEqual(['email.received', { source: 'linkedin', replyText: 'Yes, call me', campaign: 'S' }]);
 });
 
-it.each([['completed'], ['exited'], ['completed_no_sends']])('a reply after the sequence ended (%s): told, and the enrollment is left as it is', async (status) => {
+it.each([['completed'], ['exited'], ['completed_no_sends']])('a reply after the sequence ended (%s): told that the contact finished it, and the enrollment is left as it is', async (status) => {
   rows.e1.status = status;
   sequences[0].status = 'archived';
   await runLinkedInReplyWatch();
   expect(db.exitEnrollment).not.toHaveBeenCalled();
   expect(alert).toHaveBeenCalledTimes(1);
+  expect(alert.mock.calls[0][3]).toEqual({ source: 'linkedin', replyText: 'Yes, call me', campaign: 'S', sequenceEnded: true });
+});
+
+it('a run that stopped the sequence and failed before the alert: the next run still says "stopped"', async () => {
+  rows.e1 = row({ status: 'exited', exitReason: 'engagement' });
+  await runLinkedInReplyWatch();
+  expect(alert.mock.calls[0][3]).not.toHaveProperty('sequenceEnded');
+});
+
+it('the conversation that moved is read directly, by its id', async () => {
+  await runLinkedInReplyWatch();
+  expect(li.getMessagesInChat).toHaveBeenCalledWith('chat-1', 0);
+  expect(li.getMessagesWithContact).not.toHaveBeenCalled();
 });
 
 it('several messages, and the same person in two sequences: both stop, one alert', async () => {
@@ -93,7 +107,7 @@ it('the same person in two customers\' accounts: each owner is told of their own
   sequences.push(sequence({ sequenceId: 's2', userId: 'user-2' }));
   rows.e2 = row({ enrollmentId: 'e2', sequenceId: 's2', userId: 'user-2', linkedInAccountId: 'own-2' });
   await runLinkedInReplyWatch();
-  expect(li.getMessagesWithContact.mock.calls.map((c: any[]) => c[1]).sort()).toEqual(['own-1', 'own-2']);
+  expect(li.listRecentChats.mock.calls.map((c: any[]) => c[0]).sort()).toEqual(['own-1', 'own-2']);
   expect(alert).toHaveBeenCalledTimes(2);
 });
 
@@ -120,8 +134,9 @@ it.each(['getEnrollment', 'exitEnrollment', 'claimLinkedInReplyAlert', 'markLink
 });
 
 it.each([
-  ['our own note', { is_sender: 1 }],
-  ['somebody else in the conversation', { sender_id: 'prov-other' }],
+  ['our own note', { is_sender: 1, sender_id: 'me' }],
+  ['our own message reported as inbound', { sender_id: 'me' }],
+  ['somebody else, in a conversation whose type is not given', { sender_id: 'prov-other', chat_type: undefined }],
   ['a group the lead is in', { chat_type: 1 }],
 ])('%s is not a reply', async (_n, over) => {
   messages = [{ ...messages[0], ...over }];
@@ -131,9 +146,9 @@ it.each([
 });
 
 it('a conversation that moved without a reply (our own note) is read once, not every run', async () => {
-  messages = [{ ...messages[0], is_sender: 1 }];
+  messages = [{ ...messages[0], is_sender: 1, sender_id: 'me' }];
   await runLinkedInReplyWatch(); await runLinkedInReplyWatch();
-  expect(li.getMessagesWithContact).toHaveBeenCalledTimes(1);
+  expect(li.getMessagesInChat).toHaveBeenCalledTimes(1);
   expect(rows.e1.status).toBe('active');
 });
 
@@ -179,6 +194,12 @@ describe('the words the owner reads', () => {
     expect(mail.text).not.toMatch(/campaign|inbox/i);
     expect(mail.html).not.toContain('<b>call</b>');
     expect(buildSmartleadReplyAlertEmail({ product: 'LinkedIn', leadName: '', listName: 'Leads' }).text).toContain('This sequence has stopped for this contact. Open LinkedIn to read the reply and answer.');
+  });
+  it('a LinkedIn reply after the sequence had ended for the contact', () => {
+    const ended = { product: 'LinkedIn' as const, leadName: 'Ada', listName: 'Leads', sequenceEnded: true };
+    expect(buildSmartleadReplyAlertEmail({ ...ended, replyText: 'Hi' }).text).toContain('This contact has finished this sequence. Open LinkedIn to answer.');
+    expect(buildSmartleadReplyAlertEmail(ended).text).toContain('This contact has finished this sequence. Open LinkedIn to read the reply and answer.');
+    expect(buildSmartleadReplyAlertEmail(ended).text).not.toContain('stopped');
   });
   it('the other products read as before', () => {
     expect(smartleadReplyHeadline('Ada', '')).toBe('A new lead "Ada" replied to your campaign');
