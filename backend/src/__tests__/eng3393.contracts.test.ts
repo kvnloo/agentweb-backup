@@ -33,6 +33,12 @@ it('returns only public lookup fields and cache metadata on a hit', async () => 
   });
 });
 
+it('does not expose a stale draft on a lookup miss', async () => {
+  jest.mocked(mcpFetch).mockResolvedValueOnce({ found: false, draft: { first_name: 'Private' } });
+  const result = await lookup.execute({ email: 'Ada@Example.org' }, context);
+  expect(JSON.parse(result.content[0].text)).toEqual({ found: false, email: 'ada@example.org' });
+});
+
 it('rejects invalid inputs before dispatch and strips upstream details', async () => {
   jest.mocked(mcpFetch).mockClear();
   const crawl = jest.spyOn(siteScanDeps, 'crawl').mockRejectedValue(new Error('upstream secret'));
