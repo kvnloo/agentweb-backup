@@ -32,7 +32,7 @@ import {
   linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
 } from './zomaProviders';
 
-import { linkedInAdsHiddenFrom, type ZomaToolName } from './zomaToolDefinitions';
+import { linkedInAdsHiddenFrom, youtubeAdsToolkitEnabled, type ZomaToolName } from './zomaToolDefinitions';
 import {
   adsExperienceQuestionText, defaultAdsExperienceStore, newToAdsGuideText, parseZomaAdsExperience,
   ZOMA_ADS_EXPERIENCE_VALUES, ZOMA_META_LOGIN_NOTE, ZOMA_NOT_INTERESTED_MESSAGE, type ZomaAdsExperience,
@@ -728,7 +728,7 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
       : []),
     ...(r.blocker ? ['  [ ] Facebook Page usable for ads'] : []),
     ...(r.google_ads.available
-      ? [`  ${box(r.google_ads.ready)} Google Ads account connected${
+      ? [`  ${box(r.google_ads.ready)} Google Ads account connected${youtubeAdsToolkitEnabled() ? ' (Search and YouTube ads)' : ''}${
         r.google_ads.accounts.length
           ? ` (${r.google_ads.accounts.map((a) => `${a.customer_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})`
           : r.google_ads.link ? ` → ${r.google_ads.link}` : ''

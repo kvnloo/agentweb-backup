@@ -11347,8 +11347,8 @@ export class AgentModeService {
       : leadsImpl.addLeadEngagement(listId, leadId, eventType, userId, eventData, eventDate);
   }
 
-  public async sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
-    return leadsImpl.sendEmailToLead(listId, leadId, userId);
+  public async sendEmailToLead(listId: string, leadId: string, userId: string, opts?: { acknowledgeUnverified?: boolean }): Promise<any> {
+    return leadsImpl.sendEmailToLead(listId, leadId, userId, opts);
   }
 
   /**

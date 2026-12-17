@@ -1,0 +1,417 @@
+/** ENG-3401: pure rules — which messages count as the lead's reply, and which bounces mean a dead address. */
+import { classifyNativeBounce, evaluateSentThread, reportForRecipient } from '../dripNativeMailCheck';
+import type { ThreadMessage } from '../emailProviderService';
+
+const LEAD = 'lead@contractor.com';
+const msg = (over: Partial<ThreadMessage>): ThreadMessage => ({
+  id: 'x', isCorrelatedSend: false, fromMailbox: false, from: LEAD, subject: 'Re: Hi', headers: {},
+  bodyText: 'Sounds good', receivedAt: '2026-12-02T00:00:00Z', ...over,
+});
+const sent = msg({
+  isCorrelatedSend: true, fromMailbox: true, from: 'me@x.com', receivedAt: '2026-12-01T00:00:00Z',
+  headers: { 'message-id': '<out-1@x>' },
+});
+const replied = (...m: ThreadMessage[]) => evaluateSentThread([sent, ...m], LEAD).replied;
+
+describe('evaluateSentThread', () => {
+  it.each<[string, Partial<ThreadMessage>, boolean]>([
+    ['the lead, whatever the address case', { from: 'Pat <Lead@Contractor.com>' }, true],
+    ['an image-only reply from the lead', { bodyText: '' }, true],
+    ['another address answering our exact message', { from: 'pat@home.com', headers: { 'in-reply-to': '<out-1@x>' } }, true],
+    ['a third party answering a forward of ours (our id only in References)', { from: 'pat@home.com', headers: { 'in-reply-to': '<fwd-1@x>', references: '<out-1@x> <fwd-1@x>' } }, false],
+    ['another address answering some other message', { from: 'pat@home.com', headers: { 'in-reply-to': '<other@x>' } }, false],
+    ['a message from before our send', { receivedAt: '2026-11-30T00:00:00Z' }, false],
+    ['the mailbox owner', { fromMailbox: true }, false],
+    ['an auto-reply', { headers: { 'auto-submitted': 'auto-replied' } }, false],
+  ])('%s', (_n, over, expected) => expect(replied(msg(over))).toBe(expected));
+
+  it('ignores a bounce that names a different recipient', () => {
+    const dsn = msg({ from: 'mailer-daemon@googlemail.com', headers: { 'x-failed-recipients': 'other@y.com' }, deliveryStatusText: 'Status: 5.1.1' });
+    expect(evaluateSentThread([sent, dsn], LEAD)).toEqual({ replied: false, bounce: null, why: [] });
+  });
+});
+
+describe('classifyNativeBounce', () => {
+  const kind = (bodyText: string, deliveryStatusText?: string) =>
+    classifyNativeBounce({ subject: 'Undeliverable: Hi', bodyText, deliveryStatusText });
+
+  it.each([
+    ['hard', "Remote Server returned '550 5.1.1 RESOLVER.ADR.RecipNotFound; not found'"],
+    ['hard', 'Your message wasn’t delivered because the address couldn’t be found'],
+    ['hard', '550 No such user here'],
+    ['policy', "Remote Server returned '550 5.7.1 Access denied'"],
+    ['policy', '550 5.7.26 unauthenticated mail is not accepted due to DMARC policy'],
+    ['policy', 'Message blocked'],
+    ['policy', '550 5.1.8 sender address rejected'],
+    ['soft', '452 4.2.2 The email account is over quota'],
+    ['soft', '552 5.2.2 mailbox full'],
+    ['unknown', 'Something went wrong'],
+    ['unknown', 'relay 10.5.1.1 refused the connection'], // an IP is not a status code
+  ])('%s: %s', (expected, text) => expect(kind(text)).toBe(expected));
+
+  it("trusts the server's diagnostic over a generic or conflicting summary status", () => {
+    expect(kind('', 'Status: 5.1.1\nDiagnostic-Code: smtp; 550 5.7.1 blocked')).toBe('policy');
+    expect(kind('', 'Status: 5.0.0\nDiagnostic-Code: smtp;\n 550 5.1.1 user unknown')).toBe('hard');
+  });
+
+  it('does not read the returned original as the reason', () => {
+    expect(kind('Failed.\n----- Original message -----\nuser unknown')).toBe('unknown');
+  });
+});
+
+describe('routing and relay failures are not proof that the address is dead', () => {
+  const kind = (bodyText: string, deliveryStatusText?: string) =>
+    classifyNativeBounce({ subject: 'Undeliverable: Hi', bodyText, deliveryStatusText });
+
+  it.each([
+    ['550 5.4.1 Relay Access Denied'],
+    ['554 5.4.4 Unable to route'],
+    ['DNS Error: Domain name not found'],
+  ])('%s is not a hard bounce', (text) => {
+    expect(kind(text)).not.toBe('hard');
+  });
+
+  it('a recipient that does not exist is still a hard bounce, also when the status is a routing one', () => {
+    expect(kind('550 5.4.1 Recipient address rejected: user unknown')).toBe('hard');
+    expect(kind('550 5.1.1 The email account that you tried to reach does not exist')).toBe('hard');
+  });
+
+  // Keensight, 2026-12-15: Gmail reported 10 of the 27 bounces as "Message blocked" with this Microsoft 365 answer; Microsoft documents this answer as the rejection of a recipient that is not in the tenant.
+  it("Microsoft 365's 'Recipient address rejected: Access denied' (5.4.1) is a dead address, even under Gmail's 'Message blocked' heading", () => {
+    const blocked = 'Message blocked\nYour message to lead@practice.com has been blocked. See technical details below for more information.\nThe response from the remote server was:\n550 5.4.1 Recipient address rejected: Access denied. AS(201806281) [BN8NAM04FT029.eop-nam04.prod.protection.outlook.com 2026-12-15T04:40:10.123Z 08DE]';
+    expect(kind(blocked)).toBe('hard');
+    expect(kind('', 'Final-Recipient: rfc822; lead@practice.com\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 550 5.4.1 Recipient address rejected: Access denied. AS(201806281)')).toBe('hard');
+  });
+
+  it("a Relay Access Denied 5.4.1 is still not a dead address (the rule is about the recipient's address)", () => {
+    expect(kind('550 5.4.1 Relay Access Denied')).toBe('soft');
+  });
+});
+
+describe('a delivery report with a block for each recipient', () => {
+  const report = [
+    'Reporting-MTA: dns; mx.example.com',
+    '',
+    'Final-Recipient: rfc822; other@elsewhere.com',
+    'Action: failed',
+    'Status: 5.1.1',
+    'Diagnostic-Code: smtp; 550 5.1.1 user unknown',
+    '',
+    'Final-Recipient: rfc822; lead@contractor.com',
+    'Action: failed',
+    'Status: 5.7.1',
+    'Diagnostic-Code: smtp; 550 5.7.1 message blocked by policy',
+  ].join('\n');
+  const bounce = { subject: 'Delivery Status Notification (Failure)', bodyText: 'Your message could not be delivered', deliveryStatusText: report };
+
+  it("is classified by the lead's own block, not by another recipient's", () => {
+    expect(classifyNativeBounce(bounce, LEAD)).toBe('policy');
+    expect(classifyNativeBounce(bounce, 'other@elsewhere.com')).toBe('hard');
+  });
+
+  it('keeps the whole report when no block names the lead, or when it has no recipient blocks at all', () => {
+    expect(reportForRecipient(report, 'nobody@x.com')).toBe(report);
+    expect(reportForRecipient('Status: 5.1.1', LEAD)).toBe('Status: 5.1.1');
+    expect(reportForRecipient(report)).toBe(report);
+  });
+});
+
+describe('evaluateSentThread: what is and is not the lead answering', () => {
+  const OWN = 'me@x.com';
+  it("a message written from the sending mailbox's own address is never the lead's reply", () => {
+    const copy = msg({ id: 'copy', from: `Owner <${OWN}>`, bodyText: 'a copy of our mail without the SENT label', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([sent, copy], LEAD, OWN).replied).toBe(false);
+    expect(evaluateSentThread([sent, copy], LEAD).replied).toBe(true); // without the guard, citing our Message-ID would count
+  });
+
+  it('a message that cites our Message-ID is a reply even when its timestamp is earlier than the send (clock skew)', () => {
+    const early = msg({ id: 'r1', receivedAt: '2026-11-30T00:00:00Z', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([sent, early], LEAD, OWN).replied).toBe(true);
+  });
+
+  it('a message from the lead that is older than the send and does not cite it is not a reply', () => {
+    const older = msg({ id: 'r0', receivedAt: '2026-11-30T00:00:00Z' });
+    expect(evaluateSentThread([sent, older], LEAD, OWN).replied).toBe(false);
+  });
+
+  it('says which message counted, by id and kind, with no address or text', () => {
+    const verdict = evaluateSentThread([sent, msg({ id: 'r9' })], LEAD, OWN);
+    expect(verdict.why).toEqual(['reply:r9:human_reply:from-lead']);
+    expect(JSON.stringify(verdict.why)).not.toContain('@');
+  });
+});
+
+describe('evaluateSentThread: the words of our own subject, bounces on providers that name no recipient', () => {
+  const OWN = 'me@x.com';
+  const sentWithSubject = (subject: string) => ({ ...sent, subject });
+
+  it("a human reply to a subject that contains an out-of-office phrase is still a reply", () => {
+    const subject = "Never miss a call when you're out of the office";
+    const reply = msg({ id: 'r1', subject: `Re: ${subject}`, bodyText: 'Yes, call me Friday.' });
+    expect(evaluateSentThread([sentWithSubject(subject), reply], LEAD, OWN).replied).toBe(true);
+  });
+
+  it('a real automatic reply to that subject is still not a reply', () => {
+    const subject = "Never miss a call when you're out of the office";
+    const auto = msg({ id: 'a1', subject: `Automatic reply: ${subject}`, bodyText: 'I am away until Monday.' });
+    expect(evaluateSentThread([sentWithSubject(subject), auto], LEAD, OWN).replied).toBe(false);
+  });
+
+  it('a bounce that names no recipient counts for the lead only when it mentions the lead (Outlook)', () => {
+    const base = { from: 'postmaster@outlook.com', subject: 'Undeliverable: Hi', headers: { 'content-type': 'multipart/report; report-type=delivery-status' } };
+    const forThem = msg({ ...base, bodyText: 'Your message to jon@theirco.con could not be delivered. 550 5.1.1 RESOLVER.ADR.RecipNotFound' });
+    const forLead = msg({ ...base, bodyText: `Your message to ${LEAD} could not be delivered. 550 5.1.1 RESOLVER.ADR.RecipNotFound` });
+    expect(evaluateSentThread([sent, forThem], LEAD, OWN).bounce).toBeNull();
+    expect(evaluateSentThread([sent, forLead], LEAD, OWN).bounce).toBe('hard');
+  });
+});
+
+describe('ENG-3401 review: more wording and a hostile report', () => {
+  const kind = (bodyText: string, deliveryStatusText?: string) => classifyNativeBounce({ subject: 'Delivery Status Notification (Failure)', bodyText, deliveryStatusText });
+
+  it('a Final-Recipient field followed by hundreds of thousands of blanks is read in linear time', () => {
+    const evil = `Reporting-MTA: dns; x\n\nFinal-Recipient:${' '.repeat(400_000)}`;
+    const started = Date.now();
+    reportForRecipient(evil, LEAD);
+    classifyNativeBounce({ subject: 's', bodyText: 'b', deliveryStatusText: evil }, LEAD);
+    evaluateSentThread([sent, msg({ id: 'bounce', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Failure)', headers: { 'x-failed-recipients': LEAD }, deliveryStatusText: evil })], LEAD);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('reads at most 64 KB of a delivery report', () => {
+    const report = `Final-Recipient: rfc822; ${LEAD}\nStatus: 5.1.1\n` + 'x'.repeat(200_000) + '\nDiagnostic-Code: smtp; 450 4.2.2 mailbox full';
+    expect(kind('', report)).toBe('hard'); // the status in the first 64 KB decides; the tail past the cap is not read
+  });
+
+  it.each([
+    ['554 5.2.0 STOREDRV.Deliver.Exception: ... ', 'soft'],
+    ['554 5.4.14 Hop count exceeded - possible mail loop', 'soft'],
+    ['550 5.2.1 The email account that you tried to reach is receiving mail at a rate that prevents additional messages from being delivered', 'soft'],
+    ['550 5.2.1 The email account that you tried to reach is disabled', 'hard'],
+  ])('%s -> %s', (text, expected) => { expect(kind(text)).toBe(expected); });
+
+  it('an Outlook NDR whose "Original message headers" carry spf=pass is not read as a policy refusal', () => {
+    const body = 'Your message to lead@contractor.com could not be delivered.\n550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup\n\nOriginal message headers:\nAuthentication-Results: spf=pass; dkim=pass; dmarc=pass';
+    expect(kind(body)).toBe('hard');
+  });
+});
+
+describe('ENG-3401 review round 4: folded fields, whose address, tags, search hits', () => {
+  it('a folded Final-Recipient field is read as one line (`rfc822;` then the address on the next line)', () => {
+    const report = 'Reporting-MTA: dns; x\n\nFinal-Recipient: rfc822;\n lead@contractor.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    const b = msg({ id: 'b', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Failure)', bodyText: 'x', deliveryStatusText: report });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+    const spaced = report.replace('rfc822;\n lead@contractor.com', 'rfc822 ; lead@contractor.com');
+    expect(evaluateSentThread([sent, { ...b, deliveryStatusText: spaced }], LEAD).bounce).toBe('hard');
+  });
+
+  it("a report that mentions a longer address is not this lead's (ann@acme.com is not in joann@acme.com)", () => {
+    const b = msg({ id: 'b', from: 'mailer-daemon@x.com', subject: 'Undeliverable', bodyText: 'Your message to joann@acme.com could not be delivered: 550 5.1.1 user unknown' });
+    expect(evaluateSentThread([sent, b], 'ann@acme.com').bounce).toBeNull();
+    expect(evaluateSentThread([sent, b], 'joann@acme.com').bounce).toBe('hard');
+    const same = msg({ id: 'c', from: 'mailer-daemon@x.com', subject: 'Undeliverable', bodyText: 'Could not deliver to ann@acme.com. 550 5.1.1 user unknown' });
+    expect(evaluateSentThread([sent, same], 'ann@acme.com').bounce).toBe('hard');
+  });
+
+  it("a gateway's [EXTERNAL] tag does not defeat the protection of our own subject", () => {
+    const ooo = msg({ ...sent, id: 'ooo', isCorrelatedSend: true, fromMailbox: true, subject: "Never miss a call when you're out of the office", headers: { 'message-id': '<out-1@x>' } });
+    const reply = msg({ id: 'r', subject: "Re: [EXTERNAL] Never miss a call when you're out of the office", bodyText: 'Yes please call me Monday', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, reply], LEAD).replied).toBe(true);
+  });
+
+  it("mail found only by searching for the lead's address does not count when it answers something else or is bulk mail, but a fresh message does", () => {
+    const fresh = msg({ id: 'f', subject: 'Please stop emailing me', bodyText: 'Remove me from your list', headers: {} });
+    const newsletter = msg({ id: 'n', subject: 'Our weekly update', bodyText: 'Great news this week', headers: { 'list-unsubscribe': '<mailto:x@y.com>' } });
+    const otherThread = msg({ id: 'o', subject: 'Re: Invoice', bodyText: 'Paid', headers: { 'in-reply-to': '<elsewhere@y>' } });
+    const answer = msg({ id: 'a', subject: 'Different subject', bodyText: 'Thanks, call me', headers: { 'in-reply-to': '<out-1@x>' } });
+    const search = (m: ThreadMessage) => evaluateSentThread([sent, m], LEAD, undefined, new Set([m.id])).replied;
+    expect(search(fresh)).toBe(true);
+    expect(search(newsletter)).toBe(false);
+    expect(search(otherThread)).toBe(false);
+    expect(search(answer)).toBe(true);
+    expect(evaluateSentThread([sent, newsletter], LEAD).replied).toBe(true); // in the conversation itself it still counts
+  });
+
+  it('a delivery RECEIPT (Action: delivered) is not a bounce', () => {
+    const receipt = msg({ id: 'r', from: 'mailer-daemon@x.com', subject: 'Delivery Status Notification (Success)', bodyText: 'Your message was delivered', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: delivered\nStatus: 2.0.0` });
+    expect(evaluateSentThread([sent, receipt], LEAD).bounce).toBeNull();
+    const failed = { ...receipt, id: 'f', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: 5.1.1` };
+    expect(evaluateSentThread([sent, failed], LEAD).bounce).toBe('hard');
+  });
+
+  it('the lead named only in the quoted original headers of a bounce for someone else is not the failed recipient', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Undeliverable', bodyText: `Your message to sam@corp-typo.com couldn't be delivered. 550 5.1.10 RESOLVER.ADR.RecipientNotFound\n\nOriginal message headers:\nTo: ${LEAD}\nCc: sam@corp-typo.com` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBeNull();
+  });
+
+  it('only a gateway tag is ignored in a subject: "[Out of Office]" is not', () => {
+    const ooo = msg({ ...sent, id: 'ooo', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
+    const away = msg({ id: 'r', subject: '[Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+  });
+
+  it('a whitespace-only line between two recipients\' blocks still separates them', () => {
+    const report = 'Reporting-MTA: dns; x\n\nFinal-Recipient: rfc822; other@x.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown\n \nFinal-Recipient: rfc822; lead@contractor.com\nAction: failed\nStatus: 5.7.1\nDiagnostic-Code: smtp; 550 5.7.1 blocked by policy';
+    expect(classifyNativeBounce({ subject: 'Delivery Status Notification (Failure)', bodyText: 'x', deliveryStatusText: report }, LEAD)).toBe('policy');
+  });
+});
+
+describe('ENG-3401 review round 7', () => {
+  it("our own subject, echoed by a bounce, says nothing about why it bounced", () => {
+    const b = (subject: string, body: string) => classifyNativeBounce({ subject, bodyText: body, deliveryStatusText: undefined });
+    expect(b("Undeliverable: Your website doesn't exist on ChatGPT", '554 5.4.4 Unable to route')).toBe('soft');
+    expect(b('Undeliverable: Not blocked by spam filters', '550 5.0.0 User unknown')).toBe('hard');
+  });
+
+  it('a localized NDR whose quoted header block names the lead still names the lead only when the report does', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Unzustellbar', bodyText: `Ihre Nachricht an sam@corp-typo.com konnte nicht zugestellt werden. 550 5.1.10 RESOLVER.ADR.RecipientNotFound\n\nReceived: from x by y\nTo: ${LEAD}\nCc: sam@corp-typo.com` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBeNull();
+  });
+
+  it("Exchange's own 'Delivered:' receipt (no status part) is not a bounce", () => {
+    const r = msg({ id: 'r', from: 'postmaster@corp.com', subject: 'Delivered: Step 1', bodyText: `Your message has been delivered to the following recipients:\n\n${LEAD}` });
+    expect(evaluateSentThread([sent, r], LEAD).bounce).toBeNull();
+  });
+
+  it("X-Auto-Response-Suppress and Precedence: list on the lead's own reply do not make it automatic; Auto-Submitted still does", () => {
+    const reply = (headers: Record<string, string>) => msg({ id: 'x', headers: { 'in-reply-to': '<out-1@x>', ...headers }, bodyText: 'Not interested, thanks' });
+    expect(evaluateSentThread([sent, reply({ 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, reply({ precedence: 'list' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, reply({ 'auto-submitted': 'auto-replied' })], LEAD).replied).toBe(false);
+  });
+
+  it('a search-only message with no citation counts only when it is addressed to the sending mailbox', () => {
+    const own = 'me@x.com';
+    const toUs = msg({ id: 'a', subject: 'Please stop', bodyText: 'Remove me', headers: { to: 'Me <me@x.com>' } });
+    const promo = msg({ id: 'p', subject: 'Big sale', bodyText: 'Buy now', headers: { to: 'undisclosed-recipients:;' } });
+    expect(evaluateSentThread([sent, toUs], LEAD, own, new Set(['a'])).replied).toBe(true);
+    expect(evaluateSentThread([sent, promo], LEAD, own, new Set(['p'])).replied).toBe(false);
+  });
+
+  it('"[Extended Out of Office]" is not a gateway tag', () => {
+    const ooo = msg({ ...sent, id: 'o', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
+    const away = msg({ id: 'r', subject: '[Extended Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+  });
+});
+
+describe('ENG-3401 review round 8', () => {
+  const headersReply = (headers: Record<string, string>, body = 'Not interested') => msg({ id: 'x', headers: { 'in-reply-to': '<out-1@x>', ...headers }, bodyText: body });
+
+  it("only Precedence: list and an X-Auto-Response-Suppress that is not 'All' are ignored: an auto-responder's markers still count", () => {
+    for (const h of [{ precedence: 'auto_reply' }, { precedence: 'bulk' }, { precedence: 'junk' }, { 'x-auto-response-suppress': 'All' }] as Array<Record<string, string>>) {
+      expect(evaluateSentThread([sent, headersReply(h)], LEAD).replied).toBe(false);
+    }
+    expect(evaluateSentThread([sent, headersReply({ precedence: 'list' })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([sent, headersReply({ 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' })], LEAD).replied).toBe(true);
+  });
+
+  it('a fresh message to an alias, a plus-tagged or Gmail-dotted spelling of the mailbox, or another address at its domain counts; one to nobody of ours does not', () => {
+    const fresh = (to: string) => msg({ id: 'f', subject: 'Please stop', bodyText: 'Remove me', headers: { to } });
+    const found = (to: string, own = 'me@x.com') => evaluateSentThread([sent, fresh(to)], LEAD, own, new Set(['f'])).replied;
+    expect(found('sales@x.com')).toBe(true);
+    expect(found('Me <me+crm@x.com>')).toBe(true);
+    expect(found('first.last@gmail.com', 'firstlast@gmail.com')).toBe(true);
+    expect(found('undisclosed-recipients:;')).toBe(false);
+    expect(found('someone@acme.com')).toBe(false); // acme.com is not x.com
+  });
+
+  it('Exchange Online NDRs from MicrosoftExchange<guid> are daemon mail', () => {
+    const b = msg({ id: 'b', from: 'MicrosoftExchange329e71ec88ae4615bbc36ab6ce41109e@corp.onmicrosoft.com', subject: 'Undeliverable: Hello', bodyText: `Delivery has failed to these recipients:\n${LEAD}\n550 5.1.10 RESOLVER.ADR.RecipientNotFound`, headers: { 'in-reply-to': '<out-1@x>' } });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+    expect(evaluateSentThread([sent, b], LEAD).replied).toBe(false);
+  });
+
+  it('a wrapped "Recipient address rejected: Access\ndenied" is still the dead-address answer', () => {
+    expect(classifyNativeBounce({ subject: 's', bodyText: '550 5.4.1 Recipient address rejected:\nAccess\ndenied. AS(201806281)', deliveryStatusText: undefined })).toBe('hard');
+  });
+
+  it('a Message-ID line before the failed address does not cut the report short', () => {
+    const b = msg({ id: 'b', from: 'postmaster@x.com', subject: 'Undeliverable', bodyText: `Message-ID: <abc@x>\nYour message to ${LEAD} could not be delivered. 550 5.1.1 user unknown` });
+    expect(evaluateSentThread([sent, b], LEAD).bounce).toBe('hard');
+  });
+});
+
+describe('ENG-3401 review round 9', () => {
+  const fresh = (to: string, over: Partial<ThreadMessage> = {}) => msg({ id: 'f', subject: 'Please stop', bodyText: 'Remove me', headers: { to }, ...over });
+  const found = (m: ThreadMessage, own = 'me@x.com', relaxed = false, from = 'me@x.com') =>
+    evaluateSentThread([{ ...sent, from }, m], LEAD, own, new Set([m.id]), relaxed).replied;
+
+  it('a long To header with no at-sign is read in linear time (the lead writes it)', () => {
+    const t = Date.now();
+    expect(found(fresh('<me@x.com> ' + 'a'.repeat(120_000)))).toBe(true); // only the first 8 KB of the header is read
+    expect(found(fresh('a'.repeat(120_000)))).toBe(false);
+    expect(Date.now() - t).toBeLessThan(1500);
+  });
+
+  it("on a mail provider's own domain 'the same domain' means the mailbox itself: a blast to the lead's own address with the owner in Bcc is not a reply", () => {
+    expect(found(fresh('joe@gmail.com'), 'owner@gmail.com')).toBe(false);
+    expect(found(fresh('owner+crm@gmail.com'), 'owner@gmail.com')).toBe(true);
+    expect(found(fresh('o.wner@gmail.com'), 'owner@gmail.com')).toBe(true);
+    expect(found(fresh('sales@corp.com'), 'owner@corp.com')).toBe(true); // a company's alias
+  });
+
+  it('a send-as address the account writes from counts as the mailbox', () => {
+    expect(found(fresh('sales@brand.io'), 'user@corp.com', false, 'Sales <sales@brand.io>')).toBe(true);
+    expect(found(fresh('other@brand.io'), 'user@corp.com', false, 'sales@elsewhere.com')).toBe(false);
+  });
+
+  it('an enrollment whose early sends were not recorded counts a lead\'s reply to one of them (it cites a message we do not know)', () => {
+    const reply = msg({ id: 'r', headers: { 'in-reply-to': '<step-1-unrecorded@x>', to: 'me@x.com' } });
+    expect(found(reply)).toBe(false); // a recorded-sends enrollment: a reply to something else is not this email's answer
+    expect(found(reply, 'me@x.com', true)).toBe(true);
+    const newsletter = msg({ id: 'n', headers: { 'in-reply-to': '<other@x>', 'list-unsubscribe': '<mailto:x@y>', to: 'me@x.com' } });
+    expect(found(newsletter, 'me@x.com', true)).toBe(false); // bulk mail still does not count
+  });
+
+  it("a bounce for an alias's expansion is not this lead's: Original-Recipient is where it was addressed, Final-Recipient is who it failed for", () => {
+    const dsn = msg({
+      id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Undelivered Mail Returned to Sender', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'This is the mail system.', deliveryStatusText: 'Original-Recipient: rfc822; lead@contractor.com\nFinal-Recipient: rfc822; bob@contractor.com\nAction: failed\nStatus: 5.1.1',
+    });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBeNull();
+    const direct = { ...dsn, deliveryStatusText: 'Final-Recipient: rfc822; lead@contractor.com\nAction: failed\nStatus: 5.1.1' };
+    expect(evaluateSentThread([sent, direct], LEAD).bounce).toBe('hard');
+  });
+
+  it('a reply to an unrecorded first step that arrived BEFORE the first recorded send still counts for an enrollment whose early sends were not recorded', () => {
+    const early = msg({ id: 'e', receivedAt: '2026-12-01T00:00:00Z', headers: { 'in-reply-to': '<step-1-unrecorded@x>', to: 'me@x.com' } });
+    const laterSent = { ...sent, receivedAt: '2026-12-10T00:00:00Z' };
+    const run = (relaxed: boolean) => evaluateSentThread([laterSent, early], LEAD, 'me@x.com', new Set(['e']), relaxed, Date.parse('2026-11-30T00:00:00Z')).replied;
+    expect(run(false)).toBe(false);
+    expect(run(true)).toBe(true);
+  });
+
+  it.each([
+    ['5.4.5', '550 5.4.5 Daily user sending limit exceeded.'],
+    ['5.1.90', '550 5.1.90 Daily recipient limit exceeded'],
+  ])("a sending-limit bounce (%s) is the sender's, not the recipient's: soft, nothing exits", (status, diag) => {
+    const dsn = msg({ id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Delivery Status Notification (Failure)', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'You have reached a limit for sending mail.', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}` });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
+  });
+
+  it.each([
+    "Interested, but I'm out of the office until Jan 5, call me then",
+    'Remove me. Is this some auto-reply bot?',
+  ])('out-of-office wording in the body of a lead\'s own reply does not hide it: %s', (body) => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', bodyText: body, headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+  });
+
+  it('an out-of-office SUBJECT or an auto header still marks it automatic', () => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', subject: 'Automatic reply: Hi', bodyText: "I'm out of the office until Jan 5", headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([sent, msg({ id: 'r', bodyText: "I'm out of the office", headers: { 'in-reply-to': '<out-1@x>', 'auto-submitted': 'auto-replied' } })], LEAD).replied).toBe(false);
+  });
+
+  it('a read receipt is automatic', () => {
+    const rr = msg({ id: 'r', subject: 'Read: Hi', bodyText: 'Your message was read', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=disposition-notification' } });
+    expect(evaluateSentThread([sent, rr], LEAD).replied).toBe(false);
+  });
+
+  it.each(['5.4.317', '5.4.300', '5.4.7', '5.4.6', '5.2.121', '5.2.122'])('an expired-in-queue or receive-limit status (%s) is soft, not a dead address and not unknown', (status) => {
+    const dsn = msg({ id: 'd', from: 'MAILER-DAEMON@x.com', subject: 'Undeliverable', headers: { 'in-reply-to': '<out-1@x>', 'content-type': 'multipart/report; report-type=delivery-status' },
+      bodyText: 'x', deliveryStatusText: `Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}` });
+    expect(evaluateSentThread([sent, dsn], LEAD).bounce).toBe('soft');
+  });
+});
+

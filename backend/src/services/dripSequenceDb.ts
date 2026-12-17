@@ -140,6 +140,11 @@ export interface DripSequence {
   };
 
   enrollmentCondition?: StepCondition;  // if set, checked before every send; exits if not met
+  /**
+   * ENG-3401: the owner has said this sequence may email leads whose address has no email validation result. Absent or false: a lead enrolled
+   * after the outreach gate began is held (not emailed) until validation finds the address deliverable.
+   */
+  allowUnvalidated?: boolean;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -159,6 +164,7 @@ export interface CreateSequenceInput {
   enrollmentTrigger?: DripSequence['enrollmentTrigger'];
   enrollmentCondition?: StepCondition;
   exitConditions?: Partial<DripSequence['exitConditions']>;
+  allowUnvalidated?: boolean;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -171,6 +177,7 @@ export interface UpdateSequenceInput {
   enrollmentCondition?: StepCondition | null;
   exitConditions?: Partial<DripSequence['exitConditions']>;
   autoEnrollListIds?: string[] | null;
+  allowUnvalidated?: boolean;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -181,6 +188,18 @@ export interface SequenceWriteGuard {
   expectedUpdatedAt?: string;
   /** Write only if the stored status is not this value. */
   requireStatusNot?: SequenceStatus;
+}
+
+/** ENG-3401: one delivered email step, in the provider's own ids, so its replies and bounces can be found. */
+export interface SequenceEmailSend {
+  provider: 'resend' | 'gmail' | 'outlook';
+  /** Connected mailbox it was sent from. Absent for Resend. */
+  accountId?: string;
+  messageId: string;
+  threadId?: string;
+  correlationId?: string;
+  /** The address it went to: the lead's email can change later. */
+  to: string;
 }
 
 export interface SequenceEnrollment {
@@ -203,7 +222,15 @@ export interface SequenceEnrollment {
   linkedInProviderId?: string;       // Unipile provider_id of the lead; cached on first LinkedIn step send
 
   enrolledAt: string;
+  /** Set only when the list's auto-enrolment created it (ENG-3401). */
+  autoEnrolled?: boolean;
   lastEmailSentAt?: string;
+  /** Absent on enrollments whose emails all predate ENG-3401. */
+  emailSends?: SequenceEmailSend[];
+  /** ENG-3401: since when the sending mailbox could not be read for this enrollment's due step; cleared when a step goes out. */
+  mailDeferredSince?: string;
+  /** When the mailbox was last found unreadable: the unreadable streak is continuous only while this keeps up (see the worker). */
+  mailDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
 }
@@ -223,6 +250,8 @@ export interface CreateEnrollmentInput {
    * `enrollmentIdentityCandidates`.
    */
   identityCandidates?: string[];
+  /** Enrolled by the list's auto-enrolment when a lead arrived (a form, a webhook, the CRM), not picked by a person or an agent: see the outreach gate in the worker. */
+  autoEnrolled?: boolean;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -268,6 +297,7 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
       // Always on: a contact who opted out (or was blocked) must stop receiving the sequence; it is not a setting.
       onUnsubscribe: true,
     },
+    ...(input.allowUnvalidated === true ? { allowUnvalidated: true } : {}),
     steps,
     status: input.status ?? 'draft',
     createdAt: ts,
@@ -321,6 +351,7 @@ async function updateSequence(
     // null means "remove condition" → REMOVE in DynamoDB
     (updates as any).enrollmentCondition = input.enrollmentCondition ?? null;
   }
+  if (typeof input.allowUnvalidated === 'boolean') updates.allowUnvalidated = input.allowUnvalidated;
   if (input.exitConditions !== undefined) {
     updates.exitConditions = {
       ...existing.exitConditions,
@@ -500,6 +531,7 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
     nextSendAt: input.startAt ?? ts,
     status: 'active',
     enrolledAt: ts,
+    ...(input.autoEnrolled ? { autoEnrolled: true } : {}),
   };
 
   const candidates = allEnrollmentCandidates(input);
@@ -694,12 +726,20 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
-async function snoozeEnrollment(enrollmentId: string, retryAt: string): Promise<void> {
+async function snoozeEnrollment(
+  enrollmentId: string,
+  retryAt: string,
+  /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
+  mailboxUnreadable?: 'continue' | 'restart' | boolean,
+): Promise<void> {
+  const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
-    ExpressionAttributeValues: { ':next': retryAt },
+    UpdateExpression: streak
+      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt`
+      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }).promise();
 }
 
@@ -714,18 +754,22 @@ async function advanceEnrollment(
    * advances past undeliverable steps now, so this is reachable.
    */
   delivered: boolean = true,
+  /** Written in the same update that advances the step, so a sent step never lacks its ids. */
+  emailSend?: SequenceEmailSend,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const recordSend = delivered && emailSend;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent REMOVE claimedAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
       ...(delivered ? { ':sent': now() } : {}),
+      ...(recordSend ? { ':none': [], ':send': [emailSend] } : {}),
     },
   }).promise();
 }
@@ -793,7 +837,7 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: 'REMOVE claimedAt',
+      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // a pass that got as far as an error other than an unreadable mailbox read it: that streak is over
     }).promise();
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
@@ -804,7 +848,8 @@ async function exitEnrollment(
   enrollmentId: string,
   exitReason: ExitReason,
 ): Promise<void> {
-  const finalStatus: EnrollmentStatus = exitReason === 'unsubscribed' ? 'unsubscribed' : 'exited';
+  const finalStatus: EnrollmentStatus =
+    exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
   // delivered=false. An exit sends NOTHING — unsubscribe, conversion, engagement exit,
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the

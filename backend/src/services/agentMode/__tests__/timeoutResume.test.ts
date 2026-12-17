@@ -189,6 +189,60 @@ describe('buildHandoffDirective', () => {
     expect([...remainingAt].sort((a, b) => a - b)).toEqual(remainingAt);
     expect(directive).toMatch(/Start with item 3\b/);
   });
+
+  it('a request with no list: tells the model not to write a second summary when nothing is left, and still never asks for "continue"', () => {
+    const noList = buildHandoffDirective(summarizeChainProgress([
+      { role: 'user', content: 'Write a briefing on heat adaptation for Lisbon, Rome and Athens, one search each, then send a short summary.', timestamp: at(1) },
+      {
+        role: 'assistant', content: '', timestamp: at(5),
+        tool_calls: [{ id: 's1', function: { name: 'you_search_web', arguments: '{"query":"Lisbon heat plan"}' } }],
+      },
+      { role: 'tool', tool_call_id: 's1', name: 'you_search_web', content: '{"results":[]}', timestamp: at(6) },
+    ], intent(), ROOT));
+    expect(noList).toContain('Continue the unfinished work from the saved evidence above without restarting the request.');
+    expect(noList).toMatch(/If nothing is left to do, do not repeat earlier work or write a second summary of it/);
+    expect(noList).toMatch(/if you already gave the closing reply the request asked for, say in one line that everything is done; otherwise give only that closing reply/);
+    expect(noList).toContain('Do not ask the user to reply "continue".');
+  });
+
+  it('a request with a list: research-only items already answered in the chat are not redone or re-summarised, and the remaining items are still worked in order', () => {
+    expect(directive).toMatch(/An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it, and carry on with the other remaining items in order; give the closing reply the request asked for only after the last one\./);
+    expect(directive).toMatch(/This never applies to creating, editing or sending: those are done only if listed above under Already completed or Every write already done, and for a partly done item you finish only its missing part\./);
+    // The ordered remaining items, the next item and the no-"continue" rule are still there.
+    expect(directive).toMatch(/Start with item 3\b/);
+    expect(directive).toContain('Do not ask the user to reply "continue".');
+  });
+
+  it('a read-only list has no "Already completed" section, so the write rule must not depend on one', () => {
+    const readOnly = buildHandoffDirective(summarizeChainProgress([
+      { role: 'user', content: 'Brief me on each city:\n1. Lisbon\n2. Rome\n3. Athens', timestamp: at(1) },
+      {
+        role: 'assistant', content: '', timestamp: at(5),
+        tool_calls: [{ id: 's1', function: { name: 'you_search_web', arguments: '{"query":"Lisbon heat plan"}' } }],
+      },
+      { role: 'tool', tool_call_id: 's1', name: 'you_search_web', content: '{"results":[]}', timestamp: at(6) },
+    ], intent(), ROOT));
+    expect(readOnly).not.toContain('Already completed — do NOT repeat');
+    expect(readOnly).toMatch(/Remaining items, in order:/);
+    expect(readOnly).toMatch(/carry on with the other remaining items in order/);
+    // It names "Every write already done" too, so the rule never points at a section that is absent.
+    expect(readOnly).toMatch(/listed above under Already completed or Every write already done/);
+  });
+
+  it('a partly done compound item stays a remaining item marked "partly done", next to the new sentence', () => {
+    const compound = buildHandoffDirective(summarizeChainProgress([
+      { role: 'user', content: 'Do these:\n1. Create a lead list for Acme and add its leads\n2. Research Globex pricing', timestamp: at(1) },
+      {
+        role: 'assistant', content: '', timestamp: at(10),
+        tool_calls: [{ id: 'w1', function: { name: 'create_lead_list', arguments: '{"name":"Acme"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'w1', name: 'create_lead_list', content: '{"success":true,"listId":"L-9"}', timestamp: at(12) },
+    ], intent({ writes: { a: { s: 'd', t: 'create_lead_list', k: 'create', e: ['acme'], r: 1, id: 'L-9' } } }), ROOT));
+    expect(compound).toContain('Every write already done in this request');
+    expect(compound).toMatch(/1\. Create a lead list for Acme and add its leads \(partly done — finish only the missing part\)/);
+    expect(compound).not.toContain('Already completed — do NOT repeat');
+    expect(compound).toMatch(/for a partly done item you finish only its missing part/);
+  });
 });
 
 describe('decideNextRound — the stop ladder', () => {

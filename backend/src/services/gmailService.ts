@@ -8,7 +8,11 @@ import type {
   EmailSummary,
   EmailDetail,
   EmailBatchResult,
+  SentMessageRef,
+  ThreadMessage,
 } from './emailProviderService';
+import type { gmail_v1 } from 'googleapis';
+import { htmlToPlainText } from './dripPlainTextAlternative';
 
 // ── Custom Errors ──────────────────────────────────────────────────────────
 
@@ -74,6 +78,44 @@ const refreshLocks = new Map<string, Promise<string>>();
 export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProviderService';
 
 // ── GmailService ───────────────────────────────────────────────────────────
+
+/** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
+const MAX_REPLY_HTML_CHARS = 8_000;
+
+/** `html` without its `<tag>...</tag>` blocks (found with indexOf, no backtracking). An unclosed block is left alone; `<header>` is not a `<head>`. */
+function dropTagBlocks(html: string, tag: string): string {
+  const lower = html.toLowerCase();
+  const isTag = (at: number) => /[\s>/]/.test(lower[at + 1 + tag.length] ?? '>');
+  let out = '';
+  let i = 0;
+  for (;;) {
+    let open = lower.indexOf(`<${tag}`, i);
+    while (open !== -1 && !isTag(open)) open = lower.indexOf(`<${tag}`, open + 1);
+    if (open === -1) return out + html.slice(i);
+    let close = lower.indexOf(`</${tag}`, open);
+    while (close !== -1 && !/[\s>]/.test(lower[close + 2 + tag.length] ?? '>')) close = lower.indexOf(`</${tag}`, close + 1);
+    if (close === -1) return out + html.slice(i);
+    out += html.slice(i, open);
+    const gt = html.indexOf('>', close);
+    if (gt === -1) return out;
+    i = gt + 1;
+  }
+}
+
+/** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
+export function htmlReplyToText(original: string): string {
+  // Word and Outlook put thousands of characters of CSS ahead of the text: it goes first, or the cut below would keep the CSS and lose the words.
+  const html = dropTagBlocks(dropTagBlocks(original, 'head'), 'style');
+  const lower = html.toLowerCase();
+  const start = lower.indexOf('<blockquote');
+  const end = lower.lastIndexOf('</blockquote');
+  let kept = html;
+  if (start !== -1 && end > start) {
+    const close = html.indexOf('>', end);
+    kept = `${html.slice(0, start)} ${close === -1 ? '' : html.slice(close + 1)}`;
+  }
+  return htmlToPlainText(kept.slice(0, MAX_REPLY_HTML_CHARS));
+}
 
 export class GmailService implements IEmailService {
 
@@ -510,6 +552,82 @@ export class GmailService implements IEmailService {
     return this.batchFetchSummaries(token, messages as Array<{ id: string; threadId: string }>);
   }
 
+  // ── Sent-message correlation (ENG-3401) ───────────────────────────────────
+
+  /** Text of a message's own parts. An attached or returned original (message/rfc822) is not its text. */
+  private collectThreadText(part: gmail_v1.Schema$MessagePart | undefined, out: { plain: string[]; html: string[]; status: string[] }): void {
+    const type = String(part?.mimeType || '').toLowerCase();
+    if (type === 'message/rfc822' || type === 'text/rfc822-headers') return;
+    if (type === 'message/delivery-status') {
+      const collect = (p: gmail_v1.Schema$MessagePart): void => {
+        for (const h of p.headers || []) out.status.push(`${h.name}: ${h.value}`);
+        if (p.body?.data) out.status.push(this.decodeBase64Url(p.body.data));
+        (p.parts || []).forEach(collect);
+      };
+      if (part) collect(part);
+      return;
+    }
+    if (part?.body?.data && !part.filename) {
+      if (type === 'text/plain') out.plain.push(this.decodeBase64Url(part.body.data));
+      if (type === 'text/html') out.html.push(this.decodeBase64Url(part.body.data));
+    }
+    for (const child of part?.parts || []) this.collectThreadText(child, out);
+  }
+
+  /** One Gmail message as the reply check reads it. `sentId` is the message the enrollment sent, when this is its thread. */
+  private toThreadMessage(m: gmail_v1.Schema$Message, sentId?: string): ThreadMessage {
+    const headers: Record<string, string | string[]> = {};
+    for (const h of m.payload?.headers || []) {
+      if (h.name) headers[h.name.toLowerCase()] = h.value || '';
+    }
+    const text = { plain: [] as string[], html: [] as string[], status: [] as string[] };
+    this.collectThreadText(m.payload, text);
+    const labels = m.labelIds || [];
+    return {
+      id: m.id || '',
+      isCorrelatedSend: !!sentId && m.id === sentId,
+      fromMailbox: labels.includes('SENT') || labels.includes('DRAFT'),
+      from: String(headers.from || ''),
+      subject: String(headers.subject || ''),
+      headers,
+      // Quoted history sits in <blockquote>; drop it so the quoted mail is not read as the reply.
+      bodyText: text.plain.join('\n').trim() || htmlReplyToText(text.html.join('\n')),
+      deliveryStatusText: text.status.join('\n') || undefined,
+      receivedAt: this.receivedAtIso(m.internalDate),
+    };
+  }
+
+  async getSentThread(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]> {
+    if (!ref.threadId) throw new Error('Gmail sent message has no thread id');
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.threads.get({ userId: 'me', id: ref.threadId!, format: 'full' })
+    );
+    if (!data.messages?.length) throw new Error('Gmail returned an empty thread');
+    return data.messages.map((m) => this.toThreadMessage(m, ref.messageId));
+  }
+
+  /**
+   * Mail this mailbox received from one address since a time, in any conversation. A reply that changes the subject ("Re: [EXTERNAL] ...")
+   * starts a new Gmail conversation, which the sent message's own thread never shows. At most the ten newest.
+   */
+  async findInboundFrom(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]> {
+    // The address goes into a Gmail search: only a plain address is searched for, never one that could carry search operators.
+    if (!/^[^\s()"'<>{}:,;\\]+@[^\s()"'<>{}:,;\\]+$/.test(query.from)) return [];
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts -in:spam`, maxResults: 10, includeSpamTrash: true })
+    );
+    const out: ThreadMessage[] = [];
+    for (const ref of data.messages || []) {
+      if (!ref.id) continue;
+      const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+      out.push(this.toThreadMessage(m));
+    }
+    return out;
+  }
+
   /**
    * Send a new email or reply to an existing thread.
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.
@@ -555,9 +673,10 @@ export class GmailService implements IEmailService {
 
     // Build RFC 2822 raw message
     const contentType = params.isHtml ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8';
+    if (/[\r\n]/.test(`${toStr}${ccStr ?? ''}${bccStr ?? ''}`)) throw new Error('A recipient address contains a line break');
     const headerLines: string[] = [
       `To: ${toStr}`,
-      `Subject: ${this.encodeMimeHeader(params.subject)}`,
+      `Subject: ${this.encodeMimeHeader(String(params.subject).replace(/[\r\n]+/g, ' '))}`, // a line break in a subject would add headers (a Bcc the recipient checks never see)
       'MIME-Version: 1.0',
       `Content-Type: ${contentType}`,
     ];
