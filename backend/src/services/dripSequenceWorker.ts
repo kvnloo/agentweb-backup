@@ -22,6 +22,7 @@ import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
+import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
 import { CrmSender } from './crmSenderTypes';
 import { settingsService } from './settingsService';
@@ -516,7 +517,11 @@ async function sendEmailStep(
   // `email` param against lead.email — so the link in a cold email 403'd and the
   // recipient could not unsubscribe. This became reachable the moment the email step
   // started sending to the live address instead of skipping.
-  const unsubscribeUrl = `${CUSTOMER_FRONTEND_URL}/crm-unsubscribe?listId=${encodeURIComponent(enrollment.listId)}&leadId=${encodeURIComponent(enrollment.leadId)}&email=${encodeURIComponent(recipient)}`;
+  // ENG-3401: signed, and with the one-click header, as group and direct sends are. Only a verified signature opts the person out of every list of this
+  // customer: an unsigned link marked just this row, so they could still be emailed from another list.
+  const unsubscribeIds = { listId: enrollment.listId, leadId: enrollment.leadId, email: recipient };
+  const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: CUSTOMER_FRONTEND_URL, ...unsubscribeIds });
+  const unsubscribeHeaders = listUnsubscribeHeaders(signOneClickUnsubscribeUrl({ baseUrl: process.env.BACKEND_URL || 'https://api.agentweb.pro', ...unsubscribeIds }));
   bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl);
 
   const sender = resolveStepSender(step, senderConfig, user);
@@ -534,6 +539,7 @@ async function sendEmailStep(
       to: recipient,
       subject,
       html: bodyHtml,
+      headers: unsubscribeHeaders,
       ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {
