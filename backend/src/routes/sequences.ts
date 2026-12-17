@@ -21,7 +21,7 @@ import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
 import { resolveSenderForRouteSend, loadSenderConfig } from '../services/crmSenderService';
 import { testRecipientRefusals } from '../services/crmSendGuard';
-import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
+import { sendSenderRefusal } from '../services/senderAddressPolicy';
 import { CrmSender } from '../services/crmSenderTypes';
 import { sendAsSender } from '../services/sendAsSender';
 import { fetchPublicHtml, SsrfBlockedError } from '../utils/ssrfGuard';
@@ -825,7 +825,7 @@ router.post(
     // ENG-266 Part 3: route through the sender's real provider (same fallback pattern
     // as the crm.ts send sites).
     const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
-    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
     let sent = 0;

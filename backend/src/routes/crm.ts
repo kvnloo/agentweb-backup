@@ -275,7 +275,8 @@ import {
   resolveSenderForRouteSend,
   normalizeSender,
 } from '../services/crmSenderService';
-import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
+import { sendSenderRefusal } from '../services/senderAddressPolicy';
+import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
@@ -6171,7 +6172,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     const account = { userId, orgId: user?.orgId };
     // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
     const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
-    await claimForRegistration(normalizedDomain, userId);
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId);
 
     try {
       const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
@@ -6231,7 +6232,7 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
     // no-op if this domain predates the claim protocol and was never actually claimed) via the
     // conditional delete already inside releaseEmailDomainClaim.
     if (user.emailDomain) {
-      await letGoOfEmailDomain(user.emailDomain, user as User); // ENG-3401: also records whose it was, so it can be registered again by the same account
+      await letGoOfEmailDomain(user.emailDomain, user as User, { byPerson: true }); // ENG-3401: gives up the holder record when this account may
     }
 
     // Clear domain fields from user record (don't delete from Resend — may be shared or reused)
@@ -6467,7 +6468,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
 
     // ENG-265: atomic global claim — makes cross-user "first writer wins" actually hold even
     // when two different users' requests race past the scan check above at the same time.
-    await claimForRegistration(normalizedDomain, userId);
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId);
 
     try {
       const alreadyExists = plan.kind === 'take';
@@ -6637,7 +6638,7 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
     // ConditionalCheckFailedException is already treated as a no-op inside the service), so a
     // retry after a real failure here is always safe, whereas the reverse order risks a
     // permanent lockout with nothing to retry against.
-    await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId }); // ENG-3401: also records whose it was, so it can be registered again by the same account
+    await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId, orgRole: user?.orgRole }, { byPerson: true }); // ENG-3401: gives up the holder record when this account may
 
     // The removed entry can be a legacy scalar-field domain that was never actually persisted
     // in emailDomains[] — there's no array element to filter out. Clear the scalar fields
@@ -6754,7 +6755,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     // raw fields are used as a resend sender. ENG-3401: an ad-hoc sender address must
     // belong to the account; resolveSenderForRouteSend refuses it otherwise.
     const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
-    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
     let sendResult;
@@ -6842,7 +6843,7 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
     // messageId here is best-effort (see sendAsSender's replyToMessageId docs) — it only
     // "worked" as an RFC In-Reply-To before because every send was hardcoded to Resend.
     const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
-    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
     let sendResult;
@@ -7484,7 +7485,7 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
         if (err instanceof SenderSendTimeoutError) timedOut++;
         failedIds.push(lead.leadId);
         failedEmails.push(lead.email);
-        console.error(`[ENG-2929] Failed to send group email to ${lead.email}:`, err?.message || err);
+        console.error(`[ENG-2929] Failed to send group email to lead ${lead.leadId}:`, withoutAddresses(err));
       }
       if (socketId) io.to(socketId).emit('group-email-progress', { sent, failed, total });
     }
@@ -7533,7 +7534,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     // resend sender from the raw fields if nothing configured matches, and only when that
     // address belongs to the account (ENG-3401).
     const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
-    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
     const list = await crmDb.getLeadListById(listId);
@@ -7739,7 +7740,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
           break;
         }
         const reason = err.message || String(err);
-        console.error(`Failed to send group email to ${lead.email}:`, reason);
+        console.error(`Failed to send group email to lead ${lead.leadId}:`, withoutAddresses(reason));
         failed++;
         failedEmails.push(lead.email);
         failureReasons.push({ email: lead.email, reason });
@@ -7950,7 +7951,7 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
     // ENG-266 Part 3: route through the sender's real provider (same fallback as the
     // other send sites). No lead cap here — test sends are inherently small.
     const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
-    if (!senderChoice.sender) return res.status(403).json({ code: SENDER_NOT_ALLOWED_CODE, message: senderChoice.refusal });
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
     let sent = 0;

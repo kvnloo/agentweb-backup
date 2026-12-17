@@ -35,6 +35,7 @@ import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
+import { withoutAddresses } from '../utils/withoutAddresses';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
@@ -204,7 +205,7 @@ async function runDuePass(): Promise<DripPassStats> {
         continue;
       }
       stats.errors++;
-      console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, err);
+      console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, withoutAddresses(err));
       // Not-connected: snooze 6 hours so we stop hammering every 5 minutes.
       // The LinkedIn connection sync will re-enroll via auto-enroll once the
       // connection is accepted, but for manually enrolled leads we use backoff.
@@ -547,11 +548,11 @@ async function sendEmailStep(
       ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {
-    console.error(`[dripWorker] Send failed for step ${step.stepNumber} to ${recipient}:`, error);
+    console.error(`[dripWorker] Send failed for step ${step.stepNumber} of enrollment ${enrollment.enrollmentId}:`, withoutAddresses(error));
     throw error;
   }
 
-  console.log(`[dripWorker] Sent email step ${step.stepNumber} to ${recipient} via ${sendResult.provider} (id: ${sendResult.messageId})`);
+  console.log(`[dripWorker] Sent email step ${step.stepNumber} of enrollment ${enrollment.enrollmentId} via ${sendResult.provider} (id: ${sendResult.messageId})`);
   return {
     provider: sendResult.provider,
     messageId: sendResult.messageId,
@@ -709,7 +710,7 @@ async function checkExitConditions(
 
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
   if (exitConditions.onUnsubscribe && lead && isDoNotContact(lead)) {
-    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: lead ${enrollment.leadEmail} has unsubscribed`);
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead has unsubscribed`);
     return (lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed'; // a lead the bounce monitor wrote off is a bounce, not an opt-out
   }
 

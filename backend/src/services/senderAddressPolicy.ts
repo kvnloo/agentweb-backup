@@ -17,18 +17,41 @@
  */
 
 import { orgDb, userDb } from './db';
-import { emailDomainHolder } from './emailDomainClaimService';
-import { isPublicMailDomain, publicMailDomainAdvice } from './publicMailDomains';
+import { emailDomainHolder, mayUseHeldDomain } from './emailDomainClaimService';
+import { reservedDomainProblem } from './publicMailDomains';
 
 export const SENDER_NOT_ALLOWED_CODE = 'sender_not_allowed';
+/** The rule could not be read (the account, its organization or a holder record): a temporary failure, not a refusal. */
+export const SENDER_CHECK_UNAVAILABLE_CODE = 'sender_check_unavailable';
+
+const UNCONFIRMED_BODY = 'could not confirm that this sender address belongs to your account. Try again.';
+const UNCONFIRMED = `Not sent: ${UNCONFIRMED_BODY}`;
+
+/** Whether a problem from this module means the rule could not be read, rather than that the sender is not allowed. */
+export const isSenderCheckFailure = (problem: string | null | undefined): boolean => !!problem && problem.endsWith(UNCONFIRMED_BODY);
+
+/** The answer for a sender problem: 503 when the rule could not be read, 403 when the sender is not allowed. */
+export function senderRefusal(problem: string): { status: 403 | 503; code: string; message: string } {
+  return isSenderCheckFailure(problem)
+    ? { status: 503, code: SENDER_CHECK_UNAVAILABLE_CODE, message: problem }
+    : { status: 403, code: SENDER_NOT_ALLOWED_CODE, message: problem };
+}
+
+export function sendSenderRefusal<R>(res: { status(code: number): { json(body: unknown): R } }, problem: string): R {
+  const r = senderRefusal(problem);
+  return res.status(r.status).json({ code: r.code, message: r.message });
+}
 
 /** Thrown before anything is sent or any daily-limit slot is used. */
 export class SenderAddressNotAllowedError extends Error {
-  public readonly code = SENDER_NOT_ALLOWED_CODE;
-  public readonly statusCode = 403;
+  public readonly code: string;
+  public readonly statusCode: 403 | 503;
   constructor(message: string) {
     super(message);
     this.name = 'SenderAddressNotAllowedError';
+    const r = senderRefusal(message);
+    this.code = r.code;
+    this.statusCode = r.status;
   }
 }
 
@@ -43,12 +66,16 @@ const DIRECTION = /[\u202a-\u202e\u2066-\u2069]/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu; // zero-width characters and marks, U+FEFF, variation selectors
+const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+/** More distinct domains than this written in one sender name: refused without looking any of them up. */
+const MAX_NAME_DOMAINS = 3;
 type DomainHolder = { emailDomain?: unknown; emailDomains?: unknown };
 type Account = DomainHolder & { userId?: string; orgId?: string | null };
 
 /** The domain of a plainly written address, lowercased, or null when the address is not written plainly. */
 export function plainAddressDomain(address: unknown): string | null {
-  if (typeof address !== 'string' || address.length === 0 || address.length > MAX_ADDRESS_LENGTH) return null;
+  // ASCII as written: lowercasing must not be what makes it ASCII (U+212A KELVIN SIGN lowercases to "k").
+  if (typeof address !== 'string' || address.length === 0 || address.length > MAX_ADDRESS_LENGTH || !PRINTABLE_ASCII.test(address)) return null;
   const lower = address.toLowerCase();
   const at = lower.indexOf('@');
   if (at <= 0 || at !== lower.lastIndexOf('@')) return null;
@@ -69,28 +96,37 @@ export function ownedSendingDomains(user: DomainHolder | null | undefined): Set<
 
 /** The domains of anything in a display name that reads as an email address (the at-sign may be a look-alike, the text any script, characters nobody sees removed). */
 function addressDomainsInName(name: string): string[] {
-  return [...name.replace(INVISIBLE, '').normalize('NFKC').toLowerCase().matchAll(/[^\s@]@([^\s@"'(),;:[\]\\]+\.[^\s@"'(),;:[\]\\]+)/g)].map((m) => m[1].replace(/\.+$/, ''));
+  return [...new Set([...name.replace(INVISIBLE, '').normalize('NFKC').toLowerCase().matchAll(/[^\s@]@([^\s@"'(),;:[\]\\]+\.[^\s@"'(),;:[\]\\]+)/g)].map((m) => m[1].replace(/\.+$/, '')))];
 }
 
-const UNCONFIRMED = 'Not sent: could not confirm that this sender address belongs to your account. Try again.';
+const NAME_HAS_ADDRESS = 'Not sent: the sender name contains an email address that is not on a sending domain registered to your account. Use a plain name.';
 
-/** The rule itself, for a known set of domains: why this address and name may not be used, or null. */
-export function senderAddressProblemFor(owned: Set<string>, address: unknown, name: unknown): string | null {
+/** What is wrong with the address and name whatever the account: their form, and domains nobody may send from. Needs no read. */
+function formProblem(address: unknown, name: unknown): string | null {
   const domain = plainAddressDomain(address);
   if (!domain) return 'Not sent: the sender address must be a plain email address (name@yourdomain.com) with nothing else in it.';
   if (name !== undefined && name !== null && name !== '') {
     if (typeof name !== 'string' || name.length > MAX_NAME_LENGTH) return `Not sent: the sender name must be text of at most ${MAX_NAME_LENGTH} characters.`;
     if (CONTROL.test(name) || DIRECTION.test(name) || /[<>]/.test(name) || name.replace(INVISIBLE, '').includes('=?')) return 'Not sent: the sender name cannot contain line breaks, control characters, <, > or =?.';
   }
+  const reserved = reservedDomainProblem(domain);
+  if (reserved) return `Not sent: ${reserved.message}`; // the domain and not the address: refusals are logged on some paths
+  if (typeof name === 'string') {
+    const inName = addressDomainsInName(name);
+    if (inName.length > MAX_NAME_DOMAINS || inName.some((d) => !DOMAIN.test(d) || reservedDomainProblem(d))) return NAME_HAS_ADDRESS;
+  }
+  return null;
+}
+
+/** The rule itself, for a known set of domains: why this address and name may not be used, or null. */
+export function senderAddressProblemFor(owned: Set<string>, address: unknown, name: unknown): string | null {
+  const early = formProblem(address, name);
+  if (early) return early;
+  const domain = plainAddressDomain(address)!;
   if (!owned.has(domain)) {
-    // The domain and not the address: refusals are logged on some paths.
-    return isPublicMailDomain(domain)
-      ? `Not sent: ${publicMailDomainAdvice(domain)}`
-      : `Not sent: the sender address is not on a sending domain registered to your account. Register ${domain} as a sending domain in the CRM, or pick another sender.`;
+    return `Not sent: the sender address is not on a sending domain registered to your account. Register ${domain} as a sending domain in the CRM, or pick another sender.`;
   }
-  if (typeof name === 'string' && addressDomainsInName(name).some((d) => !owned.has(d))) {
-    return 'Not sent: the sender name contains an email address that is not on a sending domain registered to your account. Use a plain name.';
-  }
+  if (typeof name === 'string' && addressDomainsInName(name).some((d) => !owned.has(d))) return NAME_HAS_ADDRESS;
   return null;
 }
 
@@ -102,24 +138,26 @@ export async function sendingDomainsOf(user: Account | null | undefined): Promis
 }
 
 /**
- * Why this account may not send from this address and name through AgentWeb's Resend account, or null when it may. A failed read refuses.
- * `loaded`: the account's record when the caller already has it, so that its own domains are settled without another read.
+ * Why this account may not send from this address and name through AgentWeb's Resend account, or null when it may. A failed read refuses (see
+ * isSenderCheckFailure). `loaded`: the account's record when the caller already has it, so that it is not read again.
+ *
+ * Per domain (the address's, and any written in the name): a domain with a holder row is decided by that row alone (mayUseHeldDomain); a domain without one
+ * (registered before holder rows existed) by the account's own record and its current teammates' records.
  */
 export async function senderAddressProblem(userId: string | undefined, address: unknown, name?: unknown, loaded?: Account | null): Promise<string | null> {
-  const domain = plainAddressDomain(address);
-  if (!domain) return senderAddressProblemFor(new Set(), address, name); // refused without a read
+  const early = formProblem(address, name);
+  if (early) return early; // refused without a read
   if (!userId && !loaded) return UNCONFIRMED;
   try {
     const user = loaded ?? ((await userDb.getUserById(userId!)) as Account | null | undefined);
     if (!user) return UNCONFIRMED;
-    let problem = senderAddressProblemFor(ownedSendingDomains(user), address, name);
-    if (!problem || !user.orgId) return problem;
-    // Only when the account's own domains do not settle it: the organization's, and then the ones it keeps from members who left.
-    const allowed = await sendingDomainsOf(user);
-    problem = senderAddressProblemFor(allowed, address, name);
-    if (!problem) return null;
-    for (const d of new Set([domain, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
-      if (!allowed.has(d) && DOMAIN.test(d) && (await emailDomainHolder(d))?.orgId === user.orgId) allowed.add(d);
+    const account = { userId: user.userId ?? userId, orgId: user.orgId };
+    const allowed = new Set<string>();
+    let records: Set<string> | null = null;
+    for (const d of new Set([plainAddressDomain(address)!, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
+      const holder = await emailDomainHolder(d);
+      const ok = holder ? await mayUseHeldDomain(holder, account) : (records ??= await sendingDomainsOf(user)).has(d);
+      if (ok) allowed.add(d);
     }
     return senderAddressProblemFor(allowed, address, name);
   } catch (e) {
