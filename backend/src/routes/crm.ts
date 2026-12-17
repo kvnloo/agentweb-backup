@@ -1,6 +1,7 @@
 import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
-import { leadAddressVerdicts } from '../services/contactGuard';
+import { leadAddressVerdicts, recipientTrust } from '../services/contactGuard';
 import { doNotContactRefusal, isReplyToReceivedEmail, testRecipientRefusals, undeliverableRefusal } from '../services/crmSendGuard';
+import { outreachStopNotice, resumeOutreach } from '../services/outreachStop';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -2840,7 +2841,8 @@ router.get('/lists/:listId/leads/:leadId', async (req: Request, res: Response) =
       return res.status(404).json({ message: 'Lead not found' });
     }
 
-    res.json(sanitizeLeadForResponse(lead, userId));
+    const notice = await outreachStopNotice(lead); // ENG-3401: why this person gets no automated outreach, in words
+    res.json(notice ? { ...sanitizeLeadForResponse(lead, userId), outreachStopNotice: notice } : sanitizeLeadForResponse(lead, userId));
   } catch (error: any) {
     console.error('Error fetching lead:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch lead' });
@@ -3174,6 +3176,33 @@ const updateLeadHandler = async (req: Request, res: Response) => {
     res.status(500).json({ message: error.message || 'Failed to update lead' });
   }
 };
+/**
+ * @route POST /api/crm/lists/:listId/leads/:leadId/resume-outreach
+ * @desc ENG-3401: a person brings back somebody who replied to our outreach, in every list. Never an agent or an API key: those must not decide that a reply does not count.
+ *       Do-not-contact is separate and stays as it is. A sequence that already ended for them does not start again.
+ * @access Private
+ */
+router.post('/lists/:listId/leads/:leadId/resume-outreach', async (req: Request, res: Response) => {
+  try {
+    const authReq = req as AuthenticatedRequest;
+    const userId = authReq.user?.userId;
+    const { listId, leadId } = req.params;
+    if (!userId) return res.status(401).json({ message: 'Unauthorized' });
+    if (authReq.isSelfCall === true) return res.status(403).json({ code: 'person_only', message: 'This person replied to your outreach. Only a person can bring them back, on the contact page in the CRM.' });
+    const list = await crmDb.getLeadListById(listId);
+    if (!list) return res.status(404).json({ message: 'Lead list not found' });
+    if (!(await canDestructiveCrmList(userId, list))) return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
+    const lead = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
+    if (!lead) return res.status(404).json({ message: 'Lead not found' });
+    const { resumed, failed } = await resumeOutreach([userId, list.userId], { ...lead, listId, leadId }, authReq.delegateInfo?.adminUserId ?? userId);
+    if (failed > 0) return res.status(503).json({ code: 'not_resumed', resumed, failed, message: 'This person is still kept out: not every copy of the contact could be updated, or a new reply just arrived. Look at the contact and try again.' });
+    return res.json({ resumed });
+  } catch (error: any) {
+    console.error('Error resuming outreach:', error?.name);
+    return res.status(500).json({ message: 'Could not bring this person back, so they are still kept out. Try again.' });
+  }
+});
+
 router.put('/lists/:listId/leads/:leadId', updateLeadHandler);
 router.patch('/lists/:listId/leads/:leadId', updateLeadHandler);
 

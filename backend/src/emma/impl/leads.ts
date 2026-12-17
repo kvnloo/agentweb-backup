@@ -543,7 +543,7 @@ export async function addLeadsToList(
 function projectLeadSuppression(lead: Record<string, any>): Record<string, any> {
   const fields = ['contactStatus', 'contactStatusReason', 'contactStatusNote',
     'contactStatusUpdatedAt', 'contactStatusUpdatedBy',
-    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt'];
+    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt', 'outreachStop'];
   return Object.fromEntries(fields.filter(field => lead[field] !== undefined)
     .map(field => [field, lead[field]]));
 }
@@ -2780,6 +2780,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           subject: draft.subject,
           html: draft.htmlContent,
           text: draft.textContent,
+          outreach: true,
         });
         emailId = sendResult.messageId;
       } catch (error) {
