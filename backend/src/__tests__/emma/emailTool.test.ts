@@ -26,6 +26,8 @@ jest.mock('../../services/contactGuard', () => ({
   contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
 }));
 
+const mockUnsubscribeForDirectSend = jest.fn<Promise<{ body: string; headers?: Record<string, string> }>, any[]>(async (i: any) => ({ body: i.body }));
+jest.mock('../../services/directSendUnsubscribe', () => ({ unsubscribeForDirectSend: (...a: any[]) => mockUnsubscribeForDirectSend(...a) }));
 const mockReserveDirectSend = jest.fn().mockResolvedValue(null);
 jest.mock('../../services/directSendCap', () => ({ reserveDirectSend: (...a: any[]) => mockReserveDirectSend(...a) }));
 
@@ -293,7 +295,7 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
   beforeEach(() => {
     mockResolveEmailAccount.mockResolvedValue({ platform: 'gmail', provider: { sendEmail: mockSendEmail }, accountId: ACCOUNT_ID, ownerUserId: CALLER_USER_ID });
     mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
-    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockResolvedValue(null); // earlier tests leave failing implementations behind
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockResolvedValue(null); mockUnsubscribeForDirectSend.mockImplementation(async (i: any) => ({ body: i.body })); // earlier tests leave failing implementations behind
   });
   it('a paused mailbox refuses the send and the provider is never called', async () => {
     mockReserveDirectSend.mockResolvedValueOnce({ status: 429, code: 'mailbox_daily_limit', message: 'Not sent: sending from harsha@agentweb.pro is paused' });
@@ -307,6 +309,18 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
     mockRecipientTrust.mockResolvedValue([{ address: 'x@y.com', trust: 'undeliverable' }]);
     const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
     expect(r.blocked).toBe(true);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+  it('the body and List-Unsubscribe headers the helper prepares are what the provider sends', async () => {
+    mockUnsubscribeForDirectSend.mockResolvedValueOnce({ body: 'Hi\n\n--\nUnsubscribe: https://x', headers: { 'List-Unsubscribe': '<https://y>' } });
+    await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'Hi' }, context as any);
+    expect(mockSendEmail).toHaveBeenCalledWith(CALLER_USER_ID, ACCOUNT_ID, expect.objectContaining({ body: 'Hi\n\n--\nUnsubscribe: https://x', headers: { 'List-Unsubscribe': '<https://y>' } }));
+  });
+  it('a link that cannot be prepared refuses the send before any slot is used', async () => {
+    mockUnsubscribeForDirectSend.mockRejectedValueOnce(new Error('dynamo'));
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'Hi' }, context as any);
+    expect(r).toEqual(expect.objectContaining({ success: false, reason: 'unsubscribe_unavailable' }));
     expect(mockReserveDirectSend).not.toHaveBeenCalled();
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
