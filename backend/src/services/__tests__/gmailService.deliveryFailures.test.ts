@@ -149,3 +149,22 @@ describe('gmailService.getSentRecipients and findDeliveryFailures details', () =
   });
 });
 
+
+describe('gmailService: reading replies (ENG-3401)', () => {
+  it('lists mail outside Sent, Drafts, Spam and Trash and reads only the headers, skipping what was handled', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 'old' }, { id: 'n1' }, { id: 'n2' }] } });
+    mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX'], internalDate: '1765933200000', payload: { headers: [{ name: 'From', value: 'Pat <pat@acme.com>' }, { name: 'From', value: 'eve@evil.example' }, { name: 'Authentication-Results', value: 'mx.google.com; a' }, { name: 'Authentication-Results', value: 'forged' }, { name: 'In-Reply-To', value: '<out-1@x>' }] } } });
+    const out = await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after: new Date('2026-12-17T00:00:00Z'), max: 1, skip: (id) => id === 'old' });
+    expect(mockList.mock.calls[0][0].q).toBe(`after:${Math.floor(Date.parse('2026-12-17T00:00:00Z') / 1000)} -in:sent -in:drafts -in:chats -in:spam -in:trash`);
+    expect(mockGet).toHaveBeenCalledTimes(1);
+    expect(mockGet.mock.calls[0][0]).toMatchObject({ id: 'n1', format: 'metadata' });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ fromHeaders: ['Pat <pat@acme.com>', 'eve@evil.example'], authenticationResults: 'mx.google.com; a', bodyText: '', headers: { 'in-reply-to': '<out-1@x>' } });
+  });
+
+  it('reads one message in full by its id', async () => {
+    mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX'], payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'pat@acme.com' }], body: { data: b64('Unsubscribe') } } } });
+    expect(await gmailService.getInboundMessage('u1', 'me@gmail.com', 'n1')).toMatchObject({ id: 'n1', bodyText: 'Unsubscribe', fromHeaders: ['pat@acme.com'] });
+    expect(mockGet.mock.calls[0][0]).toMatchObject({ id: 'n1', format: 'full' });
+  });
+});

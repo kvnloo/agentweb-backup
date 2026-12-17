@@ -37,17 +37,13 @@ jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: jest.f
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/linkedInOutreachService', () => ({ linkedInOutreachService: {} }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn(), findAllLeadsByEmail: jest.fn() },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
   emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() },
 }));
-jest.mock('../services/settingsService', () => {
-  const getSetting = jest.fn();
-  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
-  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
-});
+jest.mock('../services/settingsService', () => ({ settingsService: { getSetting: jest.fn(), getSettingConsistent: jest.fn() } }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -147,6 +143,8 @@ beforeEach(() => {
       defaultSenderId: 'g1',
     }),
   });
+  // the sender settings read the same either way; the reply mode has no stored value (= detect)
+  (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) => (name === 'reply_opt_out_mode' ? null : settingsService.getSetting(name)));
   mockGetAccountById.mockImplementation(async (accountId: string, userId: string, platform: string) =>
     accountId === MAILBOX && userId === 'user-1' && platform === 'gmail'
       ? { config: { email: MAILBOX, access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } }
@@ -694,5 +692,78 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     release();
     await first;
     expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode)', () => {
+  const AUTH = 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b; spf=pass smtp.mailfrom=lead@contractor.com; dmarc=pass (p=NONE) header.from=contractor.com';
+  const replyWith = (body: string, headers: Record<string, string> = {}) =>
+    mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH, ...headers }, body)] } });
+  const setMode = (settingValue: string | null) => (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+    (name !== 'reply_opt_out_mode' ? settingsService.getSetting(name) : settingValue === null ? null : { settingValue }));
+  const marked = () => (crmDb.updateLead as jest.Mock).mock.calls.map((c) => [c[0], c[1], c[2].contactStatus, c[2].contactStatusReason]);
+  beforeEach(() => {
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([{ listId: 'list-1', leadId: 'lead-1', userId: 'user-1' }, { listId: 'list-2', leadId: 'lead-9', userId: 'user-1' }, { listId: 'theirs', leadId: 'x', userId: 'another-customer' }]);
+    setMode('mark');
+  });
+
+  it('mark: the person is marked do-not-contact on every row of ours (never another customer\'s) and the enrollment ends as unsubscribed', async () => {
+    replyWith('Please remove me from your list.\n\nOn Dec 1, 2026, Owner <owner@gmail.com> wrote:\n> hello');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(marked()).toEqual([['list-1', 'lead-1', 'do-not-contact', 'opted-out'], ['list-2', 'lead-9', 'do-not-contact', 'opted-out']]);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  });
+
+  it('mark: it also stops a sequence that is not set to end on a reply', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Unsubscribe');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  });
+
+  it.each([['detect', 'detect'], ['off', 'off'], ['never set', null], ['a typo', 'marc']])('mode %s: exactly as before (ends as a reply, or goes on when the sequence does not end on replies), nobody marked', async (_n, mode) => {
+    setMode(mode);
+    replyWith('Unsubscribe');
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+    db.exitEnrollment.mockClear(); mockSend.mockClear();
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an ordinary reply', 'Yes, call me Friday.', {}], ['an unclear one', 'How do I unsubscribe my patients?', {}], ['a forged sender', 'Unsubscribe', { 'Authentication-Results': AUTH.replace('dmarc=pass', 'dmarc=fail') }],
+    ['no citation of our email', 'Unsubscribe', { 'In-Reply-To': '<someone-else@x>' }],
+  ])('mark: %s ends the enrollment as a reply and marks nobody', async (_n, body, headers) => {
+    replyWith(body, headers);
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('mark: another person in the conversation who asks to be removed does not get the lead marked', async () => {
+    replyWith('Unsubscribe', { From: 'boss@contractor.com' });
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('mark: a write that keeps failing is tried three times and the enrollment still ends', async () => {
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
+    replyWith('Unsubscribe');
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
   });
 });

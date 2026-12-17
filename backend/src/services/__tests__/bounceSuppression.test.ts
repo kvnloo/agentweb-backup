@@ -1,6 +1,8 @@
 jest.mock('../db', () => ({ crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() } }));
+jest.mock('../contactGuard', () => ({ ourLeadRowsFor: jest.fn() }));
 import { crmDb } from '../db';
-import { suppressBouncedAddress } from '../bounceSuppression';
+import { ourLeadRowsFor } from '../contactGuard';
+import { suppressAddress, suppressBouncedAddress } from '../bounceSuppression';
 
 const db = crmDb as jest.Mocked<typeof crmDb>;
 const m = (f: unknown) => f as jest.Mock;
@@ -74,5 +76,51 @@ describe('suppressBouncedAddress', () => {
   it.each([['', 'u1'], ['https://www.linkedin.com/in/pat', 'u1'], ['pat@example.com', '']])('ignores %j for owner %j (nothing to look up)', async (address, owner) => {
     expect(await suppressBouncedAddress({ userId: owner }, address, 'n')).toEqual({ flagged: 0, failed: 0 });
     expect(db.getLeadListsByUserId).not.toHaveBeenCalled();
+  });
+});
+
+describe('suppressAddress for an opt-out', () => {
+  const rows = ourLeadRowsFor as jest.Mock;
+  const ASKED = '2026-12-17T10:00:00.000Z';
+  const optOut = () => suppressAddress({ userId: 'u1' }, 'Pat@Example.com', { reason: 'opted-out', note: 'asked', askedAt: ASKED });
+  const store = (table: Record<string, any>) => m(db.getLeadById).mockImplementation(async (listId: string, leadId: string) => table[`${listId}|${leadId}`] ?? null);
+  beforeEach(() => {
+    m(db.getLeadListsByUserId).mockResolvedValue([{ listId: 'a' }]);
+    m(db.getLeadByEmail).mockResolvedValue({ listId: 'a', leadId: 'l1', email: 'pat@example.com' });
+  });
+
+  it('marks every row of ours with the reason opted-out: the own list, a second row in it and a teammate\'s list, each once', async () => {
+    rows.mockResolvedValue([{ listId: 'a', leadId: 'l1' }, { listId: 'a', leadId: 'l2' }, { listId: 'team', leadId: 'l3' }]);
+    store({ 'a|l2': { email: 'pat@example.com' }, 'team|l3': { email: 'Pat@example.com' } });
+    expect(await optOut()).toEqual({ flagged: 3, failed: 0 });
+    expect(rows).toHaveBeenCalledWith(['u1'], 'pat@example.com');
+    expect(m(db.updateLead).mock.calls.map((c) => `${c[0]}|${c[1]}`)).toEqual(['a|l1', 'a|l2', 'team|l3']);
+    for (const c of m(db.updateLead).mock.calls) expect(c[2]).toMatchObject({ contactStatus: 'do-not-contact', contactStatusReason: 'opted-out', contactStatusNote: 'asked', contactStatusUpdatedBy: 'system', unsubscribedFromGroupEmail: true });
+  });
+
+  it('leaves alone a row that is gone (it would be created again), has another address now, or is marked already', async () => {
+    m(db.getLeadByEmail).mockResolvedValue(null);
+    rows.mockResolvedValue([{ listId: 'b', leadId: 'gone' }, { listId: 'b', leadId: 'moved' }, { listId: 'b', leadId: 'dnc' }]);
+    store({ 'b|moved': { email: 'new@example.com' }, 'b|dnc': { email: 'pat@example.com', contactStatus: 'unsubscribed' } });
+    expect(await optOut()).toEqual({ flagged: 0, failed: 0 });
+    expect(db.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a row made active again after the person asked stays active; one that was active before is marked', async () => {
+    rows.mockResolvedValue([]);
+    m(db.getLeadByEmail).mockResolvedValue({ leadId: 'l1', contactStatus: 'active', contactStatusUpdatedAt: '2026-12-17T11:00:00.000Z' });
+    expect(await optOut()).toEqual({ flagged: 0, failed: 0 });
+    m(db.getLeadByEmail).mockResolvedValue({ leadId: 'l1', contactStatus: 'active', contactStatusUpdatedAt: '2026-12-16T11:00:00.000Z' });
+    expect(await optOut()).toEqual({ flagged: 1, failed: 0 });
+  });
+
+  it('a lookup that cannot be trusted (the row cap) counts as failed, and the own list is marked all the same', async () => {
+    rows.mockRejectedValue(new Error('Too many contacts share this address to find ours'));
+    expect(await optOut()).toEqual({ flagged: 1, failed: 1 });
+  });
+
+  it('a bounce never looks at the organisation\'s rows (as before)', async () => {
+    expect(await suppressBouncedAddress({ userId: 'u1' }, 'pat@example.com', 'n')).toEqual({ flagged: 1, failed: 0 });
+    expect(rows).not.toHaveBeenCalled();
   });
 });
