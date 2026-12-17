@@ -115,6 +115,12 @@ describe('the opt-out pass of the same run', () => {
     expect((console.error as jest.Mock).mock.calls.flat().join(' ')).not.toContain('a@x.com');
   });
 
+  it('a switch to off during a pass stops it before the next mailbox', async () => {
+    mockMode.mockResolvedValueOnce('mark').mockResolvedValueOnce('mark').mockResolvedValue('off');
+    await runGmailBounceMonitor();
+    expect(mockOptOutSweep.mock.calls.map((c) => c[1])).toEqual(['a@x.com']);
+  });
+
   it('begins no mailbox once the server is shutting down', async () => {
     mockMode.mockResolvedValue('mark');
     mockCronEnabled.mockReturnValueOnce(false);
