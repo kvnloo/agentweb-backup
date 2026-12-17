@@ -421,6 +421,15 @@ router.post('/email', async (req: Request, res: Response) => {
             console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
           }
         }
+        // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
+        let unsubscribe: { body: string; headers?: Record<string, string> };
+        try {
+          const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
+          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html === true });
+        } catch (e) {
+          console.error('[emmaApi] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+          return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
+        }
         // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
         {
           const { reserveDirectSend } = await import('../services/directSendCap');
@@ -430,7 +439,8 @@ router.post('/email', async (req: Request, res: Response) => {
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {
           to: req.body.to,
           subject: req.body.subject,
-          body: req.body.body,
+          body: unsubscribe.body,
+          ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
           cc: req.body.cc,
           bcc: req.body.bcc,
           replyToMessageId: req.body.reply_to_message_id,

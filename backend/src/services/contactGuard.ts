@@ -241,6 +241,20 @@ function parseAddresses(value: unknown): { addresses: string[]; strictAddresses:
 }
 
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
+/**
+ * The lead rows of ours (the caller's or the mailbox owner's, or their org's) that carry exactly this address (ENG-3401: the unsubscribe link of a
+ * direct send names one of them). Same ownership rule as blockedRecipients; lower-cased exact match; at most `cap` rows read.
+ */
+export async function ourLeadRowsFor(userIds: Array<string | undefined>, address: string, cap = 50): Promise<any[]> {
+  const email = String(address ?? '').trim().toLowerCase();
+  if (!email) return [];
+  const owners = await ownerSet(userIds);
+  const listOwners = new Map<string, string | undefined>();
+  const mine: any[] = [];
+  for (const lead of (await crmDb.findAllLeadsByEmail(email, cap)) as any[]) if (await isOurs(lead, owners, listOwners)) mine.push(lead);
+  return mine;
+}
+
 export function addressesOf(value: unknown): string[] {
   return parseAddresses(value).addresses;
 }
