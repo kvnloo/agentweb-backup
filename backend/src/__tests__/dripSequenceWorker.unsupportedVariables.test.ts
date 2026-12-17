@@ -134,6 +134,39 @@ describe('dripSequenceWorker: a step the renderer cannot fill is held, never sen
     (console.warn as jest.Mock).mockRestore();
   });
 
+  it('a step naming a sender that no longer exists is held, never sent from the legacy default address; not counted as an error', async () => {
+    (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'user-1', email: 'me@acme.com', emailDomain: 'legacy.com', defaultSenderUsername: 'hello' });
+    for (const settingValue of [JSON.stringify({ senders: [{ id: 's-1', email: 'me@acme.com' }], defaultSenderId: 's-1' }), '{not json']) {
+      mockDb.snoozeEnrollment.mockClear();
+      (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue });
+      mockDb.getSequence.mockResolvedValue(sequenceWith({ channel: 'email', subject: 'Hi', bodyHtml: '<p>Hi</p>', senderId: 'deleted' }) as any);
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const stats = await processDueEnrollments();
+      expect(mockSendAsSender).not.toHaveBeenCalled();
+      expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
+      expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+      expect(stats.errors).toBe(0);
+      expect(warn.mock.calls.flat().join(' ')).toContain('not in the sender settings');
+      warn.mockRestore();
+    }
+  });
+
+  it('an empty senderId, as the save accepts, means the default sender; a named one is used; none named and no settings still uses the legacy default', async () => {
+    (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'user-1', email: 'me@acme.com', emailDomain: 'legacy.com', defaultSenderUsername: 'hello' });
+    (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({ senders: [{ id: 's-1', email: 'me@acme.com' }, { id: 's-2', email: 'two@acme.com' }], defaultSenderId: 's-1' }) });
+    const from = async (senderId?: string) => {
+      mockSendAsSender.mockClear();
+      mockDb.getSequence.mockResolvedValue(sequenceWith({ channel: 'email', subject: 'Hi', bodyHtml: '<p>Hi</p>', ...(senderId === undefined ? {} : { senderId }) }) as any);
+      await processDueEnrollments();
+      return mockSendAsSender.mock.calls[0][1].email;
+    };
+    expect(await from('')).toBe('me@acme.com');
+    expect(await from()).toBe('me@acme.com');
+    expect(await from('s-2')).toBe('two@acme.com');
+    (settingsService.getSetting as jest.Mock).mockResolvedValue(null);
+    expect(await from()).toBe('hello@legacy.com');
+  });
+
   it('supported path unchanged: tokens are filled, the step is sent and advanced', async () => {
     mockDb.getSequence.mockResolvedValue(sequenceWith({ channel: 'email', subject: 'Hi {{firstName}}', bodyHtml: '<p>{{company}} <a href="{{unsubscribeUrl}}">unsubscribe</a></p>' }) as any);
     const stats = await processDueEnrollments();

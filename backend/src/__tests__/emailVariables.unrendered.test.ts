@@ -83,3 +83,11 @@ describe('unsupportedVariablesError', () => {
     expect(SUPPORTED_VARIABLE_SPELLINGS).toEqual(expect.arrayContaining(['{{firstName}}', '{{company}}', '{{first name}}']));
   });
 });
+
+describe('hostile length', () => {
+  it('a long run of unclosed custom-field tokens is judged in linear time, and still reported', () => {
+    const started = Date.now();
+    expect(unrenderedTokens('{{customFields.'.repeat(60_000), 'body').length).toBeGreaterThan(0);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+});

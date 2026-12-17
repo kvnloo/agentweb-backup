@@ -223,4 +223,36 @@ describe('saving a step whose senderId is not one of the caller senders', () => 
     ] });
     expect(ok.status).toBe(201);
   });
+
+  it('update: a sender deleted since does not block an unrelated edit, but a new unknown one does, and so does activating', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([{ ...goodStep, senderId: 'deleted' }]));
+    dripSequenceDb.updateSequence.mockResolvedValue(seq([goodStep]));
+    expect((await request(app).put('/seq_1').send({ name: 'R', steps: [{ ...goodStep, senderId: 'deleted' }] })).status).toBe(200);
+    const added = await request(app).put('/seq_1').send({ steps: [{ ...goodStep, senderId: 'deleted' }, { ...goodStep, senderId: 'typo' }] });
+    expect([added.status, added.body.unknownSenderIds]).toEqual([422, ['typo']]);
+    for (const body of [{ status: 'active' }, { status: 'active', steps: [{ ...goodStep, senderId: 'deleted' }] }]) {
+      const res = await request(app).put('/seq_1').send(body);
+      expect([res.status, res.body.code]).toEqual([422, 'unknown_sender']);
+    }
+    expect((await request(app).put('/seq_1').send({ status: 'paused' })).status).toBe(200);
+  });
+
+  it("another user's stored senders are neither trusted nor echoed", async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([{ ...goodStep, senderId: 'theirs' }], { userId: 'someone-else' }));
+    const res = await request(app).put('/seq_1').send({ steps: [{ ...goodStep, senderId: 'theirs' }] });
+    expect(res.status).toBe(422);
+    dripSequenceDb.updateSequence.mockResolvedValue(seq([goodStep]));
+    const act = await request(app).put('/seq_1').send({ status: 'active' });
+    expect(JSON.stringify(act.body)).not.toContain('theirs');
+  });
+
+  it('by-list enroll: {{first name}} counts as firstName, so a lead without one still asks for confirmation', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([{ ...goodStep, subject: 'Hi {{first name}}', bodyHtml: '<p>{{First Name}}</p>' }], { allowUnvalidated: true }));
+    crmDb.getAllLeadsByListId.mockResolvedValue([{ leadId: 'l1', listId: 'list-1', email: 'a@x.com', firstName: 'Ann' }, { leadId: 'l2', listId: 'list-1', email: 'b@x.com' }]);
+    const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+    expect(res.status).toBe(200);
+    expect(res.body.needsConfirmation).toBe(true);
+    expect(res.body.warnings.missing).toEqual([{ variable: 'firstName', missing: 1, present: 1 }]);
+    expect(dripSequenceDb.bulkEnroll).not.toHaveBeenCalled();
+  });
 });
