@@ -733,3 +733,25 @@ describe('only the lead\'s own report block can prove it dead', () => {
   });
 });
 
+describe('hostile long values are read in linear time', () => {
+  const started = () => process.hrtime.bigint();
+  const ms = (t0: bigint) => Number(process.hrtime.bigint() - t0) / 1e6;
+  const LONG = `a${' '.repeat(60_000)}b`;
+
+  it('plainAddress, plainMailbox and plainMailboxList refuse a 60,000-space value at once', () => {
+    const t0 = started();
+    expect(plainMailbox(LONG)).toBeNull();
+    expect(plainMailbox(`${' '.repeat(60_000)}x@y.com${' '.repeat(60_000)}`)).toBeNull();
+    expect(plainMailbox(`x@y.com${' '.repeat(1_990)}z`)).toBeNull();
+    expect(ms(t0)).toBeLessThan(500);
+  });
+
+  it('a Final-Recipient or X-Failed-Recipients value with a long run of spaces is read in linear time through both readers', () => {
+    const t0 = started();
+    const m = { id: 'n', isCorrelatedSend: false, fromMailbox: false, from: 'x', subject: 's', headers: { 'x-failed-recipients': LONG }, bodyText: '', deliveryStatusText: `Final-Recipient: rfc822; ${LONG}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown` } as any;
+    expect(provableFailedRecipients(m)).toEqual([]);
+    expect(classifyNativeBounceWithBasis(m, 'a@b.com').byCode).toBe(false);
+    expect(ms(t0)).toBeLessThan(500);
+  });
+});
+

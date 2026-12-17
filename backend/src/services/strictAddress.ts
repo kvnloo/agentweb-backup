@@ -23,10 +23,21 @@ export const plainMailbox = (value: string | undefined): string | null => {
 
 /** The address of a value that is just an address (optionally in angle brackets), lower-cased; null otherwise. */
 export const plainAddress = (value: string | undefined): string | null => {
-  const text = String(value ?? '').replace(/^[ \t]+|[ \t]+$/g, '');
+  const raw = String(value ?? '');
+  if (raw.length > 600) return null; // before any pattern runs: the value is written by whoever sent the notice
+  const text = trimBlanks(raw);
   if (text.length > 500) return null;
   return asciiLower(BARE_ADDRESS.exec(text.replace(/^<|>$/g, ''))?.[1]);
 };
+
+/** Space and tab only, removed from both ends in one linear pass (a pattern like `[ \t]+$` is quadratic on a long run of spaces that is not at the end). */
+function trimBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++;
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return text.slice(start, end);
+}
 
 /** The plainly written mailboxes of a recipient header (To, Cc, Bcc); an entry that is not plainly written (a quoted local part, a comment ...) is left out. */
 export const plainMailboxList = (header: string | undefined): string[] => {
