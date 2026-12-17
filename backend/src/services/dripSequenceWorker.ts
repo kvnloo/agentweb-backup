@@ -334,10 +334,11 @@ async function processEnrollment(
   // would stop the flow for good: they are not held, but never get an address validation found undeliverable. The record of HOW it was enrolled is on the enrollment: the
   // sequence's trigger type cannot say (every sequence defaults to 'manual' and is auto-enrolled through its list), and it can be edited.
   // An enrollment whose date cannot be read is held, not waved through.
-  // The exemption belongs to the ADDRESS the person gave: if the lead's address is no longer the one the enrollment was made under (a LinkedIn-only lead that enrichment later gave a guessed address,
-  // a form lead whose email was edited), nobody gave that address and it is held like any other.
-  const stillTheAddressTheyGave = String(lead?.email ?? '').trim().toLowerCase() === String(enrollment.leadEmail ?? '').trim().toLowerCase();
-  const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && stillTheAddressTheyGave) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
+  // The exemption belongs to an address a PERSON gave: the enrollment was made under an email address (a form lead). A LinkedIn-only webhook lead is enrolled under its LinkedIn identity, not an
+  // address; if enrichment later gives it a guessed address, nobody gave that address, so it is held like any other. A form lead whose email the customer later corrects keeps the exemption
+  // (it began as a person's own address, and a correction by the customer is not a guess).
+  const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
+  const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
   const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated);
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)

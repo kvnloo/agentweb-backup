@@ -174,15 +174,28 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     expect(db.snoozeEnrollment).not.toHaveBeenCalled();
   });
 
-  it('the exemption belongs to the address the person GAVE: a LinkedIn-only webhook lead that enrichment later gave a guessed address, or a form lead whose email was edited, is held', async () => {
+  it('the exemption belongs to an address a person GAVE: a LinkedIn-only webhook lead (enrolled under its LinkedIn identity) that enrichment later gave a guessed address is held', async () => {
     db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, leadEmail: 'https://www.linkedin.com/in/pat/' }) as any]);
-    let stats = await run(lead());
+    const stats = await run(lead());
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(stats.sent).toBe(0);
     expect(db.snoozeEnrollment).toHaveBeenCalled();
-    db.snoozeEnrollment.mockClear();
+  });
+
+  it('a form lead whose email the customer corrects keeps the exemption (it began as the person\'s own address), but is still never emailed when validation found the new address undeliverable', async () => {
     db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, leadEmail: 'old@acme.io' }) as any]);
-    stats = await run(lead());
+    const stats = await run(lead());
+    expect(stats.sent).toBe(1);
+    expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+    mockSendAsSender.mockClear();
+    const dead = await run(lead('undeliverable'));
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(dead.skipped).toBe(1);
+  });
+
+  it.each(['', '  ', 'pat', 'https://www.linkedin.com/in/pat/', 'a@b@c', 'x@y/z'])('an enrollment under %j was not made under an email address: held', async (leadEmail) => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, leadEmail }) as any]);
+    await run(lead());
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(db.snoozeEnrollment).toHaveBeenCalled();
   });
