@@ -192,3 +192,163 @@ describe('siteLinkCrawlerService', () => {
     expect(await crawlWebsiteLinks('https://site.test/', { maxLinks: 1, requestDelayMs: 0 }, capped.deps)).toMatchObject({ truncated: true, pagesScanned: 2 });
   });
 });
+
+// ENG-139: the scan fetched one page at a time, so a site of a few hundred pages never finished inside the deadline and every
+// scheduled scan came back incomplete (and was emailed). These pin the behaviour that makes a full crawl fit: bounded concurrency,
+// the same answer as the one-at-a-time crawl, politeness limits, and a deterministic report.
+describe('siteLinkCrawlerService bounded concurrency (ENG-139)', () => {
+  const html = { 'content-type': 'text/html' };
+  const ticks = async (count: number) => { for (let i = 0; i < count; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+
+  type Route = { status: number; data?: string; ticks?: number };
+
+  function liveSite(routes: Record<string, Route>) {
+    const log = {
+      pageStarts: [] as Array<{ url: string; others: number }>,
+      activePages: 0, maxPages: 0, active: 0, maxActive: 0,
+      activeByHost: new Map<string, number>(), maxByHost: new Map<string, number>(),
+    };
+    const deps: SiteLinkCrawlerDeps = {
+      resolvePinned: async (url) => ({ hostname: new URL(url).hostname, address: '93.184.216.34', family: 4 }),
+      sleep: async () => undefined,
+      request: async (url, _pinned, method) => {
+        const host = new URL(url).hostname;
+        const isPage = method === 'GET' && host === 'site.test' && !url.endsWith('/robots.txt');
+        if (isPage) {
+          log.pageStarts.push({ url, others: log.activePages });
+          log.activePages++;
+          log.maxPages = Math.max(log.maxPages, log.activePages);
+        }
+        log.active++;
+        log.maxActive = Math.max(log.maxActive, log.active);
+        const hostActive = (log.activeByHost.get(host) ?? 0) + 1;
+        log.activeByHost.set(host, hostActive);
+        log.maxByHost.set(host, Math.max(log.maxByHost.get(host) ?? 0, hostActive));
+        try {
+          const route = routes[`${method} ${url}`] ?? routes[`* ${url}`] ?? (url.endsWith('/robots.txt') ? { status: 404 } : undefined);
+          if (!route) throw new Error(`No fixture for ${method} ${url}`);
+          await ticks(route.ticks ?? 1);
+          return { status: route.status, headers: html, data: route.data ?? '' };
+        } finally {
+          log.active--;
+          log.activeByHost.set(host, (log.activeByHost.get(host) ?? 1) - 1);
+          if (isPage) log.activePages--;
+        }
+      },
+    };
+    return { deps, log };
+  }
+
+  /** home -> every page; each page links home and out to a few hosts. */
+  function bigSite(pages: number, overrides: Record<string, Route> = {}) {
+    const routes: Record<string, Route> = {};
+    routes['GET https://site.test/'] = {
+      status: 200,
+      data: Array.from({ length: pages }, (_v, i) => `<a href="/p${i}">p${i}</a>`).join(''),
+    };
+    for (let i = 0; i < pages; i++) {
+      routes[`GET https://site.test/p${i}`] = {
+        status: 200,
+        ticks: 2,
+        data: `<a href="/">home</a><a href="https://o${i % 4}.test/l${i}">out</a><a href="https://o${(i + 1) % 4}.test/m${i}">out2</a>`,
+      };
+      routes[`HEAD https://o${i % 4}.test/l${i}`] = { status: 200 };
+      routes[`HEAD https://o${(i + 1) % 4}.test/m${i}`] = { status: 200 };
+    }
+    return { ...routes, ...overrides };
+  }
+
+  const dead = {
+    'GET https://site.test/p7': { status: 404 },
+    'HEAD https://o1.test/l5': { status: 404 },
+    'GET https://o1.test/l5': { status: 404 },
+    'HEAD https://o3.test/m10': { status: 410 },
+    'GET https://o3.test/m10': { status: 410 },
+  } as Record<string, Route>;
+
+  it('fetches a few pages at once and reaches the same answer as the one-at-a-time crawl', async () => {
+    const sequential = liveSite(bigSite(40, dead));
+    const parallel = liveSite(bigSite(40, dead));
+    const base = { requestDelayMs: 0, maxPages: 100, maxLinks: 500 };
+    const one = await crawlWebsiteLinks('https://site.test/', base, sequential.deps);
+    const many = await crawlWebsiteLinks('https://site.test/', { ...base, concurrency: 3 }, parallel.deps);
+
+    expect(sequential.log.maxPages).toBe(1);
+    expect(parallel.log.maxPages).toBeGreaterThan(1);
+    expect(parallel.log.maxPages).toBeLessThanOrEqual(3);
+    expect(many).toEqual(one);
+    expect(many).toMatchObject({ success: true, pagesScanned: 41, truncated: false, brokenLinkCount: 3 });
+    expect(many.brokenLinks.map((link) => link.url)).toEqual(['https://o1.test/l5', 'https://o3.test/m10', 'https://site.test/p7']);
+  });
+
+  it('never starts more pages than max_pages even with several in flight', async () => {
+    const site = liveSite(bigSite(20));
+    const result = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, maxPages: 5, concurrency: 3 }, site.deps);
+    expect(result).toMatchObject({ pagesScanned: 5, truncated: true });
+    expect(site.log.pageStarts.length).toBeLessThanOrEqual(5);
+  });
+
+  it('checks outbound links in parallel across hosts but never more than two at once on one host', async () => {
+    const routes: Record<string, Route> = {
+      'GET https://site.test/': {
+        status: 200,
+        data: [
+          ...Array.from({ length: 12 }, (_v, i) => `<a href="https://slow.test/a${i}">a</a>`),
+          ...Array.from({ length: 6 }, (_v, i) => `<a href="https://other${i}.test/z">z</a>`),
+        ].join(''),
+      },
+    };
+    for (let i = 0; i < 12; i++) routes[`HEAD https://slow.test/a${i}`] = { status: 200, ticks: 3 };
+    for (let i = 0; i < 6; i++) routes[`HEAD https://other${i}.test/z`] = { status: 200, ticks: 3 };
+    const parallel = liveSite(routes);
+    const result = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, parallel.deps);
+    expect(result).toMatchObject({ success: true, linksChecked: 18, brokenLinkCount: 0, truncated: false });
+    expect(parallel.log.maxByHost.get('slow.test')).toBe(2);
+    expect(parallel.log.maxActive).toBeGreaterThan(2);
+    expect(parallel.log.maxActive).toBeLessThanOrEqual(8);
+
+    const sequential = liveSite(routes);
+    await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0 }, sequential.deps);
+    expect(sequential.log.maxActive).toBe(1);
+  });
+
+  it('drops to one page at a time as soon as the site answers 429', async () => {
+    const pages = 12;
+    const routes = bigSite(pages, { 'GET https://site.test/p0': { status: 429, ticks: 1 }, 'GET https://site.test/p1': { status: 200, ticks: 8 }, 'GET https://site.test/p2': { status: 200, ticks: 8 } });
+    const site = liveSite(routes);
+    const result = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, site.deps);
+    expect(result.pagesScanned).toBe(pages + 1);
+    const later = site.log.pageStarts.filter((start) => !/\/p[012]$/.test(start.url) && start.url !== 'https://site.test/');
+    expect(later).toHaveLength(pages - 3);
+    for (const start of later) expect(start.others).toBe(0);
+  });
+
+  it('lists broken links in the same order whatever order the pages answer in', async () => {
+    const routes: Record<string, Route> = {
+      'GET https://site.test/': { status: 200, data: '<a href="/c">c</a><a href="/b">b</a><a href="/a">a</a>' },
+      'GET https://site.test/a': { status: 404, ticks: 9 },
+      'GET https://site.test/b': { status: 404, ticks: 5 },
+      'GET https://site.test/c': { status: 404, ticks: 1 },
+    };
+    for (const concurrency of [undefined, 3]) {
+      const result = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency }, liveSite(routes).deps);
+      expect(result.brokenLinks.map((link) => link.url)).toEqual(['https://site.test/a', 'https://site.test/b', 'https://site.test/c']);
+    }
+  });
+
+  it('still stops loudly at the deadline and still refuses private seeds with several in flight', async () => {
+    let clock = 0;
+    const fixture = liveSite({
+      'GET https://site.test/': { status: 200, data: '<a href="/x">x</a><a href="/y">y</a><a href="/z">z</a>' },
+    });
+    const request = fixture.deps.request!;
+    fixture.deps.now = () => clock;
+    fixture.deps.request = async (...args) => { const reply = await request(...args); clock += 6; return reply; };
+    const result = await crawlWebsiteLinks('https://site.test/', { deadlineMs: 10, requestDelayMs: 0, concurrency: 3 }, fixture.deps);
+    expect(result).toMatchObject({ success: false, truncated: true, deadlineExceeded: true, pagesScanned: 1 });
+
+    const privateSeed = liveSite({});
+    privateSeed.deps.resolvePinned = async () => { throw new SsrfBlockedError(); };
+    await expect(crawlWebsiteLinks('http://127.0.0.1/', { concurrency: 3 }, privateSeed.deps)).rejects.toThrow(/private|internal/i);
+  });
+});
