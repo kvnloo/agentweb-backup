@@ -31,6 +31,39 @@ describe('unsubscribeForDirectSend (ENG-3401)', () => {
     expect(r.headers?.['List-Unsubscribe']).toBeTruthy();
   });
 
+  it("o'neil@ and neil@ are two people: no link at all (one link must name one person)", async () => {
+    const d = deps([lead()]);
+    expect(await unsubscribeForDirectSend({ userIds: ['u1'], to: "o'neil@acme.example, neil@acme.example", body: 'Hi' }, d)).toEqual({ body: 'Hi' });
+    expect(d.leadRows).not.toHaveBeenCalled();
+  });
+
+  it("the agent's own links are never rewritten, even when their text mentions unsubscribe; the footer is added", async () => {
+    const body = '<p>Read <a href="https://blog.example/why">why patients unsubscribe</a></p>';
+    const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body, isHtml: true }, deps([lead()]));
+    expect(r.body).toContain('href="https://blog.example/why"');
+    expect(r.body).toMatch(/Unsubscribe<\/a> from future emails/);
+  });
+
+  it('a placeholder is replaced (HTML or text) and no second link is added', async () => {
+    const t = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Hi\nOpt out: {{unsubscribeUrl}}' }, deps([lead()]));
+    expect(t.body).not.toContain('{{unsubscribeUrl}}');
+    expect(t.body.match(/crm-unsubscribe\?/g)?.length).toBe(1);
+    const h = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: '<a href="{{unsubscribe_url}}">Stop</a>', isHtml: true }, deps([lead()]));
+    expect(h.body).not.toContain('{{unsubscribe_url}}');
+    expect(h.body).not.toContain('from future emails');
+  });
+
+  it('is_html is read like the providers read it (any truthy value is HTML)', async () => {
+    const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: '<p>Hi</p>', isHtml: 'true' }, deps([lead()]));
+    expect(r.body).toContain('from future emails</div>');
+  });
+
+  it('an empty environment URL falls back to the real site (no relative link)', async () => {
+    const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Hi' }, { leadRows: jest.fn().mockResolvedValue([lead()]), customerFrontendUrl: '', backendUrl: '' });
+    expect(r.body).toMatch(/Unsubscribe: https:\/\//);
+    expect(r.headers?.['List-Unsubscribe']).toMatch(/^<https:\/\//);
+  });
+
   it.each([
     ['a cc', { to: 'pat@clinic.example', cc: 'boss@clinic.example' }],
     ['a bcc', { to: 'pat@clinic.example', bcc: 'me@ours.example' }],
