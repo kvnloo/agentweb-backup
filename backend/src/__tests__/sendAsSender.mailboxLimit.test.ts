@@ -20,6 +20,7 @@ jest.mock('../services/emailProviderService', () => ({
   getEmailProvider: () => ({ sendEmail: (...a: any[]) => mockProviderSend(...a) }),
   bootstrapEmailProviders: jest.fn(async () => undefined),
 }));
+jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn(async () => ({ emailDomains: [{ domain: 'acme.example' }] })) }, orgDb: {} })); // ENG-3401: the Resend sender's own domain
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn(async () => ({ id: 're-1' })) } }));
 jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: jest.fn() }));
 

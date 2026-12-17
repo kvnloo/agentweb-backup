@@ -30,6 +30,8 @@ jest.mock('../services/emailDomainClaimService', () => ({
   ...jest.requireActual('../services/emailDomainClaimService'),
   claimEmailDomain: jest.fn().mockResolvedValue(undefined),
   releaseEmailDomainClaim: jest.fn().mockResolvedValue(undefined),
+  recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
+  mayTakeUpEmailDomain: jest.fn().mockResolvedValue(true), // ENG-3401: last registered to this account (the rule itself: eng3401.emailDomainTakeUp.test.ts)
 }));
 
 // Mock dependencies
