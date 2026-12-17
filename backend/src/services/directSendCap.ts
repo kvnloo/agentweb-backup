@@ -9,7 +9,7 @@
  * Who can reach it: Emma (in-app, including unattended runs) and an API or agent caller of /api/emma/email, always for the account owner's own
  * mailboxes. What it writes: slots of the owner's per-sender daily counter. Strict by default: sender settings that cannot be read, that have the
  * wrong shape, or a limit that is not a whole number refuse the send (the limit cannot be checked). A mailbox that is not a configured mailbox
- * sender (Gmail or Outlook entry) has no limit to apply and is unchanged.
+ * sender (Gmail or Outlook entry) has no limit to apply: a direct send from it is unchanged. sendAsSender uses the same rule, and refuses such a mailbox.
  */
 import { addressesOf } from './contactGuard';
 import { isMailboxSender, normalizeSenderConfig, senderSettingName } from './crmSenderService';
