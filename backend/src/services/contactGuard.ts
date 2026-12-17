@@ -311,6 +311,29 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   return out;
 }
 
+/**
+ * The same two questions for MANY leads' own addresses in one go (a group email): is the address do-not-contact anywhere in our CRM, and what does validation
+ * say about it. One lookup per address, a few at a time. `unsure`: too many contacts share the address to see all of ours, so it must not be sent to.
+ * A lookup that fails throws. Addresses are taken as the plain address a lead holds, not parsed as a recipient header.
+ */
+export async function leadAddressVerdicts(userIds: Array<string | undefined>, leadAddresses: string[]): Promise<Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>> {
+  const addresses = [...new Set(leadAddresses.map((a) => a.trim().toLowerCase()))];
+  const out = new Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>();
+  if (addresses.length === 0) return out;
+  const owners = await ownerSet(userIds);
+  const listOwners = new Map<string, string | undefined>();
+  const CONCURRENT_LOOKUPS = 16;
+  for (let i = 0; i < addresses.length; i += CONCURRENT_LOOKUPS) {
+    await Promise.all(addresses.slice(i, i + CONCURRENT_LOOKUPS).map(async (address) => {
+      const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
+      const mine: any[] = [];
+      for (const l of leads) if (await isOurs(l, owners, listOwners)) mine.push(l);
+      out.set(address, { blocked: mine.some((l) => isDoNotContact(l)), unsure: leads.length >= EMAIL_ROW_CAP, trust: addressTrust(mine.map(emailTrustReading)) });
+    }));
+  }
+  return out;
+}
+
 export const blockedMessage = (blocked: string[]): string =>
   `Not sent: ${blocked.join(", ")} ${blocked.length === 1 ? "is" : "are"} marked do-not-contact (unsubscribed, bounced or opted out) in the CRM. Do not try to reach ${blocked.length === 1 ? "this person" : "these people"} another way: tell the user, and let them decide.`;
 

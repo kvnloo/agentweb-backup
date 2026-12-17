@@ -20,6 +20,7 @@ import {
 import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
 import { resolveSenderForRouteSend, loadSenderConfig } from '../services/crmSenderService';
+import { testRecipientRefusals } from '../services/crmSendGuard';
 import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
 import { CrmSender } from '../services/crmSenderTypes';
 import { sendAsSender } from '../services/sendAsSender';
@@ -832,7 +833,19 @@ router.post(
     const failedEmails: string[] = [];
     const failureReasons: Array<{ email: string; reason: string }> = [];
 
+    // ENG-3401: a test goes to the user's own addresses freely; any other address is checked like a real send.
+    const refusals = await testRecipientRefusals([userId], authReq.user?.email, validEmails);
+    const firstRefusal = refusals.size === validEmails.length ? refusals.get(validEmails[0]) : undefined;
+    if (firstRefusal) return res.status(firstRefusal.status).json({ code: firstRefusal.code, message: firstRefusal.message });
+
     for (const email of validEmails) {
+      const refusal = refusals.get(email);
+      if (refusal) {
+        failedCount++;
+        failedEmails.push(email);
+        failureReasons.push({ email, reason: refusal.message });
+        continue;
+      }
       try {
         await sendAsSender(userId, sender, {
           to: email.trim(),

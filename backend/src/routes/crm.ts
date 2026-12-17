@@ -1,5 +1,6 @@
 import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
-import { recipientTrust } from '../services/contactGuard';
+import { leadAddressVerdicts } from '../services/contactGuard';
+import { doNotContactRefusal, isReplyToReceivedEmail, testRecipientRefusals, undeliverableRefusal } from '../services/crmSendGuard';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -6783,20 +6784,10 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
       });
     }
 
-    // ENG-3401: an address email validation found undeliverable is not sent to from here either (this is a person pressing Send on one lead, so an
-    // address nobody has validated yet is left to them: the lead panel shows its validation badge; asking them first needs a portal confirmation).
-    try {
-      const trustsOfAddress = await recipientTrust([userId, list.userId], lead.email);
-      const byAddress = trustsOfAddress.find((t) => t.address === String(lead.email).trim().toLowerCase());
-      // No result for exactly this address (the field holds `Pat <a@b>` or two addresses): any address read out of it that was found undeliverable refuses the send.
-      if ((byAddress ? byAddress.trust : (trustsOfAddress.some((t) => t.trust === 'undeliverable') ? 'undeliverable' : emailTrust(lead))) === 'undeliverable') {
-        return res.status(409).json({ code: 'undeliverable', message: 'Not sent: email validation found this address cannot receive mail (it does not exist or is refused). Correct the address, or validate it again if it was fixed.' });
-      }
-    } catch (e) {
-      console.error('[crm send-email] email validation check failed, not sending:', e instanceof Error ? e.message : e);
-      if (e instanceof Error && /could not be read/.test(e.message)) return res.status(422).json({ code: 'unreadable_recipient', message: 'Not sent: the lead\'s email address contains a character or comment that cannot be read safely (a hidden character, quotes or a comment). Edit the lead\'s email to a plain address and send again.' });
-      return res.status(503).json({ code: 'email_validation_unverified', message: 'Could not check whether this address has been verified, so nothing was sent. Try again.' });
-    }
+    // ENG-3401: nor to an address that is do-not-contact on another lead of ours, or that email validation found undeliverable. (This is a person pressing
+    // Send on one lead, so an address nobody has validated yet is left to them: see crmSendGuard.)
+    const recipientRefusal = (await doNotContactRefusal([userId, list.userId], lead.email)) ?? (await undeliverableRefusal([userId, list.userId], lead.email, lead));
+    if (recipientRefusal) return res.status(recipientRefusal.status).json({ code: recipientRefusal.code, message: recipientRefusal.message });
 
     // ENG-266 Part 3: route through the sender's real provider. If senderId/senderEmail
     // don't resolve to a configured sender (an older client, or an ad-hoc address), the
@@ -6878,6 +6869,14 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
     if (isDoNotContact(lead)) {
       return res.status(409).json({ code: 'do_not_contact', message: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(lead) ?? 'do-not-contact'}). Change their status first if that is wrong.` });
     }
+
+    // ENG-3401: the same address checks as send-email. A validation result saying "undeliverable" does not stop an answer to an email this address really sent us.
+    let recipientRefusal = await doNotContactRefusal([userId, list.userId], lead.email);
+    if (!recipientRefusal) {
+      recipientRefusal = await undeliverableRefusal([userId, list.userId], lead.email, lead);
+      if (recipientRefusal?.code === 'undeliverable' && (await isReplyToReceivedEmail([userId, list.userId], lead.email, messageId))) recipientRefusal = null;
+    }
+    if (recipientRefusal) return res.status(recipientRefusal.status).json({ code: recipientRefusal.code, message: recipientRefusal.message });
 
     // ENG-266 Part 3: route through the sender's real provider, same fallback (and ENG-3401 check) as send-email.
     // messageId here is best-effort (see sendAsSender's replyToMessageId docs) — it only
@@ -7594,7 +7593,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     }
 
     // Separate eligible leads from skipped ones (do-not-contact includes unsubscribed + DNC)
-    const skippedDoNotContact = leads.filter((l: any) => isDoNotContact(l)).length;
+    let skippedDoNotContact = leads.filter((l: any) => isDoNotContact(l)).length;
     // Counted and reported, not silently dropped. The `l.email &&` below has always
     // excluded address-less leads, but no bucket accounted for them — so total, sent,
     // failed and the three skipped* counts did not sum to the list size, and the gap was
@@ -7621,6 +7620,19 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     eligibleLeads = eligibleLeads.filter((l: any) => isEligibleGroupEmailRecipient(l.email));
     const skippedInvalid = beforeInvalidCount - eligibleLeads.length;
 
+    // ENG-3401: an opt-out or a validation result on ANOTHER lead with the same address (another list, a teammate's) counts too, as it does for Emma's sends.
+    let verdicts: Awaited<ReturnType<typeof leadAddressVerdicts>>;
+    try {
+      verdicts = await leadAddressVerdicts([userId, list.userId], eligibleLeads.map((l: any) => String(l.email)));
+    } catch (e) {
+      console.error('[group-email] do-not-contact check failed, not sending:', e instanceof Error ? e.message : e);
+      return res.status(503).json({ code: 'do_not_contact_unverified', message: 'Could not check whether these contacts are marked do-not-contact, so nothing was sent. Try again.' });
+    }
+    const verdictOf = (l: any) => verdicts.get(String(l.email).trim().toLowerCase());
+    const beforeVerdicts = eligibleLeads.length;
+    eligibleLeads = eligibleLeads.filter((l: any) => !verdictOf(l)?.blocked && !verdictOf(l)?.unsure); // unsure: an opt-out of ours could be hidden, so it is left out
+    skippedDoNotContact += beforeVerdicts - eligibleLeads.length;
+
     // Filter undeliverable emails. Two override modes:
     //   - includeUndeliverableEmails: string[]  → per-address whitelist (Proposal B)
     //   - includeUndeliverable: true            → blanket override (legacy/Emma)
@@ -7634,7 +7646,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       );
       const beforeCount = eligibleLeads.length;
       eligibleLeads = eligibleLeads.filter((l: any) => {
-        if (emailTrust(l) !== 'undeliverable') return true;
+        if (emailTrust(l) !== 'undeliverable' && verdictOf(l)?.trust !== 'undeliverable') return true;
         return whitelist.has(String(l.email ?? '').trim().toLowerCase());
       });
       skippedUndeliverable = beforeCount - eligibleLeads.length;
@@ -7987,7 +7999,19 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
     const failureReasons: Array<{ email: string; reason: string }> = [];
     let stoppedEarlyReason: string | null = null;
 
+    // ENG-3401: a test goes to the user's own addresses freely; any other address is checked like a real send.
+    const refusals = await testRecipientRefusals([userId, list.userId], authReq.user?.email, validEmails);
+    const firstRefusal = refusals.size === validEmails.length ? refusals.get(validEmails[0]) : undefined;
+    if (firstRefusal) return res.status(firstRefusal.status).json({ code: firstRefusal.code, message: firstRefusal.message });
+
     for (const email of validEmails) {
+      const refusal = refusals.get(email);
+      if (refusal) {
+        failedCount++;
+        failedEmails.push(email);
+        failureReasons.push({ email, reason: refusal.message });
+        continue;
+      }
       try {
         await sendAsSender(userId, sender, {
           to: email.trim(),
