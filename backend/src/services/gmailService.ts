@@ -118,6 +118,9 @@ export function htmlReplyToText(original: string): string {
   return htmlToPlainText(kept.slice(0, MAX_REPLY_HTML_CHARS));
 }
 
+/** What an inbound mail is judged by before its body is fetched: who wrote it, what it answers, and whether it is list mail or an automatic reply. */
+const INBOUND_HEADERS = ['From', 'In-Reply-To', 'References', 'Authentication-Results', 'List-Id', 'List-Unsubscribe', 'List-Post', 'Auto-Submitted', 'Precedence', 'X-Autoreply', 'X-Autorespond', 'X-Auto-Response-Suppress', 'Content-Type', 'Subject'];
+
 export class GmailService implements IEmailService {
 
   // ── Token management ─────────────────────────────────────────────────────
@@ -673,7 +676,7 @@ export class GmailService implements IEmailService {
         if (out.length >= max) break;
         if (!ref.id || query.skip?.(ref.id)) continue;
         const { data: m } = await this.withQuotaRetry(() =>
-          gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['From', 'In-Reply-To', 'References', 'Authentication-Results'] })
+          gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: INBOUND_HEADERS })
         );
         out.push(this.toThreadMessage(m));
       }

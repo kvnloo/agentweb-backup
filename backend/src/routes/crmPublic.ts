@@ -282,6 +282,8 @@ router.post('/lists/:listId/leads/:leadId/group-email-unsubscribe', async (req: 
       contactStatusUpdatedAt: now,
       contactStatusUpdatedBy: 'lead-self',
     };
+    // A signed link marks the row it was sent for, also when the row's address was changed since: that is usually the same person with a newer address, and a request to
+    // stop must not be dropped. If it was a typo and a stranger clicked, the owner sees an opted-out lead and can set it back.
     await crmDb.updateLead(listId, leadId, optOut);
 
     // ENG-3401: a person opts out once, for every list of this customer, not only for the row the link names. Sequences and group emails check

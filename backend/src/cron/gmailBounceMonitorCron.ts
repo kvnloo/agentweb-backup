@@ -13,6 +13,7 @@ import { sweepGmailBounces } from '../services/gmailBounceSweep';
 import { sweepGmailOptOuts, type GmailOptOutSweepResult } from '../services/gmailOptOutSweep';
 import { getReplyOptOutMode, type ReplyOptOutMode } from '../services/replyOptOutMode';
 import { isEvaluationUser } from '../services/evaluationPolicy';
+import { isCronEnabled } from '../utils/instanceState';
 
 const TAG = '[gmailBounceMonitorCron]';
 /** Notices of the last four hours; the run interval is 15 minutes, so every notice is looked at many times and the marking must be (and is) idempotent. */
@@ -48,6 +49,7 @@ async function runOptOutPass(mailboxes: Mailbox[], after: Date): Promise<void> {
     mode = await withTimeout(getReplyOptOutMode(), 30 * 1000);
     if (mode === 'off') return;
     for (const { userId, accountId } of mailboxes) {
+      if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
       const flight = `${userId}|${accountId}`;
       if (optOutInFlight.has(flight)) continue;
       try {
