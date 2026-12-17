@@ -28,7 +28,7 @@ describe('gmailService.findDeliveryFailures', () => {
     const out = await gmailService.findDeliveryFailures('u1', 'me@gmail.com', { after: new Date('2026-12-17T00:00:00Z'), max: 500 });
     const q = mockList.mock.calls[0][0];
     expect(q.q).toBe(`(from:mailer-daemon OR from:postmaster) after:${Math.floor(Date.parse('2026-12-17T00:00:00Z') / 1000)} -in:sent -in:drafts`);
-    expect(q.maxResults).toBe(100); // capped
+    expect(q.maxResults).toBe(50); // a page; the total read per run is capped at 100
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ id: 'n1', from: 'mailer-daemon@googlemail.com' });
   });
@@ -53,3 +53,36 @@ describe('gmailService.getSentRecipients', () => {
     expect(mockList).not.toHaveBeenCalled();
   });
 });
+
+describe('gmailService.getSentRecipients and findDeliveryFailures details', () => {
+  it('keeps an apostrophe in a local part (o\'brien@x.com is one address, not "brien@x.com")', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: "Pat O'Brien <o'brien@x.com>, 'lee@y.com'" }, { name: 'Subject', value: 'Hi' }] } } });
+    const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
+    expect(r?.recipients).toEqual(["o'brien@x.com", 'lee@y.com']);
+  });
+
+  it('reads further pages past handled ids, up to max, and passes the page token', async () => {
+    mockList
+      .mockResolvedValueOnce({ data: { messages: [{ id: 'seen1' }, { id: 'seen2' }], nextPageToken: 'p2' } })
+      .mockResolvedValueOnce({ data: { messages: [{ id: 'new1' }, { id: 'new2' }, { id: 'new3' }] } });
+    mockGet.mockImplementation(async ({ id }: { id: string }) => ({ data: { id, labelIds: ['INBOX'], payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'mailer-daemon@googlemail.com' }], body: { data: b64('x') } } } }));
+    const out = await gmailService.findDeliveryFailures('u1', 'me@gmail.com', { after: new Date('2026-12-17T00:00:00Z'), max: 2, skip: (id) => id.startsWith('seen') });
+    expect(out.map((m) => m.id)).toEqual(['new1', 'new2']);
+    expect(mockList.mock.calls[1][0].pageToken).toBe('p2');
+    expect(mockGet).toHaveBeenCalledTimes(2); // handled ids and ids past max are never fetched
+  });
+
+  it('carries the labels and only the FIRST Authentication-Results header', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 'n1' }] } });
+    mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX', 'SPAM'], payload: { mimeType: 'text/plain', headers: [
+      { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass header.i=@googlemail.com' },
+      { name: 'From', value: 'mailer-daemon@googlemail.com' },
+      { name: 'Authentication-Results', value: 'attacker.example; dkim=pass header.i=@googlemail.com' },
+    ], body: { data: b64('x') } } } });
+    const [m] = await gmailService.findDeliveryFailures('u1', 'me@gmail.com', { after: new Date() });
+    expect(m.labelIds).toEqual(['INBOX', 'SPAM']);
+    expect(m.authenticationResults).toBe('mx.google.com; dkim=pass header.i=@googlemail.com');
+  });
+});
+
