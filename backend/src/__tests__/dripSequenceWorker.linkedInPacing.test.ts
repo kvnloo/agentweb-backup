@@ -119,14 +119,16 @@ describe('ENG-2529 AC1: drip LinkedIn sends call the shared gate before sending'
     expect(mockDb.advanceEnrollment.mock.calls.length + mockDb.completeEnrollment.mock.calls.length).toBe(1);
   });
 
-  it('a shared-pool account the owner does not hold is still held to the hourly pacer', async () => {
+  it('an account the owner neither holds nor shares is refused at the gate: nothing is sent, the step waits', async () => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue(null);
-    mockReserveWriteSlot.mockResolvedValue({ allowed: false, reason: 'hourly ceiling' });
 
     await processDueEnrollments();
 
-    expect(mockReserveWriteSlot).toHaveBeenCalledWith('acct-1');
+    expect(mockLi.resolveAccountId).toHaveBeenCalledWith('user-1', { ownOnly: true });
     expect(mockLi.sendMessage).not.toHaveBeenCalled();
+    expect(mockReserveWriteSlot).not.toHaveBeenCalled();
+    expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
   });
 });

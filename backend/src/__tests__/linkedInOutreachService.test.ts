@@ -2086,6 +2086,21 @@ describe('LinkedInOutreachService', () => {
 
         expect(await linkedInOutreachService.resolveAccountId('user-1', { verifiedOnly: true })).toBe('own-live');
       });
+
+      it.each([
+        ['every own account is dead', [{ platform: 'unipile', account_id: 'own-dead' }], null],
+        ['the owner has none', [], null],
+        ['an own account cannot be checked right now', [{ platform: 'unipile', account_id: 'own-dead' }, { platform: 'unipile', account_id: 'own-unverifiable' }], 'own-unverifiable'],
+        ['one own account is dead and one is live', [{ platform: 'unipile', account_id: 'own-dead' }, { platform: 'unipile', account_id: 'own-live' }], 'own-live'],
+      ])('ownOnly never uses a live shared account: %s (ENG-3261)', async (_case, rows, expected) => {
+        mockGetAccountsByUserId.mockResolvedValue(rows);
+        pool();
+        (probeSpy = jest.spyOn(linkedInOutreachService, 'probeAccountSession')).mockImplementation(
+          async (id: string) => (id.endsWith('live') ? 'connected' : id.endsWith('dead') ? 'disconnected' : 'unknown'));
+
+        expect(await linkedInOutreachService.resolveAccountId('user-1', { ownOnly: true })).toBe(expected);
+        expect(mockGetSetting).not.toHaveBeenCalled();
+      });
     });
 
     it('returns site-wide account_id when user has no account but site-wide accounts are configured', async () => {
