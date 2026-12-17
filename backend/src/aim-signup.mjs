@@ -45,6 +45,20 @@ let warnedMissing = false;
 let warnedClock = false;
 const inflight = new Set();
 
+/** Starts a send of what is queued and already on disk (two passes: the second takes what arrived during the first), tracked so that shutdown waits for it. Never throws. */
+function sendQueuedNow(sender) {
+  const run = (async () => {
+    for (let pass = 0; pass < 2; pass++) {
+      if (Date.now() < quietUntil) return;
+      const last = await sender.send();
+      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return; }
+    }
+  })().catch((e) => failOpen(e));
+  inflight.add(run);
+  run.finally(() => inflight.delete(run));
+  return run;
+}
+
 let warnedPayment = false;
 /**
  * Records one payment or refund with the kit, writes it to disk, and starts a send (two passes, as for sign-ups) that shutdown waits for: a row left to the kit's hourly
@@ -68,15 +82,7 @@ async function recordPayment(method, input) {
     state = undefined;
     throw new Error('Payment attribution log write failed');
   }
-  const run = (async () => {
-    for (let pass = 0; pass < 2; pass++) {
-      if (Date.now() < quietUntil) return;
-      const last = await sender.send();
-      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return; }
-    }
-  })().catch((e) => failOpen(e));
-  inflight.add(run);
-  run.finally(() => inflight.delete(run));
+  void sendQueuedNow(sender);
 }
 
 export const paid = (input) => recordPayment('paid', input);
