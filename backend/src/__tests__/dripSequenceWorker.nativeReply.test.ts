@@ -43,7 +43,11 @@ jest.mock('../services/db', () => ({
 jest.mock('../services/emailEventsDb', () => ({
   emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() },
 }));
-jest.mock('../services/settingsService', () => ({ settingsService: { getSetting: jest.fn() } }));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
