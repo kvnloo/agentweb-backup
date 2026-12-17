@@ -16,6 +16,7 @@
  */
 
 import AWS from 'aws-sdk';
+import { userDb } from './db';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
 const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
@@ -147,4 +148,34 @@ export async function releaseEmailDomainClaim(normalizedDomain: string, ownerUse
   } catch (err: any) {
     if (err?.code !== 'ConditionalCheckFailedException') throw err;
   }
+}
+
+/** Shown when a domain set up in our Resend account is not the caller's to take up. */
+export const EMAIL_DOMAIN_NOT_YOURS_MESSAGE =
+  'This domain is already set up in AgentWeb but is not registered to your account. Contact support@agentweb.pro to have it added to your account.';
+
+const holderKey = (normalizedDomain: string) => ({ userId: CLAIM_PARTITION, configId: `emailDomainHolder:${normalizedDomain}` });
+
+/**
+ * ENG-3401: remember which account a domain was last registered to (a removed domain stays in Resend, and its claim row is deleted). Written when a
+ * registration creates or takes up the domain, when staff assign one, and before a removal releases the claim (covers domains registered before this record
+ * existed). Never deleted. A failed write throws: the caller stops before changing anything.
+ */
+export async function recordEmailDomainHolder(normalizedDomain: string, holderUserId: string): Promise<void> {
+  await client()
+    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId, recordedAt: new Date().toISOString() } })
+    .promise();
+}
+
+/**
+ * ENG-3401: may this account register a domain that already exists in our Resend account and that no account holds now? Only the account it was last
+ * registered to, or a member of the same organization. No record is a no; a failed read throws.
+ */
+export async function mayTakeUpEmailDomain(normalizedDomain: string, userId: string): Promise<boolean> {
+  const row = await client().get({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ConsistentRead: true }).promise();
+  const holderUserId = row?.Item?.holderUserId;
+  if (typeof holderUserId !== 'string' || !holderUserId) return false;
+  if (holderUserId === userId) return true;
+  const [holder, caller] = await Promise.all([userDb.getUserById(holderUserId), userDb.getUserById(userId)]);
+  return !!holder?.orgId && holder.orgId === caller?.orgId;
 }
