@@ -37,3 +37,8 @@ After a switch to `mark` the next run also handles the requests of the last 4 ho
 - No backfill: replies older than the 4-hour window are not read. English wording only. An unclear request is counted, not acted on.
 - Mail authentication proves the domain, not the person: a colleague at the same company domain who knows the Message-ID could write as them.
 - At most 100 new messages per mailbox and run are looked at, newest first; the rest wait for the next run.
+
+### Sequence unsubscribe links
+A sequence email's unsubscribe link was unsigned, so it opted the person out of one list only, and the email had no one-click header. The link is now signed for the row and the address it was sent
+to, and the email carries `List-Unsubscribe` and `List-Unsubscribe-Post` (Gmail and custom-domain senders; Microsoft Graph cannot set them), as group and direct sends do. Links in emails already sent
+still work and still mark one row.
