@@ -8,6 +8,8 @@ export interface ShadowSendRecord {
   recipients: string[];
   providerId?: string;
   adapter: string;
+  /** ENG-3401: an agent's send says whether it is outreach or transactional. */
+  purpose?: 'outreach' | 'transactional';
 }
 
 let client: DynamoDB.DocumentClient | undefined;

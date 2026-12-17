@@ -187,8 +187,9 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
-        inbound: true,
-        ...(opts.isNew === true ? { autoEnrolled: true } : {}), // a lead that arrived by this post (ENG-3401: the outreach gate does not hold these); an update to a lead already there is held like any other
+        // A lead that arrived by this post (ENG-3401: the outreach gate does not hold these, and their own new action is not held back by an earlier reply's stop); an update
+        // to a lead already there is held like any other, and a stopped person stays stopped.
+        ...(opts.isNew === true ? { autoEnrolled: true, inbound: true } : {}),
       }]);
     }
   } catch (err) {

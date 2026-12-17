@@ -1,5 +1,5 @@
 import { plainMailboxList } from './strictAddress';
-import { OUTREACH_MARK_HEADER, isOutreachMark, outreachMark } from '../utils/outreachMark';
+import { recordOutreachSent } from './outreachStopStore';
 import { getAccountById, updateAccountTokens, GmailConfig } from './connectedAccountsDb';
 import { getGmailConfig } from '../config/integrations';
 import { EmailProviderError } from './emailProviderService';
@@ -695,7 +695,7 @@ export class GmailService implements IEmailService {
   }
 
   /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
-  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string; outreach?: boolean } | null> {
+  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string; id: string } | null> {
     const id = String(rfc822MessageId ?? '').trim().replace(/^<|>$/g, '');
     // The id goes into a Gmail search: only a plain Message-ID is searched for, never one that could carry search operators.
     if (!id || id.length > 300 || !/^[^\s<>()"{}\\:]+$/.test(id)) return null;
@@ -706,7 +706,7 @@ export class GmailService implements IEmailService {
     const ref = data.messages?.[0];
     if (!ref?.id) return null;
     const { data: m } = await this.withQuotaRetry(() =>
-      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From', 'Message-ID', OUTREACH_MARK_HEADER] })
+      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From', 'Message-ID'] })
     );
     // The Message-ID was written by whoever sent the notice, and Gmail's search is a query language, not an equality test: what it returns is a CANDIDATE. It counts as "this mailbox sent the
     // cited email" only when it carries exactly one Message-ID header that is the cited id, character for character. (Otherwise a search operator that slips through the character filter could
@@ -718,8 +718,7 @@ export class GmailService implements IEmailService {
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
     // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
     const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
-    const marks = (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === OUTREACH_MARK_HEADER.toLowerCase()).map((h) => h.value || '');
-    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from'), ...(isOutreachMark(marks, userId) ? { outreach: true } : {}) };
+    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from'), id: ref.id };
   }
 
   /**
@@ -783,7 +782,6 @@ export class GmailService implements IEmailService {
       const safeName = name.replace(/[^A-Za-z0-9-]/g, '');
       if (safeName) headerLines.push(`${safeName}: ${String(value).replace(/[\r\n]+/g, ' ')}`);
     }
-    if (params.outreach) headerLines.push(`${OUTREACH_MARK_HEADER}: ${outreachMark(userId)}`);
     headerLines.push('', params.body);
 
     const rawMessage = headerLines.join('\r\n');
@@ -802,6 +800,12 @@ export class GmailService implements IEmailService {
         },
       }, { signal: params.signal })
     );
+
+    // ENG-3401: an outreach send is recorded by the id Gmail gave it, so a reply to it can be told from a reply to any other email. Nothing is added to the message.
+    // A failed record is logged, not thrown: the email went out, and a retry would send it twice (a reply to it then stops nobody; see the dev note).
+    if (params.outreach && result.data.id) {
+      await recordOutreachSent(accountId, result.data.id, userId).catch((e) => console.error('[gmailService] could not record an outreach send:', (e as Error).name));
+    }
 
     return {
       messageId: result.data.id || '',

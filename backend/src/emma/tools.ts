@@ -4390,13 +4390,18 @@ emmaToolRegistry.register({
         acknowledge_unverified: {
           type: 'boolean',
           description: 'Set true ONLY after the user has said, in their own message, that they want to send to a lead whose email address is not verified (or from a young sending domain with no warm-up). A first call that needs this answers with the numbers to show the user. Never set it on your own, and never set it for a whole batch on the strength of one yes: each answer covers what the user was shown.'
+        },
+        purpose: {
+          type: 'string',
+          enum: ['outreach', 'transactional'],
+          description: "'outreach' (default) or 'transactional'. Cold or sales email, and any follow-up to a prospect, is outreach: it is not sent to people who replied to earlier outreach. Transactional is only what the recipient expects because of something they did (a receipt, a confirmation, an answer to their own request)."
         }
       },
       required: ['list_id', 'lead_id']
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true, unattended: context?.isUnattendedRun === true });
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true, unattended: context?.isUnattendedRun === true, purpose: args.purpose });
   }
 });
 
@@ -4442,6 +4447,11 @@ emmaToolRegistry.register({
         sender_id: {
           type: 'string',
           description: 'Optional sender to send from. Accepts the sender\'s email address, its from-name, the keyword "gmail" or "outlook" (to use the corresponding connected-mailbox sender), or the internal id. Omit to use the user\'s default configured sender. If the value does not match any configured sender, the tool returns the list of available senders (each marked [gmail], [outlook] or [resend]) — relay those options to the user rather than claiming no sender exists.'
+        },
+        purpose: {
+          type: 'string',
+          enum: ['outreach', 'transactional'],
+          description: "'outreach' (default) or 'transactional'. Cold or sales email, and any follow-up to a prospect, is outreach: it is not sent to people who replied to earlier outreach. Transactional is only what the recipient expects because of something they did (a receipt, a confirmation, an answer to their own request)."
         }
       },
       required: ['to', 'subject']
@@ -4459,6 +4469,7 @@ emmaToolRegistry.register({
       senderId: args.sender_id,
       acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
       unattended: context?.isUnattendedRun === true,
+      purpose: args.purpose,
     });
   }
 });
@@ -6804,6 +6815,11 @@ emmaToolRegistry.register({
           type: 'string',
           description: 'send action \u2014 message ID to reply to. Sets the thread and In-Reply-To/References headers automatically.'
         },
+        purpose: {
+          type: 'string',
+          enum: ['outreach', 'transactional'],
+          description: "send action \u2014 'outreach' (default) or 'transactional'. Cold or sales email, and any follow-up to a prospect, is outreach: it is not sent to people who replied to earlier outreach. Transactional is only what the recipient expects because of something they did (a receipt, a confirmation, an answer to their own request)."
+        },
         is_html: {
           type: 'boolean',
           description: 'send action \u2014 set to true if body contains HTML. Defaults to false (plain text).'
@@ -6859,6 +6875,9 @@ emmaToolRegistry.register({
           if (!args.to) return { error: 'send action requires a "to" parameter.' };
           if (!args.subject) return { error: 'send action requires a "subject" parameter.' };
           if (!args.body) return { error: 'send action requires a "body" parameter.' };
+          const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../services/outreachReadiness');
+          const purpose = sendPurposeOf(args.purpose);
+          if (!purpose) return { success: false, blocked: true, error: PURPOSE_INVALID_MESSAGE, reason: 'purpose_invalid' };
           // ENG-673: an address-only send must not reach a contact marked do-not-contact (this path skips sendAsSender).
           const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../services/contactGuard');
           let blocked: string[];
@@ -6871,9 +6890,14 @@ emmaToolRegistry.register({
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
           // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
           // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
+          // ENG-3401: answering a stopped person's own message is allowed once, in an attended run (outreachStop.stoppedRecipients); the answer is claimed right before the send.
+          const { answeredMessage } = await import('../services/outreachStop');
+          const answering: import('../services/outreachStop').Answering = {
+            accountId: String(args.account_id ?? ''), messageId: String(args.reply_to_message_id ?? ''), unattended: context?.isUnattendedRun === true,
+            read: () => answeredMessage(provider, ownerUserId, args.account_id, args.reply_to_message_id),
+          };
           {
             const { outreachGateRefusal } = await import('../services/outreachReadiness');
-            const { authorOfMessage } = await import('../services/outreachStop');
             let sender: any;
             try {
               const { loadSenderConfig } = await import('../services/crmSenderService');
@@ -6884,7 +6908,7 @@ emmaToolRegistry.register({
               userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
               senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-              answering: () => authorOfMessage(provider, ownerUserId, args.account_id, args.reply_to_message_id),
+              answering, purpose,
             }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
             if (refusal) {
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
@@ -6905,18 +6929,31 @@ emmaToolRegistry.register({
             const capRefusal = await reserveDirectSend(ownerUserId, args.account_id, [args.to, args.cc, args.bcc]);
             if (capRefusal) return { success: false, blocked: true, error: capRefusal.message, reason: capRefusal.code };
           }
-          const result = await provider.sendEmail(ownerUserId, args.account_id, {
-            to: args.to,
-            subject: args.subject,
-            body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
-            ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
-            cc: args.cc,
-            bcc: args.bcc,
-            replyToMessageId: args.reply_to_message_id,
-            ...(args.reply_to_message_id ? {} : { outreach: true }), // ENG-3401: answering a message is a conversation, not outreach
-            isHtml: args.is_html,
-          });
-          return { success: true, messageId: result.messageId, threadId: result.threadId };
+          const { claimAnswer, releaseAnswer } = await import('../services/outreachStopStore');
+          const { alreadyAnsweredMessage } = await import('../services/outreachReadiness');
+          if (answering.answered && !(await claimAnswer(answering.answered.accountId, answering.answered.messageId))) {
+            return { success: false, blocked: true, error: alreadyAnsweredMessage, reason: 'already_answered' };
+          }
+          let result: Awaited<ReturnType<typeof provider.sendEmail>>;
+          try {
+            result = await provider.sendEmail(ownerUserId, args.account_id, {
+              to: args.to,
+              subject: args.subject,
+              body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
+              ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
+              cc: args.cc,
+              bcc: args.bcc,
+              replyToMessageId: args.reply_to_message_id,
+              ...(purpose === 'outreach' ? { outreach: true } : {}), // ENG-3401: recorded so a reply to it is seen (Gmail)
+              isHtml: args.is_html,
+            });
+          } catch (e) {
+            if (answering.answered) await releaseAnswer(answering.answered.accountId, answering.answered.messageId).catch(() => undefined);
+            throw e;
+          }
+          const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email', purpose });
+          return { success: true, messageId: result.messageId, threadId: result.threadId, purpose };
         }
 
         default:

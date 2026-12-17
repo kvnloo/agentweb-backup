@@ -43,6 +43,8 @@ export interface PreviewDeps {
   getCampaign(): Promise<SmartleadCampaignDetail | null>;
   getSequences(): Promise<unknown[]>;
   getCampaignMailboxes(): Promise<SmartleadEmailAccount[]>;
+  /** ENG-3401: of these addresses (lower-cased as given), the people kept out of automated outreach because they replied to it. Throws when it cannot be sure. */
+  outreachStopped?(emails: string[]): Promise<Set<string>>;
   now(): Date;
   /** The signing secret. */
   secret: string;
@@ -132,7 +134,8 @@ export async function buildPreview(deps: PreviewDeps, req: PreviewRequest): Prom
 
   const leads = await readWholeList(deps, req.listId);
   const now = deps.now();
-  const result = selectSmartleadLeads(leads, { campaignId: req.campaignId, tags: analysis.tags, mapping, includeUnverified: req.includeUnverified === true, runStartedAt: now.toISOString() });
+  const stoppedEmails = deps.outreachStopped ? await deps.outreachStopped(leads.map(l => (typeof l.email === "string" ? l.email : "")).filter(Boolean)) : undefined;
+  const result = selectSmartleadLeads(leads, { campaignId: req.campaignId, tags: analysis.tags, mapping, includeUnverified: req.includeUnverified === true, runStartedAt: now.toISOString(), stoppedEmails });
   const eligible = result.eligible.length;
   const alreadyPushed = result.counts.already_pushed;
   const skipped = Object.fromEntries(Object.entries(result.counts).filter(([, n]) => n > 0)) as Partial<Record<SkipReason, number>>;
