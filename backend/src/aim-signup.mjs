@@ -45,6 +45,56 @@ let warnedMissing = false;
 let warnedClock = false;
 const inflight = new Set();
 
+/**
+ * Starts a send of what is queued and already on disk (two passes: the second takes what arrived during the first), tracked so that shutdown waits for it. Never throws.
+ * Resolves true only when the platform handled our rows (the rule deliverSignups uses): a refusal for a reason that is not ours, a busy answer, a timeout or an outage is false,
+ * so a caller that must not lose its rows (the daily usage job) can try again.
+ */
+function sendQueuedNow(sender) {
+  const run = (async () => {
+    let last;
+    for (let pass = 0; pass < 2; pass++) {
+      if (Date.now() < quietUntil) return false;
+      last = await sender.send();
+      if (last?.error === 'busy') { quietUntil = Date.now() + Math.min(last.retry_after ?? 60, 3600) * 1000; return false; }
+    }
+    if ((last?.skipped && last.skipped !== 'rows_check_unavailable') || last?.left !== 0) return false;
+    return last.ok === true || ['rows_refused', 'refused_before', 'rows_missing'].includes(last.error);
+  })().catch((e) => { failOpen(e); return false; });
+  inflight.add(run);
+  run.finally(() => inflight.delete(run));
+  return run;
+}
+
+let warnedPayment = false;
+/**
+ * Records one payment or refund with the kit, writes it to disk, and starts a send (two passes, as for sign-ups) that shutdown waits for: a row left to the kit's hourly
+ * timer would die with the instance on a deploy, and Stripe, having got its 200, does not deliver the event again. Missing secrets are not an error here (nothing to do);
+ * only a refused input is ({ ok: false }).
+ */
+async function recordPayment(method, input) {
+  const { aim, sender } = init();
+  if (!sender) return;
+  const before = logTrouble(aim);
+  const r = aim[method](input);
+  if (r?.ok !== true) {
+    if (['missing_secret', 'skipped', 'off', 'not_set'].includes(r?.error)) {
+      if (!warnedPayment) { warnedPayment = true; console.warn(`[csuite] payments are not recorded: ${r.error}`); }
+      return;
+    }
+    return { ok: false };
+  }
+  await aim.flush();
+  if (logTrouble(aim) !== before) {
+    state = undefined;
+    throw new Error('Payment attribution log write failed');
+  }
+  void sendQueuedNow(sender);
+}
+
+export const paid = (input) => recordPayment('paid', input);
+export const refunded = (input) => recordPayment('refunded', input);
+
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
 const logTrouble = (aim) => {
   const s = aim.log && aim.log.stats;
