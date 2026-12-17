@@ -6787,6 +6787,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
       }
     } catch (e) {
       console.error('[crm send-email] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+      if (e instanceof Error && /could not be read/.test(e.message)) return res.status(422).json({ code: 'unreadable_recipient', message: 'Not sent: the lead\'s email address contains a character or comment that cannot be read safely (a hidden character, quotes or a comment). Edit the lead\'s email to a plain address and send again.' });
       return res.status(503).json({ code: 'email_validation_unverified', message: 'Could not check whether this address has been verified, so nothing was sent. Try again.' });
     }
 

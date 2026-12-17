@@ -26,6 +26,9 @@ jest.mock('../../services/contactGuard', () => ({
   contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
 }));
 
+const mockReserveDirectSend = jest.fn().mockResolvedValue(null);
+jest.mock('../../services/directSendCap', () => ({ reserveDirectSend: (...a: any[]) => mockReserveDirectSend(...a) }));
+
 class MockEmailProviderError extends Error {}
 
 const mockAssertStillAccessible = jest.fn();
@@ -285,3 +288,33 @@ describe('email tool — outreach gate (ENG-3401)', () => {
     err.mockRestore();
   });
 });
+
+describe('email tool — mailbox daily limit (ENG-3401)', () => {
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue({ platform: 'gmail', provider: { sendEmail: mockSendEmail }, accountId: ACCOUNT_ID, ownerUserId: CALLER_USER_ID });
+    mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockResolvedValue(null); // earlier tests leave failing implementations behind
+  });
+  it('a paused mailbox refuses the send and the provider is never called', async () => {
+    mockReserveDirectSend.mockResolvedValueOnce({ status: 429, code: 'mailbox_daily_limit', message: 'Not sent: sending from harsha@agentweb.pro is paused' });
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
+    expect(r).toEqual(expect.objectContaining({ success: false, blocked: true, reason: 'mailbox_daily_limit' }));
+    expect(r.error).toMatch(/paused/);
+    expect(mockReserveDirectSend).toHaveBeenCalledWith(CALLER_USER_ID, ACCOUNT_ID, ['x@y.com', undefined, undefined]);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+  it('a send the outreach gate refuses never uses a slot', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'x@y.com', trust: 'undeliverable' }]);
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
+    expect(r.blocked).toBe(true);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+  it('a send refused earlier (do-not-contact) never uses a slot of the limit', async () => {
+    mockBlockedRecipients.mockResolvedValueOnce(['x@y.com']);
+    await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+});
+

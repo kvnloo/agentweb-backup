@@ -4396,7 +4396,7 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true });
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true, unattended: context?.isUnattendedRun === true });
   }
 });
 
@@ -4458,6 +4458,7 @@ emmaToolRegistry.register({
       body: args.body,
       senderId: args.sender_id,
       acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
+      unattended: context?.isUnattendedRun === true,
     });
   }
 });
@@ -6882,10 +6883,16 @@ emmaToolRegistry.register({
               userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
               senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId });
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
             if (refusal) {
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
+          }
+          // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
+          {
+            const { reserveDirectSend } = await import('../services/directSendCap');
+            const capRefusal = await reserveDirectSend(ownerUserId, args.account_id, [args.to, args.cc, args.bcc]);
+            if (capRefusal) return { success: false, blocked: true, error: capRefusal.message, reason: capRefusal.code };
           }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,

@@ -37,7 +37,7 @@ jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: jest.f
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/linkedInOutreachService', () => ({ linkedInOutreachService: {} }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn() },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
@@ -244,13 +244,16 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(db.releaseEnrollmentClaim).not.toHaveBeenCalled(); // would retry every tick
   });
 
-  const bounce = (status: string, diagnostic: string) => ({
+  const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
+  const bounce = (status: string, diagnostic: string, forged = false, replayedTo?: string) => ({
     ...inbound({}, ''),
     payload: {
       mimeType: 'multipart/report',
       headers: header({
-        From: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+        ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
+        From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
         Subject: 'Delivery Status Notification (Failure)',
+        To: replayedTo ?? MAILBOX, // a genuine notice is addressed to the sender of the email it is about
         'Content-Type': 'multipart/report; report-type=delivery-status',
         'X-Failed-Recipients': LEAD,
       }),
@@ -271,6 +274,118 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     await sendStep1ThenRunStep2();
     expect(step2Sent()).toBe(false);
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+  });
+
+  it('a hard bounce also marks every lead of that address do-not-contact (so a re-import or a new enrollment cannot send to it again)', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }, { listId: 'list-2' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => ({ leadId: listId === 'list-1' ? 'lead-1' : 'lead-9', email: LEAD }));
+    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.getLeadListsByUserId).toHaveBeenCalledWith('user-1');
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2); // the enrolled row once, the other list once
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-1', 'lead-1', expect.objectContaining({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'system', contactStatusNote: expect.stringContaining(LEAD) }));
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-2', 'lead-9', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+  });
+
+  it('a bounce on a teammate\'s shared list marks the enrolled row and the lists of the list\'s owner, not only the sequence owner\'s', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    enrollment.listId = 'list-t';
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-t', userId: 'user-2' });
+    (crmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
+    (crmDb.getLeadListsByUserId as jest.Mock).mockImplementation(async (owner: string) => (owner === 'user-1' ? [{ listId: 'list-1' }] : [{ listId: 'list-t' }, { listId: 'list-3' }]));
+    (crmDb.getLeadByEmail as jest.Mock).mockImplementation(async (listId: string) => (listId === 'list-1' ? null : { leadId: listId === 'list-t' ? 'lead-1' : 'lead-3', email: LEAD }));
+    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.getLeadListsByUserId).toHaveBeenCalledWith('user-2');
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-t', 'lead-1', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+    expect(crmDb.updateLead).toHaveBeenCalledWith('list-3', 'lead-3', expect.objectContaining({ contactStatus: 'do-not-contact' }));
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2);
+  });
+
+  it('the bounce still ends the enrollment when marking the lead fails every time, after three attempts', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockRejectedValue(new Error('dynamo down'));
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.getLeadListsByUserId).toHaveBeenCalledTimes(3);
+  });
+
+  it('a throttled write is retried and the address ends up marked', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([]);
+    (crmDb.updateLead as jest.Mock).mockRejectedValueOnce(new Error('throttled')).mockResolvedValue(undefined);
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.'));
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).toHaveBeenCalledTimes(2); // first attempt failed, second marked the enrolled row
+  });
+
+  it('a notice anyone could have written (not Gmail\'s own) can end the enrollment but never writes the lead off', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.', true));
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a genuine Google notice that was addressed to someone else and sent on unchanged (a replay) can end the enrollment but never writes the lead off', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    threadWith(bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.', false, 'eve@other.example'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a lead the bounce monitor already wrote off exits its enrollment as bounced, not unsubscribed', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD, contactStatus: 'do-not-contact', contactStatusReason: 'bounced' });
+    await processDueEnrollments();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('a bounce that reads like a dead address only from its words still stops the enrollment but does not write the lead off', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    threadWith(bounce('5.0.0', 'smtp; 550 user unknown'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a lead\'s reply and a policy rejection mark nobody do-not-contact, even when a matching lead exists', async () => {
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    // a real reply: the enrollment exits as engagement, nobody is marked
+    threadWith(inbound({}, 'Yes, call me Friday.'));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+    // a policy rejection: nothing exits, nobody is marked
+    jest.clearAllMocks();
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, exitReason: undefined };
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+    threadWith(bounce('5.7.1', '550-5.7.1 Our system has detected that this message is likely unsolicited mail.'));
+    await sendStep1ThenRunStep2();
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 
   it('does not treat a policy rejection as a dead address', async () => {
@@ -455,6 +570,25 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         await processDueEnrollments();
         expect(db.exitEnrollment).not.toHaveBeenCalled();
       }
+    });
+
+    it("one user's failing mailbox does not freeze another user's enrollment that uses the same address; a failing first thread does not hide the reply in the second", async () => {
+      const { __resetNativeMailOutagesForTests } = require('../services/dripNativeMailCheck');
+      __resetNativeMailOutagesForTests();
+      await sendStep1();
+      enrollment.emailSends = [enrollment.emailSends[0], { ...enrollment.emailSends[0], messageId: 'gm-b', threadId: 'thread-b' }];
+      mockThreadGet.mockImplementation(async (arg: any) => {
+        if (arg.id === enrollment.emailSends[0].threadId) throw Object.assign(new Error('Backend Error'), { response: { status: 500 } });
+        return { data: { messages: [] } };
+      });
+      await processDueEnrollments();
+      // both threads were attempted for this enrollment (the first failure did not stop the second read)
+      expect(mockThreadGet.mock.calls.map((c: any) => c[0].id)).toEqual(expect.arrayContaining(['thread-b']));
+      // another owner of the same address is not held up by it
+      const { checkNativeMailbox } = require('../services/dripNativeMailCheck');
+      mockGetAccountById.mockClear();
+      await checkNativeMailbox({ ...enrollment, userId: 'someone-else' }, sequence() as any).catch(() => undefined);
+      expect(mockGetAccountById.mock.calls.some((c: any[]) => c[1] === 'someone-else')).toBe(true); // it was not skipped for the other owner's failure
     });
 
     it('after one failed or timed-out read of a mailbox the same pass does not read it again for every other enrollment', async () => {
