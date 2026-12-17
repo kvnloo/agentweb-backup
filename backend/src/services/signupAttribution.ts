@@ -33,6 +33,8 @@ export interface SignupAttributionSink {
   deliver(items: OutboxItem[]): Promise<string[]>;
   /** Shutdown: lets sends still running finish (a few seconds at most). */
   settle(): Promise<void>;
+  /** Resolves true when the key was reported; false when there was nothing to report (not a Zoma account, secrets not set, enough keys already reported). */
+  liveKey?(input: { accountId: string; keyId: string }): Promise<boolean | void>;
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
@@ -164,6 +166,17 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
   }
 
+  async function recordSignupLiveKey(input: { accountId: string; keyId: string }): Promise<void> {
+    try {
+      if (!enabled() || !sink.liveKey) return;
+      // Only a key that was really reported clears the say-once flag: a skipped one (not Zoma, no secrets) must not re-arm a warning that is said once.
+      if ((await track(sink.liveKey(input))) === true) worked('liveKey');
+    } catch (error) {
+      const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name) ? error.name : 'Error';
+      sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)', { name });
+    }
+  }
+
   let recovering = false;
   /** One pass over the outbox: gives up on records too old for the service, takes a lease on the rest and delivers them. */
   async function recoverSignupAttribution(): Promise<{ delivered: number; expired: number }> {
@@ -219,5 +232,5 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch { /* shutdown goes on */ }
   }
 
-  return { recordSignupAttribution, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
+  return { recordSignupAttribution, recordSignupLiveKey, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
 }

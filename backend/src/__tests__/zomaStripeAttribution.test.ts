@@ -170,7 +170,7 @@ it('never delays the Stripe answer: a hung lookup still gets {received:true}; a 
     await settle();
     expect(res.json).toHaveBeenCalledWith({ received: true });
     expect(emitStripeSignals).toHaveBeenCalledTimes(1);
-    expect(mirrorLines()).toBeGreaterThan(0); // the CRM mirror was reached (it logs when it cannot find the payer: nothing else is needed to prove it ran)
+    expect(mirrorLines()).toBeGreaterThan(0); // the CRM mirror was reached (here it logs because the payer lookup is not available in this test; any `[stripe->crm]` line proves the mirror ran)
   } finally {
     jest.restoreAllMocks();
   }
