@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
+import type { DailyKeyUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
 import { userDb } from './db';
 import type { OutboxItem } from './signupAttributionOutbox';
 
@@ -18,6 +18,9 @@ export interface CsuiteRuntime {
   liveKeyReady?(): boolean;
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
+  recordDailyKeyUsage?(input: DailyKeyUsage): void;
+  finishDailyKeyUsage?(): Promise<void>;
+  usageReady?(): boolean;
   signupSendsSettled(): Promise<unknown>;
   paid?(input: SignupPayment): Promise<SignupPaymentResult>;
   refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
@@ -112,6 +115,9 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
     paid: async (input) => (await runtime()).paid?.(input),
     refunded: async (input) => (await runtime()).refunded?.(input),
+    usage: async (input) => { (await runtime()).recordDailyKeyUsage?.(input); },
+    usageDone: async () => { await (await runtime()).finishDailyKeyUsage?.(); },
+    usageReady: async () => (await runtime()).usageReady?.() === true,
   };
 }
 

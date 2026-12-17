@@ -18,6 +18,7 @@ export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; co
 export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean; paidAt?: number };
 export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
 export type SignupPaymentResult = void | { ok: boolean };
+export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -40,6 +41,12 @@ export interface SignupAttributionSink {
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
   paid?(input: SignupPayment): Promise<SignupPaymentResult>;
   refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
+  /** Whole UTC-day count for one verified database key, not a delta. */
+  usage?(input: DailyKeyUsage): Promise<void>;
+  /** After a day's usage rows were queued: write and send them now (not on the kit's hourly timer, which dies with the instance on a deploy). */
+  usageDone?(): Promise<void>;
+  /** False when no usage could be recorded (kit off, connection key or secrets missing): the job then does nothing and claims nothing. */
+  usageReady?(): Promise<boolean>;
 }
 
 /** A lease on a pending record, long enough for one send; another server can take it after that. */
@@ -62,7 +69,7 @@ export interface SignupFlowDeps {
   enabled?: () => boolean;
 }
 
-const switchedOn = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
+export const signupAttributionEnabled = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
 
 export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const { sink } = deps;
@@ -70,7 +77,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const outbox = (): SignupOutbox => (box ??= new SignupAttributionOutbox());
   const now = deps.now ?? Date.now;
   const warn = deps.warn ?? ((line: string) => console.warn(line));
-  const enabled = deps.enabled ?? switchedOn;
+  const enabled = deps.enabled ?? signupAttributionEnabled;
   const said = new Set<string>();
   // Said once per kind until that kind works again: a failure that repeats must not repeat in the log. The error's code, never an id.
   const sayOnce = (kind: string, line: string, err?: unknown): void => {
