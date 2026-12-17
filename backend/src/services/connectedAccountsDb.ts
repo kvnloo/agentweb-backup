@@ -1116,6 +1116,14 @@ export const getAccountByIdConsistentOrThrow = async (
   return findAccountForUser(user as User | undefined, accountId, userId, platform);
 };
 
+/** Account and membership from ONE consistent base-table snapshot; used before dashboard cache/report reads. */
+export const getAccountWithOwnerConsistent = async (accountId: string, userId: string, platform: PlatformType) => {
+  const user = await userDb.getUserByIdConsistent(userId);
+  const account = findAccountForUser(user as User | undefined, accountId, userId, platform);
+  if (!user || !account) return null;
+  return { account, owner: { userId: user.userId as string, orgId: user.orgId as string | undefined, isActive: user.isActive as boolean | undefined } };
+};
+
 /**
  * Find the User ID that owns a specific HubSpot Portal.
  * Required for mapping HubSpot webhooks back to local users.

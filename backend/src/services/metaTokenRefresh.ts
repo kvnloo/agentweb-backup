@@ -111,7 +111,8 @@ export function needsMetaRefresh(account: ConnectedAccount, now: number = Date.n
 export async function ensureFreshMetaAdAccountToken(
   account: ConnectedAccount,
   userId: string,
-  now: number = Date.now()
+  now: number = Date.now(),
+  safeErrors = false,
 ): Promise<MetaTokenRefreshResult> {
   if (!isMetaAdAccount(account) || !needsMetaRefresh(account, now)) {
     return { attempted: false, refreshed: false };
@@ -125,7 +126,7 @@ export async function ensureFreshMetaAdAccountToken(
   const key = `${userId}:${account.platform}:${account.account_id}`;
   let refreshPromise = inFlightRefreshes.get(key);
   if (!refreshPromise) {
-    refreshPromise = performRefresh(account, userId, now);
+    refreshPromise = performRefresh(account, userId, now, safeErrors);
     inFlightRefreshes.set(key, refreshPromise);
     refreshPromise.finally(() => inFlightRefreshes.delete(key));
   }
@@ -183,7 +184,8 @@ export function describeMetaRefreshError(error: any): string {
 async function performRefresh(
   account: ConnectedAccount,
   userId: string,
-  now: number
+  now: number,
+  safeErrors: boolean,
 ): Promise<MetaTokenRefreshResult> {
   const config = account.config as MetaAdAccountConfig;
   try {
@@ -206,15 +208,15 @@ async function performRefresh(
     config.access_token = access_token;
     config.token_expires_at = newExpiresAt;
 
-    console.log(
+    if (!safeErrors) console.log(
       `[MetaTokenRefresh] Refreshed token for user ${userId} account ${account.account_id} ` +
         `(new expiry ${new Date(newExpiresAt).toISOString()})`
     );
     return { attempted: true, refreshed: true, newExpiresAt, newAccessToken: access_token };
   } catch (error: any) {
-    const message = describeMetaRefreshError(error);
+    const message = safeErrors ? 'reauthorization_required' : describeMetaRefreshError(error);
     console.warn(
-      `[MetaTokenRefresh] Failed to refresh token for user ${userId} account ${account.account_id}: ${message}`
+      `[MetaTokenRefresh] Failed to refresh token for user ${userId} account ${account.account_id}: refresh_failed`
     );
     return { attempted: true, refreshed: false, error: message };
   }
