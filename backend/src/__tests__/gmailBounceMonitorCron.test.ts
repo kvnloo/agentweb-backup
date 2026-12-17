@@ -1,8 +1,12 @@
 const mockScan = jest.fn();
 const mockSweep = jest.fn();
+const mockOptOutSweep = jest.fn();
+const mockMode = jest.fn();
 jest.mock('../services/db', () => ({ userDb: { scanWithFilter: (...a: any[]) => mockScan(...a) } }));
 jest.mock('../services/gmailService', () => ({ gmailService: { name: 'gmail' } }));
 jest.mock('../services/gmailBounceSweep', () => ({ sweepGmailBounces: (...a: any[]) => mockSweep(...a) }));
+jest.mock('../services/gmailOptOutSweep', () => ({ sweepGmailOptOuts: (...a: any[]) => mockOptOutSweep(...a) }));
+jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode() }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: (id: string) => id.startsWith('eval-') }));
 
 import { runGmailBounceMonitor, GMAIL_BOUNCE_WINDOW_MS } from '../cron/gmailBounceMonitorCron';
@@ -12,6 +16,8 @@ const gmail = (id: string, scopes: string[] = ['gmail.send', 'gmail.readonly'], 
 beforeEach(() => {
   jest.resetAllMocks();
   mockSweep.mockResolvedValue({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
+  mockMode.mockResolvedValue('off');
+  mockOptOutSweep.mockResolvedValue({ scanned: 3, replies: 2, optOuts: 1, unclear: 1, flagged: 0, failed: 0 });
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
 });
@@ -72,3 +78,57 @@ describe('runGmailBounceMonitor', () => {
   });
 });
 
+
+describe('the opt-out pass of the same run', () => {
+  const two = [{ userId: 'u1', connected_accounts: [gmail('a@x.com'), gmail('b@x.com')] }];
+  const BOUNCE_RESULT = { accounts: 2, scanned: 2, ours: 2, flagged: 2, failed: 0 };
+  beforeEach(() => mockScan.mockResolvedValue(two));
+
+  it('does not run when the mode is off', async () => {
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    expect(mockOptOutSweep).not.toHaveBeenCalled();
+  });
+
+  it('reads every mailbox after all the bounce sweeps, with the mode, and logs counts without an address', async () => {
+    mockMode.mockResolvedValue('detect');
+    const order: string[] = [];
+    mockSweep.mockImplementation(async (_u: string, a: string) => { order.push(`bounce ${a}`); return { scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 }; });
+    mockOptOutSweep.mockImplementation(async (_u: string, a: string) => { order.push(`reply ${a}`); return { scanned: 3, replies: 2, optOuts: 1, unclear: 1, flagged: 0, failed: 0 }; });
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    expect(order).toEqual(['bounce a@x.com', 'bounce b@x.com', 'reply a@x.com', 'reply b@x.com']);
+    expect(mockOptOutSweep.mock.calls[0][3]).toMatchObject({ mode: 'detect' });
+    const line = (console.log as jest.Mock).mock.calls.map((c) => String(c[0])).find((l) => l.includes('Opt-out'));
+    expect(line).toContain('(detect) — scanned=6 replies=4 optOuts=2 unclear=2 flagged=0 failed=0');
+    expect(line).not.toContain('@');
+  });
+
+  it('a failure in it (the mode, one mailbox) changes nothing for the bounces, and the next mailbox is still read', async () => {
+    mockMode.mockRejectedValueOnce(new Error('x'));
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    mockMode.mockResolvedValue('mark');
+    mockOptOutSweep.mockRejectedValueOnce(new Error('403 a@x.com'));
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    expect(mockOptOutSweep).toHaveBeenCalledTimes(2);
+    expect((console.error as jest.Mock).mock.calls.flat().join(' ')).not.toContain('a@x.com');
+  });
+
+  it('a mailbox whose notices could not be read is left out of it', async () => {
+    mockMode.mockResolvedValue('mark');
+    mockSweep.mockRejectedValueOnce(new Error('403'));
+    await runGmailBounceMonitor();
+    expect(mockOptOutSweep.mock.calls.map((c) => c[1])).toEqual(['b@x.com']);
+  });
+
+  it('while a slow opt-out pass is still running, the next run sweeps the bounces and begins no second opt-out pass', async () => {
+    mockMode.mockResolvedValue('mark');
+    let release: (v: unknown) => void = () => {};
+    mockOptOutSweep.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const first = runGmailBounceMonitor();
+    await new Promise((r) => setImmediate(r));
+    expect(mockOptOutSweep).toHaveBeenCalledTimes(1);
+    expect(await runGmailBounceMonitor()).toEqual(BOUNCE_RESULT);
+    expect(mockOptOutSweep).toHaveBeenCalledTimes(1);
+    release({ scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0 });
+    await first;
+  });
+});
