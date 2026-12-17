@@ -271,15 +271,34 @@ router.post('/lists/:listId/leads/:leadId/group-email-unsubscribe', async (req: 
     }
 
     const now = new Date().toISOString();
-    await crmDb.updateLead(listId, leadId, {
+    const optOut = {
       unsubscribedFromGroupEmail: true,
       unsubscribedFromGroupEmailAt: now,
-      contactStatus: 'unsubscribed',
-      contactStatusReason: 'opted-out',
+      contactStatus: 'unsubscribed' as const,
+      contactStatusReason: 'opted-out' as const,
       contactStatusNote: feedback || undefined,
       contactStatusUpdatedAt: now,
       contactStatusUpdatedBy: 'lead-self',
-    });
+    };
+    await crmDb.updateLead(listId, leadId, optOut);
+
+    // ENG-3401: a person opts out once, for every list of this customer, not only for the row the link names. Sequences and group emails check
+    // only their own row, so the other rows with this address (same owner or their org, the do-not-contact guard's ownership rule) are marked too.
+    // Best effort past the named row: the named row is already done; a failure is logged without the address and does not fail the request.
+    try {
+      const list: any = await crmDb.getLeadListById(listId);
+      const owner = list?.userId ?? (lead as any)?.userId;
+      if (owner) {
+        const { ourLeadRowsFor } = await import('../services/contactGuard');
+        const address = String((lead as any).email ?? email).trim().toLowerCase();
+        const others = (await ourLeadRowsFor([owner], address)).filter((r: any) => r?.listId && r?.leadId && !(r.listId === listId && r.leadId === leadId));
+        const results = await Promise.allSettled(others.map((r: any) => crmDb.updateLead(r.listId, r.leadId, optOut)));
+        const failed = results.filter((r) => r.status === 'rejected').length;
+        if (failed > 0) console.error(`[crmPublic] unsubscribe: ${failed} of ${others.length} other rows of this person could not be marked`);
+      }
+    } catch (error) {
+      console.error('[crmPublic] unsubscribe: other rows of this person could not be looked up:', error instanceof Error ? error.name : 'UnknownError');
+    }
 
     return res.json({ message: 'Successfully unsubscribed' });
   } catch (error) {
