@@ -315,19 +315,21 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     }
     const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
     const own = current && current.userId === authReq.user!.userId ? current : null;
+    // A client may send the status back with every save: 'active' on a sequence that is active already activates nothing.
+    const activates = status === 'active' && own?.status !== 'active';
     // Activating judges every sender the sequence will hold; any other save only the ones this write adds.
-    const storedSenders = new Set<unknown>(status === 'active' ? [] : (own?.steps ?? []).filter((st: any) => st && !isLinkedInChannelStep(st)).map((st: any) => st.senderId).filter((id: unknown) => typeof id === 'string'));
-    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, Array.isArray(steps) ? steps : status === 'active' ? own?.steps : undefined, storedSenders);
+    const storedSenders = new Set<unknown>(activates ? [] : (own?.steps ?? []).filter((st: any) => st && !isLinkedInChannelStep(st)).map((st: any) => st.senderId).filter((id: unknown) => typeof id === 'string'));
+    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, Array.isArray(steps) ? steps : activates ? own?.steps : undefined, storedSenders);
     if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
     // ENG-3401: the sequence this write leaves behind may not be active with a token the worker would send as literal
     // text: judged on the steps it will hold (the new ones, or the stored ones) and the status it will have. Only when
-    // this write sets the status or the steps, so renaming or pausing an older active sequence is not refused. The
+    // this write activates it or sets the steps, so renaming or pausing an older active sequence is not refused. The
     // stored steps are read only for the caller's own sequence (anyone else gets updateSequence's 403, and learns nothing).
-    if (status !== undefined || Array.isArray(steps)) {
+    if (activates || Array.isArray(steps)) {
       const willBeActive = status !== undefined ? status === 'active' : own?.status === 'active';
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
-        if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, status === 'active' ? 'activate this sequence' : 'save these steps on an active sequence'));
+        if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
       }
     }
     const input: UpdateSequenceInput = {
