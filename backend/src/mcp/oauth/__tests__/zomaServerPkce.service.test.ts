@@ -75,6 +75,12 @@ describe('server-held PKCE verifier', () => {
     expect(await service.consumeAuthorizationCode('code-1', 'ms-client', 'https://cb', 'wrong'.padEnd(43, 'y'), true)).toBeNull();
   });
 
+  it('an empty client verifier counts as sent and fails; the held verifier is not substituted', async () => {
+    const { verifier, challenge } = mintServerPkce();
+    serve(codeRecord({ codeChallenge: challenge, serverVerifier: verifier }));
+    expect(await service.consumeAuthorizationCode('code-1', 'ms-client', 'https://cb', '', true)).toBeNull();
+  });
+
   it('createAuthorizationCode stores only a held verifier that matches the challenge', async () => {
     const { verifier, challenge } = mintServerPkce();
     const base = { clientId: 'ms-client', userId: 'user-1', redirectUri: 'https://cb', scope: 'mcp:tools', codeChallengeMethod: 'S256' };
