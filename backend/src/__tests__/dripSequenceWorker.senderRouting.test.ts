@@ -55,6 +55,7 @@ import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
+import { verifyUnsubscribeSignature } from '../utils/unsubscribeUrl';
 import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 const mockDripSequenceDb = dripSequenceDb as jest.Mocked<typeof dripSequenceDb>;
@@ -158,6 +159,23 @@ describe('dripSequenceWorker sender routing — FAIL cases', () => {
 });
 
 describe('dripSequenceWorker sender routing — SUCCESS cases', () => {
+  it('ENG-3401: the unsubscribe link is signed for this row and address, and the one-click header goes with it', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+    senderConfigWith([{ id: 's1', email: 'me@x.com', senderType: 'gmail', connectedAccountId: 'g-1' }], 's1');
+    mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm-1' });
+    await processDueEnrollments();
+
+    const { html, headers } = mockSendAsSender.mock.calls[0][2];
+    const link = new URL(/href="([^"]*crm-unsubscribe[^"]*)"/.exec(html)![1].replace(/&amp;/g, '&'));
+    const ids = { listId: link.searchParams.get('listId')!, leadId: link.searchParams.get('leadId')!, email: link.searchParams.get('email')! };
+    expect(ids).toEqual({ listId: 'list-1', leadId: 'lead-1', email: 'lead@acme.io' });
+    expect(verifyUnsubscribeSignature({ ...ids, sig: link.searchParams.get('sig')! })).toBe(true);
+    const oneClick = new URL(/^<(.*)>$/.exec(headers['List-Unsubscribe'])![1]);
+    expect(oneClick.pathname).toBe('/api/crm/public/lists/list-1/leads/lead-1/group-email-unsubscribe');
+    expect(oneClick.searchParams.get('sig')).toBe(link.searchParams.get('sig'));
+    expect(headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
+  });
+
   it('ENG-3401: gives an Outlook send a correlation id and records the same one', async () => {
     mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
     senderConfigWith([{ id: 's1', email: 'me@corp.com', fromName: 'M', senderType: 'outlook', connectedAccountId: 'me@corp.com' }], 's1');
