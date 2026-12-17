@@ -8,6 +8,7 @@ import {
 import { logSafe, redactEmails } from "./lemlistLogSafe";
 import { connectionOf, fail, lemlistFailure, resolveOrFail, type Fail, type LemlistFailureVerdict, type Resolved, type ResolvedLemlist } from "./lemlistResult";
 import { LemlistApiError, type AddLeadOutcome, type LemlistCampaignSummary, type LemlistLeadInput, type LemlistReplySettings, type LemlistSequenceStep } from "./lemlistService";
+import { OUTREACH_PAUSED_MESSAGE, OUTREACH_PAUSE_UNVERIFIED_MESSAGE } from "./outreachPause";
 import { isLemlistLeadField, lemlistFieldFor, readSequenceVariables, type LemlistLeadField } from "./lemlistSequenceVariables";
 
 /**
@@ -62,6 +63,8 @@ export interface LemlistPushDeps {
   };
   secret: string;
   enabled(): boolean;
+  /** ENG-3401: the account-level outreach pause of these users (services/outreachPause). Required, so a service built without it cannot push past a pause. */
+  outreachPaused(userIds: string[]): Promise<"outreach_paused" | "outreach_pause_unverified" | null>;
   now(): Date;
 }
 
@@ -129,6 +132,10 @@ interface TokenPayload {
 /** Said when a contact reached Lemlist but its record could not be written: without the record nothing in AgentWeb knows the contact is Lemlist's. */
 const notRecordedWarning = (more: boolean): string =>
   `1 contact is in the Lemlist campaign but could not be recorded in AgentWeb. AgentWeb's own senders are NOT blocked for that contact, so they could also get AgentWeb email, and their replies, bounces and unsubscribes will not show in the CRM.${more ? " The push stopped there and the contacts after it were not added." : ""} To record that contact, preview and add this list to the same campaign again (Lemlist does not add a contact twice).`;
+/** ENG-3401: what the person is told when the account's outreach was paused part-way through a push. */
+const OUTREACH_PAUSE_STOP_WARNING =
+  "Outreach was paused for this account part-way through, so the push stopped. The counts show what reached Lemlist; the other contacts were not added. Once outreach is resumed, preview and add the list again to add them.";
+
 const READ_FAILED_WARNING =
   "AgentWeb could not read a contact from the list, so the push stopped part-way. The counts show what reached Lemlist; the other contacts were not added. Preview and add the list again to add them.";
 const logFailure = (what: string, error: unknown): void =>
@@ -393,7 +400,7 @@ export class LemlistPushService {
   async start(userId: string, body: { token: unknown; acknowledgements?: { lawfulBasis?: boolean; activeConfirmed?: boolean; noUnsubscribeAccepted?: boolean; blankFieldsAccepted?: boolean } }): Promise<
     | {
         ok: true; added: number; alreadyInCampaign: number; alreadyInOtherCampaign: number; skipped: Partial<Record<SkipReason | "gone", number>>; failed: number;
-        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed";
+        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed" | "outreach_paused";
         /** Of the contacts counted in `added` / `alreadyInCampaign`, how many AgentWeb has no record of: its own senders are NOT blocked for them. */
         notRecorded?: number;
         /** What the person has to be told about a push that stopped on AgentWeb's side. */
@@ -406,6 +413,9 @@ export class LemlistPushService {
     if (!lemlistMarkerKeyAvailable()) return SIGNING_UNAVAILABLE;
     const p = verifyLemlistPushToken(this.deps.secret, body.token, this.deps.now().getTime());
     if (!p || p.userId !== userId) return fail(400, "invalid_token", "This preview has expired or is not valid. Preview again.");
+    // ENG-3401: the account-level outreach pause (strict: a pause that cannot be checked refuses too). Asked again before every contact below.
+    const pausedCode = await this.deps.outreachPaused([userId]);
+    if (pausedCode) return fail(pausedCode === "outreach_paused" ? 423 : 503, pausedCode, pausedCode === "outreach_paused" ? OUTREACH_PAUSED_MESSAGE : OUTREACH_PAUSE_UNVERIFIED_MESSAGE);
     const ack = body.acknowledgements ?? {};
     if (ack.lawfulBasis !== true) return fail(400, "acknowledgement_required", "Confirm you have a lawful basis to email these contacts.");
     if (p.requiresActiveConfirmation && ack.activeConfirmed !== true) return fail(400, "acknowledgement_required", "Confirm the campaign is already sending.");
@@ -463,6 +473,7 @@ export class LemlistPushService {
     const seen = new Set<string>();
     for (const [index, leadId] of p.leadIds.entries()) {
       if (!this.deps.enabled()) return { ok: true, ...out, stopped: "kill_switch" };
+      if (index > 0 && (await this.deps.outreachPaused([userId]))) return { ok: true, ...out, stopped: "outreach_paused", warning: OUTREACH_PAUSE_STOP_WARNING };
       let lead: Lead | null;
       try {
         lead = await this.deps.readLeadConsistent(p.listId, leadId);

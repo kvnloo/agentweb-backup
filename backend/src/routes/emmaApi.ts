@@ -426,6 +426,12 @@ router.post('/email', async (req: Request, res: Response) => {
             console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
           }
         }
+        // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+        {
+          const { outreachPauseRefusal } = await import('../services/outreachPause');
+          const paused = await outreachPauseRefusal([userId(req), ownerUserId]);
+          if (paused) return res.status(paused.status).json({ code: paused.code, message: paused.message });
+        }
         // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
         let unsubscribe: { body: string; headers?: Record<string, string> };
         try {

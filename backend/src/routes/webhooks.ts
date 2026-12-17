@@ -1583,6 +1583,15 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                         autoSendStatus = 'skipped_replied_unverified';
                       }
                     }
+                    // ENG-3401: the account-level outreach pause (strict: a pause that cannot be checked skips the send too). The draft is kept.
+                    if (!autoSendStatus) {
+                      const { outreachPauseRefusal } = await import('../services/outreachPause');
+                      const pauseRefusal = await outreachPauseRefusal([leadList.userId]);
+                      if (pauseRefusal) {
+                        console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${pauseRefusal.code}`);
+                        autoSendStatus = pauseRefusal.code === 'outreach_paused' ? 'skipped_outreach_paused' : 'skipped_outreach_pause_unverified';
+                      }
+                    }
 
                     if (!autoSendStatus) {
                       // Resolve sender

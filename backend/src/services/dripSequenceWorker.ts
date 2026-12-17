@@ -21,6 +21,7 @@ import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
 import { SenderLimitUnverifiedError } from './senderUsageTracker';
 import { SenderAddressNotAllowedError, SENDER_CHECK_UNAVAILABLE_CODE } from './senderAddressPolicy';
 import { escapeHtml } from './dripSequenceMergeFields';
+import { assertOutreachNotPaused, OutreachPausedError } from './outreachPause';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
@@ -105,6 +106,11 @@ const OUTREACH_HOLD_JITTER_MS = 2 * 60 * 60 * 1000;
 /** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
 const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
+// ENG-3401: an account whose outreach is paused is looked at again after this (plus jitter), so a resume takes effect within about half an hour
+// without a paused account's enrollments being claimed every 5-minute tick. A pause that could not be checked is looked at again sooner.
+const OUTREACH_PAUSE_SNOOZE_MS = 30 * 60 * 1000;
+const OUTREACH_PAUSE_JITTER_MS = 5 * 60 * 1000;
+const OUTREACH_PAUSE_UNVERIFIED_SNOOZE_MS = 10 * 60 * 1000;
 
 let heldValidationsInFlight = 0;
 const HELD_VALIDATIONS_MAX = 8;
@@ -262,6 +268,15 @@ async function runDuePass(): Promise<DripPassStats> {
         continue;
       }
       const guard = passGuard(enrollment);
+      if (err instanceof OutreachPausedError) {
+        // ENG-3401: the account's outreach is paused (or the pause could not be checked). Not an error and not a failure: hold the enrollment at
+        // its current step, send nothing, and look again later. Checked before SenderDailyLimitExceededError, which it extends.
+        const retryAt = new Date(Date.now() + (err.unverified ? OUTREACH_PAUSE_UNVERIFIED_SNOOZE_MS : OUTREACH_PAUSE_SNOOZE_MS + Math.floor(Math.random() * OUTREACH_PAUSE_JITTER_MS))).toISOString();
+        // ENG-3261: only while this pass still holds the row (the guard); when another server moved it on, nothing is written.
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: ${err.unverified ? 'the outreach pause could not be checked' : 'outreach is paused for this account'}`);
+        continue;
+      }
       if (err instanceof OutreachHeldError) {
         // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
         // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
@@ -394,6 +409,10 @@ async function processEnrollment(
 
   // Draft/paused sequences: skip silently (don't exit, just don't advance)
   if (sequence.status === 'draft' || sequence.status === 'paused') return;
+
+  // ENG-3401: the account-level outreach pause holds every step (email and LinkedIn) before anything else is looked at. sendAsSender checks it
+  // again right before an email goes out.
+  await assertOutreachNotPaused([enrollment.userId, (sequence as { userId?: string }).userId], 'sequence');
 
   // ENG-3261: a LinkedIn message after a request that will not go out on this pass (decided on our own records) is held before anything else, so no LinkedIn
   // reply check is made for it either: the reply watch reads the account's conversations meanwhile.
