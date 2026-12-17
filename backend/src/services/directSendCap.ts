@@ -75,7 +75,9 @@ export function mailboxCounterId(entries: CrmSender[]): string {
 export function recipientSlots(recipients: unknown[]): number {
   // The guard's reader also returns the part after an apostrophe (o'brien@ is looked up as brien@ too): that reading is not a second person.
   const read = new Set(recipients.flatMap((r) => addressesOf(r)));
-  const people = [...read].filter((a) => ![...read].some((b) => b !== a && b.endsWith(`'${a}`))).length;
+  const tails = new Set<string>(); // looked up, not compared pair by pair: a recipient text may hold tens of thousands of addresses
+  for (const a of read) for (let i = a.indexOf("'"); i !== -1; i = a.indexOf("'", i + 1)) tails.add(a.slice(i + 1));
+  const people = [...read].filter((a) => !tails.has(a)).length;
   // ...but a real second recipient can look like such a tail (o'neil@x and neil@x): also count the written pieces that hold an address, and take the higher.
   const pieces = new Set(recipients.flatMap((r) => (Array.isArray(r) ? r.flat(Infinity) : [r])).filter((r): r is string => typeof r === 'string')
     .flatMap((r) => r.split(/[,;]/)).map((p) => p.trim().toLowerCase()).filter((p) => p.includes('@'))).size;
