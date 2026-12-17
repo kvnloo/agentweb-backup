@@ -628,7 +628,12 @@ describe('a LinkedIn reply stops the sequence', () => {
   const reply = { id: 'm1', provider_id: 'pm1', is_sender: 0, sender_id: 'prov-ada', chat_type: 0, text: 'Yes please', timestamp: '2026-12-19T12:00:00Z' };
   const written = (over = {}) => enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1', ...over });
   const held = (hours: number) => { expect(li.sendMessage).not.toHaveBeenCalled(); expect(rows.e1).toMatchObject({ status: 'active', currentStep: 1 }); expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(hours * HOUR); };
-  beforeEach(() => { rows.e1 = written(); });
+  /** Our own member id on own-1, in the form LinkedIn shows in a conversation. */
+  const ME = 'ACoAAMe00000000000000000000000000000001';
+  beforeEach(() => {
+    rows.e1 = written();
+    li.getAccountMemberId.mockImplementation(async (id: string) => (id === 'own-1' ? ME : `member-of-${id}`));
+  });
 
   it('is read on the account that wrote, not on the default one', async () => {
     li.resolveAccountId.mockResolvedValue('own-2');
@@ -640,9 +645,9 @@ describe('a LinkedIn reply stops the sequence', () => {
   });
 
   it.each([
-    ['our own note in the conversation', { is_sender: 1, sender_id: 'member-of-own-1' }],
-    ['our own message reported as inbound', { sender_id: 'member-of-own-1' }],
-    ['our own message reported as inbound, in a conversation whose type is not given', { sender_id: 'member-of-own-1', chat_type: undefined }],
+    ['our own note in the conversation', { is_sender: 1, sender_id: ME }],
+    ['our own message reported as inbound', { sender_id: ME }],
+    ['our own message reported as inbound, in a conversation whose type is not given', { sender_id: ME, chat_type: undefined }],
     ['somebody else, in a conversation whose type is not given', { sender_id: 'prov-somebody', chat_type: undefined }],
     ['a group the lead is in', { chat_type: 1 }],
     ['a group, from the lead', { chat_type: 2, sender_id: 'prov-ada' }],
@@ -663,6 +668,37 @@ describe('a LinkedIn reply stops the sequence', () => {
     await tick();
     expect(rows.e1.status).toBe('exited:engagement');
     expect(li.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('our own id is the one the account has now: a message from it is ours, even when the id stored when we wrote differs', async () => {
+    rows.e1 = written({ linkedInSenderMemberId: 'ACoAAOld0000000000000000000000000000001' });
+    replies = [{ ...reply, sender_id: ME }];
+    await tick();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    expect(rows.e1.status).toBe('completed');
+  });
+
+  it('the live lookup fails: the id stored when we wrote is used', async () => {
+    rows.e1 = written({ linkedInSenderMemberId: ME });
+    li.getAccountMemberId.mockResolvedValue(null);
+    replies = [{ ...reply, sender_id: ME }];
+    await tick();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    rows.e1 = written({ linkedInSenderMemberId: ME });
+    replies = [{ ...reply, sender_id: 'ACoAAlead-in-another-form' }];
+    await tick();
+    expect(rows.e1.status).toBe('exited:engagement');
+  });
+
+  it('our own id is of another form than a conversation shows: only a message under the lead\'s own id counts', async () => {
+    li.getAccountMemberId.mockResolvedValue('urn:li:member:12345');
+    replies = [{ ...reply, sender_id: 'ACoAAsomebody' }];
+    await tick();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    rows.e1 = written();
+    replies = [reply];
+    await tick();
+    expect(rows.e1.status).toBe('exited:engagement');
   });
 
   it('our own member id not known (LinkedIn slow): only a message under the lead\'s own id counts', async () => {
@@ -894,8 +930,22 @@ describe('merge values in a note', () => {
     expect(li.sendInvitation.mock.calls[0][3]).toBe('Hi A$&b$`c of Engines Ltd');
   });
 
-  it('a value longer than 80 characters is never cut: the note is too long for this contact, and the step\'s choice decides', async () => {
-    const why = 'the note is too long for this contact (a merge field in it has more than 80 characters)';
+  it('a custom field is bounded only by the whole note\'s limit: a long one that fits goes out whole, one that does not makes the note too long', async () => {
+    lead = { ...lead, customFields: { hook: `Saw your talk on engines ${'y'.repeat(120)}` }, linkedinIdentityVerifiedAt: 'x', linkedinIdentityVerifiedUrl: URL };
+    seq.steps[0] = invite({ messageText: 'Hi {{firstName}}, {{customFields.hook}}' });
+    await tick();
+    expect(li.sendInvitation.mock.calls[0][3]).toBe(`Hi Ada, ${lead.customFields.hook}`);
+    rows.e1 = enrollment();
+    claims = {};
+    li.sendInvitation.mockClear();
+    lead = { ...lead, customFields: { hook: 'z'.repeat(250) } };
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    told('Connection request not sent: the note is too long for this contact (258 characters, your LinkedIn account allows 200).');
+  });
+
+  it('a name, company or other contact field longer than 80 characters is never cut: the note is too long for this contact, and the step\'s choice decides', async () => {
+    const why = 'the note is too long for this contact (a name, company or other contact field in it has more than 80 characters)';
     lead = { ...lead, company: `Engines ${'x'.repeat(80)}`, linkedinIdentityVerifiedAt: 'x', linkedinIdentityVerifiedUrl: URL };
     seq.steps[0] = invite({ messageText: 'Hi {{firstName}} of {{company}}' });
     await tick();

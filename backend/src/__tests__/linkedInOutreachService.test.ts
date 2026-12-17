@@ -2458,15 +2458,24 @@ describe('LinkedInOutreachService', () => {
       expect(result.map((m) => m.chat_type)).toEqual([0, 0]); // ENG-3261: whether this is a conversation with only this person
     });
 
-    it('oneToOne (ENG-3261): looks at several conversations and reads the first with only this person; only groups: nothing is read', async () => {
+    it('oneToOne (ENG-3261): reads every conversation with only this person among 10, merged newest first, each message once; only groups: nothing is read', async () => {
       const chats = mockUnipileClient.messaging.getAllChatsFromAttendee as jest.Mock;
       const read = mockUnipileClient.messaging.getAllMessagesFromChat as jest.Mock;
-      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'unknown' }, { id: 'one', type: 0 }] });
-      read.mockResolvedValueOnce({ items: [{ id: 'm', is_sender: 0, is_event: 0, sender_id: 'x', timestamp: '2026-01-01T00:00:00Z' }] });
+      const msg = (id: string, at: string) => ({ id, is_sender: 0, is_event: 0, sender_id: 'x', timestamp: at });
+      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'unknown' }, { id: 'one', type: 0 }, { id: 'two', type: 0 }] });
+      read.mockImplementation(async (p: any) => ({ items: p.chat_id === 'one'
+        ? [msg('a', '2026-01-01T00:00:00Z'), msg('b', '2026-01-03T00:00:00Z')]
+        : [msg('b', '2026-01-03T00:00:00Z'), msg('c', '2026-01-02T00:00:00Z')] }));
       const result = await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true });
       expect(chats).toHaveBeenLastCalledWith({ attendee_id: 'attendee-id', account_id: 'acct-1', limit: 10 });
-      expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ chat_id: 'one' }));
-      expect(result[0].chat_type).toBe(0);
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['one', 'two']);
+      expect(result.map((m) => m.id)).toEqual(['b', 'c', 'a']);
+      expect(result.every((m) => m.chat_type === 0)).toBe(true);
+      read.mockReset();
+      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'unknown' }] });
+      read.mockResolvedValueOnce({ items: [msg('d', '2026-01-01T00:00:00Z')] });
+      expect((await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).map((m) => m.id)).toEqual(['d']);
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['unknown']);
       read.mockClear();
       chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'channel', type: 2 }] });
       expect(await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).toEqual([]);
