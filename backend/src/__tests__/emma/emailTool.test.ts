@@ -17,6 +17,8 @@ const mockSendEmail = jest.fn();
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+const mockStopped = jest.fn().mockResolvedValue([]);
+jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a), authorOfMessage: async (_p: any, owner: string, account: string, id: any) => `author of ${owner}|${account}|${id}` }));
 jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -332,3 +334,27 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
   });
 });
 
+describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+    tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'someone@example.com', subject: 'Hi', body: 'Hello', ...extra }, { ...context, ...over });
+  beforeEach(() => {
+    mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm', threadId: 't' });
+    mockResolveEmailAccount.mockReset().mockResolvedValue({ ...ORG_SHARED_ACCOUNT, ownerUserId: OWNER_USER_ID });
+    mockStopped.mockReset().mockResolvedValue([]);
+  });
+
+  it.each([['with a user', false], ['in a scheduled run', true]])('refuses %s, acknowledged or not', async (_n, isUnattendedRun) => {
+    mockStopped.mockResolvedValue(['someone@example.com']);
+    expect(await send({ acknowledge_unverified: true }, { isUnattendedRun })).toMatchObject({ success: false, reason: 'replied' });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('marks a new email as outreach, an answer not, and checks whose message is answered in the owner\'s mailbox', async () => {
+    await send();
+    expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
+    await send({ reply_to_message_id: 'm7' });
+    expect(mockSendEmail.mock.calls[1][2]).not.toHaveProperty('outreach');
+    expect(mockStopped.mock.calls[1][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(await mockStopped.mock.calls[1][2]()).toBe(`author of ${OWNER_USER_ID}|${ACCOUNT_ID}|m7`);
+  });
+});
