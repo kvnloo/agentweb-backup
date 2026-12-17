@@ -141,3 +141,15 @@ describe('sweepGmailBounces: notices that are real or look real but are not abou
   });
 });
 
+describe('sweepGmailBounces: a recipient written as a quoted local part (Eve\'s own mailbox that merely contains a victim\'s address)', () => {
+  const EVIL = '"x<victim@live.example>"@evil.example';
+
+  it('never writes the victim off, even when both the delivery report and the sent email carry that string', async () => {
+    const n = notice({ headers: { 'in-reply-to': '<out-1@mail.gmail.com>', references: '<out-1@mail.gmail.com>', 'x-failed-recipients': EVIL }, deliveryStatusText: `Final-Recipient: rfc822; ${EVIL}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown` });
+    const p = provider([n], { 'out-1@mail.gmail.com': { recipients: ['victim@live.example'], subject: OUR_SUBJECT, from: 'me@gmail.com' } });
+    const r = await run(p);
+    expect(r.flagged).toBe(0);
+    expect(suppress).not.toHaveBeenCalled();
+  });
+});
+
