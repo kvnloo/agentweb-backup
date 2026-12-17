@@ -3,8 +3,11 @@
  *
  * The endpoint checks the sequence's template variables (email subject/body +
  * LinkedIn messageText) against the list's leads. If any supported variable is
- * missing for a lead, or any unsupported token is referenced, and `confirm` is
- * not set, it returns needsConfirmation WITHOUT enrolling.
+ * missing for a lead and `confirm` is not set, it returns needsConfirmation
+ * WITHOUT enrolling. An unsupported token ({{phone}}) is no longer a warning that
+ * `confirm` can override: since ENG-3401 it is refused with 422 (see
+ * sequences.unsupportedVariables.test.ts), so the fixture here holds supported
+ * variables only.
  */
 
 import request from 'supertest';
@@ -68,7 +71,7 @@ function seqWith(steps: any[]) {
 
 const emailStepWithGaps = {
   stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email',
-  subject: 'Hi {{firstName}} {{customFields.region}}', bodyHtml: '<p>{{phone}}</p>',
+  subject: 'Hi {{firstName}} {{customFields.region}}', bodyHtml: '<p>Hello</p>',
 };
 
 const threeLeads = [
@@ -104,7 +107,7 @@ describe('POST /:sequenceId/enrollments/by-list — variable-warning gating', ()
     expect(res.status).toBe(200);
     expect(res.body.needsConfirmation).toBe(true);
     expect(res.body.leadCount).toBe(3);
-    expect(res.body.warnings.unsupported).toContain('phone');
+    expect(res.body.warnings.unsupported).toEqual([]);
     expect(res.body.warnings.missing).toEqual([
       { variable: 'customFields.region', missing: 1, present: 2 },
     ]);
