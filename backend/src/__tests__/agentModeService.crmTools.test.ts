@@ -40,6 +40,7 @@ const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 // By default every lead is deliverable (these suites are about other things); the outreach gate's own tests set what they need.
 const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }));
 const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
+jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: jest.fn().mockResolvedValue(null) })); // ENG-3401: no holder records, the accounts' own records decide
 jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
