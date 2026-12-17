@@ -599,6 +599,7 @@ export class GmailService implements IEmailService {
       labelIds: labels,
       authenticationResults: (m.payload?.headers || []).find((h) => h.name?.toLowerCase() === 'authentication-results')?.value || undefined,
       toHeaders: (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'to').map((h) => h.value || ''),
+      fromHeaders: (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'from').map((h) => h.value || ''),
     };
   }
 
@@ -655,6 +656,38 @@ export class GmailService implements IEmailService {
       if (!pageToken) break;
     }
     return out;
+  }
+
+  /** The headers of mail this mailbox received since a time, newest first, without the bodies (which are read only for a reply to an email we sent). Read-only. */
+  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const max = Math.max(1, Math.min(query.max ?? 100, 200));
+    const out: ThreadMessage[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 5 && out.length < max; page++) {
+      const { data } = await this.withQuotaRetry(() =>
+        gmail.users.messages.list({ userId: 'me', q: `after:${after} -in:sent -in:drafts -in:chats -in:spam -in:trash`, maxResults: 500, pageToken })
+      );
+      for (const ref of data.messages || []) {
+        if (out.length >= max) break;
+        if (!ref.id || query.skip?.(ref.id)) continue;
+        const { data: m } = await this.withQuotaRetry(() =>
+          gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['From', 'In-Reply-To', 'References', 'Authentication-Results'] })
+        );
+        out.push(this.toThreadMessage(m));
+      }
+      pageToken = data.nextPageToken || undefined;
+      if (!pageToken) break;
+    }
+    return out;
+  }
+
+  /** One message in full, by its Gmail id. Read-only. */
+  async getInboundMessage(userId: string, accountId: string, messageId: string): Promise<ThreadMessage> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' }));
+    return this.toThreadMessage(data);
   }
 
   /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
