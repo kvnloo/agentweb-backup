@@ -5,7 +5,7 @@ import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
-import { crmDb, taskDb, subscriberDb, userDb, orgDb } from '../services/db';
+import { crmDb, taskDb, subscriberDb, userDb, orgDb, type User } from '../services/db';
 import { resolveOrgProfileField } from '../services/orgProfileResolver';
 import {
   canAccessCrmList,
@@ -278,7 +278,8 @@ import {
 import { SENDER_NOT_ALLOWED_CODE } from '../services/senderAddressPolicy';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
-import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError, EMAIL_DOMAIN_NOT_YOURS_MESSAGE, mayTakeUpEmailDomain, recordEmailDomainHolder } from '../services/emailDomainClaimService';
+import { releaseEmailDomainClaim, confirmEmailDomainClaim } from '../services/emailDomainClaimService';
+import { assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6154,8 +6155,10 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid domain format' });
     }
 
+    assertRegistrableDomain(normalizedDomain);
+
     // Check if another user already has this domain — fast-fail UX check only (eventually
-    // consistent scan, TOCTOU-prone on its own); claimEmailDomain() below is the actual
+    // consistent scan, TOCTOU-prone on its own); claimForRegistration() below is the actual
     // cross-user correctness guarantee (ENG-265: this legacy singular route previously bypassed
     // that protocol entirely, letting it race the plural route's own protection).
     const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
@@ -6164,70 +6167,31 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
-    try {
-      await claimEmailDomain(userId, normalizedDomain);
-    } catch (claimError: any) {
-      if (claimError instanceof EmailDomainAlreadyClaimedError) {
-        return res.status(409).json({ message: 'This domain is already in use by another account' });
-      }
-      throw claimError;
-    }
+    const user = await userDb.getUserById(userId);
+    const account = { userId, orgId: user?.orgId };
+    // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
+    await claimForRegistration(normalizedDomain, userId);
 
     try {
-      // Check if domain already exists in Resend
-      const existingDomains = await resendService.listDomains();
-      const existingDomain = existingDomains.find(d => d.name.toLowerCase() === normalizedDomain);
-
-      // ENG-3401: a domain already in our Resend account is taken up only by the account (or organization) it was last registered to.
-      if (existingDomain && !usersWithDomain.some(u => u.userId === userId) && !(await mayTakeUpEmailDomain(normalizedDomain, userId))) {
+      const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
+      if (!domainDetails) {
         await releaseEmailDomainClaim(normalizedDomain, userId);
-        return res.status(409).json({ code: 'domain_not_yours', message: EMAIL_DOMAIN_NOT_YOURS_MESSAGE });
-      }
-
-      if (existingDomain) {
-        // Domain already exists in Resend — return its current status and records
-        const domainDetails = await resendService.getDomain(existingDomain.id);
-        if (!domainDetails) {
-          await releaseEmailDomainClaim(normalizedDomain, userId);
-          return res.status(500).json({ message: 'Failed to retrieve existing domain details' });
-        }
-
-        // Save the resend domain ID and domain to the user record
-        await recordEmailDomainHolder(normalizedDomain, userId);
-        await userDb.updateUser(userId, {
-          emailDomain: normalizedDomain,
-          resendDomainId: existingDomain.id,
-        });
-        await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-          console.error(`CRITICAL: failed to confirm email domain claim for "${normalizedDomain}" (user ${userId}) after retries — claim may expire and be taken over:`, e));
-
-        return res.json({
-          message: 'Domain already registered in Resend',
-          domain: domainDetails,
-          alreadyExists: true,
-        });
-      }
-
-      // Create new domain in Resend
-      const result = await resendService.createDomain(normalizedDomain);
-      if (!result) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
-        return res.status(500).json({ message: 'Failed to create domain in Resend' });
+        return res.status(500).json({ message: plan.kind === 'take' ? 'Failed to retrieve existing domain details' : 'Failed to create domain in Resend' });
       }
 
       // Save the resend domain ID and domain to the user record
-      await recordEmailDomainHolder(normalizedDomain, userId);
+      if (user) await letGoOfReplacedDomain(user as User, normalizedDomain);
       await userDb.updateUser(userId, {
         emailDomain: normalizedDomain,
-        resendDomainId: result.id,
+        resendDomainId: domainDetails.id,
       });
       await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) =>
         console.error(`CRITICAL: failed to confirm email domain claim for "${normalizedDomain}" (user ${userId}) after retries — claim may expire and be taken over:`, e));
 
-      res.json({
-        message: 'Domain created successfully. Add the DNS records below to verify.',
-        domain: result,
-      });
+      res.json(plan.kind === 'take'
+        ? { message: 'Domain already registered in Resend', domain: domainDetails, alreadyExists: true }
+        : { message: 'Domain created successfully. Add the DNS records below to verify.', domain: domainDetails });
     } catch (innerError) {
       // The claim succeeded but a later step didn't — release it so the domain isn't
       // permanently stuck unclaimable by anyone.
@@ -6236,6 +6200,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       throw innerError;
     }
   } catch (error: any) {
+    if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
     console.error('Error creating email domain:', error);
     res.status(500).json({ message: error.message || 'Failed to create email domain' });
   }
@@ -6267,8 +6232,7 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
     // no-op if this domain predates the claim protocol and was never actually claimed) via the
     // conditional delete already inside releaseEmailDomainClaim.
     if (user.emailDomain) {
-      await recordEmailDomainHolder(user.emailDomain.trim().toLowerCase(), userId); // ENG-3401: so it can be registered again by the same account
-      await releaseEmailDomainClaim(user.emailDomain, userId);
+      await letGoOfEmailDomain(user.emailDomain, user as User); // ENG-3401: also records whose it was, so it can be registered again by the same account
     }
 
     // Clear domain fields from user record (don't delete from Resend — may be shared or reused)
@@ -6462,6 +6426,8 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid domain format' });
     }
 
+    assertRegistrableDomain(normalizedDomain);
+
     const user = await userDb.getUserById(userId);
     // Real, stored array — this (not the effective one below) is what the CAS write further
     // down is based on and conditioned against; the synthesized legacy entry was never actually
@@ -6489,50 +6455,28 @@ router.post('/email-domains', async (req: Request, res: Response) => {
 
     // Check if another user already has this domain (legacy scalar or emailDomains[]).
     // This is a fast-fail UX check only (eventually-consistent scan, TOCTOU-prone on its
-    // own) — claimEmailDomain() below is the actual cross-user correctness guarantee.
+    // own) — claimForRegistration() below is the actual cross-user correctness guarantee.
     const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
     if (otherUserWithDomain) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
+    // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
+    const account = { userId, orgId: user?.orgId };
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
+
     // ENG-265: atomic global claim — makes cross-user "first writer wins" actually hold even
     // when two different users' requests race past the scan check above at the same time.
-    try {
-      await claimEmailDomain(userId, normalizedDomain);
-    } catch (claimError: any) {
-      if (claimError instanceof EmailDomainAlreadyClaimedError) {
-        return res.status(409).json({ message: 'This domain is already in use by another account' });
-      }
-      throw claimError;
-    }
+    await claimForRegistration(normalizedDomain, userId);
 
     try {
-      // Check if domain already exists in Resend
-      const resendDomains = await resendService.listDomains();
-      const existingResendDomain = resendDomains.find(d => d.name.toLowerCase() === normalizedDomain);
-
-      // ENG-3401: a domain already in our Resend account is taken up only by the account (or organization) it was last registered to.
-      if (existingResendDomain && !usersWithDomain.some(u => u.userId === userId) && !(await mayTakeUpEmailDomain(normalizedDomain, userId))) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
-        return res.status(409).json({ code: 'domain_not_yours', message: EMAIL_DOMAIN_NOT_YOURS_MESSAGE });
-      }
-
-      let domainResult: { id: string; name: string; status: string; records: any[] } | null;
-      let alreadyExists = false;
-      if (existingResendDomain) {
-        domainResult = await resendService.getDomain(existingResendDomain.id);
-        alreadyExists = true;
-      } else {
-        domainResult = await resendService.createDomain(normalizedDomain);
-      }
-
+      const alreadyExists = plan.kind === 'take';
+      const domainResult = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
       if (!domainResult) {
         await releaseEmailDomainClaim(normalizedDomain, userId);
         return res.status(500).json({ message: 'Failed to register domain in Resend' });
       }
-
-      await recordEmailDomainHolder(normalizedDomain, userId);
 
       const newEntry = {
         id: domainResult.id,
@@ -6571,6 +6515,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
           if (freshDomains.some((d: SenderDomainEntry) => d.domain === normalizedDomain)) {
             // We already hold the claim, so this can only be our own retry/duplicate
             // submission, not another user — nothing to release, the entry is already there.
+            await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) => console.error(`Failed to confirm email domain claim for "${normalizedDomain}":`, e));
             return res.status(409).json({ message: 'You have already registered this domain' });
           }
           // Re-check the cap against the fresh count, not just the value read at the top of the
@@ -6621,6 +6566,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       throw innerError;
     }
   } catch (error: any) {
+    if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
     console.error('Error creating email domain:', error);
     res.status(500).json({ message: error.message || 'Failed to create email domain' });
   }
@@ -6694,8 +6640,7 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
     // ConditionalCheckFailedException is already treated as a no-op inside the service), so a
     // retry after a real failure here is always safe, whereas the reverse order risks a
     // permanent lockout with nothing to retry against.
-    await recordEmailDomainHolder(removedEntry.domain.trim().toLowerCase(), userId); // ENG-3401: so it can be registered again by the same account
-    await releaseEmailDomainClaim(removedEntry.domain, userId);
+    await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId }); // ENG-3401: also records whose it was, so it can be registered again by the same account
 
     // The removed entry can be a legacy scalar-field domain that was never actually persisted
     // in emailDomains[] — there's no array element to filter out. Clear the scalar fields
@@ -6892,7 +6837,7 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
     let recipientRefusal = await doNotContactRefusal([userId, list.userId], lead.email);
     if (!recipientRefusal) {
       recipientRefusal = await undeliverableRefusal([userId, list.userId], lead.email, lead);
-      if (recipientRefusal?.code === 'undeliverable' && (await isReplyToReceivedEmail([userId, list.userId], lead.email, messageId))) recipientRefusal = null;
+      if (recipientRefusal?.code === 'undeliverable' && (await isReplyToReceivedEmail([userId, list.userId], lead.email, messageId, senderEmail))) recipientRefusal = null;
     }
     if (recipientRefusal) return res.status(recipientRefusal.status).json({ code: recipientRefusal.code, message: recipientRefusal.message });
 

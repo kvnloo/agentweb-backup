@@ -46,6 +46,9 @@ import { findPhoneMatch } from '../services/phoneLeadMatch';
 import { upsertSessionLead } from '../services/sessionUpsertService';
 import { claimLeadSubmission, completeLeadSubmission, releaseLeadSubmission, resolveSubmissionKey } from '../services/leadSubmissionIdempotency';
 import { senderAddressProblem, formatFromLine } from '../services/senderAddressPolicy';
+import { leadAddressVerdicts } from '../services/contactGuard';
+import { emailTrust } from '../services/emailTrust';
+import { getGroupEmailRecipientIssue } from '../utils/groupEmailRecipientValidation';
 
 // ─── HubSpot signature helpers ────────────────────────────────────────────────
 
@@ -1555,6 +1558,16 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                     if (!autoSendStatus && isPushedToLemlist(freshLead ?? lead)) {
                       console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} is being emailed through Lemlist`);
                       autoSendStatus = 'skipped_lemlist';
+                    }
+
+                    // ENG-3401: nor when the address opted out on another lead of this account, or validation found it undeliverable. A check that fails sends nothing.
+                    if (!autoSendStatus) {
+                      const address = String(leadEmail).trim().toLowerCase();
+                      const verdict = getGroupEmailRecipientIssue(address) !== 'malformed' ? await leadAddressVerdicts([leadList.userId], [address]).then((m) => m.get(address)).catch(() => undefined) : undefined;
+                      if (verdict?.blocked) autoSendStatus = 'skipped_do_not_contact';
+                      else if (!verdict || verdict.unsure) autoSendStatus = 'skipped_contact_check_failed';
+                      else if ((verdict.trust === 'unvalidated' ? emailTrust(freshLead ?? lead) : verdict.trust) === 'undeliverable') autoSendStatus = 'skipped_undeliverable';
+                      if (autoSendStatus) console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${autoSendStatus}`);
                     }
 
                     if (!autoSendStatus) {
