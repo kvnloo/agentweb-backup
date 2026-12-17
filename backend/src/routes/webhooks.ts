@@ -45,6 +45,7 @@ import { fillBlankCustomFields, phoneDedupeKey, phoneNamesConflict, phoneNameSee
 import { findPhoneMatch } from '../services/phoneLeadMatch';
 import { upsertSessionLead } from '../services/sessionUpsertService';
 import { claimLeadSubmission, completeLeadSubmission, releaseLeadSubmission, resolveSubmissionKey } from '../services/leadSubmissionIdempotency';
+import { senderAddressProblem, formatFromLine } from '../services/senderAddressPolicy';
 
 // ─── HubSpot signature helpers ────────────────────────────────────────────────
 
@@ -1594,9 +1595,13 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       } else if (!senderEmail || !senderFromName) {
                         console.error('Auto send skipped: no sender configured for user', leadList.userId);
                         autoSendStatus = 'skipped_no_sender';
+                      } else if (await senderAddressProblem(leadList.userId, senderEmail, senderFromName)) {
+                        // ENG-3401: the sender address must be on one of the list owner's own sending domains.
+                        console.error('Auto send skipped: the sender address is not on a sending domain of this account', leadList.userId);
+                        autoSendStatus = 'skipped_sender_not_allowed';
                       } else {
                         try {
-                          const from = `${senderFromName} <${senderEmail}>`;
+                          const from = formatFromLine(senderEmail, senderFromName);
                           await resendService.sendEmail({
                             from,
                             to: leadEmail,
