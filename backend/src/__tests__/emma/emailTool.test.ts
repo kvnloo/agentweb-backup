@@ -21,6 +21,8 @@ const mockStopped = jest.fn().mockResolvedValue([]);
 jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
 const mockRecord = jest.fn();
 jest.mock('../../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../../services/outreachPause', () => ({ ...jest.requireActual('../../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -371,5 +373,42 @@ describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
     expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
     expect(mockStopped.mock.calls[0][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
     expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emma:email', userId: OWNER_USER_ID }));
+  });
+});
+
+describe('email send and the account-level outreach pause (ENG-3401)', () => {
+  it('a paused account sends nothing, uses no slot, and is told only the owner can resume; reading mail still works', async () => {
+    const { outreachPauseRefusal } = jest.requireMock('../../services/outreachPause');
+    mockResolveEmailAccount.mockResolvedValue(ORG_SHARED_ACCOUNT);
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockReset().mockResolvedValue(null); mockSendEmail.mockClear();
+    mockSearchEmails.mockResolvedValue([{ id: 'm1' }]);
+    outreachPauseRefusal.mockResolvedValue({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b', acknowledge_unverified: true }, context as any);
+    expect(r).toEqual({ success: false, blocked: true, reason: 'outreach_paused', error: 'Outreach is paused for this account.' });
+    expect(outreachPauseRefusal).toHaveBeenCalledWith([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    expect(await tool.execute({ action: 'search', account_id: ACCOUNT_ID, query: 'q' }, context as any)).toEqual(expect.objectContaining({ count: 1 }));
+    outreachPauseRefusal.mockResolvedValue(null);
+  });
+});
+
+describe('pause_outreach (ENG-3401)', () => {
+  const pauseTool = emmaToolRegistry.getTool('pause_outreach')!;
+  const pauseModule = jest.requireMock('../../services/outreachPause');
+  beforeEach(() => { pauseModule.pauseOutreach = jest.fn().mockResolvedValue({ paused: true }); });
+
+  it.each([[false, 'emma'], [true, 'emma_unattended']])('pauses as an agent (unattended %p)', async (isUnattendedRun, via) => {
+    const r: any = await pauseTool.execute({ reason: 'customer asked' }, { ...context, isUnattendedRun } as any);
+    expect(r).toEqual(expect.objectContaining({ success: true, paused: true }));
+    expect(pauseModule.pauseOutreach).toHaveBeenCalledWith(CALLER_USER_ID, { userId: CALLER_USER_ID, kind: 'agent', via }, 'customer asked');
+  });
+
+  it('needs a reason, refuses a share-link visitor, and offers no way to resume', async () => {
+    expect(await pauseTool.execute({ reason: ' ' }, context as any)).toEqual(expect.objectContaining({ success: false }));
+    expect(await pauseTool.execute({ reason: 'x' }, { ...context, restrictionProfile: 'share_visitor' } as any)).toEqual(expect.objectContaining({ blocked: true }));
+    expect(pauseModule.pauseOutreach).not.toHaveBeenCalled();
+    expect(Object.keys((pauseTool.definition as any).inputSchema.properties)).toEqual(['reason']);
+    expect(emmaToolRegistry.getAllTools().map((t: any) => t.name).filter((n: string) => /(resume|unpause).*outreach|outreach.*(resume|unpause)/.test(n))).toEqual([]);
   });
 });

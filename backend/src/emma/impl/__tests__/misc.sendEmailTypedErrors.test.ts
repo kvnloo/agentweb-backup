@@ -10,6 +10,8 @@ const mockResolveSenderForSend = jest.fn();
 const mockSendAsSender = jest.fn();
 class MockSenderDailyLimitExceededError extends Error {}
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../../../services/outreachPause', () => ({ ...jest.requireActual('../../../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../../../services/crmSenderService', () => ({
   resolveSenderForSend: (...a: any[]) => mockResolveSenderForSend(...a),
 }));
@@ -178,4 +180,10 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     const r = await sendEmailFromConfiguredSender('u1', valid, senders([resendSender]));
     expect(r).toMatchObject({ success: true, emailId: 'm1', from: 'ops@example.test' });
   });
+});
+
+it('ENG-3401: a paused account is a refusal that says so, not a daily limit or a failed provider', async () => {
+  const { OutreachPausedError, OUTREACH_PAUSED_MESSAGE } = jest.requireMock('../../../services/outreachPause');
+  mockSendAsSender.mockRejectedValue(new OutreachPausedError('s1'));
+  expect(await sendEmailFromConfiguredSender('u1', valid, senders([resendSender]))).toEqual(expect.objectContaining({ success: false, blocked: true, reason: 'outreach_paused', code: 423, error: OUTREACH_PAUSED_MESSAGE }));
 });

@@ -86,6 +86,7 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       },
       secret: "svc-secret",
       enabled: () => flags.enabled,
+      outreachPaused: async () => null,
       now: () => new Date(clock),
       sleep: async () => {},
       track: (_n, job) => { jobs.push(job); return job; },
@@ -102,6 +103,38 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
     return p.preview;
   }
   const go = (token: string, over: Record<string, any> = {}) => ({ token, acknowledgements: { lawfulBasis: true }, ...over });
+
+  describe("the account-level outreach pause (ENG-3401)", () => {
+    it.each([["outreach_paused", 423], ["outreach_pause_unverified", 503]] as const)("%s: nothing starts and Smartlead gets no lead", async (code, status) => {
+      const e = env();
+      const p = await approve(e);
+      e.deps.outreachPaused = async () => code;
+      expect(await e.svc.start("owner", go(p.token!))).toMatchObject({ ok: false, status, code });
+      await drain(e);
+      expect(e.leads.some(l => l.system)).toBe(false);
+    });
+
+    it("a pause after the start stops the run before its next batch, it cannot be resumed while paused, and it finishes once outreach is resumed", async () => {
+      const e = env();
+      const p = await approve(e);
+      let code: "outreach_paused" | null = null;
+      const asked: string[][] = [];
+      e.deps.outreachPaused = async ids => { asked.push(ids); return code; };
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      code = "outreach_paused"; // the worker has not reached its first batch yet
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "paused", pauseReason: "outreach_paused" });
+      expect(e.leads.some(l => l.system)).toBe(false);
+      expect(asked.at(-1)).toEqual(["owner", "owner", "owner"]); // the pusher, the connection's owner, the list's owner
+      expect(await e.svc.resume("owner", started.run.runId)).toMatchObject({ ok: false, status: 423, code: "outreach_paused" });
+      code = null;
+      expect((await e.svc.resume("owner", started.run.runId)).ok).toBe(true);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+      expect(e.leads.every(l => l.system)).toBe(true);
+    });
+  });
 
   describe("preview", () => {
     it("works for the owner and returns a token", async () => {

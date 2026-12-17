@@ -1,0 +1,124 @@
+/** ENG-3401: who may pause and who may resume, through the real auth middleware with really signed tokens. Only the records are in memory. */
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-for-outreach-pause';
+
+const rows = new Map<string, string>();
+const users: Record<string, any> = {
+  owner: { userId: 'owner', email: 'owner@x.test', orgId: 'o1', orgRole: 'owner', roles: ['customer'] },
+  orgadmin: { userId: 'orgadmin', email: 'orgadmin@x.test', orgId: 'o1', orgRole: 'admin', roles: ['customer'] },
+  member: { userId: 'member', email: 'member@x.test', orgId: 'o1', orgRole: 'member', roles: ['customer'] },
+  solo: { userId: 'solo', email: 'solo@x.test', roles: ['customer'] },
+  staff: { userId: 'staff', email: 'staff@agentweb.test', isAdmin: true, roles: ['partner'] },
+};
+const mockSetSetting = jest.fn(async () => ({}));
+const mockDeleteSetting = jest.fn(async () => undefined);
+jest.mock('../../services/settingsService', () => ({
+  settingsService: {
+    getSetting: jest.fn(async () => null),
+    getSettingConsistent: jest.fn(async (n: string) => (rows.has(n) ? { settingName: n, settingValue: rows.get(n) } : null)),
+    setSettingIfAbsent: jest.fn(async (n: string, v: string) => { if (rows.has(n)) return false; rows.set(n, v); return true; }),
+    setSettingIfValueMatches: jest.fn(async (n: string, v: string) => { rows.set(n, v); }),
+    setSetting: (...a: any[]) => (mockSetSetting as any)(...a),
+    deleteSetting: (...a: any[]) => (mockDeleteSetting as any)(...a),
+  },
+}));
+jest.mock('../../services/db', () => ({
+  userDb: { getUserById: jest.fn(async (id: string) => users[id]), getUserByIdConsistent: jest.fn(async (id: string) => users[id]) },
+  orgDb: { getOrgById: jest.fn(async () => ({ orgId: 'o1', ownerUserId: 'owner' })) },
+}));
+jest.mock('../../services/linkedInOutreachService', () => ({ linkedInOutreachService: {} }));
+jest.mock('../../services/agentModeService', () => ({ agentModeService: {} }));
+
+import { getJwtSecret } from '../../config/jwt';
+import { generateSelfCallToken } from '../../mcp/server/httpClient';
+import { mintDelegateToken } from '../../services/delegateAccessToken';
+import outreachPauseRoutes from '../outreachPause';
+import settingsRoutes from '../settings';
+
+const app = express();
+app.use(express.json());
+app.use('/api/outreach-pause', outreachPauseRoutes);
+app.use('/api/settings', settingsRoutes);
+
+const login = (id: string, extra: object = {}) => jwt.sign({ userId: id, email: users[id].email, ...extra }, getJwtSecret(), { expiresIn: '1h' });
+const call = (path: string, token: string, body: object = { reason: 'because' }) => request(app).post(`/api/outreach-pause/${path}`).set('Authorization', `Bearer ${token}`).send(body);
+const status = async (token: string) => (await request(app).get('/api/outreach-pause').set('Authorization', `Bearer ${token}`)).body;
+
+const AGENTS: Array<[string, (id: string) => string, string]> = [
+  ['an MCP or Emma self-call', (id) => generateSelfCallToken({ ...users[id], isAdmin: false }), 'mcp'],
+  ['a self-call with admin rights', (id) => generateSelfCallToken({ ...users[id], isAdmin: true }), 'mcp'],
+  ['an outside agent with an API key', (id) => generateSelfCallToken({ ...users[id], isAdmin: false }, undefined, undefined, true), 'api_key'],
+  ['a staff or tool delegate session', (id) => mintDelegateToken(users.staff, users[id], '5m'), 'delegated'],
+];
+
+beforeEach(() => { rows.clear(); jest.clearAllMocks(); jest.spyOn(console, 'log').mockImplementation(() => undefined); jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+
+describe.each(AGENTS)('%s', (_name, token, via) => {
+  it.each(['owner', 'solo'])('can pause but not resume, for %s', async (id) => {
+    const paused = await call('pause', token(id));
+    expect(paused.status).toBe(200);
+    expect(paused.body).toEqual(expect.objectContaining({ paused: true, recentChanges: [expect.objectContaining({ action: 'pause', via, reason: 'because' })] }));
+    const before = [...rows.values()];
+    const refused = await call('unpause', token(id));
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe('unpause_not_allowed');
+    expect([...rows.values()]).toEqual(before);
+    expect((await status(token(id))).canResume).toBe(false);
+  });
+});
+
+it('a delegate pause is recorded as the staff member behind it', async () => {
+  const r = await call('pause', mintDelegateToken(users.staff, users.solo, '5m'));
+  expect(r.body.recentChanges[0]).toEqual(expect.objectContaining({ actorUserId: 'staff', actorEmail: 'staff@agentweb.test' }));
+});
+
+it.each(['owner', 'orgadmin', 'solo'])('%s can resume in their own login session, and it is recorded', async (id) => {
+  await call('pause', login(id));
+  expect((await status(login(id))).canResume).toBe(true);
+  const r = await call('unpause', login(id), { reason: 'list is clean' });
+  expect(r.status).toBe(200);
+  expect(r.body).toEqual(expect.objectContaining({ paused: false, changed: true }));
+  expect(r.body.recentChanges).toContainEqual(expect.objectContaining({ action: 'unpause', actorUserId: id, actorKind: 'human', via: 'session', reason: 'list is clean' }));
+});
+
+it('a plain member can pause the org but not resume it', async () => {
+  expect((await call('pause', login('member'))).status).toBe(200);
+  expect((await status(login('owner'))).paused).toBe(true);
+  expect((await call('unpause', login('member'))).status).toBe(403);
+});
+
+it('claims a caller writes into the body, the headers or an ordinary token do not help', async () => {
+  await call('pause', login('member'));
+  const r = await request(app).post('/api/outreach-pause/unpause').set('Authorization', `Bearer ${login('member', { isAdmin: true, orgRole: 'owner' })}`)
+    .set('x-user-id', 'owner').send({ reason: 'x', userId: 'owner', orgRole: 'owner', isSelfCall: false, scopes: [{ kind: 'org', id: 'o1' }] });
+  expect(r.status).toBe(403);
+  expect((await call('unpause', 'not-a-token')).status).toBe(401);
+});
+
+it('a share-link visitor can neither read, pause nor resume', async () => {
+  const visitor = generateSelfCallToken({ ...users.solo, isAdmin: false }, 'share_visitor');
+  expect((await call('pause', visitor)).status).toBe(403);
+  expect((await call('unpause', visitor)).status).toBe(403);
+  expect((await request(app).get('/api/outreach-pause').set('Authorization', `Bearer ${visitor}`)).status).toBe(403);
+  expect(rows.size).toBe(0);
+});
+
+it.each([{}, { reason: '' }, { reason: ' \u200b ' }, { reason: 5 }, { reason: ['x'] }])('a change needs a reason (%p)', async (body) => {
+  expect((await call('pause', login('solo'), body)).status).toBe(400);
+  expect(rows.size).toBe(0);
+});
+
+it('the generic admin settings routes cannot write or delete a pause', async () => {
+  const admin = { Authorization: `Bearer ${login('staff')}` };
+  const name = 'outreach_pause:user:solo';
+  const off = JSON.stringify({ paused: false, audit: [] });
+  expect((await request(app).post('/api/settings').set(admin).send({ settingName: name, settingValue: off })).status).toBe(403);
+  expect((await request(app).put(`/api/settings/${encodeURIComponent(name)}`).set(admin).send({ settingValue: off })).status).toBe(403);
+  expect((await request(app).delete(`/api/settings/${encodeURIComponent(name)}`).set(admin)).status).toBe(403);
+  expect(mockSetSetting).not.toHaveBeenCalled();
+  expect(mockDeleteSetting).not.toHaveBeenCalled();
+  expect((await request(app).put('/api/settings/some-setting').set(admin).send({ settingValue: 'x' })).status).toBe(200);
+});
