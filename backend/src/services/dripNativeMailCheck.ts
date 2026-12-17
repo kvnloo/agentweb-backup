@@ -175,10 +175,12 @@ const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, 
  * just does not write the lead off.
  */
 export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds' | 'authenticationResults'>): boolean {
-  if (addressOf(String(m.from ?? '')) !== 'mailer-daemon@googlemail.com') return false;
+  // The raw From header, strictly: `Name <mailer-daemon@googlemail.com>` or the bare address, with no comment or second address around it (a parser that reads "the last <...>"
+  // would take it out of `(<mailer-daemon@googlemail.com>) postmaster@attacker.example`).
+  if (!/^(?:[^()<>@,;:\\"\[\]]*|\s*"[^"\\]*"\s*)<mailer-daemon@googlemail\.com>\s*$|^\s*mailer-daemon@googlemail\.com\s*$/i.test(String(m.from ?? ''))) return false;
   if ((m.labelIds ?? []).some((l) => l === 'SPAM' || l === 'TRASH')) return false;
-  const auth = String(m.authenticationResults ?? '');
-  return /^\s*mx\.google\.com\s*;/i.test(auth) && /dkim=pass[^;]*header\.[id]=@?googlemail\.com/i.test(auth);
+  // Google's own first result, DKIM first, signed for exactly googlemail.com (not a longer domain that starts with it).
+  return /^\s*mx\.google\.com\s*;\s*dkim=pass\s+header\.i=@googlemail\.com(?=[\s;])/i.test(String(m.authenticationResults ?? ''));
 }
 
 /** The verdict and whether a hard one rests on a status code (`byCode`) or only on words in the notice. */
@@ -196,11 +198,12 @@ export function classifyNativeBounceWithBasis(
   // ...and neither is a labelled `Subject:` line of the body, nor our subject wherever else it is echoed.
   text = text.replace(/^[ \t>]*(?:subject|betreff|objet|asunto|oggetto|assunto)[ \t]*:.*$/gim, ' ');
   const echoed = String(sentSubject ?? '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
-  if (echoed.length >= 6 && echoed.length <= 300) text = text.replace(/\s+/g, ' ').replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' ');
+  if (echoed.length >= 10 && echoed.length <= 300 && /\s/.test(echoed)) text = text.replace(/\s+/g, ' ').replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' '); // a phrase only: a one-word subject would delete words from the server's own text
 
   // A refusal of OUR sender address (Exim's sender callout: "Verification failed for <me@ourco.com> ... 550 5.1.1 ... User unknown") quotes a status code that says
   // nothing about the recipient: it is a policy refusal, whatever code it quotes.
-  if (/sender verify failed|sender address rejected|verification failed for\s*</i.test(`${report}\n${text}`)) return { kind: 'policy', byCode: false };
+  const calloutAbout = /verification failed for\s*<([^>\s]+)>/i.exec(`${report}\n${text}`)?.[1]?.toLowerCase();
+  if (/sender verify failed|sender address rejected/i.test(`${report}\n${text}`) || (calloutAbout && calloutAbout !== (to ? addressOf(to) : undefined))) return { kind: 'policy', byCode: false };
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';

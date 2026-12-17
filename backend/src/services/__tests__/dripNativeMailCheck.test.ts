@@ -545,7 +545,16 @@ describe('only Gmail\'s own notice can write a lead off', () => {
     ['a header that Google did not write first', { ...ok, authenticationResults: 'attacker.example; dkim=pass header.i=@googlemail.com' }],
     ['a failed DKIM', { ...ok, authenticationResults: 'mx.google.com; dkim=fail header.i=@googlemail.com' }],
     ['DKIM passed for another domain', { ...ok, authenticationResults: 'mx.google.com; dkim=pass header.i=@attacker.example' }],
+    ['a DKIM domain that only STARTS with googlemail.com', { ...ok, authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com.attacker.example; spf=pass' }],
+    ['"dkim=pass header.i=@googlemail.com" only inside another result (an SPF mailfrom text)', { ...ok, authenticationResults: 'mx.google.com; spf=pass (google.com: domain of dkim=passheader.i=googlemail.com@attacker.example designates 1.2.3.4) smtp.mailfrom=dkim=pass header.i=@googlemail.com' }],
+    ['the bounce address inside a comment, with the real sender after it', { ...ok, from: '(<mailer-daemon@googlemail.com>) postmaster@attacker.example' }],
+    ['the bounce address in a trailing comment', { ...ok, from: 'postmaster@attacker.example (<mailer-daemon@googlemail.com>) (x)' }],
+    ['two addresses', { ...ok, from: 'Mail <mailer-daemon@googlemail.com>, postmaster@attacker.example' }],
   ])('refuses %s', (_name, m) => expect(isAuthenticGmailNotice(m as any)).toBe(false));
+
+  it.each(['mailer-daemon@googlemail.com', 'MAILER-DAEMON@GOOGLEMAIL.COM', '"Mail Delivery Subsystem" <mailer-daemon@googlemail.com>', 'Mail Delivery Subsystem <Mailer-Daemon@googlemail.com>'])('accepts the From %j', (from) => {
+    expect(isAuthenticGmailNotice({ ...ok, from })).toBe(true);
+  });
 
   it('a hard bounce from anyone else is still a hard bounce for the enrollment but is never proven', () => {
     const sent = { id: 's', isCorrelatedSend: true, fromMailbox: true, from: 'me@ourco.com', subject: 'Hi', headers: { 'message-id': '<out@x>' }, bodyText: 'hello', receivedAt: '2026-12-01T10:00:00Z', labelIds: ['SENT'] } as any;
@@ -561,6 +570,21 @@ describe('a refusal of OUR sender address says nothing about the recipient', () 
   it('Exim sender callout quoting a 5.1.1 for our own address is a policy refusal, not a dead recipient', () => {
     const report = 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.0.0\nDiagnostic-Code: smtp; 550-Verification failed for <me@ourco.com>\n 550-Called: 192.0.2.10\n 550-Sent: RCPT TO:<me@ourco.com>\n 550-Response: 550 5.1.1 <me@ourco.com>: Recipient address rejected: User unknown\n 550 Sender verify failed';
     expect(classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '', deliveryStatusText: report }, 'pat@contractor.com')).toEqual({ kind: 'policy', byCode: false });
+  });
+});
+
+describe('details of the classifier that decide whether a lead is written off', () => {
+  it('"verification failed for <the lead>" is not a sender callout (it is about the recipient), while one about another address is', () => {
+    const body = (about: string) => `Message rejected. verification failed for <${about}>. 550 5.1.1 user unknown`;
+    expect(classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: body('pat@contractor.com'), deliveryStatusText: '' }, 'pat@contractor.com')).toMatchObject({ kind: 'hard' });
+    expect(classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: body('me@ourco.com'), deliveryStatusText: '' }, 'pat@contractor.com')).toEqual({ kind: 'policy', byCode: false });
+  });
+
+  it('a one-word subject never deletes words from the server\'s own text (an "Address" subject must not turn "Recipient address rejected: Access denied" soft)', () => {
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: '' }, 'pat@contractor.com', 'address');
+    expect(r).toEqual({ kind: 'hard', byCode: true });
+    const r2 = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: '' }, 'pat@contractor.com', 'access');
+    expect(r2).toEqual({ kind: 'hard', byCode: true });
   });
 });
 

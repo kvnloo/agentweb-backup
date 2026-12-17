@@ -634,14 +634,22 @@ export class GmailService implements IEmailService {
   async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
-    const { data } = await this.withQuotaRetry(() =>
-      gmail.users.messages.list({ userId: 'me', q: `(from:mailer-daemon OR from:postmaster) after:${after} -in:sent -in:drafts`, maxResults: Math.max(1, Math.min(query.max ?? 50, 100)), includeSpamTrash: true })
-    );
+    const max = Math.max(1, Math.min(query.max ?? 50, 100));
     const out: ThreadMessage[] = [];
-    for (const ref of data.messages || []) {
-      if (!ref.id || query.skip?.(ref.id)) continue;
-      const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
-      out.push(this.toThreadMessage(m));
+    // Newest first, a page at a time: ids already handled are skipped, so a mailbox with more notices than one page still gets all of them read over the runs.
+    let pageToken: string | undefined;
+    for (let page = 0; page < 5 && out.length < max; page++) {
+      const { data } = await this.withQuotaRetry(() =>
+        gmail.users.messages.list({ userId: 'me', q: `(from:mailer-daemon OR from:postmaster) after:${after} -in:sent -in:drafts`, maxResults: 50, includeSpamTrash: true, pageToken })
+      );
+      for (const ref of data.messages || []) {
+        if (out.length >= max) break;
+        if (!ref.id || query.skip?.(ref.id)) continue;
+        const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+        out.push(this.toThreadMessage(m));
+      }
+      pageToken = data.nextPageToken || undefined;
+      if (!pageToken) break;
     }
     return out;
   }
@@ -661,7 +669,7 @@ export class GmailService implements IEmailService {
       gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject'] })
     );
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
-    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.matchAll(/[^\s<>,;"']+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase());
+    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.matchAll(/[^\s<>,;"]+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase().replace(/^'+/, '')).filter((r) => /^[^@\s]+@[^@\s]+$/.test(r)); // an apostrophe is part of a real local part (o'brien@x.com)
     return { recipients: [...new Set(recipients)], subject: header('subject') };
   }
 
