@@ -19,11 +19,11 @@ import {
 } from '../services/dripSequenceDb';
 import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
-import { resolveSenderForSend } from '../services/crmSenderService';
+import { resolveSenderForSend, loadSenderConfig } from '../services/crmSenderService';
 import { CrmSender } from '../services/crmSenderTypes';
 import { sendAsSender } from '../services/sendAsSender';
 import { fetchPublicHtml, SsrfBlockedError } from '../utils/ssrfGuard';
-import { extractVariables, leadHasVariable, isSupportedVariable, injectUnsubscribeUrl, inlineEmailStyles, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
+import { extractVariables, leadHasVariable, isSupportedVariable, unsupportedVariablesInSteps, unsupportedVariablesError, injectUnsubscribeUrl, inlineEmailStyles, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
 import { LLMService } from '../utils/llmService';
 import { LEAD_LIFECYCLES, defaultStatusConfigFor } from '../utils/leadSchema';
 import { computeLifecycle, LifecycleStage } from '../services/lifecycleService';
@@ -174,6 +174,31 @@ router.get('/', authenticateToken, async (req: Request, res: Response) => {
 // check send-linkedin-message/-invite, withdraw and accept-invitation already apply.
 const LINKEDIN_STEP_ACCOUNT_ERROR = 'A LinkedIn step references an account that is not connected to your user.';
 
+/**
+ * ENG-3401: the senderIds on email steps that are not in the caller's sender settings. The drip worker sends a step
+ * from the sender whose id matches and, when none does, quietly falls back to the account's legacy default address:
+ * a typo or a deleted sender sent cold email from a mailbox nobody chose. Refused at save instead. Strict: a senderId
+ * that is not a string is unknown; an empty or absent one means "the default sender" and is allowed. A senderId left
+ * on a LinkedIn step is never used to send, so it is not judged (as for the LinkedIn pin above).
+ */
+async function unknownStepSenderIds(userId: string, steps: unknown): Promise<string[]> {
+  if (!Array.isArray(steps)) return [];
+  const pinned = steps
+    .filter((s: any) => s && typeof s === 'object' && !isLinkedInChannelStep(s))
+    .map((s: any) => s.senderId)
+    .filter((id: unknown) => id !== undefined && id !== null && id !== '');
+  if (pinned.length === 0) return [];
+  const known = new Set((await loadSenderConfig(userId)).senders.map((s) => s.id).filter((id) => typeof id === 'string' && id));
+  return Array.from(new Set(pinned.filter((id: unknown) => typeof id !== 'string' || !known.has(id)).map((id: unknown) => String(id))));
+}
+
+const unknownSenderError = (ids: string[]) => ({
+  error: 'unknown_sender',
+  code: 'unknown_sender',
+  message: `A step names a sender that is not in your sender settings (${ids.join(', ')}). Pick one of your senders, or leave it empty to use your default sender.`,
+  unknownSenderIds: ids,
+});
+
 // `alreadyPinned` (PUT only) holds the account ids already stored on the caller's own sequence. Those are not
 // re-validated: a user can legitimately have a sequence whose pinned account was later disconnected, and an
 // unrelated edit must still save. They cannot be abused to send, because the drip worker re-checks the pin at
@@ -213,6 +238,13 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
   try {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
+    }
+    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
+    if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
+    // ENG-3401: a sequence created straight into 'active' starts sending; it may not hold a token the worker would send as literal text.
+    if (status === 'active') {
+      const unsupported = unsupportedVariablesInSteps(steps);
+      if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
     }
     const input: CreateSequenceInput = {
       userId: authReq.user!.userId,
@@ -278,6 +310,21 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     );
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps, alreadyPinned)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
+    }
+    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
+    if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
+    // ENG-3401: the sequence this write leaves behind may not be active with a token the worker would send as literal
+    // text: judged on the steps it will hold (the new ones, or the stored ones) and the status it will have. Only when
+    // this write sets the status or the steps, so renaming or pausing an older active sequence is not refused. The
+    // stored steps are read only for the caller's own sequence (anyone else gets updateSequence's 403, and learns nothing).
+    if (status !== undefined || Array.isArray(steps)) {
+      const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
+      const own = current && current.userId === authReq.user!.userId ? current : null;
+      const willBeActive = status !== undefined ? status === 'active' : own?.status === 'active';
+      if (willBeActive) {
+        const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
+        if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
+      }
     }
     const input: UpdateSequenceInput = {
       name,
@@ -367,6 +414,9 @@ router.post(
       if (sequence.steps.length === 0) {
         return res.status(400).json({ error: 'Sequence has no steps' });
       }
+      // ENG-3401: no lead is enrolled into a sequence that would send it a token as literal text ("Hi {{companyName}}").
+      const unsupportedTokens = unsupportedVariablesInSteps(sequence.steps);
+      if (unsupportedTokens.length > 0) return res.status(422).json(unsupportedVariablesError(unsupportedTokens, 'enroll leads'));
 
       // Reachability is decided from the CRM ROW, not the request body. This route's
       // payload is `{ listId, leadId, leadEmail }` — `linkedin` was never part of its
@@ -502,6 +552,9 @@ router.post(
       if (sequence.steps.length === 0) {
         return res.status(400).json({ error: 'Sequence has no steps' });
       }
+      // ENG-3401: no lead is enrolled into a sequence that would send it a token as literal text ("Hi {{companyName}}").
+      const unsupportedTokens = unsupportedVariablesInSteps(sequence.steps);
+      if (unsupportedTokens.length > 0) return res.status(422).json(unsupportedVariablesError(unsupportedTokens, 'enroll leads'));
 
       // Verify the caller owns (or org-shares) the list before reading its leads.
       const list = await crmDb.getLeadListById(listId);
@@ -614,13 +667,15 @@ router.post(
 
       // Variable coverage across all steps + channels (email subject/body + LinkedIn
       // messageText). Warn — but allow override via `confirm` — when a supported
-      // variable is missing for any lead, or an unsupported token is referenced.
+      // variable is missing for any lead. An unsupported token is no longer a warning:
+      // it was refused above (ENG-3401), and `confirm` does not reach past that; the
+      // `unsupported` field stays in the warning, always empty, for older clients.
       const templateText = sequence.steps
         .map((s: any) => `${s.subject ?? ''} ${s.bodyHtml ?? ''} ${s.messageText ?? ''}`)
         .join(' ');
       const vars = extractVariables(templateText)
         .filter((v) => v !== 'senderName' && v !== 'senderEmail');
-      const unsupported = vars.filter((v) => !isSupportedVariable(v));
+      const unsupported: string[] = [];
       const supported = vars.filter((v) => isSupportedVariable(v));
       const missing: { variable: string; missing: number; present: number }[] = [];
       for (const v of supported) {
@@ -633,7 +688,7 @@ router.post(
         if (miss > 0) missing.push({ variable: v, missing: miss, present: pres });
       }
 
-      if ((unsupported.length > 0 || missing.length > 0) && !confirm) {
+      if (missing.length > 0 && !confirm) {
         return res.json({
           enrolled: false,
           needsConfirmation: true,
