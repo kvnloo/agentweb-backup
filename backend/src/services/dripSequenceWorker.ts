@@ -13,7 +13,7 @@
 
 import { heldSenderSetting } from './heldStepNote';
 import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
-import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachability';
+import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
@@ -34,7 +34,8 @@ import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
-import { findLinkedInReply } from './dripLinkedInReply';
+import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
+import { startLinkedInPass } from './dripLinkedInReads';
 import { LIMIT_USED_UP, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInStepWaitError, NOT_CONNECTED, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
 import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
@@ -183,6 +184,7 @@ async function runDuePass(): Promise<DripPassStats> {
   const stats = { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
   const heldBySender = new Map<string, string>(); // ENG-3401: sequences with a step held by a refused sender in this pass → their owner; told after the pass
   const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
+  startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
 
   let due: SequenceEnrollment[];
   try {
@@ -253,7 +255,7 @@ async function runDuePass(): Promise<DripPassStats> {
       }
       if (err instanceof LinkedInStepWaitError) {
         const retryAt = new Date(Date.now() + err.retryMs).toISOString();
-        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(linkedInWaitStart(enrollment)).toISOString()).catch(() => {});
+        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(linkedInWaitStart(enrollment)).toISOString(), enrollment.currentStep).catch(() => {});
         console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
         continue;
       }
@@ -284,24 +286,30 @@ async function runDuePass(): Promise<DripPassStats> {
         // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
         // The unreadable streak counts only while it is continuous: deferrals come every 30 minutes, so a last one older than this means a check completed (or the
         // enrollment was paused) in between, and a failure now is the start of a new streak, not the end of an old one.
-        const last = Date.parse(enrollment.mailDeferredAt ?? '');
+        // ENG-3261: an unreadable LinkedIn conversation keeps a streak of its own, under the same rules.
+        const linkedIn = err instanceof LinkedInReplyUnreadableError;
+        const what = linkedIn ? 'LinkedIn conversation' : 'sending mailbox';
+        const startedAt = linkedIn ? enrollment.linkedInDeferredSince : enrollment.mailDeferredSince;
+        const last = Date.parse((linkedIn ? enrollment.linkedInDeferredAt : enrollment.mailDeferredAt) ?? '');
         const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
-        const since = continuous ? Date.parse(enrollment.mailDeferredSince ?? '') : NaN;
+        const since = continuous ? Date.parse(startedAt ?? '') : NaN;
         if (err.accountLevel) {
           // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
           // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds. Held as
           // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable').catch(() => {});
-          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its sending mailbox (${err.message}); nothing is sent; next look ${retryAt}`);
+          // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
+          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt) : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable')).catch(() => {});
+          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
-          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : 'its sending mailbox could not be verified'} since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
+          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : `its ${what} could not be verified`} since ${startedAt} (${err.message}); no further email is sent to this lead from this sequence`);
           stats.exited++;
         } else {
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart').catch(() => {});
-          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : 'mailbox not verifiable'})`);
+          const streak = continuous ? 'continue' : 'restart';
+          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, 'linkedIn') : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak)).catch(() => {});
+          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : `${what} not verifiable`})`);
         }
       } else if (err instanceof SenderLimitUnverifiedError) {
         // ENG-3401: the mailbox's limit could not be checked (settings unreadable, a limit that is not a whole number, the sender gone from the
@@ -815,11 +823,15 @@ function resolveStepSender(
   return config.senders.find((s) => s.id === config.defaultSenderId) ?? legacyDefaultSender(user);
 }
 
-/** When the wait of the due LinkedIn step began. Anew when nobody looked at the step for a day (the sequence was paused): that time is not a wait. */
+/**
+ * When the wait of the due LinkedIn step began. Anew when nobody looked at the step for a day (the sequence was paused: that time is not a wait), and when
+ * the wait was for another step (steps were put in or taken out above it).
+ */
 function linkedInWaitStart(enrollment: SequenceEnrollment): number {
   const since = Date.parse(enrollment.linkedInWaitSince ?? '');
   const unattended = Date.now() - Date.parse(enrollment.nextSendAt) > 24 * 60 * 60 * 1000;
-  return Number.isFinite(since) && since <= Date.now() && !unattended ? since : Date.now();
+  const sameStep = enrollment.linkedInWaitStep === enrollment.currentStep;
+  return Number.isFinite(since) && since <= Date.now() && !unattended && sameStep ? since : Date.now();
 }
 
 /**
@@ -841,8 +853,11 @@ async function runLinkedInStep(
   }
   try {
     if (!invite) {
-      const delivered = await sendLinkedInStep(enrollment, step, lead, msgVars);
-      return { delivered, ...(!delivered && hasInviteStep(sequence.steps) ? { note: 'LinkedIn message not sent: this contact has no personal LinkedIn profile saved.' } : {}) };
+      // In a sequence with a connection request, a message goes to the profile the request went to, also one found in a custom field.
+      const invites = hasInviteStep(sequence.steps);
+      const profile = invites && !canonicalLinkedInProfile(lead?.linkedin) ? leadLinkedInProfile(lead) : null;
+      const delivered = await sendLinkedInStep(enrollment, step, profile ? { ...lead, linkedin: profile } : lead, msgVars);
+      return { delivered, ...(!delivered && invites ? { note: 'LinkedIn message not sent: this contact has no personal LinkedIn profile saved.' } : {}) };
     }
     return await sendLinkedInInviteStep({
       enrollment, step, lead, msgVars,
@@ -853,7 +868,8 @@ async function runLinkedInStep(
   } catch (err: any) {
     const notAccepted = !!err?.message?.includes('not a 1st-degree connection');
     const noAccount = err instanceof NoOwnLinkedInAccountError || err instanceof PinnedLinkedInAccountNotConnectedError;
-    const bounded = invite || (hasInviteStep(sequence.steps) && enrollment.currentStep + 1 < sequence.steps.length && (notAccepted || noAccount));
+    // A message with no account of the owner's own to send it from waits the same 3 days in any sequence, then is passed over with a note.
+    const bounded = invite || noAccount || (hasInviteStep(sequence.steps) && enrollment.currentStep + 1 < sequence.steps.length && notAccepted);
     if (!bounded) throw err;
     const why = err instanceof LinkedInStepWaitError ? err.why
       : notAccepted ? 'this person is not connected to you yet'
@@ -865,19 +881,24 @@ async function runLinkedInStep(
       console.warn(`[dripWorker] LinkedIn step ${step.stepNumber} passed over for enrollment ${enrollment.enrollmentId} after waiting since ${enrollment.linkedInWaitSince}: ${err?.message}`);
       return { delivered: false, note: `${invite ? 'Connection request' : 'LinkedIn message'} not sent after 3 days of trying: ${why}.` };
     }
-    const retryMs = err instanceof LinkedInStepWaitError ? err.retryMs : notAccepted ? 6 * 60 * 60 * 1000 : LINKEDIN_PACER_DEFER_MS;
+    const retryMs = err instanceof LinkedInStepWaitError ? err.retryMs : notAccepted ? 6 * 60 * 60 * 1000 : noAccount ? PINNED_ACCOUNT_SNOOZE_MS : LINKEDIN_PACER_DEFER_MS;
     throw new LinkedInStepWaitError(why, Math.min(retryMs, left), err);
   }
 }
 
-/** Nothing changed since this pass began: the enrollment and the sequence still run, the step is the same, and the lead has not opted out, gone, replied or been invited by hand. */
+/**
+ * Nothing changed since this pass began: the enrollment and the sequence still run, the enrollment is at the same step and the step reads the same, the lead
+ * still meets the sequence's condition, and has not opted out, gone, replied or been invited by hand.
+ */
 async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): Promise<boolean> {
   const [current, sequence, lead] = await Promise.all([
     dripSequenceDb.getEnrollment(enrollment.enrollmentId),
     dripSequenceDb.getSequence(enrollment.sequenceId),
     crmDb.getLeadById(enrollment.listId, enrollment.leadId, { consistentRead: true }) as Promise<any>,
   ]);
-  if (current?.status !== 'active' || sequence?.status !== 'active' || !lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
+  if (current?.status !== 'active' || current.currentStep !== enrollment.currentStep || sequence?.status !== 'active') return false;
+  if (!lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
+  if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
   if (JSON.stringify(sequence.steps[enrollment.currentStep]) !== JSON.stringify(step)) return false;
   return !(await checkExitConditions(enrollment, sequence));
 }
@@ -899,8 +920,15 @@ async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep
   }
 }
 
-/** The account a LinkedIn step sends from: the pinned one, or one of the owner's own. Never one from the site-wide shared pool: nothing goes out under a stranger's name. */
+/**
+ * The account a LinkedIn step sends from: the one that already wrote to this lead (the conversation is there), else the pinned one, else one of the owner's
+ * own. Never one from the site-wide shared pool: nothing goes out under a stranger's name.
+ */
 async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: SequenceStep): Promise<string> {
+  if (enrollment.linkedInAccountId && enrollment.linkedInAccountId !== step.linkedInAccountId) {
+    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
+    if (await resolveLinkedInAccountForWrite(enrollment.userId, enrollment.linkedInAccountId)) return enrollment.linkedInAccountId;
+  }
   if (step.linkedInAccountId) {
     // ENG-2205: a pinned account must be the sequence owner's own or org-shared one. Checked here
     // as well as on sequence write because sequences saved before that check may name any account.

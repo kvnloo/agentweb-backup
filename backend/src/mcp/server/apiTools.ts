@@ -1670,7 +1670,9 @@ Use list_crm_sequences to find sequence ids.`,
 
           if (action === 'preview_activation') {
             const audience = describeSequenceAudience(sequence);
-            const question = gate.buildActivationQuestion(sequence, token, audience);
+            const { inviteBacklogWarning } = await import('../../services/dripLinkedInInvite');
+            const inviteWarning = await inviteBacklogWarning(sequence).catch(() => null);
+            const question = gate.buildActivationQuestion(sequence, token, audience, inviteWarning);
             return {
               success: true,
               awaitingUserConfirmation: true,

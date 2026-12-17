@@ -4,6 +4,7 @@
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
+import { linkedInErrorKind, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
@@ -15,18 +16,7 @@ export class LinkedInReplyUnreadableError extends NativeMailCheckDeferredError {
   }
 }
 
-/**
- * What a failed LinkedIn call says. 'account': the account cannot do this now (signed out, rate limited, at its invitation cap). 'recipient': LinkedIn refused
- * this one person. 'unknown': a timeout, a server error, anything else; the call may have gone through.
- */
-export function linkedInErrorKind(err: any): 'account' | 'recipient' | 'unknown' {
-  const message = String(err?.message ?? '');
-  const status = Number(err?.structuredError?.status ?? err?.status ?? err?.code);
-  const classification = err?.structuredError?.classification;
-  if (/cannot resend yet/i.test(message) || /limit_exceeded/.test(String(err?.structuredError?.code ?? '')) || status === 429 || status === 401 || status === 403 || classification === 'AUTH_ERROR') return 'account';
-  if (/^cannot send invite:|already invited|already connected|should delay/i.test(message) || (status >= 400 && status < 500 && status !== 408)) return 'recipient';
-  return 'unknown';
-}
+export { linkedInErrorKind } from './dripLinkedInReads';
 
 export interface LinkedInReply { id: string; provider_id: string; text: string | null; timestamp: string }
 
@@ -60,8 +50,9 @@ export async function findLinkedInReply(enrollment: SequenceEnrollment, sequence
   const invites = hasInviteStep(sequence.steps);
   const inTouch = !!enrollment.lastLinkedInSentAt || !!enrollment.linkedInAccountId;
   const strict = invites && inTouch;
-  // Nobody is known to be in touch with this person yet and their LinkedIn id is not known: finding it costs a profile view per lead, for the whole list at once, on an
-  // account whose requests are limited to a few a day. The step finds it when its turn comes.
+  // Nobody is known to be in touch with this person on LinkedIn yet and their LinkedIn id is not known: finding it costs a profile view per lead, for the whole
+  // list at once, on an account that may view only so many. The request step finds it when its turn comes. A sequence with messages only looks, as before:
+  // it may be stopped by a reply in an older conversation before its first message.
   if (invites && !inTouch && !enrollment.linkedInProviderId) return null;
   try {
     const accountId = await accountToRead(enrollment, sequence, strict);
@@ -71,19 +62,25 @@ export async function findLinkedInReply(enrollment: SequenceEnrollment, sequence
     }
     let providerId = enrollment.linkedInProviderId;
     if (!providerId && linkedInUrl) {
-      providerId = await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch((err) => { if (strict) throw err; return undefined; });
+      // Counted against the account's reads in a sequence with a request; read as before in one with messages only.
+      providerId = invites
+        ? (await readLinkedInProfile(linkedInUrl, accountId))?.provider_id || undefined
+        : await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => undefined);
       // Saved the first time it is resolved: a HELD email step never reaches the LinkedIn send that used to cache it, and each look would fetch the profile again.
       if (providerId) void Promise.resolve().then(() => dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId as string)).catch(() => {});
     }
     if (!providerId) return null;
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
     const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
-    // `is_sender` has been wrong before: what the account itself wrote is never a reply. (Reactions and notices are not messages; the reader leaves them out.)
-    const replies = messages.filter((m) => m.is_sender === 0 && !(m.sender_id && m.sender_id === enrollment.linkedInSenderMemberId) && new Date(m.timestamp).getTime() > enrolledAt);
+    // In a sequence with a request, only what the lead wrote, in a conversation with only them: `is_sender` has been wrong before, and a group the lead is in
+    // is not an answer to us. A sequence with messages only judges as before. (Reactions and notices are not messages; the reader leaves them out.)
+    const fromLead = (m: { is_sender: number; sender_id?: string; chat_type?: number }): boolean => m.is_sender === 0
+      && (!invites || (m.sender_id === providerId && (m.chat_type == null || m.chat_type === 0)));
+    const replies = messages.filter((m) => fromLead(m) && new Date(m.timestamp).getTime() > enrolledAt);
     return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
   } catch (err: any) {
     if (err instanceof LinkedInReplyUnreadableError) throw err;
-    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), linkedInErrorKind(err) !== 'recipient');
+    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient');
     console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
     return null; // as before: an unreadable LinkedIn does not hold this sequence
   }
