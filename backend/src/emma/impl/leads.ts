@@ -2781,7 +2781,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           return { success: false, message: 'Could not check the daily sending limit, so nothing was sent', error: (error as Error).message };
         }
         if (error instanceof SenderDailyLimitExceededError) {
-          return { success: false, message: 'Daily sending limit reached', error: error.message };
+          return { success: false, message: error.limit === 0 ? 'Sending from this mailbox is paused (its daily limit is 0), so nothing was sent' : 'Daily sending limit reached', error: error.message };
         }
         throw error;
       }
