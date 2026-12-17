@@ -1,3 +1,4 @@
+import { plainMailboxList } from './strictAddress';
 import { getAccountById, updateAccountTokens, GmailConfig } from './connectedAccountsDb';
 import { getGmailConfig } from '../config/integrations';
 import { EmailProviderError } from './emailProviderService';
@@ -560,6 +561,7 @@ export class GmailService implements IEmailService {
     if (type === 'message/rfc822' || type === 'text/rfc822-headers') return;
     if (type === 'message/delivery-status') {
       const collect = (p: gmail_v1.Schema$MessagePart): void => {
+        out.status.push(''); // every sub-part (a per-message group, one per recipient) is its own block: blocks are separated by a blank line
         for (const h of p.headers || []) out.status.push(`${h.name}: ${h.value}`);
         if (p.body?.data) out.status.push(this.decodeBase64Url(p.body.data));
         (p.parts || []).forEach(collect);
@@ -670,7 +672,8 @@ export class GmailService implements IEmailService {
       gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From'] })
     );
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
-    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.replace(/"(?:[^"\\]|\\.)*"/g, ' ').matchAll(/[^\s<>,;"]+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase().replace(/^'+/, '')).filter((r) => /^[^@\s]+@[^@\s]+$/.test(r)); // an apostrophe is part of a real local part (o'brien@x.com)
+    // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
+    const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
     return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from') };
   }
 

@@ -648,6 +648,7 @@ describe('strict address reading in the proof path', () => {
     'a@b.com, c@d.com',
     'Pat <a@b.com> (c@d.com)',
     'victim@live.example <eve@evil.example>',
+    ' '.repeat(1988) + 'me@ourco.com.evil.example',
     '<a@b.com> <c@d.com>',
     '',
   ])('plainMailbox refuses %j', (value) => expect(plainMailbox(value)).toBeNull());
@@ -669,6 +670,42 @@ describe('strict address reading in the proof path', () => {
     const report = 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 554 5.4.1 Unable to route';
     const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'lee@x.com: 550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: report }, 'pat@contractor.com');
     expect(r.byCode).toBe(false);
+  });
+});
+
+describe('only the lead\'s own report block can prove it dead', () => {
+  const EVIL = '"x<victim@live.example>"@evil.example';
+  const victim = (report: string) => classifyNativeBounceWithBasis({ subject: 'Delivery Status Notification (Failure)', bodyText: '', deliveryStatusText: report }, 'victim@live.example');
+  const own = 'Final-Recipient: rfc822; victim@live.example\nAction: failed\nStatus: 5.6.0\nDiagnostic-Code: smtp; 554 5.6.0 Message rejected due to content restrictions';
+  const eves = `Final-Recipient: rfc822; ${EVIL}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown`;
+
+  it('a quoted co-recipient whose local part holds the lead\'s address cannot supply the lead\'s 5.1.1 (either block order)', () => {
+    expect(victim(`${own}\n\n${eves}`).byCode).toBe(false);
+    expect(victim(`${eves}\n\n${own}`).byCode).toBe(false);
+  });
+
+  it('the same notice with the lead\'s own block saying 5.1.1 does prove it', () => {
+    const ownDead = 'Final-Recipient: rfc822; victim@live.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    expect(victim(`${eves}\n\n${ownDead}`)).toEqual({ kind: 'hard', byCode: true });
+  });
+
+  it('a Final-Recipient value that continues after a space-like character (BOM, no-break space) is not the lead\'s address', () => {
+    for (const ws of ['\uFEFF', '\u00A0']) {
+      const report = `Final-Recipient: rfc822; victim@live.example${ws}.evil.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown`;
+      expect(victim(report).byCode).toBe(false);
+    }
+  });
+
+  it('two blocks that both name the lead, or one block with two Final-Recipient fields, prove nothing (ambiguous)', () => {
+    const dead = 'Final-Recipient: rfc822; victim@live.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    expect(victim(`${dead}\n\n${dead}`).byCode).toBe(false);
+    expect(victim(`Final-Recipient: rfc822; victim@live.example\nFinal-Recipient: rfc822; other@x.com\nAction: failed\nStatus: 5.1.1`).byCode).toBe(false);
+  });
+
+  it('a notice addressed to the primary mailbox is accepted for a send-as alias when that mailbox is among the expected addresses', () => {
+    const ok2 = { from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', labelIds: ['INBOX'], toHeaders: ['me@gmail.com'], authenticationResults: 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=x' };
+    expect(isAuthenticGmailNotice(ok2, ['Sales <sales@ourco.com>'])).toBe(false);
+    expect(isAuthenticGmailNotice(ok2, ['Sales <sales@ourco.com>', 'me@gmail.com'])).toBe(true);
   });
 });
 

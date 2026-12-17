@@ -62,12 +62,12 @@ export async function sweepGmailBounces(
         if (found) sent.push(found);
       }
       if (sent.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
-      if (!isAuthenticGmailNotice(notice, sent.map((x) => x.from))) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice, or not one addressed to this mailbox: never writes a lead off
+      if (!isAuthenticGmailNotice(notice, [...sent.map((x) => x.from), accountId])) { result.ignored++; opts.seen?.add(key); continue; } // not Gmail's own notice, or not one addressed to this mailbox: never writes a lead off
       let handled = true;
       for (const address of failed) {
         const original = sent.find((s) => s.recipients.includes(address));
         if (!original) { result.ignored++; continue; }
-        if (!isAuthenticGmailNotice(notice, [original.from])) { result.ignored++; continue; } // addressed to the sender of THAT email
+        if (!isAuthenticGmailNotice(notice, [original.from, accountId])) { result.ignored++; continue; } // addressed to the sender of THAT email
         result.ours++;
         const verdict = classifyNativeBounceWithBasis(notice, address, original.subject.replace(/^\s*(?:(?:re|fw|fwd)\s*:\s*)+/i, '').trim().toLowerCase());
         if (verdict.kind !== 'hard' || !verdict.byCode) { result.ignored++; continue; }
