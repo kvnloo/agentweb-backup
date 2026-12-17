@@ -4,6 +4,8 @@
  * sendAsSender, with only Resend and storage mocked.
  */
 
+import { readdirSync, readFileSync } from 'fs';
+import { join, relative } from 'path';
 import request from 'supertest';
 import express from 'express';
 
@@ -29,7 +31,10 @@ jest.mock('../services/db', () => ({
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomain: jest.fn(), getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: { searchWeb: jest.fn() } }));
 jest.mock('../utils/llmService', () => ({ createLLMService: jest.fn(), LLMService: jest.fn() }));
-jest.mock('../services/settingsService', () => ({ settingsService: { getSetting: jest.fn(), setSetting: jest.fn() } }));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 jest.mock('../services/senderUsageTrackerFactory', () => ({
   senderUsageTracker: { reserveSend: jest.fn().mockResolvedValue(undefined), releaseSend: jest.fn().mockResolvedValue(undefined), getUsage: jest.fn() },
 }));
@@ -185,15 +190,20 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expect(fromLines()).toEqual(['Me <me@tenant-a.com>']);
   });
 
-  it('leaves a connected mailbox sender alone: its provider decides the address', async () => {
+  it.each(['gmail', 'outlook'])('leaves a connected %s sender alone (its provider decides the address), and its limit still holds', async (senderType) => {
     mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com' };
     const sendEmail = jest.fn().mockResolvedValue({ messageId: 'g1' });
     (getEmailProvider as jest.Mock).mockReturnValue({ sendEmail });
-    senderConfig([{ id: 'g', email: 'me@gmail.com', fromName: 'Me', senderType: 'gmail', connectedAccountId: 'me@gmail.com' }]);
-    const res = await send({ senderId: 'g', senderEmail: 'me@gmail.com', senderName: 'Me' });
+    const mailbox = { id: 'g', email: 'me@mailbox.com', fromName: 'Me', senderType, connectedAccountId: 'acct-1' };
+    senderConfig([mailbox]);
+    const res = await send({ senderId: 'g', senderEmail: 'me@mailbox.com', senderName: 'Me' });
     expect(res.status).toBe(200);
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(resendService.sendEmail).not.toHaveBeenCalled();
+
+    senderConfig([{ ...mailbox, dailyLimit: 0 }]); // paused
+    await send({ senderId: 'g', senderEmail: 'me@mailbox.com', senderName: 'Me' });
+    expect(sendEmail).toHaveBeenCalledTimes(1);
   });
 
   it('sends from an ad-hoc address on the account\'s own domain, any case', async () => {
@@ -299,5 +309,34 @@ describe('taskCustomFromLine (task notification emails)', () => {
     mockUser.current = { userId: 'user-a' };
     expect(await taskCustomFromLine({ userId: 'user-a', emailSender: 'info@tenant-b.com', fromName: 'Info' }, mockUser.current)).toBeNull();
     expect(await taskCustomFromLine({ userId: 'user-a' }, mockUser.current)).toBeNull();
+  });
+});
+
+describe('every place that hands an email to Resend', () => {
+  // A new one fails here: it sends from a system address, or goes through sendAsSender, or checks the address itself with senderAddressPolicy.
+  const KNOWN: Record<string, number> = {
+    'services/sendAsSender.ts': 1, // checks the address
+    'routes/webhooks.ts': 1, // the auto-reply: checks the address
+    'services/emailService.ts': 10, // system addresses, or taskCustomFromLine (checks the address)
+    'emma/tools.ts': 1, // system address, as are the ones below
+    'emma/impl/workPlans.ts': 1,
+    'routes/resultEndpoints.ts': 1,
+    'routes/support.ts': 3,
+    'services/emmaEmailService.ts': 2,
+  };
+  const root = join(__dirname, '..');
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? (e.name === '__tests__' || e.name === 'node_modules' ? [] : files(join(dir, e.name))) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []);
+
+  it('is known, and only resendService calls the Resend client', () => {
+    const found: Record<string, number> = {};
+    for (const file of files(root)) {
+      const source = readFileSync(file, 'utf8');
+      const name = relative(root, file);
+      const calls = source.match(/\bresend(?:Service|Svc)\.sendEmail\(/g)?.length ?? 0;
+      if (calls > 0) found[name] = calls;
+      if (/\bemails\.send\(|\bbatch\.send\(|api\.resend\.com\/emails['"`]/.test(source)) expect(name).toBe('services/resendService.ts');
+    }
+    expect(found).toEqual(KNOWN);
   });
 });

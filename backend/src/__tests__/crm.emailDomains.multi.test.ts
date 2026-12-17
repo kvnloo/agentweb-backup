@@ -25,6 +25,7 @@ import router from '../routes/crm';
 jest.mock('../services/emailDomainClaimService', () => ({
   ...jest.requireActual('../services/emailDomainClaimService'),
   releaseEmailDomainClaim: jest.fn().mockResolvedValue(undefined),
+  recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../services/db', () => ({
