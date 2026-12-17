@@ -25,11 +25,11 @@ it('answers exactly as before when the setting stops nobody', async () => {
   expect(await dripSequenceDb.bulkEnroll(inputs)).toEqual({ enrolled: 4, skipped: 0, enrolledLeadIds: ['lead-1', 'lead-2', 'lead-3', 'lead-4'] });
 });
 
-it('a form the person sent enrolls them without asking, and says so on the enrollment', async () => {
-  mockCheck.mockResolvedValue(() => 'not_interested');
-  expect(await dripSequenceDb.bulkEnroll([input(1, { inbound: true })])).toMatchObject({ enrolled: 1, skipped: 0 });
-  expect(await dripSequenceDb.enrollLead(input(2, { inbound: true }))).not.toBeNull();
-  expect(JSON.stringify(mockTransactWrite.mock.calls)).toContain('"inbound":true');
+it('an enrolment from a form post is held like any other: a post proves nothing about who sent it', async () => {
+  mockCheck.mockResolvedValue(() => 'replied');
+  expect(await dripSequenceDb.bulkEnroll([input(1, { autoEnrolled: true })])).toMatchObject({ enrolled: 0, skipped: 1, skippedReplied: 1 });
+  expect(await dripSequenceDb.enrollLead(input(2, { autoEnrolled: true }))).toBeNull();
+  expect(mockTransactWrite).not.toHaveBeenCalled();
 });
 
 it('a single enrolment (a LinkedIn connection was accepted) answers null for them', async () => {

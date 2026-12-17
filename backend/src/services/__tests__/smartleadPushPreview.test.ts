@@ -39,7 +39,7 @@ describe("buildPreview (ENG-673)", () => {
     const leads = [lead(1), lead(2, { email: "P2@Example.com" }), lead(3)];
     const p = await buildPreview(deps(leads, { outreachStopped: async (emails) => new Set(emails.filter(e => e.toLowerCase() === "p2@example.com").map(e => e.toLowerCase())) }), req());
     expect(p.list).toMatchObject({ total: 3, eligible: 2, skipped: { replied: 1 } });
-    await expect(buildPreview(deps(leads, { outreachStopped: async () => { throw new Error("down"); } }), req())).rejects.toThrow("down");
+    await expect(buildPreview(deps(leads, { outreachStopped: async () => { throw new Error("down"); } }), req())).rejects.toMatchObject({ name: "PreviewError", code: "replied_unverified" });
   });
 
   it("defaults the first push into a campaign to a 50-lead test cohort and offers all of it", async () => {

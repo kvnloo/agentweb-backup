@@ -284,27 +284,25 @@ describe('POST /api/emma/email send to somebody who replied to our outreach (ENG
   afterEach(() => jest.restoreAllMocks());
 
   it('refuses with its own code, whatever is acknowledged, and refuses when that cannot be checked', async () => {
-    mockStopped.mockResolvedValueOnce(['lead@practice.com']);
-    expect(await send({ acknowledge_unverified: true })).toMatchObject({ status: 409, body: { code: 'replied', stopped: ['lead@practice.com'] } });
+    mockStopped.mockResolvedValueOnce([{ address: 'lead@practice.com', kind: 'replied' }]);
+    const refused = await send({ acknowledge_unverified: true });
+    expect(refused).toMatchObject({ status: 409, body: { code: 'replied', stopped: ['lead@practice.com'] } });
+    expect(refused.body.message).toBe('Not sent: lead@practice.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way. Nobody is directing this run: do not retry, and report them as not sent. Only a person can bring them back, on the contact page in the CRM.');
     mockStopped.mockRejectedValueOnce(new Error('down'));
     expect(await send()).toMatchObject({ status: 503, body: { code: 'replied_unverified' } });
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
-  it('never makes the exception for answering a stopped person: this route cannot tell whether a person is present', async () => {
-    await send({ reply_to_message_id: 'm7' });
-    expect(mockStopped.mock.calls[0][2]).toBeUndefined();
+  it('the API and MCP never write to somebody who replied, a reply to their own message included: nobody here can be said to direct it', async () => {
+    mockStopped.mockResolvedValue([{ address: 'lead@practice.com', kind: 'replied' }]);
+    expect(await send({ reply_to_message_id: 'm7', purpose: 'transactional' })).toMatchObject({ status: 409, body: { code: 'replied' } });
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
-  it('outreach by default (an answer too), recorded with its purpose; transactional is not checked for replies nor recorded as outreach; anything else is refused', async () => {
-    expect(await send({ reply_to_message_id: 'm7' })).toMatchObject({ status: 200, body: { purpose: 'outreach' } });
-    expect(mockSendEmail.mock.calls[0][2]).toMatchObject({ outreach: true });
-    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'outreach', adapter: 'emmaApi:email' }));
-    mockStopped.mockClear();
-    expect(await send({ purpose: 'transactional' })).toMatchObject({ status: 200, body: { purpose: 'transactional' } });
-    expect(mockSendEmail.mock.calls[1][2]).not.toHaveProperty('outreach');
-    expect(mockStopped).not.toHaveBeenCalled();
-    expect(await send({ purpose: 'cold' })).toMatchObject({ status: 400, body: { code: 'purpose_invalid' } });
-    expect(mockSendEmail).toHaveBeenCalledTimes(2);
+  it('a send here is never recorded as outreach (no reply to it stops anybody), and any purpose argument is ignored', async () => {
+    expect(await send({ purpose: 'cold' })).toMatchObject({ status: 200 });
+    expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emmaApi:email' }));
+    expect(mockRecord.mock.calls[0][0]).not.toHaveProperty('purpose');
   });
 });

@@ -1,17 +1,20 @@
-/** ENG-3401: the rows behind a reply stop (sent outreach, the stop per organisation and address, an agent's one answer), against a fake that keeps DynamoDB's conditions. */
+/** ENG-3401: the rows behind a reply stop (sent outreach, the stop per scope and address), against a fake that keeps DynamoDB's conditions. */
 jest.mock('../db', () => ({ userDb: { getUserById: jest.fn() } }));
 import { userDb } from '../db';
-import { claimAnswer, getActiveStops, getStop, isActive, isOutreachSent, markStop, recordOutreachSent, releaseAnswer, resumeStop, scopeOf, setOutreachStoreClient } from '../outreachStopStore';
+import { getActiveStops, getStop, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
 
 const T = (h: number) => new Date(Date.parse('2026-12-18T00:00:00Z') + h * 3600_000).toISOString();
 const PAT = 'pat@acme.com';
 let db: FakeStoreClient;
+/** Lets detached work (the outreach record) run to its end. */
+const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
 
 beforeEach(() => {
   jest.useFakeTimers({ now: Date.parse(T(100)), doNotFake: ['setImmediate', 'nextTick', 'setTimeout'] });
   db = fakeOutreachStoreClient();
   setOutreachStoreClient(db as any);
+  resetOutreachRecordFailures();
   (userDb.getUserById as jest.Mock).mockReset().mockImplementation(async (id: string) => (id === 'owner' || id === 'mate' ? { orgId: 'org1' } : { userId: id }));
 });
 afterEach(() => { jest.useRealTimers(); setOutreachStoreClient(null); });
@@ -21,6 +24,12 @@ describe('scope', () => {
     expect(await scopeOf('owner')).toBe('org:org1');
     expect(await scopeOf('mate')).toBe('org:org1');
     expect(await scopeOf('solo')).toBe('user:solo');
+  });
+  it('a member reads both the organisation\'s stops and their own (written before they joined); writes go to the organisation', async () => {
+    expect(await scopesOf(['owner', 'mate'])).toEqual(['org:org1', 'user:owner', 'user:mate']);
+    expect(await scopesOf(['solo', undefined])).toEqual(['user:solo']);
+    await markStop('user:owner', PAT, { at: T(1), kind: 'replied', replyId: 'old' });
+    expect((await getActiveStops(await scopesOf(['owner']), [PAT])).has(PAT)).toBe(true);
   });
   it('is read once a minute; a failed read is not kept', async () => {
     await scopeOf('owner'); await scopeOf('owner');
@@ -33,12 +42,14 @@ describe('scope', () => {
 
 describe('outreach sends', () => {
   it('a recorded Gmail send is outreach for 90 days, then it is not; one never recorded is not', async () => {
-    await recordOutreachSent('me@ours.com', 'g1', 'owner');
+    recordOutreachSent('me@ours.com', 'g1', 'owner');
+    await settle();
     expect(await isOutreachSent('me@ours.com', 'g1')).toBe(true);
     expect(await isOutreachSent('me@ours.com', 'g2')).toBe(false);
     expect(await isOutreachSent('other@ours.com', 'g1')).toBe(false);
     const row = [...db.items.values()][0];
-    expect(row).toMatchObject({ purpose: 'outreach', userId: 'owner' });
+    expect(row).toMatchObject({ userId: 'owner' });
+    expect(row).not.toHaveProperty('purpose');
     expect(row.ttl).toBe(Math.floor((Date.now() + 90 * 86_400_000) / 1000));
     jest.setSystemTime(Date.now() + 91 * 86_400_000); // DynamoDB's TTL sweep can lag by days
     expect(await isOutreachSent('me@ours.com', 'g1')).toBe(false);
@@ -47,12 +58,51 @@ describe('outreach sends', () => {
     db.fail.get = { code: 'ProvisionedThroughputExceededException', times: 1 };
     await expect(isOutreachSent('me@ours.com', 'g1')).rejects.toThrow();
   });
+  it('the record is detached: the send never waits for it, a failed one is counted and never thrown', async () => {
+    let release!: () => void;
+    db.put = () => ({ promise: () => new Promise<void>((r) => { release = r; }) }); // storage that hangs
+    expect(recordOutreachSent('me@ours.com', 'g1', 'owner')).toBeUndefined(); // returned at once, nothing to await
+    release();
+    await settle();
+    db.put = () => ({ promise: async () => { throw Object.assign(new Error('x'), { name: 'TimeoutError' }); } });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(() => recordOutreachSent('me@ours.com', 'g2', 'owner')).not.toThrow();
+    await settle();
+    expect(outreachRecordFailures()).toBe(1);
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('me@ours.com'); // the name of the error only
+    warn.mockRestore();
+  });
+  it('at most 32 records at once; one more is dropped and counted, not queued', async () => {
+    const releases: Array<() => void> = [];
+    db.put = () => ({ promise: () => new Promise<void>((r) => { releases.push(r); }) });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (let i = 0; i < 33; i++) recordOutreachSent('me@ours.com', `g${i}`, 'owner');
+    await settle();
+    expect(releases).toHaveLength(32);
+    expect(outreachRecordFailures()).toBe(1);
+    releases.forEach((r) => r());
+    await settle();
+    recordOutreachSent('me@ours.com', 'g99', 'owner'); // room again
+    await settle();
+    expect(releases).toHaveLength(33);
+    warn.mockRestore();
+  });
   it('no item carries an attribute that one of the table\'s indexes is keyed on', async () => {
-    await recordOutreachSent('me@ours.com', 'g1', 'owner');
+    recordOutreachSent('me@ours.com', 'g1', 'owner');
+    await settle();
     await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
     await resumeStop((await getStop('org:org1', PAT))!, 'u');
-    await claimAnswer('me@ours.com', 'm1');
     for (const item of db.items.values()) for (const k of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(item).not.toHaveProperty(k);
+  });
+  it('a stop row holds no address (its key is a hash of scope and address), and it does not expire', async () => {
+    await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+    const [[key, item]] = [...db.items.entries()];
+    expect(key).toMatch(/^outreach-stop#[0-9a-f]{64}\|OUTREACH$/);
+    expect(JSON.stringify(item)).not.toContain('acme');
+    expect(item).not.toHaveProperty('address');
+    expect(item).not.toHaveProperty('ttl');
+    await markStop('user:solo', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+    expect(db.items.size).toBe(2); // another scope, another key
   });
 });
 
@@ -63,6 +113,18 @@ describe('stops', () => {
     expect(await markStop('org:org1', 'Pat@Acme.com', { at: T(1), kind: 'replied', replyId: 'r1' })).toEqual({ changed: true });
     expect(await mark(1)).toEqual({ changed: false });
     expect(await getStop('org:org1', 'PAT@acme.com')).toMatchObject({ at: T(1), kind: 'replied', replyId: 'r1', rev: 1 });
+  });
+
+  it('letters outside A-Z are lower-cased the same way when written and when read', async () => {
+    await markStop('org:org1', 'ÅSA@Bolag.se', { at: T(1), kind: 'replied', replyId: 'r1' });
+    expect((await getActiveStops(['org:org1'], ['åsa@bolag.se'])).has('åsa@bolag.se')).toBe(true);
+    expect(await getStop('org:org1', '<Åsa@BOLAG.se>')).toMatchObject({ kind: 'replied' });
+    expect(stopAddress('Åsa@Bolag.se')).toBe('åsa@bolag.se');
+  });
+
+  it('only one plain address is a stop address; anything else is none, and is never looked up', () => {
+    for (const bad of ['', 'pat', 'Pat <pat@acme.com>', 'a@b, c@d', 'a b@c.d', '"x"@y.z', `${'a'.repeat(320)}@x.com`]) expect(stopAddress(bad)).toBeNull();
+    expect(stopAddress('  <Pat@Acme.com>  ')).toBe(PAT);
   });
 
   it('"not interested" is never softened by a later or an earlier reply, and the time is the latest', async () => {
@@ -80,11 +142,31 @@ describe('stops', () => {
     expect(await resumeStop((await getStop('org:org1', PAT, true))!, 'person')).toBe(true);
     expect(isActive(await getStop('org:org1', PAT))).toBe(false);
     expect(await mark(2)).toEqual({ changed: false, lifted: true });
-    expect(await mark(4, 'not_interested', 'late-read')).toEqual({ changed: false, lifted: true }); // arrived before the bring-back
+    expect(await mark(1.5, 'not_interested', 'late-read')).toEqual({ changed: false, lifted: true }); // older than the reply the person saw
     expect(isActive(await getStop('org:org1', PAT))).toBe(false);
     expect(await mark(11)).toEqual({ changed: true });
     expect(await getStop('org:org1', PAT)).toMatchObject({ at: T(11), kind: 'replied' });
     expect(isActive(await getStop('org:org1', PAT))).toBe(true);
+  });
+
+  it('a reply the person had not seen stops them again, even when it arrived before they brought them back and is read only after', async () => {
+    await mark(1);
+    jest.setSystemTime(Date.parse(T(10)));
+    await resumeStop((await getStop('org:org1', PAT, true))!, 'person'); // saw the reply of T(1)
+    expect(await getStop('org:org1', PAT)).toMatchObject({ seenAt: T(1), resumedAt: T(10) });
+    expect(await mark(5, 'replied', 'unseen')).toEqual({ changed: true }); // arrived at T(5), read at T(12)
+    expect(isActive(await getStop('org:org1', PAT))).toBe(true);
+  });
+
+  it('stopped again after a bring-back: a reply the person had already seen does not change the new stop', async () => {
+    await mark(1, 'replied');
+    await mark(2, 'replied');
+    jest.setSystemTime(Date.parse(T(10)));
+    await resumeStop((await getStop('org:org1', PAT, true))!, 'person'); // saw everything up to T(2)
+    await mark(11, 'replied');
+    const before = await getStop('org:org1', PAT);
+    expect(await mark(1.5, 'not_interested', 'old-catch-up')).toEqual({ changed: false, lifted: true });
+    expect(await getStop('org:org1', PAT)).toEqual(before); // still "replied", same revision
   });
 
   it('a reply recorded between reading the stop and bringing them back wins', async () => {
@@ -111,15 +193,15 @@ describe('stops', () => {
   });
 
   describe('many at once', () => {
-    it('one batch read per 100 addresses; the strongest and latest when two scopes hold one; brought-back ones are left out', async () => {
-      await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'a' });
-      await markStop('user:solo', PAT, { at: T(3), kind: 'not_interested', replyId: 'b' });
+    it('one batch read per 100 addresses; one whole row when two scopes hold one ("not interested" first); brought-back ones are left out', async () => {
+      await markStop('org:org1', PAT, { at: T(3), kind: 'replied', replyId: 'a' });
+      await markStop('user:solo', PAT, { at: T(1), kind: 'not_interested', replyId: 'b' });
       await markStop('org:org1', 'lee@acme.com', { at: T(1), kind: 'replied', replyId: 'c' });
       await resumeStop((await getStop('org:org1', 'lee@acme.com'))!, 'p');
       const many = Array.from({ length: 120 }, (_, i) => `n${i}@x.com`);
       const found = await getActiveStops(['org:org1', 'user:solo'], [PAT, 'LEE@acme.com', ...many]);
       expect([...found.keys()]).toEqual([PAT]);
-      expect(found.get(PAT)).toMatchObject({ at: T(3), kind: 'not_interested' });
+      expect(found.get(PAT)).toMatchObject({ scope: 'user:solo', at: T(1), kind: 'not_interested', replyId: 'b' }); // never the time of one row with the kind of the other
       expect(db.calls.batchGet).toBe(3); // 244 keys
     });
     it('keys DynamoDB leaves unprocessed are read again; left unprocessed for good, it throws', async () => {
@@ -136,15 +218,5 @@ describe('stops', () => {
       db.fail.batchGet = { code: 'ThrottlingException', times: 1 };
       await expect(getActiveStops(['org:org1'], [PAT])).rejects.toThrow();
     });
-  });
-});
-
-describe('answers', () => {
-  it('an agent may answer one message once; a send that did not go out frees it again', async () => {
-    expect(await claimAnswer('me@ours.com', 'm1')).toBe(true);
-    expect(await claimAnswer('me@ours.com', 'm1')).toBe(false);
-    expect(await claimAnswer('me@ours.com', 'm2')).toBe(true);
-    await releaseAnswer('me@ours.com', 'm1');
-    expect(await claimAnswer('me@ours.com', 'm1')).toBe(true);
   });
 });

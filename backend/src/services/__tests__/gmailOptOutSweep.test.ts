@@ -225,6 +225,12 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'mark', 'mark', new Set(), { max: 1 })).toMatchObject({ complete: false });
   });
 
+  it('a listing the mailbox cut short (fewer messages than the cap, but pages left unread) is not complete', async () => {
+    const p = provider([reply({ bodyText: 'ok' })], OURS);
+    p.listInboundHeaders.mockImplementation(async (_u: string, _a: string, q: any) => { q.cut.value = true; return [reply({ bodyText: '' })]; });
+    expect(await sweep(p, 'mark', 'mark', new Set())).toMatchObject({ outreachReplies: 1, complete: false });
+  });
+
   it('logs no address and no text', async () => {
     stop.mockRejectedValue(new Error(`boom ${PAT}`));
     await sweep(provider([reply({ bodyText: 'secret words' })], OURS));

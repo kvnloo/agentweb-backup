@@ -17,6 +17,11 @@ jest.mock('../../../services/sendAsSender', () => ({
   sendAsSender: (...a: any[]) => mockSendAsSender(...a),
   SenderDailyLimitExceededError: MockSenderDailyLimitExceededError,
 }));
+const mockOurLeadRows = jest.fn();
+jest.mock('../../../services/contactGuard', () => ({
+  ...jest.requireActual('../../../services/contactGuard'),
+  ourLeadRowsFor: (...a: any[]) => mockOurLeadRows(...a),
+}));
 jest.mock('../../../services/emailProviderService', () => ({
   emailProviderErrorStatus: (e: any) => e?.providerStatus,
 }));
@@ -38,6 +43,7 @@ const classOf = (result: any) => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockOurLeadRows.mockReset().mockResolvedValue([]);
   mockResolveSenderForSend.mockImplementation(async (_u: string, id: string, email: string) => ({ id, email }));
 });
 
@@ -70,10 +76,19 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     expect(classOf(r)).toBe('rate_limit');
   });
 
-  it('what it sends is marked as outreach (ENG-3401)', async () => {
+  it('what it sends to a lead of ours is marked as outreach; to anybody else it is not; when that cannot be told it is (ENG-3401)', async () => {
     mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+    mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);
     await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
     expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: true });
+    expect(mockOurLeadRows).toHaveBeenCalledWith(['u1'], 'lead@example.test');
+    mockOurLeadRows.mockResolvedValue([]);
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[1][2]).not.toHaveProperty('outreach');
+    mockOurLeadRows.mockRejectedValue(new Error('down'));
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[2][2]).toMatchObject({ outreach: true });
   });
 
   it('no senders -> no_sender classified not_found, nothing sent', async () => {

@@ -163,6 +163,24 @@ describe('gmailService: reading replies (ENG-3401)', () => {
     expect(out[0]).toMatchObject({ fromHeaders: ['Pat <pat@acme.com>', 'eve@evil.example'], authenticationResults: 'mx.google.com; a', bodyText: '', headers: { 'in-reply-to': '<out-1@x>' } });
   });
 
+  it('says when the window was not read to its end: the message cap, or the page cap with pages left; not when the listing ran out', async () => {
+    mockGet.mockResolvedValue({ data: { id: 'n', labelIds: ['INBOX'], payload: { headers: [] } } });
+    const after = new Date('2026-12-17T00:00:00Z');
+    mockList.mockReset().mockResolvedValue({ data: { messages: [{ id: 'a' }, { id: 'b' }] } });
+    let cut = { value: false };
+    await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 5, cut });
+    expect(cut.value).toBe(false);
+    cut = { value: false };
+    await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 2, cut });
+    expect(cut.value).toBe(true);
+    mockList.mockReset().mockResolvedValue({ data: { messages: [{ id: 'seen' }], nextPageToken: 'more' } }); // every page already handled, and more pages
+    cut = { value: false };
+    const out = await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 100, skip: () => true, cut });
+    expect(out).toHaveLength(0);
+    expect(mockList).toHaveBeenCalledTimes(5);
+    expect(cut.value).toBe(true);
+  });
+
   it('reads one message in full by its id', async () => {
     mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX'], payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'pat@acme.com' }], body: { data: b64('Unsubscribe') } } } });
     expect(await gmailService.getInboundMessage('u1', 'me@gmail.com', 'n1')).toMatchObject({ id: 'n1', bodyText: 'Unsubscribe', fromHeaders: ['pat@acme.com'] });
@@ -177,7 +195,7 @@ describe('gmailService: an outreach send is recorded, nothing is added to it (EN
     jest.requireMock('googleapis').google.gmail.mockImplementation(() => ({ users: { messages: { list: (...a: any[]) => mockList(...a), get: (...a: any[]) => mockGet(...a), send: (...a: any[]) => mockSend(...a) } } }));
     mockSend.mockReset().mockResolvedValue({ data: { id: 's1', threadId: 't1' } });
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    record().mockReset().mockResolvedValue(undefined);
+    record().mockReset().mockReturnValue(undefined);
     require('../connectedAccountsDb').getAccountById.mockResolvedValue({ config: { email: 'me@gmail.com', access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } });
   });
   const raw = async (over: object) => {
@@ -195,13 +213,10 @@ describe('gmailService: an outreach send is recorded, nothing is added to it (EN
     expect(outreach).not.toMatch(/X-Send-Ref/i);
   });
 
-  it('a record that fails is logged without the address, and the send still counts', async () => {
-    record().mockRejectedValue(Object.assign(new Error('pat@x.com'), { name: 'ThrottlingException' }));
-    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+  it('the send never waits for the record: storage that hangs does not hold it up (the record is detached; outreachStopStore counts failures)', async () => {
+    record().mockReturnValue(new Promise(() => undefined)); // would hang forever if awaited
     await expect(gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', outreach: true } as any)).resolves.toEqual({ messageId: 's1', threadId: 't1' });
-    expect(err.mock.calls.flat().join(' ')).toContain('ThrottlingException');
-    expect(err.mock.calls.flat().join(' ')).not.toContain('pat@');
-    err.mockRestore();
+    expect(record()).toHaveBeenCalledTimes(1);
   });
 
   it('the Sent copy is found by Message-ID and its Gmail id returned, only from Sent', async () => {

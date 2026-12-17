@@ -139,6 +139,12 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       e.sl.status = "DRAFTED"; e.sl.campaignMissing = true;
       expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 404, code: "campaign_not_found" });
     });
+
+    it("ENG-3401: who replied to earlier outreach cannot be read: 503 replied_unverified, not a 500", async () => {
+      const e = env();
+      (e.deps.crm as any).outreachStopped = async () => { throw new Error("down"); };
+      expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 503, code: "replied_unverified" });
+    });
   });
 
   describe("campaigns", () => {

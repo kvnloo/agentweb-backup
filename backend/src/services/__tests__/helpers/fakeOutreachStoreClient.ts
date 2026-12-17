@@ -39,9 +39,9 @@ export function fakeOutreachStoreClient(): FakeStoreClient {
   c.update = op('update', (p) => {
     const existing = c.items.get(keyOf(p.Key));
     check(p, existing);
-    if (p.UpdateExpression !== 'SET resumedAt = :now, resumedBy = :by, rev = :next, updatedAt = :now') throw new Error('fake store: unknown update');
+    if (p.UpdateExpression !== 'SET resumedAt = :now, resumedBy = :by, seenAt = :seen, rev = :next, updatedAt = :now') throw new Error('fake store: unknown update');
     const v = p.ExpressionAttributeValues;
-    c.items.set(keyOf(p.Key), { ...existing, resumedAt: v[':now'], resumedBy: v[':by'], rev: v[':next'], updatedAt: v[':now'] });
+    c.items.set(keyOf(p.Key), { ...existing, resumedAt: v[':now'], resumedBy: v[':by'], seenAt: v[':seen'], rev: v[':next'], updatedAt: v[':now'] });
     return {};
   });
   c.batchGet = op('batchGet', (p) => {
