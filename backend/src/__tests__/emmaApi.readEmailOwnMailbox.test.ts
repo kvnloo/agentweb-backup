@@ -45,6 +45,9 @@ jest.mock('../services/contactGuard', () => ({
   recipientTrust: (...a: any[]) => mockRecipientTrust(...a), // by default no recipient is a lead of ours: the outreach gate has nothing to look at
 }));
 
+const mockReserveDirectSend = jest.fn().mockResolvedValue(null);
+jest.mock('../services/directSendCap', () => ({ reserveDirectSend: (...a: any[]) => mockReserveDirectSend(...a) }));
+
 import emmaApiRoutes from '../routes/emmaApi';
 
 const SECRET = 'read-email-own-mailbox-secret';
@@ -205,3 +208,37 @@ describe('POST /api/emma/email own_mailbox_only', () => {
     expect(mockGetEmails).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('POST /api/emma/email send and the mailbox daily limit (ENG-3401)', () => {
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockSendEmail.mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockResolvedValue(null); // earlier tests leave failing implementations behind
+  });
+  it('a paused mailbox answers 429 with its own code and the provider is never called', async () => {
+    mockReserveDirectSend.mockResolvedValueOnce({ status: 429, code: 'mailbox_daily_limit', message: 'Not sent: sending from acct-1 is paused' });
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(429);
+    expect(res.body).toEqual({ code: 'mailbox_daily_limit', message: 'Not sent: sending from acct-1 is paused' });
+    expect(mockReserveDirectSend).toHaveBeenCalledWith('caller-1', 'acct-1');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+  it('a limit that cannot be checked answers 503 and sends nothing', async () => {
+    mockReserveDirectSend.mockResolvedValueOnce({ status: 503, code: 'mailbox_limit_unverified', message: 'Not sent: could not check' });
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(503);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+  it('a send refused by do-not-contact never uses a slot', async () => {
+    mockBlockedRecipients.mockResolvedValueOnce(['x@y.com']);
+    await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+  });
+  it('an allowed send goes out after the slot is reserved', async () => {
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(200);
+    expect(mockReserveDirectSend).toHaveBeenCalledTimes(1);
+    expect(mockSendEmail).toHaveBeenCalledTimes(1);
+  });
+});
+
