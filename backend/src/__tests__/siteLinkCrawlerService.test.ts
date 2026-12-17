@@ -312,9 +312,9 @@ describe('siteLinkCrawlerService bounded concurrency (ENG-139)', () => {
     expect(sequential.log.maxActive).toBe(1);
   });
 
-  it('drops to one page at a time as soon as the site answers 429', async () => {
+  it.each([429, 503])('drops to one page at a time as soon as the site answers %i', async (status) => {
     const pages = 12;
-    const routes = bigSite(pages, { 'GET https://site.test/p0': { status: 429, ticks: 1 }, 'GET https://site.test/p1': { status: 200, ticks: 8 }, 'GET https://site.test/p2': { status: 200, ticks: 8 } });
+    const routes = bigSite(pages, { 'GET https://site.test/p0': { status, ticks: 1 }, 'GET https://site.test/p1': { status: 200, ticks: 8 }, 'GET https://site.test/p2': { status: 200, ticks: 8 } });
     const site = liveSite(routes);
     const result = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, site.deps);
     expect(result.pagesScanned).toBe(pages + 1);
@@ -336,19 +336,76 @@ describe('siteLinkCrawlerService bounded concurrency (ENG-139)', () => {
     }
   });
 
-  it('still stops loudly at the deadline and still refuses private seeds with several in flight', async () => {
-    let clock = 0;
-    const fixture = liveSite({
-      'GET https://site.test/': { status: 200, data: '<a href="/x">x</a><a href="/y">y</a><a href="/z">z</a>' },
+  it('stops loudly at the deadline when several requests are still in flight', async () => {
+    const site = liveSite({
+      'GET https://site.test/': { status: 200, data: '<a href="/x">x</a><a href="/y">y</a><a href="/z">z</a><a href="/w">w</a>' },
     });
-    const request = fixture.deps.request!;
-    fixture.deps.now = () => clock;
-    fixture.deps.request = async (...args) => { const reply = await request(...args); clock += 6; return reply; };
-    const result = await crawlWebsiteLinks('https://site.test/', { deadlineMs: 10, requestDelayMs: 0, concurrency: 3 }, fixture.deps);
+    const request = site.deps.request!;
+    // The home page answers; every later page hangs forever, so three are in flight when the deadline passes.
+    site.deps.request = async (url, pinned, method, timeoutMs, maxBytes) => (
+      url === 'https://site.test/' || url.endsWith('/robots.txt') ? request(url, pinned, method, timeoutMs, maxBytes) : new Promise<never>(() => undefined)
+    );
+    const result = await crawlWebsiteLinks('https://site.test/', { deadlineMs: 40, requestDelayMs: 0, concurrency: 3 }, site.deps);
     expect(result).toMatchObject({ success: false, truncated: true, deadlineExceeded: true, pagesScanned: 1 });
+  });
 
+  it('refuses a private seed with concurrency on', async () => {
     const privateSeed = liveSite({});
     privateSeed.deps.resolvePinned = async () => { throw new SsrfBlockedError(); };
     await expect(crawlWebsiteLinks('http://127.0.0.1/', { concurrency: 3 }, privateSeed.deps)).rejects.toThrow(/private|internal/i);
+  });
+
+  it('looks each host up once per scan, and does not remember a failed lookup', async () => {
+    const site = liveSite(bigSite(15));
+    const looked: string[] = [];
+    const resolve = site.deps.resolvePinned!;
+    site.deps.resolvePinned = async (url) => { looked.push(new URL(url).hostname); return resolve(url); };
+    await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, site.deps);
+    expect(looked.filter((host) => host === 'site.test')).toHaveLength(1);
+    expect(new Set(looked).size).toBe(looked.length);
+
+    let attempts = 0;
+    const flaky = liveSite({
+      'GET https://site.test/': { status: 200, data: '<a href="https://gone.test/a">a</a><a href="https://gone.test/b">b</a>' },
+    });
+    const base = flaky.deps.resolvePinned!;
+    flaky.deps.resolvePinned = async (url) => {
+      if (new URL(url).hostname === 'gone.test') { attempts++; throw new SsrfBlockedError('DNS lookup failed: getaddrinfo EAI_AGAIN gone.test'); }
+      return base(url);
+    };
+    await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0 }, flaky.deps);
+    expect(attempts).toBeGreaterThanOrEqual(2);
+  });
+
+  it('lists each unsafe link once and counts it toward max_links', async () => {
+    const unsafe = Array.from({ length: 6 }, (_v, i) => `<a href="https://user${i}:pw@evil.test/">u${i}</a>`).join('');
+    const dup = '<a href="https://user0:pw@evil.test/">again</a>'.repeat(5);
+    const site = liveSite({
+      'GET https://site.test/': { status: 200, data: `${unsafe}${dup}<a href="/p1">p1</a>` },
+      'GET https://site.test/p1': { status: 200, data: `${unsafe}` },
+    });
+    const all = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, site.deps);
+    expect(all.unverifiableLinkCount).toBe(6);
+    expect(all.truncated).toBe(false);
+    const capped = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, maxLinks: 3 }, liveSite({
+      'GET https://site.test/': { status: 200, data: unsafe },
+    }).deps);
+    expect(capped.unverifiableLinkCount).toBe(3);
+    expect(capped.truncated).toBe(true);
+  });
+
+  it('lists the same "found on" pages, and the same sorted lists, whatever order the pages finish in', async () => {
+    const routes: Record<string, Route> = {
+      'GET https://site.test/': { status: 200, data: Array.from({ length: 9 }, (_v, i) => `<a href="/n${8 - i}">n</a>`).join('') + '<a href="https://zz.test/b">b</a><a href="https://aa.test/b">b</a>' },
+      'GET https://site.test/gone': { status: 404 },
+      'HEAD https://zz.test/b': { status: 503 }, 'GET https://zz.test/b': { status: 503 },
+      'HEAD https://aa.test/b': { status: 503 }, 'GET https://aa.test/b': { status: 503 },
+    };
+    for (let i = 0; i < 9; i++) routes[`GET https://site.test/n${i}`] = { status: 200, ticks: 9 - i, data: '<a href="/gone">gone</a>' };
+    const sequential = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0 }, liveSite(routes).deps);
+    const parallel = await crawlWebsiteLinks('https://site.test/', { requestDelayMs: 0, concurrency: 3 }, liveSite(routes).deps);
+    expect(parallel).toEqual(sequential);
+    expect(parallel.brokenLinks[0].foundOn).toEqual(['https://site.test/n0', 'https://site.test/n1', 'https://site.test/n2', 'https://site.test/n3', 'https://site.test/n4']);
+    expect(parallel.unverifiableLinks.map((link) => link.url)).toEqual(['https://aa.test/b', 'https://zz.test/b']);
   });
 });
