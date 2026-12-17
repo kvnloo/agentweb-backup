@@ -111,6 +111,20 @@ describe('LinkedInOutreachService', () => {
     expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
   });
 
+  it('listRecentChats: stops at the first page that is older, and after five pages (ENG-3261)', async () => {
+    const getAllChats = jest.fn();
+    (mockUnipileClient.messaging as any).getAllChats = getAllChats;
+    const chat = (id: string, timestamp: string | null) => ({ id, attendee_provider_id: `p-${id}`, timestamp });
+    getAllChats
+      .mockResolvedValueOnce({ items: [chat('1', '2026-12-20T10:00:00Z'), chat('2', null)], cursor: 'x' })
+      .mockResolvedValueOnce({ items: [chat('3', '2026-12-01T10:00:00Z')], cursor: 'y' });
+    expect((await linkedInOutreachService.listRecentChats('a', Date.parse('2026-12-19T00:00:00Z'))).map((c) => c.id)).toEqual(['1']);
+    expect(getAllChats).toHaveBeenCalledTimes(2);
+    getAllChats.mockReset().mockResolvedValue({ items: [chat('1', '2026-12-20T10:00:00Z')], cursor: 'x' });
+    await linkedInOutreachService.listRecentChats('a', 0);
+    expect(getAllChats).toHaveBeenCalledTimes(5);
+  });
+
   describe('credentials caching', () => {
     it('should cache credentials and not call getUnipileCredentials on subsequent calls', async () => {
       // First call should fetch credentials
