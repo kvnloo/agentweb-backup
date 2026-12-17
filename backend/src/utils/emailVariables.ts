@@ -126,6 +126,11 @@ export function leadHasVariable(lead: Record<string, any>, varName: string): boo
   return val != null && val !== '';
 }
 
+/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. */
+export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
+  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+}
+
 /**
  * Inject an unsubscribe URL into HTML email content using a three-step strategy:
  * 1. Replace {{unsubscribeUrl}} template variable if present anywhere in the HTML
@@ -162,7 +167,7 @@ export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallb
   // Step 3: no unsubscribe link found — append a footer
   const footer = fallbackFooterHtml
     ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl)
-    : `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+    : defaultUnsubscribeFooterHtml(unsubscribeUrl);
 
   return html.replace(/<\/body>/i, `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
 }

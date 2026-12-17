@@ -240,6 +240,23 @@ function parseAddresses(value: unknown): { addresses: string[]; strictAddresses:
   return { addresses: [...out], strictAddresses: [...strict], oversize, invalid };
 }
 
+/**
+ * The lead rows of ours (the caller's or the mailbox owner's, or their org's) that carry exactly this address (ENG-3401: the unsubscribe link of a
+ * direct send names one of them). Same ownership rule as blockedRecipients; lower-cased exact match; at most `cap` rows read.
+ */
+export async function ourLeadRowsFor(userIds: Array<string | undefined>, address: string): Promise<any[]> {
+  const email = String(address ?? '').trim().toLowerCase();
+  if (!email) return [];
+  const owners = await ownerSet(userIds);
+  const listOwners = new Map<string, string | undefined>();
+  const leads = (await crmDb.findAllLeadsByEmail(email, EMAIL_ROW_CAP)) as any[];
+  // At the cap the newest rows (possibly other customers') may have pushed ours out: cannot be sure, so refuse (same rule as blockedRecipients).
+  if (leads.length >= EMAIL_ROW_CAP) throw new Error('Too many contacts share this address to find ours');
+  const mine: any[] = [];
+  for (const lead of leads) if (await isOurs(lead, owners, listOwners)) mine.push(lead);
+  return mine;
+}
+
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
 export function addressesOf(value: unknown): string[] {
   return parseAddresses(value).addresses;
