@@ -282,6 +282,9 @@ const VARIABLE_ALIASES: Record<string, string> = {
   'Last name': 'lastName',
 };
 
+/** The lead field a merge variable reads: "first name" reads firstName. Any other name is its own field. */
+export const leadFieldOf = (varName: string): string => (Object.prototype.hasOwnProperty.call(VARIABLE_ALIASES, varName) ? VARIABLE_ALIASES[varName] : varName);
+
 /**
  * Injects <meta name="color-scheme" content="light"> into the <head> if not already present.
  * Opts the email out of dark-mode inversion in Apple Mail / iOS Mail.
@@ -302,6 +305,91 @@ export function injectColorSchemeMeta(html: string): string {
   return html;
 }
 
+/**
+ * ENG-3401: the merge-variable spellings the drip worker fills, for error messages. Derived from the same tables
+ * substituteVariables reads, so the list cannot drift from the renderer.
+ */
+export const SUPPORTED_VARIABLE_SPELLINGS: readonly string[] = [
+  ...STANDARD_FIELDS.map((f) => `{{${f}}}`),
+  ...Object.keys(VARIABLE_ALIASES).map((a) => `{{${a}}}`),
+  '{{customFields.<field name>}}',
+  '{{unsubscribeUrl}} (email body only)',
+  '{{unsubscribe_url}} (email body only)',
+];
+
+const PROBE_UNSUBSCRIBE_URL = 'https://unsubscribe.invalid/probe';
+
+/**
+ * ENG-3401: the {{...}} tokens that would reach a recipient as literal text. Decided by RENDERING the template the way
+ * the drip worker does (substituteVariables, then, for an email body, the unsubscribe link) with an empty lead, and
+ * reading what is left; not by a second list of "known" names. A list can disagree with the renderer ({{ firstName }}
+ * with spaces passes a trimmed name check but is never replaced; {{unsubscribeUrl}} is replaced in a body, not in a
+ * subject); the renderer cannot disagree with itself. Strict: anything left between double braces is reported, and so is
+ * an unclosed "{{" (it also reaches the lead as typed).
+ */
+export function unrenderedTokens(template: string, where: 'subject' | 'body' | 'text'): string[] {
+  if (!template || typeof template !== 'string') return [];
+  let rendered = substituteVariables(template, {});
+  if (where === 'body') rendered = rendered.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, PROBE_UNSUBSCRIBE_URL);
+  const found = new Set<string>();
+  const balanced = /\{\{[^{}]*\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = balanced.exec(rendered)) !== null) found.add(m[0].length > 80 ? `${m[0].slice(0, 77)}...` : m[0]);
+  // A stray "{{" (an unclosed token) is reported too. A stray "}}" is not: minified CSS in an email body ends nested
+  // rules with "}}" (@media(...){.a{color:red}}), so judging it would refuse ordinary HTML.
+  const rest = rendered.replace(balanced, '');
+  const at = rest.indexOf('{{');
+  if (at >= 0) found.add(rest.slice(at, at + 40).replace(/\s+/g, ' '));
+  return Array.from(found);
+}
+
+/** The minimal step shape the check reads (dripSequenceDb.SequenceStep, or a step from a request body). */
+export interface VariableCheckedStep {
+  channel?: unknown;
+  subject?: unknown;
+  bodyHtml?: unknown;
+  messageText?: unknown;
+}
+
+/**
+ * ENG-3401: the tokens in one step that the worker would send as literal text. Only the fields the worker renders for
+ * the step's channel are read (normalised the same way as dripSequenceWorker): subject + body for an email step, the
+ * message for a LinkedIn step. A leftover field of the other channel is never sent, so it is not judged.
+ */
+export function unsupportedVariablesInStep(step: VariableCheckedStep | null | undefined): string[] {
+  if (!step || typeof step !== 'object') return [];
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const channel = String(step.channel ?? 'email').trim().toLowerCase();
+  if (channel === 'linkedin') return unrenderedTokens(text(step.messageText), 'text');
+  return Array.from(new Set([
+    ...unrenderedTokens(text(step.subject), 'subject'),
+    ...unrenderedTokens(text(step.bodyHtml), 'body'),
+  ]));
+}
+
+/** ENG-3401: every token, across all steps, that would reach a recipient as literal text (deduplicated, in order). */
+export function unsupportedVariablesInSteps(steps: unknown): string[] {
+  if (!Array.isArray(steps)) return [];
+  const found = new Set<string>();
+  for (const step of steps) for (const t of unsupportedVariablesInStep(step as VariableCheckedStep)) found.add(t);
+  return Array.from(found);
+}
+
+/** ENG-3401: the 422 body every route returns when a sequence holds tokens the worker would send as literal text. */
+export function unsupportedVariablesError(tokens: string[], action: string): {
+  error: 'unsupported_variables'; code: 'unsupported_variables'; message: string; unsupported: string[]; supported: readonly string[];
+} {
+  return {
+    error: 'unsupported_variables',
+    code: 'unsupported_variables',
+    message:
+      `Cannot ${action}: the sequence contains ${tokens.length === 1 ? 'a merge variable' : 'merge variables'} that would be sent to leads as literal text: ` +
+      `${tokens.join(', ')}. Replace or remove ${tokens.length === 1 ? 'it' : 'them'}. Supported: ${SUPPORTED_VARIABLE_SPELLINGS.join(', ')}.`,
+    unsupported: tokens,
+    supported: SUPPORTED_VARIABLE_SPELLINGS,
+  };
+}
+
 export function substituteVariables(template: string, lead: Record<string, any>): string {
   if (!template) return template;
 
@@ -320,8 +408,8 @@ export function substituteVariables(template: string, lead: Record<string, any>)
     result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
   }
 
-  // Replace custom fields: {{customFields.xxx}}
-  result = result.replace(/\{\{customFields\.([^}]+)\}\}/g, (_match, fieldName) => {
+  // Replace custom fields: {{customFields.xxx}}. A name never runs into the next token, so a long run of unclosed ones costs linear time.
+  result = result.replace(/\{\{customFields\.((?:(?!\{\{customFields\.)[^}])+)\}\}/g, (_match, fieldName) => {
     const customFields = lead.customFields;
     if (customFields && typeof customFields === 'object' && fieldName in customFields) {
       return String(customFields[fieldName]);
