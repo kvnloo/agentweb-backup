@@ -70,6 +70,22 @@ Tests: **I** = `dripSequenceWorker.linkedInInvite`, **S** = `eng3261linkedInInvi
 | A failure at any table read or write, before or after it took effect | One request in the end, the sequence goes on, the owner is told once | I: "fails once", "does not tell them twice" |
 | Clock: unreadable or future start, other time zone | The wait begins again / is the same moment; all times are UTC instants | I: "a start of the wait that is" |
 
+### The reply watch
+
+Every 15 minutes (`cron/linkedInReplyWatchCron.ts`, `services/linkedInReplyWatch.ts`) the conversations of each account that wrote from such a sequence are listed, and those of watched people that moved are read. A reply ends the enrollment, goes on the timeline and is told to the owner once, with the same alert as a Smartlead or Lemlist reply (so only if the lead list alerts on `email.received`, the default). People are watched for 30 days after we last wrote. Read-only on LinkedIn. Off without a deploy: `PUT /api/settings/linkedin_reply_watch_mode` with `off`; a typo or a failed read is also off, and the check before each step still works.
+
+Test **R** = `eng3261linkedInReplyWatch`.
+
+| Case | What happens | Test |
+|---|---|---|
+| A reply after the last step, or after the sequence was archived | Told; the enrollment is left as it is | R: "a reply after the sequence ended" |
+| Several messages; one person in two sequences; two instances; a restart | One alert per person and day | R: "several messages", "over several runs" |
+| One person in two customers' accounts | Each owner is told of their own conversation | R: "two customers' accounts" |
+| The alert or a table write fails | The next run finishes the work | R: "an alert that fails", "fails once" |
+| One account fails, hangs or is signed out | The others go on | R: "one account that fails", "the account is signed out" |
+| The contact was deleted | Nobody to tell about; not looked at again | R: "the contact was deleted" |
+| The owner chose not to stop at a LinkedIn reply | Not watched | R: "conversations are not read" |
+
 ### Left open
 
 - **A lead whose profile is only in a custom field cannot be enrolled in a LinkedIn-only sequence.** The enrolment rule is shared with message sequences and decides the enrolment's identity; changing it touches existing sequences.
@@ -77,3 +93,5 @@ Tests: **I** = `dripSequenceWorker.linkedInInvite`, **S** = `eng3261linkedInInvi
 - **An owner who disconnects LinkedIn for good** has the later emails of people already written to held until they reconnect, or turn off "stop at a LinkedIn reply". An email after an unseen reply is worse than a late one.
 - **Rollback:** older code reads a request step as a direct message: a person who is not connected is retried every 6 hours, a connected one would get the note as a message. Pause such sequences before rolling back.
 - **Only a real account can show:** the exact error of a refused note, whether a note or an early reply appears as a conversation before acceptance, and whether `sender_id` has the form of the member id.
+- **An alert is lost if the server dies between claiming it and sending it** (the alternative is sending it twice). The sequence has stopped and the reply is on the timeline by then.
+- **The Premium flag is the one saved on the account.** If it is wrong, or cannot be read at that moment, the limit is taken as 200 and a longer note follows `onNoteRefused`.
