@@ -93,6 +93,11 @@ describe('isSenderAuthenticated', () => {
     expect(ok(`mx.google.com; dkim=pass header.i=@gmail.com header.s=20230601 header.b=x; spf=pass smtp.mailfrom=p@gmail.com; dmarc=pass (p=NONE) header.from=gmail.com; dara=pass header.i=@gmail.com`, 'p@gmail.com')).toBe(true);
     expect(ok(`mx.google.com; dkim=pass header.i=@acme.onmicrosoft.com header.s=s header.b=x; arc=pass (i=1 spf=pass spfdomain=acme.com); ${SPF}; ${DMARC}`)).toBe(true);
     expect(ok(`mx.google.com; ${DKIM}; ${SPF}`)).toBe(true); // no DMARC policy: the aligned DKIM signature
+    // the start of the signature in quotes, as RFC 8601 wants it when it holds "/" or "="
+    for (const b of ['"Ab/cD1+="', '"x"']) {
+      expect(ok(`mx.google.com; dkim=pass header.i=@acme.com header.s=s1 header.b=${b}; ${SPF}; ${DMARC}`)).toBe(true);
+      expect(ok(`mx.google.com; dkim=pass header.i=@acme.com header.s=s1 header.b=${b}; ${SPF}`)).toBe(true);
+    }
     expect(ok(`mx.google.com; ${DKIM}; ${SPF}`, 'pat@mail.acme.com')).toBe(true); // signed by the parent domain
     // no DMARC policy and no DKIM of the customer's own (Microsoft 365 and Google Workspace sign with their own domain): the SPF pass for exactly the From domain
     expect(ok(`mx.google.com; ${SPF}`)).toBe(true);
@@ -111,6 +116,10 @@ describe('isSenderAuthenticated', () => {
     ['DMARC pass for a longer domain', 'mx.google.com; dmarc=pass header.from=acme.com.evil.example'], ['DKIM fail', `mx.google.com; ${DKIM.replace('pass', 'fail')}; ${SPF}`], ['DKIM of another domain', 'mx.google.com; dkim=pass header.i=@evil.example header.s=a header.b=b'],
     ['DKIM of a subdomain', 'mx.google.com; dkim=pass header.i=@x.acme.com header.s=a header.b=b'], ['DKIM of a look-alike', 'mx.google.com; dkim=pass header.i=@notacme.com header.s=a header.b=b'], ['two DKIM results and no DMARC', `mx.google.com; ${DKIM}; dkim=pass header.i=@evil.example header.s=a header.b=b`],
     ['a result inside a comment', 'mx.google.com; spf=pass (dmarc=pass header.from=acme.com) smtp.mailfrom=x@evil.example'], ['an unbalanced comment', `mx.google.com; spf=pass (x; ${DMARC}`], ['a comment closed twice', `mx.google.com; spf=pass (x)) ; ${DMARC}`],
+    ['a DKIM result that closes the ARC comment (the sender wrote the ARC chain)', 'mx.google.com; arc=pass (i=1 spf=pass fromdomain=x); dkim=pass header.i=@acme.com header.s=a header.b=b ( ); spf=pass smtp.mailfrom=x@evil.example'],
+    ['a DKIM result after the SPF result', 'mx.google.com; spf=pass smtp.mailfrom=x@evil.example; dkim=pass header.i=@acme.com header.s=a header.b=b'],
+    ['quotes with more than a signature in them', `mx.google.com; dkim=pass header.i=@evil.example header.b="x; dmarc=pass header.from=acme.com"; ${SPF}`], ['another quoted value', `mx.google.com; dkim=pass header.i="@acme.com" header.s=s1 header.b=b; ${SPF}`],
+    ['a quote left open', `mx.google.com; dkim=pass header.i=@acme.com header.b="Ab/c; ${SPF}; ${DMARC}`],
     ['a quoted envelope address', 'mx.google.com; spf=pass smtp.mailfrom="x; dmarc=pass header.from=acme.com"@evil.example'],
     ['an envelope address that writes a result', 'mx.google.com; spf=pass smtp.mailfrom=x; dmarc=pass header.from=acme.com@evil.example'],
     ['a DKIM identity that writes a result before the real ones', 'mx.google.com; dkim=pass header.i=x; dmarc=pass header.from=acme.com; dkim=pass header.i=y@evil.example header.s=a header.b=b; spf=pass smtp.mailfrom=x@evil.example'],
