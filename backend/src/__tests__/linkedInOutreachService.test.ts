@@ -102,6 +102,15 @@ describe('LinkedInOutreachService', () => {
     (UnipileClient as jest.Mock).mockImplementation(() => mockUnipileClient);
   });
 
+  it('getAccountMemberId: the LinkedIn member behind an account; null when it cannot be read (ENG-3261)', async () => {
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { id: 'ACoAAmember' } } });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBe('ACoAAmember');
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1' });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+    (mockUnipileClient.account.getOne as jest.Mock).mockRejectedValueOnce(new Error('gone'));
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+  });
+
   describe('credentials caching', () => {
     it('should cache credentials and not call getUnipileCredentials on subsequent calls', async () => {
       // First call should fetch credentials
