@@ -144,6 +144,8 @@ function isTerminalDns(error: unknown): boolean { return /(?:ENOTFOUND|ENODATA|N
 /** Most outbound links checked at once, and the most at once on any one host (only when the caller asks for concurrency). */
 const OUTBOUND_CONCURRENCY = 8;
 const OUTBOUND_PER_HOST = 2;
+/** Pages listed under each broken link as "found on". */
+const MAX_SOURCES = 5;
 
 export async function crawlWebsiteLinks(
   startUrl: string,
@@ -157,6 +159,25 @@ export async function crawlWebsiteLinks(
   // Same-site pages fetched at once. Default 1 keeps every caller that does not ask for more exactly as before.
   const concurrency = bounded(options.concurrency, 1, 6);
   const delayMs = options.requestDelayMs === 0 ? 0 : bounded(options.requestDelayMs, 100, 1_000);
+  // One address lookup per host for the whole scan (a few minutes at most), shared by every request in flight. Each request still
+  // connects to the address that lookup validated, so the SSRF pin is unchanged; a failed lookup is not remembered. This keeps the
+  // threadpool that DNS shares with files and crypto from filling up when several requests run at once.
+  const baseResolve = deps.resolvePinned ?? resolvePinnedPublicAddress;
+  const resolvedHosts = new Map<string, Promise<Pinned>>();
+  const scanDeps: SiteLinkCrawlerDeps = {
+    ...deps,
+    resolvePinned: (url) => {
+      const host = new URL(url).hostname;
+      let lookup = resolvedHosts.get(host);
+      if (!lookup) {
+        const fresh = baseResolve(url);
+        lookup = fresh;
+        resolvedHosts.set(host, fresh);
+        fresh.catch(() => { if (resolvedHosts.get(host) === fresh) resolvedHosts.delete(host); });
+      }
+      return lookup;
+    },
+  };
   const now = deps.now ?? Date.now;
   const deadlineAt = now() + bounded(options.deadlineMs, 60_000, 300_000);
   const robotsByOrigin = new Map<string, ReturnType<typeof robotsParser> | null>();
@@ -167,7 +188,7 @@ export async function crawlWebsiteLinks(
     if (robotsByOrigin.has(url.origin)) return robotsByOrigin.get(url.origin)?.isAllowed(url.toString(), UA) === true;
     try {
       const robotsUrl = `${url.origin}/robots.txt`;
-      const reply = await requestFollowingRedirects(robotsUrl, 'GET', deps, deadlineAt, delayMs, async (hop) => {
+      const reply = await requestFollowingRedirects(robotsUrl, 'GET', scanDeps, deadlineAt, delayMs, async (hop) => {
         if (!isSameSite(new URL(hop), canonicalHost)) throw new Error('Off-site robots redirect blocked');
       });
       if (reply.status === 429 || reply.status >= 500) {
@@ -204,13 +225,21 @@ export async function crawlWebsiteLinks(
   const brokenLinks: SiteLinkScanResult['brokenLinks'] = [];
   const unverifiableLinks: SiteLinkScanResult['unverifiableLinks'] = [];
   const robotsSkipped: string[] = [];
+  const unsafeHrefs = new Set<string>();
   let pagesScanned = 0;
   let truncated = false;
   let deadlineExceeded = false;
 
   const rememberSource = (target: string, foundOn: string) => {
     const set = sources.get(target) ?? new Set<string>();
-    if (set.size < 5) set.add(foundOn);
+    if (!set.has(foundOn)) {
+      if (set.size < MAX_SOURCES) set.add(foundOn);
+      else {
+        // Keep the 5 smallest, so which pages a broken link is listed on does not depend on which worker finished first.
+        const largest = [...set].sort().pop()!;
+        if (foundOn < largest) { set.delete(largest); set.add(foundOn); }
+      }
+    }
     sources.set(target, set);
   };
   const addBroken = (url: string, kind: 'internal' | 'outbound', status?: number, error?: string) => {
@@ -221,7 +250,7 @@ export async function crawlWebsiteLinks(
   };
 
   // Same-site pages are fetched by up to `pageConcurrency` workers at once. Shared state is only changed between awaits, so two
-  // workers never interleave inside one update. A 429 from the site drops the rest of the scan to one request at a time.
+  // workers never interleave inside one update. A 429 or 503 from the site drops the rest of the scan to one request at a time.
   let pageConcurrency = concurrency;
   let stopPages = false;
   let fatal: unknown;
@@ -230,7 +259,7 @@ export async function crawlWebsiteLinks(
     try {
       let reply: HttpReply & { finalUrl: string };
       try {
-        reply = await requestFollowingRedirects(requestedUrl, 'GET', deps, deadlineAt, delayMs, async (hop) => {
+        reply = await requestFollowingRedirects(requestedUrl, 'GET', scanDeps, deadlineAt, delayMs, async (hop) => {
           const destination = new URL(hop);
           if (!isSameSite(destination, canonicalHost)) throw new Error('Off-site page redirect blocked');
           if (!(await robotsAllows(destination))) throw new RobotsDeniedError(hop);
@@ -257,7 +286,7 @@ export async function crawlWebsiteLinks(
         return;
       }
       pagesScanned++;
-      if (reply.status === 429) pageConcurrency = 1;
+      if (reply.status === 429 || reply.status === 503) pageConcurrency = 1;
       if (requestedUrl !== start) checked.add(requestedUrl);
       const finalUrl = normalizeUrl(reply.finalUrl).toString();
       const final = new URL(finalUrl);
@@ -275,7 +304,14 @@ export async function crawlWebsiteLinks(
         if (!href || href.startsWith('#')) continue;
         let target: URL;
         try { target = normalizeUrl(href, finalUrl); } catch (error) {
-          if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) addUnverifiable(String(href).slice(0, MAX_URL_LENGTH), undefined, error instanceof Error ? error.message : 'Unsafe URL');
+          if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) {
+            // Each distinct unsafe link is listed once and counts toward max_links, so a page full of them cannot grow the report without bound.
+            const unsafe = String(href).slice(0, MAX_URL_LENGTH);
+            if (unsafeHrefs.has(unsafe)) continue;
+            if (sources.size + unsafeHrefs.size >= maxLinks) { truncated = true; break; }
+            unsafeHrefs.add(unsafe);
+            addUnverifiable(unsafe, undefined, error instanceof Error ? error.message : 'Unsafe URL');
+          }
           continue;
         }
         const targetUrl = target.toString();
@@ -321,14 +357,14 @@ export async function crawlWebsiteLinks(
     let usedGet = false;
     try {
       try {
-        reply = await requestFollowingRedirects(url, 'HEAD', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'HEAD', scanDeps, deadlineAt, delayMs);
       } catch (error) {
         if (error instanceof SsrfBlockedError || error instanceof ScanDeadlineError || isTerminalDns(error)) throw error;
         usedGet = true;
-        reply = await requestFollowingRedirects(url, 'GET', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'GET', scanDeps, deadlineAt, delayMs);
       }
       if (!usedGet && (reply.status < 200 || reply.status >= 300)) {
-        reply = await requestFollowingRedirects(url, 'GET', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'GET', scanDeps, deadlineAt, delayMs);
       }
       checked.add(url);
       if (isBrokenStatus(reply.status)) addBroken(url, 'outbound', reply.status);
