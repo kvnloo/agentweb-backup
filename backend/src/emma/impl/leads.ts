@@ -2777,6 +2777,9 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         } catch (releaseError) {
           console.error('AgentMode: failed to release email draft claim after send failure (ENG-2984):', releaseError);
         }
+        if ((error as Error)?.name === 'SenderLimitUnverifiedError') {
+          return { success: false, message: 'Could not check the daily sending limit, so nothing was sent', error: (error as Error).message };
+        }
         if (error instanceof SenderDailyLimitExceededError) {
           return { success: false, message: 'Daily sending limit reached', error: error.message };
         }

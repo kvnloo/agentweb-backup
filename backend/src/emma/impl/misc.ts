@@ -1156,6 +1156,9 @@ export async function sendEmailFromConfiguredSender(
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
+      if (error?.name === 'SenderLimitUnverifiedError') { // ENG-3401: the limit was not reached, it could not be read: same code as a direct send
+        return { success: false, reason: 'mailbox_limit_unverified', code: 503, message: 'Could not check the daily sending limit, so nothing was sent', error: error.message };
+      }
       if (error instanceof SenderDailyLimitExceededError) {
         return { success: false, reason: 'daily_limit', code: 429, message: 'Daily sending limit reached', error: error.message };
       }
