@@ -21,6 +21,7 @@ import { requireEmmaTokenBudget } from '../middleware/emmaTokenBudget';
 import { MCP_ENGAGEMENTS_PER_LEAD, MCP_ENGAGEMENT_MAX_LEAD_BYTES } from '../utils/agentEngagementLimits';
 import { chatbotDb } from '../services/chatbotService';
 import { publishRevalidationForForwardedRun, publishWithdrawnMidFlight, SCHEDULED_SESSION_HEADER } from '../utils/scheduledPublishConsentGuard';
+import { agentCallHasNoUserToAsk } from '../utils/agentCallAttendance';
 import { getMetaAdsMetricsArgsSchema } from '../utils/metaCampaignIds';
 import { assertModelInOwnerPlan } from '../services/agentMode/modelAccessInstance';
 import { buildModelUnavailableBody, isModelUnavailableError, ModelUnavailableError } from '../services/agentMode/modelUnavailable';
@@ -415,8 +416,10 @@ router.post('/email', async (req: Request, res: Response) => {
           }
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
           if (gate.needsConfirmation) {
-            if (req.body.acknowledge_unverified !== true) {
-              return res.status(428).json({ code: 'needs_confirmation', message: confirmationMessage(gate), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings });
+            // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).
+            const unattended = await agentCallHasNoUserToAsk(req as AuthenticatedRequest);
+            if (req.body.acknowledge_unverified !== true || unattended) {
+              return res.status(428).json({ code: 'needs_confirmation', message: confirmationMessage(gate, unattended), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings });
             }
             console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
           }
