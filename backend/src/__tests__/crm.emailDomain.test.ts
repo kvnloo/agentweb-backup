@@ -66,7 +66,7 @@ jest.mock('../services/db', () => ({
   },
   userDb: {
     getUserById: jest.fn(),
-    getUsersByEmailDomain: jest.fn(),
+    getUsersByEmailDomainAnyCase: jest.fn(),
     updateUser: jest.fn(),
   },
 }));
@@ -191,7 +191,7 @@ describe('CRM Email Domain Endpoints', () => {
 
     it('should return 409 if domain is used by another user', async () => {
       mockRequest.body = { domain: 'taken.com' };
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([
         { userId: 'other-user-id', emailDomain: 'taken.com' }
       ]);
 
@@ -205,11 +205,11 @@ describe('CRM Email Domain Endpoints', () => {
     it('goes through the atomic claim protocol too — a claim conflict wins even when the eventually-consistent scan missed it (CodeRabbit)', async () => {
       // This legacy singular route previously bypassed claimEmailDomain() entirely, letting a
       // concurrent request race past it the same way the plural route's own scan-only check
-      // could be raced — the getUsersByEmailDomain scan below finds nothing (simulating the
+      // could be raced — the getUsersByEmailDomainAnyCase scan below finds nothing (simulating the
       // TOCTOU gap: eventually consistent, or the race landed between this read and the
       // write), but the atomic claim must still catch it.
       mockRequest.body = { domain: 'raced.com' };
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (claimEmailDomain as jest.Mock).mockRejectedValueOnce(
         new EmailDomainAlreadyClaimedError('raced.com', 'other-user-id'),
       );
@@ -226,7 +226,7 @@ describe('CRM Email Domain Endpoints', () => {
 
     it('should allow same user to re-register their domain', async () => {
       mockRequest.body = { domain: 'mycompany.com' };
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([
         { userId: 'test-user-id', emailDomain: 'mycompany.com' }
       ]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
@@ -251,7 +251,7 @@ describe('CRM Email Domain Endpoints', () => {
 
     it('should reuse existing Resend domain if it already exists', async () => {
       mockRequest.body = { domain: 'existing.com' };
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([
         { id: 'domain-existing', name: 'existing.com', status: 'verified' }
       ]);
@@ -277,7 +277,7 @@ describe('CRM Email Domain Endpoints', () => {
 
     it('should create a new domain in Resend and save to user', async () => {
       mockRequest.body = { domain: 'newdomain.com' };
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'domain-new',
