@@ -24,6 +24,13 @@ describe('unsubscribeForDirectSend (ENG-3401)', () => {
     expect(r.body).toMatch(/^Hi Pat\n\n--\nUnsubscribe: https:\/\/app\.example\/crm-unsubscribe\?/);
   });
 
+  it("an apostrophe address is one recipient (o'brien@ gets its link)", async () => {
+    const d = deps([lead({ email: "o'brien@clinic.example" })]);
+    const r = await unsubscribeForDirectSend({ userIds: ['u1'], to: "o'brien@clinic.example", body: 'Hi' }, d);
+    expect(d.leadRows).toHaveBeenCalledWith(['u1'], "o'brien@clinic.example");
+    expect(r.headers?.['List-Unsubscribe']).toBeTruthy();
+  });
+
   it.each([
     ['a cc', { to: 'pat@clinic.example', cc: 'boss@clinic.example' }],
     ['a bcc', { to: 'pat@clinic.example', bcc: 'me@ours.example' }],
