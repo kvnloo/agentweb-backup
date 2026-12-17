@@ -70,7 +70,7 @@ function addressDomainsInName(name: string): string[] {
 const UNCONFIRMED = 'Not sent: could not confirm that this sender address belongs to your account. Try again.';
 
 /** The rule itself, for a known set of domains: why this address and name may not be used, or null. */
-function problemFor(owned: Set<string>, address: unknown, name: unknown): string | null {
+export function senderAddressProblemFor(owned: Set<string>, address: unknown, name: unknown): string | null {
   const domain = plainAddressDomain(address);
   if (!domain) return 'Not sent: the sender address must be a plain email address (name@yourdomain.com) with nothing else in it.';
   if (name !== undefined && name !== null && name !== '') {
@@ -88,17 +88,17 @@ function problemFor(owned: Set<string>, address: unknown, name: unknown): string
 
 /** Why this account may not send from this address and name through AgentWeb's Resend account, or null when it may. A failed read refuses. */
 export async function senderAddressProblem(userId: string | undefined, address: unknown, name?: unknown): Promise<string | null> {
-  if (!plainAddressDomain(address)) return problemFor(new Set(), address, name); // refused without a read
+  if (!plainAddressDomain(address)) return senderAddressProblemFor(new Set(), address, name); // refused without a read
   if (!userId) return UNCONFIRMED;
   try {
     const user = (await userDb.getUserById(userId)) as (DomainHolder & { orgId?: string }) | null | undefined;
     if (!user) return UNCONFIRMED;
     const owned = ownedSendingDomains(user);
-    const problem = problemFor(owned, address, name);
+    const problem = senderAddressProblemFor(owned, address, name);
     if (!problem || !user.orgId) return problem;
     // Only when the account's own domains do not settle it: the organization's.
     for (const member of await orgDb.getOrgMembers(user.orgId)) for (const d of ownedSendingDomains(member)) owned.add(d);
-    return problemFor(owned, address, name);
+    return senderAddressProblemFor(owned, address, name);
   } catch (e) {
     console.error('[senderAddressPolicy] could not read the account, refusing the sender:', e instanceof Error ? e.message : e);
     return UNCONFIRMED;
