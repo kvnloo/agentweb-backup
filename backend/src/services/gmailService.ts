@@ -669,8 +669,13 @@ export class GmailService implements IEmailService {
     const ref = data.messages?.[0];
     if (!ref?.id) return null;
     const { data: m } = await this.withQuotaRetry(() =>
-      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From'] })
+      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From', 'Message-ID'] })
     );
+    // The Message-ID was written by whoever sent the notice, and Gmail's search is a query language, not an equality test: what it returns is a CANDIDATE. It counts as "this mailbox sent the
+    // cited email" only when it carries exactly one Message-ID header that is the cited id, character for character. (Otherwise a search operator that slips through the character filter could
+    // bring back an unrelated sent email, whose recipients would then be taken as proof.)
+    const ids = (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'message-id').map((h) => String(h.value ?? '').trim().replace(/^<|>$/g, ''));
+    if (ids.length !== 1 || ids[0] !== id) return null;
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
     // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
     const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
