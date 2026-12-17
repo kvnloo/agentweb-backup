@@ -65,6 +65,19 @@ describe('scan_website_links tool (ENG-1098)', () => {
     expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 240_000, concurrency: 3 }, {});
   });
 
+  // What the model is offered is what makes the new limits usable at all, so pin the declaration itself (an automated check could
+  // not read it, so this states it in a test).
+  it('offers the model the deadline argument and the new page and link limits', () => {
+    const props = createScanWebsiteLinksTool().definition.inputSchema.properties as Record<string, { type: string; description: string }>;
+    expect(Object.keys(props).sort()).toEqual(['deadline_seconds', 'max_links', 'max_pages', 'url']);
+    expect(props.deadline_seconds.type).toBe('number');
+    expect(props.deadline_seconds.description).toMatch(/default 240/);
+    expect(props.deadline_seconds.description).toMatch(/max 300/);
+    expect(props.max_pages.description).toMatch(/default 300, max 1000/);
+    expect(props.max_links.description).toMatch(/default 1500, max 3000/);
+    expect(createScanWebsiteLinksTool().definition.inputSchema.required).toEqual(['url']);
+  });
+
   it('rejects unauthenticated calls and missing url without crawling', async () => {
     const crawl = jest.fn();
     const tool = createScanWebsiteLinksTool(crawl);
