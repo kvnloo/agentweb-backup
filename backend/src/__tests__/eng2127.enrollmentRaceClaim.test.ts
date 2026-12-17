@@ -19,7 +19,7 @@
 const mockQuery = jest.fn();
 const mockTransactWrite = jest.fn();
 
-jest.mock('../services/outreachStop', () => ({ enrollmentStopCheck: async () => null })); // has its own tests
+jest.mock('../services/outreachStop', () => ({ enrollmentStops: async () => null })); // has its own tests
 jest.mock('aws-sdk', () => {
   const client = () => ({
     query: mockQuery,

@@ -248,7 +248,7 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
 });
 
 describe('a recipient who replied to our outreach', () => {
-  const input = { userIds: ['u1'], recipients: ['a@x.com'], answering: async () => null };
+  const input = { userIds: ['u1'], recipients: ['a@x.com'], answering: { accountId: 'me@x.com', messageId: 'm1', unattended: false, read: async () => null } };
   beforeEach(() => { mockTrust.mockReset().mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]); jest.spyOn(console, 'error').mockImplementation(() => {}); });
   afterEach(() => jest.restoreAllMocks());
 
@@ -264,8 +264,29 @@ describe('a recipient who replied to our outreach', () => {
     expect(await outreachGateRefusal(input, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });
   });
 
-  it('a send to one lead is judged by its own address when that one is stopped', async () => {
-    mockStopped.mockResolvedValue(["o'brien@x.com", 'brien@x.com']);
+  it('a send to one lead asks only about its own address (o\'brien@ also reads as brien@, which may be somebody else who replied)', async () => {
+    mockStopped.mockImplementation(async (_u: any, recipients: string[]) => recipients.filter((r) => ["o'brien@x.com", 'brien@x.com'].includes(r)));
     expect((await checkOutreach({ userIds: ['u1'], recipients: ["o'brien@x.com"], exactAddress: "O'Brien@x.com" })).stopped).toEqual(["o'brien@x.com"]);
+    expect(mockStopped).toHaveBeenLastCalledWith(['u1'], ["o'brien@x.com"], undefined);
+    mockStopped.mockResolvedValue([]);
+    expect((await checkOutreach({ userIds: ['u1'], recipients: ["o'brien@x.com"], exactAddress: "o'brien@x.com" })).stopped).toBeUndefined();
+  });
+
+  it('transactional is not checked for replies (the other checks still run)', async () => {
+    mockStopped.mockResolvedValue(['a@x.com']);
+    mockTrust.mockResolvedValue([{ address: 'a@x.com', trust: 'undeliverable' }]);
+    const check = await checkOutreach({ ...input, purpose: 'transactional' });
+    expect(mockStopped).not.toHaveBeenCalled();
+    expect(check).toMatchObject({ undeliverable: ['a@x.com'] });
+    expect(check.stopped).toBeUndefined();
+  });
+
+  it('reads right for one person and for several ("outreach to them is stopped", never "these people is")', async () => {
+    mockStopped.mockResolvedValue(['a@x.com']);
+    expect((await outreachGateRefusal(input, false, {}))!.error).toContain('a@x.com replied to an earlier outreach email, so automated outreach to them is stopped.');
+    mockStopped.mockResolvedValue(['a@x.com', 'b@x.com']);
+    const two = (await outreachGateRefusal({ ...input, recipients: ['a@x.com', 'b@x.com'] }, false, {}))!.error;
+    expect(two).toContain('a@x.com, b@x.com replied to an earlier outreach email, so automated outreach to them is stopped.');
+    expect(two).not.toMatch(/these people is/);
   });
 });
