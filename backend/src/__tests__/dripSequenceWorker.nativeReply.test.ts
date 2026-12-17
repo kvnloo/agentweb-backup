@@ -107,6 +107,7 @@ const sequence = (onEmailEngagement: string[] = ['replied']) => ({
 
 beforeEach(() => {
   jest.resetAllMocks();
+  (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([]); // ENG-3401: the address lookup before a step finds no other lead
   require('../services/dripNativeMailCheck').__resetNativeMailOutagesForTests();
   const { google } = jest.requireMock('googleapis');
   google.auth.OAuth2.mockImplementation(() => ({ setCredentials: jest.fn() }));

@@ -30,7 +30,7 @@ jest.mock('../services/dripSequenceDb', () => ({
 }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({

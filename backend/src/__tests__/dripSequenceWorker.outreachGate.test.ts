@@ -51,7 +51,11 @@ jest.mock('../services/settingsService', () => ({
 }));
 
 const mockRecipientTrust = jest.fn();
-jest.mock('../services/contactGuard', () => ({ recipientTrust: (...a: any[]) => mockRecipientTrust(...a) }));
+const mockContact = { blocked: false, unsure: false };
+jest.mock('../services/contactGuard', () => ({
+  leadAddressVerdicts: async (userIds: string[], [address]: string[]) =>
+    new Map([[address, { ...mockContact, trust: (await mockRecipientTrust(userIds, address)).find((t: any) => t.address === address)?.trust ?? 'unvalidated' }]]),
+}));
 const mockValidate = jest.fn().mockResolvedValue(null);
 const mockCreditsGone = jest.fn().mockReturnValue(false);
 jest.mock('../services/enrichSoLeadValidation', () => ({ validateLeadEmailInBackground: (...a: any[]) => mockValidate(...a), isEnrichSoCreditsRecentlyExhausted: () => mockCreditsGone() }));
@@ -81,6 +85,7 @@ const lead = (status?: string) => ({ leadId: 'lead-1', email: 'lead@acme.io', fi
 beforeEach(() => {
   jest.clearAllMocks();
   jest.spyOn(Date, 'now').mockReturnValue(TODAY);
+  Object.assign(mockContact, { blocked: false, unsure: false });
   mockRecipientTrust.mockReset().mockResolvedValue([]); // by default the lookup finds nothing: the lead's own record decides
   (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
   db.claimEnrollment.mockResolvedValue(true);
@@ -253,19 +258,30 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     expect(stats.skipped).toBe(1);
   });
 
-  it('a lookup that fails holds an enrollment under the gate (a quiet retry, not an error every tick), and leaves an older enrollment to the lead\'s own record', async () => {
+  it.each([['under the gate', {}], ['made before the gate', { enrolledAt: '2026-12-01T00:00:00Z' }], ['auto-enrolled', { autoEnrolled: true }]])('a lookup that fails holds an enrollment %s: a quiet retry, nothing sent', async (_name, over) => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment(over) as any]);
     mockRecipientTrust.mockRejectedValue(new Error('dynamo'));
     const held = await run(lead('deliverable'));
-    expect(held.sent).toBe(0);
-    expect(held.errors).toBe(0);
-    expect(db.snoozeEnrollment).toHaveBeenCalled();
-    jest.clearAllMocks();
-    jest.spyOn(Date, 'now').mockReturnValue(TODAY);
-    db.claimEnrollment.mockResolvedValue(true);
-    db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
-    db.getAllDueEnrollments.mockResolvedValue([enrollment({ enrolledAt: '2026-12-01T00:00:00Z' }) as any]);
-    db.getSequence.mockResolvedValue(sequence() as any);
-    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm2' });
-    expect((await run(lead())).sent).toBe(1);
+    expect(held).toMatchObject({ sent: 0, errors: 0 });
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds when there are too many of our contacts with this address to see them all', async () => {
+    mockContact.unsure = true;
+    expect((await run(lead('deliverable'))).sent).toBe(0);
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+  });
+
+  it('an address that opted out on another lead of the account ends the enrollment, whatever the sequence allows', async () => {
+    db.getAllDueEnrollments.mockResolvedValue([enrollment({ autoEnrolled: true, enrolledAt: '2026-12-01T00:00:00Z' }) as any]);
+    db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true, exitConditions: { onUnsubscribe: false } }) as any);
+    mockContact.blocked = true;
+    const stats = await run(lead('deliverable'));
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    expect(db.advanceEnrollment).not.toHaveBeenCalled();
+    expect(db.completeEnrollment).not.toHaveBeenCalled();
+    expect(stats.exited).toBe(1);
   });
 });
