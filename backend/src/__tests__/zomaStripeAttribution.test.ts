@@ -139,20 +139,31 @@ it('reports a refund only from a live-mode event (the kit\'s refund row has no l
   expect((deps.paid.mock.calls[1] as unknown[])[0]).not.toHaveProperty('paidAt');
 });
 
-it('never delays the Stripe answer: a hung lookup still gets {received:true}, and a measurement-only event does not reach the CRM mirror or the signal emitter', async () => {
+it('never delays the Stripe answer: a hung lookup still gets {received:true}; a refund event never reaches the CRM mirror or the signal emitter, while a payment keeps its existing handling', async () => {
   const stripe = new Stripe('sk_test_fixture');
   const key = 'local-signature-fixture';
   jest.mocked(stripeService.constructWebhookEvent).mockImplementation((body, signature) => stripe.webhooks.constructEvent(body, signature, key));
   jest.spyOn(signupPaymentAttribution, 'ready').mockResolvedValue(true);
   jest.spyOn(zomaStripeAttributionLookups, 'retrieveCustomer').mockImplementation(() => new Promise(() => {})); // Stripe never answers
   jest.spyOn(console, 'warn').mockImplementation(() => {});
-  const body = JSON.stringify(event('payment_intent.succeeded', payment));
-  const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: key });
-  const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
-  try {
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  const post = async (type: string, object: unknown) => {
+    const body = JSON.stringify(event(type, object));
+    const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: key });
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
     await handleWebhook({ body: Buffer.from(body), headers: { 'stripe-signature': signature } } as never, res as never);
-    expect(res.json).toHaveBeenCalledWith({ received: true });
+    return res;
+  };
+  try {
+    for (const type of ['refund.created', 'refund.updated', 'charge.refund.updated']) {
+      const res = await post(type, refund);
+      expect(res.json).toHaveBeenCalledWith({ received: true });
+    }
     expect(emitStripeSignals).not.toHaveBeenCalled();
+    jest.mocked(emitStripeSignals).mockClear();
+    const res = await post('payment_intent.succeeded', payment); // not short-circuited: the existing handling still runs after the attribution is started
+    expect(res.json).toHaveBeenCalledWith({ received: true });
+    expect(emitStripeSignals).toHaveBeenCalledTimes(1);
   } finally {
     jest.restoreAllMocks();
   }

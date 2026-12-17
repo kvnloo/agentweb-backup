@@ -25,7 +25,7 @@ import {
   PAYG_OVERAGE_PURCHASE_TYPE,
 } from '../services/stripeService';
 import { invoiceLinePriceId, invoiceSubscriptionId } from '../utils/stripeInvoiceFields';
-import { handleZomaBillingWebhookEvent, recordZomaStripeAttribution, zomaStripeAttributionLookups, ZOMA_MEASUREMENT_EVENT_TYPES } from '../mcp/zomaBilling';
+import { handleZomaBillingWebhookEvent, recordZomaStripeAttribution, zomaStripeAttributionLookups, ZOMA_REFUND_ONLY_EVENT_TYPES } from '../mcp/zomaBilling';
 import { signupPaymentAttribution } from '../services/signupAttributionService';
 import { emitStripeSignals, emitAccountSignal } from '../services/serverSignalEmitter';
 import {
@@ -114,8 +114,9 @@ export async function handleWebhook(req: Request, res: Response) {
     void recordZomaStripeAttribution(event, { ...zomaStripeAttributionLookups, ...signupPaymentAttribution }).catch((error: unknown) => {
       console.warn('[zoma-stripe-attribution]', error instanceof Error ? error.name : 'UnknownError');
     });
-    // These events exist only for the measurement above: nothing else handles them, and falling through would mirror an Emma payment into the CRM as `payment.updated`.
-    if (ZOMA_MEASUREMENT_EVENT_TYPES.has(event.type)) return res.json({ received: true });
+    // The refund events exist only for the measurement above: nothing else handles them, and falling through would mirror a refund into the CRM as `payment.updated`.
+    // `payment_intent.succeeded` is deliberately NOT answered here: it already had its own handling (the CRM mirror of a one-time payment) and keeps it exactly as before.
+    if (ZOMA_REFUND_ONLY_EVENT_TYPES.has(event.type)) return res.json({ received: true });
     // ENG-3131: Zoma plan objects (own Stripe customer, tagged metadata) are handled on their own
     // and never reach the Emma subscription handlers or the CRM/billing-signal mirrors, which would
     // sync the user row's tier from a price they do not know.

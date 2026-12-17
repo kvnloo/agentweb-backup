@@ -768,8 +768,11 @@ type StripeAttributionDeps = Pick<import('../services/signupAttribution').Signup
   retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
 };
 
-/** Events nothing else handles: they are acknowledged after attribution and never reach the CRM mirror (which would write a `payment.updated` row for an Emma payment). */
+/** The events the measurement looks at. `payment_intent.succeeded` is observed only: it already had its own handling (the CRM mirror of a one-time payment) and keeps it unchanged. */
 export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+
+/** The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and never reach the CRM mirror (which would write a `payment.updated` row for a refund). */
+export const ZOMA_REFUND_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['refund.created', 'refund.updated', 'charge.refund.updated']);
 
 const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
   const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
