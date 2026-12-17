@@ -1467,7 +1467,7 @@ Use list_crm_sequences to find sequence ids.`,
           description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
           properties: {
             on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
-            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a LinkedIn step is added.' },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added.' },
           },
         },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },

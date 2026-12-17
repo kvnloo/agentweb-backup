@@ -46,7 +46,13 @@ export async function accountToRead(enrollment: SequenceEnrollment, sequence: Dr
  * The lead's first LinkedIn message since they were enrolled, or null. In a sequence with a connection-request step, once there is a conversation to watch on
  * LinkedIn, a conversation that cannot be read throws LinkedInReplyUnreadableError instead of counting as "no reply". Every other sequence goes on, as before.
  */
-export async function findLinkedInReply(enrollment: SequenceEnrollment, sequence: DripSequence, linkedInUrl: string | null): Promise<LinkedInReply | null> {
+export async function findLinkedInReply(
+  enrollment: SequenceEnrollment,
+  sequence: DripSequence,
+  linkedInUrl: string | null,
+  /** The conversation, when the caller already found it (the reply watch): read directly. */
+  chat?: { id: string; type?: number },
+): Promise<LinkedInReply | null> {
   const invites = hasInviteStep(sequence.steps);
   const inTouch = !!enrollment.lastLinkedInSentAt || !!enrollment.linkedInAccountId;
   const strict = invites && inTouch;
@@ -71,11 +77,26 @@ export async function findLinkedInReply(enrollment: SequenceEnrollment, sequence
     }
     if (!providerId) return null;
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
-    const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
-    // In a sequence with a request, only what the lead wrote, in a conversation with only them: `is_sender` has been wrong before, and a group the lead is in
-    // is not an answer to us. A sequence with messages only judges as before. (Reactions and notices are not messages; the reader leaves them out.)
-    const fromLead = (m: { is_sender: number; sender_id?: string; chat_type?: number }): boolean => m.is_sender === 0
-      && (!invites || (m.sender_id === providerId && (m.chat_type == null || m.chat_type === 0)));
+    if (!invites) {
+      // A sequence with messages only judges as before.
+      const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
+      const replies = messages.filter((m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt);
+      return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
+    }
+    const messages = chat
+      ? await linkedInOutreachService.getMessagesInChat(chat.id, chat.type)
+      : await linkedInOutreachService.getMessagesWithContact(providerId, accountId, { oneToOne: true });
+    // Our own LinkedIn member: what we wrote carries its id. `is_sender` has been wrong before, so the sender decides.
+    const ours = accountId === enrollment.linkedInAccountId && enrollment.linkedInSenderMemberId
+      ? enrollment.linkedInSenderMemberId
+      : await linkedInOutreachService.getAccountMemberId(accountId);
+    // In a conversation with only the lead (type 0), every message whose sender is not us is theirs, whatever form the id has. A group is never an answer
+    // to us. When the type is not given, or our own id is not known, only a message whose sender is the lead's own id counts.
+    const fromLead = (m: { is_sender: number; is_event?: number; sender_id?: string; chat_type?: number }): boolean => {
+      if (m.is_event === 1 || !m.sender_id) return false;
+      if (m.chat_type === 0 && ours) return m.sender_id !== ours;
+      return (m.chat_type === 0 || m.chat_type == null) && m.is_sender === 0 && m.sender_id === providerId;
+    };
     const replies = messages.filter((m) => fromLead(m) && new Date(m.timestamp).getTime() > enrolledAt);
     return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
   } catch (err: any) {

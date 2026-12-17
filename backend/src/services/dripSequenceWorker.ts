@@ -853,8 +853,18 @@ async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): 
   if (current?.status !== 'active' || current.currentStep !== enrollment.currentStep || sequence?.status !== 'active') return false;
   if (!lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
   if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
-  if (JSON.stringify(sequence.steps[enrollment.currentStep]) !== JSON.stringify(step)) return false;
+  if (!sameStepToSend(sequence.steps[enrollment.currentStep], step)) return false;
   return !(await checkExitConditions(enrollment, sequence));
+}
+
+/**
+ * The step still sends the same thing, the same way: compared by the fields that decide that, not by the text of two reads (the order of keys in a stored
+ * item is not fixed, and a field that changes nothing, such as a spam-check time, must not hold a request back).
+ */
+const SENT_FIELDS = ['stepId', 'channel', 'linkedInAction', 'messageText', 'linkedInAccountId', 'onNoteRefused', 'subject', 'bodyHtml', 'senderId'] as const;
+export function sameStepToSend(a: SequenceStep | undefined, b: SequenceStep | undefined): boolean {
+  if (!a || !b) return false;
+  return SENT_FIELDS.every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
 
 /** Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step. */
@@ -875,11 +885,11 @@ async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep
 }
 
 /**
- * The account a LinkedIn step sends from: the one that already wrote to this lead (the conversation is there), else the pinned one, else one of the owner's
- * own. Never one from the site-wide shared pool: nothing goes out under a stranger's name.
+ * The account a LinkedIn step sends from: the pinned one, always (gone: the step waits, and the owner is told); for a step without a pin, the one that already
+ * wrote to this lead (the conversation is there), else one of the owner's own. Never one from the site-wide shared pool: nothing goes out under a stranger's name.
  */
 async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: SequenceStep): Promise<string> {
-  if (enrollment.linkedInAccountId && enrollment.linkedInAccountId !== step.linkedInAccountId) {
+  if (!step.linkedInAccountId && enrollment.linkedInAccountId) {
     const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
     if (await resolveLinkedInAccountForWrite(enrollment.userId, enrollment.linkedInAccountId)) return enrollment.linkedInAccountId;
   }

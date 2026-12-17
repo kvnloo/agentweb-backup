@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'crypto';
 import { dripSequenceDb, linkedInInviteClaimKey, type LinkedInInviteClaim, type SequenceEnrollment, type SequenceStep } from './dripSequenceDb';
-import { ACCOUNT_BACKOFF_MS, backOffAccount, linkedInErrorKind, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
+import { ACCOUNT_BACKOFF_MS, backOffAccount, linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { leadLinkedInProfile } from '../utils/leadReachability';
 import { substituteVariables, unsupportedVariablesInStep } from '../utils/emailVariables';
@@ -102,9 +102,12 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   if (showsText(step.messageText)) {
     const tokens = unsupportedVariablesInStep({ ...step, channel: 'linkedin' });
     if (tokens.length > 0) throw new LinkedInStepWaitError('the note has merge fields that cannot be filled', LINKEDIN_STEP_RETRY_MS, tokens.join(', '));
-    note = substituteVariables(step.messageText as string, msgVars, { valueMaxChars: NOTE_VALUE_MAX_CHARS }).trim();
+    let valueTooLong = false;
+    note = substituteVariables(step.messageText as string, msgVars, { valueMaxChars: NOTE_VALUE_MAX_CHARS, onValueTooLong: () => { valueTooLong = true; } }).trim();
     const limit = await linkedInOutreachService.getInviteCharLimitForAccount(userId, accountId);
-    if (!showsText(note)) noteLeftOut = 'the note is empty for this contact';
+    // A value cut short is never sent: a merge value longer than a name or company can be is "too long for this contact", and the step's choice decides.
+    if (valueTooLong) noteLeftOut = `the note is too long for this contact (a merge field in it has more than ${NOTE_VALUE_MAX_CHARS} characters)`;
+    else if (!showsText(note)) noteLeftOut = 'the note is empty for this contact';
     else if (note.length > limit) noteLeftOut = `the note is too long for this contact (${note.length} characters, your LinkedIn account allows ${limit})`;
     if (noteLeftOut) {
       if (step.onNoteRefused !== 'send_without_note') return passOver(noteLeftOut);
@@ -121,8 +124,10 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   if (budget.remaining <= 0) throw new LinkedInStepWaitError(LIMIT_USED_UP, budget.resetsInMs || LINKEDIN_STEP_RETRY_MS);
   if (linkedInOutreachService.isUnderInvitationCooldown(accountId)) throw new LinkedInStepWaitError(NOT_ACCEPTING);
   const { getConnectionByProfileUrlAndAccount } = await import('./unipileConnectionsDb');
-  if (await getConnectionByProfileUrlAndAccount(url, accountId)) {
-    await watch(accountId);
+  const connection = await getConnectionByProfileUrlAndAccount(url, accountId);
+  if (connection) {
+    // The connection list keeps the person's LinkedIn id: kept for the reply check when it has the form a conversation shows (else found by a counted read).
+    await watch(accountId, looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined);
     return passOver(ALREADY_CONNECTED);
   }
   const { getSentInvitationByProfileUrlAndAccount, profileUrlFromPublicId } = await import('./unipileSentInvitationsDb');
@@ -130,6 +135,10 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     await watch(accountId);
     return passOver('this person was already invited');
   }
+
+  // Our own LinkedIn member, for the second claim. Not known now (LinkedIn slow): the step waits rather than send with one claim fewer.
+  const senderMemberId = await linkedInOutreachService.getAccountMemberId(accountId);
+  if (!senderMemberId) throw new LinkedInStepWaitError('LinkedIn could not be read', LINKEDIN_STEP_RETRY_MS, 'the account\'s member id');
 
   // The one read of the profile: the connection check, the identity check and the request all use it.
   let profile: any;
@@ -158,30 +167,43 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   const identity = await verifyLinkedInIdentityForSend({ lead, listId: enrollment.listId, leadId: enrollment.leadId, profileUrl: url, accountId, profile });
   if (!identity.allowed) return passOver('the LinkedIn profile does not appear to belong to this contact');
 
-  const sender = { accountId, providerId, senderMemberId: await linkedInOutreachService.getAccountMemberId(accountId) };
+  const sender = { accountId, providerId, senderMemberId };
   const claim: LinkedInInviteClaim = { claimedEnrollmentId: enrollmentId, claimedStep: enrollment.currentStep, ...sender, token: randomUUID() };
   // The second claim: the same person behind another address, or this LinkedIn account used by another owner.
-  const memberKey = sender.senderMemberId ? linkedInInviteClaimKey.byMember(sender.senderMemberId, providerId) : null;
+  const memberKey = linkedInInviteClaimKey.byMember(senderMemberId, providerId);
+  // Nothing was sent: our claims go, each on its own (one that fails stays, and only holds this person back), and never throws.
   const release = async (): Promise<void> => {
-    await Promise.all([profileKey, memberKey].filter((k): k is string => !!k).map((k) => dripSequenceDb.releaseLinkedInInviteClaim(k, claim.token)));
+    for (const key of [profileKey, memberKey]) {
+      try {
+        await dripSequenceDb.releaseLinkedInInviteClaim(key, claim.token);
+      } catch (err: any) {
+        console.warn(`${label}: a claim was not released (${err?.message ?? err})`);
+      }
+    }
+  };
+  // Then the daily slot, last: a failure here must not keep the claims.
+  const giveSlotBack = async (): Promise<void> => {
+    try {
+      await releaseSlot();
+    } catch (err: any) {
+      console.warn(`${label}: the daily slot was not given back (${err?.message ?? err})`);
+    }
   };
   const releaseSlot = await pace(accountId);
   let holder: LinkedInInviteClaim | null;
   try {
     if (!(await stillWanted())) throw new LinkedInStepWaitError(CHANGED, CHANGED_RETRY_MS);
     holder = await dripSequenceDb.claimLinkedInInvite(profileKey, claim);
-    if (!holder && memberKey) {
-      holder = await dripSequenceDb.claimLinkedInInvite(memberKey, claim);
-      if (holder) await dripSequenceDb.releaseLinkedInInviteClaim(profileKey, claim.token);
-    }
+    if (!holder) holder = await dripSequenceDb.claimLinkedInInvite(memberKey, claim);
   } catch (err) {
     // Nothing was sent: a claim that was written although its answer was lost must not read as a request that may be out.
-    await release().catch(() => {});
-    await releaseSlot();
+    await release();
+    await giveSlotBack();
     throw err;
   }
   if (holder) {
-    await releaseSlot();
+    await release(); // ours, if any (the profile claim when the member claim was held); the holder's stays
+    await giveSlotBack();
     return claimed(holder);
   }
 
@@ -194,8 +216,8 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   } catch (err: any) {
     const kind = err?.noteQuotaExceeded ? 'recipient' : linkedInErrorKind(err);
     if (kind !== 'unknown') {
-      await releaseSlot();
       await release();
+      await giveSlotBack();
       if (kind === 'account') {
         backOffAccount(accountId);
         throw new LinkedInStepWaitError(NOT_ACCEPTING, ACCOUNT_BACKOFF_MS, err);
@@ -219,8 +241,9 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
  * the 3 days a request may wait; null otherwise, or when it cannot be worked out.
  */
 export async function inviteBacklogWarning(sequence: { userId: string; sequenceId: string; steps?: SequenceStep[] }): Promise<string | null> {
-  const step = (sequence.steps ?? []).find((s) => isInviteStep(s));
-  if (!step) return null;
+  const at = (sequence.steps ?? []).findIndex((s) => isInviteStep(s));
+  if (at < 0) return null;
+  const step = (sequence.steps as SequenceStep[])[at];
   const accountId = step.linkedInAccountId || await linkedInOutreachService.resolveAccountId(sequence.userId, { ownOnly: true });
   if (!accountId) return null;
   const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
@@ -229,7 +252,8 @@ export async function inviteBacklogWarning(sequence: { userId: string; sequenceI
   if (!account) return null;
   const perDay = resolveEffectiveDailyInviteCap(account.configuredDailyInviteCap, account.connectedAt);
   if (!Number.isFinite(perDay)) return null;
-  const waiting = (await dripSequenceDb.listEnrollmentsForSequence(sequence.sequenceId, 'active')).length;
+  // Only people the request is still ahead of: one who is past it got theirs, or was passed over already.
+  const waiting = (await dripSequenceDb.listEnrollmentsForSequence(sequence.sequenceId, 'active')).filter((e) => (e.currentStep ?? 0) <= at).length;
   const canSend = perDay * (LINKEDIN_STEP_MAX_WAIT_MS / (24 * 60 * 60 * 1000));
   if (waiting <= canSend) return null;
   return `Your LinkedIn account sends at most ${perDay} connection requests a day, and a request waits at most 3 days, so about ${waiting - canSend} of the ${waiting} contacts will not get one: that step is passed over for them and the sequence goes on.`;

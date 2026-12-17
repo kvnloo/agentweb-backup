@@ -400,6 +400,8 @@ const MERGE_TOKEN = new RegExp(
 export interface SubstituteOptions {
   /** ENG-3261, LinkedIn notes: each value on one line, without control characters, and at most this many characters. */
   valueMaxChars?: number;
+  /** Told of each value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
+  onValueTooLong?: (value: string) => void;
 }
 
 /**
@@ -412,7 +414,9 @@ export function substituteVariables(template: string, lead: Record<string, any>,
     const text = String(value);
     if (!options.valueMaxChars) return text;
     const oneLine = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
-    return Array.from(oneLine).slice(0, options.valueMaxChars).join('').trim();
+    const chars = Array.from(oneLine);
+    if (chars.length > options.valueMaxChars) options.onValueTooLong?.(oneLine);
+    return chars.slice(0, options.valueMaxChars).join('').trim();
   };
   return template.replace(MERGE_TOKEN, (_token, field?: string, alias?: string, custom?: string) => {
     if (field) return shown(lead[field]);
