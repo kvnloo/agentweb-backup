@@ -537,6 +537,10 @@ describe('substituteVariables puts values in as written (ENG-3261)', () => {
     const long: string[] = [];
     substituteVariables('{{firstName}} {{company}}', { firstName: 'Ada', company: 'x'.repeat(81) }, { valueMaxChars: 80, onValueTooLong: (v) => long.push(v) });
     expect(long).toEqual(['x'.repeat(81)]);
+    // A custom field is not capped (the whole note's limit bounds it), only put on one line.
+    const custom = substituteVariables('{{customFields.hook}}', { customFields: { hook: `a\n${'y'.repeat(150)}` } }, { valueMaxChars: 80, onValueTooLong: (v) => long.push(v) });
+    expect(custom).toBe(`a ${'y'.repeat(150)}`);
+    expect(long).toHaveLength(1);
     substituteVariables('{{company}}', { company: ` ${'x'.repeat(80)}\n` }, { valueMaxChars: 80, onValueTooLong: (v) => long.push(v) });
     expect(long).toHaveLength(1);
   });

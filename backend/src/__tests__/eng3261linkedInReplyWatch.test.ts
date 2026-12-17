@@ -73,13 +73,18 @@ it('a reply ends the enrollment, is on the timeline once, and the owner is told 
   expect(alert.mock.calls[0].slice(2, 4)).toEqual(['email.received', { source: 'linkedin', replyText: 'Yes, call me', campaign: 'S' }]);
 });
 
-it.each([['completed'], ['exited'], ['completed_no_sends']])('a reply after the sequence ended (%s): told that the contact finished it, and the enrollment is left as it is', async (status) => {
+it.each([
+  ['completed', true],
+  ['exited', false],
+  ['unsubscribed', false],
+  ['bounced', false],
+])('a reply after the sequence ended (%s): told, "finished" only when every step was done; the enrollment is left as it is', async (status, finished) => {
   rows.e1.status = status;
   sequences[0].status = 'archived';
   await runLinkedInReplyWatch();
   expect(db.exitEnrollment).not.toHaveBeenCalled();
   expect(alert).toHaveBeenCalledTimes(1);
-  expect(alert.mock.calls[0][3]).toEqual({ source: 'linkedin', replyText: 'Yes, call me', campaign: 'S', sequenceEnded: true });
+  expect(alert.mock.calls[0][3]).toEqual({ source: 'linkedin', replyText: 'Yes, call me', campaign: 'S', ...(finished ? { sequenceEnded: true } : {}) });
 });
 
 it('a run that stopped the sequence and failed before the alert: the next run still says "stopped"', async () => {
