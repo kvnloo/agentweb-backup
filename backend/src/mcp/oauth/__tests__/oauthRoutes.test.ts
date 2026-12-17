@@ -755,7 +755,7 @@ describe('Hermes callback security boundaries (ENG-1869)', () => {
   it('preserves OAuth 2.1 exchange without a redundant redirect_uri', async () => {
     await request(app).post('/oauth/token').type('form').send({ grant_type: 'authorization_code',
       code: 'one-time-code', client_id: 'hermes', code_verifier: 'verifier' }).expect(200);
-    expect(mockConsumeAuthorizationCode).toHaveBeenCalledWith('one-time-code', 'hermes', undefined, 'verifier');
+    expect(mockConsumeAuthorizationCode).toHaveBeenCalledWith('one-time-code', 'hermes', undefined, 'verifier', false);
     expect(mockCreateTokenPair).toHaveBeenCalledWith(expect.objectContaining({ clientId: 'hermes' }));
   });
   it.each([
