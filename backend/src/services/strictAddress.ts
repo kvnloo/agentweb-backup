@@ -8,16 +8,17 @@ const ADDR_SRC = String.raw`[^\s<>()"\\,;:@\[\]]+@[^\s<>()"\\,;:@\[\]]+`;
 const BARE_ADDRESS = new RegExp(`^(${ADDR_SRC})$`);
 // Only plain space, tab and line ends may surround a mailbox: JavaScript's `\s` and trim() also take a no-break space, a BOM and an ideographic space, which would turn `\u00A0victim@x.com` (a
 // DIFFERENT address to a mail server) into `victim@x.com`.
-const SINGLE_MAILBOX = new RegExp(String.raw`^[ \t\r\n]*(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"[ \t]*)<(${ADDR_SRC})>)[ \t\r\n]*$`);
+// The blanks around a mailbox are removed first, in one linear pass (a pattern with `[ \t\r\n]*` at both ends is quadratic on a long run of blanks that is not followed by an address).
+const SINGLE_MAILBOX = new RegExp(String.raw`^(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"[ \t]*)<(${ADDR_SRC})>)$`);
 /** Printable ASCII only: a look-alike letter (the Kelvin sign lower-cases to a plain k) or an invisible character is never part of an address that may write a lead off. */
 const ASCII_ADDRESS = /^[\x21-\x7E]+$/;
 const asciiLower = (address: string | undefined): string | null => (address && ASCII_ADDRESS.test(address) ? address.toLowerCase() : null);
 
 /** The one address of a value that holds exactly one plainly written mailbox, lower-cased; null otherwise. */
 export const plainMailbox = (value: string | undefined): string | null => {
-  const text = String(value ?? '');
-  if (text.length > 2000) return null;
-  const m = SINGLE_MAILBOX.exec(text);
+  const raw = String(value ?? '');
+  if (raw.length > 2000) return null;
+  const m = SINGLE_MAILBOX.exec(trimBlanks(raw, true));
   return asciiLower(m?.[1] ?? m?.[2]);
 };
 
@@ -31,11 +32,12 @@ export const plainAddress = (value: string | undefined): string | null => {
 };
 
 /** Space and tab only, removed from both ends in one linear pass (a pattern like `[ \t]+$` is quadratic on a long run of spaces that is not at the end). */
-function trimBlanks(text: string): string {
+function trimBlanks(text: string, lineEnds = false): string {
+  const blank = (c: string) => c === ' ' || c === '\t' || (lineEnds && (c === '\r' || c === '\n'));
   let start = 0;
   let end = text.length;
-  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++;
-  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  while (start < end && blank(text[start])) start++;
+  while (end > start && blank(text[end - 1])) end--;
   return text.slice(start, end);
 }
 
