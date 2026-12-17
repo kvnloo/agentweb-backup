@@ -40,6 +40,12 @@ describe('reserveDirectSend: a direct send uses the mailbox daily limit, from th
     expect((await reserveDirectSend('u1', 'rep@keensight.example', Array.from({ length: 300 }, (_, i) => `l${i}@x.example`), { load: config([sender({ dailyLimit: 10 })]), tracker: new InMemorySenderUsageTracker() }))?.status).toBe(429);
   });
 
+  it("an apostrophe address is one recipient (o'brien@ is not also counted as brien@)", async () => {
+    const tracker = new InMemorySenderUsageTracker();
+    expect(await reserveDirectSend('u1', 'rep@keensight.example', ["o'brien@x.example"], { load: config([sender({ dailyLimit: 1 })]), tracker })).toBeNull();
+    expect((await tracker.getUsage('u1', 's1')).sentCount).toBe(1);
+  });
+
   it('matches only MAILBOX entries (Gmail/Outlook) by address or connected account id, case-insensitively, and uses the strictest', async () => {
     expect(sendersForMailbox([sender({}), sender({ id: 's2', email: 'other@x.example', connectedAccountId: 'acct-9' })], 'ACCT-9').map((s) => s.id)).toEqual(['s2']);
     expect(sendersForMailbox([sender({ senderProvider: 'resend', connectedAccountId: undefined })], 'rep@keensight.example')).toEqual([]);

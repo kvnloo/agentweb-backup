@@ -303,6 +303,13 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
     expect(mockReserveDirectSend).toHaveBeenCalledWith(CALLER_USER_ID, ACCOUNT_ID, ['x@y.com', undefined, undefined]);
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
+  it('a send the outreach gate refuses never uses a slot', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'x@y.com', trust: 'undeliverable' }]);
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
+    expect(r.blocked).toBe(true);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
   it('a send refused earlier (do-not-contact) never uses a slot of the limit', async () => {
     mockBlockedRecipients.mockResolvedValueOnce(['x@y.com']);
     await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b' }, context as any);
