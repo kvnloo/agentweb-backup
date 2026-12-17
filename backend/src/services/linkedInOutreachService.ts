@@ -1613,6 +1613,25 @@ export class LinkedInOutreachService {
   }
 
   /**
+   * ENG-3261: the one-to-one conversations of an account that moved since `sinceMs`, newest first. At most five pages: a busier account is read again a
+   * quarter of an hour later. The list is cut by the time of each conversation, not by the API's `after`, whose meaning for chats is not documented.
+   */
+  async listRecentChats(account_id: string, sinceMs: number): Promise<Array<{ id: string; attendee_provider_id: string; timestamp: string }>> {
+    const client = await this.getClient();
+    const chats: Array<{ id: string; attendee_provider_id: string; timestamp: string }> = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const result: any = await client.messaging.getAllChats({ account_id, limit: 100, ...(cursor ? { cursor } : {}) });
+      const items: any[] = result?.items ?? [];
+      const recent = items.filter((c) => Date.parse(c?.timestamp ?? '') >= sinceMs);
+      chats.push(...recent.filter((c) => c.id && c.attendee_provider_id));
+      cursor = result?.cursor || undefined;
+      if (!cursor || recent.length === 0) break;
+    }
+    return chats;
+  }
+
+  /**
    * Fetch all messages exchanged with a specific LinkedIn contact.
    * Uses getAllChatsFromAttendee (which accepts account_id) to find the chat, then
    * getAllMessagesFromChat to retrieve messages — this is the only path where Unipile
