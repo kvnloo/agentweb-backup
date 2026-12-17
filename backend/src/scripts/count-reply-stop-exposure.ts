@@ -3,10 +3,9 @@
  *
  * 1. AW-DripSequences: sequences whose exit conditions do NOT end on a reply (exitConditions.onEmailEngagement lacks 'replied'). Under mark, a reply to outreach
  *    stops the person in these too. Counted by status, and how many have an email step.
- * 2. AW-SentMessages (the shadow send ledger): email sends of the last 30 days by adapter, with and without a `purpose`. Only the agent email tools give a purpose,
- *    and only after this change ships, so before it every row has none. The in-product email tool (adapter emma:email) and the email API (emmaApi:email) were
- *    not recorded at all before this change; sendAsSender:* rows mix people's sends (portal) and agents' sends (send_email_to_lead, send_email_from_sender),
- *    so how many AGENT emails had no purpose is not knowable from rows written before this change.
+ * 2. AW-SentMessages (the shadow send ledger): email sends of the last 30 days by adapter, to size what a reply does NOT stop anybody for yet: replies to
+ *    sendAsSender:resend and sendAsSender:outlook sends are not read (only Gmail sends are recorded as outreach), and emma:email / emmaApi:email sends are never
+ *    outreach. Those two adapters were not recorded at all before this change. People inside Smartlead or Lemlist campaigns are not in this ledger.
  *
  * It only reads, and prints counts: never an address, a name, an id or a subject.
  *
@@ -19,10 +18,10 @@ import AWS from 'aws-sdk';
 import { paginatedScan } from '../utils/dynamoPagination';
 
 type Sequence = { status?: string; exitConditions?: { onEmailEngagement?: unknown }; steps?: Array<{ channel?: string }> };
-type Sent = { channel?: string; adapter?: string; purpose?: string; sentAt?: string };
+type Sent = { channel?: string; adapter?: string; sentAt?: string };
 export type Report = {
   sequences: { total: number; replyDoesNotStop: { total: number; byStatus: Record<string, number>; withEmailStep: number } };
-  sentEmailLast30Days: { total: number; byAdapter: Record<string, { total: number; outreach: number; transactional: number; noPurpose: number }> };
+  sentEmailLast30Days: { total: number; byAdapter: Record<string, number> };
 };
 
 const DAY = 86_400_000;
@@ -38,13 +37,7 @@ export function countExposure(sequences: Sequence[], sent: Sent[], now = Date.no
   const since = now - 30 * DAY;
   const recent = sent.filter((r) => r.channel === 'email' && Number.isFinite(Date.parse(r.sentAt ?? '')) && Date.parse(r.sentAt!) >= since);
   const byAdapter: Report['sentEmailLast30Days']['byAdapter'] = {};
-  for (const r of recent) {
-    const row = (byAdapter[label(r.adapter ?? 'none')] ??= { total: 0, outreach: 0, transactional: 0, noPurpose: 0 });
-    row.total++;
-    if (r.purpose === 'outreach') row.outreach++;
-    else if (r.purpose === 'transactional') row.transactional++;
-    else row.noPurpose++;
-  }
+  for (const r of recent) byAdapter[label(r.adapter ?? 'none')] = (byAdapter[label(r.adapter ?? 'none')] ?? 0) + 1;
   return {
     sequences: { total: sequences.length, replyDoesNotStop: { total: stays.length, byStatus, withEmailStep } },
     sentEmailLast30Days: { total: recent.length, byAdapter },
@@ -69,7 +62,7 @@ async function main(): Promise<void> {
     FilterExpression: '#c = :email AND sentAt >= :since',
     ExpressionAttributeNames: { '#c': 'channel' },
     ExpressionAttributeValues: { ':email': 'email', ':since': new Date(Date.now() - 30 * DAY).toISOString() },
-    ProjectionExpression: '#c, adapter, purpose, sentAt',
+    ProjectionExpression: '#c, adapter, sentAt',
   });
   console.log(JSON.stringify({ tables, ...countExposure(sequences, sent) }, null, 2));
 }
