@@ -777,7 +777,7 @@ export class LinkedInOutreachService {
     isUrl: boolean,
     message?: string,
     maxChars: number = LinkedInOutreachService.INVITE_MESSAGE_MAX_CHARS,
-    opts?: { onNoteQuota?: 'send_without_note' | 'skip' }
+    opts?: { onNoteQuota?: 'send_without_note' | 'skip'; /** ENG-3261: the caller read this profile just now and passes its provider_id: no second read. */ targetChecked?: boolean }
   ): Promise<any> {
     // Policy for when LinkedIn rejects the personalized note because the account's
     // monthly note quota is spent (ENG-213). The service is a pure mechanism — the
@@ -825,7 +825,7 @@ export class LinkedInOutreachService {
       // "Invalid parameters" (ENG-213). The connection-check profile fetch accepts
       // either form and reveals the canonical provider_id, so use that for the send
       // rather than whatever identifier the caller happened to pass.
-      const provider_id = await this.checkIsNotAlreadyConnected(account_id, resolvedTarget);
+      const provider_id = opts?.targetChecked && !isUrl ? resolvedTarget : await this.checkIsNotAlreadyConnected(account_id, resolvedTarget);
       this.log(`Sending invitation`, { account_id, provider_id });
       const client = await this.getClient();
       const res = await this.sendInvitationRequest(client, account_id, provider_id, outgoingMessage, onNoteQuota);
@@ -1624,7 +1624,7 @@ export class LinkedInOutreachService {
       const result: any = await client.messaging.getAllChats({ account_id, limit: 100, ...(cursor ? { cursor } : {}) });
       const items: any[] = result?.items ?? [];
       const recent = items.filter((c) => Date.parse(c?.timestamp ?? '') >= sinceMs);
-      chats.push(...recent.filter((c) => c.id && c.attendee_provider_id));
+      chats.push(...recent.filter((c) => c.id && c.attendee_provider_id && (c.type == null || c.type === 0)));
       cursor = result?.cursor || undefined;
       if (!cursor || recent.length === 0) break;
     }
@@ -1642,7 +1642,7 @@ export class LinkedInOutreachService {
     attendeeId: string,
     account_id: string,
     opts?: { after?: string }
-  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string }>> {
+  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
     const client = await this.getClient();
 
     // Step 1: find the chat between our account and this attendee.
@@ -1684,6 +1684,7 @@ export class LinkedInOutreachService {
       return [];
     }
     this.log('getMessagesWithContact: found chat', { chatId, attendeeId });
+    const chatType = typeof (chatsResult.items[0] as any)?.type === 'number' ? (chatsResult.items[0] as any).type : undefined;
 
     // Step 2: fetch messages from the chat — is_sender is correctly set by Unipile
     const MAX_PAGES = 10;
@@ -1701,7 +1702,7 @@ export class LinkedInOutreachService {
       if (result?.items) {
         for (const msg of result.items) {
           if (msg.is_event === 1) continue;
-          messages.push(msg);
+          messages.push({ ...msg, chat_type: chatType }); // ENG-3261: 0 is a conversation with only this person, 1 and 2 are groups
         }
       }
 

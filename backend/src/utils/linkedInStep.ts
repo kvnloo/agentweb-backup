@@ -33,11 +33,17 @@ export async function inviteStepProblem(steps: unknown, noteLimit: (step: Record
     if (!step || typeof step !== 'object') continue;
     const at = `Step ${i + 1}`;
     const { linkedInAction, onNoteRefused, messageText } = step;
-    if (linkedInAction !== undefined && ((linkedInAction !== 'invite' && linkedInAction !== 'message') || !isLinkedInStep(step))) {
-      return `${at}: linkedInAction must be "message" or "invite", and only a LinkedIn step can have it.`;
+    if (linkedInAction !== undefined && linkedInAction !== 'invite' && linkedInAction !== 'message') {
+      return `${at}: the LinkedIn action is not known. Choose a LinkedIn message or a connection request.`;
     }
-    if (onNoteRefused !== undefined && ((onNoteRefused !== 'skip' && onNoteRefused !== 'send_without_note') || !isInviteStep(step))) {
-      return `${at}: onNoteRefused must be "skip" or "send_without_note", and only a connection request step can have it.`;
+    if (linkedInAction !== undefined && !isLinkedInStep(step)) {
+      return `${at}: only a LinkedIn step can send a LinkedIn message or a connection request. Make it a LinkedIn step again, or set it up anew as an email.`;
+    }
+    if (onNoteRefused !== undefined && onNoteRefused !== 'skip' && onNoteRefused !== 'send_without_note') {
+      return `${at}: the choice for a refused note is not known. Choose to skip the request or to send it without the note.`;
+    }
+    if (onNoteRefused !== undefined && !isInviteStep(step)) {
+      return `${at}: only a connection request has a choice for a refused note. Make it a connection request again, or set the step up anew.`;
     }
     if (!isInviteStep(step) || messageText === undefined || messageText === null) continue;
     if (typeof messageText !== 'string') return `${at}: the note must be text.`;

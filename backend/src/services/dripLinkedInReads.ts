@@ -1,0 +1,69 @@
+/**
+ * ENG-3261: what sequences ask of LinkedIn about a person. Every profile read costs the owner's account a profile view, which LinkedIn counts, so they are few:
+ * at most PROFILE_READS_PER_PASS per account in one worker pass, none while an account is backing off after LinkedIn refused it as a whole, and none at all
+ * when our own records already answer (see the connection-request step).
+ */
+import { linkedInOutreachService } from './linkedInOutreachService';
+
+/**
+ * Five per account and pass (a pass every five minutes). The default daily limit is 10 requests and each needs one read, so a pass never reads more than it
+ * could use; a backlog of people who are passed over after the read (connected, pending, another person's profile) costs at most 60 reads an hour, and none
+ * once the day's requests are used up, because the limit is checked before the read.
+ */
+export const PROFILE_READS_PER_PASS = 5;
+/** Like the invitation cooldown: an account LinkedIn refused (rate limit, signed out, restricted) is left alone for an hour. */
+export const ACCOUNT_BACKOFF_MS = 60 * 60 * 1000;
+
+/**
+ * What a failed LinkedIn call says. 'account': the account cannot do this now (signed out, rate limited, restricted, at its invitation cap). 'recipient':
+ * LinkedIn refused this one person. 'unknown': a timeout, a server error, anything else; the call may have gone through.
+ */
+export function linkedInErrorKind(err: any): 'account' | 'recipient' | 'unknown' {
+  const message = String(err?.message ?? '');
+  const status = Number(err?.structuredError?.status ?? err?.status ?? err?.code);
+  const classification = err?.structuredError?.classification;
+  if (/cannot resend yet|restricted|disconnected_account|checkpoint/i.test(message) || /limit_exceeded/.test(String(err?.structuredError?.code ?? ''))
+    || status === 429 || status === 401 || status === 403 || classification === 'AUTH_ERROR') return 'account';
+  if (/^cannot send invite:|already invited|already connected|should delay/i.test(message) || (status >= 400 && status < 500 && status !== 408)) return 'recipient';
+  return 'unknown';
+}
+
+/** A read that was not made: the account is backing off, or has used its reads for this pass. Nothing was asked of LinkedIn. */
+export class ProfileReadHeldError extends Error {
+  constructor(readonly accountLevel: boolean, readonly retryMs: number) {
+    super(accountLevel ? 'LinkedIn refused this account a moment ago; it is left alone for now' : 'this account read enough LinkedIn profiles for this pass');
+    this.name = 'ProfileReadHeldError';
+  }
+}
+
+const readsThisPass = new Map<string, number>();
+const backingOffUntil = new Map<string, number>();
+
+/** Called by the worker at the start of every pass. */
+export function startLinkedInPass(): void {
+  readsThisPass.clear();
+}
+
+/** Lets every account read again at once (tests, or after LinkedIn confirmed an account is fine). */
+export function forgetLinkedInBackoffs(): void {
+  backingOffUntil.clear();
+}
+
+export function backOffAccount(accountId: string): void {
+  backingOffUntil.set(accountId, Date.now() + ACCOUNT_BACKOFF_MS);
+}
+
+/** The profile, read on `accountId` if the account may read now. An account-level refusal makes the account back off; the error is thrown as it came. */
+export async function readLinkedInProfile(url: string, accountId: string): Promise<any> {
+  const until = backingOffUntil.get(accountId) ?? 0;
+  if (until > Date.now()) throw new ProfileReadHeldError(true, until - Date.now());
+  const used = readsThisPass.get(accountId) ?? 0;
+  if (used >= PROFILE_READS_PER_PASS) throw new ProfileReadHeldError(false, 5 * 60 * 1000);
+  readsThisPass.set(accountId, used + 1);
+  try {
+    return await linkedInOutreachService.getLinkedInProfile(url, accountId);
+  } catch (err) {
+    if (linkedInErrorKind(err) === 'account') backOffAccount(accountId);
+    throw err;
+  }
+}

@@ -153,6 +153,8 @@ export function buildActivationQuestion(
   sequence: ActivationSequenceInput,
   token: string,
   audienceSummary: string,
+  /** ENG-3261: said after the question when more people wait than the LinkedIn account can invite in time (inviteBacklogWarning). */
+  inviteWarning?: string | null,
 ): QuestionDeckQuestionInput {
   const stepCount = Array.isArray(sequence?.steps) ? sequence.steps.length : 0;
   const options: AskUserQuestionOption[] = [
@@ -172,7 +174,8 @@ export function buildActivationQuestion(
   return {
     question:
       `Activate the email sequence "${sequence?.name ?? sequence?.sequenceId}"? ` +
-      `${stepCount} step(s); audience: ${audienceSummary}. Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.`,
+      `${stepCount} step(s); audience: ${audienceSummary}. Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
+      (inviteWarning ? ` ${inviteWarning}` : ''),
     options,
     allowEmmaDecide: false,
     kind: activationKind(String(sequence?.sequenceId), token),

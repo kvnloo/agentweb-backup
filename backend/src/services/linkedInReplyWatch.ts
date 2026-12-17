@@ -33,12 +33,12 @@ export async function isLinkedInReplyWatchOn(): Promise<boolean> {
 /** Who is watched, by owner and account. */
 export async function watchedConversations(): Promise<Map<string, WatchedConversation[]>> {
   const groups = new Map<string, WatchedConversation[]>();
-  const from = Date.now() - WATCHED_FOR_MS;
-  for (const sequence of await dripSequenceDb.getSequencesThatInvite()) {
+  const from = new Date(Date.now() - WATCHED_FOR_MS).toISOString();
+  for (const sequence of await dripSequenceDb.getSequencesThatInvite(from)) {
     if (sequence.exitConditions?.onLinkedInReply !== true) continue;
-    for (const enrollment of await dripSequenceDb.listEnrollmentsForSequence(sequence.sequenceId)) {
+    for (const enrollment of await dripSequenceDb.listWatchedLinkedInEnrollments(sequence.sequenceId, from)) {
       if (!enrollment.linkedInAccountId || !enrollment.linkedInProviderId || enrollment.linkedInReplyAt) continue;
-      if (Date.parse(enrollment.lastLinkedInSentAt ?? enrollment.enrolledAt) < from) continue;
+      if ((enrollment.lastLinkedInSentAt ?? enrollment.enrolledAt) < from) continue;
       const key = `${enrollment.userId}|${enrollment.linkedInAccountId}`;
       groups.set(key, [...(groups.get(key) ?? []), { enrollment, sequence }]);
     }
@@ -60,7 +60,7 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
         const reply = await findLinkedInReply(enrollment, sequence, null);
         if (reply) {
           result.replies++;
-          if (await handleReply(enrollment, reply)) result.alerts++;
+          if (await handleReply(enrollment, sequence, reply)) result.alerts++;
         }
         seen.add(mark);
       } catch (error) {
@@ -73,7 +73,7 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
 }
 
 /** Every step can be repeated. The enrollment is marked last, so a run that fails half-way is finished by the next one. True when the owner was told. */
-async function handleReply(enrollment: SequenceEnrollment, reply: LinkedInReply): Promise<boolean> {
+async function handleReply(enrollment: SequenceEnrollment, sequence: DripSequence, reply: LinkedInReply): Promise<boolean> {
   const { userId, listId, leadId, enrollmentId } = enrollment;
   if ((await dripSequenceDb.getEnrollment(enrollmentId))?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement');
 
@@ -93,7 +93,7 @@ async function handleReply(enrollment: SequenceEnrollment, reply: LinkedInReply)
     if (await dripSequenceDb.claimLinkedInReplyAlert(userId, enrollment.linkedInProviderId as string)) {
       try {
         const { leadListAlertService } = await import('./leadListAlertService');
-        await leadListAlertService.notifyLeadListOwnerIfConfigured(list, lead, 'email.received', { source: 'linkedin', replyText: reply.text ?? undefined }, new Date(reply.timestamp).toISOString());
+        await leadListAlertService.notifyLeadListOwnerIfConfigured(list, lead, 'email.received', { source: 'linkedin', replyText: reply.text ?? undefined, campaign: sequence.name }, new Date(reply.timestamp).toISOString());
         told = true;
       } catch (error) {
         await dripSequenceDb.releaseLinkedInReplyAlert(userId, enrollment.linkedInProviderId as string);

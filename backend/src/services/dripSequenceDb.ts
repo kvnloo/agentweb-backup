@@ -23,7 +23,8 @@ import AWS from 'aws-sdk';
 import dotenv from 'dotenv';
 import path from 'path';
 import { heldSenderSetting } from './heldStepNote';
-import { hasInviteStep, hasLinkedInStep } from '../utils/linkedInStep';
+import { createHash } from 'crypto';
+import { hasInviteStep } from '../utils/linkedInStep';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -250,8 +251,12 @@ export interface SequenceEnrollment {
   /** ENG-3261: the account that last wrote to the lead on LinkedIn, and the LinkedIn member it signs in as (the id of an account changes when it is connected again). */
   linkedInAccountId?: string;
   linkedInSenderMemberId?: string;
-  /** Since when the due LinkedIn step has been waiting; cleared when the step is done with. */
+  /** Since when the due LinkedIn step has been waiting, and which step that is; cleared when the step is done with. */
   linkedInWaitSince?: string;
+  linkedInWaitStep?: number;
+  /** Like mailDeferredSince and mailDeferredAt, for the lead's LinkedIn conversation: a streak of its own. */
+  linkedInDeferredSince?: string;
+  linkedInDeferredAt?: string;
   /** When the lead answered on LinkedIn, once the reply watch has dealt with it (see linkedInReplyWatch.ts). */
   linkedInReplyAt?: string;
   /** What the owner should know about a LinkedIn step that was passed over or did not go out as written, in plain words. One per step. */
@@ -286,6 +291,8 @@ export interface LinkedInInviteClaim {
   accountId: string;
   providerId: string;
   senderMemberId: string | null;
+  /** New for every attempt: a claim that carries ours was written by us, whatever answer the write got. */
+  token: string;
 }
 
 export interface CreateEnrollmentInput {
@@ -347,7 +354,7 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
     ...(input.enrollmentCondition ? { enrollmentCondition: input.enrollmentCondition } : {}),
     exitConditions: {
       ...input.exitConditions,
-      ...(hasLinkedInStep(steps) && input.exitConditions?.onLinkedInReply == null ? { onLinkedInReply: true } : {}),
+      ...(hasInviteStep(steps) && input.exitConditions?.onLinkedInReply == null ? { onLinkedInReply: true } : {}),
       // Always on: a contact who opted out (or was blocked) must stop receiving the sequence; it is not a setting.
       onUnsubscribe: true,
     },
@@ -407,10 +414,10 @@ async function updateSequence(
     (updates as any).enrollmentCondition = input.enrollmentCondition ?? null;
   }
   if (typeof input.allowUnvalidated === 'boolean') updates.allowUnvalidated = input.allowUnvalidated;
-  // ENG-3261: the save that adds the first LinkedIn step (or the first connection request) turns on stopping at a LinkedIn reply, unless somebody has said
-  // otherwise. No other save touches it.
+  // ENG-3261: the save that adds the first connection request turns on stopping at a LinkedIn reply, unless that save says otherwise. A value stored before,
+  // true or false, is never changed; sequences with messages only are never touched.
   const stopOnLinkedInReply = input.exitConditions?.onLinkedInReply == null && existing.exitConditions?.onLinkedInReply == null
-    && [hasLinkedInStep, hasInviteStep].some((has) => has(input.steps) && !has(existing.steps));
+    && hasInviteStep(input.steps) && !hasInviteStep(existing.steps);
   if (input.exitConditions !== undefined || stopOnLinkedInReply) {
     updates.exitConditions = {
       ...existing.exitConditions,
@@ -804,16 +811,20 @@ async function snoozeEnrollment(
   mailboxUnreadable?: 'continue' | 'restart' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
+  /** Whose streak `mailboxUnreadable` is about. */
+  unreadable: 'mailbox' | 'linkedIn' = 'mailbox',
 ): Promise<void> {
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
+  // ENG-3261: an unreadable LinkedIn conversation has a streak of its own. It is found after the mailbox was read, so that streak is over then.
+  const [at, since, over] = unreadable === 'linkedIn' ? ['linkedInDeferredAt', 'linkedInDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt, heldReason, heldAt`
+      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt${over}, heldReason, heldAt`
       : heldReason
-        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt'
-        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'
+        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
     ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
   }).promise();
 }
@@ -960,12 +971,12 @@ async function clearSenderRefusal(sequenceId: string, key: string): Promise<void
 }
 
 /** ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). */
-async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string): Promise<void> {
+async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
-    ExpressionAttributeValues: { ':next': retryAt, ':since': since },
+    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
+    ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step },
   }).promise();
 }
 
@@ -998,8 +1009,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, linkedInWaitSince`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, linkedInWaitSince',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -1138,60 +1149,90 @@ async function setEnrollmentLinkedInSender(
   }).promise();
 }
 
-// ENG-3261: one row per person an owner has invited from a sequence, kept for good. Like `claimKey` above it has none of the index attributes and no status,
-// so no query or scan of this table returns it.
-const inviteClaimKey = (userId: string, profileUrl: string): string => `claim#invite#${userId}#${profileUrl}`;
+// ENG-3261: one row per person invited from a sequence, kept for good: by the owner and the address of the person's profile, and by the LinkedIn member who
+// sends and the person's LinkedIn id (the same person behind two addresses, or one LinkedIn account shared by two owners). Like `claimKey` above they have none
+// of the index attributes and no status, so no query or scan of this table returns them. The parts are hashed: an address is the person's, and has no length limit.
+const hashed = (...parts: string[]): string => createHash('sha256').update(parts.join('\n')).digest('hex');
+export const linkedInInviteClaimKey = {
+  byProfile: (userId: string, profileUrl: string): string => `claim#invite#${userId}#${hashed(profileUrl.trim().toLowerCase())}`,
+  byMember: (senderMemberId: string, providerId: string): string => `claim#invite-member#${hashed(senderMemberId, providerId)}`,
+};
 
-async function getLinkedInInviteClaim(userId: string, profileUrl: string): Promise<LinkedInInviteClaim | null> {
-  const result = await dynamodb.get({
-    TableName: ENROLLMENTS_TABLE,
-    Key: { enrollmentId: inviteClaimKey(userId, profileUrl) },
-    ConsistentRead: true,
-  }).promise();
+async function getLinkedInInviteClaim(key: string): Promise<LinkedInInviteClaim | null> {
+  const result = await dynamodb.get({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId: key }, ConsistentRead: true }).promise();
   return (result.Item as LinkedInInviteClaim | undefined) ?? null;
 }
 
-/** Null when the claim is now ours; otherwise the claim that was there first. */
-async function claimLinkedInInvite(userId: string, profileUrl: string, claim: LinkedInInviteClaim): Promise<LinkedInInviteClaim | null> {
+/** Null when the claim is ours (also when our write went through but its answer was lost); otherwise the claim that was there first. */
+async function claimLinkedInInvite(key: string, claim: LinkedInInviteClaim): Promise<LinkedInInviteClaim | null> {
   try {
     await dynamodb.put({
       TableName: ENROLLMENTS_TABLE,
-      Item: { enrollmentId: inviteClaimKey(userId, profileUrl), ...claim, createdAt: now() },
+      Item: { enrollmentId: key, ...claim, createdAt: now() },
       ConditionExpression: 'attribute_not_exists(enrollmentId)',
     }).promise();
     return null;
   } catch (error: any) {
     if (error?.code !== 'ConditionalCheckFailedException') throw error;
-    const holder = await getLinkedInInviteClaim(userId, profileUrl);
+    const holder = await getLinkedInInviteClaim(key);
     if (!holder) throw new Error('the connection request claim changed while it was read');
-    return holder;
+    return holder.token === claim.token ? null : holder;
   }
 }
 
-/** Only for a request LinkedIn clearly refused: the person was not invited. */
-async function releaseLinkedInInviteClaim(userId: string, profileUrl: string, enrollmentId: string): Promise<void> {
-  await dynamodb.delete({
-    TableName: ENROLLMENTS_TABLE,
-    Key: { enrollmentId: inviteClaimKey(userId, profileUrl) },
-    ConditionExpression: 'claimedEnrollmentId = :e',
-    ExpressionAttributeValues: { ':e': enrollmentId },
-  }).promise();
+/** Only for a request that was not sent. Removes nothing but the claim written with this token. */
+async function releaseLinkedInInviteClaim(key: string, token: string): Promise<void> {
+  try {
+    await dynamodb.delete({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId: key },
+      ConditionExpression: '#t = :t',
+      ExpressionAttributeNames: { '#t': 'token' },
+      ExpressionAttributeValues: { ':t': token },
+    }).promise();
+  } catch (error: any) {
+    if (error?.code !== 'ConditionalCheckFailedException') throw error; // not ours, or not there
+  }
 }
 
-/** ENG-3261: every sequence with a connection-request step that stops at a LinkedIn reply, whatever its status: a reply can come after it was paused or ended. */
-async function getSequencesThatInvite(): Promise<DripSequence[]> {
+/**
+ * ENG-3261, the reply watch: every sequence with a connection-request step that stops at a LinkedIn reply, whatever its status (a reply can come after it was
+ * paused or ended), but not one archived before `from`.
+ */
+async function getSequencesThatInvite(from: string): Promise<DripSequence[]> {
   const found: DripSequence[] = [];
-  let from: any;
+  let start: any;
   do {
     const page = await dynamodb.scan({
       TableName: SEQUENCES_TABLE,
-      FilterExpression: 'exitConditions.onLinkedInReply = :true',
-      ExpressionAttributeValues: { ':true': true },
-      ExclusiveStartKey: from,
+      FilterExpression: 'exitConditions.onLinkedInReply = :true AND (#s <> :archived OR updatedAt >= :from)',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':true': true, ':archived': 'archived', ':from': from },
+      ExclusiveStartKey: start,
     }).promise();
     found.push(...((page.Items ?? []) as DripSequence[]).filter((s) => hasInviteStep(s.steps)));
-    from = page.LastEvaluatedKey;
-  } while (from);
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return found;
+}
+
+/** ENG-3261, the reply watch: the enrollments of a sequence that wrote to somebody on LinkedIn since `from` and have not had their reply dealt with. Every page. */
+async function listWatchedLinkedInEnrollments(sequenceId: string, from: string): Promise<SequenceEnrollment[]> {
+  const found: SequenceEnrollment[] = [];
+  let start: any;
+  do {
+    const page = await dynamodb.query({
+      TableName: ENROLLMENTS_TABLE,
+      IndexName: 'sequenceId-status-index',
+      KeyConditionExpression: 'sequenceId = :sid',
+      FilterExpression: 'attribute_exists(linkedInAccountId) AND attribute_exists(linkedInProviderId) AND attribute_not_exists(linkedInReplyAt)'
+        + ' AND (lastLinkedInSentAt >= :from OR (attribute_not_exists(lastLinkedInSentAt) AND enrolledAt >= :from))',
+      ExpressionAttributeValues: { ':sid': sequenceId, ':from': from },
+      ExclusiveStartKey: start,
+    }).promise();
+    found.push(...((page.Items ?? []) as SequenceEnrollment[]));
+    start = page.LastEvaluatedKey;
+  } while (start);
   return found;
 }
 
@@ -1301,6 +1342,7 @@ export const dripSequenceDb = {
   claimLinkedInInvite,
   releaseLinkedInInviteClaim,
   getSequencesThatInvite,
+  listWatchedLinkedInEnrollments,
   claimLinkedInReplyAlert,
   releaseLinkedInReplyAlert,
   markLinkedInReply,
