@@ -41,8 +41,11 @@ interface AuthEntry { method: string; result: string; props: Map<string, string>
  * quote, a backslash, an unbalanced comment, an unknown method, a token that is not `name=value` or a repeated property refuses the whole header.
  */
 function readGoogleResults(header: string | undefined): AuthEntry[] | null {
-  const raw = String(header ?? '');
-  if (!raw || raw.length > MAX_AUTH_HEADER || /["\\]|[^\x20-\x7E\t\r\n]/.test(raw)) return null;
+  const given = String(header ?? '');
+  if (!given || given.length > MAX_AUTH_HEADER) return null;
+  // The one value that may stand in quotes: the first characters of the signature, which are base64 and can hold a "/" or "=" (RFC 8601 wants those quoted). Nothing in it can end an entry or a comment.
+  const raw = given.replace(/(\sheader\.b=)"([a-z0-9+/=]{1,64})"/gi, '$1$2');
+  if (/["\\]|[^\x20-\x7E\t\r\n]/.test(raw)) return null;
   const text = withoutComments(raw);
   if (text === null) return null;
   const [server, ...parts] = text.toLowerCase().split(';').map((p) => p.trim());
@@ -69,7 +72,8 @@ function readGoogleResults(header: string | undefined): AuthEntry[] | null {
  * Does the receiving server's own verdict tie the mail to the domain of `address`?
  * A DMARC result decides alone: it must be a pass for exactly that domain, be the only one, and stand where Google writes it (after the results that repeat sender-chosen text; only Google's `dara`
  * result for the same domain may follow). With no DMARC result (the domain publishes no policy; about half of small practices) one of the two proofs DMARC itself rests on must hold:
- *  - the mail's one and only DKIM result is a pass signed by that domain or a parent of it; or
+ *  - the mail's one and only DKIM result is a pass signed by that domain or a parent of it, and it stands before every other result: Google writes DKIM first, so one that comes after the ARC or SPF
+ *    result can only be text the sender chose; or
  *  - the one and only SPF result is a pass whose envelope address is at exactly that domain, it is the last result (Google writes it after the DKIM results, which repeat sender-chosen text), and
  *    no DKIM result is anything but a pass. Microsoft 365 and Google Workspace sign with their own domain until the customer sets up DKIM, so for their mail this is the only proof there is.
  */
@@ -89,7 +93,7 @@ export function isSenderAuthenticated(authenticationResults: string | undefined,
     return dmarc.length === 1 && entries[entries.length - 1] === dmarc[0] && dmarc[0].result === 'pass' && dmarc[0].props.size === 1 && dmarc[0].props.get('header.from') === domain;
   }
   const dkim = entries.filter((e) => e.method === 'dkim');
-  if (dkim.some((e) => e.result !== 'pass')) return false;
+  if (dkim.some((e) => e.result !== 'pass') || entries.slice(0, dkim.length).some((e) => e.method !== 'dkim')) return false;
   const d = dkim.length === 1 ? signer(dkim[0]) : '';
   if (DOMAIN.test(d) && (d === domain || domain.endsWith(`.${d}`))) return true;
   const spf = entries.filter((e) => e.method === 'spf');
