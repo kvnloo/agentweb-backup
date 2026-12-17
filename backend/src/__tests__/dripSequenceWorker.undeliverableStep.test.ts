@@ -295,14 +295,15 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
       leadId: 'lead-1', email: 'mail@x.com', linkedin: 'https://linkedin.com/in/x',
     } as any);
     mockLinkedIn.resolveAccountId.mockResolvedValue(null as any);
-    mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
+    (mockDb as any).waitForLinkedIn = jest.fn().mockResolvedValue(undefined);
 
     const stats = await processDueEnrollments();
 
-    expect(stats.errors).toBe(1);
     expect(stats.skipped).toBe(0);
     expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1); // tried again in 30 minutes, not on every tick
+    // ENG-3261: tried again in 30 minutes, not on every tick; after 3 days the step is passed over with a note to the owner.
+    expect((mockDb as any).waitForLinkedIn).toHaveBeenCalledTimes(1);
+    expect(Date.parse((mockDb as any).waitForLinkedIn.mock.calls[0][1]) - Date.now()).toBeGreaterThan(25 * 60 * 1000);
     // Must NOT advance past a step that could succeed once the account is connected.
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();

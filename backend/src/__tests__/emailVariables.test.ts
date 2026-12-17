@@ -515,3 +515,21 @@ describe('injectColorSchemeMeta', () => {
     expect(injectColorSchemeMeta('')).toBe('');
   });
 });
+
+describe('substituteVariables puts values in as written (ENG-3261)', () => {
+  it('$& and $` in a value stay literal, in emails and LinkedIn messages alike', () => {
+    expect(substituteVariables('Hi {{firstName}}!', { firstName: 'A$&B$`C$\'D$1' })).toBe('Hi A$&B$`C$\'D$1!');
+    expect(substituteVariables('{{customFields.co}}', { customFields: { co: 'Q$&A' } })).toBe('Q$&A');
+  });
+
+  it('a value is never read as a merge field itself', () => {
+    expect(substituteVariables('{{firstName}} {{lastName}}', { firstName: '{{lastName}}', lastName: 'Doe' })).toBe('{{lastName}} Doe');
+    expect(substituteVariables('{{first name}}', { firstName: '{{customFields.secret}}', customFields: { secret: 's' } })).toBe('{{customFields.secret}}');
+  });
+
+  it('valueMaxChars: one line, no control characters, cut by characters not code units', () => {
+    expect(substituteVariables('[{{company}}]', { company: ' Acme\r\n\tLtd\u0000\u2028 ' }, { valueMaxChars: 80 })).toBe('[Acme Ltd]');
+    expect(substituteVariables('{{firstName}}', { firstName: '😀'.repeat(100) }, { valueMaxChars: 80 })).toBe('😀'.repeat(80));
+    expect(substituteVariables('{{company}}', { company: 'Acme\nLtd' })).toBe('Acme\nLtd'); // emails keep their values as they are
+  });
+});
