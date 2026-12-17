@@ -380,9 +380,6 @@ router.post('/email', async (req: Request, res: Response) => {
         break;
       }
       case 'send': {
-        const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../services/outreachReadiness');
-        const purpose = sendPurposeOf(req.body.purpose);
-        if (!purpose) return res.status(400).json({ code: 'purpose_invalid', message: PURPOSE_INVALID_MESSAGE });
         // ENG-673: an address-only send must not reach a contact marked do-not-contact.
         const { blockedRecipients, blockedMessage, contactCheckFailureMessage, unreadableRecipientError, tooManyRecipientsError } = await import('../services/contactGuard');
         let blocked: string[];
@@ -409,9 +406,8 @@ router.post('/email', async (req: Request, res: Response) => {
               userIds: [userId(req), ownerUserId], recipients: [req.body.to, req.body.cc, req.body.bcc],
               senderEmail: sender?.email ?? (String(req.body.account_id ?? '').includes('@') ? req.body.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-              // ENG-3401: this route cannot tell whether a person is present (a scheduled run calls it the same way), so it never makes the exception for answering a
-              // stopped person's own message: that is only the in-product email tool, in an attended chat.
-              purpose,
+              // ENG-3401: this route is the API and MCP; it cannot tell whether a person is directing the send, so nobody who replied to our outreach is written to.
+              stopPolicy: 'never',
             });
           } catch (e) {
             console.error('[emmaApi] email validation check failed, not sending:', e);
@@ -421,7 +417,7 @@ router.post('/email', async (req: Request, res: Response) => {
             return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
           }
           if (gate.stopUnverified) return res.status(503).json({ code: 'replied_unverified', message: stopUnverifiedMessage });
-          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped), stopped: gate.stopped });
+          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped, gate.stoppedNotInterested, true), stopped: gate.stopped });
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
           if (gate.needsConfirmation) {
             // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).
@@ -455,12 +451,11 @@ router.post('/email', async (req: Request, res: Response) => {
           cc: req.body.cc,
           bcc: req.body.bcc,
           replyToMessageId: req.body.reply_to_message_id,
-          ...(purpose === 'outreach' ? { outreach: true } : {}), // ENG-3401: recorded so a reply to it is seen (Gmail)
           isHtml: req.body.is_html,
         });
         const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
-        recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email', purpose });
-        result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId, purpose };
+        recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email' });
+        result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId };
         break;
       }
       default:

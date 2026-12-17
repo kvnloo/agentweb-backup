@@ -2,6 +2,8 @@ import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
 import { leadAddressVerdicts, recipientTrust } from '../services/contactGuard';
 import { doNotContactRefusal, isReplyToReceivedEmail, testRecipientRefusals, undeliverableRefusal } from '../services/crmSendGuard';
 import { outreachStopNotice, resumeOutreach, stoppedAmong, isStoppedLead } from '../services/outreachStop';
+/** ENG-3401: the group email preview and prepare when who replied to earlier outreach could not be read. */
+const REPLIED_UNVERIFIED_PREVIEW = 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
@@ -7207,7 +7209,13 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
     // Lemlist the same way; a lead in both is counted under Smartlead only, as the send does.
     const lemlist = leads.filter((l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && isPushedToLemlist(l)).length;
     // ENG-3401: people who replied to the customer's outreach are left out like do-not-contact (the send does the same), and counted.
-    const stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>;
+    try {
+      stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    } catch (err) {
+      console.error('[crm] group email preview: could not check who replied to earlier outreach:', (err as Error)?.name);
+      return res.status(503).json({ code: 'replied_unverified', message: REPLIED_UNVERIFIED_PREVIEW });
+    }
     const repliedCount = leads.filter((l: any) => l.email && !isDoNotContact(l) && isStoppedLead(stopped, l)).length;
     const sendable = leads.filter((l: any) =>
       l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && validationStatus(l) !== 'undeliverable' && isEligibleGroupEmailRecipient(l.email),
@@ -7282,7 +7290,13 @@ router.post('/lists/:listId/group-email/prepare', async (req: Request, res: Resp
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
     // Only consider eligible leads (have email, not do-not-contact/unsubscribed, valid syntax/domain)
-    const stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email)); // ENG-3401, as the send
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>; // ENG-3401, as the send
+    try {
+      stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    } catch (err) {
+      console.error('[crm] group email prepare: could not check who replied to earlier outreach:', (err as Error)?.name);
+      return res.status(503).json({ code: 'replied_unverified', message: REPLIED_UNVERIFIED_PREVIEW });
+    }
     const eligibleLeads = leads.filter(
       (l: any) => l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && isEligibleGroupEmailRecipient(l.email),
     );

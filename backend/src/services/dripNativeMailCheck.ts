@@ -503,11 +503,13 @@ async function markOptedOut(enrollment: SequenceEnrollment, address: string, mes
 }
 
 /**
- * A request to stop: do-not-contact. When that could not be written the person is still kept out of automated outreach as "not interested" (only a person brings
- * them back); when that fails too this throws, so nothing more is sent and the reply is read again on the next pass.
+ * A request to stop: do-not-contact. When that could not be written and replies stop outreach (`reply_stops_outreach_mode` = mark), the person is still kept out
+ * of automated outreach as "not interested" (only a person brings them back); when that fails too this throws, so nothing more is sent and the reply is read again
+ * on the next pass. With that setting at anything else the enrollment exits as before this setting: nothing else is written.
  */
 async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage): Promise<'unsubscribed' | 'engagement'> {
   if (await markOptedOut(enrollment, address, message)) return 'unsubscribed';
+  if ((await getReplyStopMode()) !== 'mark') return 'unsubscribed';
   const kept = await markOutreachStop(enrollment.userId, address, { receivedAt: message.receivedAt, kind: 'not_interested', replyId: message.id });
   if (kept.failed) throw new Error('a request to stop could not be recorded');
   console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: do-not-contact could not be written; kept out of automated outreach instead`);

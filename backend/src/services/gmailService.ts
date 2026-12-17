@@ -663,7 +663,7 @@ export class GmailService implements IEmailService {
   }
 
   /** The headers of mail this mailbox received since a time, newest first, without the bodies (which are read only for a reply to an email we sent). Read-only. */
-  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
+  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean; cut?: { value: boolean } }): Promise<ThreadMessage[]> {
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
     const max = Math.max(1, Math.min(query.max ?? 100, 200));
@@ -684,6 +684,8 @@ export class GmailService implements IEmailService {
       pageToken = data.nextPageToken || undefined;
       if (!pageToken) break;
     }
+    // ENG-3401: the window was not read to its end (the message cap, or the page cap with more pages left). A message at the cap counts as a cut: it cannot be told apart.
+    if (query.cut && (out.length >= max || pageToken)) query.cut.value = true;
     return out;
   }
 
@@ -802,10 +804,9 @@ export class GmailService implements IEmailService {
     );
 
     // ENG-3401: an outreach send is recorded by the id Gmail gave it, so a reply to it can be told from a reply to any other email. Nothing is added to the message.
-    // A failed record is logged, not thrown: the email went out, and a retry would send it twice (a reply to it then stops nobody; see the dev note).
-    if (params.outreach && result.data.id) {
-      await recordOutreachSent(accountId, result.data.id, userId).catch((e) => console.error('[gmailService] could not record an outreach send:', (e as Error).name));
-    }
+    // Detached and bounded: the send never waits for it, and a failed record is logged and counted, never thrown (the email went out; a reply to it then stops
+    // nobody; see the dev note).
+    if (params.outreach && result.data.id) recordOutreachSent(accountId, result.data.id, userId);
 
     return {
       messageId: result.data.id || '',

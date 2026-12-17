@@ -75,8 +75,9 @@ export async function sweepGmailOptOuts(
   if (!provider.listInboundHeaders || !provider.getInboundMessage || !provider.getSentRecipients) return result;
   // The modes are part of the key: what `detect` only counted is read again after a switch to `mark`.
   const keyOf = (id: string) => `${opts.mode}/${stopMode}|${userId}|${accountId}|${id}`;
-  const inbound = await provider.listInboundHeaders(userId, accountId, { after: opts.after, max: opts.max ?? MAX_MESSAGES, skip: (id) => opts.seen.has(keyOf(id)) });
-  if (inbound.length >= (opts.max ?? MAX_MESSAGES)) complete = false;
+  const cut = { value: false };
+  const inbound = await provider.listInboundHeaders(userId, accountId, { after: opts.after, max: opts.max ?? MAX_MESSAGES, skip: (id) => opts.seen.has(keyOf(id)), cut });
+  if (cut.value || inbound.length >= (opts.max ?? MAX_MESSAGES)) complete = false; // the listing did not reach the start of the window
   for (const head of inbound) {
     if (opts.deadline !== undefined && Date.now() > opts.deadline) { complete = false; break; }
     result.scanned++;
