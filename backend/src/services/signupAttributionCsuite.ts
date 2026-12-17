@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { SignupAttributionSink } from './signupAttribution';
+import type { SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
 import type { OutboxItem } from './signupAttributionOutbox';
 
 /**
@@ -16,6 +16,8 @@ export interface CsuiteRuntime {
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
   signupSendsSettled(): Promise<unknown>;
+  paid?(input: SignupPayment): Promise<SignupPaymentResult>;
+  refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
 }
 
 // Preserve native ESM import: this backend compiles TypeScript imports to CommonJS require.
@@ -53,6 +55,8 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
     deliver: async (items) => (await runtime()).deliverSignups(items),
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
+    paid: async (input) => (await runtime()).paid?.(input),
+    refunded: async (input) => (await runtime()).refunded?.(input),
   };
 }
 
