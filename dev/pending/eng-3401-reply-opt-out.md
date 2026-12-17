@@ -39,9 +39,13 @@ After a switch to `mark` the next run also handles the requests of the last 4 ho
   enrollment. Usually it is the same person with a newer address; dropping a request to stop is the worse mistake. The owner can set the lead back to active.
 - A domain with neither DMARC, DKIM of its own nor SPF (2 of those 46) is never marked from a reply: a person has to read it.
 - An HTML-only reply is read without what stands between its first and last quote and up to 8,000 characters of HTML.
-- If marking fails for the whole 4-hour window (for example an address on more than 200 rows), nobody is marked; the log counts it as failed.
+- If marking fails for the whole 4-hour window (for example an address on more than 200 rows), the owner's own rows can be marked and the organisation's other rows not; the log counts it as failed.
 - No backfill: replies older than the 4-hour window are not read. English wording only. An unclear request is counted, not acted on.
-- Mail authentication proves the domain, not the person: a colleague at the same company domain who knows the Message-ID could write as them.
+- Mail authentication proves the domain, not the person: a colleague at the same company domain who knows the Message-ID could write as them. An SPF pass also proves only a server the domain
+  allows: another tenant of a sending service that domain allows and that does not check envelope addresses could pass (DMARC has the same weakness).
+- What is read, also in `detect`: the headers of the new mail of every connected Gmail mailbox that granted read access, and the body only of a reply to an email sent from that mailbox. There is no
+  switch per customer. Which mails were read is kept in memory, so a deploy reads the last 4 hours again.
+- A reply to an email whose own subject looks like an automatic reply ("Out of office coverage for ...") is taken for one and not read.
 - At most 100 new messages per mailbox and run are looked at, newest first; the rest wait for the next run.
 
 ### Sequence unsubscribe links
