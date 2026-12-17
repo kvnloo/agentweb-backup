@@ -145,8 +145,11 @@ it('never delays the Stripe answer: a hung lookup still gets {received:true}; a 
   jest.mocked(stripeService.constructWebhookEvent).mockImplementation((body, signature) => stripe.webhooks.constructEvent(body, signature, key));
   jest.spyOn(signupPaymentAttribution, 'ready').mockResolvedValue(true);
   jest.spyOn(zomaStripeAttributionLookups, 'retrieveCustomer').mockImplementation(() => new Promise(() => {})); // Stripe never answers
-  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  jest.spyOn(zomaStripeAttributionLookups, 'retrievePayment').mockImplementation(() => new Promise(() => {}));
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = jest.spyOn(console, 'error').mockImplementation(() => {});
   jest.spyOn(console, 'log').mockImplementation(() => {});
+  const mirrorLines = () => [...warn.mock.calls, ...error.mock.calls].filter(([line]) => String(line).includes('[stripe->crm]')).length;
   const post = async (type: string, object: unknown) => {
     const body = JSON.stringify(event(type, object));
     const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: key });
@@ -159,11 +162,15 @@ it('never delays the Stripe answer: a hung lookup still gets {received:true}; a 
       const res = await post(type, refund);
       expect(res.json).toHaveBeenCalledWith({ received: true });
     }
+    await settle();
     expect(emitStripeSignals).not.toHaveBeenCalled();
+    expect(mirrorLines()).toBe(0); // the CRM mirror was never reached for a refund
     jest.mocked(emitStripeSignals).mockClear();
-    const res = await post('payment_intent.succeeded', payment); // not short-circuited: the existing handling still runs after the attribution is started
+    const res = await post('payment_intent.succeeded', payment); // not short-circuited: the existing handling (CRM mirror and signal emitter) still runs after the attribution is started
+    await settle();
     expect(res.json).toHaveBeenCalledWith({ received: true });
     expect(emitStripeSignals).toHaveBeenCalledTimes(1);
+    expect(mirrorLines()).toBeGreaterThan(0); // the CRM mirror was reached (it logs when it cannot find the payer: nothing else is needed to prove it ran)
   } finally {
     jest.restoreAllMocks();
   }
