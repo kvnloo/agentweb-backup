@@ -421,6 +421,12 @@ router.post('/email', async (req: Request, res: Response) => {
             console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
           }
         }
+        // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
+        {
+          const { reserveDirectSend } = await import('../services/directSendCap');
+          const capRefusal = await reserveDirectSend(ownerUserId, req.body.account_id);
+          if (capRefusal) return res.status(capRefusal.status).json({ code: capRefusal.code, message: capRefusal.message });
+        }
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {
           to: req.body.to,
           subject: req.body.subject,
