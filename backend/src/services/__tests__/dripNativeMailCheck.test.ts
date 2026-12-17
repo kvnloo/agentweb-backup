@@ -673,6 +673,30 @@ describe('strict address reading in the proof path', () => {
   });
 });
 
+describe('look-alike and invisible characters never make a different address the lead', () => {
+  const victim = (report: string) => classifyNativeBounceWithBasis({ subject: 'Delivery Status Notification (Failure)', bodyText: '', deliveryStatusText: report }, 'victim@live.example');
+  const dead = (who: string) => `Final-Recipient: rfc822; ${who}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown`;
+
+  it.each([['a leading no-break space', '\u00A0victim@live.example'], ['a trailing no-break space', 'victim@live.example\u00A0'], ['a leading BOM', '\uFEFFvictim@live.example'], ['a leading NEXT LINE', '\u0085victim@live.example'], ['an ideographic space', '\u3000victim@live.example']])('%s is a different address: it proves nothing', (_n, who) => {
+    expect(victim(dead(who)).byCode).toBe(false);
+  });
+
+  it('the Kelvin sign is not a k: `\u212Aevin@x.com` is not `kevin@x.com`', () => {
+    const r = classifyNativeBounceWithBasis({ subject: 'x', bodyText: '', deliveryStatusText: dead('\u212Aevin@x.com') }, 'kevin@x.com');
+    expect(r.byCode).toBe(false);
+    expect(plainMailbox('\u212Aevin@x.com')).toBeNull();
+    expect(plainMailbox('\u00A0victim@x.com')).toBeNull();
+    expect(plainMailbox(' victim@x.com\t')).toBe('victim@x.com');
+  });
+
+  it('a block that is not `Action: failed`, or whose FIRST status code is generic, proves nothing, even when a later number looks like a dead-address code', () => {
+    const base = (action: string, status: string, diag: string) => `Final-Recipient: rfc822; victim@live.example\nAction: ${action}\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}`;
+    expect(victim(base('delayed', '5.1.1', '550 5.1.1 user unknown')).byCode).toBe(false);
+    expect(victim(base('failed', '5.6.0', '554 5.6.0 rejected by scanner v5.2.1')).byCode).toBe(false);
+    expect(victim(base('failed', '5.1.1', '550 5.1.1 user unknown')).byCode).toBe(true);
+  });
+});
+
 describe('only the lead\'s own report block can prove it dead', () => {
   const EVIL = '"x<victim@live.example>"@evil.example';
   const victim = (report: string) => classifyNativeBounceWithBasis({ subject: 'Delivery Status Notification (Failure)', bodyText: '', deliveryStatusText: report }, 'victim@live.example');

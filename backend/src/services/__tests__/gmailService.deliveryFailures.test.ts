@@ -64,9 +64,10 @@ describe('gmailService.getSentRecipients and findDeliveryFailures details', () =
 
   it('an entry that is not plainly written (a comment, an address-shaped word inside a display name) is not a recipient', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Eve (was victim@x.com ) <eve@e.com>, victim@y.com <eve2@e.com>, Pat <pat@contractor.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Eve (was victim@x.com ) <eve@e.com>, Pat <pat@contractor.com>' }, { name: 'Cc', value: 'victim@y.com <eve2@e.com>, Lee <lee@x.com>' }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
-    expect(r?.recipients).toEqual(['pat@contractor.com']);
+    // A header with a comment is not read at all; an address-shaped word in a display name is not an address (the entry is not plainly written).
+    expect(r?.recipients).toEqual(['lee@x.com']);
   });
 
   it('every sub-part of a delivery-status part is its own block (a blank line between them), so one recipient\'s fields never run into the next\'s', async () => {
@@ -84,9 +85,9 @@ describe('gmailService.getSentRecipients and findDeliveryFailures details', () =
 
   it('a quoted local part is not read as the address inside it, and a quoted display name that contains an address is not a recipient', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: '"x<victim@live.example>"@evil.example, "boss@corp.com" <pat@contractor.com>, "Lee, Kim" <kim@y.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: '"x<victim@live.example>"@evil.example, "x, victim@live.example, y"@evil.example' }, { name: 'Cc', value: '"boss@corp.com" <pat@contractor.com>, "Lee, Kim" <kim@y.com>' }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
-    expect(r?.recipients).toEqual(['pat@contractor.com', 'kim@y.com']);
+    expect(r?.recipients).toEqual(['pat@contractor.com', 'kim@y.com']); // nothing from the header with quoted local parts; display names are fine
   });
 
   it('reads further pages past handled ids, up to max, and passes the page token', async () => {

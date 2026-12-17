@@ -29,7 +29,7 @@ const FINAL_RECIPIENT_LINE = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?([^
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
-const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r(?!\n)|[\u2028\u2029\u0085\u000b\u000c]/g, ' ').replace(/\r?\n[ \t]+(?=\S)/g, ' ');
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r(?!\n)|[\u2028\u2029\u0085\u000b\u000c]/g, '\uFFFD').replace(/\r?\n[ \t]+(?=\S)/g, ' ');
 
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
@@ -181,13 +181,13 @@ function leadBlock(report: string, to: string): string | null {
 
 /** Whether this block (the lead's own) carries a status code that names a missing recipient, read from the block alone. */
 function provenFromBlock(block: string): boolean {
+  if (!/^action:[ \t]*failed\b/im.test(block)) return false; // a delayed or relayed block says nothing final
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(block)?.[1] ?? '';
+  // The FIRST status code of the server's diagnostic (or, with none, of the block) decides: a later number in free text (a scanner's version) never does.
   for (const source of [diagnostic, block]) {
-    for (const match of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
-      const kind = kindOfStatus(match[0], block);
-      if (!kind) continue;
-      return kind === 'hard' && explicitHardCode(match[0], block);
-    }
+    const first = /(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/.exec(source)?.[0];
+    if (!first) continue;
+    return kindOfStatus(first, block) === 'hard' && explicitHardCode(first, block);
   }
   return false;
 }
@@ -291,7 +291,7 @@ export function failedRecipients(m: ThreadMessage): string[] {
 /** The addresses a notice names as failed, read strictly (see plainMailbox): the only list that may write a lead off. */
 export function provableFailedRecipients(m: ThreadMessage): string[] {
   const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_LINE)].map((r) => plainAddress(r[1]));
-  const header = headerOf(m, 'x-failed-recipients').split(',').map((t) => plainMailbox(t));
+  const header = headerOf(m, 'x-failed-recipients').slice(0, 8192).split(',').slice(0, 100).map((t) => plainMailbox(t));
   return [...new Set([...named, ...header].filter((a): a is string => !!a))];
 }
 
