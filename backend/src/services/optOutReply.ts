@@ -68,7 +68,10 @@ function readGoogleResults(header: string | undefined): AuthEntry[] | null {
 /**
  * Does the receiving server's own verdict tie the mail to the domain of `address`?
  * A DMARC result decides alone: it must be a pass for exactly that domain, be the only one, and stand where Google writes it (after the results that repeat sender-chosen text; only Google's `dara`
- * result for the same domain may follow). With no DMARC result (the domain publishes no policy), the mail's one and only DKIM result must be a pass signed by that domain or a parent of it.
+ * result for the same domain may follow). With no DMARC result (the domain publishes no policy; about half of small practices) one of the two proofs DMARC itself rests on must hold:
+ *  - the mail's one and only DKIM result is a pass signed by that domain or a parent of it; or
+ *  - the one and only SPF result is a pass whose envelope address is at exactly that domain, it is the last result (Google writes it after the DKIM results, which repeat sender-chosen text), and
+ *    no DKIM result is anything but a pass. Microsoft 365 and Google Workspace sign with their own domain until the customer sets up DKIM, so for their mail this is the only proof there is.
  */
 export function isSenderAuthenticated(authenticationResults: string | undefined, address: string): boolean {
   const domain = address.slice(address.lastIndexOf('@') + 1).toLowerCase();
@@ -86,9 +89,13 @@ export function isSenderAuthenticated(authenticationResults: string | undefined,
     return dmarc.length === 1 && entries[entries.length - 1] === dmarc[0] && dmarc[0].result === 'pass' && dmarc[0].props.size === 1 && dmarc[0].props.get('header.from') === domain;
   }
   const dkim = entries.filter((e) => e.method === 'dkim');
-  if (dkim.length !== 1 || dkim[0].result !== 'pass') return false;
-  const d = signer(dkim[0]);
-  return DOMAIN.test(d) && (d === domain || domain.endsWith(`.${d}`));
+  if (dkim.some((e) => e.result !== 'pass')) return false;
+  const d = dkim.length === 1 ? signer(dkim[0]) : '';
+  if (DOMAIN.test(d) && (d === domain || domain.endsWith(`.${d}`))) return true;
+  const spf = entries.filter((e) => e.method === 'spf');
+  if (spf.length !== 1 || entries[entries.length - 1] !== spf[0] || spf[0].result !== 'pass' || spf[0].props.size !== 1) return false;
+  const envelope = /^[a-z0-9.!#$%&'*+/=?^_{|}~-]{1,128}@([a-z0-9.-]{1,253})$/.exec(spf[0].props.get('smtp.mailfrom') ?? '');
+  return envelope?.[1] === domain;
 }
 
 /** Written by a person to this mailbox: not in Spam or Trash, not sent by the mailbox itself, not an automatic reply, a bounce, a receipt or list mail. */
@@ -228,7 +235,16 @@ const REQUEST_CLAUSE = new RegExp(`^${PLEASE}(?:${YOU_TO}(?:${REQUEST})|${WANT})
 /** "Can you take me off your list?": the one form that may carry a question mark, and it must name the person ("can you unsubscribe?" asks about a feature). */
 const ASK_CLAUSE = new RegExp(`^${PLEASE}(?:can|could|would|will) you ${PLEASE}(?=[a-z' ]* (?:me|us|my|our)\\b)(?:${REQUEST})${END}$`);
 /** Clauses that may stand next to a request without changing it. */
-const NEUTRAL_CLAUSE = new RegExp(`^(?:please|pls|thanks|thank you|thx|ty|many thanks|thanks in advance|thank you in advance|thank you very much|thanks so much|no|nope|no thanks|no thank you|sorry|hi|hello|hey|hi there|hello there|good morning|good afternoon|good evening|regards|best|best regards|kind regards|cheers|sincerely|(?:(?:i'm|im|i am|we're|we are) )?not interested(?: (?:at this time|right now|at all|in this|in your (?:services|service|product|products|offer|emails)))?|(?:this is )?spam|(?:i|we) (?:never|did not|didn't|do not|don't) (?:sign|signed|subscribe|subscribed)(?: up)?(?: (?:for|to) (?:this|it|these|your emails|these emails|your list|this list|your newsletter))?|have a (?:good|great|nice) (?:day|one|week|weekend))$`);
+const NEUTRAL_CLAUSE = new RegExp(`^(?:please|pls|thanks|thank you|thx|ty|many thanks|thanks in advance|thank you in advance|thank you very much|thanks so much|no|nope|no thanks|no thank you|sorry|(?:i am|i'm|we are|we're) (?:all set|good)|hi|hello|hey|hi there|hello there|good morning|good afternoon|good evening|regards|best|best regards|kind regards|cheers|sincerely|(?:(?:i'm|im|i am|we're|we are) )?not interested(?: (?:at this time|right now|at all|in this|in your (?:services|service|product|products|offer|emails)))?|(?:this is )?spam|(?:i|we) (?:never|did not|didn't|do not|don't) (?:sign|signed|subscribe|subscribed)(?: up)?(?: (?:for|to) (?:this|it|these|your emails|these emails|your list|this list|your newsletter))?|have a (?:good|great|nice) (?:day|one|week|weekend))$`);
+
+/** One clause: a request, words that change nothing, or neither (null). "Remove me from your list and do not contact me again" is read part by part: every part must be one of the two. */
+function readClause(clause: string): 'request' | 'neutral' | null {
+  const one = (c: string) => (ASK_CLAUSE.test(c) || REQUEST_CLAUSE.test(c) ? 'request' as const : NEUTRAL_CLAUSE.test(c) ? 'neutral' as const : null);
+  const whole = one(clause);
+  if (whole || !clause.includes(' and ')) return whole;
+  const parts = clause.split(' and ').map(one);
+  return parts.includes(null) ? null : parts.includes('request') ? 'request' : 'neutral';
+}
 
 export type OptOutReading =
   /** The whole message is a request to stop. */
@@ -266,8 +282,9 @@ export function readOptOut(bodyText: string, from = ''): OptOutReading {
     if (!/^[\p{L}\d' ]+$/u.test(clause)) return hinted; // a link, a symbol, anything this list was not written for
     if (ASK_CLAUSE.test(clause)) { request = true; continue; }
     if (question) return hinted;
-    if (REQUEST_CLAUSE.test(clause)) { request = true; continue; }
-    if (NEUTRAL_CLAUSE.test(clause)) continue;
+    const kind = readClause(clause);
+    if (kind === 'request') request = true;
+    if (kind) continue;
     if (clause.split(' ').length <= 4 && clause.split(' ').every((w) => names.has(w))) continue;
     return hinted;
   }

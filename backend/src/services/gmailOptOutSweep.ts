@@ -53,7 +53,7 @@ export async function sweepGmailOptOuts(
     try {
       const refs = citedMessageIds(head);
       const sender = senderOf(head);
-      if (refs.length === 0 || !sender || !isSenderAuthenticated(head.authenticationResults, sender)) { opts.seen.add(keyOf(head.id)); continue; }
+      if (refs.length === 0 || !sender || !isPersonalMail(head) || !isSenderAuthenticated(head.authenticationResults, sender)) { opts.seen.add(keyOf(head.id)); continue; }
 
       let foundSent = false;
       let isRecipient = false;
