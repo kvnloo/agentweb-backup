@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeHubSpotPropertyName } from '../utils/hubspotPropertyName';
 import { getHubSpotConfig } from '../config/integrations';
 import { getAccountsByUserId, getAccountById, getAccountsWithOwnerIncludingOrgShared, updateAccountTokens, updateAccountConfig } from './connectedAccountsDb';
 
@@ -1311,7 +1312,26 @@ export class HubSpotService {
   // ─── Properties ──────────────────────────────────────────────────────────────
 
   async ensureContactProperty(key: string, label: string): Promise<string> {
+    // The name this method has always looked for or created (it collapses runs of underscores).
     const propertyName = key.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    if (!propertyName) throw new Error(`HubSpot property key "${String(key ?? '').slice(0, 60)}" has no usable name (letters, digits or underscores)`);
+    // A key that already is an internal name with consecutive or trailing underscores (a customer's `lead_source___campaign`) names that exact property, which the write uses.
+    // When it EXISTS it is the answer, and nothing is created next to it (the collapsed name used to be created as a junk property). When it does not exist, nothing changes:
+    // the code below runs exactly as before, so no existing config starts creating or writing anything new.
+    const exact = normalizeHubSpotPropertyName(key);
+    if (exact && exact !== propertyName) {
+      if (this._ensuredContactProps.has(exact)) return exact;
+      try {
+        await axiosInstance.get(
+          `${HUBSPOT_API_BASE}/crm/v3/properties/contacts/${exact}`,
+          { headers: await this.authHeaders() }
+        );
+        this._ensuredContactProps.add(exact);
+        return exact;
+      } catch (err: any) {
+        if (err?.response?.status !== 404) throw err;
+      }
+    }
     if (this._ensuredContactProps.has(propertyName)) return propertyName;
     try {
       await axiosInstance.get(
