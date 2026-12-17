@@ -33,6 +33,7 @@ import {
   requiredChannels, leadIsReachable, skipKeyForChannels, enrollmentIdentity,
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
+import { INVITE_NOTE_MAX_CHARS, inviteStepProblem } from '../utils/linkedInStep';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -231,6 +232,13 @@ async function stepsReferenceForeignLinkedInAccount(
   return false;
 }
 
+/** ENG-3261: the longest note the step's account can send. LinkedIn's own maximum when no account is connected yet; the worker judges it again when it sends. */
+async function inviteNoteLimit(userId: string, step: Record<string, any>): Promise<number> {
+  const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
+  const accountId = step.linkedInAccountId || await linkedInOutreachService.resolveAccountId(userId, { ownOnly: true }).catch(() => null);
+  return accountId ? linkedInOutreachService.getInviteCharLimitForAccount(userId, accountId) : INVITE_NOTE_MAX_CHARS;
+}
+
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
@@ -243,6 +251,8 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
     if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
     // ENG-3401: a sequence created straight into 'active' starts sending; it may not hold a token the worker would send as literal text.
@@ -315,6 +325,8 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps, alreadyPinned)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
     const own = current && current.userId === authReq.user!.userId ? current : null;
     // A client may send the status back with every save: 'active' on a sequence that is active already activates nothing.
