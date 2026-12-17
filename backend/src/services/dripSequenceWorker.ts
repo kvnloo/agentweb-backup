@@ -97,6 +97,17 @@ export class UnsupportedStepVariablesError extends Error {
   }
 }
 
+/**
+ * ENG-3401: an email step names a sender that is not in the owner's sender settings (deleted after the step was saved, or the settings could not be
+ * parsed). It used to go out quietly from the account's legacy default address, a mailbox nobody chose. Held until the owner fixes it.
+ */
+export class UnknownStepSenderError extends Error {
+  constructor(public readonly stepNumber: number) {
+    super(`step ${stepNumber} names a sender that is not in the sender settings`);
+    this.name = 'UnknownStepSenderError';
+  }
+}
+
 /** Throws UnsupportedStepVariablesError before anything is rendered or sent for a step the renderer cannot fill. */
 function assertStepRenderable(step: any): void {
   const tokens = unsupportedVariablesInStep(step);
@@ -179,6 +190,14 @@ async function runDuePass(): Promise<DripPassStats> {
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
       }
+      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError) {
+        // ENG-3401: a step the owner has to fix. Nothing was sent. Retrying every tick cannot succeed, so back off; kept SHORT for the same reason as
+        // the pinned account below (an edit does not reset nextSendAt). One line, not an error with a stack: a large sequence holds many leads at once.
+        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
+        continue;
+      }
       stats.errors++;
       console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, err);
       // Not-connected: snooze 6 hours so we stop hammering every 5 minutes.
@@ -188,12 +207,6 @@ async function runDuePass(): Promise<DripPassStats> {
         const retryAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (not yet connected)`);
-      } else if (err instanceof UnsupportedStepVariablesError) {
-        // ENG-3401: a config problem the owner has to fix (edit the step). Nothing was sent. Retrying every tick cannot
-        // succeed, so back off; kept SHORT for the same reason as the pinned account below (an edit does not reset nextSendAt).
-        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
-        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
       } else if (err instanceof PinnedLinkedInAccountNotConnectedError) {
         // A config problem the owner has to fix (re-pick or reconnect the account). Retrying every 5-minute
         // tick cannot succeed and only burns claims and log noise, so back off. Deliberately SHORT (30 min,
@@ -446,6 +459,9 @@ async function sendEmailStep(
     return null;
   }
 
+  // ENG-3401: before anything is rendered or sent, and before a paid validation is asked for: a step that cannot go out as written is held.
+  assertStepRenderable({ ...step, channel: 'email' });
+
   // ENG-3401: an address email validation has found undeliverable is never emailed; one with no validation result (or a risky one) is held when
   // this enrollment is under the outreach gate.
   // The address, not the row: another copy of it in another list may carry a newer result. A lookup that fails holds a gated enrollment (a retry follows) and
@@ -473,8 +489,6 @@ async function sendEmailStep(
     }
     throw new OutreachHeldError(trust);
   }
-
-  assertStepRenderable({ ...step, channel: 'email' }); // ENG-3401: before anything is rendered or sent
 
   // Load configured senders for this user
   const senderConfig = await loadSenderConfig(enrollment.userId);
@@ -528,13 +542,21 @@ async function sendEmailStep(
   };
 }
 
-/** The sender an email step goes out through. */
+/**
+ * The sender an email step goes out through: the one it names, or (none named; an empty id means none, as the save says) the default sender.
+ * ENG-3401: a named sender that no longer exists is never replaced by another address; it throws and the step is held.
+ */
 function resolveStepSender(
-  step: Pick<SequenceStep, 'senderId'>,
+  step: Pick<SequenceStep, 'senderId' | 'stepNumber'>,
   config: { senders: CrmSender[]; defaultSenderId: string | null },
   user: Parameters<typeof legacyDefaultSender>[0],
 ): CrmSender | null {
-  return config.senders.find((s) => s.id === (step.senderId ?? config.defaultSenderId)) ?? legacyDefaultSender(user);
+  if (step.senderId) {
+    const named = config.senders.find((s) => s.id === step.senderId);
+    if (!named) throw new UnknownStepSenderError(step.stepNumber);
+    return named;
+  }
+  return config.senders.find((s) => s.id === config.defaultSenderId) ?? legacyDefaultSender(user);
 }
 
 async function sendLinkedInStep(

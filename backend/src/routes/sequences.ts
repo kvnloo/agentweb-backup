@@ -23,7 +23,7 @@ import { resolveSenderForSend, loadSenderConfig } from '../services/crmSenderSer
 import { CrmSender } from '../services/crmSenderTypes';
 import { sendAsSender } from '../services/sendAsSender';
 import { fetchPublicHtml, SsrfBlockedError } from '../utils/ssrfGuard';
-import { extractVariables, leadHasVariable, isSupportedVariable, unsupportedVariablesInSteps, unsupportedVariablesError, injectUnsubscribeUrl, inlineEmailStyles, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
+import { extractVariables, leadHasVariable, isSupportedVariable, leadFieldOf, unsupportedVariablesInSteps, unsupportedVariablesError, injectUnsubscribeUrl, inlineEmailStyles, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
 import { LLMService } from '../utils/llmService';
 import { LEAD_LIFECYCLES, defaultStatusConfigFor } from '../utils/leadSchema';
 import { computeLifecycle, LifecycleStage } from '../services/lifecycleService';
@@ -179,14 +179,16 @@ const LINKEDIN_STEP_ACCOUNT_ERROR = 'A LinkedIn step references an account that 
  * from the sender whose id matches and, when none does, quietly falls back to the account's legacy default address:
  * a typo or a deleted sender sent cold email from a mailbox nobody chose. Refused at save instead. Strict: a senderId
  * that is not a string is unknown; an empty or absent one means "the default sender" and is allowed. A senderId left
- * on a LinkedIn step is never used to send, so it is not judged (as for the LinkedIn pin above).
+ * on a LinkedIn step is never used to send, so it is not judged (as for the LinkedIn pin below).
+ * `alreadyStored` (an update that does not activate) holds the ids already on the caller's own sequence: a sender may have
+ * been deleted since, and an unrelated edit must still save. They cannot be abused to send: the worker holds such a step.
  */
-async function unknownStepSenderIds(userId: string, steps: unknown): Promise<string[]> {
+async function unknownStepSenderIds(userId: string, steps: unknown, alreadyStored: ReadonlySet<unknown> = new Set()): Promise<string[]> {
   if (!Array.isArray(steps)) return [];
   const pinned = steps
     .filter((s: any) => s && typeof s === 'object' && !isLinkedInChannelStep(s))
     .map((s: any) => s.senderId)
-    .filter((id: unknown) => id !== undefined && id !== null && id !== '');
+    .filter((id: unknown) => id !== undefined && id !== null && id !== '' && !alreadyStored.has(id));
   if (pinned.length === 0) return [];
   const known = new Set((await loadSenderConfig(userId)).senders.map((s) => s.id).filter((id) => typeof id === 'string' && id));
   return Array.from(new Set(pinned.filter((id: unknown) => typeof id !== 'string' || !known.has(id)).map((id: unknown) => String(id))));
@@ -311,19 +313,21 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps, alreadyPinned)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
-    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
+    const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
+    const own = current && current.userId === authReq.user!.userId ? current : null;
+    // Activating judges every sender the sequence will hold; any other save only the ones this write adds.
+    const storedSenders = new Set<unknown>(status === 'active' ? [] : (own?.steps ?? []).filter((st: any) => st && !isLinkedInChannelStep(st)).map((st: any) => st.senderId).filter((id: unknown) => typeof id === 'string'));
+    const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, Array.isArray(steps) ? steps : status === 'active' ? own?.steps : undefined, storedSenders);
     if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
     // ENG-3401: the sequence this write leaves behind may not be active with a token the worker would send as literal
     // text: judged on the steps it will hold (the new ones, or the stored ones) and the status it will have. Only when
     // this write sets the status or the steps, so renaming or pausing an older active sequence is not refused. The
     // stored steps are read only for the caller's own sequence (anyone else gets updateSequence's 403, and learns nothing).
     if (status !== undefined || Array.isArray(steps)) {
-      const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
-      const own = current && current.userId === authReq.user!.userId ? current : null;
       const willBeActive = status !== undefined ? status === 'active' : own?.status === 'active';
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
-        if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
+        if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, status === 'active' ? 'activate this sequence' : 'save these steps on an active sequence'));
       }
     }
     const input: UpdateSequenceInput = {
@@ -673,7 +677,8 @@ router.post(
       const templateText = sequence.steps
         .map((s: any) => `${s.subject ?? ''} ${s.bodyHtml ?? ''} ${s.messageText ?? ''}`)
         .join(' ');
-      const vars = extractVariables(templateText)
+      // "first name" counts as firstName: a lead without one would get "Hi ," whichever way it is written.
+      const vars = Array.from(new Set(extractVariables(templateText).map(leadFieldOf)))
         .filter((v) => v !== 'senderName' && v !== 'senderEmail');
       const unsupported: string[] = [];
       const supported = vars.filter((v) => isSupportedVariable(v));

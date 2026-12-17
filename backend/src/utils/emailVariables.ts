@@ -282,6 +282,9 @@ const VARIABLE_ALIASES: Record<string, string> = {
   'Last name': 'lastName',
 };
 
+/** The lead field a merge variable reads: "first name" reads firstName. Any other name is its own field. */
+export const leadFieldOf = (varName: string): string => (Object.prototype.hasOwnProperty.call(VARIABLE_ALIASES, varName) ? VARIABLE_ALIASES[varName] : varName);
+
 /**
  * Injects <meta name="color-scheme" content="light"> into the <head> if not already present.
  * Opts the email out of dark-mode inversion in Apple Mail / iOS Mail.
@@ -405,8 +408,8 @@ export function substituteVariables(template: string, lead: Record<string, any>)
     result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
   }
 
-  // Replace custom fields: {{customFields.xxx}}
-  result = result.replace(/\{\{customFields\.([^}]+)\}\}/g, (_match, fieldName) => {
+  // Replace custom fields: {{customFields.xxx}}. A name never runs into the next token, so a long run of unclosed ones costs linear time.
+  result = result.replace(/\{\{customFields\.((?:(?!\{\{customFields\.)[^}])+)\}\}/g, (_match, fieldName) => {
     const customFields = lead.customFields;
     if (customFields && typeof customFields === 'object' && fieldName in customFields) {
       return String(customFields[fieldName]);
