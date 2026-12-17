@@ -763,7 +763,9 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 
-  it('mark: a do-not-contact write that keeps failing is tried three times; the person is then kept out as "not interested" and the enrollment ends', async () => {
+  it('mark, replies stop outreach: a do-not-contact write that keeps failing is tried three times; the person is then kept out as "not interested" and the enrollment ends', async () => {
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+      (name === 'reply_opt_out_mode' || name === 'reply_stops_outreach_mode' ? { settingValue: 'mark' } : settingsService.getSetting(name)));
     (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
     replyWith('Unsubscribe');
     await sendStep1ThenRunStep2();
@@ -771,6 +773,17 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     // ENG-3401 review: before, this ended as 'unsubscribed' with nothing recorded anywhere, so every other sequence and agent could still write to them
     expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toMatchObject({ kind: 'not_interested', replyId: 'gm-2' });
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it.each(['detect', 'off'])('mark, replies stop outreach %s: a do-not-contact write that keeps failing ends the enrollment as before, and nothing else is written', async (stopMode) => {
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+      (name === 'reply_opt_out_mode' ? { settingValue: 'mark' } : name === 'reply_stops_outreach_mode' ? { settingValue: stopMode } : settingsService.getSetting(name)));
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
+    replyWith('Unsubscribe');
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
+    expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toBeNull();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
   });
 });
 
@@ -889,22 +902,20 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(write()).not.toHaveBeenCalled();
   });
 
-  it('mark: a reply to other outreach ends this sequence before its first email, with no lead row marked at all; a form they sent afterwards goes on', async () => {
-    await markStop(SCOPE, LEAD, { at: '2026-11-30T00:00:00.000Z', kind: 'not_interested', replyId: 'x' });
+  it('mark: a reply to other outreach ends this sequence before its first email, with no lead row marked at all; a form post afterwards does not bring them back', async () => {
+    await markStop(SCOPE, LEAD, { at: '2026-11-30T00:00:00.000Z', kind: 'replied', replyId: 'x' });
     await processDueEnrollments();
     expect(mockSend).not.toHaveBeenCalled();
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
-    enrollment = { ...enrollment, status: 'active', inbound: true };
+    enrollment = { ...enrollment, status: 'active', autoEnrolled: true, enrolledAt: '2026-12-01T00:00:00.000Z' }; // anybody can post a form with their address
+    db.exitEnrollment.mockClear();
     await processDueEnrollments();
-    expect(mockSend).toHaveBeenCalledTimes(1);
-    lead.contactStatus = 'do-not-contact'; // unless they are do-not-contact
-    await processDueEnrollments();
-    expect(mockSend).toHaveBeenCalledTimes(1);
-    expect(db.exitEnrollment).toHaveBeenLastCalledWith('e1', 'unsubscribed');
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
   });
 
   it('mark: when the stop cannot be read the step waits half an hour; with the setting unreadable only somebody stopped is stopped', async () => {
-    store.fail.get = { code: 'InternalServerError', times: 1 };
+    store.fail.batchGet = { code: 'InternalServerError', times: 1 };
     await processDueEnrollments();
     expect(mockSend).not.toHaveBeenCalled();
     expect(db.exitEnrollment).not.toHaveBeenCalled();
@@ -924,14 +935,19 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
   it('what a sequence sends is recorded as outreach by the id Gmail gave it, and nothing is added to the message', async () => {
     await processDueEnrollments();
     expect(Buffer.from(mockSend.mock.calls[0][0].requestBody.raw, 'base64url').toString()).not.toMatch(/X-Send-Ref/i);
-    expect([...store.items.values()]).toEqual([expect.objectContaining({ pk: `outreach-sent#${encodeURIComponent(MAILBOX)}#gm-1`, purpose: 'outreach', userId: 'user-1' })]);
+    await new Promise((r) => setImmediate(r)); // the record is detached from the send
+    expect([...store.items.values()]).toEqual([expect.objectContaining({ pk: `outreach-sent#${encodeURIComponent(MAILBOX)}#gm-1`, userId: 'user-1' })]);
   });
 
-  it('a send whose record cannot be written still counts as sent (it went out), and the failure is logged', async () => {
+  it('a send whose record cannot be written still counts as sent (it went out), and the failure is logged and counted', async () => {
+    const { outreachRecordFailures, resetOutreachRecordFailures } = jest.requireActual('../services/outreachStopStore');
+    resetOutreachRecordFailures();
     store.fail.put = { code: 'InternalServerError', times: 1 };
     await processDueEnrollments();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(db.advanceEnrollment).toHaveBeenCalled();
-    expect((console.error as jest.Mock).mock.calls.map((c) => String(c[0])).join(' ')).toContain('could not record an outreach send');
+    expect((console.warn as jest.Mock).mock.calls.map((c) => String(c[0])).join(' ')).toContain('could not record an outreach send');
+    expect(outreachRecordFailures()).toBe(1);
   });
 });

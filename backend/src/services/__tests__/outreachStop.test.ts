@@ -6,15 +6,14 @@ let rows: any[];
 const mockMode = jest.fn();
 jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
 jest.mock('../db', () => ({
-  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn() },
+  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), findLeadsByLinkedin: jest.fn() },
   userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
 }));
 jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 import { crmDb, orgDb, userDb } from '../db';
 import { canAccessCrmList } from '../crmAccessControl';
 import {
-  answeredMessage, enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients,
-  type Answering,
+  enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients,
 } from '../outreachStop';
 import { getStop, markStop, setOutreachStoreClient } from '../outreachStopStore';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
@@ -26,6 +25,8 @@ const row = (leadId: string, over: Record<string, unknown> = {}) => ({ listId: '
 const find = (leadId: string) => rows.find((r) => r.leadId === leadId);
 const reply = (h: number, kind: 'replied' | 'not_interested' = 'replied', replyId = `r${h}`) => markOutreachStop('owner', PAT, { receivedAt: T(h), kind, replyId });
 let store: FakeStoreClient;
+/** The addresses stoppedRecipients refuses. */
+const stoppedOf = async (userIds: string[], recipients: unknown[]) => (await stoppedRecipients(userIds, recipients)).map((s) => s.address);
 
 beforeEach(() => {
   jest.resetAllMocks();
@@ -61,7 +62,7 @@ describe('recording a reply', () => {
     db.findAllLeadsByEmail.mockRejectedValueOnce(new Error('down'));
     expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
     expect(await reply(2)).toEqual({ stopped: 1, failed: 0 });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
   });
 
   it('the stop itself cannot be written: failed, so the caller tries again', async () => {
@@ -84,7 +85,7 @@ describe('who is kept out', () => {
     store.calls = {};
     rows = [];
     expect(await isEnrollmentStopped(enrollment({ enrolledAt: T(9) }), row('new', { listId: 'l9' }))).toBe(true);
-    expect(store.calls).toEqual({ get: 1 });
+    expect(store.calls).toEqual({ batchGet: 1 }); // the organisation's row and the user's own, in one read
     expect(db.findAllLeadsByEmail).toHaveBeenCalledTimes(1); // the display copy only, at the reply
     expect(await isEnrollmentStopped(enrollment(), row('teammate', { userId: 'mate' }))).toBe(true);
   });
@@ -101,15 +102,18 @@ describe('who is kept out', () => {
     expect(await isEnrollmentStopped(enrollment(), { ...find('a'), email: undefined })).toBe(false);
   });
 
-  it('a form they fill in afterwards goes on; one from before the reply does not, and they stay out of everything else', async () => {
+  it('however the enrollment came, a form post after the reply included (anybody can post anybody\'s address), only a person brings them back', async () => {
     await reply(5);
-    expect(await isEnrollmentStopped(enrollment({ inbound: true, enrolledAt: T(6) }), find('a'))).toBe(false);
-    expect(await isEnrollmentStopped(enrollment({ autoEnrolled: true, enrolledAt: T(6) }), find('a'))).toBe(false);
-    expect(await isEnrollmentStopped(enrollment({ inbound: true, enrolledAt: T(5) }), find('a'))).toBe(true);
-    expect(await isEnrollmentStopped(enrollment({ inbound: true, enrolledAt: 'x' }), find('a'))).toBe(true);
-    expect(await isEnrollmentStopped(enrollment({ enrolledAt: T(6) }), find('a'))).toBe(true);
-    await reply(7); // they answer the form's sequence
-    expect(await isEnrollmentStopped(enrollment({ inbound: true, enrolledAt: T(6) }), find('a'))).toBe(true);
+    expect(await isEnrollmentStopped({ ...enrollment({ enrolledAt: T(6) }), autoEnrolled: true, inbound: true } as any, find('a'))).toBe(true);
+    await reply(6, 'not_interested');
+    expect(await isEnrollmentStopped({ ...enrollment({ enrolledAt: T(9) }), autoEnrolled: true } as any, find('a'))).toBe(true);
+  });
+
+  it('a member is kept out by a stop written in their own scope before they joined the organisation', async () => {
+    await markStop('user:mate', PAT, { at: T(1), kind: 'replied', replyId: 'solo-days' });
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate' }), find('c'))).toBe(true);
+    expect(await stoppedOf(['mate'], [PAT])).toEqual([PAT]);
+    expect(await isEnrollmentStopped(enrollment({ userId: 'owner' }), find('a'))).toBe(false); // the teammate's own scope is not the organisation's
   });
 
   it.each(['off', 'detect'])('setting %s: nobody is kept out, even with stops from before, and nothing is read', async (mode) => {
@@ -117,7 +121,7 @@ describe('who is kept out', () => {
     store.calls = {};
     mockMode.mockResolvedValue(mode);
     expect(await isEnrollmentStopped(enrollment(), find('a'))).toBe(false);
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([]);
     expect(await enrollmentStops('owner', [{ leadEmail: PAT }])).toBeNull();
     expect(await outreachStopNotice(['owner'], find('a'))).toBeNull();
     expect(store.calls).toEqual({});
@@ -125,22 +129,22 @@ describe('who is kept out', () => {
 
   it('setting unreadable: somebody stopped is still kept out, nobody else; a failed read throws so that the send waits', async () => {
     mockMode.mockResolvedValue('unknown');
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([]);
     await reply(1);
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
     store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
-    await expect(stoppedRecipients(['owner'], [PAT])).rejects.toThrow();
-    store.fail.get = { code: 'ThrottlingException', times: 1 };
+    await expect(stoppedOf(['owner'], [PAT])).rejects.toThrow();
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
     await expect(isEnrollmentStopped(enrollment(), find('a'))).rejects.toThrow();
   });
 
-  it('enrolling many: one batch read for all of them, tells which, enrols when the read fails (the worker checks again), leaves a LinkedIn identity alone', async () => {
+  it('enrolling many: batch reads for all of them (two scopes each), tells which, enrols when the read fails (the worker checks again), leaves a LinkedIn identity alone', async () => {
     await reply(1, 'not_interested');
     await markOutreachStop('owner', 'lee@acme.com', { receivedAt: T(1), kind: 'replied', replyId: 'l' });
     store.calls = {};
     const inputs = [PAT, 'lee@acme.com', 'new@acme.com', 'https://www.linkedin.com/in/pat/', ...Array.from({ length: 50 }, (_, i) => `n${i}@x.com`)].map((leadEmail) => ({ leadEmail }));
     const check = (await enrollmentStops('owner', inputs))!;
-    expect(store.calls).toEqual({ batchGet: 1 });
+    expect(store.calls).toEqual({ batchGet: 2 }); // 106 keys
     expect(inputs.slice(0, 4).map(check)).toEqual(['not_interested', 'replied', null, null]);
     store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
     expect(await enrollmentStops('owner', inputs)).toBeNull();
@@ -152,66 +156,13 @@ describe('who is kept out', () => {
   });
 });
 
-describe('an agent answering a stopped person', () => {
-  const answering = (over: Partial<Answering> = {}, message: any = { id: 'r1', author: PAT, at: Date.parse(T(1)) }): Answering => ({
-    accountId: 'me@ours.com', messageId: message?.id ?? 'm', unattended: false, read: jest.fn().mockResolvedValue(message), ...over,
-  });
-
-  it('the reply that stopped them, or a later message of theirs, may be answered: nobody is refused and the caller is told to claim it', async () => {
+describe('an agent\'s direct send', () => {
+  it('names each stopped recipient with why, read in its stop form; nobody else', async () => {
     await reply(1);
-    const a = answering();
-    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([]);
-    expect(a.answered).toEqual({ accountId: 'me@ours.com', messageId: 'r1' });
-    const later = answering({}, { id: 'm9', author: PAT, at: Date.parse(T(9)) });
-    expect(await stoppedRecipients(['owner'], [PAT], later)).toEqual([]);
-  });
-
-  it('nobody stopped: the message is not read and nothing is claimed', async () => {
-    const a = answering();
-    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([]);
-    expect(a.read).not.toHaveBeenCalled();
-    expect(a.answered).toBeUndefined();
-  });
-
-  it.each([
-    ['in an unattended run', { unattended: true }, undefined],
-    ['an older message of theirs, from before the stop', {}, { id: 'old', author: PAT, at: Date.parse(T(0)) }],
-    ['a message somebody else wrote', {}, { id: 'r1x', author: 'eve@evil.example', at: Date.parse(T(9)) }],
-    ['a message whose author could not be verified', {}, { id: 'r1x', author: null, at: Date.parse(T(9)) }],
-    ['a message that could not be read', {}, null],
-  ])('refused %s', async (_n, over, message) => {
-    await reply(1);
-    const a = answering(over, message === undefined ? { id: 'r1', author: PAT, at: Date.parse(T(1)) } : message);
-    expect(await stoppedRecipients(['owner'], [PAT], a)).toEqual([PAT]);
-    expect(a.answered).toBeUndefined();
-  });
-
-  it('refused when they said they are not interested, even answering that very reply', async () => {
-    await reply(1, 'not_interested');
-    expect(await stoppedRecipients(['owner'], [PAT], answering())).toEqual([PAT]);
-  });
-
-  it('refused when somebody else stopped is also a recipient', async () => {
-    await reply(1);
-    await markOutreachStop('owner', 'bob@acme.com', { receivedAt: T(1), kind: 'replied', replyId: 'b' });
-    expect(await stoppedRecipients(['owner'], [PAT, 'Bob <bob@acme.com>', ['new@x.com']], answering())).toEqual(['bob@acme.com']);
-  });
-
-  describe('answeredMessage', () => {
-    const AUTH = 'mx.google.com; dkim=pass header.i=@acme.com header.s=s header.b=b; spf=pass smtp.mailfrom=pat@acme.com; dmarc=pass (p=NONE) header.from=acme.com';
-    const gmail = (over = {}) => ({ getInboundMessage: jest.fn().mockResolvedValue({ id: 'm1', fromHeaders: [`Pat <${PAT}>`], authenticationResults: AUTH, receivedAt: T(3), ...over }), getEmails: jest.fn() }) as any;
-    it.each([
-      ['their own message', {}, PAT], ['a forged From', { authenticationResults: AUTH.replace('dmarc=pass', 'dmarc=fail') }, null], ['our own sent message (no result from Google)', { authenticationResults: undefined }, null],
-      ['two From headers', { fromHeaders: [PAT, 'eve@evil.example'] }, null],
-    ])('Gmail: %s', async (_n, over, author) => expect(await answeredMessage(gmail(over), 'owner', 'me', 'm1')).toEqual({ id: 'm1', author, at: Date.parse(T(3)) }));
-    it('Gmail: another message than asked for is nothing', async () => expect(await answeredMessage(gmail({ id: 'm2' }), 'owner', 'me', 'm1')).toBeNull());
-    it('Outlook: its one plain From and its time; an error, a missing id or no message is nothing', async () => {
-      const outlook = (result: any) => ({ getEmails: jest.fn().mockResolvedValue(result) }) as any;
-      expect(await answeredMessage(outlook([{ id: 'm1', from: `Pat <${PAT}>`, date: T(4) }]), 'o', 'me', 'm1')).toEqual({ id: 'm1', author: PAT, at: Date.parse(T(4)) });
-      expect(await answeredMessage(outlook([{ id: 'm1', error: 'gone' }]), 'o', 'me', 'm1')).toBeNull();
-      expect(await answeredMessage({ getEmails: jest.fn().mockRejectedValue(new Error('x')) } as any, 'o', 'me', 'm1')).toBeNull();
-      expect(await answeredMessage(outlook([]), 'o', 'me', undefined)).toBeNull();
-    });
+    await markOutreachStop('owner', 'bob@acme.com', { receivedAt: T(1), kind: 'not_interested', replyId: 'b' });
+    expect(await stoppedRecipients(['owner'], ['PAT@acme.com', 'Bob <bob@acme.com>', ['new@x.com']])).toEqual([
+      { address: PAT, kind: 'replied' }, { address: 'bob@acme.com', kind: 'not_interested' },
+    ]);
   });
 });
 
@@ -219,10 +170,10 @@ describe('bringing back', () => {
   it('for the whole organisation: the stop is lifted, who is recorded, the display copies cleared; the old reply read again (a restart) does not stop them', async () => {
     await reply(1, 'not_interested');
     expect(await resumeOutreach(['mate'], find('c'), 'person-1')).toEqual({ resumed: 1, failed: 0 });
-    expect(await getStop('org:org', PAT)).toMatchObject({ resumedBy: 'person-1', resumedAt: T(100) });
+    expect(await getStop('org:org', PAT)).toMatchObject({ resumedBy: 'person-1', resumedAt: T(100), seenAt: T(1) });
     for (const id of ['a', 'b', 'c']) expect(find(id).outreachStop).toBeUndefined();
     expect(await reply(1, 'not_interested')).toEqual({ stopped: 0, failed: 0, lifted: true });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([]);
   });
 
   it('they reply after being brought back: stopped again', async () => {
@@ -230,7 +181,7 @@ describe('bringing back', () => {
     await resumeOutreach(['owner'], find('a'), 'p');
     jest.setSystemTime(Date.parse(T(120)));
     await reply(110);
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
     expect(find('a').outreachStop).toEqual({ at: T(110), kind: 'replied' });
   });
 
@@ -239,7 +190,21 @@ describe('bringing back', () => {
     const update = store.update;
     store.update = (p: any) => ({ promise: async () => { await markStop('org:org', PAT, { at: T(99), kind: 'replied', replyId: 'late' }); return update(p).promise(); } });
     expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 0, failed: 1 });
-    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([PAT]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
+  });
+
+  it('a member\'s own older stop is lifted with the organisation\'s: both are read for them, so both must go', async () => {
+    await reply(3);
+    await markStop('user:mate', PAT, { at: T(1), kind: 'replied', replyId: 'solo-days' });
+    expect(await resumeOutreach(['mate'], find('c'), 'p')).toEqual({ resumed: 2, failed: 0 });
+    expect(await stoppedOf(['mate'], [PAT])).toEqual([]);
+  });
+
+  it('the stop cannot be read: failed, nothing lifted, the display copy kept', async () => {
+    await reply(1);
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 0, failed: 1 });
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
   });
 
   it('nothing to lift: nothing changes', async () => {
@@ -248,9 +213,11 @@ describe('bringing back', () => {
 });
 
 describe('LinkedIn sends to a lead', () => {
+  const URL = 'https://www.linkedin.com/in/pat';
   beforeEach(() => {
-    db.getLeadListById.mockResolvedValue({ listId: 'l1', userId: 'owner' });
-    (canAccessCrmList as jest.Mock).mockResolvedValue(true);
+    db.getLeadListById.mockImplementation(async (listId: string) => (listId === 'theirs' ? { listId, userId: 'another-customer' } : { listId, userId: 'owner' }));
+    (canAccessCrmList as jest.Mock).mockImplementation(async (_u: string, list: any) => list.userId !== 'another-customer');
+    db.findLeadsByLinkedin.mockImplementation(async (value: string) => structuredClone(rows.filter((r) => r.linkedin && r.linkedin === value)));
   });
   it('refused for somebody who replied, or who is do-not-contact; goes for anybody else', async () => {
     expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
@@ -260,15 +227,38 @@ describe('LinkedIn sends to a lead', () => {
     find('b').listId = 'l1';
     expect(await linkedInLeadRefusal('owner', 'l1', 'b')).toMatchObject({ blocked: true, reason: 'do_not_contact' });
   });
-  it('no lead named, or a list the caller cannot see: nothing to check here', async () => {
+  it('no lead named: the lead is found by profile URL, as stored or in its canonical form; only our own leads count', async () => {
+    find('a').linkedin = URL; // stored without the trailing slash
     await reply(1);
-    expect(await linkedInLeadRefusal('owner', undefined, 'a')).toBeNull();
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, 'HTTP://linkedin.com/in/pat/?trk=x')).toMatchObject({ reason: 'replied' });
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, 'https://www.linkedin.com/in/someone-else')).toBeNull();
+    rows = [row('x', { listId: 'theirs', userId: 'another-customer', linkedin: URL, contactStatus: 'do-not-contact' })];
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull(); // another customer's lead says nothing here
+  });
+  it('without a lead or a profile URL (a provider id only) refused while the setting stops anybody; as before otherwise', async () => {
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, undefined)).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    expect((await linkedInLeadRefusal('owner', 'l1', undefined, undefined))?.error).toContain('Send it again with the profile URL');
+    mockMode.mockResolvedValue('detect');
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, undefined)).toBeNull();
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull();
+    expect(db.findLeadsByLinkedin).not.toHaveBeenCalled(); // a profile-only send in detect reads nothing, as before
+  });
+  it('a list the caller cannot see: nothing to check here', async () => {
+    await reply(1);
     (canAccessCrmList as jest.Mock).mockResolvedValue(false);
     expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
   });
-  it('a read that fails refuses', async () => {
+  it('a read that fails refuses; while the setting stops nobody, the refusal speaks only of do-not-contact', async () => {
     db.getLeadById.mockRejectedValue(new Error('down'));
     expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    mockMode.mockResolvedValue('off');
+    const refusal = await linkedInLeadRefusal('owner', 'l1', 'a');
+    expect(refusal).toMatchObject({ blocked: true, reason: 'do_not_contact_unverified' });
+    expect(refusal!.error).not.toMatch(/repl/i);
+  });
+  it('so many rows share the profile that ours may be missing: refused as unverified', async () => {
+    db.findLeadsByLinkedin.mockResolvedValue(Array.from({ length: 10 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'replied_unverified' });
   });
 });
 

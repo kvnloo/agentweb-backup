@@ -114,8 +114,9 @@ describe('POST resume-outreach', () => {
   it('says so when they are still kept out: a reply arrived meanwhile, or the stop could not be read', async () => {
     store.fail.update = { code: 'ConditionalCheckFailedException', times: 1 };
     expect(await resume()).toMatchObject({ status: 503, body: { code: 'not_resumed', failed: 1 } });
-    store.fail.get = { code: 'InternalServerError', times: 1 };
+    store.fail.batchGet = { code: 'InternalServerError', times: 10 }; // the stops are read in one batch per scope
     expect(await resume()).toMatchObject({ status: 503, body: { code: 'not_resumed', failed: 1 } });
+    delete store.fail.batchGet;
     db.getLeadById.mockRejectedValueOnce(new Error('down'));
     expect((await resume()).status).toBe(500);
     expect(await getStop(SCOPE, 'pat@acme.com')).not.toHaveProperty('resumedAt');
