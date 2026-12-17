@@ -137,12 +137,18 @@ function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<stri
   const ids = Array.isArray(result.enrolledLeadIds) ? new Set(result.enrolledLeadIds) : null;
   // Only a lead the worker will really email once it may: a reachable address, and not one validation found undeliverable (that one is skipped for good, not held).
   const candidates = leads.filter((l) => isReachableEmail(String(l?.email ?? '').trim()) && (!ids || (l?.leadId !== undefined && ids.has(l.leadId))));
-  const held = Math.min(candidates.filter((l) => { const t = emailTrust(l); return t === 'unvalidated' || t === 'risky'; }).length, enrolledNow);
-  if (held === 0) return {};
-  return {
-    held,
-    heldNote: `${ids ? '' : 'Up to '}${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before ${outreachGateDateText()}, or that came in by a form or webhook, are not held.`,
-  };
+  const trusts = candidates.map((l) => emailTrust(l));
+  const held = Math.min(trusts.filter((t) => t === 'unvalidated' || t === 'risky').length, enrolledNow);
+  // A lead whose address validation found undeliverable is not held, it is skipped for good: say so too, or it reads as "being emailed".
+  const dead = Math.min(trusts.filter((t) => t === 'undeliverable').length, Math.max(enrolledNow - held, 0));
+  if (held === 0 && dead === 0) return {};
+  const heldPart = held > 0
+    ? `${ids ? '' : 'Up to '}${held} of the ${enrolledNow} newly enrolled leads have no passing email validation: their email steps are held (nothing is sent to them) until their address is validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before ${outreachGateDateText()}, or that came in by a form or webhook, are not held.`
+    : '';
+  const deadPart = dead > 0
+    ? `${ids ? '' : 'Up to '}${dead} of the ${enrolledNow} newly enrolled leads have an address that email validation found undeliverable: they will not be emailed (their enrollment ends with no emails sent).`
+    : '';
+  return { ...(held > 0 ? { held } : {}), heldNote: [heldPart, deadPart].filter(Boolean).join(' ') };
 }
 
 const router = express.Router();

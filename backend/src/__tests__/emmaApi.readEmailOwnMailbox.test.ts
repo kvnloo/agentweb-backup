@@ -39,7 +39,9 @@ jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
-  contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
+  contactCheckFailureMessage: (e: any) => (/could not be read/.test(String(e?.message)) ? 'UNREADABLE' : /Too many recipients/.test(String(e?.message)) ? 'TOOMANY' : 'Not sent: could not check do-not-contact'),
+  unreadableRecipientError: 'UNREADABLE',
+  tooManyRecipientsError: 'TOOMANY',
   recipientTrust: (...a: any[]) => mockRecipientTrust(...a), // by default no recipient is a lead of ours: the outreach gate has nothing to look at
 }));
 
@@ -83,6 +85,24 @@ describe('POST /api/emma/email send and do-not-contact (ENG-673)', () => {
     const res = await post({ account_id: 'acct-1', action: 'send', to: 'ok@example.com', subject: 's', body: 'b' });
     expect(res.status).toBe(503);
     expect(res.body.code).toBe('do_not_contact_unverified');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('refuses with 422 and its own code when a recipient cannot be read safely (a retry cannot fix it), and tells the caller what to change', async () => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockBlockedRecipients.mockRejectedValueOnce(new Error('Recipient "dead@le\uFE0Fad.com" could not be read safely'));
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'dead@le\uFE0Fad.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(422);
+    expect(res.body).toEqual({ code: 'recipient_unreadable', message: 'UNREADABLE' });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('refuses with 422 and its own code when there are more than 1,000 recipients (not a failed check to retry)', async () => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockBlockedRecipients.mockRejectedValueOnce(new Error('Too many recipients to check against do-not-contact'));
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'a@example.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(422);
+    expect(res.body).toEqual({ code: 'too_many_recipients', message: 'TOOMANY' });
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
