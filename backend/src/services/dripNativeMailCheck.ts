@@ -9,7 +9,11 @@
 import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
 import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
-import { plainAddress, plainMailbox } from './strictAddress';
+import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
+import { suppressAddress } from './bounceSuppression';
+import { citedMessageIds } from './gmailOptOutSweep';
+import { isPersonalMail, isSenderAuthenticated, readOptOut, senderOf } from './optOutReply';
+import { getReplyOptOutMode } from './replyOptOutMode';
 export { plainMailbox } from './strictAddress';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
@@ -433,16 +437,53 @@ function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
 }
 
 /**
+ * The reply in which the person this email was sent to asks to stop, with the same proofs the inbox pass needs (gmailOptOutSweep): it cites an email in the conversation that this mailbox sent to
+ * them, their provider-verified address wrote it, and their own words are as a whole a request to stop. Null for anything less; Outlook mail carries no such proof.
+ */
+export function provenOptOutReply(messages: ThreadMessage[], sentTo: string, enrolledAtMs: number): { address: string; message: ThreadMessage } | null {
+  const person = plainMailbox(sentTo);
+  if (!person) return null;
+  const sentToThem = new Set(messages
+    .filter((m) => m.labelIds?.includes('SENT') && [...(m.toHeaders ?? []), headerOf(m, 'cc'), headerOf(m, 'bcc')].some((h) => plainMailboxList(h).includes(person)))
+    .map((m) => headerOf(m, 'message-id').trim().replace(/^<|>$/g, '')).filter(Boolean));
+  const message = messages.find((m) => senderOf(m) === person
+    && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs) // a request made before this enrollment was the earlier one's
+    && isPersonalMail(m)
+    && citedMessageIds(m).some((id) => sentToThem.has(id))
+    && isSenderAuthenticated(m.authenticationResults, person)
+    && readOptOut(m.bodyText, m.from) === 'opt_out');
+  return message ? { address: person, message } : null;
+}
+
+/** Marks the person do-not-contact everywhere, trying up to three times; a failure is logged and does not keep the enrollment going. */
+async function markOptedOut(enrollment: SequenceEnrollment, address: string, message: ThreadMessage): Promise<void> {
+  const note = `Asked to unsubscribe in a reply to a sequence email sent from a connected mailbox (sequence ${enrollment.sequenceId}, enrollment ${enrollment.enrollmentId})`;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let failed = 1;
+    try {
+      const r = await suppressAddress({ userId: enrollment.userId, listId: enrollment.listId, leadId: enrollment.leadId }, address, { reason: 'opted-out', note, askedAt: message.receivedAt });
+      failed = r.failed;
+      console.log(`[dripNativeMailCheck] opt-out reply of ${enrollment.enrollmentId}: ${r.flagged} lead(s) marked do-not-contact${failed ? `, ${failed} step(s) failed (attempt ${attempt})` : ''}`);
+    } catch (error) {
+      console.error(`[dripNativeMailCheck] opt-out reply of ${enrollment.enrollmentId}: could not mark the lead do-not-contact (attempt ${attempt}):`, (error as Error).message);
+    }
+    if (failed === 0) return;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
+  }
+}
+
+/**
  * Returns the exit this enrollment has earned, or null when it is verified safe to continue.
  * A reply exits only if the sequence asks for it; a hard bounce always does. Policy and temporary
- * bounces never exit, because the address may be perfectly good.
+ * bounces never exit, because the address may be perfectly good. A reply that asks to unsubscribe (setting `reply_opt_out_mode` = mark) also exits, whatever the sequence
+ * asks for, after the person was marked do-not-contact.
  */
 export async function checkNativeMailbox(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
   /** Where the lead is reached now. An email that went to an address since corrected says nothing about the corrected one. */
   currentRecipient?: string,
-): Promise<'engagement' | 'bounced' | 'bounced_unproven' | null> {
+): Promise<'engagement' | 'unsubscribed' | 'bounced' | 'bounced_unproven' | null> {
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
   let provenHardBounce = false; // a status code names a missing recipient (see ThreadVerdict.bounceProven)
@@ -481,7 +522,16 @@ export async function checkNativeMailbox(
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
-        if (verdict.replied && exitOnReply) return 'engagement';
+        if (verdict.replied) {
+          const optOut = provenOptOutReply(messages, send.to, Date.parse(enrollment.enrolledAt));
+          const mode = optOut ? await getReplyOptOutMode() : 'off';
+          if (optOut && mode === 'mark') {
+            await markOptedOut(enrollment, optOut.address, optOut.message);
+            return 'unsubscribed';
+          }
+          if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
+          if (exitOnReply) return 'engagement';
+        }
         if (superseded) continue;
         if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }
         else if (verdict.bounce === 'unknown') problem = 'a bounce could not be classified';
