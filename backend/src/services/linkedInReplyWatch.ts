@@ -76,9 +76,9 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
 async function handleReply(enrollment: SequenceEnrollment, sequence: DripSequence, reply: LinkedInReply): Promise<boolean> {
   const { userId, listId, leadId, enrollmentId } = enrollment;
   const current = await dripSequenceDb.getEnrollment(enrollmentId);
-  // The reply came after the sequence had already ended for this person (every step done, or ended for another reason): the alert says so, not "stopped".
-  // Ended for engagement is a stop by a reply, maybe this one by a run that failed half-way: "stopped". Judged before this run changes anything.
-  const sequenceEnded = !!current && current.status !== 'active' && current.exitReason !== 'engagement';
+  // The reply came after the person had been through every step: the alert says they finished it. Any other end (a reply, an opt-out, a bounce, removed
+  // by hand) reads "stopped". Judged before this run changes anything.
+  const sequenceEnded = current?.status === 'completed';
   if (current?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement');
 
   const { crmDb } = await import('./db');

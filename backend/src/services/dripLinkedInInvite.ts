@@ -22,7 +22,7 @@ const NOT_ACCEPTING = 'LinkedIn is not accepting new requests from your account 
 const ALREADY_CONNECTED = 'you are already connected to this person';
 const CHANGED = 'the contact or the sequence was changed while the request was being prepared';
 const TOO_MANY_WAITING = 'more requests were waiting than your LinkedIn account can prepare at once';
-/** A merge value in a note: one line, at most this long. A name or company longer than that is not one. */
+/** A standard merge value in a note (name, company, title): one line, at most this long. A name or company longer than that is not one. */
 const NOTE_VALUE_MAX_CHARS = 80;
 
 /**
@@ -105,8 +105,9 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     let valueTooLong = false;
     note = substituteVariables(step.messageText as string, msgVars, { valueMaxChars: NOTE_VALUE_MAX_CHARS, onValueTooLong: () => { valueTooLong = true; } }).trim();
     const limit = await linkedInOutreachService.getInviteCharLimitForAccount(userId, accountId);
-    // A value cut short is never sent: a merge value longer than a name or company can be is "too long for this contact", and the step's choice decides.
-    if (valueTooLong) noteLeftOut = `the note is too long for this contact (a merge field in it has more than ${NOTE_VALUE_MAX_CHARS} characters)`;
+    // A value cut short is never sent: a name, company or title longer than one can be is "too long for this contact", and the step's choice decides. A custom
+    // field is bounded by the note's own limit, checked below on the merged note.
+    if (valueTooLong) noteLeftOut = `the note is too long for this contact (a name, company or other contact field in it has more than ${NOTE_VALUE_MAX_CHARS} characters)`;
     else if (!showsText(note)) noteLeftOut = 'the note is empty for this contact';
     else if (note.length > limit) noteLeftOut = `the note is too long for this contact (${note.length} characters, your LinkedIn account allows ${limit})`;
     if (noteLeftOut) {

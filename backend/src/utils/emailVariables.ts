@@ -398,9 +398,12 @@ const MERGE_TOKEN = new RegExp(
 );
 
 export interface SubstituteOptions {
-  /** ENG-3261, LinkedIn notes: each value on one line, without control characters, and at most this many characters. */
+  /**
+   * ENG-3261, LinkedIn notes: each value on one line, without control characters; a standard field (name, company, title and the like) at most this many
+   * characters. A custom field is not capped: it is bounded by the limit of the whole text, which the caller checks after merging.
+   */
   valueMaxChars?: number;
-  /** Told of each value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
+  /** Told of each standard-field value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
   onValueTooLong?: (value: string) => void;
 }
 
@@ -409,11 +412,12 @@ export interface SubstituteOptions {
  */
 export function substituteVariables(template: string, lead: Record<string, any>, options: SubstituteOptions = {}): string {
   if (!template) return template;
-  const shown = (value: unknown): string => {
+  const shown = (value: unknown, capped = true): string => {
     if (value == null) return '';
     const text = String(value);
     if (!options.valueMaxChars) return text;
     const oneLine = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!capped) return oneLine;
     const chars = Array.from(oneLine);
     if (chars.length > options.valueMaxChars) options.onValueTooLong?.(oneLine);
     return chars.slice(0, options.valueMaxChars).join('').trim();
@@ -424,6 +428,6 @@ export function substituteVariables(template: string, lead: Record<string, any>,
     const customFields = lead.customFields;
     if (!customFields || typeof customFields !== 'object' || !((custom as string) in customFields)) return '';
     const value = customFields[custom as string];
-    return options.valueMaxChars ? shown(value) : String(value); // as before: a field that is there but empty reads as written
+    return options.valueMaxChars ? shown(value, false) : String(value); // as before: a field that is there but empty reads as written
   });
 }

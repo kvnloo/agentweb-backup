@@ -4,7 +4,7 @@
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
-import { linkedInErrorKind, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
+import { linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
@@ -86,15 +86,16 @@ export async function findLinkedInReply(
     const messages = chat
       ? await linkedInOutreachService.getMessagesInChat(chat.id, chat.type)
       : await linkedInOutreachService.getMessagesWithContact(providerId, accountId, { oneToOne: true });
-    // Our own LinkedIn member: what we wrote carries its id. `is_sender` has been wrong before, so the sender decides.
-    const ours = accountId === enrollment.linkedInAccountId && enrollment.linkedInSenderMemberId
-      ? enrollment.linkedInSenderMemberId
-      : await linkedInOutreachService.getAccountMemberId(accountId);
-    // In a conversation with only the lead (type 0), every message whose sender is not us is theirs, whatever form the id has. A group is never an answer
-    // to us. When the type is not given, or our own id is not known, only a message whose sender is the lead's own id counts.
+    // Our own LinkedIn member, as the account reading says now (what we wrote carries its id); the one stored when we wrote only when that lookup fails.
+    // `is_sender` has been wrong before, so the sender decides.
+    const live = await linkedInOutreachService.getAccountMemberId(accountId);
+    const ours = live ?? enrollment.linkedInSenderMemberId ?? null;
+    // In a conversation with only the lead (type 0), every message whose sender is not us is theirs, whatever form the lead's id has: only when our own id
+    // has the form a conversation shows, so a sender that is us under another spelling is never taken for the lead. A group is never an answer to us.
+    // Otherwise (type not given, our id unknown or of another form) only a message whose sender is the lead's own id counts.
     const fromLead = (m: { is_sender: number; is_event?: number; sender_id?: string; chat_type?: number }): boolean => {
       if (m.is_event === 1 || !m.sender_id) return false;
-      if (m.chat_type === 0 && ours) return m.sender_id !== ours;
+      if (m.chat_type === 0 && looksLikeLinkedInPersonId(ours)) return m.sender_id !== ours;
       return (m.chat_type === 0 || m.chat_type == null) && m.is_sender === 0 && m.sender_id === providerId;
     };
     const replies = messages.filter((m) => fromLead(m) && new Date(m.timestamp).getTime() > enrolledAt);
