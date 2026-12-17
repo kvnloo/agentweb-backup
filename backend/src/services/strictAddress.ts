@@ -6,21 +6,26 @@
  */
 const ADDR_SRC = String.raw`[^\s<>()"\\,;:@\[\]]+@[^\s<>()"\\,;:@\[\]]+`;
 const BARE_ADDRESS = new RegExp(`^(${ADDR_SRC})$`);
-const SINGLE_MAILBOX = new RegExp(String.raw`^\s*(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"\s*)<(${ADDR_SRC})>)\s*$`);
+// Only plain space, tab and line ends may surround a mailbox: JavaScript's `\s` and trim() also take a no-break space, a BOM and an ideographic space, which would turn `\u00A0victim@x.com` (a
+// DIFFERENT address to a mail server) into `victim@x.com`.
+const SINGLE_MAILBOX = new RegExp(String.raw`^[ \t\r\n]*(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"[ \t]*)<(${ADDR_SRC})>)[ \t\r\n]*$`);
+/** Printable ASCII only: a look-alike letter (the Kelvin sign lower-cases to a plain k) or an invisible character is never part of an address that may write a lead off. */
+const ASCII_ADDRESS = /^[\x21-\x7E]+$/;
+const asciiLower = (address: string | undefined): string | null => (address && ASCII_ADDRESS.test(address) ? address.toLowerCase() : null);
 
 /** The one address of a value that holds exactly one plainly written mailbox, lower-cased; null otherwise. */
 export const plainMailbox = (value: string | undefined): string | null => {
   const text = String(value ?? '');
   if (text.length > 2000) return null;
   const m = SINGLE_MAILBOX.exec(text);
-  return (m?.[1] ?? m?.[2])?.toLowerCase() ?? null;
+  return asciiLower(m?.[1] ?? m?.[2]);
 };
 
 /** The address of a value that is just an address (optionally in angle brackets), lower-cased; null otherwise. */
 export const plainAddress = (value: string | undefined): string | null => {
-  const text = String(value ?? '').trim();
+  const text = String(value ?? '').replace(/^[ \t]+|[ \t]+$/g, '');
   if (text.length > 500) return null;
-  return BARE_ADDRESS.exec(text.replace(/^<|>$/g, ''))?.[1]?.toLowerCase() ?? null;
+  return asciiLower(BARE_ADDRESS.exec(text.replace(/^<|>$/g, ''))?.[1]);
 };
 
 /** The plainly written mailboxes of a recipient header (To, Cc, Bcc); an entry that is not plainly written (a quoted local part, a comment ...) is left out. */
@@ -28,6 +33,8 @@ export const plainMailboxList = (header: string | undefined): string[] => {
   const text = String(header ?? '');
   if (text.length > 8192) return [];
   // A quoted display name (before `<`) may hold commas; it carries no address.
-  const withoutNames = text.replace(/"(?:[^"\\]|\\.)*"\s*(?=<)/g, 'x ');
-  return withoutNames.split(',').map((entry) => (entry.includes('"') ? null : plainMailbox(entry))).filter((a): a is string => !!a);
+  const withoutNames = text.replace(/"(?:[^"\\]|\\.)*"[ \t]*(?=<)/g, 'x ');
+  // A quote or a comment that is not a display name could hide a comma inside it (`"x, victim@live.example, y"@evil.example`): nothing is read from such a header.
+  if (withoutNames.includes('"') || withoutNames.includes('(')) return [];
+  return withoutNames.split(',').map((entry) => plainMailbox(entry)).filter((a): a is string => !!a);
 };

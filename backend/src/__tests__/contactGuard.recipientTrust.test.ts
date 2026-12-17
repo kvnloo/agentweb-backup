@@ -236,6 +236,14 @@ describe('recipientTrust', () => {
     expect(unreadableRecipientError).not.toMatch(/another way/);
   });
 
+  it('more than 1,000 recipients get the "split it into smaller sends" message from either guard, not "could not check"', () => {
+    const { contactCheckFailureMessage, unverifiedContactError, tooManyRecipientsError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against do-not-contact'))).toBe(tooManyRecipientsError);
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against email validation'))).toBe(tooManyRecipientsError);
+    expect(tooManyRecipientsError).toMatch(/smaller sends/);
+    expect(tooManyRecipientsError).not.toBe(unverifiedContactError);
+  });
+
   it.each([
     'dead\uFF20lead.com',
     'Ok <ok@x.com>, dead\uFE6Blead.com',
