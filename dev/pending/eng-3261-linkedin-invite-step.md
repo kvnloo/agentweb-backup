@@ -20,10 +20,15 @@ Data: additive only. A step keeps `channel: 'linkedin'` and gains `linkedInActio
 How it works (code: `services/dripLinkedInInvite.ts` sends, `services/dripLinkedInReply.ts` reads replies, `runLinkedInStep` in the worker bounds the wait, `utils/linkedInStep.ts` validates):
 
 - A step also has `onNoteRefused`: `skip` (default) or `send_without_note`. It covers every reason a note cannot go out: LinkedIn refuses it, it is too long for the account, or it is empty for this lead.
-- Right before a request, a claim row (`claim#invite#<user>#<profile>`, enrollments table) is written. It stays for good, so nothing sends a second request: not a restart, not a second instance, not another sequence. It is removed only when LinkedIn clearly refused.
+- Right before a request, two claim rows are written in the enrollments table: one by owner and profile address (`claim#invite#<user>#<sha256 of the address>`), one by the LinkedIn member who sends and the person's LinkedIn id (`claim#invite-member#<sha256>`; the same person behind two addresses, or one LinkedIn account shared by two owners). They stay for good, so nothing sends a second request: not a restart, not a second instance, not another sequence. Each carries a random token per attempt: a claim with our token is ours (our write went through although its answer was lost), and only our token removes it, which happens only when nothing was sent.
+- **Profile reads are few** (`services/dripLinkedInReads.ts`). Every read is a profile view LinkedIn counts. Before any read, our own records answer what they can: the daily limit, the invitation cooldown, the connection cache and the sent-request cache. Then the profile is read once, and that one read serves the connection check, the identity check (it is passed in) and the request (sent with `targetChecked`, so `sendInvitation` makes no read of its own). At most **5 reads per account in one worker pass** (a pass every 5 minutes): the default daily limit is 10 requests and each needs one read, so a pass never reads more than it could use; a backlog of people passed over after the read (connected, pending, another person's profile) costs at most 60 reads an hour, and none once the day's requests are used up, because the limit is checked first. An account-level refusal (429, 401, 403, restricted, the invitation cap) stops reads and requests on that account for an hour, like the invitation cooldown. A sequence with messages only reads as before.
+- A merge value in a note is put in as written (a `$&` in a name stays literal, a value is never read as a merge field), on one line, without control characters, and at most 80 characters. The literal-value fix applies to every use of the shared function (emails and LinkedIn messages); the one-line rule and the 80-character cut apply to notes only.
 - The enrollment remembers the account that wrote, the LinkedIn member behind it, and the person (`linkedInAccountId`, `linkedInSenderMemberId`, `linkedInProviderId`).
 - When a step is passed over, or goes out differently from how it was written, one sentence goes into `stepNotes` on the enrollment and on the contact's timeline (`linkedin.sequence.note`).
-- Only the owner's own LinkedIn accounts are used, never the site-wide shared pool.
+- Only the owner's own LinkedIn accounts are used, never the site-wide shared pool. A later LinkedIn step sends from the account that already wrote to the lead, when it is still the owner's.
+- A sequence that gets its first connection-request step (create or update) has "stop at a LinkedIn reply" turned on unless that save says otherwise; a stored true or false is never changed, and sequences with messages only are never touched. The portal sends false when the person unticks the box.
+- The activation question adds, when more people are enrolled than the account can invite in 3 days: "Your LinkedIn account sends at most N connection requests a day, and a request waits at most 3 days, so about X of the Y contacts will not get one: that step is passed over for them and the sequence goes on."
+- A message step whose owner has no LinkedIn account of their own connected (or whose pinned account is gone) waits 3 days, retried every 30 minutes, then is passed over with a note, in any sequence. Production has no sequence with a LinkedIn step today, so this changes nobody now.
 
 ### Cases
 
@@ -36,31 +41,43 @@ Tests: **I** = `dripSequenceWorker.linkedInInvite`, **S** = `eng3261linkedInInvi
 | Profile only in a custom field | Used when `linkedin` is empty and exactly one field named as the person's own holds a profile; saved to `linkedin` after the send. The company's address, or two different profiles: passed over | I: "the profile is in the custom field" |
 | Two leads, or two sequences, with the same person | One request; the others are passed over and watch the same conversation | I: "two leads with the same profile", "two sequences with the same person" |
 | Profile gone / renamed | Gone: passed over, told. Renamed: LinkedIn resolves it, and a request pending under the new address is found | I: "a profile that is gone", "a request pending under the profile's present address" |
-| The profile is another person's, or of another company | Passed over, told, also when the shared check cannot read the profile | I: "another person's profile", "a mismatch is refused even when" |
-| Opted out, replied by email, deleted, moved, or invited by hand while the request is being prepared | Everything is checked again after the pacer, right before the request: nothing sent, the slot is given back, the next look decides | I: "while the request was being prepared" |
+| The profile is another person's, or of another company | Passed over, told; judged on the one read | I: "another person's profile", "a mismatch is refused on the one read" |
+| Merge values: `$&`, line breaks, control characters, very long, a value that looks like a merge field | Literal, one line, cut at 80 characters, not filled in again | I: "merge values in a note"; `emailVariables`: "puts values in as written" |
+| Opted out, replied by email, deleted, moved, invited by hand, no longer meets the sequence's condition, or moved on by another instance while the request is being prepared | Everything is checked again after the pacer, right before the request: nothing sent, the slot is given back, the next look decides | I: "while the request was being prepared" |
 | **Account** | | |
 | None connected, signed out, pinned account gone | Wait. Never another person's account | I: "waits, then passes over"; O: the `ownOnly` cases |
 | Two accounts, one signed out | The live one is used | O: the `ownOnly` cases |
+| Two owners share one LinkedIn account | The person gets one request (the member claim) | I: "two owners who share one LinkedIn account" |
+| LinkedIn refuses the account (429, signed out, restricted) | No reads or requests on it for an hour, for anybody; the steps wait | I: "LinkedIn refuses the account", "an account that is signed out" |
+| Many people due at once | At most 5 profile reads per account and pass; the rest wait for the next pass | I: "profile reads are few" |
+| More people than the account can invite in 3 days | Said in the activation question; the rest are passed over | S: "more people wait than the account can invite" |
 | Connected again under a new id | New requests: a step pinned to the old id waits, an unpinned one uses the new id. Replies: the same LinkedIn member is found under the new id | I: "connected again under a new account id" |
 | Only another member's account is left | It proves nothing about replies: the next step is held | I: "only another member's account is left" |
 | Daily limit used up, limit 0, warm-up, cooldown, pacer, rate limit | Wait; with no limit left LinkedIn is not called at all | I: "waiting is bounded" |
 | Free / Premium | The note may have 200 / 300 characters, checked when saved and again when sent | S: "the limit is the account's own"; I: "with Premium" |
 | Notes used up for the month | `onNoteRefused` decides; told either way; the slot is given back when nothing was sent | I: "LinkedIn refuses the note" |
 | **Request** | | |
-| Already connected; pending; sent by hand; withdrawn; declined | Passed over, told; the conversation is watched from then on | I: "passed over, no slot used", "already connected is still watched" |
+| Already connected; pending; sent by hand; withdrawn; declined | Passed over, told; the conversation is watched from then on. Our connection and sent-request caches are asked first, with no profile read | I: "passed over, no slot used", "our own records say", "already connected is still watched", "passed over on our own records is watched too" |
+| The profile is read | Once per request, for every check and the request | I: "read once per request" |
 | LinkedIn refuses to invite again for weeks | Wait | I: "a refusal to invite again for weeks" |
-| Timeout, or the process dies, after the request may have gone out | Counted as sent, never sent again, told that LinkedIn did not confirm it | I: "never two requests" |
+| Timeout, or the process dies, after the request may have gone out | Counted as sent, never sent again, recorded on the contact (status, timeline, sent cache), told that LinkedIn did not confirm it | I: "no clear answer", "the process dies after LinkedIn accepted" |
+| Our claim write went through but its answer was lost | The claim is ours (same token): the request goes out once | I: "a claim written by this very attempt"; S: "ours is ours" |
 | Accepted before the next step | A message step goes out | I: "accepted in time" |
 | Message step, not accepted yet | With later steps: wait. As the last step: keeps waiting, as before | I: "a message step after a request" |
+| Message step after a request | Sent from the account that wrote, to the profile the request went to (also one from a custom field) | I: "a later LinkedIn step sends from", "only in a custom field" |
+| Message step, no account of the owner's own (any sequence) | Waits 3 days, then passed over, told once | I: "a message step with no account of the owner's own" (describe) |
 | **Reply** | | |
 | In an older conversation; several; a file without text | Only messages since the enrollment count; any of them stops the sequence | I: "the sequence stops", "is not a reply" |
 | A reaction, or LinkedIn's "you are now connected" | Not a message; the reader leaves these out | (existing reader) |
-| Our own message reported as inbound | Not a reply: the sender is our own member | I: "our own message reported as inbound" |
-| LinkedIn cannot be read after we wrote | The next step is held, also an email: every 6 hours while the account is the problem; every 30 minutes, then ended after 3 days, when it is this one person | I: "nothing is sent on a guess" |
-| Nobody wrote yet | No profile lookup for the whole list; an email is not held | I: "before anybody was written to" |
+| Our own message reported as inbound; somebody else in the conversation; a message without a sender; a group the lead is in | Not a reply: in a sequence with a request, only a message whose sender is the lead, in a one-to-one conversation (or one whose type is unknown), counts. A sequence with messages only judges as before | I: "is not a reply"; R: "is not a reply" |
+| LinkedIn cannot be read after we wrote | The next step is held, also an email: every 6 hours while the account is the problem; every 30 minutes, then ended after 3 days, when it is this one person. This streak is kept apart from the mailbox's | I: "nothing is sent on a guess", "keeps its own streak" |
+| Nobody wrote yet | In a sequence with a request: no profile lookup for the whole list, an email is not held. A sequence with messages only looks, as before | I: "before anybody was written to" |
 | The address is removed from the lead later | The conversation is still watched | I: "the profile was removed" |
 | **Sequence** | | |
 | Paused, archived or edited, or the lead removed, while waiting or while the request is prepared | Looked at again each time; the old text is never sent; time paused is not counted as waiting | I: "the sequence is ... while", "time the sequence was paused" |
+| A step put in or taken out above a waiting step | The wait begins again for the step now due | I: "a wait that was for another step" |
+| "Stop at a LinkedIn reply" unticked | Stored as false and kept through every later save | S: "an explicit false" |
+| A step changed from LinkedIn to email that still carries the LinkedIn fields | Refused with a sentence a portal user can act on | S: "the sentence a person in the portal can act on" |
 | Step inserted before a request that went out | Not sent again from its new place | I: "a step put in before the request" |
 | Request first, last, alone, or twice | Alone and passed over: the lead can be enrolled again. Twice: the second is passed over | I: "a request step alone", "a second request step" |
 | Enrollment from before this change | Replies are read on the owner's live account | I: "an enrollment from before this version" |
@@ -72,7 +89,7 @@ Tests: **I** = `dripSequenceWorker.linkedInInvite`, **S** = `eng3261linkedInInvi
 
 ### The reply watch
 
-Every 15 minutes (`cron/linkedInReplyWatchCron.ts`, `services/linkedInReplyWatch.ts`) the conversations of each account that wrote from such a sequence are listed, and those of watched people that moved are read. A reply ends the enrollment, goes on the timeline and is told to the owner once, with the same alert as a Smartlead or Lemlist reply (so only if the lead list alerts on `email.received`, the default). People are watched for 30 days after we last wrote. Read-only on LinkedIn. Off without a deploy: `PUT /api/settings/linkedin_reply_watch_mode` with `off`; a typo or a failed read is also off, and the check before each step still works.
+Every 15 minutes (`cron/linkedInReplyWatchCron.ts`, `services/linkedInReplyWatch.ts`) the conversations of each account that wrote from such a sequence are listed, and those of watched people that moved are read. The sequences and enrollments are read page by page, narrowed in the query (reply stop on; not archived before the window; written to within it, reply not yet dealt with). The alert names the sequence. A reply ends the enrollment, goes on the timeline and is told to the owner once, with the same alert as a Smartlead or Lemlist reply (so only if the lead list alerts on `email.received`, the default). People are watched for 30 days after we last wrote. Read-only on LinkedIn. Off without a deploy: `PUT /api/settings/linkedin_reply_watch_mode` with `off`; a typo or a failed read is also off, and the check before each step still works.
 
 Test **R** = `eng3261linkedInReplyWatch`.
 
@@ -85,6 +102,7 @@ Test **R** = `eng3261linkedInReplyWatch`.
 | One account fails, hangs or is signed out | The others go on | R: "one account that fails", "the account is signed out" |
 | The contact was deleted | Nobody to tell about; not looked at again | R: "the contact was deleted" |
 | The owner chose not to stop at a LinkedIn reply | Not watched | R: "conversations are not read" |
+| Many sequences or enrollments; old archived sequences | Every page read; archived before the 30-day window: skipped in the scan | `dripSequenceDb.linkedInReplyWatch` |
 
 ### Left open
 
@@ -92,6 +110,8 @@ Test **R** = `eng3261linkedInReplyWatch`.
 - **A reply within the second between the last check and the request** cannot be caught; the same is true of an email.
 - **An owner who disconnects LinkedIn for good** has the later emails of people already written to held until they reconnect, or turn off "stop at a LinkedIn reply". An email after an unseen reply is worse than a late one.
 - **Rollback:** older code reads a request step as a direct message: a person who is not connected is retried every 6 hours, a connected one would get the note as a message. Pause such sequences before rolling back.
-- **Only a real account can show:** the exact error of a refused note, whether a note or an early reply appears as a conversation before acceptance, and whether `sender_id` has the form of the member id.
+- **Only a real account can show:** the exact error of a refused note, whether a note or an early reply appears as a conversation before acceptance, and whether a message's `sender_id` has the same form as the person's provider id. If it has another form, replies in sequences with a request would be missed (they count only when the two are equal); the live test checks it. Also whether chat `type` is filled in (0 = one-to-one) and whether an account-level refusal reads as 429/401/403 or "restricted".
+- **Decided otherwise than the review asked, to keep rule 8:** the "nobody written to yet, no lookup" rule and the stricter reply test (sender is the lead, one-to-one) apply to sequences with a connection request only. Applied to every sequence they change sequences with messages only: an existing test (a reply-exit regression fix) shows such a sequence must still be stopped by a reply in an older conversation before its first message, and a reply whose `sender_id` is missing would no longer count.
+- **Profile reads are counted per server**, and the hour-long back-off is kept in memory: two servers can each make their 5 reads in a pass, and a restart forgets a back-off.
 - **An alert is lost if the server dies between claiming it and sending it** (the alternative is sending it twice). The sequence has stopped and the reply is on the timeline by then.
 - **The Premium flag is the one saved on the account.** If it is wrong, or cannot be read at that moment, the limit is taken as 200 and a longer note follows `onNoteRefused`.
