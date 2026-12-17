@@ -75,6 +75,9 @@ jest.mock('../services/gmailService', () => ({
 jest.mock('../services/crmSenderService', () => ({
   resolveSenderForSend: jest.fn(),
 }));
+// ENG-3401: a mailbox send re-reads its limit from the stored sender settings, which this suite does not back (see above). The limit itself is
+// covered by sendAsSender.mailboxLimit.test.ts; here no mailbox has one.
+jest.mock('../services/directSendCap', () => ({ reserveMailboxSends: jest.fn(async () => ({ ok: true, reserved: 0 })) }));
 
 import { AgentModeService } from '../services/agentModeService';
 import { crmDb, userDb, orgDb } from '../services/db';
