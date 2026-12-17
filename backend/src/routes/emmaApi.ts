@@ -380,13 +380,17 @@ router.post('/email', async (req: Request, res: Response) => {
       }
       case 'send': {
         // ENG-673: an address-only send must not reach a contact marked do-not-contact.
-        const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../services/contactGuard');
+        const { blockedRecipients, blockedMessage, contactCheckFailureMessage, unreadableRecipientError, tooManyRecipientsError } = await import('../services/contactGuard');
         let blocked: string[];
         try {
           blocked = await blockedRecipients([userId(req), ownerUserId], req.body.to, req.body.cc, req.body.bcc);
         } catch (e) {
           console.error('[emmaApi] do-not-contact check failed, not sending:', e);
-          return res.status(503).json({ code: 'do_not_contact_unverified', message: /could not be read|smaller sends/.test(contactCheckFailureMessage(e)) ? contactCheckFailureMessage(e) : 'Could not check whether the recipient is marked do-not-contact, so nothing was sent.' });
+          // Two refusals a retry cannot fix are 422s with their own code and say what to change; anything else is a failed check (503, retry later).
+          const failure = contactCheckFailureMessage(e);
+          if (failure === unreadableRecipientError) return res.status(422).json({ code: 'recipient_unreadable', message: failure });
+          if (failure === tooManyRecipientsError) return res.status(422).json({ code: 'too_many_recipients', message: failure });
+          return res.status(503).json({ code: 'do_not_contact_unverified', message: 'Could not check whether the recipient is marked do-not-contact, so nothing was sent.' });
         }
         if (blocked.length > 0) return res.status(409).json({ code: 'do_not_contact', message: blockedMessage(blocked), blocked });
         // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
@@ -404,6 +408,9 @@ router.post('/email', async (req: Request, res: Response) => {
             });
           } catch (e) {
             console.error('[emmaApi] email validation check failed, not sending:', e);
+            const why = e instanceof Error ? e.message : '';
+            if (/could not be read|too long/.test(why)) return res.status(422).json({ code: 'recipient_unreadable', message: unreadableRecipientError });
+            if (/Too many recipients/.test(why)) return res.status(422).json({ code: 'too_many_recipients', message: tooManyRecipientsError });
             return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
           }
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
