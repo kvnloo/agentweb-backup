@@ -57,9 +57,29 @@ describe('gmailService.getSentRecipients', () => {
 describe('gmailService.getSentRecipients and findDeliveryFailures details', () => {
   it('keeps an apostrophe in a local part (o\'brien@x.com is one address, not "brien@x.com")', async () => {
     mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
-    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: "Pat O'Brien <o'brien@x.com>, 'lee@y.com'" }, { name: 'Subject', value: 'Hi' }] } } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: "\"Pat O'Brien\" <o'brien@x.com>, lee@y.com" }, { name: 'Subject', value: 'Hi' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
     expect(r?.recipients).toEqual(["o'brien@x.com", 'lee@y.com']);
+  });
+
+  it('an entry that is not plainly written (a comment, an address-shaped word inside a display name) is not a recipient', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: 'Eve (was victim@x.com ) <eve@e.com>, victim@y.com <eve2@e.com>, Pat <pat@contractor.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
+    expect(r?.recipients).toEqual(['pat@contractor.com']);
+  });
+
+  it('every sub-part of a delivery-status part is its own block (a blank line between them), so one recipient\'s fields never run into the next\'s', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 'n1' }] } });
+    const part = (fields: Record<string, string>) => ({ mimeType: 'text/plain', headers: Object.entries(fields).map(([name, value]) => ({ name, value })), body: {} });
+    mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX'], payload: { mimeType: 'multipart/report', headers: [{ name: 'From', value: 'mailer-daemon@googlemail.com' }], parts: [
+      { mimeType: 'message/delivery-status', parts: [part({ 'Reporting-MTA': 'dns; googlemail.com' }), part({ 'Final-Recipient': 'rfc822; a@x.com', Action: 'failed', Status: '5.1.1' }), part({ 'Final-Recipient': 'rfc822; b@y.com', Action: 'failed', Status: '5.7.1' })] },
+    ] } } });
+    const [m] = await gmailService.findDeliveryFailures('u1', 'me@gmail.com', { after: new Date() });
+    const blocks = String(m.deliveryStatusText).split(/\r?\n[ \t]*\r?\n/).filter((b) => b.trim());
+    expect(blocks).toHaveLength(3);
+    expect(blocks[1]).toContain('a@x.com');
+    expect(blocks[1]).not.toContain('b@y.com');
   });
 
   it('a quoted local part is not read as the address inside it, and a quoted display name that contains an address is not a recipient', async () => {

@@ -153,3 +153,25 @@ describe('sweepGmailBounces: a recipient written as a quoted local part (Eve\'s 
   });
 });
 
+describe('sweepGmailBounces: a mixed notice', () => {
+  const EVIL = '"x<victim@live.example>"@evil.example';
+  const VICTIM = 'victim@live.example';
+  const mixed = (order: 'victimFirst' | 'eveFirst') => {
+    const own = `Final-Recipient: rfc822; ${VICTIM}\nAction: failed\nStatus: 5.6.0\nDiagnostic-Code: smtp; 554 5.6.0 Message rejected due to content restrictions`;
+    const eves = `Final-Recipient: rfc822; ${EVIL}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown`;
+    return notice({ deliveryStatusText: order === 'victimFirst' ? `${own}\n\n${eves}` : `${eves}\n\n${own}`, bodyText: 'Your message was not delivered.' });
+  };
+
+  it.each(['victimFirst', 'eveFirst'] as const)('a genuine notice whose co-recipient is Eve\'s quoted-address mailbox does not write the lead off (%s)', async (order) => {
+    const p = provider([mixed(order)], { 'out-1@mail.gmail.com': { recipients: [VICTIM], subject: OUR_SUBJECT, from: 'me@gmail.com' } });
+    const r = await run(p);
+    expect(r.flagged).toBe(0);
+    expect(suppress).not.toHaveBeenCalled();
+  });
+
+  it('a notice addressed to the primary mailbox for an email sent as an alias still writes a dead lead off', async () => {
+    const p = provider([notice({ toHeaders: ['me@gmail.com'] })], { 'out-1@mail.gmail.com': { recipients: [LEAD], subject: OUR_SUBJECT, from: 'Sales <sales@ourco.com>' } });
+    expect(await run(p)).toMatchObject({ flagged: 1 });
+  });
+});
+
