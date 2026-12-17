@@ -6891,7 +6891,7 @@ emmaToolRegistry.register({
           // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
           {
             const { reserveDirectSend } = await import('../services/directSendCap');
-            const capRefusal = await reserveDirectSend(ownerUserId, args.account_id);
+            const capRefusal = await reserveDirectSend(ownerUserId, args.account_id, [args.to, args.cc, args.bcc]);
             if (capRefusal) return { success: false, blocked: true, error: capRefusal.message, reason: capRefusal.code };
           }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {

@@ -424,7 +424,7 @@ router.post('/email', async (req: Request, res: Response) => {
         // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
         {
           const { reserveDirectSend } = await import('../services/directSendCap');
-          const capRefusal = await reserveDirectSend(ownerUserId, req.body.account_id);
+          const capRefusal = await reserveDirectSend(ownerUserId, req.body.account_id, [req.body.to, req.body.cc, req.body.bcc]);
           if (capRefusal) return res.status(capRefusal.status).json({ code: capRefusal.code, message: capRefusal.message });
         }
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {

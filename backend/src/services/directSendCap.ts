@@ -4,64 +4,99 @@
  * The limit is set per sender in the CRM sender settings (`dailyLimit`, `warmupStartedAt`); 0 means sending from that mailbox is paused. Sequence sends
  * reserve a slot in senderUsageTracker before dispatch (sendAsSender). Direct sends called the mailbox provider straight away, so a paused mailbox
  * (all six of Keensight's, 2026-12-17) still sent whatever Emma was asked to send. This reserves from the SAME counter, atomically, before a
- * direct send, so both paths share one daily total per mailbox.
+ * direct send: one slot per recipient (a sequence send is one recipient per slot), so a list in to/cc/bcc cannot step past the limit.
  *
  * Who can reach it: Emma (in-app, including unattended runs) and an API or agent caller of /api/emma/email, always for the account owner's own
- * mailboxes. What it writes: one slot of the owner's per-sender daily counter. Strict by default: when the sender settings cannot be read, the send is
- * refused (the limit cannot be checked). A mailbox that is not a configured sender has no limit to apply and is unchanged (documented).
+ * mailboxes. What it writes: slots of the owner's per-sender daily counter. Strict by default: sender settings that cannot be read, that have the
+ * wrong shape, or a limit that is not a whole number refuse the send (the limit cannot be checked). A mailbox that is not a configured mailbox
+ * sender (Gmail or Outlook entry) has no limit to apply and is unchanged.
  */
-import { loadSenderConfig } from './crmSenderService';
-import type { CrmSender } from './crmSenderTypes';
+import { addressesOf } from './contactGuard';
+import { isMailboxSender, normalizeSenderConfig, senderSettingName } from './crmSenderService';
+import type { CrmSender, CrmSenderConfig } from './crmSenderTypes';
+import { settingsService } from './settingsService';
 import { effectiveDailyLimit, SenderDailyLimitExceededError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
 
 export type DirectSendRefusal = { status: 429 | 503; code: 'mailbox_daily_limit' | 'mailbox_limit_unverified'; message: string };
 
+const UNVERIFIED: DirectSendRefusal = {
+  status: 503,
+  code: 'mailbox_limit_unverified',
+  message: "Not sent: could not check this mailbox's daily sending limit, so nothing was sent. Try again shortly.",
+};
+
 const same = (a: unknown, b: unknown): boolean =>
   typeof a === 'string' && typeof b === 'string' && a.trim() !== '' && a.trim().toLowerCase() === b.trim().toLowerCase();
 
-/** The configured senders that ARE this mailbox (by its address or its connected account id). */
-export function sendersForMailbox(senders: CrmSender[], accountId: unknown): CrmSender[] {
-  return senders.filter((s) => same(s.email, accountId) || same(s.connectedAccountId, accountId));
+/**
+ * The sender settings, read consistently, and REFUSING what cannot be read (the shared loader turns a corrupt value into "no senders", which for a
+ * limit would mean "no limit"). No settings at all is an empty list (nothing configured, nothing to limit).
+ */
+export async function loadSenderConfigStrict(userId: string): Promise<CrmSenderConfig> {
+  const setting = await settingsService.getSettingConsistent(senderSettingName(userId));
+  if (!setting?.settingValue) return { senders: [], defaultSenderId: null, defaultLinkedInAccountId: null };
+  const raw = JSON.parse(setting.settingValue); // throws on a corrupt value: the caller refuses
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || (raw.senders !== undefined && !Array.isArray(raw.senders))) {
+    throw new Error('Sender settings have an unexpected shape');
+  }
+  return normalizeSenderConfig(raw);
 }
 
+/** The configured MAILBOX senders (Gmail/Outlook entries) that are this mailbox, by its address or its connected account id. */
+export function sendersForMailbox(senders: CrmSender[], accountId: unknown): CrmSender[] {
+  return senders.filter((s) => isMailboxSender(s) && (same(s.email, accountId) || same(s.connectedAccountId, accountId)));
+}
+
+const isWholeNumber = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
 /**
- * Reserves one send from the mailbox's daily limit, or says why the send must not happen. Call it AFTER every other refusal (do-not-contact, the
- * outreach gate), right before dispatch, so a refused send never uses a slot. Like sequence sends, a slot is not given back after a dispatch is
- * attempted (a failure does not prove nothing went out).
+ * Reserves one slot per recipient from the mailbox's daily limit, or says why the send must not happen. Call it AFTER every other refusal
+ * (do-not-contact, the outreach gate, preparing the body), right before dispatch, so a refused send never uses a slot. A partial reservation is given
+ * back when a later slot is refused (nothing was dispatched). Like sequence sends, slots are not given back after a dispatch is attempted.
  */
 export async function reserveDirectSend(
   ownerUserId: string,
   accountId: unknown,
-  deps: { load?: typeof loadSenderConfig; tracker?: Pick<typeof senderUsageTracker, 'reserveSend'>; now?: Date } = {},
+  recipients: unknown[],
+  deps: { load?: typeof loadSenderConfigStrict; tracker?: Pick<typeof senderUsageTracker, 'reserveSend' | 'releaseSend'>; now?: Date } = {},
 ): Promise<DirectSendRefusal | null> {
   let senders: CrmSender[];
   try {
-    senders = (await (deps.load ?? loadSenderConfig)(ownerUserId))?.senders ?? [];
+    senders = (await (deps.load ?? loadSenderConfigStrict)(ownerUserId)).senders;
   } catch {
-    return { status: 503, code: 'mailbox_limit_unverified', message: "Not sent: could not check this mailbox's daily sending limit, so nothing was sent. Try again shortly." };
+    return UNVERIFIED;
   }
-  // The strictest limit of every configured sender that is this mailbox (two entries for one mailbox must not double its allowance).
+  const entries = sendersForMailbox(senders, accountId);
+  // A limit field that is set but is not a whole number cannot be read as a limit: refuse rather than guess (a "0" string must not mean unlimited).
+  if (entries.some((s) => s.dailyLimit != null && !isWholeNumber(s.dailyLimit))) return UNVERIFIED;
+  // The strictest limit of every entry that is this mailbox (two entries for one mailbox must not double its allowance).
   let chosen: { sender: CrmSender; limit: number } | null = null;
-  for (const sender of sendersForMailbox(senders, accountId)) {
+  for (const sender of entries) {
     const limit = effectiveDailyLimit(sender, deps.now);
     if (limit !== null && (!chosen || limit < chosen.limit)) chosen = { sender, limit };
   }
   if (!chosen) return null; // no limit configured for this mailbox: unchanged
+  // One slot per distinct recipient across to, cc and bcc.
+  const recipientCount = new Set(recipients.flatMap((r) => addressesOf(r))).size;
+  const mailbox = chosen.sender.email;
+  const refusal = (limit: number): DirectSendRefusal => ({
+    status: 429,
+    code: 'mailbox_daily_limit',
+    message: limit === 0
+      ? `Not sent: sending from ${mailbox} is paused (its daily limit is 0 in the CRM sender settings). Nothing was sent. Do not try another mailbox to get around it; tell the user.`
+      : `Not sent: ${mailbox} does not have ${Math.max(1, recipientCount)} send${recipientCount === 1 ? '' : 's'} left today (its limit is ${limit} a day). Nothing was sent. It resets at midnight UTC; do not try another mailbox or split the send to get around it, tell the user.`,
+  });
+  const needed = Math.max(1, Math.floor(recipientCount) || 1);
+  if (needed > chosen.limit) return refusal(chosen.limit);
+  const tracker = deps.tracker ?? senderUsageTracker;
+  const reserved: string[] = [];
   try {
-    await (deps.tracker ?? senderUsageTracker).reserveSend(ownerUserId, chosen.sender.id, chosen.limit);
+    for (let i = 0; i < needed; i++) reserved.push(await tracker.reserveSend(ownerUserId, chosen.sender.id, chosen.limit));
     return null;
   } catch (error) {
-    if (error instanceof SenderDailyLimitExceededError) {
-      const mailbox = chosen.sender.email;
-      return {
-        status: 429,
-        code: 'mailbox_daily_limit',
-        message: chosen.limit === 0
-          ? `Not sent: sending from ${mailbox} is paused (its daily limit is 0 in the CRM sender settings). Nothing was sent. Do not try another mailbox to get around it; tell the user.`
-          : `Not sent: ${mailbox} has reached its daily sending limit (${chosen.limit} a day). Nothing was sent. It resets at midnight UTC; do not try another mailbox to get around it, tell the user.`,
-      };
-    }
-    return { status: 503, code: 'mailbox_limit_unverified', message: "Not sent: could not check this mailbox's daily sending limit, so nothing was sent. Try again shortly." };
+    // Nothing was dispatched: give back what this call took, then refuse.
+    for (const day of reserved) await tracker.releaseSend(ownerUserId, chosen.sender.id, day).catch(() => undefined);
+    return error instanceof SenderDailyLimitExceededError ? refusal(chosen.limit) : UNVERIFIED;
   }
 }
