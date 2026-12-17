@@ -87,7 +87,11 @@ export async function reserveDirectSend(
   // One slot per distinct recipient across to, cc and bcc.
   // The guard's reader also returns the part after an apostrophe (o'brien@ is looked up as brien@ too): that reading is not a second person.
   const read = new Set(recipients.flatMap((r) => addressesOf(r)));
-  const recipientCount = [...read].filter((a) => ![...read].some((b) => b !== a && b.endsWith(`'${a}`))).length;
+  const people = [...read].filter((a) => ![...read].some((b) => b !== a && b.endsWith(`'${a}`))).length;
+  // ...but a real second recipient can look like such a tail (o'neil@x and neil@x): also count the written pieces that hold an address, and take the higher.
+  const pieces = recipients.flatMap((r) => (Array.isArray(r) ? r.flat(Infinity) : [r])).filter((r): r is string => typeof r === 'string')
+    .flatMap((r) => r.split(/[,;]/)).filter((p) => p.includes('@')).length;
+  const recipientCount = Math.max(people, pieces);
   const mailbox = chosen.sender.email;
   const refusal = (limit: number): DirectSendRefusal => ({
     status: 429,

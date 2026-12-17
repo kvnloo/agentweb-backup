@@ -46,6 +46,12 @@ describe('reserveDirectSend: a direct send uses the mailbox daily limit, from th
     expect((await tracker.getUsage('u1', 's1')).sentCount).toBe(1);
   });
 
+  it("o'neil@ and neil@ in one send are two recipients, not one (a tail reading must not hide a real person)", async () => {
+    const tracker = new InMemorySenderUsageTracker();
+    expect((await reserveDirectSend('u1', 'rep@keensight.example', ["o'neil@acme.example, neil@acme.example"], { load: config([sender({ dailyLimit: 1 })]), tracker }))?.status).toBe(429);
+    expect(await reserveDirectSend('u1', 'rep@keensight.example', ["o'neil@acme.example, neil@acme.example"], { load: config([sender({ dailyLimit: 2 })]), tracker: new InMemorySenderUsageTracker() })).toBeNull();
+  });
+
   it('matches only MAILBOX entries (Gmail/Outlook) by address or connected account id, case-insensitively, and uses the strictest', async () => {
     expect(sendersForMailbox([sender({}), sender({ id: 's2', email: 'other@x.example', connectedAccountId: 'acct-9' })], 'ACCT-9').map((s) => s.id)).toEqual(['s2']);
     expect(sendersForMailbox([sender({ senderProvider: 'resend', connectedAccountId: undefined })], 'rep@keensight.example')).toEqual([]);
