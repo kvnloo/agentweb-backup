@@ -35,6 +35,7 @@ function setup(leads: any[], over: Partial<LemlistPushDeps> = {}, lemlist: Parti
     },
     secret: "test-secret",
     enabled: jest.fn(() => enabled),
+    outreachPaused: jest.fn(async () => null),
     now: () => new Date("2026-12-09T12:00:00.000Z"),
     ...over,
   } as any;
@@ -737,5 +738,30 @@ describe("LemlistPushService.start: AgentWeb's own database fails part-way throu
     const addLead = jest.fn().mockResolvedValueOnce({ result: "added" as const }).mockRejectedValueOnce(new LemlistApiError("400", 400)).mockResolvedValueOnce({ result: "added" as const });
     const { svc } = setup([lead(1), lead(2), lead(3)], { reportFailure: jest.fn(async () => { throw new Error("db down"); }) }, { addLead });
     expect(await svc.start("u1", { token: await previewToken(svc), acknowledgements: ACK })).toMatchObject({ ok: true, added: 2, failed: 1 });
+  });
+});
+
+describe("the account-level outreach pause (ENG-3401)", () => {
+  const start = async (codes: Array<string | null>) => {
+    const { svc, deps } = setup([lead(1), lead(2), lead(3)]);
+    const p = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!p.ok) throw new Error(p.message);
+    for (const c of codes) deps.outreachPaused.mockResolvedValueOnce(c as any);
+    return { deps, r: await svc.start("u1", { token: p.preview.token, acknowledgements: ACK }) };
+  };
+  it("a paused account adds nobody", async () => {
+    const { deps, r } = await start(["outreach_paused"]);
+    expect(r).toMatchObject({ ok: false, status: 423, code: "outreach_paused" });
+    expect(deps.lemlist.addLead).not.toHaveBeenCalled();
+  });
+  it("a pause that cannot be checked adds nobody", async () => {
+    const { deps, r } = await start(["outreach_pause_unverified"]);
+    expect(r).toMatchObject({ ok: false, status: 503, code: "outreach_pause_unverified" });
+    expect(deps.lemlist.addLead).not.toHaveBeenCalled();
+  });
+  it("a pause part-way stops before the next contact and says so", async () => {
+    const { deps, r } = await start([null, "outreach_paused"]);
+    expect(r).toMatchObject({ ok: true, added: 1, stopped: "outreach_paused", warning: expect.stringMatching(/paused/i) });
+    expect(deps.lemlist.addLead).toHaveBeenCalledTimes(1);
   });
 });

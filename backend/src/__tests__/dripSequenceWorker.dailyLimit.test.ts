@@ -10,6 +10,8 @@ import { processDueEnrollments, heldNoteKey } from '../services/dripSequenceWork
 import { SenderDailyLimitExceededError, SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 
 jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -605,5 +607,38 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     const shown = /^Your sequence "(.*)" is not sending/.exec(subject)![1];
     expect(shown.length).toBe(80);
     expect(shown.startsWith('Spring Bcc: x y')).toBe(true);
+  });
+});
+
+describe('dripSequenceWorker - the account-level outreach pause (ENG-3401)', () => {
+  const pause = jest.requireMock('../services/outreachPause');
+  const linkedInSequence = { ...emailSequence, steps: [{ stepId: 'step-1', stepNumber: 1, name: 'DM', channel: 'linkedin', delayDays: 0, message: 'Hi' }] };
+  const heldMinutes = () => (new Date(mockDb.snoozeEnrollment.mock.calls[0][1]).getTime() - Date.now()) / 60000;
+
+  it.each([['an email', emailSequence], ['a LinkedIn', linkedInSequence]])('holds %s step at its place: nothing sent, no error, not failed, looked at again in about half an hour', async (_n, sequence) => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue(sequence as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    pause.assertOutreachNotPaused.mockRejectedValueOnce(new pause.OutreachPausedError('sequence'));
+
+    const stats = await processDueEnrollments();
+
+    expect(stats).toEqual({ processed: 1, sent: 0, skipped: 0, exited: 0, errors: 0 });
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(jest.requireMock('../services/linkedInOutreachService').linkedInOutreachService.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(heldMinutes()).toBeGreaterThan(29);
+    expect(heldMinutes()).toBeLessThan(36);
+    for (const fn of ['exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'releaseEnrollmentClaim'] as const) expect(mockDb[fn]).not.toHaveBeenCalled();
+  });
+
+  it('a pause that lands between the step starting and the send is held the same way, not snoozed to midnight', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue(emailSequence as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    mockSendAsSender.mockRejectedValue(new pause.OutreachPausedError('s-1'));
+    const stats = await processDueEnrollments();
+    expect(stats.errors).toBe(0);
+    expect(heldMinutes()).toBeLessThan(36);
   });
 });
