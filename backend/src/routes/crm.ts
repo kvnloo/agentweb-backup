@@ -5965,6 +5965,12 @@ router.get('/sender-emails', async (req: Request, res: Response) => {
     // Also attach today's send usage against each sender's effective cap
     // (ENG-265) so the settings UI can show "warming up" / "N/limit today"
     // without a second round trip.
+    // ENG-3401: two entries for one mailbox share one counter, so both show the mailbox's real count.
+    const { sendersForMailbox, mailboxCounterId } = await import('../services/directSendCap');
+    const counterIdOf = (s: CrmSender): string => {
+      const entries = isMailboxSender(s) ? sendersForMailbox(config.senders, s.connectedAccountId ?? s.email) : [];
+      return entries.length > 0 ? mailboxCounterId(entries) : s.id;
+    };
     const senders = await Promise.all(config.senders.map(async (s) => {
       const limit = effectiveDailyLimit(s);
       // A rejected usage read must not blank the whole sender list — none of the rest of this
@@ -5972,7 +5978,7 @@ router.get('/sender-emails', async (req: Request, res: Response) => {
       // defensive-fallback pattern already used for connected_accounts above and
       // resendService.getDomain in GET /email-domains.
       const usage = limit !== null
-        ? await senderUsageTracker.getUsage(userId, s.id).catch((err: any) => {
+        ? await senderUsageTracker.getUsage(userId, counterIdOf(s)).catch((err: any) => {
             console.warn(`[crm] getUsage failed for sender ${s.id}:`, err?.message || err);
             return null;
           })
