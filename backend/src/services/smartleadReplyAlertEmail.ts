@@ -22,6 +22,7 @@ export interface SmartleadReplyAlertInput {
   /** The contact's address, when there is one. */
   leadEmail?: string;
   listName: string;
+  /** The campaign; for a LinkedIn reply, the sequence. */
   campaignName?: string;
   /** The subject of the reply. */
   replySubject?: string;
@@ -87,8 +88,8 @@ export const formatUtcTime = (iso: string | undefined): string | undefined => {
 };
 
 const FOOTER = "You are getting this because this lead list sends an alert for new replies. You can turn it off in the lead list's settings in AgentWeb.";
-const noteWithReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "The sequence has stopped for this contact. Open LinkedIn to answer." : `${product} keeps the full thread. Open your ${product} inbox to answer.`;
-const noteWithoutReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "The sequence has stopped for this contact. Open LinkedIn to read the reply and answer." : `${product} keeps the full reply. Open your ${product} inbox to read it and answer.`;
+const noteWithReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "This sequence has stopped for this contact. Open LinkedIn to answer." : `${product} keeps the full thread. Open your ${product} inbox to answer.`;
+const noteWithoutReply = (product: ReplyAlertProduct) => product === "LinkedIn" ? "This sequence has stopped for this contact. Open LinkedIn to read the reply and answer." : `${product} keeps the full reply. Open your ${product} inbox to read it and answer.`;
 /** The most of a reply the email shows. */
 const REPLY_SHOWN_MAX = 600;
 const REPLY_SHOWN_LINES = 15;
@@ -131,7 +132,7 @@ export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): 
 
   const rows: Array<[string, string]> = [];
   const campaign = oneLine(input.campaignName, 160);
-  if (campaign) rows.push(["Campaign", campaign]);
+  if (campaign) rows.push([product === "LinkedIn" ? "Sequence" : "Campaign", campaign]);
   const list = oneLine(input.listName, 160);
   if (list) rows.push(["Lead list", list]);
   const replySubject = oneLine(input.replySubject, 200);
