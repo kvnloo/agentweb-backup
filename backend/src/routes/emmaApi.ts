@@ -380,6 +380,9 @@ router.post('/email', async (req: Request, res: Response) => {
         break;
       }
       case 'send': {
+        const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../services/outreachReadiness');
+        const purpose = sendPurposeOf(req.body.purpose);
+        if (!purpose) return res.status(400).json({ code: 'purpose_invalid', message: PURPOSE_INVALID_MESSAGE });
         // ENG-673: an address-only send must not reach a contact marked do-not-contact.
         const { blockedRecipients, blockedMessage, contactCheckFailureMessage, unreadableRecipientError, tooManyRecipientsError } = await import('../services/contactGuard');
         let blocked: string[];
@@ -397,7 +400,6 @@ router.post('/email', async (req: Request, res: Response) => {
         // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
         {
           const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage, stoppedMessage, stopUnverifiedMessage } = await import('../services/outreachReadiness');
-          const { authorOfMessage } = await import('../services/outreachStop');
           let gate;
           try {
             const { loadSenderConfig } = await import('../services/crmSenderService');
@@ -407,7 +409,9 @@ router.post('/email', async (req: Request, res: Response) => {
               userIds: [userId(req), ownerUserId], recipients: [req.body.to, req.body.cc, req.body.bcc],
               senderEmail: sender?.email ?? (String(req.body.account_id ?? '').includes('@') ? req.body.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-              answering: () => authorOfMessage(provider, ownerUserId, req.body.account_id, req.body.reply_to_message_id),
+              // ENG-3401: this route cannot tell whether a person is present (a scheduled run calls it the same way), so it never makes the exception for answering a
+              // stopped person's own message: that is only the in-product email tool, in an attended chat.
+              purpose,
             });
           } catch (e) {
             console.error('[emmaApi] email validation check failed, not sending:', e);
@@ -451,10 +455,12 @@ router.post('/email', async (req: Request, res: Response) => {
           cc: req.body.cc,
           bcc: req.body.bcc,
           replyToMessageId: req.body.reply_to_message_id,
-          ...(req.body.reply_to_message_id ? {} : { outreach: true }), // ENG-3401: answering a message is a conversation, not outreach
+          ...(purpose === 'outreach' ? { outreach: true } : {}), // ENG-3401: recorded so a reply to it is seen (Gmail)
           isHtml: req.body.is_html,
         });
-        result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId };
+        const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+        recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email', purpose });
+        result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId, purpose };
         break;
       }
       default:

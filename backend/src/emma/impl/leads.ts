@@ -2612,8 +2612,12 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean; unattended?: boolean } = {}): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean; unattended?: boolean; purpose?: unknown } = {}): Promise<any> {
     try {
+      // ENG-3401: outreach (the default) is kept from people who replied to earlier outreach; transactional is not, and is still refused to do-not-contact.
+      const { sendPurposeOf, PURPOSE_INVALID_MESSAGE } = await import('../../services/outreachReadiness');
+      const purpose = sendPurposeOf(opts.purpose);
+      if (!purpose) return { success: false, message: 'Invalid purpose', error: PURPOSE_INVALID_MESSAGE };
       const { crmDb } = await import('../../services/db');
 
       // Verify list ownership
@@ -2750,7 +2754,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       {
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');
         const refusal = await outreachGateRefusal(
-          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead), purpose },
           opts.acknowledgeUnverified === true, { userId, unattended: opts.unattended === true },
         );
         if (refusal) return refusal;
@@ -2780,7 +2784,8 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           subject: draft.subject,
           html: draft.htmlContent,
           text: draft.textContent,
-          outreach: true,
+          ...(purpose === 'outreach' ? { outreach: true } : {}),
+          purpose,
         });
         emailId = sendResult.messageId;
       } catch (error) {
@@ -2823,6 +2828,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         success: true,
         message: `Email sent successfully to ${lead.email}`,
         emailId,
+        purpose,
         to: lead.email,
         from: sender.email,
         subject: draft.subject

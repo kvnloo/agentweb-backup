@@ -1,5 +1,5 @@
 import { recipientTrust } from './contactGuard';
-import { stoppedRecipients } from './outreachStop';
+import { stoppedRecipients, type Answering } from './outreachStop';
 import { youngSenderWarning } from './senderDomainAge';
 import type { EmailTrust } from './emailTrust';
 
@@ -11,7 +11,7 @@ import type { EmailTrust } from './emailTrust';
  * - An address validation has found undeliverable is refused outright.
  * - An address with no validation result (or a risky one), or a sender on a young domain with no warm-up, needs the user's yes: the answer says how
  *   many, and the caller must ask the user and send again with `acknowledge_unverified`.
- * - A person who replied to our outreach is not written to by an agent, except to answer their own message (setting `reply_stops_outreach_mode`, see outreachStop).
+ * - A person who replied to our outreach is not written to by an agent, except, in an attended run, to answer their own message once (setting `reply_stops_outreach_mode`, see outreachStop).
  */
 
 export interface OutreachCheck {
@@ -28,6 +28,13 @@ export interface OutreachCheck {
   stopUnverified?: true;
 }
 
+/** What an agent says an email is. Outreach (the default) is kept from people who replied to earlier outreach and its replies are watched; transactional is neither, and is still refused to do-not-contact. */
+export type SendPurpose = 'outreach' | 'transactional';
+/** The `purpose` argument of an agent's email tool: outreach when not given; anything else is refused (null). */
+export const sendPurposeOf = (value: unknown): SendPurpose | null =>
+  value === undefined || value === null || value === '' ? 'outreach' : value === 'outreach' || value === 'transactional' ? value : null;
+export const PURPOSE_INVALID_MESSAGE = 'Not sent: purpose must be "outreach" or "transactional". Cold or sales email is outreach.';
+
 export interface OutreachInput {
   userIds: Array<string | undefined>;
   recipients: unknown[];
@@ -37,8 +44,10 @@ export interface OutreachInput {
   leadTrust?: EmailTrust;
   /** Judge only this address: a send to ONE lead's address (o'brien@ also reads as brien@, which may be another lead's). */
   exactAddress?: string;
-  /** Reads who wrote the message this send answers (outreachStop.authorOfMessage); asked only when a recipient is stopped. */
-  answering?: () => Promise<string | null>;
+  /** The message this send answers (outreachStop.answeredMessage reads it, only when a recipient is stopped). Its `answered` is set when the caller must claim the answer. */
+  answering?: Answering;
+  /** Transactional: the reply stop is not checked (everything else is). */
+  purpose?: SendPurpose;
 }
 
 export const EMPTY_OUTREACH_CHECK: OutreachCheck = { leads: 0, undeliverable: [], risky: [], unvalidated: [], senderWarnings: [], needsConfirmation: false };
@@ -47,9 +56,9 @@ export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck
   const check = await checkTrust(input);
   try {
     const exact = input.exactAddress?.trim().toLowerCase();
-    const stopped = await stoppedRecipients(input.userIds, input.recipients, input.answering);
-    const theirs = exact && stopped.includes(exact) ? [exact] : stopped;
-    return theirs.length > 0 ? { ...check, stopped: theirs } : check;
+    if (input.purpose === 'transactional') return check;
+    const stopped = await stoppedRecipients(input.userIds, exact ? [exact] : input.recipients, input.answering); // a send to ONE lead's address judges only that address
+    return stopped.length > 0 ? { ...check, stopped } : check;
   } catch (e) {
     console.error('[outreachGate] could not check who replied, not sending:', e instanceof Error ? e.name : 'UnknownError');
     return { ...check, stopUnverified: true };
@@ -78,9 +87,11 @@ export const undeliverableMessage = (addresses: string[]): string =>
 
 /** What an agent is told when somebody it wants to write to has replied to our outreach. */
 export const stoppedMessage = (addresses: string[]): string =>
-  `Not sent: ${addresses.join(', ')} replied to an earlier outreach email, so automated outreach to ${addresses.length === 1 ? 'this person is' : 'these people is'} stopped. `
-  + 'Do not try to reach them another way. To answer what they wrote, reply to their own message (the email tool with reply_to_message_id set to its id, to nobody else who is stopped). '
-  + 'For anything else tell the user: a person can bring them back on the contact page in the CRM.';
+  `Not sent: ${addresses.join(', ')} replied to an earlier outreach email, so automated outreach to them is stopped. `
+  + 'Do not try to reach them another way. While the user is in this conversation you may answer what they wrote once: reply to their own latest message (the email tool with reply_to_message_id set to its id, to nobody else who is stopped). '
+  + 'Not in a scheduled or unattended run, and not if they said they are not interested. For anything else tell the user: a person can bring them back on the contact page in the CRM.';
+/** The agent already answered that message once. */
+export const alreadyAnsweredMessage = 'Not sent: that message from a person who replied to your outreach has already been answered by an agent. Tell the user; a person can write to them, or bring them back on the contact page in the CRM.';
 export const stopUnverifiedMessage = 'Not sent: could not check whether a recipient has replied to earlier outreach, so nothing was sent. Tell the user and let them decide; do not retry in a loop and do not try to reach this person another way.';
 
 /** What the agent is told when the validation lookup itself failed (the send is refused, not attempted). */
