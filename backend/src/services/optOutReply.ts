@@ -115,7 +115,8 @@ export function isPersonalMail(m: Pick<ThreadMessage, 'labelIds' | 'fromMailbox'
 /** A longer mail is not read: its end, which could change the meaning of its start, would be out of sight. */
 const MAX_BODY = 200 * 1024;
 const MAX_LINES = 5000;
-const MAX_OWN_LINES = 40;
+/** The person's own lines with their signature and notice, which often run to fifty or more; what is left after those are removed is capped by MAX_WORDS_TEXT. */
+const MAX_OWN_LINES = 250;
 /** A request to stop is short. */
 const MAX_WORDS_TEXT = 400;
 
@@ -163,7 +164,7 @@ const DEVICE_LINE = /^(?:sent from (?:my |the )?[\w][\w .'-]{0,40}|sent via [\w 
 const NOTICE_LINE = /^\W{0,5}(?:confidentiality (?:notice|note|statement)|confidential(?:ity)?\s*:|disclaimer\b|hipaa (?:notice|confidentiality)|this (?:e-?mail|message|communication|transmission)[^.]{0,60}\b(?:confidential|intended|privileged|may contain|contains))/i;
 const SIGN_OFF = /^(?:thanks|thank you|many thanks|thx|regards|best|best regards|kind regards|warm regards|with regards|best wishes|cheers|sincerely|sincerely yours|yours truly|respectfully)[,.!]?$/i;
 /** A word that belongs to a sentence, not to a name, a title or an address. */
-const SENTENCE_WORD = /^(?:i|i'm|im|i'll|i'd|me|my|you|your|we|us|our|it|they|he|she|not|no|don't|dont|do|does|did|is|are|was|if|when|but|until|unless|except|because|please|just|only|yes|ok|okay|can|could|will|would|should|let|call|reply|wait|actually|unsubscribe|remove|stop)$/i;
+const SENTENCE_WORD = /^(?:maybe|perhaps|later|instead|i|i'm|im|i'll|i'd|me|my|you|your|we|us|our|it|they|he|she|not|no|don't|dont|do|does|did|is|are|was|if|when|but|until|unless|except|because|please|just|only|yes|ok|okay|can|could|will|would|should|let|call|reply|wait|actually|unsubscribe|remove|stop)$/i;
 
 /** A line of a signature: a name, a title, a company, an address, a phone number, a link. Never a sentence. */
 function isSignatureLine(line: string): boolean {

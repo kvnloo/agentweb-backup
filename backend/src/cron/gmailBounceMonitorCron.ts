@@ -50,6 +50,8 @@ async function runOptOutPass(mailboxes: Mailbox[], after: Date): Promise<void> {
     if (mode === 'off') return;
     for (const { userId, accountId } of mailboxes) {
       if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
+      mode = await withTimeout(getReplyOptOutMode(), 30 * 1000); // read again for each mailbox: switching it off stops a pass that is under way
+      if (mode === 'off') break;
       const flight = `${userId}|${accountId}`;
       if (optOutInFlight.has(flight)) continue;
       try {
