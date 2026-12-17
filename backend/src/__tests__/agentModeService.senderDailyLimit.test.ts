@@ -177,3 +177,18 @@ describe('sendEmailFromConfiguredSender — daily-cap enforcement (ENG-265)', ()
     expect(mockReleaseSend).not.toHaveBeenCalled();
   });
 });
+
+describe('a mailbox whose limit cannot be read (ENG-3401)', () => {
+  it('both tools send nothing and say it could not be checked, not that a limit was reached', async () => {
+    (settingsService.getSetting as jest.Mock).mockImplementation(async (name: string) => name === `crm_sender_emails_${OWNER}`
+      ? { settingValue: JSON.stringify({ senders: [{ id: 'box', email: 'me@gmail.com', senderType: 'gmail', connectedAccountId: 'me@gmail.com', dailyLimit: '0' }], defaultSenderId: 'box' }) }
+      : null);
+    const direct = await (agentModeService as any).sendEmailFromConfiguredSender(OWNER, { to: 'someone@external.com', subject: 'Hello', html: '<p>Hi</p>' });
+    expect(direct).toEqual(expect.objectContaining({ success: false, reason: 'mailbox_limit_unverified', code: 503 }));
+    const lead = await (agentModeService as any).sendEmailToLead('list-1', 'lead-1', OWNER);
+    expect(lead.success).toBe(false);
+    expect(lead.message).toContain('Could not check the daily sending limit');
+    expect(mockProviderSendEmail).not.toHaveBeenCalled();
+    expect(mockReserveSend).not.toHaveBeenCalled();
+  });
+});
