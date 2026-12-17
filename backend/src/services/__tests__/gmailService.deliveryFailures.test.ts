@@ -62,6 +62,13 @@ describe('gmailService.getSentRecipients and findDeliveryFailures details', () =
     expect(r?.recipients).toEqual(["o'brien@x.com", 'lee@y.com']);
   });
 
+  it('a quoted local part is not read as the address inside it, and a quoted display name that contains an address is not a recipient', async () => {
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    mockGet.mockResolvedValue({ data: { id: 's1', payload: { headers: [{ name: 'To', value: '"x<victim@live.example>"@evil.example, "boss@corp.com" <pat@contractor.com>, "Lee, Kim" <kim@y.com>' }, { name: 'Subject', value: 'Hi' }] } } });
+    const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<a@b>');
+    expect(r?.recipients).toEqual(['pat@contractor.com', 'kim@y.com']);
+  });
+
   it('reads further pages past handled ids, up to max, and passes the page token', async () => {
     mockList
       .mockResolvedValueOnce({ data: { messages: [{ id: 'seen1' }, { id: 'seen2' }], nextPageToken: 'p2' } })

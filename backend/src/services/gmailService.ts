@@ -670,7 +670,7 @@ export class GmailService implements IEmailService {
       gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From'] })
     );
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
-    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.matchAll(/[^\s<>,;"]+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase().replace(/^'+/, '')).filter((r) => /^[^@\s]+@[^@\s]+$/.test(r)); // an apostrophe is part of a real local part (o'brien@x.com)
+    const recipients = [...`${header('to')}, ${header('cc')}, ${header('bcc')}`.replace(/"(?:[^"\\]|\\.)*"/g, ' ').matchAll(/[^\s<>,;"]+@[^\s<>,;"']+/g)].map((r) => r[0].toLowerCase().replace(/^'+/, '')).filter((r) => /^[^@\s]+@[^@\s]+$/.test(r)); // an apostrophe is part of a real local part (o'brien@x.com)
     return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from') };
   }
 

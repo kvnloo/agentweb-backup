@@ -1,5 +1,5 @@
 /** ENG-3401: pure rules — which messages count as the lead's reply, and which bounces mean a dead address. */
-import { classifyNativeBounce, classifyNativeBounceWithBasis, evaluateSentThread, isAuthenticGmailNotice, reportForRecipient } from '../dripNativeMailCheck';
+import { classifyNativeBounce, classifyNativeBounceWithBasis, evaluateSentThread, isAuthenticGmailNotice, plainMailbox, provableFailedRecipients, reportForRecipient } from '../dripNativeMailCheck';
 import type { ThreadMessage } from '../emailProviderService';
 
 const LEAD = 'lead@contractor.com';
@@ -558,6 +558,9 @@ describe('only Gmail\'s own notice can write a lead off', () => {
     ['two To headers', { ...ok, toHeaders: ['me@ourco.com', 'me@ourco.com'] }],
     ['a To header with two addresses', { ...ok, toHeaders: ['me@ourco.com, eve@other.example'] }],
     ['a To header with our address only in a display name', { ...ok, toHeaders: ['"me@ourco.com" <eve@other.example>'] }],
+    ['a quoted local part that contains our address (it is Eve\'s own mailbox)', { ...ok, toHeaders: ['"x<me@ourco.com>"@evil.example'] }],
+    ['a quoted local part with our address between words', { ...ok, toHeaders: ['"a me@ourco.com b"@evil.example'] }],
+    ['a comment around our address', { ...ok, toHeaders: ['eve@other.example (me@ourco.com)'] }],
   ])('refuses %s', (_name, m) => expect(isAuthenticGmailNotice(m as any, ME)).toBe(false));
 
   it('refuses everything when nobody is known to have been the sender of the email the notice is about', () => {
@@ -628,6 +631,44 @@ describe('a notice only proves a lead dead through a delivery-status block that 
   it('a carriage return, line or paragraph separator inside report text does not start a new field', () => {
     const forged = 'Action: failed\nStatus: 5.0.0\nDiagnostic-Code: smtp; 554 blocked\rFinal-Recipient: rfc822; pat@contractor.com\u2028Status: 5.1.1';
     expect(genuine5('pat@contractor.com', forged).byCode).toBe(false);
+  });
+});
+
+describe('strict address reading in the proof path', () => {
+  it.each([
+    ['pat@contractor.com', 'pat@contractor.com'],
+    ['Pat <Pat@Contractor.com>', 'pat@contractor.com'],
+    ['"Pat O\'Brien" <pat@contractor.com>', 'pat@contractor.com'],
+    ['  "Sales Team" <sales@ourco.com> ', 'sales@ourco.com'],
+  ])('plainMailbox reads %j', (value, expected) => expect(plainMailbox(value)).toBe(expected));
+
+  it.each([
+    '"x<victim@live.example>"@evil.example',
+    '"a victim@live.example b"@evil.example',
+    'a@b.com, c@d.com',
+    'Pat <a@b.com> (c@d.com)',
+    'victim@live.example <eve@evil.example>',
+    '<a@b.com> <c@d.com>',
+    '',
+  ])('plainMailbox refuses %j', (value) => expect(plainMailbox(value)).toBeNull());
+
+  const notice = (over: Record<string, unknown>) => ({ id: 'n', isCorrelatedSend: false, fromMailbox: false, from: 'x', subject: 's', headers: {}, bodyText: '', ...over }) as any;
+
+  it('provableFailedRecipients takes only plainly written addresses from Final-Recipient and X-Failed-Recipients', () => {
+    expect(provableFailedRecipients(notice({ deliveryStatusText: 'Final-Recipient: rfc822; Pat@Contractor.com\nAction: failed', headers: { 'x-failed-recipients': 'lee@x.com, Kim <kim@y.com>' } }))).toEqual(['pat@contractor.com', 'lee@x.com', 'kim@y.com']);
+    expect(provableFailedRecipients(notice({ deliveryStatusText: 'Final-Recipient: rfc822; "x<victim@live.example>"@evil.example\nAction: failed', headers: { 'x-failed-recipients': '"x<victim@live.example>"@evil.example' } }))).toEqual([]);
+  });
+
+  it('a block whose Original-Recipient is the lead but whose Final-Recipient is someone else cannot supply the lead\'s status code', () => {
+    const report = 'Original-Recipient: rfc822; pat@contractor.com\nFinal-Recipient: rfc822; nobody@evil.example\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 5.1.1 user unknown';
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: '', deliveryStatusText: report }, 'pat@contractor.com');
+    expect(r.byCode).toBe(false);
+  });
+
+  it('a co-recipient\'s "access denied" words in the body cannot make this lead\'s own 5.4.1 a proven dead address', () => {
+    const report = 'Final-Recipient: rfc822; pat@contractor.com\nAction: failed\nStatus: 5.4.1\nDiagnostic-Code: smtp; 554 5.4.1 Unable to route';
+    const r = classifyNativeBounceWithBasis({ subject: 'Undeliverable', bodyText: 'lee@x.com: 550 5.4.1 Recipient address rejected: Access denied', deliveryStatusText: report }, 'pat@contractor.com');
+    expect(r.byCode).toBe(false);
   });
 });
 
