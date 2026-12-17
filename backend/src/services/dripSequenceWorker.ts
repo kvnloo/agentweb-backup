@@ -133,6 +133,14 @@ export class PinnedLinkedInAccountNotConnectedError extends Error {
   }
 }
 
+/** A LinkedIn step with no pinned account, and no LinkedIn account of the owner's own that is connected. */
+export class NoOwnLinkedInAccountError extends Error {
+  constructor(userId: string) {
+    super(`No LinkedIn account of their own is connected for user ${userId}`);
+    this.name = 'NoOwnLinkedInAccountError';
+  }
+}
+
 type DripPassStats = {
   processed: number;
   sent: number;
@@ -242,14 +250,14 @@ async function runDuePass(): Promise<DripPassStats> {
         const retryAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (not yet connected)`);
-      } else if (err instanceof PinnedLinkedInAccountNotConnectedError) {
+      } else if (err instanceof PinnedLinkedInAccountNotConnectedError || err instanceof NoOwnLinkedInAccountError) {
         // A config problem the owner has to fix (re-pick or reconnect the account). Retrying every 5-minute
         // tick cannot succeed and only burns claims and log noise, so back off. Deliberately SHORT (30 min,
         // not the 6h used for 'not yet connected'): editing a sequence does not reset an enrollment's
         // nextSendAt, so a long snooze would delay sending long after the user has fixed the step.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
-        console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (pinned LinkedIn account not connected)`);
+        console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.name})`);
       } else if (err instanceof LinkedInWriteDeferredError) {
         // ENG-2529: the shared LinkedIn gate refused the send. Defer — do not fail, do not advance —
         // so the step is sent once the pacer/daily cap has room.
@@ -798,13 +806,10 @@ async function sendLinkedInStep(
       throw new PinnedLinkedInAccountNotConnectedError(step.stepNumber, enrollment.userId);
     }
   }
+  // ownOnly: a message must never go out under a stranger's name, so never from the site-wide shared pool.
   const accountId = step.linkedInAccountId
-    || await linkedInOutreachService.resolveAccountId(enrollment.userId);
-
-  if (!accountId) {
-    console.error(`[dripWorker] LinkedIn step failed for enrollment ${enrollment.enrollmentId}: no LinkedIn account available`);
-    throw new Error(`No LinkedIn account available for user ${enrollment.userId}`);
-  }
+    || await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
+  if (!accountId) throw new NoOwnLinkedInAccountError(enrollment.userId);
 
   assertStepRenderable({ ...step, channel: 'linkedin' }); // ENG-3401: before the daily slot is reserved and anything is sent
   const messageText = substituteVariables(step.messageText ?? '', msgVars);
@@ -836,27 +841,19 @@ async function sendLinkedInStep(
 
 /**
  * ENG-2529: every drip LinkedIn write goes through the same gate as the agent tool and CRM routes.
- * An account the sequence owner owns or shares gets the full gate (daily cap + hourly pacer);
- * a shared-pool fallback account has no owner record to reserve a daily slot against, so it is
- * still held to the per-account hourly pacer. Which account is used stays with ENG-1759/ENG-2347.
+ * The last check before a write: an account that is not the sequence owner's own, or shared with
+ * them in their organization, is refused here whatever chose it.
  * Throws LinkedInWriteDeferredError on refusal so the caller never sends.
  */
 export async function paceDripLinkedInWrite(userId: string, accountId: string, action: 'send-message' | 'send-invite'): Promise<() => Promise<void>> {
   const { resolveLinkedInAccountForWrite, paceLinkedInWrite, releaseLinkedInDailySlot } = await import('./agentMode/linkedInDailyVolumeGate');
   const resolved = await resolveLinkedInAccountForWrite(userId, accountId);
-  if (resolved) {
-    const paced = await paceLinkedInWrite(action, resolved, accountId);
-    if (paced.refusal) {
-      throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId);
-    }
-    return () => releaseLinkedInDailySlot(action, resolved, accountId, paced.reservedWindowStartedAt);
+  if (!resolved) throw new NoOwnLinkedInAccountError(userId);
+  const paced = await paceLinkedInWrite(action, resolved, accountId);
+  if (paced.refusal) {
+    throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId);
   }
-  const { reserveWriteSlot } = await import('./linkedInWritePacer');
-  const slot = await reserveWriteSlot(accountId);
-  if (!slot.allowed) {
-    throw new LinkedInWriteDeferredError('write_pacer', String(slot.reason ?? 'write pacer refused'), accountId);
-  }
-  return async () => {};
+  return () => releaseLinkedInDailySlot(action, resolved, accountId, paced.reservedWindowStartedAt);
 }
 
 async function checkExitConditions(
@@ -1054,7 +1051,7 @@ async function checkExitConditions(
       ?? canonicalLinkedInProfile(enrollment.leadEmail);
     if (linkedInUrl) {
       try {
-        const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId);
+        const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
         if (accountId) {
           let providerId = enrollment.linkedInProviderId;
           if (!providerId) {
