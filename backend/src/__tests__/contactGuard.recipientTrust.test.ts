@@ -236,6 +236,13 @@ describe('recipientTrust', () => {
     expect(unreadableRecipientError).not.toMatch(/another way/);
   });
 
+  it('a recipient entry that is too long to read gets the same "write a plain address" message (a retry cannot fix it), from either guard', () => {
+    const { contactCheckFailureMessage, unreadableRecipientError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against do-not-contact'))).toBe(unreadableRecipientError);
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against email validation'))).toBe(unreadableRecipientError);
+    expect(unreadableRecipientError).toMatch(/very long entry/);
+  });
+
   it('more than 1,000 recipients get the "split it into smaller sends" message from either guard, not "could not check"', () => {
     const { contactCheckFailureMessage, unverifiedContactError, tooManyRecipientsError } = require('../services/contactGuard');
     expect(contactCheckFailureMessage(new Error('Too many recipients to check against do-not-contact'))).toBe(tooManyRecipientsError);
