@@ -233,6 +233,52 @@ export function toolListRead(headers) {
   } catch (e) { failOpen(e); }
 }
 
+let warnedUsage = false;
+// The kit instance and log state the current batch of usage rows was queued on: if the kit is restarted in between (a failed sign-up log write does that), those rows are gone.
+let usageBatch = null;
+/** True when usage could be recorded at all: the kit is on, a connection key is set, and the salt and the key secret are usable (checked before any database read). */
+export function usageReady() {
+  try {
+    const { sender } = init();
+    const e = withSecret({ AIM_ENABLED: process.env.AIM_ENABLED, AIM_SECRET: process.env.AIM_SECRET, AIM_SALT: process.env.AIM_SALT, AIM_KEYS_SECRET: process.env.AIM_KEYS_SECRET });
+    const usable = (v) => typeof v === 'string' && v.length >= 32;
+    return !!sender && enabled(e) && usable(e.AIM_SALT) && usable(e.AIM_KEYS_SECRET);
+  } catch (e) { failOpen(e); return false; }
+}
+
+/** Queue a whole-day total. Nothing is sent until finishDailyKeyUsage. No account or key ids go into logs; a refused input is said once per process, with the kit's reason word. */
+export function recordDailyKeyUsage({ accountId, keyId, day, calls }) {
+  const { aim, sender } = init();
+  if (!sender) return;
+  if (!usageBatch || usageBatch.aim !== aim) usageBatch = { aim, before: logTrouble(aim) }; // the baseline is taken before the first row of the batch is queued
+  const r = aim.usage({ accountId, keyId, day, calls });
+  if (r?.ok !== true && !['missing_secret', 'skipped', 'off', 'not_set'].includes(r?.error) && !warnedUsage) {
+    warnedUsage = true;
+    console.warn(`[zoma-daily-usage] a usage row was refused: ${r?.error ?? 'unknown'}`);
+  }
+}
+
+/**
+ * After a day's rows are queued: writes them to disk and sends them now (not on the kit's hourly timer, which dies with the instance on a deploy). Throws unless the platform took
+ * the rows (a failed log write, a kit restarted since the rows were queued, a busy answer, an outage), so the caller does not mark the day done: it tries again. Rows already on disk are
+ * not queued twice: after a failure the caller calls this again WITHOUT queueing (an error with `requeue: true` says the rows are gone and must be queued again).
+ */
+export async function finishDailyKeyUsage() {
+  const { aim, sender } = init();
+  if (!sender) return;
+  if (usageBatch && usageBatch.aim !== aim) {
+    usageBatch = null;
+    throw Object.assign(new Error('Usage rows were lost (the kit restarted)'), { requeue: true });
+  }
+  await aim.flush();
+  if (usageBatch && logTrouble(aim) !== usageBatch.before) {
+    usageBatch = null;
+    throw Object.assign(new Error('Usage log write failed'), { requeue: true }); // no kit reset: aim.usage() keeps no memory per kit, and a reset would also forget sign-ups already written
+  }
+  usageBatch = null; // the rows are on disk now: a later kit restart cannot lose them, and a retry only sends
+  if (!(await sendQueuedNow(sender))) throw new Error('Usage not delivered');
+}
+
 /** Waits, at most `ms`, for sends still running, so that shutdown does not cut one off. */
 export function signupSendsSettled(ms = 3000) {
   let timer;

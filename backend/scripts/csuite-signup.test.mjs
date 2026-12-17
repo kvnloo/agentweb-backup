@@ -40,7 +40,7 @@ test('real kit deduplicates account events and omits PII; invalid codes are drop
 function runSignups(script, extraEnv = {}) {
   const logDir = mkdtempSync(path.join(tmpdir(), 'aim-send-'));
   const child = `
-    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead, paid, refunded, liveKeyReady } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
+    const { deliverSignups, signupSendsSettled, carriedCode, deliveryReady, toolListRead, paid, refunded, liveKeyReady, usageReady, recordDailyKeyUsage, finishDailyKeyUsage } = await import(${JSON.stringify(new URL('../src/aim-signup.mjs', import.meta.url).href)});
     const signup = (accountId, extra = {}) => deliverSignups([{ accountId, createdAt: new Date().toISOString(), ...extra }]);
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const until = async (what, done) => { for (let i = 0; i < 100 && !done(); i++) await pause(50); if (!done()) throw new Error('never happened: ' + what); };
@@ -436,4 +436,78 @@ test('liveKeyReady is true only when the kit is on and both the salt and the key
   assert.equal(ask({ AIM_KEYS_SECRET: 'short' }), false);
   assert.equal(ask({ AIM_KEYS_SECRET: 'k'.repeat(40), AIM_ENABLED: '0' }), false);
   assert.equal(ask({ AIM_KEYS_SECRET: 'k'.repeat(40), AIM_SECRET: '' }), false); // no connection key: no sender
+});
+
+const KEYS = { AIM_KEYS_SECRET: 'k'.repeat(40) };
+
+test('usageReady is true only when the kit is on and both the salt and the key secret are usable (production today has no key secret)', () => {
+  const ask = (env) => runSignups('out({ ready: usageReady() })', env).ready;
+  assert.equal(ask({}), false);
+  assert.equal(ask(KEYS), true);
+  assert.equal(ask({ AIM_KEYS_SECRET: 'short' }), false);
+  assert.equal(ask({ ...KEYS, AIM_ENABLED: '0' }), false);
+  assert.equal(ask({ ...KEYS, AIM_SECRET: '' }), false);
+});
+
+test('queued daily usage is sent at once by finishDailyKeyUsage (not on the hourly timer), and a real kit row carries no account or key id', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    const keyId = 'a55f4b5b-af64-4d3d-a7c6-4f45dfb90123';
+    recordDailyKeyUsage({ accountId: 'acct-1', keyId, day: '2025-12-31', calls: 7 });
+    await finishDailyKeyUsage();
+    const usage = sent.filter((r) => r.type === 'usage.daily');
+    out({ types: usage.map((r) => r.type), leaks: JSON.stringify(sent).includes('acct-1') || JSON.stringify(sent).includes(keyId), calls: usage.map((r) => r.data && r.data.calls) });
+  `, KEYS);
+  assert.deepEqual(out.types, ['usage.daily']);
+  assert.equal(out.leaks, false);
+  assert.deepEqual(out.calls, [7]);
+});
+
+test('a refused usage row is said once with the kit reason and nothing else; with no key secret nothing is said at all', () => {
+  const seen = (env) => {
+    const child = runSignups(`
+      const lines = [];
+      console.warn = (...a) => lines.push(a.join(' '));
+      globalThis.fetch = async () => reply(200);
+      for (let i = 0; i < 3; i++) recordDailyKeyUsage({ accountId: 'acct-1', keyId: 'a55f4b5b-af64-4d3d-a7c6-4f45dfb90123', day: 'not-a-day', calls: 1 });
+      out({ lines: lines.filter((l) => l.includes('zoma-daily-usage')) });
+    `, env);
+    return child.lines;
+  };
+  const withKeys = seen(KEYS);
+  assert.equal(withKeys.length, 1);
+  assert.doesNotMatch(withKeys[0], /acct-1|a55f4b5b/);
+  assert.deepEqual(seen({}), []);
+});
+
+test('daily usage that the platform does not take is a failure the caller can retry, and rows already written are sent again without being queued twice', () => {
+  const out = runSignups(`
+    const sent = [], ids = [];
+    let status = 503, ahead = 0;
+    const clock = Date.now.bind(Date);
+    Date.now = () => clock() + ahead;
+    globalThis.fetch = async (url, opts) => { for (const r of JSON.parse(opts.body).rows || []) { sent.push(r.e.type); if (r.e.type === 'usage.daily') ids.push(r.e.event_id); } return reply(status); };
+    recordDailyKeyUsage({ accountId: 'acct-1', keyId: 'a55f4b5b-af64-4d3d-a7c6-4f45dfb90123', day: '2025-12-31', calls: 3 });
+    let failed = false;
+    try { await finishDailyKeyUsage(); } catch { failed = true; }
+    status = 200;
+    ahead = 10 * 60 * 1000;                          // the kit backs off after an outage; the next check is far later than that
+    await finishDailyKeyUsage(); // the retry: no new row queued, the same rows go out
+    out({ failed, usageRowsSent: sent.filter((t) => t === 'usage.daily').length, distinctUsageRows: new Set(ids).size });
+  `, KEYS);
+  assert.equal(out.failed, true);
+  assert.ok(out.usageRowsSent >= 1);
+  assert.equal(out.distinctUsageRows, 1); // sent again, never queued twice
+});
+
+test('a full day of the most keys we allow is written and sent whole: the kit queue does not overflow', () => {
+  const out = runSignups(`
+    const ids = new Set();
+    globalThis.fetch = async (url, opts) => { for (const r of JSON.parse(opts.body).rows || []) if (r.e.type === 'usage.daily') ids.add(r.e.event_id); return reply(200); };
+    for (let i = 0; i < 900; i++) recordDailyKeyUsage({ accountId: 'acct-' + i, keyId: 'a55f4b5b-af64-4d3d-a7c6-' + String(i).padStart(12, '0'), day: '2025-12-31', calls: 1 });
+    await finishDailyKeyUsage();
+    out({ sent: ids.size });
+  `, KEYS);
+  assert.equal(out.sent, 900);
 });
