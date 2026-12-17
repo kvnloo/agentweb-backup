@@ -2,8 +2,15 @@ import type { AuthenticatedRequest } from '../middleware/auth';
 import { chatbotDb } from '../services/chatbotService';
 import { SCHEDULED_SESSION_HEADER } from './scheduledPublishConsentGuard';
 
-/** Session kinds a person opens and talks in (no type recorded is an ordinary chat). Every other kind runs on its own. */
+/** Session kinds a person opens and talks in (no type recorded is an ordinary chat). */
 const PERSON_SESSION_TYPES = new Set<unknown>([undefined, null, 'regular', 'predefined-work-plan']);
+/**
+ * Kinds a person opens from the Images, Videos, Books and Reports pages. The server also starts report and image sessions on its own; only the ones opened from the
+ * portal record the page they were opened from (agentModeController.createSession always stores one; routes/imageReports stores none).
+ */
+const PERSON_TYPES_WITH_A_PAGE = new Set<unknown>(['image-generation', 'video-generation', 'book-generation', 'report_generation']);
+const isPersonSession = (session: any) => PERSON_SESSION_TYPES.has(session.sessionType)
+  || (PERSON_TYPES_WITH_A_PAGE.has(session.sessionType) && !!session.pageIdentifier && session.pageIdentifier !== 'onboarding-ad-image');
 
 /**
  * ENG-3401: is this request an agent's call with no person to ask, so that a "the user said yes" flag in its body means nothing?
@@ -19,7 +26,7 @@ export async function agentCallHasNoUserToAsk(req: AuthenticatedRequest): Promis
   if (!sessionId) return true;
   try {
     const session: any = await chatbotDb.getChatSession(sessionId);
-    return !session || session.userId !== req.user?.userId || !PERSON_SESSION_TYPES.has(session.sessionType);
+    return !session || session.userId !== req.user?.userId || !isPersonSession(session);
   } catch (e) {
     console.error('[agentCallAttendance] could not read the session, treating the call as unattended:', e instanceof Error ? e.message : e);
     return true;

@@ -8,7 +8,7 @@ import bcrypt from "bcryptjs";
 import { fetchPublicHtml, SsrfBlockedError } from "../utils/ssrfGuard";
 import { authenticateToken } from "../middleware/auth";
 import { isAdmin } from "../middleware/admin";
-import { userDb, taskDb, subscriberDb, crmDb, orgDb } from "../services/db";
+import { userDb, taskDb, subscriberDb, crmDb, orgDb, type User } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
 import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
@@ -53,6 +53,7 @@ import { validateAnalyticsConfig } from "../services/analyticsConfigValidator";
 import { sweepUndeliverableDomains } from "../services/emailDeliverabilityService";
 import { isSessionList } from "../utils/sessionList";
 import { TABLE_PREFIX } from "../config/constants";
+import { plainAddressDomain } from "../services/senderAddressPolicy";
 
 const router = express.Router();
 
@@ -1407,20 +1408,34 @@ router.put("/users/:userId/email-sender", async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
-    // ENG-3401: staff assigning a domain makes this account the one it is registered to.
-    if (typeof emailDomain === 'string' && emailDomain.trim()) {
-      const { recordEmailDomainHolder } = await import("../services/emailDomainClaimService");
-      await recordEmailDomainHolder(emailDomain.trim().toLowerCase(), userId);
+    // ENG-3401: staff assigning a domain makes this account the one it is registered to. Taking it from another account or organization needs transfer: true.
+    let sender: { emailDomain?: string; resendDomainId?: string } = {};
+    if (emailDomain !== undefined) {
+      const domain = typeof emailDomain === 'string' ? emailDomain.trim().toLowerCase() : emailDomain === null ? '' : null;
+      if (domain === null || (domain && !plainAddressDomain(`x@${domain}`))) return res.status(400).json({ message: "Invalid domain format" });
+      const { assignEmailDomain, letGoOfReplacedDomain } = await import("../services/emailDomainRegistration");
+      if (domain) {
+        const takenFrom = await assignEmailDomain(domain, user as User, req.body.transfer === true);
+        if (takenFrom.length > 0) console.warn('[admin] sending domain moved to another account', { domain, from: takenFrom, to: userId, by: (req as any).user?.userId });
+      }
+      await letGoOfReplacedDomain(user as User, domain);
+      sender = { emailDomain: domain };
+      // The stored Resend id belongs to the domain it was stored with.
+      if (domain !== (user.emailDomain ?? '').trim().toLowerCase()) {
+        const { resendService } = await import("../services/resendService");
+        sender.resendDomainId = domain ? (await resendService.listDomains().catch(() => [])).find((d) => d.name.toLowerCase() === domain)?.id ?? '' : '';
+      }
     }
 
     // Update the user's email sender configuration
     const updatedUser = await userDb.updateUser(userId, {
-      emailDomain,
+      ...sender,
       defaultSenderUsername,
       fromName
     });
     res.json(sanitizeUserForResponse(updatedUser));
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.name === 'EmailDomainRefusedError') return res.status(error.status).json({ code: error.code, message: error.message });
     console.error("Error updating user email sender:", error);
     res.status(500).json({ message: "Error updating email sender" });
   }

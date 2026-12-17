@@ -1147,6 +1147,13 @@ export interface RegistrationStatus {
   chatSessionCount?: number;
 }
 
+/** ENG-3401: the sending domains on an account's record (loaded on use: the policy module imports this one). */
+async function sendingDomainsOfAccount(user: User): Promise<string[]> {
+  if (!user.emailDomain && !user.emailDomains?.length) return [];
+  const { ownedSendingDomains } = await import('./senderAddressPolicy');
+  return [...ownedSendingDomains(user)];
+}
+
 export class UserDB {
   private docClient: AWS.DynamoDB.DocumentClient;
   private tableName: string;
@@ -2480,6 +2487,13 @@ export class UserDB {
         };
       }
 
+      // ENG-3401: its sending domains stay with its organization, and their claims are freed. If that fails the account is not deleted.
+      const domains = await sendingDomainsOfAccount(user as User);
+      if (domains.length > 0) {
+        const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
+        for (const domain of domains) await letGoOfEmailDomain(domain, user as User);
+      }
+
       const params = {
         TableName: this.tableName,
         Key: {
@@ -2690,6 +2704,13 @@ export class UserDB {
     }
     const orgId = user.orgId;
     if (!orgId) return; // Already cleared, e.g. by a concurrent call — nothing to do.
+
+    // ENG-3401: the organization keeps the sending domains this member registered. Recorded before the membership goes; a failure leaves the member in.
+    const domains = await sendingDomainsOfAccount(user as User);
+    if (domains.length > 0) {
+      const { keepEmailDomainHolder } = await import('./emailDomainClaimService');
+      for (const domain of domains) await keepEmailDomainHolder(domain, user as User);
+    }
 
     try {
       await this.docClient
@@ -7989,11 +8010,13 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any) => boolean | Promise<boolean>) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
       const items: any[] = [];
+      let pages = 0;
+      const KEEP_MAX_PAGES = 50; // with `keep`, rows that are left out do not count towards maxItems, so the reading itself is bounded
       let startKey: any = undefined;
       do {
         const result: any = await dynamodb.query({
@@ -8004,8 +8027,10 @@ export const crmDb = {
           ScanIndexForward: false,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        items.push(...(result.Items || []));
+        if (keep) { for (const item of result.Items || []) if (await keep(item)) items.push(item); }
+        else items.push(...(result.Items || []));
         startKey = result.LastEvaluatedKey;
+        if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
       } while (startKey && items.length < maxItems);
       if (items.length >= maxItems) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
       return items.slice(0, maxItems);

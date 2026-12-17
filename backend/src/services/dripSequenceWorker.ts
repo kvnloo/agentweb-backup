@@ -33,7 +33,7 @@ import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
-import { recipientTrust } from './contactGuard';
+import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 
 // Identifies this process for the claimedBy field — mirrors
@@ -64,7 +64,7 @@ let heldValidationsInFlight = 0;
 const HELD_VALIDATIONS_MAX = 8;
 
 class OutreachHeldError extends Error {
-  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : trust === 'unchecked' ? 'could not be checked against email validation' : 'not validated'}`); this.name = 'OutreachHeldError'; }
+  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : trust === 'unchecked' ? 'could not be checked against do-not-contact and email validation' : 'not validated'}`); this.name = 'OutreachHeldError'; }
 }
 
 /**
@@ -390,6 +390,12 @@ async function processEnrollment(
   const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
   const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
   const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated);
+  if (emailSend === 'do_not_contact') {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead's address is marked do-not-contact on another lead of this account`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'unsubscribed');
+    stats.exited++;
+    return;
+  }
   const delivered = channel === 'linkedin'
     ? await sendLinkedInStep(enrollment, step, lead, msgVars)
     : emailSend !== null;
@@ -436,7 +442,7 @@ async function sendEmailStep(
   msgVars: Record<string, any>,
   lead: any,
   holdUnvalidated: boolean = false,
-): Promise<SequenceEmailSend | null> {
+): Promise<SequenceEmailSend | 'do_not_contact' | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
   // enrollmentIdentity). Sending to that would hand a profile URL to the mail provider.
@@ -476,15 +482,12 @@ async function sendEmailStep(
 
   // ENG-3401: an address email validation has found undeliverable is never emailed; one with no validation result (or a risky one) is held when
   // this enrollment is under the outreach gate.
-  // The address, not the row: another copy of it in another list may carry a newer result. A lookup that fails holds a gated enrollment (a retry follows) and
-  // leaves an older one to this lead's own record.
-  let trust: EmailTrust = emailTrust(lead);
-  try {
-    const byAddress = (await recipientTrust([enrollment.userId], recipient)).find((t) => t.address === recipient.trim().toLowerCase()); // THIS address, not another one read out of it (o'brien@ also reads as brien@)
-    if (byAddress) trust = byAddress.trust;
-  } catch (e) {
-    if (holdUnvalidated) throw new OutreachHeldError('unchecked'); // held and looked at again later, not retried every tick as an error
-  }
+  // The address, not the row: another copy of it in another list (or a teammate's) may carry an opt-out or a newer result. A lookup that fails, or cannot see
+  // all our copies, holds the enrollment whatever it is gated by: an opt-out nobody could read must not be sent past.
+  const verdict = await leadAddressVerdicts([enrollment.userId], [recipient]).then((m) => m.get(recipient.toLowerCase())).catch(() => undefined);
+  if (verdict?.blocked) return 'do_not_contact';
+  if (!verdict || verdict.unsure) throw new OutreachHeldError('unchecked'); // held and looked at again later, not retried every tick as an error
+  const trust: EmailTrust = verdict.trust === 'unvalidated' ? emailTrust(lead) : verdict.trust; // no copy with a result found (the index can lag): the lead just read decides
   if (trust === 'undeliverable') {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: the lead's address was found undeliverable by email validation`);
     return null;

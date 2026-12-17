@@ -3,7 +3,7 @@ import { loadSenderConfig } from './crmSenderService';
 import { orgDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { emailTrust, type EmailTrust } from './emailTrust';
-import { ownedSendingDomains } from './senderAddressPolicy';
+import { plainAddressDomain, senderAddressProblem, sendingDomainsOf } from './senderAddressPolicy';
 
 /**
  * ENG-3401: what a person's send from the CRM screens checks about who it goes to. The same do-not-contact guard and validation lookup as Emma's direct sends,
@@ -48,15 +48,20 @@ export async function undeliverableRefusal(userIds: Array<string | undefined>, a
   }
 }
 
-/** Whether `messageId` is an email this address really sent to one of these accounts (the event the portal's Reply button answers). */
-export async function isReplyToReceivedEmail(userIds: string[], address: string, messageId: unknown): Promise<boolean> {
+/**
+ * Whether `messageId` is an email this address really sent to one of these accounts or their teammates (the event the portal's Reply button answers).
+ * `sender`: the address the reply goes out from; its domain is looked at too when the account may send from it (a domain the organization keeps).
+ */
+export async function isReplyToReceivedEmail(userIds: string[], address: string, messageId: unknown, sender?: unknown): Promise<boolean> {
   if (typeof messageId !== 'string' || !messageId) return false;
   try {
-    for (const userId of new Set(userIds)) {
-      for (const domain of ownedSendingDomains(await userDb.getUserById(userId))) {
-        const events = (await emailEventsDb.getEventsByEmailDomainAndLeadEmail(domain, address.trim().toLowerCase())) as any[];
-        if ((events ?? []).some((e) => e?.eventType === 'email.received' && [e?.data?.email_id, e?.data?.message_id].includes(messageId))) return true;
-      }
+    const domains = new Set<string>();
+    for (const userId of new Set(userIds)) for (const d of await sendingDomainsOf(await userDb.getUserById(userId))) domains.add(d);
+    const senderDomain = plainAddressDomain(sender);
+    if (senderDomain && !domains.has(senderDomain) && !(await senderAddressProblem(userIds[0], sender))) domains.add(senderDomain);
+    for (const domain of domains) {
+      const events = (await emailEventsDb.getEventsByEmailDomainAndLeadEmail(domain, address.trim().toLowerCase())) as any[];
+      if ((events ?? []).some((e) => e?.eventType === 'email.received' && [e?.data?.email_id, e?.data?.message_id].includes(messageId))) return true;
     }
   } catch (e) {
     console.error('[crmSendGuard] could not look up the email being replied to:', e instanceof Error ? e.message : e);
@@ -76,7 +81,8 @@ export async function testRecipientRefusals(userIds: string[], callerEmail: stri
     const user = await userDb.getUserById(userIds[0]);
     add(user?.email);
     if (user?.orgId) for (const m of await orgDb.getOrgMembers(user.orgId)) add(m.email);
-    for (const s of (await loadSenderConfig(userIds[0])).senders) if (s.senderProvider !== 'resend' || ownedSendingDomains(user).has(String(s.email).toLowerCase().split('@')[1])) add(s.email);
+    const domains = await sendingDomainsOf(user);
+    for (const s of (await loadSenderConfig(userIds[0])).senders) if (s.senderProvider !== 'resend' || domains.has(plainAddressDomain(s.email) ?? '')) add(s.email);
   } catch (e) {
     console.error('[crmSendGuard] could not read the account\'s own addresses, checking every test recipient:', e instanceof Error ? e.message : e);
   }

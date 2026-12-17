@@ -16,7 +16,7 @@
  */
 
 import AWS from 'aws-sdk';
-import { userDb } from './db';
+import { orgDb } from './db';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
 const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
@@ -35,7 +35,7 @@ function claimConfigId(normalizedDomain: string): string {
 }
 
 export class EmailDomainAlreadyClaimedError extends Error {
-  constructor(public domain: string, public claimedByUserId: string) {
+  constructor(public domain: string, public claimedByUserId: string, public confirmed = false) {
     super(`Domain "${domain}" is already registered on another account.`);
     this.name = 'EmailDomainAlreadyClaimedError';
   }
@@ -83,7 +83,7 @@ export async function claimEmailDomain(userId: string, normalizedDomain: string)
         ConsistentRead: true,
       })
       .promise();
-    throw new EmailDomainAlreadyClaimedError(normalizedDomain, existing.Item?.ownerUserId ?? 'another account');
+    throw new EmailDomainAlreadyClaimedError(normalizedDomain, existing.Item?.ownerUserId ?? 'another account', existing.Item?.confirmed === true);
   }
 }
 
@@ -150,32 +150,65 @@ export async function releaseEmailDomainClaim(normalizedDomain: string, ownerUse
   }
 }
 
-/** Shown when a domain set up in our Resend account is not the caller's to take up. */
-export const EMAIL_DOMAIN_NOT_YOURS_MESSAGE =
-  'This domain is already set up in AgentWeb but is not registered to your account. Contact support@agentweb.pro to have it added to your account.';
+/** ENG-3401: the account holding the claim on a domain, or null. */
+export async function emailDomainClaimOwner(normalizedDomain: string): Promise<string | null> {
+  const row = await client().get({ TableName: CONFIGS_TABLE, Key: { userId: CLAIM_PARTITION, configId: claimConfigId(normalizedDomain) }, ConsistentRead: true }).promise();
+  return typeof row?.Item?.ownerUserId === 'string' ? row.Item.ownerUserId : null;
+}
+
+/** ENG-3401: staff give a domain to an account: a confirmed claim, written only if the claim is free, already theirs, or still `previousOwner`'s. */
+export async function moveEmailDomainClaim(normalizedDomain: string, userId: string, previousOwner: string | null): Promise<void> {
+  const now = new Date().toISOString();
+  await client()
+    .put({
+      TableName: CONFIGS_TABLE,
+      Item: { userId: CLAIM_PARTITION, configId: claimConfigId(normalizedDomain), ownerUserId: userId, claimedAt: now, confirmed: true, confirmedAt: now },
+      ConditionExpression: 'attribute_not_exists(configId) OR ownerUserId = :userId OR ownerUserId = :previousOwner',
+      ExpressionAttributeValues: { ':userId': userId, ':previousOwner': previousOwner ?? userId },
+    })
+    .promise();
+}
+
+/** The account a domain is (or was last) registered to, and the organization that account belonged to then. */
+export interface EmailDomainHolder { holderUserId: string; orgId?: string }
+type Account = { userId: string; orgId?: string | null };
 
 const holderKey = (normalizedDomain: string) => ({ userId: CLAIM_PARTITION, configId: `emailDomainHolder:${normalizedDomain}` });
 
+export async function emailDomainHolder(normalizedDomain: string): Promise<EmailDomainHolder | null> {
+  const row = await client().get({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ConsistentRead: true }).promise();
+  const holderUserId = row?.Item?.holderUserId;
+  if (typeof holderUserId !== 'string' || !holderUserId) return null;
+  return { holderUserId, ...(typeof row.Item!.orgId === 'string' && row.Item!.orgId ? { orgId: row.Item!.orgId } : {}) };
+}
+
 /**
- * ENG-3401: remember which account a domain was last registered to (a removed domain stays in Resend, and its claim row is deleted). Written when a
- * registration creates or takes up the domain, when staff assign one, and before a removal releases the claim (covers domains registered before this record
- * existed). Never deleted. A failed write throws: the caller stops before changing anything.
+ * ENG-3401: remember which account, and which organization, a domain is registered to. A domain taken off an account stays in Resend and its claim row is
+ * deleted, so this row is what says whose it is afterwards; it is never deleted. A failed read or write throws: the caller stops before changing anything.
+ *
+ * An organization keeps its domain: while that organization exists, the account that registered the domain in it does not take the organization off the row
+ * by leaving, joining another one, or removing the domain. `reassign` (staff moving the domain) starts afresh.
  */
-export async function recordEmailDomainHolder(normalizedDomain: string, holderUserId: string): Promise<void> {
+export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, opts: { reassign?: boolean } = {}): Promise<void> {
+  const before = opts.reassign ? null : await emailDomainHolder(normalizedDomain);
+  let orgId = account.orgId || undefined;
+  if (before?.holderUserId === account.userId && before.orgId && before.orgId !== orgId && (await orgDb.getOrgById(before.orgId))) orgId = before.orgId;
   await client()
-    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId, recordedAt: new Date().toISOString() } })
+    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(orgId ? { orgId } : {}), recordedAt: new Date().toISOString() } })
     .promise();
 }
 
 /**
- * ENG-3401: may this account register a domain that already exists in our Resend account and that no account holds now? Only the account it was last
- * registered to, or a member of the same organization. No record is a no; a failed read throws.
+ * The same, for an account that is letting a domain go or leaving its organization: fills in a domain registered before this row existed, or before the
+ * account joined. A row that names another account is the later registration and is left alone.
  */
-export async function mayTakeUpEmailDomain(normalizedDomain: string, userId: string): Promise<boolean> {
-  const row = await client().get({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), ConsistentRead: true }).promise();
-  const holderUserId = row?.Item?.holderUserId;
-  if (typeof holderUserId !== 'string' || !holderUserId) return false;
-  if (holderUserId === userId) return true;
-  const [holder, caller] = await Promise.all([userDb.getUserById(holderUserId), userDb.getUserById(userId)]);
-  return !!holder?.orgId && holder.orgId === caller?.orgId;
+export async function keepEmailDomainHolder(normalizedDomain: string, account: Account): Promise<void> {
+  const before = await emailDomainHolder(normalizedDomain);
+  if (!before || before.holderUserId === account.userId) await recordEmailDomainHolder(normalizedDomain, account);
+}
+
+/** May this account take up a domain that is in our Resend account and that no account holds now? Only the one it was last registered to, or its organization. */
+export async function mayTakeUpEmailDomain(normalizedDomain: string, account: Account): Promise<boolean> {
+  const holder = await emailDomainHolder(normalizedDomain);
+  return !!holder && (holder.holderUserId === account.userId || (!!holder.orgId && holder.orgId === account.orgId));
 }
