@@ -21,7 +21,7 @@ export const SCAN_WEBSITE_LINKS_TOOL_NAME = 'scan_website_links';
  */
 export const SCAN_DEFAULT_MAX_PAGES = 300;
 export const SCAN_DEFAULT_MAX_LINKS = 1_500;
-export const SCAN_DEFAULT_DEADLINE_SECONDS = 150;
+export const SCAN_DEFAULT_DEADLINE_SECONDS = 240;
 export const SCAN_MAX_DEADLINE_SECONDS = 300;
 /** Same-site pages fetched at once (the crawler checks outbound links more widely, at most 2 per host). */
 export const SCAN_PAGE_CONCURRENCY = 3;

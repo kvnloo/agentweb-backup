@@ -51,7 +51,7 @@ describe('scan_website_links tool (ENG-1098)', () => {
     const crawl = jest.fn().mockResolvedValue({ success: true });
     const tool = createScanWebsiteLinksTool(crawl);
     await tool.execute({ url: 'https://site.test/' }, ctx);
-    expect(crawl).toHaveBeenLastCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 150_000, concurrency: 3 }, {});
+    expect(crawl).toHaveBeenLastCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 240_000, concurrency: 3 }, {});
     expect(SCAN_DEFAULT_MAX_PAGES).toBeGreaterThanOrEqual(240);
     await tool.execute({ url: 'https://site.test/', deadline_seconds: 9_999 }, ctx);
     expect(crawl).toHaveBeenLastCalledWith('https://site.test/', expect.objectContaining({ deadlineMs: SCAN_MAX_DEADLINE_SECONDS * 1000 }), {});
@@ -62,7 +62,7 @@ describe('scan_website_links tool (ENG-1098)', () => {
   it('ignores non-numeric caps instead of silently shrinking the scan', async () => {
     const crawl = jest.fn().mockResolvedValue({ success: true });
     await createScanWebsiteLinksTool(crawl).execute({ url: 'https://site.test/', max_pages: 'many' as any, max_links: NaN, deadline_seconds: 'soon' as any }, ctx);
-    expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 150_000, concurrency: 3 }, {});
+    expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 240_000, concurrency: 3 }, {});
   });
 
   it('rejects unauthenticated calls and missing url without crawling', async () => {
