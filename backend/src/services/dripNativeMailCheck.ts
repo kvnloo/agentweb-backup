@@ -111,6 +111,20 @@ const addressOf = (value: string): string => {
   return (bracketed.pop() ?? withoutComment).trim().toLowerCase();
 };
 
+/**
+ * Strict address reading for the PROOF path (what may write a lead off). `addressOf` is lenient on purpose (it finds the person in `Name <a@b> (comment)`), which lets a quoted local part
+ * such as `"x<victim@live.example>"@evil.example` read as `victim@live.example`. Here a mailbox is either a bare address or one name plus ONE `<address>`, and an address has no quotes,
+ * brackets, comments, commas or second at-sign; anything else is not an address for this purpose.
+ */
+const ADDR_SRC = String.raw`[^\s<>()"\\,;:@\[\]]+@[^\s<>()"\\,;:@\[\]]+`;
+const BARE_ADDRESS = new RegExp(`^(${ADDR_SRC})$`);
+const SINGLE_MAILBOX = new RegExp(String.raw`^\s*(?:(${ADDR_SRC})|(?:[^<>()"\\,;:@]*|"[^"\\]*"\s*)<(${ADDR_SRC})>)\s*$`);
+export const plainMailbox = (value: string | undefined): string | null => {
+  const m = SINGLE_MAILBOX.exec(String(value ?? '').slice(0, 2000));
+  return (m?.[1] ?? m?.[2])?.toLowerCase() ?? null;
+};
+const plainAddress = (value: string | undefined): string | null => BARE_ADDRESS.exec(String(value ?? '').trim().slice(0, 500).replace(/^<|>$/g, ''))?.[1]?.toLowerCase() ?? null;
+
 // ── Bounce classification ──────────────────────────────────────────────────
 
 /**
@@ -151,7 +165,11 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
 export function reportForRecipient(report: string, to?: string): string {
   if (!to) return report;
   const blocks = report.split(/\r?\n[ \t]*\r?\n/);
-  const recipientOf = (block: string) => [...block.matchAll(RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+  const recipientOf = (block: string) => {
+    // A block's recipient is its Final-Recipient; Original-Recipient (where the message was addressed) counts only for a block with no Final-Recipient at all.
+    const finals = [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+    return finals.length > 0 ? finals : [...block.matchAll(RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+  };
   const mine = blocks.filter((b) => recipientOf(b).includes(to));
   if (!mine.length || blocks.every((b) => recipientOf(b).length === 0)) return report;
   // The per-message fields before the first recipient block (reporting MTA, arrival date) come along; they carry no status.
@@ -160,7 +178,7 @@ export function reportForRecipient(report: string, to?: string): string {
 
 /** Whether the report has a block whose Final-Recipient names `to`. Only such a block can prove a lead dead: a notice header (X-Failed-Recipients) is not part of the server's report. */
 function hasFinalRecipientBlock(report: string, to: string): boolean {
-  return report.split(/\r?\n[ \t]*\r?\n/).some((block) => [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf).includes(to));
+  return report.split(/\r?\n[ \t]*\r?\n/).some((block) => [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => plainAddress(m[1])).includes(to));
 }
 
 /** A hard verdict that comes from an enhanced status code that names a missing recipient (not from words in the notice): the only kind that is written down as do-not-contact. */
@@ -188,8 +206,8 @@ export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds
   // Exactly one To header holding exactly one address, and it is the mailbox or the From of the email the notice is about.
   const toHeaders = m.toHeaders ?? [];
   if (toHeaders.length !== 1 || expectedTo.length === 0) return false;
-  const addressed = [...String(toHeaders[0]).slice(0, 2000).matchAll(/[^\s<>,;"()]+@[^\s<>,;"()]+/g)].map((r) => r[0].toLowerCase());
-  if (addressed.length !== 1 || !expectedTo.map((a) => addressOf(a)).filter(Boolean).includes(addressed[0])) return false;
+  const addressed = plainMailbox(toHeaders[0]); // one plainly written mailbox (a quoted local part such as `"x<us@ourco.com>"@evil.example` is not read as `us@ourco.com`)
+  if (!addressed || !expectedTo.map((a) => plainMailbox(a)).includes(addressed)) return false;
   // Google's own first result, DKIM first, signed for exactly googlemail.com (not a longer domain that starts with it).
   return /^\s*mx\.google\.com\s*;\s*dkim=pass\s+header\.i=@googlemail\.com(?=[\s;])/i.test(String(m.authenticationResults ?? ''));
 }
@@ -227,7 +245,8 @@ export function classifyNativeBounceWithBasis(
       // A version number or a clause number in a body that quotes our own email ("WordPress 5.2.1") is not a status code.
       const at = match.index ?? 0;
       const serverSaid = source !== text || (!report && /(?:^|\D)5\d\d[ -]$/.test(source.slice(Math.max(0, at - 5), at)));
-      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, text) && (!to || hasFinalRecipientBlock(cap(message.deliveryStatusText), addressOf(to))) };
+      // The proof's words are read from the report block of THIS lead when there is one (a co-recipient's text in the body must not supply them).
+      return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, report || text) && (!to || hasFinalRecipientBlock(cap(message.deliveryStatusText), addressOf(to))) };
     }
   }
   if (POLICY_TEXT.test(text)) return { kind: 'policy', byCode: false };
@@ -253,6 +272,13 @@ export function failedRecipients(m: ThreadMessage): string[] {
   // Final-Recipient only: Original-Recipient is where the message was ADDRESSED (a list or alias that expanded to several people), not who it failed for.
   const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
+}
+
+/** The addresses a notice names as failed, read strictly (see plainMailbox): the only list that may write a lead off. */
+export function provableFailedRecipients(m: ThreadMessage): string[] {
+  const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => plainAddress(r[1]));
+  const header = headerOf(m, 'x-failed-recipients').split(',').map((t) => plainMailbox(t));
+  return [...new Set([...named, ...header].filter((a): a is string => !!a))];
 }
 
 export interface ThreadVerdict {

@@ -12,7 +12,7 @@
  *  - the bounce is hard AND rests on a status code that names a missing recipient (the classifier ignores our own subject echoed in the notice).
  * Anything else is only counted.
  */
-import { classifyNativeBounceWithBasis, failedRecipients, isAuthenticGmailNotice } from './dripNativeMailCheck';
+import { classifyNativeBounceWithBasis, isAuthenticGmailNotice, provableFailedRecipients } from './dripNativeMailCheck';
 import { suppressBouncedAddress } from './bounceSuppression';
 import type { IEmailService, ThreadMessage } from './emailProviderService';
 
@@ -52,7 +52,7 @@ export async function sweepGmailBounces(
     if (opts.seen?.has(key)) continue;
     result.scanned++;
     try {
-      const failed = failedRecipients(notice).filter((a) => /^[^@\s]+@[^@\s]+$/.test(a));
+      const failed = provableFailedRecipients(notice);
       const refs = messageIdsOf(notice);
       if (failed.length === 0 || refs.length === 0) { result.ignored++; opts.seen?.add(key); continue; }
       // The email this mailbox sent that the notice is about.
