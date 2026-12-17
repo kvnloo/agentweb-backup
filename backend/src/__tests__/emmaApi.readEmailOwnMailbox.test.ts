@@ -220,7 +220,7 @@ describe('POST /api/emma/email send and the mailbox daily limit (ENG-3401)', () 
     const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
     expect(res.status).toBe(429);
     expect(res.body).toEqual({ code: 'mailbox_daily_limit', message: 'Not sent: sending from acct-1 is paused' });
-    expect(mockReserveDirectSend).toHaveBeenCalledWith('caller-1', 'acct-1');
+    expect(mockReserveDirectSend).toHaveBeenCalledWith('caller-1', 'acct-1', ['x@y.com', undefined, undefined]);
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
   it('a limit that cannot be checked answers 503 and sends nothing', async () => {
@@ -233,6 +233,14 @@ describe('POST /api/emma/email send and the mailbox daily limit (ENG-3401)', () 
     mockBlockedRecipients.mockResolvedValueOnce(['x@y.com']);
     await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
     expect(mockReserveDirectSend).not.toHaveBeenCalled();
+  });
+  it('a send the outreach gate refuses (428 or 409) never uses a slot', async () => {
+    mockRecipientTrust.mockResolvedValue([{ address: 'x@y.com', trust: 'unvalidated' }]);
+    expect((await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' })).status).toBe(428);
+    mockRecipientTrust.mockResolvedValue([{ address: 'x@y.com', trust: 'undeliverable' }]);
+    expect((await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' })).status).toBe(409);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
   it('an allowed send goes out after the slot is reserved', async () => {
     const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
