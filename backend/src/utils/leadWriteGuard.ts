@@ -21,7 +21,7 @@ export const SERVER_OWNED_LEAD_KEYS: readonly string[] = [
   'firstTouch', 'lastTouch', 'utmSource', 'utmMedium', 'clickIds', 'metaFbp', 'clientIp', 'clientUserAgent',
   'linkedInInviteSentAt', 'linkedInInviteAcceptedAt', 'linkedinIdentityVerifiedAt', 'linkedinIdentityVerifiedUrl',
   'suppressConversionRelay', 'skipFieldNamesUpdate', 'customFieldsKeyMerge',
-  'contactStatusUpdatedBy', 'contactStatusUpdatedAt',
+  'contactStatusUpdatedBy', 'contactStatusUpdatedAt', 'outreachStop',
 ];
 
 const MAX_REPORTED_KEYS = 25;

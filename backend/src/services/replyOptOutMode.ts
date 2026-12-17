@@ -5,19 +5,30 @@
 import { settingsService } from './settingsService';
 
 export const REPLY_OPT_OUT_SETTING = 'reply_opt_out_mode';
+/** The same three values, set the same way: whether a reply to our outreach stops automated outreach to that person (services/replyStop). */
+export const REPLY_STOP_SETTING = 'reply_stops_outreach_mode';
 /** `detect` reads and logs counts only; `mark` also sets the person do-not-contact. */
 export type ReplyOptOutMode = 'off' | 'detect' | 'mark';
 
-/** `detect` when the setting was never made. A value that is not one of the three, or a failed read, is `off`: neither a typo nor an outage may mark anybody. */
-export async function getReplyOptOutMode(): Promise<ReplyOptOutMode> {
+async function readMode(name: string): Promise<ReplyOptOutMode | 'unknown'> {
   try {
-    const setting = await settingsService.getSettingConsistent(REPLY_OPT_OUT_SETTING);
+    const setting = await settingsService.getSettingConsistent(name);
     if (!setting) return 'detect';
     const value = String(setting.settingValue ?? '').trim().toLowerCase();
     if (value === 'off' || value === 'detect' || value === 'mark') return value;
-    console.warn(`[replyOptOut] The setting ${REPLY_OPT_OUT_SETTING} is not off, detect or mark; treated as off`);
+    console.warn(`[replyOptOut] The setting ${name} is not off, detect or mark; treated as off`);
+    return 'off';
   } catch (error) {
-    console.warn(`[replyOptOut] The setting ${REPLY_OPT_OUT_SETTING} could not be read; treated as off:`, (error as Error).message);
+    console.warn(`[replyOptOut] The setting ${name} could not be read:`, (error as Error).message);
+    return 'unknown';
   }
-  return 'off';
 }
+
+/** `detect` when the setting was never made. A value that is not one of the three, or a failed read, is `off`: neither a typo nor an outage may mark anybody. */
+export async function getReplyOptOutMode(): Promise<ReplyOptOutMode> {
+  const mode = await readMode(REPLY_OPT_OUT_SETTING);
+  return mode === 'unknown' ? 'off' : mode;
+}
+
+/** As above, but a failed read is `unknown`: it marks nobody, and a send to somebody who is already marked is still refused. */
+export const getReplyStopMode = (): Promise<ReplyOptOutMode | 'unknown'> => readMode(REPLY_STOP_SETTING);

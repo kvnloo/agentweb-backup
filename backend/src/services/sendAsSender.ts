@@ -38,6 +38,8 @@ export interface SendAsSenderParams {
   headers?: Record<string, string>;
   /** ENG-3401: see SendEmailParams.correlationId. Ignored by Resend and Gmail, which return real ids. */
   correlationId?: string;
+  /** ENG-3401: see SendEmailParams.outreach. */
+  outreach?: boolean;
 }
 
 export interface SendAsSenderResult {
@@ -193,6 +195,7 @@ export async function sendAsSender(
         headers: params.headers,
         signal: controller.signal,
         ...(params.correlationId ? { correlationId: params.correlationId } : {}),
+        ...(params.outreach ? { outreach: true } : {}),
       }),
       timeout,
     ]);

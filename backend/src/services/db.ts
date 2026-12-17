@@ -11649,6 +11649,31 @@ export const crmDb = {
   },
 
   /**
+   * ENG-3401: writes whether replies keep this lead out of automated outreach (services/outreachStop), only while the row exists and still has the address and the mark that were
+   * read. False when it changed. Touches only `outreachStop` (no updatedAt, like claimLeadEmailDraft).
+   */
+  async setLeadOutreachStop(
+    read: { listId: string; leadId: string; email?: string; outreachStop?: unknown },
+    stop: { at: string; kind: string; resumedAt?: string; resumedBy?: string },
+  ): Promise<boolean> {
+    const had = read.outreachStop !== undefined;
+    try {
+      await dynamodb.update({
+        TableName: `${TABLE_PREFIX}AW-Leads`,
+        Key: { listId: read.listId, leadId: read.leadId },
+        UpdateExpression: 'SET outreachStop = :stop',
+        ConditionExpression: `attribute_exists(leadId) AND ${read.email !== undefined ? 'email = :email' : 'attribute_not_exists(email)'} AND ${had ? 'outreachStop = :read' : 'attribute_not_exists(outreachStop)'}`,
+        ExpressionAttributeValues: { ':stop': stop, ...(read.email !== undefined ? { ':email': read.email } : {}), ...(had ? { ':read': read.outreachStop } : {}) },
+      }).promise();
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      handleDynamoDbError(err, 'setLeadOutreachStop');
+      throw err;
+    }
+  },
+
+  /**
    * ENG-2984: after a successful send, clears the draft and the send-claim in ONE conditional
    * write — only while the claim still holds the caller's token AND the stored draft still equals
    * the draft that was sent. Returns false (nothing written) otherwise, so a draft replaced
