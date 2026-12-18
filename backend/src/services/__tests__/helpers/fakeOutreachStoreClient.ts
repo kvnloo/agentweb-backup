@@ -5,10 +5,10 @@
 export interface FakeStoreClient {
   items: Map<string, any>;
   calls: Record<string, number>;
-  fail: Partial<Record<'get' | 'put' | 'update' | 'delete' | 'batchGet', { code: string; times: number }>>;
+  fail: Partial<Record<'get' | 'put' | 'update' | 'delete' | 'batchGet' | 'query', { code: string; times: number }>>;
   /** Keys batchGet leaves unprocessed this many times before answering them. */
   unprocessedRounds: number;
-  get: any; put: any; update: any; delete: any; batchGet: any;
+  get: any; put: any; update: any; delete: any; batchGet: any; query: any;
 }
 
 const keyOf = (k: { pk: string; sk: string }) => `${k.pk}|${k.sk}`;
@@ -17,7 +17,7 @@ const conditional = () => Object.assign(new Error('The conditional request faile
 export function fakeOutreachStoreClient(): FakeStoreClient {
   const c: FakeStoreClient = {
     items: new Map(), calls: {}, fail: {}, unprocessedRounds: 0,
-    get: undefined, put: undefined, update: undefined, delete: undefined, batchGet: undefined,
+    get: undefined, put: undefined, update: undefined, delete: undefined, batchGet: undefined, query: undefined,
   };
   const op = (name: keyof FakeStoreClient['fail'], run: (p: any) => any) => (p: any) => ({
     promise: async () => {
@@ -43,6 +43,10 @@ export function fakeOutreachStoreClient(): FakeStoreClient {
     const v = p.ExpressionAttributeValues;
     c.items.set(keyOf(p.Key), { ...existing, resumedAt: v[':now'], resumedBy: v[':by'], seenAt: v[':seen'], rev: v[':next'], updatedAt: v[':now'] });
     return {};
+  });
+  c.query = op('query', (p) => {
+    if (p.KeyConditionExpression !== 'pk = :pk') throw new Error('fake store: unknown query');
+    return { Items: [...c.items.values()].filter((i) => i.pk === p.ExpressionAttributeValues[':pk']).map((i) => structuredClone(i)) };
   });
   c.batchGet = op('batchGet', (p) => {
     const [table, req] = Object.entries(p.RequestItems)[0] as [string, any];

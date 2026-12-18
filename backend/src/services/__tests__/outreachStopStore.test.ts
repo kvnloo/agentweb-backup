@@ -1,7 +1,8 @@
 /** ENG-3401: the rows behind a reply stop (sent outreach, the stop per scope and address), against a fake that keeps DynamoDB's conditions. */
-jest.mock('../db', () => ({ userDb: { getUserById: jest.fn() } }));
-import { userDb } from '../db';
-import { getActiveStops, getStop, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
+jest.mock('../db', () => ({ userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() } }));
+import { orgDb, userDb } from '../db';
+import { bringBackScopes, deleteScopeStops, getActiveStops, getStop, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
+import { keyedDigest } from '../voice/keyedDigest';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
 
 const T = (h: number) => new Date(Date.parse('2026-12-18T00:00:00Z') + h * 3600_000).toISOString();
@@ -9,6 +10,8 @@ const PAT = 'pat@acme.com';
 let db: FakeStoreClient;
 /** Lets detached work (the outreach record) run to its end. */
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
+/** The stop rows only (each new one is also listed under its scope). */
+const stopRows = () => [...db.items.entries()].filter(([k]) => k.startsWith('outreach-stop#'));
 
 beforeEach(() => {
   jest.useFakeTimers({ now: Date.parse(T(100)), doNotFake: ['setImmediate', 'nextTick', 'setTimeout'] });
@@ -20,6 +23,15 @@ beforeEach(() => {
 afterEach(() => { jest.useRealTimers(); setOutreachStoreClient(null); });
 
 describe('scope', () => {
+  it('bringing back lifts the organisation\'s scope and the own scope of every current member; a user with none only their own; a member list that fails throws', async () => {
+    (orgDb.getOrgMembers as jest.Mock).mockReset().mockResolvedValue([{ userId: 'owner' }, { userId: 'mate' }, { userId: 'joined-later' }]);
+    expect((await bringBackScopes(['owner'])).sort()).toEqual(['org:org1', 'user:joined-later', 'user:mate', 'user:owner']);
+    expect(orgDb.getOrgMembers).toHaveBeenCalledWith('org1');
+    expect(await bringBackScopes(['solo'])).toEqual(['user:solo']);
+    (orgDb.getOrgMembers as jest.Mock).mockRejectedValue(new Error('down'));
+    await expect(bringBackScopes(['owner'])).rejects.toThrow();
+  });
+
   it('a member of an organisation shares its scope; a user with none has their own', async () => {
     expect(await scopeOf('owner')).toBe('org:org1');
     expect(await scopeOf('mate')).toBe('org:org1');
@@ -41,32 +53,40 @@ describe('scope', () => {
 });
 
 describe('outreach sends', () => {
-  it('a recorded Gmail send is outreach for 90 days, then it is not; one never recorded is not', async () => {
-    recordOutreachSent('me@ours.com', 'g1', 'owner');
+  it('a recorded Gmail send is outreach to its leads for 90 days, then it is not; one never recorded is not', async () => {
+    recordOutreachSent('me@ours.com', 'g1', 'owner', [PAT]);
     await settle();
-    expect(await isOutreachSent('me@ours.com', 'g1')).toBe(true);
-    expect(await isOutreachSent('me@ours.com', 'g2')).toBe(false);
-    expect(await isOutreachSent('other@ours.com', 'g1')).toBe(false);
+    expect(await isOutreachSent('me@ours.com', 'g1', 'PAT@acme.com')).toBe(true);
+    expect(await isOutreachSent('me@ours.com', 'g2', PAT)).toBe(false);
+    expect(await isOutreachSent('other@ours.com', 'g1', PAT)).toBe(false);
     const row = [...db.items.values()][0];
-    expect(row).toMatchObject({ userId: 'owner' });
-    expect(row).not.toHaveProperty('purpose');
+    expect(row).toMatchObject({ userId: 'owner', recipients: [keyedDigest('outreach-recipient', PAT)] });
+    expect(JSON.stringify(row)).not.toContain('acme'); // the lead's address only as a keyed digest
     expect(row.ttl).toBe(Math.floor((Date.now() + 90 * 86_400_000) / 1000));
     jest.setSystemTime(Date.now() + 91 * 86_400_000); // DynamoDB's TTL sweep can lag by days
-    expect(await isOutreachSent('me@ours.com', 'g1')).toBe(false);
+    expect(await isOutreachSent('me@ours.com', 'g1', PAT)).toBe(false);
+  });
+  it('only a lead it went to counts: a colleague on Cc who replies to all is not answering outreach; a send with no lead is not recorded', async () => {
+    recordOutreachSent('me@ours.com', 'g1', 'owner', [PAT]);
+    recordOutreachSent('me@ours.com', 'g2', 'owner', ['not an address']);
+    await settle();
+    expect(await isOutreachSent('me@ours.com', 'g1', 'boss@acme.com')).toBe(false);
+    expect(await isOutreachSent('me@ours.com', 'g1', 'garbage')).toBe(false);
+    expect(db.items.size).toBe(1);
   });
   it('a read that fails throws', async () => {
     db.fail.get = { code: 'ProvisionedThroughputExceededException', times: 1 };
-    await expect(isOutreachSent('me@ours.com', 'g1')).rejects.toThrow();
+    await expect(isOutreachSent('me@ours.com', 'g1', PAT)).rejects.toThrow();
   });
   it('the record is detached: the send never waits for it, a failed one is counted and never thrown', async () => {
     let release!: () => void;
     db.put = () => ({ promise: () => new Promise<void>((r) => { release = r; }) }); // storage that hangs
-    expect(recordOutreachSent('me@ours.com', 'g1', 'owner')).toBeUndefined(); // returned at once, nothing to await
+    expect(recordOutreachSent('me@ours.com', 'g1', 'owner', [PAT])).toBeUndefined(); // returned at once, nothing to await
     release();
     await settle();
     db.put = () => ({ promise: async () => { throw Object.assign(new Error('x'), { name: 'TimeoutError' }); } });
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    expect(() => recordOutreachSent('me@ours.com', 'g2', 'owner')).not.toThrow();
+    expect(() => recordOutreachSent('me@ours.com', 'g2', 'owner', [PAT])).not.toThrow();
     await settle();
     expect(outreachRecordFailures()).toBe(1);
     expect(warn.mock.calls.flat().join(' ')).not.toContain('me@ours.com'); // the name of the error only
@@ -76,33 +96,47 @@ describe('outreach sends', () => {
     const releases: Array<() => void> = [];
     db.put = () => ({ promise: () => new Promise<void>((r) => { releases.push(r); }) });
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    for (let i = 0; i < 33; i++) recordOutreachSent('me@ours.com', `g${i}`, 'owner');
+    for (let i = 0; i < 33; i++) recordOutreachSent('me@ours.com', `g${i}`, 'owner', [PAT]);
     await settle();
     expect(releases).toHaveLength(32);
     expect(outreachRecordFailures()).toBe(1);
     releases.forEach((r) => r());
     await settle();
-    recordOutreachSent('me@ours.com', 'g99', 'owner'); // room again
+    recordOutreachSent('me@ours.com', 'g99', 'owner', [PAT]); // room again
     await settle();
     expect(releases).toHaveLength(33);
     warn.mockRestore();
   });
   it('no item carries an attribute that one of the table\'s indexes is keyed on', async () => {
-    recordOutreachSent('me@ours.com', 'g1', 'owner');
+    recordOutreachSent('me@ours.com', 'g1', 'owner', [PAT]);
     await settle();
     await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
     await resumeStop((await getStop('org:org1', PAT))!, 'u');
     for (const item of db.items.values()) for (const k of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(item).not.toHaveProperty(k);
   });
-  it('a stop row holds no address (its key is a hash of scope and address), and it does not expire', async () => {
+  it('a stop row holds no address (its key is a keyed digest of scope and address, under the server secret), and it does not expire', async () => {
     await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
-    const [[key, item]] = [...db.items.entries()];
-    expect(key).toMatch(/^outreach-stop#[0-9a-f]{64}\|OUTREACH$/);
-    expect(JSON.stringify(item)).not.toContain('acme');
+    const [[key, item]] = stopRows();
+    expect(key).toBe(`outreach-stop#${keyedDigest('outreach-stop', 'org:org1', PAT)}|OUTREACH`);
+    expect(JSON.stringify([...db.items.values()])).not.toContain('acme');
     expect(item).not.toHaveProperty('address');
     expect(item).not.toHaveProperty('ttl');
     await markStop('user:solo', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
-    expect(db.items.size).toBe(2); // another scope, another key
+    expect(stopRows()).toHaveLength(2); // another scope, another key
+  });
+  it('the stop rows of a scope are listed under it, and go when its account is deleted (other scopes stay; deleting twice is harmless)', async () => {
+    await markStop('user:solo', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+    await markStop('user:solo', 'sam@acme.com', { at: T(1), kind: 'not_interested', replyId: 'r2' });
+    await markStop('user:solo', PAT, { at: T(2), kind: 'replied', replyId: 'r3' }); // an update is not listed twice
+    await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+    expect(await deleteScopeStops('user:solo')).toBe(2);
+    expect(await getStop('user:solo', PAT)).toBeNull();
+    expect(await getStop('user:solo', 'sam@acme.com')).toBeNull();
+    expect(await getStop('org:org1', PAT)).not.toBeNull();
+    expect([...db.items.keys()].filter((k) => k.startsWith('outreach-scope#'))).toHaveLength(1); // the organisation's listing only
+    expect(await deleteScopeStops('user:solo')).toBe(0);
+    db.fail.query = { code: 'InternalServerError', times: 1 };
+    await expect(deleteScopeStops('org:org1')).rejects.toThrow();
   });
 });
 

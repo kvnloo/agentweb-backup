@@ -103,6 +103,9 @@ jest.mock('../services/twitterService', () => ({
 }));
 
 const mockAddTwitterMessageEvent = jest.fn().mockResolvedValue(undefined);
+// ENG-3401: whether the lead replied to our outreach (outreachStop has its own tests): never unless a test says so.
+const mockXDmRefusal = jest.fn();
+jest.mock('../services/outreachStop', () => ({ xDmRefusal: (...a: any[]) => mockXDmRefusal(...a) }));
 jest.mock('../services/emailEventsDb', () => ({
   emailEventsDb: {
     addTwitterMessageEvent: (...a: any[]) => mockAddTwitterMessageEvent(...a),
@@ -431,6 +434,7 @@ describe('AgentModeService.twitterOutreach', () => {
     mockSearchTweets.mockResolvedValue([{ id: 'tw99', text: 'search result' }]);
     mockGetUserTweets.mockResolvedValue([{ id: 'utw1', text: 'user tweet' }]);
     mockSendDm.mockResolvedValue({ dm_conversation_id: 'c1', dm_event_id: 'e1' });
+    mockXDmRefusal.mockReset().mockResolvedValue(null);
     mockListDms.mockResolvedValue([{ id: 'dm1' }]);
     mockGetDmConversation.mockResolvedValue([{ id: 'dm_ev1', text: 'hello' }]);
     mockBookmarkTweet.mockResolvedValue({ bookmarked: true });
@@ -618,6 +622,15 @@ describe('AgentModeService.twitterOutreach', () => {
     const res = await service.twitterOutreach('u', { action: 'send_dm', handle: '@target', text: 'hey' });
     expect(mockSendDm).toHaveBeenCalledWith(OWNER, 'tw1', '@target', 'hey');
     expect(res.success).toBe(true);
+  });
+
+  it('send_dm to a lead who replied to our outreach is refused before anything is sent (ENG-3401)', async () => {
+    const refused = { success: false, blocked: true, reason: 'replied', error: 'Not sent: this person replied' };
+    mockXDmRefusal.mockResolvedValue(refused);
+    const res = await service.twitterOutreach('u', { action: 'send_dm', handle: '@target', text: 'hey', list_id: 'L1', lead_id: 'LD1', lead_email: 'a@b.com' });
+    expect(res).toBe(refused);
+    expect(mockSendDm).not.toHaveBeenCalled();
+    expect(mockXDmRefusal).toHaveBeenCalledWith('u', OWNER, { list_id: 'L1', lead_id: 'LD1', lead_email: 'a@b.com' });
   });
 
   it('send_dm also accepts recipient_handle', async () => {
