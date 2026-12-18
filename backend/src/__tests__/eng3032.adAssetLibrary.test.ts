@@ -36,7 +36,7 @@ import {
 } from '../mcp/metaToolkitAssetLibrary';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaToolkitManifest';
-import { getToolkitToolAnnotations } from '../mcp/toolkitToolAnnotations';
+import { getToolkitToolAnnotations, TOOLKIT_TOOL_TITLES } from '../mcp/toolkitToolAnnotations';
 import { handleMetaToolkitCall, MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { ZOMA_META_PARITY_MATRIX } from '../mcp/zomaMetaParityMatrix';
 import { sendMetaToolkitError } from '../routes/metaToolkit';
@@ -175,7 +175,19 @@ describe('ENG-3032 manifest, scope and metering', () => {
     expect(def.inputSchema.additionalProperties).toBe(false);
     expect(Object.keys(def.inputSchema.properties).sort()).toEqual(['account_id', 'after', 'limit']);
     expect(() => assertMetaToolkitV1Call(name, {})).not.toThrow();
-    expect(getToolkitToolAnnotations(name)).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    expect(getToolkitToolAnnotations(name)).toMatchObject({ readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+    expect(TOOLKIT_TOOL_TITLES[name]).toBe(name === 'ads_get_ad_images' ? 'List Meta Ad Images' : 'List Meta Ad Videos');
+  });
+
+  it.each(META_ASSET_LIBRARY_TOOL_NAMES)('%s: array arguments are refused at the gateway, even an empty array', async (name) => {
+    for (const args of [[], [1]]) {
+      const { raw, deps } = makeDeps(['tools:read']);
+      const failure: any = await handleMetaToolkitCall({ authorization: 'Bearer aw_x', toolName: name, args } as any, deps).catch((e) => e);
+      expect(failure?.message).toMatch(/Arguments must be an object/);
+      expect(raw.listAccounts).not.toHaveBeenCalled();
+      expect(raw.runAssetLibraryTool).not.toHaveBeenCalled();
+      expect(raw.recordUsage).not.toHaveBeenCalled();
+    }
   });
 
   it.each(META_ASSET_LIBRARY_TOOL_NAMES)('%s: a tools:read key runs it on the resolved account, metered once as a read', async (name) => {

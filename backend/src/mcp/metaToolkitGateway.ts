@@ -794,8 +794,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
-  // Account selection itself can read Graph insights on a cold cache.
-  if (isMetaAssetLibraryTool(request.toolName)) parseAssetLibraryArgs(args);
+  // Account selection itself can read Graph insights on a cold cache. The raw args are checked:
+  // the copy above turns an array into a plain object, which would hide it from the parser.
+  if (isMetaAssetLibraryTool(request.toolName)) parseAssetLibraryArgs(request.args);
   return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;

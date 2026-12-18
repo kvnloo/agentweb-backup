@@ -154,6 +154,8 @@ export const CLOSED_WORLD_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'meta_account_health',
   'meta_learning_phase',
   'ads_get_opportunity_score',
+  'ads_get_ad_images',
+  'ads_get_ad_videos',
   'meta_event_source_get_health',
   'ads_get_ad_account_pages',
   'ads_get_user_pages',
@@ -239,6 +241,8 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   meta_account_health: 'Check Meta Ad Account Health',
   meta_learning_phase: 'Check Meta Learning Phase',
   ads_get_opportunity_score: 'Get Meta Opportunity Score',
+  ads_get_ad_images: 'List Meta Ad Images',
+  ads_get_ad_videos: 'List Meta Ad Videos',
   // Meta: catalogs, feeds, event sources (hidden today, zomaUnavailableTools.ts)
   meta_list_catalogs: 'List Meta Product Catalogs',
   meta_list_products: 'List Meta Catalog Products',
