@@ -53,7 +53,7 @@ import AWS from 'aws-sdk';
 import type { FakeEnrollmentTable } from './helpers/fakeEnrollmentTable';
 
 /** The enrollment writes and reads that run as they are, against the table. */
-const REAL = ['claimEnrollment', 'renewEnrollmentClaim', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes'] as const;
+const REAL = ['claimEnrollment', 'renewEnrollmentClaim', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes', 'recordStepSent'] as const;
 const real = jest.requireActual('../services/dripSequenceDb').dripSequenceDb;
 const table = new AWS.DynamoDB.DocumentClient() as unknown as FakeEnrollmentTable;
 
@@ -365,6 +365,108 @@ describe('crash points around the renewed claim', () => {
     expect(await db.renewEnrollmentClaim('e1', { step: 0, claimedAt: iso(NOW) }, iso(NOW + MIN))).toBe(false);
     expect(rows.e1.claimedAt).toBe(iso(NOW));
     expect(await db.renewEnrollmentClaim('nope', { step: 0, claimedAt: iso(NOW) }, iso(NOW + MIN))).toBe(false);
+    expect(rows).not.toHaveProperty('nope');
+  });
+});
+
+describe('the review of ENG-3261 (n2): a step sent on an enrollment that ended during the send keeps its send record, and the exit stays', () => {
+  /** Ended while the step was being sent (a reply webhook, an unsubscribe, a manual exit, the LinkedIn reply watch), as those write it. */
+  const endsDuringTheSend = (reason = 'manual') => async () => { expect(await db.exitEnrollment('e1', reason)).toBe(true); };
+  const exitOf = () => ({ status: rows.e1.status, exitReason: rows.e1.exitReason, completedAt: rows.e1.completedAt, currentStep: rows.e1.currentStep });
+
+  it('an email, not the last step: the exit is kept, the email is recorded at its step (sent time and ids), and it is never sent again', async () => {
+    setUp([email(1, 0), email(2, 1)]);
+    let exit: any;
+    send.mockImplementationOnce(async () => { await endsDuringTheSend('engagement')(); exit = exitOf(); return { provider: 'resend', messageId: 'msg-1' }; });
+    const stats = await processDueEnrollments();
+    expect(exit).toMatchObject({ status: 'exited', exitReason: 'engagement', currentStep: 0 });
+    expect(exitOf()).toEqual(exit); // status, reason, end time and step as the exit wrote them
+    expect(rows.e1).toMatchObject({ lastEmailSentAt: expect.any(String), emailSends: [expect.objectContaining({ messageId: 'msg-1' })] });
+    expect(stats).toMatchObject({ processed: 1, sent: 1, skipped: 0, errors: 0 });
+    clock += 2 * DAY;
+    await processDueEnrollments();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('an email, the last step: the exit is not overwritten with "completed", and the email is recorded', async () => {
+    setUp([email(1, 0)]);
+    let exit: any;
+    send.mockImplementationOnce(async () => { await endsDuringTheSend('unsubscribed')(); exit = exitOf(); return { provider: 'resend', messageId: 'msg-1' }; });
+    await processDueEnrollments();
+    expect(exit).toMatchObject({ status: 'unsubscribed', exitReason: 'unsubscribed' });
+    expect(exitOf()).toEqual(exit);
+    expect(rows.e1).toMatchObject({ lastEmailSentAt: expect.any(String), emailSends: [expect.objectContaining({ messageId: 'msg-1' })] });
+  });
+
+  it('a LinkedIn message, the reply watch ending the enrollment during the send: the exit is kept, the message is recorded', async () => {
+    setUp([message(1), email(2, 1)]);
+    let exit: any;
+    li.sendMessage.mockImplementationOnce(async () => { await endsDuringTheSend('engagement')(); exit = exitOf(); return {}; });
+    await processDueEnrollments();
+    expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    expect(exitOf()).toEqual(exit);
+    expect(rows.e1).toMatchObject({ status: 'exited', exitReason: 'engagement', currentStep: 0, lastLinkedInSentAt: expect.any(String) });
+    expect(rows.e1).not.toHaveProperty('emailSends');
+  });
+
+  it('another server sent the step again and moved the row on while this send hung past the renewed claim: nothing is written over it (as before)', async () => {
+    setUp([email(1, 0), email(2, 1)]);
+    let afterA: any;
+    send.mockImplementationOnce(async () => {
+      await aTakesTheClaim(); await aMovesOn(1, DAY); afterA = { ...rows.e1 };
+      return { provider: 'resend', messageId: 'msg-1' };
+    });
+    const stats = await processDueEnrollments();
+    expect(rows.e1).toEqual(afterA); // A's record at step 1 only: B's refused move adds none
+    expect(rows.e1.emailSends).toEqual([expect.objectContaining({ messageId: 'a-1' })]);
+    expect(db.recordStepSent).toHaveBeenCalledWith('e1', 0, 'email', expect.objectContaining({ messageId: 'msg-1' }));
+    expect(stats).toMatchObject({ sent: 0, skipped: 0 });
+  });
+
+  it('another server took the claim during a long send but has not moved on: the send is recorded at its step by the move itself (as before)', async () => {
+    setUp([email(1, 0), email(2, 1)]);
+    send.mockImplementationOnce(async () => { await aTakesTheClaim(); return { provider: 'resend', messageId: 'msg-1' }; });
+    await processDueEnrollments();
+    expect(db.recordStepSent).not.toHaveBeenCalled();
+    expect(rows.e1).toMatchObject({ status: 'active', currentStep: 1, emailSends: [expect.objectContaining({ messageId: 'msg-1' })] });
+    expect(rows.e1).not.toHaveProperty('claimedAt');
+  });
+
+  it('a step passed over (no address) on an enrollment that ended meanwhile: nothing is recorded, the exit stays', async () => {
+    setUp([email(1, 0), email(2, 1)]);
+    leads.lee.email = '';
+    let exit: any;
+    beforeTheEmailStep(async () => { await endsDuringTheSend()(); exit = { ...rows.e1 }; });
+    await processDueEnrollments();
+    expect(send).not.toHaveBeenCalled();
+    expect(db.recordStepSent).not.toHaveBeenCalled();
+    expect(rows.e1).toEqual(exit);
+  });
+
+  it('the record cannot be written (a database error): the pass does not fail, the email is not sent again, and the exit stays', async () => {
+    setUp([email(1, 0), email(2, 1)]);
+    send.mockImplementationOnce(async () => { await endsDuringTheSend()(); return { provider: 'resend', messageId: 'msg-1' }; });
+    db.recordStepSent.mockRejectedValueOnce(new Error('ProvisionedThroughputExceededException'));
+    const stats = await processDueEnrollments();
+    expect(stats).toMatchObject({ processed: 1, sent: 0, errors: 0 });
+    expect(rows.e1).toMatchObject({ status: 'exited', exitReason: 'manual', currentStep: 0 });
+    expect(rows.e1).not.toHaveProperty('lastEmailSentAt');
+    clock += 2 * DAY;
+    await processDueEnrollments();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('recordStepSent writes only the send record, only at its step, and never creates a row', async () => {
+    setUp([email(1, 0), email(2, 1)], { status: 'exited', exitReason: 'manual', completedAt: iso(NOW - MIN), claimedAt: iso(NOW - 2 * MIN), emailSends: [{ provider: 'resend', messageId: 'old' }] });
+    const before = { ...rows.e1 };
+    expect(await db.recordStepSent('e1', 1, 'email', { provider: 'resend', messageId: 'msg-1' })).toBe(false); // at another step
+    expect(rows.e1).toEqual(before);
+    expect(await db.recordStepSent('e1', 0, 'email', { provider: 'resend', messageId: 'msg-1' })).toBe(true);
+    expect(rows.e1).toEqual({ ...before, lastEmailSentAt: expect.any(String), emailSends: [{ provider: 'resend', messageId: 'old' }, { provider: 'resend', messageId: 'msg-1' }] });
+    expect(await db.recordStepSent('e1', 0, 'linkedin')).toBe(true);
+    expect(rows.e1).toEqual({ ...before, lastEmailSentAt: expect.any(String), lastLinkedInSentAt: expect.any(String), emailSends: expect.any(Array) });
+    expect(rows.e1.emailSends).toHaveLength(2);
+    expect(await db.recordStepSent('nope', 0, 'email')).toBe(false);
     expect(rows).not.toHaveProperty('nope');
   });
 });

@@ -94,6 +94,13 @@ beforeEach(() => {
       Object.assign(r, { claimedAt: new Date(clock).toISOString(), claimedBy: by });
       return true;
     }),
+    // As the table does (renewEnrollmentClaim): only while the row is active, at the pass's step and under its claim.
+    renewEnrollmentClaim: jest.fn(async (id: string, guard: { step: number; claimedAt?: string }, renewAt: string) => {
+      const row = rows[id];
+      if (!row || row.status !== 'active' || row.currentStep !== guard.step || (guard.claimedAt && row.claimedAt !== guard.claimedAt)) return false;
+      row.claimedAt = renewAt;
+      return true;
+    }),
     releaseEnrollmentClaim: jest.fn(async (id: string) => { delete rows[id].claimedAt; }),
     exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; delete rows[id].claimedAt; }),
     completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => {
