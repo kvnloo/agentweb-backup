@@ -85,7 +85,11 @@ export async function runMetaAdAccountsTool(
   const seen = new Set<string>();
   const unique = connected.filter((a) => /^\d+$/.test(a.accountId) && !seen.has(a.accountId) && !!seen.add(a.accountId));
   if (unique.length === 0) {
-    return { accounts: [], count: 0, note: 'No usable Meta ad account is connected. Call zoma_status for the connect link.' };
+    return { accounts: [], count: 0, note: 'No usable Meta ad account is connected. Call zoma_status for the connect link.',
+      // Own next step so the shared generic follow-up (zoma_ads_report, which refuses with no
+      // connected account) is not appended to this reply.
+      next_step: 'Call zoma_status for the Meta connect link, then call ads_get_ad_accounts again once an account is connected.',
+    };
   }
 
   const listed = unique.slice(0, MAX_AD_ACCOUNTS);

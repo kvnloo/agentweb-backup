@@ -1,3 +1,4 @@
+import { zomaNextStep } from '../mcp/zomaNextStep';
 /**
  * ENG-3040 acceptance contract (ads_get_ad_accounts half):
  *  - Meta's tool returns name, status, currency and timezone; zoma_status has no status or
@@ -136,6 +137,9 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       const readAccount = jest.fn();
       const out: any = await runMetaAdAccountsTool('u', [], {}, { readAccount });
       expect(out).toMatchObject({ accounts: [], count: 0 });
+      // Opslane run 3218 P2: the empty reply must not get the generic zoma_ads_report follow-up.
+      expect(zomaNextStep('ads_get_ad_accounts', {}, out)).toBeNull();
+      expect(String((out as any).next_step)).toContain('zoma_status');
       expect(out.note).toContain('zoma_status');
       expect(readAccount).not.toHaveBeenCalled();
     });
