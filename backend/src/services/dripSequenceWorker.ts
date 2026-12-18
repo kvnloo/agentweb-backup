@@ -36,7 +36,7 @@ import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
 import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
-import { heldAsWritten, holdIfBackingOff, LIMIT_USED_UP, LINKEDIN_SEND_TIMEOUT_MS, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInMessagePassOver, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, refusedAsWritten, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
+import { heldAsWritten, holdIfBackingOff, LIMIT_USED_UP, LINKEDIN_SEND_TIMEOUT_MS, LINKEDIN_STEP_MAX_WAIT_MS, linkedInIdFromProfile, LinkedInMessageMaybeSent, LinkedInMessagePassOver, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, refusedAsWritten, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
 import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
 import { isEnrollmentStopped } from './outreachStop';
@@ -101,7 +101,9 @@ export const LINKEDIN_PACER_DEFER_MS = 30 * 60 * 1000;
 /** Retry time for a deferred LinkedIn send: next UTC midnight for the daily cap, else a short pacer backoff. */
 export function linkedInDeferRetryAt(gate: string, now: Date = new Date()): string {
   if (gate === 'daily_volume') {
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
+    // Spread over the first half hour after UTC midnight (ENG-3261), so the leads held by a used-up day do not all come due in the same pass.
+    const jitter = Math.floor(Math.random() * 30 * 60 * 1000);
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + jitter).toISOString();
   }
   return new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString();
 }
@@ -887,6 +889,8 @@ async function runLinkedInStep(
     // ENG-3261: a message step done with now (the profile is gone or someone else's, the person cannot get messages, another refusal about them, a send
     // LinkedIn did not confirm).
     if (err instanceof LinkedInMessagePassOver) return { delivered: false, note: err.note };
+    // The send was called and did not answer clearly: it may have gone out, so it counts as sent (never sent again), with a note that it was not confirmed.
+    if (err instanceof LinkedInMessageMaybeSent) return { delivered: true, note: err.note };
     if (err instanceof LinkedInStepWaitError && err.tellNow) await recordStepNote(enrollment, step, err.tellNow, true);
     // Every wait carries the sequence's paused total it was judged against, also one that is not bounded and goes out as it came.
     if (err instanceof LinkedInStepWaitError && err.pausedMs === undefined) err.pausedMs = sequence.pausedMs ?? 0;
@@ -1041,44 +1045,44 @@ async function sendLinkedInStep(
   const written = opts.invites ? stepTextHash(step) : '';
   const fault = enrollment.linkedInMessageFault;
   if (opts.invites && fault?.step === enrollment.currentStep && fault.of === written) throw heldAsWritten(fault.code);
-  const target = opts.invites ? await linkedInMessageTarget(enrollment, linkedInUrl, accountId) : undefined;
-  const providerId = target ?? undefined;
+  let providerId = opts.invites ? (await linkedInMessageTarget(enrollment, linkedInUrl, accountId)) ?? undefined : undefined;
   if (opts.invites) holdIfBackingOff(accountId); // checked again right before the send, and before any of the account's budget is taken
+  // On the list by the address under an id of another form: one profile read for the id, counted in the account's reads for the pass.
+  if (opts.invites && !providerId) providerId = await linkedInIdFromProfile(linkedInUrl, accountId);
 
   const releaseSlot = await paceDripLinkedInWrite(enrollment.userId, accountId, 'send-message');
+  // ENG-3261: a reply is looked up on the account that wrote (also after a send that may have gone out). Never fails the step.
+  const recordWriter = async (): Promise<void> => {
+    try {
+      await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await accountMemberId(accountId) });
+    } catch { /* non-critical */ }
+  };
 
   try {
     if (!opts.invites) await linkedInOutreachService.sendMessage(accountId, linkedInUrl, true, messageText);
-    else {
-      // A send that hangs must not hold up the pass. One that has not answered in time may still arrive: never sent again (see linkedInMessageRefusal).
-      let timer: NodeJS.Timeout | undefined;
-      const timedOut = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`LinkedIn did not answer within ${LINKEDIN_SEND_TIMEOUT_MS / 1000} seconds`)), LINKEDIN_SEND_TIMEOUT_MS);
-      });
-      try {
-        await Promise.race([
-          target ? linkedInOutreachService.sendMessage(accountId, target, false, messageText, { targetChecked: true }) : linkedInOutreachService.sendMessage(accountId, linkedInUrl, true, messageText),
-          timedOut,
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
+    // Only the send itself is timed: one that has not answered in time may still arrive, and is never sent again (see linkedInMessageRefusal).
+    else await linkedInOutreachService.sendMessage(accountId, providerId as string, false, messageText, { targetChecked: true, sendTimeoutMs: LINKEDIN_SEND_TIMEOUT_MS });
   } catch (err) {
-    // ENG-2529: a send that failed must not keep its daily slot, or a repeatedly failing
-    // enrollment drains the account's daily budget with nothing sent. (The hourly pace it used is not given back: it was a real call to LinkedIn.)
+    if (!opts.invites) {
+      // ENG-2529: a send that failed must not keep its daily slot, or a repeatedly failing
+      // enrollment drains the account's daily budget with nothing sent. (The hourly pace it used is not given back: it was a real call to LinkedIn.)
+      await releaseSlot();
+      throw err;
+    }
+    const refusal = linkedInMessageRefusal(err, accountId);
+    if (refusal instanceof LinkedInMessageMaybeSent) {
+      // It may be out: it keeps its daily slot, and the conversation is watched as after a send.
+      await recordWriter();
+      if (!enrollment.linkedInProviderId && providerId) await dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId).catch(() => {});
+      throw refusal;
+    }
     await releaseSlot();
-    if (!opts.invites) throw err;
     const code = refusedAsWritten(err);
     if (code) await dripSequenceDb.setLinkedInMessageFault(enrollment.enrollmentId, { step: enrollment.currentStep, of: written, code }).catch(() => {});
-    throw linkedInMessageRefusal(err, accountId);
+    throw refusal;
   }
   console.log(`[dripWorker] Sent LinkedIn step ${step.stepNumber} to ${linkedInUrl} (account: ${accountId})`);
-
-  // ENG-3261: a reply is looked up on the account that wrote. Never fails the step: the message is out.
-  try {
-    await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await accountMemberId(accountId) });
-  } catch { /* non-critical */ }
+  await recordWriter();
 
   // Cache the provider_id so reply-exit checks don't need to re-resolve the URL
   if (!enrollment.linkedInProviderId && providerId) {
@@ -1134,8 +1138,14 @@ async function linkedInMessageHold(enrollment: SequenceEnrollment, sequence: Dri
   const url = canonicalLinkedInProfile(lead?.linkedin) ?? canonicalLinkedInProfile(leadLinkedInProfile(lead));
   if (!url) return null; // the step passes over with its own note
   try {
-    await linkedInMessageTarget(enrollment, url, await resolveStepLinkedInAccount(enrollment, step));
-    return null;
+    const accountId = await resolveStepLinkedInAccount(enrollment, step);
+    await linkedInMessageTarget(enrollment, url, accountId);
+    // Room to send now, read only (nothing reserved): a lead waiting on the account's daily limit or hourly pace is not read on LinkedIn at every look.
+    const { resolveLinkedInAccountForWrite, peekLinkedInWriteRoom } = await import('./agentMode/linkedInDailyVolumeGate');
+    const resolved = await resolveLinkedInAccountForWrite(enrollment.userId, accountId);
+    if (!resolved) return new NoOwnLinkedInAccountError(enrollment.userId);
+    const full = peekLinkedInWriteRoom('send-message', resolved, accountId);
+    return full ? new LinkedInWriteDeferredError(full.gate, full.reason, accountId) : null;
   } catch (err) {
     return err;
   }
