@@ -41,6 +41,7 @@ import {
   PACED_WRITE_ACTIONS,
   dailyInviteAbsoluteMax,
   dailyVolumeClassFor,
+  peekWriteCooldown,
   reserveDailyVolumeSlot,
   reserveWriteSlot,
   type DailyVolumeState,
@@ -270,6 +271,20 @@ export async function paceLinkedInWrite(
  * account's daily budget. Decrements only the current window; best-effort — a refund
  * failure is logged, never thrown, because the caller is already handling a send error.
  */
+/**
+ * ENG-3261: whether paceLinkedInWrite would refuse this write now, and why, without reserving anything: no daily slot, no hourly slot, no queue, no write.
+ * The daily check is the same pure arithmetic the reservation runs; the hourly one reads the pacer's in-memory window. A null is not a promise (another
+ * writer may take the room first): paceLinkedInWrite still decides at the send.
+ */
+export function peekLinkedInWriteRoom(action: string, account: ResolvedLinkedInAccount, accountId: string): { gate: PaceRefusalGate; reason: string } | null {
+  if (!PACED_WRITE_ACTIONS.has(action)) return null;
+  const daily = reserveDailyVolumeSlot(action, account.configuredDailyInviteCap, account.dailyVolumeState, { connectedAt: account.connectedAt });
+  if (!daily.allowed) return { gate: 'daily_volume', reason: daily.reason };
+  const cooling = peekWriteCooldown(account.storedAccountId || accountId);
+  if (cooling.active) return { gate: 'write_pacer', reason: `the hourly pace allows the next write at ${cooling.expiresAt}` };
+  return null;
+}
+
 export async function releaseLinkedInDailySlot(
   action: string,
   account: ResolvedLinkedInAccount,

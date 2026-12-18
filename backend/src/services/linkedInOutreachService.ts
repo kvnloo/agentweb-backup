@@ -1843,29 +1843,52 @@ export class LinkedInOutreachService {
      * ENG-3261: skip the profile read that checks the person is a connection (a profile view LinkedIn counts). For a LinkedIn id only (ignored for an
      * address): the caller has decided to send without it, and LinkedIn's own answer (`no_connection_with_recipient`) says when they are not connected.
      */
-    opts?: { targetChecked?: boolean },
+    opts?: {
+      targetChecked?: boolean;
+      /**
+       * ENG-3261: give up waiting for the send itself (startNewChat) after this long. The error it throws then, like any error once the send was called,
+       * carries `sendAttempted: true`: the message may have gone out. An error without it was raised before anything was sent.
+       */
+      sendTimeoutMs?: number;
+    },
   ): Promise<any> {
+    let sendAttempted = false;
     try {
       const providerId = await this.resolveProviderId(profileUrlOrId, isUrl, accountId);
       if (!(opts?.targetChecked && !isUrl)) await this.checkIsMessageable(accountId, providerId);
       this.log(`Sending message`, { accountId, providerId, messageLength: messageText.length });
       const client = await this.getClient();
-      const res = await client.messaging.startNewChat({
+      sendAttempted = true;
+      const sending = client.messaging.startNewChat({
         account_id: accountId,
         attendees_ids: [providerId],
         text: messageText
       });
+      let timer: NodeJS.Timeout | undefined;
+      const res = opts?.sendTimeoutMs
+        ? await Promise.race([
+          sending,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error(`LinkedIn did not answer within ${Math.round(opts.sendTimeoutMs! / 1000)} seconds`), { isTimeout: true, code: 'ETIMEDOUT' })), opts.sendTimeoutMs);
+          }),
+        ]).finally(() => clearTimeout(timer))
+        : await sending;
       recordSuccessfulSend({ channel: 'linkedin', accountId, recipients: [providerId], providerId: res?.message_id ?? undefined, adapter: 'linkedin:message' });
       this.log(`Message sent successfully`, { accountId, providerId });
       return res;
     } catch (error: any) {
-      if (error.body?.type === 'errors/no_connection_with_recipient') {
-        throw new Error(
-          `Cannot send message: target is not a 1st-degree connection. ` +
-          `Use the send-invite action first to connect.`
-        );
+      try {
+        if (error.body?.type === 'errors/no_connection_with_recipient') {
+          throw new Error(
+            `Cannot send message: target is not a 1st-degree connection. ` +
+            `Use the send-invite action first to connect.`
+          );
+        }
+        return await this.handleError(error, 'sendMessage');
+      } catch (thrown: any) {
+        if (sendAttempted && thrown && typeof thrown === 'object') thrown.sendAttempted = true;
+        throw thrown;
       }
-      return this.handleError(error, 'sendMessage');
     }
   }
 
