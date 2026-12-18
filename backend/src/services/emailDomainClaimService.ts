@@ -19,6 +19,11 @@ import AWS from 'aws-sdk';
 import { randomUUID } from 'crypto';
 import { orgDb, userDb } from './db';
 
+/** A Fathom draft account (created by the onboarding automation) that nobody has activated yet. Once activated it is a customer's account like any other. */
+export function isInactiveFathomDraft(user: { fathomDraftAccount?: unknown; isActive?: unknown } | null | undefined): boolean {
+  return !!user?.fathomDraftAccount && user.isActive !== true;
+}
+
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
 const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
 const CLAIM_PARTITION = '__system__:emailDomainClaims';
@@ -256,13 +261,13 @@ export class EmailDomainHolderChangedError extends Error {
 /**
  * May this account send from (and take up) a domain with this holder row? An organization's domain: its current members. One account's: that account, and
  * the current members of the organization that account is in now (looked up, so leaving ends it without a write). An organization that no longer exists:
- * read as the account's alone. A domain given up: nobody. A row naming a Fathom draft account (created by the onboarding automation): nobody. A failed read
+ * read as the account's alone. A domain given up: nobody. A row naming a Fathom draft account (created by the onboarding automation) not yet activated: nobody. A failed read
  * throws.
  */
 export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { userId?: string; orgId?: string | null }): Promise<boolean> {
   if (holder.released) return false;
   const holderAccount = await userDb.getUserById(holder.holderUserId);
-  if ((holderAccount as { fathomDraftAccount?: unknown } | undefined)?.fathomDraftAccount) return false;
+  if (isInactiveFathomDraft(holderAccount as { fathomDraftAccount?: unknown; isActive?: unknown } | undefined)) return false;
   if (holder.orgId) {
     if (account.orgId === holder.orgId) return true;
     if (await orgDb.getOrgById(holder.orgId)) return false;
