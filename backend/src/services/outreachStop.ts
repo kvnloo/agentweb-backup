@@ -6,7 +6,7 @@
  * Only `mark` stops anybody. When the setting cannot be read nobody is marked, but somebody already marked is still not written to.
  */
 import { crmDb } from './db';
-import { canAccessCrmList } from './crmAccessControl';
+import { canAccessCrmList, getReadableOrgMemberIds } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
 import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
@@ -77,14 +77,17 @@ export async function stoppedEmails(userIds: Array<string | undefined>, emails: 
 }
 
 /**
- * For enrolling many: the stop of each lead, read in one batch. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before
- * every send, and holds the step when it cannot.
+ * For enrolling many: the stop of each lead, read in one batch, in the scopes of the sequence owner and of each lead's list owner (a stop written in the list owner's
+ * own scope, before they joined an organisation, is part of what that list sees). Null when the setting does not stop anybody. A failed lookup enrolls: the worker
+ * checks again before every send, and holds the step when it cannot.
  */
-export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string }>): Promise<((input: { leadEmail: string }) => OutreachStopKind | null) | null> {
+export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; listId?: string }>): Promise<((input: { leadEmail: string }) => OutreachStopKind | null) | null> {
   if ((await getReplyStopMode()) !== 'mark') return null;
   let stops: Map<string, StopRow>;
   try {
-    stops = await getActiveStops(await scopesOf([userId]), inputs.map((i) => i.leadEmail));
+    const listIds = [...new Set(inputs.map((i) => i.listId).filter((l): l is string => !!l))];
+    const owners = await Promise.all(listIds.map(async (l) => ((await crmDb.getLeadListById(l)) as { userId?: string } | null)?.userId));
+    stops = await getActiveStops(await scopesOf([userId, ...owners]), inputs.map((i) => i.leadEmail));
   } catch (err) {
     console.error('[outreachStop] could not check the leads at enrolment:', (err as Error).name);
     return null;
@@ -106,11 +109,18 @@ export function leftOutNote(replied: number, notInterested: number): string {
  * Whether the person of this enrollment is stopped: checked before every step, one read. However the enrollment came (a form post proves nothing about who sent it),
  * only a person bringing them back lets it go on. Throws when it cannot be read.
  */
-export async function isEnrollmentStopped(enrollment: { userId: string }, lead: any): Promise<boolean> {
+export async function isEnrollmentStopped(enrollment: { userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<boolean> {
   if (!(await enforced())) return false;
-  const email = stopAddress(lead?.email);
-  if (!email) return false; // no address: a LinkedIn-only lead
-  return (await getActiveStops(await scopesOf([enrollment.userId]), [email])).has(email);
+  // The sequence owner's scopes and the list owner's (the lead row carries its list owner; an old row without it: its list says).
+  const listOwner: string | undefined = lead?.userId ?? (enrollment.listId ? ((await crmDb.getLeadListById(enrollment.listId)) as { userId?: string } | null)?.userId : undefined);
+  const leads: any[] = [{ ...lead, listOwner }];
+  // A LinkedIn step reaches the profile, not the row: judged like an agent's LinkedIn send, by every lead of ours on that profile (this row may have no address
+  // while another row of the same person does). Throws when that cannot be read in full: the step waits.
+  if (step.linkedin && typeof lead?.linkedin === 'string' && lead.linkedin.trim()) leads.push(...await linkedInLeadsByUrl(enrollment.userId, lead.linkedin));
+  const emails = leads.map((l) => stopAddress(l?.email)).filter((e): e is string => !!e);
+  if (emails.length === 0) return false; // no address anywhere: a LinkedIn-only person
+  const stops = await getActiveStops(await scopesOf([enrollment.userId, ...leads.map((l) => l.listOwner)]), [...new Set(emails)]);
+  return emails.some((e) => stops.has(e));
 }
 
 /** The recipients of an agent's direct send who are stopped, with why. Nothing is read when the setting stops nobody. Throws when it cannot be sure. */
@@ -173,9 +183,15 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
 }
 
 type ChannelRefusal = { success: false; blocked: true; reason: string; error: string };
-const LINKEDIN_PROFILE_ROWS = 200; // rows read per profile URL form, across every customer; more than that is not judged
-/** More rows share a profile than are read: whether one of them is ours (and stopped, or do-not-contact) cannot be told. */
-class TooManyProfileRows extends Error { constructor() { super('Too many contacts share this profile to find ours'); this.name = 'TooManyProfileRows'; } }
+/** The read budget for one profile URL form: at most this many pages of this many index rows (only the few attributes judged here are read). */
+const LINKEDIN_PAGE_ROWS = 100;
+const LINKEDIN_MAX_PAGES = 20;
+const LINKEDIN_ATTRIBUTES = ['listId', 'leadId', 'userId', 'email', 'contactStatus', 'contactStatusReason', 'contactStatusNote', 'unsubscribedFromGroupEmail'];
+/** The budget ran out before the profile's rows were all read: whether one of ours is among the rest cannot be told. */
+class ProfileReadBudgetSpent extends Error { constructor() { super('The profile has more rows than one check reads'); this.name = 'ProfileReadBudgetSpent'; } }
+let linkedInBudgetSpent = 0;
+/** How many LinkedIn checks ran out of their read budget since the process started (logged each time). */
+export const linkedInReadBudgetSpent = (): number => linkedInBudgetSpent;
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
 /** The CRM lead named by list_id and lead_id, with its list's owner; null when there is none or this user may not use its list. */
@@ -187,44 +203,57 @@ async function namedLeadOf(userId: string, listId: string, leadId: string): Prom
 }
 
 /**
- * The CRM leads of this user whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). Throws when that
- * cannot be sure: a read failed, or more than 200 rows share one form of the profile (TooManyProfileRows), so ours may be missing.
+ * The CRM leads this user may read whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). A row
+ * counts only when its owner (`userId`, the list owner, written on every lead) is this user or an organisation member whose CRM they may read, computed once:
+ * other customers' rows never matter, and no list is read per row (an old row without an owner falls back to its list, read once per list). Throws when a read
+ * fails, or when the read budget runs out before every row of a form was seen (ProfileReadBudgetSpent).
  */
 async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
   const raw = profileUrl.trim();
   if (raw.length > 500) throw new Error('The profile URL is too long to look up');
   const canonical = normalizeLinkedInUrl(raw);
   const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
-  const ours: any[] = [];
+  const readable = new Set([userId, ...(await getReadableOrgMemberIds(userId))]);
+  const ours = new Map<string, any>();
   const lists = new Map<string, any>();
   for (const form of forms) {
-    const { items: rows, complete } = await crmDb.findLeadsByLinkedinPaged(form, LINKEDIN_PROFILE_ROWS);
-    if (!complete) throw new TooManyProfileRows();
-    for (const row of rows) {
-      if (!row?.listId) continue;
-      if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
-      const list = lists.get(row.listId);
-      if (list && (await canAccessCrmList(userId, list))) ours.push({ ...row, listOwner: list.userId });
+    const { items, complete } = await crmDb.findLeadsByLinkedinPaged(form, {
+      pageSize: LINKEDIN_PAGE_ROWS, maxPages: LINKEDIN_MAX_PAGES, attributes: LINKEDIN_ATTRIBUTES, keep: (row) => !row?.userId || readable.has(row.userId),
+    });
+    if (!complete) {
+      linkedInBudgetSpent++;
+      console.warn(`[outreachStop] a LinkedIn check ran out of its read budget (${linkedInBudgetSpent} since start)`);
+      throw new ProfileReadBudgetSpent();
+    }
+    for (const row of items) {
+      if (!row?.listId || !row?.leadId) continue;
+      let owner: string | undefined = row.userId;
+      if (!owner) { // an old row without its owner: its list says
+        if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
+        owner = lists.get(row.listId)?.userId;
+        if (!owner || !readable.has(owner)) continue;
+      }
+      ours.set(`${row.listId}|${row.leadId}`, { ...row, listOwner: owner });
     }
   }
-  return ours;
+  return [...ours.values()];
 }
 
 const LINKEDIN_TEXT = {
   noTarget: 'Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.',
   namedMissing: 'Not sent: the CRM lead named by list_id and lead_id was not found, or is not on a list you can use, so whether this person replied to earlier outreach cannot be checked. Check list_id and lead_id, or send it with the profile URL alone.',
   providerIdOnly: 'Not sent: a provider id cannot be matched to the CRM lead, so whether this person replied to earlier outreach cannot be checked. Send it again with the lead\'s profile URL as well.',
-  replied: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.',
+  replied: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.',
   unverified: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.',
-  tooManyRows: 'Not sent: more than 200 contacts share this LinkedIn profile, so whether this person replied to earlier outreach or is marked do-not-contact cannot be checked. Tell the user that an agent cannot reach this profile until the duplicate contacts are removed; do not retry.',
+  budgetSpent: 'Not sent: this LinkedIn profile could not be checked in full, so whether this person replied to earlier outreach or is marked do-not-contact is not known. Tell the user and let them decide; do not retry.',
 };
 
 /**
  * A LinkedIn send an agent makes (invite, message, InMail). Judged by who it reaches: every CRM lead of the caller it can be tied to (the one named by list_id and
  * lead_id, and every one whose stored profile URL is the profile_url), refused when one of them is do-not-contact or, while the setting stops anybody, replied to
  * our outreach. While it stops anybody it is also refused when that cannot be told: the named lead is missing or not the caller's, or the send goes by provider
- * id (which no lead stores) or by nothing at all. Refused when a read fails, or when more than 200 rows share the profile. In off and detect nothing is read and
- * nothing refused: exactly as before this setting.
+ * id (which no lead stores) or by nothing at all. Refused when a read fails, or when the profile's rows cannot all be read within the read budget (other
+ * customers' rows are read but never judged). In off and detect nothing is read and nothing refused: exactly as before this setting.
  */
 export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown, profileUrl?: unknown): Promise<ChannelRefusal | null> {
   const named = nonEmpty(listId) && nonEmpty(leadId);
@@ -248,7 +277,7 @@ export async function linkedInLeadRefusal(userId: string, listId: unknown, leadI
     return leads.some((l) => isStoppedLead(stops, l)) ? refuse('replied', LINKEDIN_TEXT.replied) : null;
   } catch (err) {
     console.error('[outreachStop] could not check a LinkedIn send:', (err as Error).name);
-    return refuse('replied_unverified', err instanceof TooManyProfileRows ? LINKEDIN_TEXT.tooManyRows : LINKEDIN_TEXT.unverified);
+    return refuse('replied_unverified', err instanceof ProfileReadBudgetSpent ? LINKEDIN_TEXT.budgetSpent : LINKEDIN_TEXT.unverified);
   }
 }
 
