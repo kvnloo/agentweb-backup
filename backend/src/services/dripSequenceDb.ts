@@ -926,6 +926,15 @@ function passCondition(guard: EnrollmentPassGuard): { ConditionExpression: strin
 }
 
 /**
+ * The condition of a guarded write: the guard and `extra` ANDed, each in parentheses whenever both are there, whatever either holds. DynamoDB reads AND, OR and
+ * NOT in any case and binds AND tighter, so an unparenthesised OR (or `or`) in either would make the other one side of it: the guard could then be skipped.
+ * One alone is the whole condition and is sent as it is. Exported for its test.
+ */
+export function guardedConditionExpression(guard: string, extra: string | undefined): string {
+  return guard && extra ? `(${guard}) AND (${extra})` : guard || extra || '';
+}
+
+/**
  * Runs an enrollment update, guarded when a guard is given. False (and one log line) when the row moved on since the pass took it: nothing is written then.
  * Any other failure is thrown, as before. `extra`: one more condition of the write itself (see setEnrollmentStepNotes), ANDed with the guard, never in
  * place of it; its failure is also a false.
@@ -964,8 +973,7 @@ async function guardedUpdate(
     return 'written';
   }
   const pass = guard ? passCondition(guard) : { ConditionExpression: '', names: {}, values: {} };
-  // `extra` is ANDed with the guard; in parentheses when it holds an OR (AND binds tighter), so the guard is never one side of it.
-  const ConditionExpression = [pass.ConditionExpression, extra ? (guard && /\bOR\b/.test(extra.condition) ? `(${extra.condition})` : extra.condition) : ''].filter(Boolean).join(' AND ');
+  const ConditionExpression = guardedConditionExpression(pass.ConditionExpression, extra?.condition);
   // DynamoDB refuses an empty map of names (and any name or value no expression uses): only what the expressions use is sent.
   const names = { ...(params.ExpressionAttributeNames ?? {}), ...pass.names };
   const values = { ...(params.ExpressionAttributeValues ?? {}), ...pass.values, ...(extra?.values ?? {}) };
