@@ -324,7 +324,7 @@ async function runDuePass(): Promise<DripPassStats> {
           // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
           await (linkedIn
             ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard)
-            : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable')).catch(() => {});
+            : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable', 'mailbox', guard)).catch(() => {});
           console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual', undefined, guard).catch(() => true)) !== false) {
@@ -442,34 +442,42 @@ async function processEnrollment(
     return;
   }
 
-  // ENG-3401: nor one who replied to any outreach of ours (setting reply_stops_outreach_mode). When that cannot be read the step waits.
-  let stopped: boolean;
-  try {
-    stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }); // a LinkedIn step: by everyone on the lead's profile
-  } catch (err) {
-    const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
-    if ((err as Error)?.name === 'ProfileNotCheckable') {
-      // The lead's LinkedIn profile cannot be checked at all (more rows than one check reads, or a URL too long to look up): retrying does not change that, so the
-      // step waits up to 72 hours, on a streak of its own (profileCheckDeferredSince; same continuity rule as the mailbox's), then the enrollment ends with its
-      // own reason and a note.
-      const last = Date.parse(enrollment.profileCheckDeferredAt ?? '');
-      const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
-      const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
-      if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
-        await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
-        console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
-        stats.exited++;
+  // ENG-3401: nor one who replied to any outreach of ours (setting reply_stops_outreach_mode). When that cannot be read the step waits. A LinkedIn message held
+  // on this pass (ENG-3261, linkedInMessageHold) sends nothing whatever this says, so it is not read then: the hold alone decides when the step is looked at
+  // again (a failed read would otherwise pull it back to 30 minutes, and could end it for a profile it never needed), and it is read on the pass that may send.
+  // In a pass this check comes after the mailbox and the LinkedIn conversation were read (checkExitConditions): a streak it writes ends theirs.
+  // Its waits and its 72-hour stop are written only while this pass still holds the enrollment (ENG-3261's pass guard), like the other waits of a pass.
+  let stopped = false;
+  if (linkedInHold === null) {
+    const guard = passGuard(enrollment);
+    try {
+      stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }); // a LinkedIn step: by everyone on the lead's profile
+    } catch (err) {
+      const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+      if ((err as Error)?.name === 'ProfileNotCheckable') {
+        // The lead's LinkedIn profile cannot be checked at all (more rows than one check reads, or a URL too long to look up): retrying does not change that, so the
+        // step waits up to 72 hours, on a streak of its own (profileCheckDeferredSince; same continuity rule as the mailbox's), then the enrollment ends with its
+        // own reason and a note.
+        const last = Date.parse(enrollment.profileCheckDeferredAt ?? '');
+        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+        const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
+        if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, guard)) !== false) {
+            console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
+            stats.exited++;
+          }
+          return;
+        }
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart', undefined, 'profile', guard);
+        console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
         return;
       }
-      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart', undefined, 'profile');
-      console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
+      // 'keep': a passing read error leaves the profile streak as it is (a profile that could not be checked before keeps counting towards its 72 hours); the
+      // mailbox and the LinkedIn conversation were read this pass, so their streaks of failed reads end.
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep', undefined, 'mailbox', guard);
+      console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
       return;
     }
-    // 'keep': a passing read error leaves the profile streak as it is (a profile that could not be checked before keeps counting towards its 72 hours); the
-    // mailbox was read this pass, so its streak of failed reads ends.
-    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep');
-    console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
-    return;
   }
   if (stopped) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead replied to an outreach email`);
@@ -563,6 +571,7 @@ async function processEnrollment(
       'completed',
       channel,
       delivered,
+      undefined,
       stepGuard,
     );
   } else {
