@@ -25,29 +25,22 @@ async function ownerSet(userIds: Array<string | undefined>): Promise<Set<string>
   return owners;
 }
 
+/** The owner of each of these leads' lists, read in one batch (crmDb.getLeadListOwners); undefined when the list is gone or names no owner. Throws when the read fails. */
+async function listOwnersOf(leads: any[]): Promise<Map<string, string | undefined>> {
+  const ids = [...new Set(leads.map((l) => l?.listId).filter((l): l is string => typeof l === 'string' && l !== ''))];
+  return ids.length > 0 ? crmDb.getLeadListOwners(ids) : new Map();
+}
+
 /**
- * Is this lead one of ours? Whose a lead is comes from its list (read once per list per call), never from the row's own `userId` while the list exists: a client
- * could set that on a row of their own list, and so make another customer's checks count it, or mark it (ENG-3401). `orphans`: for a row whose list is gone,
- * the row's own `userId` decides (used only for blocking, where counting a row wrongly can only refuse a send, never allow one).
+ * Is this lead one of ours? Whose a lead is comes from its list (`listOwners`, read once per call), never from the row's own `userId` while the list names an
+ * owner: a client could set that on a row of their own list, and so make another customer's checks count it, or mark it (ENG-3401). `orphans`: for a row whose
+ * list is gone or names no owner, the row's own `userId` decides (used only for blocking, where counting a row wrongly can only refuse a send, never allow one).
  */
-async function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | null>, orphans = false): Promise<boolean> {
-  let owner: string | null | undefined = null;
-  if (lead?.listId) {
-    if (!listOwners.has(lead.listId)) {
-      const list = (await crmDb.getLeadListById(lead.listId)) as any;
-      listOwners.set(lead.listId, list ? String(list.userId ?? '') : null); // null: the list is gone
-    }
-    owner = listOwners.get(lead.listId);
-  }
-  if (owner === null || owner === undefined) owner = orphans ? lead?.userId : undefined;
-  return !!owner && owners.has(owner);
+function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>, orphans = false): boolean {
+  let owner: unknown = typeof lead?.listId === 'string' ? listOwners.get(lead.listId) : undefined;
+  if (!owner && orphans) owner = lead?.userId;
+  return typeof owner === 'string' && owner !== '' && owners.has(owner);
 }
-
-/** Is this lead one of ours and marked do-not-contact? */
-async function isOursAndBlocked(lead: any, owners: Set<string>, listOwners: Map<string, string | null>): Promise<boolean> {
-  return isDoNotContact(lead) && isOurs(lead, owners, listOwners, true);
-}
-
 
 const MAX_PIECE = 600;
 const MAX_READINGS = 6;
@@ -256,13 +249,11 @@ export async function ourLeadRowsFor(userIds: Array<string | undefined>, address
   const email = String(address ?? '').trim().toLowerCase();
   if (!email) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | null>();
   const leads = (await crmDb.findAllLeadsByEmail(email, EMAIL_ROW_CAP)) as any[];
   // At the cap the newest rows (possibly other customers') may have pushed ours out: cannot be sure, so refuse (same rule as blockedRecipients).
   if (leads.length >= EMAIL_ROW_CAP) throw new Error('Too many contacts share this address to find ours');
-  const mine: any[] = [];
-  for (const lead of leads) if (await isOurs(lead, owners, listOwners)) mine.push(lead);
-  return mine;
+  const listOwners = await listOwnersOf(leads);
+  return leads.filter((lead) => isOurs(lead, owners, listOwners));
 }
 
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
@@ -280,17 +271,15 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against do-not-contact");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | null>();
-  const blocked: string[] = [];
+  const marked = new Map<string, any[]>(); // the do-not-contact rows of each address: only their lists are read
   for (const address of addresses) {
     const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
     // At the cap the newest rows (possibly other customers') may have pushed the caller's own out: cannot be sure, so refuse.
     if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not verify do-not-contact for ${address}: too many contacts share this address`);
-    for (const l of leads) {
-      if (await isOursAndBlocked(l, owners, listOwners)) { blocked.push(address); break; }
-    }
+    marked.set(address, leads.filter((l) => isDoNotContact(l)));
   }
-  return blocked;
+  const listOwners = await listOwnersOf([...marked.values()].flat());
+  return addresses.filter((address) => marked.get(address)!.some((l) => isOurs(l, owners, listOwners, true)));
 }
 
 /**
@@ -307,13 +296,16 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | null>();
-  const out: Array<{ address: string; trust: EmailTrust }> = [];
+  const rows = new Map<string, any[]>();
   for (const address of addresses) {
     const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
     if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not check email validation for ${address}: too many contacts share this address`);
-    const mine: any[] = [];
-    for (const l of leads) if (await isOurs(l, owners, listOwners)) mine.push(l);
+    rows.set(address, leads);
+  }
+  const listOwners = await listOwnersOf([...rows.values()].flat());
+  const out: Array<{ address: string; trust: EmailTrust }> = [];
+  for (const address of addresses) {
+    const mine = rows.get(address)!.filter((l) => isOurs(l, owners, listOwners));
     if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrustReading)) });
   }
   return out;

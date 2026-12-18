@@ -371,7 +371,8 @@ async function processEnrollment(
       console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
       return;
     }
-    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt);
+    // 'keep': a passing read error leaves the waiting streak as it is (a profile that could not be checked before keeps counting towards its 72 hours).
+    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep');
     console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
     return;
   }
