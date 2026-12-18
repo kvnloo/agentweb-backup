@@ -173,6 +173,24 @@ describe('who is kept out', () => {
     await expect(isEnrollmentStopped({ ...e, enrollmentId: 'e-long' }, { ...linkedInOnly, linkedin: `https://www.linkedin.com/in/${'x'.repeat(600)}` }, { linkedin: true })).rejects.toMatchObject({ name: 'ProfileNotCheckable' }); // a URL too long to look up
   });
 
+  it('a LinkedIn step whose own row replied ends as replied, before any profile read (never "could not be checked")', async () => {
+    const URL = 'https://www.linkedin.com/in/pat';
+    find('a').linkedin = URL;
+    rows.push(...Array.from({ length: 2001 }, (_, i) => row(`z${i}`, { listId: 'theirs', linkedin: URL }))); // a profile that cannot be checked
+    await reply(1);
+    expect(await isEnrollmentStopped({ ...enrollment({ listId: 'l1' }), enrollmentId: 'e-own' }, find('a'), { linkedin: true })).toBe(true);
+    expect(db.findLeadsByLinkedinPaged).not.toHaveBeenCalled();
+  });
+
+  it('a LinkedIn step on a value that is not a personal profile ("n/a", a bare linkedin.com, a company page) looks nothing up: it reaches nobody', async () => {
+    for (const junk of ['n/a', 'linkedin.com', 'https://www.linkedin.com/company/acme', 'https://www.linkedin.com/in/', 'none']) {
+      rows.push(...Array.from({ length: 2001 }, (_, i) => row(`j${i}`, { listId: 'theirs', linkedin: junk }))); // as if many rows held the same junk
+      expect(await isEnrollmentStopped({ ...enrollment({ listId: 'l1' }), enrollmentId: `e-${junk}` }, row('li', { email: undefined, linkedin: junk }), { linkedin: true })).toBe(false);
+      expect(await linkedInLeadRefusal('owner', undefined, undefined, junk)).toBeNull(); // an agent send to it: no lead found, nothing judged as crowded
+    }
+    expect(db.findLeadsByLinkedinPaged).not.toHaveBeenCalled();
+  });
+
   it.each(['off', 'detect'])('setting %s: nobody is kept out, even with stops from before, and nothing is read', async (mode) => {
     await reply(1);
     store.calls = {};
