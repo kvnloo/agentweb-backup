@@ -6871,12 +6871,7 @@ emmaToolRegistry.register({
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
           // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
           // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
-          // ENG-3401: somebody who replied to our outreach is written to only while a person in this conversation directs it (a turn a person started in the app,
-          // not a schedule, an unattended run, an MCP call or a share-link visitor), and never somebody who said they are not interested.
-          const { isShareVisitorTurn } = await import('../services/shareVisitorTurnMarker');
-          const { isPersonTurn } = await import('../services/personTurnMarker');
-          const personDirecting = context?.isUnattendedRun === false && !isShareVisitorTurn(context?.sessionId) && isPersonTurn(context?.sessionId);
-          const directed = { toStopped: 0 };
+          // ENG-3401: nobody who replied to our outreach is written to, attended or not: a person brings them back on the contact page first.
           {
             const { outreachGateRefusal } = await import('../services/outreachReadiness');
             let sender: any;
@@ -6889,8 +6884,7 @@ emmaToolRegistry.register({
               userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
               senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-              stopPolicy: personDirecting ? 'directed' : 'never',
-            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true, noUser: !personDirecting, directed });
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
             if (refusal) {
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
@@ -6920,9 +6914,8 @@ emmaToolRegistry.register({
             replyToMessageId: args.reply_to_message_id,
             isHtml: args.is_html,
           });
-          if (directed.toStopped > 0) console.warn('[Emma] a person directed an email to someone who replied to earlier outreach', { userId, sessionId: context?.sessionId, recipients: directed.toStopped });
           const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
-          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email', ...(directed.toStopped > 0 ? { directedToStopped: directed.toStopped } : {}) });
+          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 
