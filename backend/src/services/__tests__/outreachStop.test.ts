@@ -182,6 +182,18 @@ describe('who is kept out', () => {
     expect(db.findLeadsByLinkedinPaged).not.toHaveBeenCalled();
   });
 
+  it('a LinkedIn step: the own address is also read in the scopes of the list owners of the other rows on the profile', async () => {
+    const URL = 'https://www.linkedin.com/in/pat';
+    find('a').linkedin = URL; // the step's row, on the owner's list
+    // The sequence owner may read a third customer's CRM but not the list owner's, so the step's own row is not among the profile's rows of ours;
+    // the third customer's row of the same person has no address, and the stop sits in that customer's scope only.
+    (getReadableOrgMemberIds as jest.Mock).mockImplementation(async (id: string) => (id === 'mate' ? ['another-customer'] : []));
+    rows.push(row('third', { listId: 'theirs', email: undefined, linkedin: URL }));
+    await markStop('user:another-customer', PAT, { at: T(1), kind: 'replied', replyId: 'elsewhere' });
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate', listId: 'l1' }), find('a'))).toBe(false); // an email step: only its own scopes
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate', listId: 'l1' }), find('a'), { linkedin: true })).toBe(true);
+  });
+
   it('a LinkedIn step on a value that is not a personal profile ("n/a", a bare linkedin.com, a company page) looks nothing up: it reaches nobody', async () => {
     for (const junk of ['n/a', 'linkedin.com', 'https://www.linkedin.com/company/acme', 'https://www.linkedin.com/in/', 'none']) {
       rows.push(...Array.from({ length: 2001 }, (_, i) => row(`j${i}`, { listId: 'theirs', linkedin: junk }))); // as if many rows held the same junk
@@ -346,6 +358,19 @@ describe('LinkedIn sends to a lead', () => {
     rows = [row('x', { listId: 'theirs', userId: 'another-customer', linkedin: URL, contactStatus: 'do-not-contact' })];
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull(); // another customer's lead says nothing here
   });
+  it('mark: a profile URL with extra path (/overlay/contact-info/, a language segment) reaches the same person: a row stored plain is found, and refused', async () => {
+    find('a').linkedin = URL; // stored plain
+    await reply(1);
+    for (const sent of ['https://www.linkedin.com/in/pat/overlay/contact-info/', 'https://www.linkedin.com/in/pat/en']) {
+      expect(await linkedInLeadRefusal('owner', undefined, undefined, sent)).toMatchObject({ blocked: true, reason: 'replied' });
+    }
+    expect(db.findLeadsByLinkedinPaged).toHaveBeenCalledWith(URL, expect.anything());
+    expect(db.findLeadsByLinkedinPaged).toHaveBeenCalledWith(`${URL}/`, expect.anything());
+    db.findLeadsByLinkedinPaged.mockClear();
+    for (const junk of ['n/a', 'linkedin.com', 'https://www.linkedin.com/company/acme']) expect(await linkedInLeadRefusal('owner', undefined, undefined, junk)).toBeNull();
+    expect(db.findLeadsByLinkedinPaged).not.toHaveBeenCalled();
+  });
+
   it('mark: without a lead or a profile URL (a provider id only) refused', async () => {
     const refusal = await linkedInLeadRefusal('owner', undefined, undefined, undefined);
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
