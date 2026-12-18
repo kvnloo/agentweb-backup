@@ -33,7 +33,7 @@ import {
   requiredChannels, leadIsReachable, skipKeyForChannels, enrollmentIdentity,
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
-import { INVITE_NOTE_MAX_CHARS, inviteStepProblem } from '../utils/linkedInStep';
+import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -242,7 +242,8 @@ async function inviteNoteLimit(userId: string, step: Record<string, any>): Promi
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, status, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: a LinkedIn choice sent as null or blank is not set, never refused or stored
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
@@ -299,7 +300,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
 // PUT /api/crm/sequences/:sequenceId
 router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: as on create (steps are replaced whole on update, so not set means the default)
   try {
     // ENG-2311: auto-enrolment is driven solely by autoEnrollListIds, so refusing a session
     // list HERE (the only writer besides by-list enrol, guarded below) keeps every enrol path
