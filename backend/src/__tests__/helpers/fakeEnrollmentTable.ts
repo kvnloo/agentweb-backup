@@ -4,7 +4,8 @@
  * - a condition that does not hold changes nothing and fails with ConditionalCheckFailedException;
  * - a name or value the expressions use and the request does not give, or one the request gives and the expressions do not use, is a ValidationException
  *   (as DynamoDB rejects "unused" ExpressionAttributeNames / ExpressionAttributeValues), and so is any expression form this fake does not know;
- * - a comparison with a missing attribute is false; `attribute_not_exists`, `attribute_exists`, `size`, AND / OR / NOT and parentheses as DynamoDB reads them;
+ * - a comparison with a missing attribute is false; `attribute_not_exists`, `attribute_exists`, `size`, AND / OR / NOT (in any case) and parentheses as DynamoDB
+ *   reads them;
  * - SET with `:v`, `if_not_exists(a, :v)` and `list_append(x, y)`; REMOVE; an update of a key with no item creates it.
  * Top-level attributes only (the enrollments table needs no more).
  */
@@ -61,6 +62,8 @@ function evaluate(expression: string, row: Record<string, unknown> | undefined, 
   const tokens = tokenize(expression);
   let i = 0;
   const peek = () => tokens[i];
+  // AND, OR and NOT are keywords in any case, as DynamoDB reads them (`a = :x or b = :y` is an OR, not a parse error).
+  const keyword = (word: 'AND' | 'OR' | 'NOT') => peek()?.toUpperCase() === word;
   const take = (want?: string) => {
     const t = tokens[i++];
     if (t === undefined || (want !== undefined && t !== want)) throw validation(`fake table: expected "${want ?? 'a token'}" in "${expression}"`);
@@ -91,9 +94,9 @@ function evaluate(expression: string, row: Record<string, unknown> | undefined, 
     if (!['=', '<>', '<', '<=', '>', '>='].includes(op)) throw validation(`fake table: unsupported operator "${op}" in "${expression}"`);
     return compare(left, op, operand());
   };
-  const not = (): boolean => (peek() === 'NOT' ? (take(), !not()) : primary());
-  const and = (): boolean => { let v = not(); while (peek() === 'AND') { take(); const r = not(); v = v && r; } return v; };
-  function or(): boolean { let v = and(); while (peek() === 'OR') { take(); const r = and(); v = v || r; } return v; }
+  const not = (): boolean => (keyword('NOT') ? (take(), !not()) : primary());
+  const and = (): boolean => { let v = not(); while (keyword('AND')) { take(); const r = not(); v = v && r; } return v; };
+  function or(): boolean { let v = and(); while (keyword('OR')) { take(); const r = and(); v = v || r; } return v; }
   const result = or();
   if (i !== tokens.length) throw validation(`fake table: unexpected "${tokens[i]}" in "${expression}"`);
   return result;
