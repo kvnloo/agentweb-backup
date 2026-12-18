@@ -690,6 +690,21 @@ describe('publish classification: malformed arguments', () => {
   it('linkedin_ads: an action that cannot be turned into text is not a publish write, and does not throw', () => {
     expect(isZomaPublishWrite('linkedin_ads', { action: { toString: 1 } })).toBe(false);
   });
+
+  it('meta and x_ads: an action that cannot be turned into text is not a publish write, and does not throw (ENG-3463)', () => {
+    expect(isZomaPublishWrite('meta', { action: { toString: 1 } })).toBe(false);
+    expect(isZomaPublishWrite('meta', { action: { toString: 1 }, params: { status: 'ACTIVE' } })).toBe(false);
+    expect(isZomaPublishWrite('x_ads', { action: { toString: 1 } })).toBe(false);
+  });
+
+  it('meta and x_ads: string and array actions that were publish writes still are (ENG-3463)', () => {
+    expect(isZomaPublishWrite('x_ads', { action: 'ACTIVATE' })).toBe(true);
+    expect(isZomaPublishWrite('x_ads', { action: ['ACTIVATE'] })).toBe(true);
+    expect(isZomaPublishWrite('meta', { action: 'update', params: { status: 'ACTIVE' } })).toBe(true);
+    expect(isZomaPublishWrite('meta', { action: 'UPDATE', params: { status: 'ACTIVE' } })).toBe(true);
+    expect(isZomaPublishWrite('meta', { action: 'update', params: { status: 'PAUSED' } })).toBe(false);
+    expect(isZomaPublishWrite('meta', {})).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
