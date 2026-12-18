@@ -60,9 +60,9 @@ const posts = () => mockFetch.mock.calls.map((c) => c[0]).filter((o) => o.method
 beforeEach(() => {
   jest.clearAllMocks();
   delete process.env[FLAG];
-  const users: Record<string, unknown> = { 'admin-1': ADMIN, 'cust-1': CUSTOMER, 'cust-2': OTHER_CUSTOMER };
+  const users: Record<string, { email: string }> = { 'admin-1': ADMIN, 'cust-1': CUSTOMER, 'cust-2': OTHER_CUSTOMER };
   mockGetUserById.mockImplementation(async (id: string) => users[id]);
-  mockGetUserByEmail.mockImplementation(async (email: string) => Object.values(users).find((u: any) => u.email === email));
+  mockGetUserByEmail.mockImplementation(async (email: string) => Object.values(users).find((u) => u.email === email));
   mockMint.mockReturnValue('delegate-token-for-cust-1');
   mockGetLeadListById.mockResolvedValue({ listId: 'list-1', userId: 'cust-1', name: 'Acme prospects' });
   mockGetLeadByEmail.mockResolvedValue(null);
@@ -74,7 +74,7 @@ afterEach(() => {
   delete process.env[FLAG];
 });
 
-const parse = (result: any) => JSON.parse(result.content[0].text);
+const parse = (result: { content: Array<{ text: string }> }) => JSON.parse(result.content[0].text);
 
 describe('who may act, and on whom', () => {
   beforeEach(() => {

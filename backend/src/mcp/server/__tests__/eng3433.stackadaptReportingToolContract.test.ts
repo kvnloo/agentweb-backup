@@ -52,7 +52,7 @@ async function call(args: unknown, context: unknown = { userId: 'user-1' }) {
   const out = await registration.execute(args, context);
   expect(out.content).toHaveLength(1);
   expect(out.content[0].type).toBe('text');
-  return { body: JSON.parse(out.content[0].text) as Record<string, any>, text: out.content[0].text };
+  return { body: JSON.parse(out.content[0].text) as Record<string, unknown> & { rows?: unknown; totals?: unknown; error: string }, text: out.content[0].text };
 }
 
 beforeEach(() => {
