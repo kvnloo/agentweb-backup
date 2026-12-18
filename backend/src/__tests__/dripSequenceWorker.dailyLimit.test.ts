@@ -223,7 +223,7 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   const REFUSED = 'Not sent: the sender address is not on a sending domain registered to your account. Register x.com as a sending domain in the CRM, or pick another sender.';
 
   // Sequence records as the database keeps them, with the conditions of dripSequenceDb (the expressions themselves: dripSequenceDb.mailDeferred.test.ts).
-  let db: Record<string, { name: string; steps: any[]; senderRefusals?: Record<string, any>; senderRefusalEmailAt?: string }>;
+  let db: Record<string, { name: string; steps: any[]; userId?: string; senderRefusals?: Record<string, any>; senderRefusalEmailAt?: string }>;
   const seq1 = () => db['seq-1'];
   const step = (n: number, senderId: string, subject: string) => ({ stepId: `id-${n}-${subject}`, stepNumber: n, name: subject, channel: 'email', delayDays: 0, subject, bodyHtml: `<p>${subject}</p>`, senderId });
   const at = (n: number, currentStep: number, sequenceId = 'seq-1', userId = 'user-1') => ({ ...emailEnrollment, enrollmentId: `e${n}-${sequenceId}`, leadId: `lead-${n}`, currentStep, sequenceId, userId });
@@ -255,8 +255,13 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     });
     (mockDb as any).noteSenderRefusal.mockImplementation(async (id: string, key: string, note: any) => {
       const map = (db[id].senderRefusals ??= {});
-      if (map[key]) { map[key].problem = note.problem; return false; }
-      map[key] = { ...note, heldAt: new Date().toISOString() };
+      const tag = `sender:${note.configured}`;
+      if (map[key]) {
+        map[key].problem = note.problem;
+        if (!map[key].configuredAll.includes(tag)) map[key].configuredAll.push(tag);
+        return false;
+      }
+      map[key] = { ...note, configuredAll: [tag], heldAt: new Date().toISOString() };
       return true;
     });
     (mockDb as any).claimSenderRefusalEmail.mockImplementation(async (id: string) => {
@@ -489,6 +494,49 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     seq1().steps = [step(1, 's-1', 'Opener'), step(2, 's-2', 'Same'), step(3, 's-2', 'Same')];
     await pass(at(1, 1), at(2, 2));
     expect(mockSendEmail.mock.calls[0][2]).toMatch(/^Steps 2 and 3 of your sequence "Q4 <launch>" were not sent because their sender cannot be used: /);
+  });
+
+  it('two steps with the same wording, one naming the refused sender and one using it as the default: both listed in the one email', async () => {
+    (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({
+      senders: ['s-1', 's-2'].map((id) => ({ id, email: `me@${id}.com`, fromName: 'Me', senderProvider: 'resend' })),
+      defaultSenderId: 's-2',
+    }) });
+    seq1().steps = [step(1, 's-1', 'Opener'), step(2, 's-2', 'Same'), { ...step(3, '', 'Same'), senderId: undefined }];
+    await pass(at(1, 1), at(2, 2));
+    expect(emails()).toBe(1);
+    expect(mockSendEmail.mock.calls[0][2]).toMatch(/^Steps 2 and 3 of your sequence "Q4 <launch>" were not sent because their sender cannot be used: /);
+  });
+
+  it('one sequence that cannot be read does not stop the owner\'s email about the others', async () => {
+    db['seq-2'] = { name: 'Winter', steps: [step(1, 's-2', 'Hello')] };
+    db['seq-3'] = { name: 'Broken', steps: [step(1, 's-2', 'Hello')] };
+    const read = mockDb.getSequence.getMockImplementation()!;
+    mockDb.getSequence.mockImplementation(async (id: string, consistent?: boolean) => {
+      if (id === 'seq-3' && consistent) throw new Error('throttled');
+      return read(id, consistent);
+    });
+    await pass(at(1, 0, 'seq-3'), at(2, 0, 'seq-2'));
+    expect(emails()).toBe(1);
+    expect(mockSendEmail.mock.calls[0][2]).toContain('Step 1 of your sequence "Winter" was not sent');
+    expect(mockSendEmail.mock.calls[0][2]).not.toContain('Broken');
+  });
+
+  it('a sequence whose steps cannot be marked told does not stop the others being marked', async () => {
+    db['seq-2'] = { name: 'Winter', steps: [step(1, 's-2', 'Hello')] };
+    const mark = (mockDb as any).markSenderRefusalsTold.getMockImplementation();
+    (mockDb as any).markSenderRefusalsTold.mockImplementation(async (id: string, ...rest: any[]) => {
+      if (id === 'seq-1') throw new Error('throttled');
+      return mark(id, ...rest);
+    });
+    await pass(at(1, 1), at(2, 0, 'seq-2'));
+    expect(emails()).toBe(1);
+    expect(Object.values(db['seq-2'].senderRefusals!)[0].toldAt).toBeDefined();
+  });
+
+  it('only the sequence\'s own owner is emailed about it', async () => {
+    seq1().userId = 'someone-else';
+    await pass(at(1, 1));
+    expect(emails()).toBe(0);
   });
 
   it('a step whose sender is changed to another refused one is told again, at most once a day', async () => {
