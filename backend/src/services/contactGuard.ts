@@ -26,28 +26,60 @@ async function ownerSet(userIds: Array<string | undefined>): Promise<Set<string>
   return owners;
 }
 
-/** The owner of each of these leads' lists, read in one batch (crmDb.getLeadListOwners); undefined when the list is gone or names no owner. Throws when the read fails. */
-async function listOwnersOf(leads: any[]): Promise<Map<string, string | undefined>> {
-  const ids = [...new Set(leads.map((l) => l?.listId).filter((l): l is string => typeof l === 'string' && l !== ''))];
-  return ids.length > 0 ? crmDb.getLeadListOwners(ids) : new Map();
+/**
+ * The owners of lead lists, read in batches (crmDb.getLeadListOwners) and kept for one call: undefined when the list is gone or names no owner. Lookups running
+ * side by side share a list being read. A read that fails throws (the caller refuses, as for a failed lookup).
+ */
+class ListOwners {
+  private readonly known = new Map<string, string | undefined>();
+  private readonly reading = new Map<string, Promise<void>>();
+  get(listId: unknown): string | undefined {
+    return typeof listId === 'string' ? this.known.get(listId) : undefined;
+  }
+  /** Reads, in one batch, the lists of these rows that are not read yet; waits for those another lookup is reading. */
+  async load(rows: any[]): Promise<void> {
+    const ids = [...new Set(rows.map((r) => r?.listId).filter((l): l is string => typeof l === 'string' && l !== ''))];
+    const fresh = ids.filter((id) => !this.known.has(id) && !this.reading.has(id));
+    if (fresh.length > 0) {
+      const read = crmDb.getLeadListOwners(fresh)
+        .then((owners) => { for (const id of fresh) this.known.set(id, owners.get(id)); })
+        .finally(() => { for (const id of fresh) this.reading.delete(id); });
+      for (const id of fresh) this.reading.set(id, read);
+    }
+    await Promise.all(ids.map((id) => this.reading.get(id)).filter((p): p is Promise<void> => !!p));
+  }
 }
 
 /**
- * Is this lead one of ours? Whose a lead is comes from its list (`listOwners`, read once per call), never from the row's own `userId` while the list names an
- * owner: a client could set that on a row of their own list, and so make another customer's checks count it, or mark it (ENG-3401). `orphans`: for a row whose
- * list is gone or names no owner, the row's own `userId` decides (used only for blocking, where counting a row wrongly can only refuse a send, never allow one).
+ * Is this lead one of ours? Whose a lead is comes from its list (`listOwners`), never from the row's own `userId` while the list names an owner: a client
+ * could set that on a row of their own list, and so make another customer's checks count it, or mark it (ENG-3401). `orphans`: for a row whose list is gone
+ * or names no owner, the row's own `userId` decides (used only for blocking, where counting a row wrongly can only refuse a send, never allow one).
  */
-function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>, orphans = false): boolean {
-  let owner: unknown = typeof lead?.listId === 'string' ? listOwners.get(lead.listId) : undefined;
+function isOurs(lead: any, owners: Set<string>, listOwners: { get(listId: unknown): string | undefined }, orphans = false): boolean {
+  let owner: unknown = listOwners.get(lead?.listId);
   if (!owner && orphans) owner = lead?.userId;
   return typeof owner === 'string' && owner !== '' && owners.has(owner);
 }
 
-/** The rows of ours for one address (lowercased). Throws when there are too many to see them all. No address in the message: it is logged. */
-async function ourRows(address: string, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<any[]> {
-  const ours = (lead: any) => isOurs(lead, owners, listOwners);
-  const mine: any[] = [];
-  for (const lead of (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP, ours)) as any[]) if (await ours(lead)) mine.push(lead);
+/**
+ * The rows of ours for one address (lowercased), among those `only` keeps. Other customers' rows are left out while the index is read, so they never count
+ * towards the cap; the lists of each page of the index are read in one batch (only for the rows `only` keeps). Throws when there are too many rows of ours to
+ * see them all, or a read fails. No address in the message: it is logged.
+ */
+async function ourRows(address: string, owners: Set<string>, listOwners: ListOwners, orphans = false, only: (lead: any) => boolean = () => true): Promise<any[]> {
+  const loaded = new WeakMap<object, Promise<void>>();
+  const keep = async (lead: any, page?: any[]): Promise<boolean> => {
+    if (!only(lead)) return false;
+    if (page) {
+      let load = loaded.get(page);
+      if (!load) loaded.set(page, (load = listOwners.load(page.filter(only))));
+      await load;
+    } else await listOwners.load([lead]);
+    return isOurs(lead, owners, listOwners, orphans);
+  };
+  const rows = ((await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP, keep)) as any[]).filter(only);
+  await listOwners.load(rows); // nothing left to read when the index read kept them; a caller's own stand-in may not have
+  const mine = rows.filter((lead) => isOurs(lead, owners, listOwners, orphans));
   if (mine.length >= EMAIL_ROW_CAP) throw new Error('Could not check a recipient: too many contacts share this address');
   return mine;
 }
@@ -258,12 +290,7 @@ function parseAddresses(value: unknown): { addresses: string[]; strictAddresses:
 export async function ourLeadRowsFor(userIds: Array<string | undefined>, address: string): Promise<any[]> {
   const email = String(address ?? '').trim().toLowerCase();
   if (!email) return [];
-  const owners = await ownerSet(userIds);
-  const leads = (await crmDb.findAllLeadsByEmail(email, EMAIL_ROW_CAP)) as any[];
-  // At the cap the newest rows (possibly other customers') may have pushed ours out: cannot be sure, so refuse (same rule as blockedRecipients).
-  if (leads.length >= EMAIL_ROW_CAP) throw new Error('Too many contacts share this address to find ours');
-  const listOwners = await listOwnersOf(leads);
-  return leads.filter((lead) => isOurs(lead, owners, listOwners));
+  return ourRows(email, await ownerSet(userIds), new ListOwners());
 }
 
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
@@ -281,15 +308,20 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against do-not-contact");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const marked = new Map<string, any[]>(); // the do-not-contact rows of each address: only their lists are read
+  const listOwners = new ListOwners();
+  const blocked: string[] = [];
+  // Only the do-not-contact rows are looked at (and only their lists read), so rows of ours that are not marked never fill the cap: the index read goes on past
+  // them (bounded by crmDb.findAllLeadsByEmail, which throws when it cannot finish). A row whose list is gone counts by its own userId (blocking only).
   for (const address of addresses) {
-    const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
-    // At the cap the newest rows (possibly other customers') may have pushed the caller's own out: cannot be sure, so refuse.
-    if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not verify do-not-contact for ${address}: too many contacts share this address`);
-    marked.set(address, leads.filter((l) => isDoNotContact(l)));
+    try {
+      if ((await ourRows(address, owners, listOwners, true, isDoNotContact)).length > 0) blocked.push(address);
+    } catch (e) {
+      // So many marked rows of ours that not all were seen: marked all the same.
+      if (!(e instanceof Error && e.message.startsWith('Could not check a recipient: too many contacts'))) throw e;
+      blocked.push(address);
+    }
   }
-  const listOwners = await listOwnersOf([...marked.values()].flat());
-  return addresses.filter((address) => marked.get(address)!.some((l) => isOurs(l, owners, listOwners, true)));
+  return blocked;
 }
 
 /**
@@ -306,16 +338,10 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const rows = new Map<string, any[]>();
-  for (const address of addresses) {
-    const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
-    if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not check email validation for ${address}: too many contacts share this address`);
-    rows.set(address, leads);
-  }
-  const listOwners = await listOwnersOf([...rows.values()].flat());
+  const listOwners = new ListOwners();
   const out: Array<{ address: string; trust: EmailTrust }> = [];
   for (const address of addresses) {
-    const mine = rows.get(address)!.filter((l) => isOurs(l, owners, listOwners));
+    const mine = await ourRows(address, owners, listOwners);
     if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrustReading)) });
   }
   return out;
@@ -331,19 +357,21 @@ export async function leadAddressVerdicts(userIds: Array<string | undefined>, le
   const out = new Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>();
   if (addresses.length === 0) return out;
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | undefined>();
+  const listOwners = new ListOwners();
   const CONCURRENT_LOOKUPS = 16;
   for (let i = 0; i < addresses.length; i += CONCURRENT_LOOKUPS) {
     await Promise.all(addresses.slice(i, i + CONCURRENT_LOOKUPS).map(async (address) => {
       let mine: any[] = [];
       let unsure = false;
       try {
-        mine = await ourRows(address, owners, listOwners);
+        // Read once with the blocking rule (a row whose list is gone counts by its own userId); validation counts only the rows whose list is ours.
+        mine = await ourRows(address, owners, listOwners, true);
       } catch (e) {
         if (!(e instanceof Error && /too many contacts share this address/.test(e.message))) throw e;
         unsure = true;
       }
-      out.set(address, { blocked: mine.some((l) => isDoNotContact(l)), unsure, trust: addressTrust(mine.map(emailTrustReading)) });
+      const strict = mine.filter((l) => isOurs(l, owners, listOwners));
+      out.set(address, { blocked: mine.some((l) => isDoNotContact(l)), unsure, trust: addressTrust(strict.map(emailTrustReading)) });
     }));
   }
   return out;
