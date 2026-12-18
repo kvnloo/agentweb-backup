@@ -65,14 +65,15 @@ if (typeof axios?.interceptors?.request?.use === 'function' && typeof axios.inte
 }
 
 /** Toolkit fetch path bypasses the legacy helper's independent retry budget. */
-export async function toolkitMetaFetch(url: string): Promise<Response> {
+export async function toolkitMetaFetch(url: string, timeoutMs?: number): Promise<Response> {
   const limited = context.getStore()?.limited;
   if (limited && graph(url)) throw new Error(limited.message);
-  const response = await fetch(url);
+  // A fresh timeout per attempt: one made before the backoff sleep would already have fired.
+  const response = await (timeoutMs ? fetch(url, { signal: AbortSignal.timeout(timeoutMs) }) : fetch(url));
   if (!context.getStore() || !graph(url)) return response;
   let data: any;
   try { data = await response.clone().json(); } catch { /* Header/status still usable. */ }
-  if (await retryAllowed(response.headers, data, response.status)) return toolkitMetaFetch(url);
+  if (await retryAllowed(response.headers, data, response.status)) return toolkitMetaFetch(url, timeoutMs);
   return response;
 }
 export function inMetaToolkitBackoffContext() { return !!context.getStore(); }

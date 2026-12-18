@@ -12,6 +12,7 @@
  */
 import { ACCOUNT_STATUS } from './metaToolkitHealth';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 
 export const AD_ACCOUNTS_TOOL_NAME = 'ads_get_ad_accounts';
 
@@ -49,7 +50,9 @@ const defaultDeps: MetaAdAccountsDeps = {
     if (accessToken) {
       const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
       const params = new URLSearchParams({ fields, access_token: accessToken });
-      const res = await fetch(`${base}/act_${accountId}?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
+      // Through the toolkit fetch, not a bare fetch: a Meta rate limit must set the gateway's
+      // backoff state (one retry, then the unmetered rate-limit result), like every other read.
+      const res = await toolkitMetaFetch(`${base}/act_${accountId}?${params.toString()}`, 20000);
       // An error status may carry no JSON; a 200 must. An unparseable or non-object 200 is a
       // failed read (the per-account catch reports UNREADABLE), never an empty account.
       const body: any = await res.json().catch(() => (res.ok ? undefined : {}));
@@ -92,11 +95,16 @@ export async function runMetaAdAccountsTool(
       const raw = a.accessToken
         ? await deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS, a.accessToken)
         : await deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS);
-      const code = Number(raw?.account_status);
+      // A reply with no account status (for example `{}`) is a failed read, not an account
+      // with an unknown status. A status code Zoma has no name for still lists as UNKNOWN_<code>.
+      if (raw?.account_status == null || !Number.isFinite(Number(raw.account_status))) {
+        throw new Error('Meta returned an unreadable response');
+      }
+      const code = Number(raw.account_status);
       return {
         account_id: a.accountId,
         name: text(raw?.name) ?? a.name,
-        status: ACCOUNT_STATUS[code] ?? `UNKNOWN_${raw?.account_status}`,
+        status: ACCOUNT_STATUS[code] ?? `UNKNOWN_${raw.account_status}`,
         currency: text(raw?.currency) ?? a.currency,
         timezone: text(raw?.timezone_name),
       };

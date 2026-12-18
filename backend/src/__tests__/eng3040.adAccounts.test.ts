@@ -205,6 +205,44 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(recordFailure.mock.calls[0][0]).toMatchObject({ toolName: 'ads_get_ad_accounts', platform: 'meta' });
     });
 
+    it('a Meta 429 on one account through the real runner returns the rate-limit result, retried once, not charged', async () => {
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
+        ? new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 })
+        : new Response(JSON.stringify(GRAPH), { status: 200 })));
+      const sleep = jest.fn().mockResolvedValue(undefined);
+      const deps = makeDeps({ sleep, recordFailure: jest.fn().mockResolvedValue(undefined) as any });
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ success: false, rate_limited: true });
+      expect(out.accounts).toBeUndefined();
+      expect(sleep).toHaveBeenCalledTimes(1);
+      expect(graphReads().filter((u) => u.pathname.endsWith('act_222'))).toHaveLength(2);
+      expect(deps.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('a Meta 429 that clears on the one retry lists the account normally and meters once', async () => {
+      let hits = 0;
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222') && hits++ === 0
+        ? new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 })
+        : new Response(JSON.stringify(GRAPH), { status: 200 })));
+      const deps = makeDeps({ sleep: jest.fn().mockResolvedValue(undefined) });
+      const out: any = await call(deps);
+      expect(out.accounts.map((a: any) => a.status)).toEqual(['ACTIVE', 'ACTIVE']);
+      expect(deps.recordUsage).toHaveBeenCalledTimes(1);
+    });
+
+    it('a 200 object with no account status ({}) is UNREADABLE, not UNKNOWN_undefined', async () => {
+      fetchSpy.mockImplementation(async (url: any) => ({ ok: true, status: 200, json: async () => (String(url).includes('act_222') ? {} : GRAPH) }) as any);
+      const out: any = await call(makeDeps());
+      expect(out.accounts[1]).toMatchObject({ account_id: '222', status: 'UNREADABLE', read_error: 'Meta returned an unreadable response' });
+    });
+
+    it('every read an empty object: refused and not metered as a success', async () => {
+      fetchSpy.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({}) }) as any);
+      const deps = makeDeps();
+      await expect(call(deps)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+      expect(deps.recordUsage).not.toHaveBeenCalled();
+    });
+
     it('leaves out a revoked or expired connection and anything that is not a Meta ad account', async () => {
       const deps = makeDeps({
         listAccounts: jest.fn().mockResolvedValue([
