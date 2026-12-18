@@ -5,6 +5,7 @@
 const table: Record<string, any> = {};
 const mockUpdate = jest.fn();
 const mockQuery = jest.fn();
+const mockGet = jest.fn();
 jest.mock('aws-sdk', () => {
   const done = (v: any) => ({ promise: async () => v });
   const client = () => ({
@@ -14,7 +15,7 @@ jest.mock('aws-sdk', () => {
       table[key] = p.Item;
       return done({});
     },
-    get: (p: any) => done({ Item: table[p.Key.sequenceId ?? p.Key.enrollmentId] }),
+    get: (p: any) => { mockGet(p); return done({ Item: table[p.Key.sequenceId ?? p.Key.enrollmentId] }); },
     query: (p: any) => ({ promise: async () => mockQuery(p) }),
     update: (p: any) => {
       mockUpdate(p);
@@ -129,6 +130,15 @@ describe('what may be saved', () => {
     const res = await create([{ ...invite, messageText: 'Hi {{companyName}}' }], { status: 'active' });
     expect(res.status).toBe(422);
     expect(res.body.unsupported).toEqual(['{{companyName}}']);
+  });
+
+  it('a LinkedIn message longer than LinkedIn takes, in a sequence with a request: refused with a sentence; merge fields not counted; at the limit saved', async () => {
+    const res = await create([invite, { ...dm, messageText: `{{firstName}} ${'a'.repeat(8001)}` }]);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Step 2: the LinkedIn message is too long. It has 8001 characters, not counting merge fields, and LinkedIn takes at most 8000. Please shorten it.');
+    expect((await create([invite, { ...dm, messageText: `{{firstName}}${'a'.repeat(8000)}` }])).status).toBe(201);
+    // A sequence without a request is saved as before (nothing changes for it).
+    expect((await create([email, { ...dm, messageText: 'a'.repeat(9000) }])).status).toBe(201);
   });
 
   it('steps without the new fields are never judged', async () => {
@@ -264,6 +274,12 @@ describe('final review: the store', () => {
       mockUpdate.mockClear();
     });
     afterEach(() => jest.restoreAllMocks());
+
+    it('the status the bookkeeping is decided on is read consistently', async () => {
+      mockGet.mockClear();
+      await set('paused');
+      expect(mockGet.mock.calls.find(([p]) => p.Key.sequenceId === 'p')?.[0]).toMatchObject({ ConsistentRead: true });
+    });
 
     it('is added up, for every pause', async () => {
       await set('paused');
