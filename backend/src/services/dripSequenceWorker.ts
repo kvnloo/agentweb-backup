@@ -986,7 +986,8 @@ async function runLinkedInStep(
 
 /**
  * Nothing changed since this pass began: the enrollment and the sequence still run, the enrollment is at the same step and the step reads the same, the lead
- * still meets the sequence's condition, and has not opted out, gone, replied or been invited by hand.
+ * still meets the sequence's condition, and has not opted out, gone, replied (to this sequence, or to any outreach of ours by the reply rule) or been invited by
+ * hand.
  */
 async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): Promise<boolean> {
   const [current, sequence, lead] = await Promise.all([
@@ -1001,6 +1002,10 @@ async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): 
   if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
   if (!sameStepToSend(sequence.steps[enrollment.currentStep], step)) return false;
   if (await checkExitConditions(enrollment, sequence)) return false;
+  // ENG-3261: and the person has not replied to any outreach of ours since the pass read that (ENG-3401's reply rule, read again on the fresh lead, by everyone on
+  // its profile as for any LinkedIn step). Stopped, or not readable now: not wanted from this pass, the CHANGED wait; the next pass reads the rule itself and
+  // exits as replied, or waits.
+  if (await isEnrollmentStopped(enrollment, lead, { linkedin: true }).catch(() => true)) return false;
   // ENG-3261: last, the pass renews its claim, as before an email or a message (holdClaimForSend): the request that follows cannot be started by another
   // server for a stale window. Refused (the claim was taken over since the read above), it is not wanted from this pass: the CHANGED wait, refused in turn.
   return renewClaimForSend(enrollment);
