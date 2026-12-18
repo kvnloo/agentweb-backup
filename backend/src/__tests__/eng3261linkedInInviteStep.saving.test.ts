@@ -238,28 +238,71 @@ describe('final review: the store', () => {
     expect(mockUpdate.mock.calls[1][0].ExpressionAttributeValues).toMatchObject({ ':linkedInSenderMemberId': 'ACoAAme', ':linkedInAccountId': 'own-1' });
   });
 
-  it('the time a sequence did not run is added up, for every pause', async () => {
-    table.p = { sequenceId: 'p', userId: 'user-1', name: 'S', status: 'active', exitConditions: { onUnsubscribe: true }, steps: [invite] };
-    let clock = Date.parse('2026-12-20T10:00:00Z');
-    const spy = jest.spyOn(Date, 'now').mockImplementation(() => clock);
-    try {
-      const set = (status: string) => dripSequenceDb.updateSequence('p', 'user-1', { status } as any);
+  it('a member id that could not be looked up, with another account than the stored one: the stored member id is removed', async () => {
+    mockUpdate.mockClear();
+    mockUpdate.mockImplementationOnce((p: any) => { if (p.ConditionExpression) throw Object.assign(new Error('another account'), { code: 'ConditionalCheckFailedException' }); });
+    await dripSequenceDb.setEnrollmentLinkedInSender('e1', { accountId: 'own-2', senderMemberId: null });
+    expect(mockUpdate.mock.calls[0][0].ConditionExpression).toBe('linkedInAccountId = :linkedInAccountId');
+    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/ REMOVE linkedInSenderMemberId$/);
+  });
+
+  it('a claim read back as void is never taken for a request: the write is tried once more, then it fails', async () => {
+    const key = linkedInInviteClaimKey.byProfile('user-1', 'https://www.linkedin.com/in/ada/');
+    table[key] = { enrollmentId: key, claimedEnrollmentId: 'e9', claimedStep: 0, accountId: 'own-1', providerId: 'p', senderMemberId: 'm', token: 'old', voided: true };
+    await expect(dripSequenceDb.claimLinkedInInvite(key, { claimedEnrollmentId: 'e1', claimedStep: 0, accountId: 'own-1', providerId: 'p', senderMemberId: 'm', token: 'new' }))
+      .rejects.toThrow('the connection request claim changed while it was read');
+  });
+
+  describe('the time a sequence did not run', () => {
+    let clock: number;
+    const set = (status: string) => dripSequenceDb.updateSequence('p', 'user-1', { status } as any);
+    const last = () => mockUpdate.mock.calls.at(-1)[0];
+    beforeEach(() => {
+      table.p = { sequenceId: 'p', userId: 'user-1', name: 'S', status: 'active', exitConditions: { onUnsubscribe: true }, steps: [invite] };
+      clock = Date.parse('2026-12-20T10:00:00Z');
+      jest.spyOn(Date, 'now').mockImplementation(() => clock);
+      mockUpdate.mockClear();
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it('is added up, for every pause', async () => {
       await set('paused');
-      expect(table.p.pausedAt).toBe(new Date(clock).toISOString());
+      expect(last().UpdateExpression).toContain('#pausedAt = if_not_exists(#pausedAt, :pausedAtNow)');
+      expect(last().ExpressionAttributeValues[':pausedAtNow']).toBe(new Date(clock).toISOString());
+      table.p.pausedAt = new Date(clock).toISOString(); // what the write does in the table
       clock += 2 * 3600 * 1000;
       await set('active');
       expect(table.p.pausedMs).toBe(2 * 3600 * 1000);
-      expect(mockUpdate.mock.calls.at(-1)[0].UpdateExpression).toMatch(/REMOVE/); // pausedAt goes
-      delete table.p.pausedAt; // what REMOVE does in the table
+      expect(last().UpdateExpression).toMatch(/REMOVE/); // pausedAt goes
+      expect(last().ConditionExpression).toContain('#gPrevStatus = :gPrevStatus AND #gPausedAt = :gPausedAt');
+      delete table.p.pausedAt;
       await set('active'); // saved again, still running: nothing added
       expect(table.p.pausedMs).toBe(2 * 3600 * 1000);
       await set('draft');
+      table.p.pausedAt = new Date(clock).toISOString();
       clock += 30 * 60 * 1000;
       await set('active');
       expect(table.p.pausedMs).toBe(2.5 * 3600 * 1000);
-    } finally {
-      spy.mockRestore();
-    }
+    });
+
+    it('saved as paused again while it is paused: when it stopped is kept, or set if a resume cleared it a moment ago', async () => {
+      table.p.status = 'paused';
+      await set('paused');
+      expect(last().UpdateExpression).toContain('#pausedAt = if_not_exists(#pausedAt, :pausedAtNow)');
+    });
+
+    it('a resume whose status or stop changed under it is decided again on what is there now, once', async () => {
+      table.p = { ...table.p, status: 'paused', pausedAt: new Date(clock - 3600 * 1000).toISOString() };
+      mockUpdate.mockImplementationOnce(() => {
+        Object.assign(table.p, { status: 'active', pausedMs: 3600 * 1000 }); // another save resumed it first
+        delete table.p.pausedAt;
+        throw Object.assign(new Error('changed'), { code: 'ConditionalCheckFailedException' });
+      });
+      await set('active');
+      expect(mockUpdate).toHaveBeenCalledTimes(2);
+      expect(table.p.pausedMs).toBe(3600 * 1000); // the stop counted once
+      expect(last().ConditionExpression).not.toContain('gPrevStatus');
+    });
   });
 });
 
