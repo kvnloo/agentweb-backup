@@ -4,6 +4,7 @@
  */
 import { isLinkedInReplyWatchOn, watchAccount, watchedConversations, type ReplyWatchResult } from '../services/linkedInReplyWatch';
 import { isCronEnabled } from '../utils/instanceState';
+import { newMemberIdCache } from '../services/dripLinkedInReads';
 
 const TAG = '[linkedInReplyWatchCron]';
 const ACCOUNT_TIMEOUT_MS = 2 * 60 * 1000;
@@ -20,6 +21,7 @@ export async function runLinkedInReplyWatch(): Promise<ReplyWatchResult & { acco
   try {
     if (!(await isLinkedInReplyWatchOn())) return total;
     if (seen.size > SEEN_MAX) seen.clear();
+    const memberIds = newMemberIdCache(); // one member-id lookup per account in this run
     for (const [key, watched] of await watchedConversations()) {
       if (!isCronEnabled() || !(await isLinkedInReplyWatchOn())) break;
       if (inFlight.has(key)) continue;
@@ -27,7 +29,7 @@ export async function runLinkedInReplyWatch(): Promise<ReplyWatchResult & { acco
       let timer: NodeJS.Timeout | undefined;
       try {
         inFlight.add(key);
-        const work = watchAccount(watched, seen).finally(() => inFlight.delete(key));
+        const work = watchAccount(watched, seen, memberIds).finally(() => inFlight.delete(key));
         const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ACCOUNT_TIMEOUT_MS); });
         const r = await Promise.race([work, limit]);
         for (const k of ['read', 'replies', 'alerts', 'failed'] as const) total[k] += r[k];

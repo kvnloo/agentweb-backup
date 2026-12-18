@@ -4,7 +4,7 @@
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
-import { linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
+import { accountMemberId, linkedInErrorKind, looksLikeLinkedInPersonId, type MemberIdCache, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
@@ -21,7 +21,7 @@ export { linkedInErrorKind } from './dripLinkedInReads';
 export interface LinkedInReply { id: string; provider_id: string; text: string | null; timestamp: string }
 
 /** The account whose conversations with this lead can be trusted, or null. `strict`: one that is proven signed in. */
-export async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean): Promise<string | null> {
+export async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean, memberIds?: MemberIdCache): Promise<string | null> {
   const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
   const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
   const wrote = enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId;
@@ -35,7 +35,7 @@ export async function accountToRead(enrollment: SequenceEnrollment, sequence: Dr
   // conversations. Another member's account would show no reply whatever the lead did, so it proves nothing and is not used.
   if (enrollment.linkedInSenderMemberId) {
     for (const id of await linkedInOutreachService.listUserOwnedUnipileAccountIds(enrollment.userId, { oneNamePerAccount: true })) {
-      if (id !== wrote && await linkedInOutreachService.getAccountMemberId(id) === enrollment.linkedInSenderMemberId
+      if (id !== wrote && await accountMemberId(id, memberIds) === enrollment.linkedInSenderMemberId
         && await linkedInOutreachService.probeAccountSession(id) === 'connected') return id;
     }
   }
@@ -52,6 +52,8 @@ export async function findLinkedInReply(
   linkedInUrl: string | null,
   /** The conversation, when the caller already found it (the reply watch): read directly. */
   chat?: { id: string; type?: number },
+  /** The pass's member-id lookups (the reply watch has its own; the worker's by default). */
+  memberIds?: MemberIdCache,
 ): Promise<LinkedInReply | null> {
   const invites = hasInviteStep(sequence.steps);
   const inTouch = !!enrollment.lastLinkedInSentAt || !!enrollment.linkedInAccountId;
@@ -61,7 +63,7 @@ export async function findLinkedInReply(
   // it may be stopped by a reply in an older conversation before its first message.
   if (invites && !inTouch && !enrollment.linkedInProviderId) return null;
   try {
-    const accountId = await accountToRead(enrollment, sequence, strict);
+    const accountId = await accountToRead(enrollment, sequence, strict, memberIds);
     if (!accountId) {
       if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true);
       return null;
@@ -88,14 +90,14 @@ export async function findLinkedInReply(
       : await linkedInOutreachService.getMessagesWithContact(providerId, accountId, { oneToOne: true });
     // Our own LinkedIn member, as the account reading says now (what we wrote carries its id); the one stored when we wrote only when that lookup fails.
     // `is_sender` has been wrong before, so the sender decides.
-    const live = await linkedInOutreachService.getAccountMemberId(accountId);
+    const live = await accountMemberId(accountId, memberIds);
     const ours = live ?? enrollment.linkedInSenderMemberId ?? null;
     // In a conversation with only the lead (type 0), every message whose sender is not us is theirs, whatever form the lead's id has: only when our own id
     // has the form a conversation shows, so a sender that is us under another spelling is never taken for the lead. A group is never an answer to us.
     // Otherwise (type not given, our id unknown or of another form) only a message whose sender is the lead's own id counts.
     const fromLead = (m: { is_sender: number; is_event?: number; sender_id?: string; chat_type?: number }): boolean => {
       if (m.is_event === 1 || !m.sender_id) return false;
-      if (m.chat_type === 0 && looksLikeLinkedInPersonId(ours)) return m.sender_id !== ours;
+      if (m.chat_type === 0 && looksLikeLinkedInPersonId(ours)) return m.is_sender !== 1 && m.sender_id !== ours; // flagged as ours: never the lead's
       return (m.chat_type === 0 || m.chat_type == null) && m.is_sender === 0 && m.sender_id === providerId;
     };
     const replies = messages.filter((m) => fromLead(m) && new Date(m.timestamp).getTime() > enrolledAt);
