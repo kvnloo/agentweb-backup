@@ -1,3 +1,4 @@
+import { emailTrust } from "./emailTrust";
 import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { isDoNotContact } from "../utils/leadContactStatus";
 import { isAcceptableEmail, sanitizeValue } from "./smartleadPayload";
@@ -195,7 +196,7 @@ function skipReason(lead: Lead, campaignId: string, includeUnverified: boolean, 
   const email = typeof lead.email === "string" ? lead.email.trim().toLowerCase() : "";
   if (isDoNotContact(lead) || (email && suppressed.has(email))) return "do_not_contact";
   if (isMarkedForLemlistCampaign(lead, campaignId)) return "already_pushed";
-  const status = lead.customFields?.email_validation?.status;
+  const status = emailTrust(lead); // the result for THIS address
   if (status === "undeliverable") return "undeliverable";
   if (status !== "deliverable" && !includeUnverified) return email ? "unverified" : "no_email";
   const built = buildLemlistLead(lead);

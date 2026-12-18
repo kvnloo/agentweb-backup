@@ -50,10 +50,13 @@ const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
 
 const READ_ONLY_REFUSAL_NEXT = 'Use a read tool here (e.g. zoma_ads_report), or make this change from Claude, ChatGPT, Codex or Cursor.';
-/** META_FIX_NEXT for a read-only caller: correct and retry the read, never "preview" it (ENG-3225). */
-const META_FIX_READ_NEXT =
+/** After the Databricks gate refused a call (zomaDatabricksReadOnly.ts DATABRICKS_READ_ONLY_MESSAGE). */
+const DATABRICKS_REFUSAL_NEXT =
+  'Tell the user this change is not available from Databricks yet. Offer what is: a read (e.g. zoma_ads_report) or a change that cannot raise spend. Or they can make it from Claude, ChatGPT, Codex or Cursor.';
+/** META_FIX_NEXT for a Databricks caller (ENG-3225), where most calls are reads: retry the corrected call; a change is previewed again first. */
+const META_FIX_DATABRICKS_NEXT =
   "Meta rejected a value in this request; the setup is not the problem. Read Meta's error_user_title / error_user_msg and the code / subcode in the error above, " +
-  'correct the field they name (ads_get_errors explains a code), then retry the corrected read. Do not retry it unchanged.';
+  'correct the field they name (ads_get_errors explains a code), then retry the corrected call (a change is previewed again first). Do not retry it unchanged.';
 
 /** ENG-3246: asset-tier Meta refusal (metaAdsScope.ts META_ADS_ASSET_ACCESS_MESSAGE). */
 const META_ASSET_ACCESS_REFUSAL = /ad account itself has not granted this person access/i;
@@ -112,10 +115,9 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (isMetaCatalogReconnectRefusal(message)) {
     return 'Give the user the reconnect link from this message. Then call zoma_status with wait=true: it returns when they approve product catalog access on Meta\'s screen. Then retry once.';
   }
-  // ENG-3225: a read-only (Databricks) caller is never told to preview or confirm. A refused write, a write
-  // action sent to a read tool (its message lists PREVIEW among the read actions) or a preview_token all get
-  // the read-only step.
-  if (options.readOnly && /read-only|preview_token|PREVIEW|confirm/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
+  // A Databricks caller whose call the Databricks gate refused (zomaDatabricksReadOnly.ts). Since stage 1 its
+  // allowed writes preview and confirm normally, so only the gate's own refusal gets this step.
+  if (options.databricks && /Not available from Databricks/i.test(message)) return DATABRICKS_REFUSAL_NEXT;
   if (/Multiple LinkedIn Ads accounts/i.test(message)) {
     return 'Ask the user which LinkedIn ad account to use, then retry with account_id set to it.';
   }
@@ -146,7 +148,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (/read-only/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
-    if (!META_PERMISSION_ERROR.test(message)) return options.readOnly ? META_FIX_READ_NEXT : META_FIX_NEXT;
+    if (!META_PERMISSION_ERROR.test(message)) return options.databricks ? META_FIX_DATABRICKS_NEXT : META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
   }
   if (SETUP_FAILURE.test(message)) return SETUP_NEXT;
@@ -155,23 +157,25 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** What else is available after a read: changes everywhere except read-only Zoma. */
+/** What else is available after a read: every change, except on Databricks (DATABRICKS_NOTE). */
 const CHANGE_NOTE = ' Changes are available too; every change is previewed before it runs.';
 /**
- * ENG-3225: Zoma on Databricks is read-only (zomaDatabricksReadOnly.ts), so a next step that mentions a
- * change led the model to offer activating, re-budgeting and deleting campaigns it can never make there.
+ * ENG-3225: a next step that mentions every change led the model on Databricks to offer activating,
+ * re-budgeting and deleting campaigns it can never make there. Since stage 1 (zomaDatabricksReadOnly.ts)
+ * it names what Databricks can change and what it cannot.
  */
-const READ_ONLY_NOTE =
-  ' This connection is read-only: changes (pausing, activating, budgets, deleting) are not available here.';
+const DATABRICKS_NOTE =
+  ' Changes that cannot raise spend are available too (pausing, paused or draft creates, edits, audiences), each previewed first; ' +
+  'turning ads on, budget, bid or schedule changes and deletes are not available on this connection.';
 
 export interface ZomaNextStepOptions {
-  /** The caller cannot make changes (a Databricks-origin connection). */
-  readOnly?: boolean;
+  /** A Databricks-origin connection: reads and changes that cannot raise spend only (zomaDatabricksReadOnly.ts). */
+  databricks?: boolean;
 }
 
 /** Next step after a successful call, or null when the response already carries its own. */
 export function zomaNextStep(toolName: string, args: any, result: unknown, options: ZomaNextStepOptions = {}): string | null {
-  const changes = options.readOnly ? READ_ONLY_NOTE : CHANGE_NOTE;
+  const changes = options.databricks ? DATABRICKS_NOTE : CHANGE_NOTE;
   if (isObject(result)) {
     if (result.ads_experience === 'not_interested' || result.summary === ZOMA_NOT_INTERESTED_MESSAGE) return null;
     if (toolName === 'zoma_status') return null; // its summary/next_step is the setup order
@@ -185,6 +189,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     }
     if (toolName === 'youtube_ads_write' && result.verification === 'CONFIRMED') {
       return 'Done and verified. Tell the user exactly what changed and what is still PAUSED. Do not say a YouTube campaign is live until its result shows the campaign, an ad group and an ad all enabled (delivery); offer the next enable as its own preview.';
+    }
+    if (toolName === 'linkedin_ads_write' && result.verification === 'CONFIRMED') {
+      return 'Done and verified. Tell the user what changed; anything created on LinkedIn is DRAFT and cannot deliver until they approve ACTIVATE (its own preview).';
     }
     if (typeof result.verification === 'string') {
       // ENG-3155: a confirmed launch that enrolled the account in measurement reports says so.
@@ -210,6 +217,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
   // zoma_ads_report is Meta-only: a Google answer points at the Google report instead.
   if (toolName === 'call_google_ads_api' || toolName === 'call_google_ads_reporting_api' || toolName.startsWith('google_ads_')) {
     return `Follow-up questions such as "How did my Google campaigns do this month?" are answered by call_google_ads_reporting_api mode=dashboard.${changes}`;
+  }
+  if (toolName === 'linkedin_ads_read' || toolName === 'linkedin_ads_write') {
+    return `More LinkedIn data, such as GET_ANALYTICS by campaign for a date range, can be read with linkedin_ads_read.${changes}`;
   }
   if (toolName === 'x_ads_read' || toolName === 'x_ads_write') {
     return `More X Ads data can be read with x_ads_read.${changes}`;

@@ -170,11 +170,7 @@ describe('createMcpServer CallTool public vs admin separation', () => {
       definition: { name: 'eng2335_probe', description: 'probe', inputSchema: { type: 'object', properties: {} } },
       execute: async () => leaky,
     });
-    mcpToolRegistry.register({
-      name: 'get_user_by_id',
-      definition: { name: 'get_user_by_id', description: 'admin', inputSchema: { type: 'object', properties: {} } },
-      execute: async () => leaky,
-    });
+    // get_user_by_id is already registered; the admin test spies on execute.
   });
 
   const call = async (name: string, ctx: any, args: any = {}) => {
@@ -234,7 +230,12 @@ describe('createMcpServer CallTool public vs admin separation', () => {
   });
 
   it('admin tool, admin client-scoped call, and internal caller are unchanged', async () => {
-    expect(await call('get_user_by_id', external)).toMatch(/cus_123/);
+    const spy = jest.spyOn(mcpToolRegistry, 'execute').mockResolvedValueOnce(leaky);
+    try {
+      expect(await call('get_user_by_id', external)).toMatch(/cus_123/);
+    } finally {
+      spy.mockRestore();
+    }
     expect(await call('eng2335_probe', external, { client_id: 'a@b.c' })).toMatch(/cus_123/);
     expect(await call('eng2335_probe', { isInternal: true, agentUserId: 'u1' })).toMatch(/cus_123/);
   });

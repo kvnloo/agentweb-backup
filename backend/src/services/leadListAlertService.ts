@@ -101,6 +101,16 @@ const buildEventDetails = (eventType: string, eventData: any) => {
         details.push({ label: 'Auto Send', value: 'Skipped — an email was already sent to this lead today', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'skipped_no_sender') {
         details.push({ label: 'Warning', value: 'Auto send skipped — no sender email configured for this lead list. To set one up, select the lead list and click "Senders".', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_sender_not_allowed') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — the sender email of this lead list is not on a sending domain registered to your account. To pick another, select the lead list and click "Senders".', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_sender_check_failed') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — we could not check the sender email of this lead list just now. The draft is saved, so you can review and send it yourself.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_do_not_contact') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — this contact is marked do-not-contact in your CRM.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_undeliverable') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — email validation found this address cannot receive mail.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_contact_check_failed') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — we could not check whether this contact is marked do-not-contact. The draft is saved, so you can review and send it yourself.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'skipped_no_email') {
         details.push({ label: 'Warning', value: 'Auto send skipped — lead has no email address.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'failed') {

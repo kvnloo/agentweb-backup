@@ -68,6 +68,7 @@ import {
   evaluateTurnTimeBudget,
   buildTurnTimeBudgetNudge,
   TURN_TIME_BUDGET_FALLBACK_CONTENT,
+  TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE,
 } from '../utils/turnTimeBudget';
 import { isBookkeepingTool, reconcileFalseFailureReport } from '../utils/falseFailureReport';
 import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
@@ -75,7 +76,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
-import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS, PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -102,6 +103,9 @@ import { isUnusableSynthesis, buildExecutedActionsFallback, buildExecutedActions
 // ENG-2103 (F2 design-decision-list follow-up, Pattern A): agentMode/brandLogo's
 // 4 exports and agentMode/dataFabricationGuard's 5 exports were used only by
 // generateImage, which moved to emma/impl/mediaVideo.ts (imports them there directly).
+import { timeoutResumeMayContinue } from './agentMode/timeoutResumeChain';
+import { responseAsksUser } from './agentMode/timeoutResume';
+import { createTimeoutResumeGuard, currentTimeoutResumeScope, productionTimeoutResumeStore } from './agentMode/timeoutResumeGuard';
 import { executePreparedTools, mediaGenProducedAsset, seedMediaCallKeysFromHistory, seedSearchCallCountFromHistory, type ToolDispatchPorts } from './agentMode/core/toolDispatch';
 import { computeCheckpointBatch, isPersistedResponseMessage } from './agentMode/incrementalPersist';
 import { recoverLeadFromWrongList } from './agentMode/leadRecovery';
@@ -3806,6 +3810,27 @@ export class AgentModeService {
       // iterations below, mirroring the media-asset run-total pattern just above.
       let searchCallCountThisRun = seedSearchCallCountFromHistory(sessionHistory as any);
 
+      // ENG-3394: only a portal /generate turn of an opted-in org runs inside a timeout-resume
+      // scope; every other caller has none and dispatches exactly as before. Built once per run
+      // so its repeat-read set spans every iteration of this round.
+      const timeoutResumeScope = currentTimeoutResumeScope();
+      const timeoutResumeWriteGuard = timeoutResumeScope && sessionId
+        ? createTimeoutResumeGuard({
+          store: await productionTimeoutResumeStore(),
+          sessionId,
+          scope: timeoutResumeScope,
+          history: sessionHistory as any[],
+        })
+        : undefined;
+      // Decide at each output boundary, after this round's reads/writes/questions, not at scope creation.
+      const timeoutResumeAutoContinues = () => timeoutResumeMayContinue(
+        timeoutResumeScope, sessionId, userId, [...sessionHistory, ...messages.slice(initialMessageCount)],
+        { timeout: 'soft', cancelled: isCancelled?.() === true, pausedBySessionLimit: sessionLimit?.reached() === true,
+          asksUser: responseAsksUser({ content, toolCalls }) },
+      );
+      const timeBudgetFallbackContent = async () => await timeoutResumeAutoContinues()
+        ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
       // 10-minute controller cap issuing discovery calls; when the cap fires the run is
@@ -4061,7 +4086,7 @@ export class AgentModeService {
             );
             (messages as any[]).push({
               role: 'system',
-              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis'),
+              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: await timeoutResumeAutoContinues() }),
             });
           } else if (timeBudget.phase === 'wrap_up' && !timeBudgetWrapUpWarned) {
             timeBudgetWrapUpWarned = true;
@@ -4387,6 +4412,7 @@ export class AgentModeService {
                   longestLlmCallMs: Math.max(longestLlmCallMsThisRun, longestToolDispatchMsThisRun),
                 }),
                 'final_synthesis',
+                { autoContinue: await timeoutResumeAutoContinues() },
               ),
             });
             continue;
@@ -4420,7 +4446,7 @@ export class AgentModeService {
         if (synthesisRetryUnaffordable) {
           // ENG-2778 (CodeRabbit): a failed step-budget synthesis has no time-budget cause;
           // clear stale narration so the post-loop step-limit fallback applies instead.
-          content = stepBudgetSynthesis ? '' : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+          content = stepBudgetSynthesis ? '' : await timeBudgetFallbackContent();
           break;
         }
         const llmDurationMs = Date.now() - llmStart;
@@ -4663,6 +4689,9 @@ export class AgentModeService {
             plainSynthesisTried = true;
             const plainStart = Date.now();
             const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            if (await timeoutResumeAutoContinues()) {
+              plainMessages[plainMessages.length - 1].content = PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE;
+            }
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
@@ -5176,16 +5205,19 @@ export class AgentModeService {
           approvedRevisionImageSources,
           priorSearchCallCount: searchCallCountThisRun,
           priorMediaBudgetDeferred: mediaBudgetDeferredThisRun,
-          ports: this.buildToolDispatchPorts({
-            agentRuntimeRunId,
-            sessionId,
-            userId,
-            iteration,
-            mediaAssetsProducedThisRun,
-            mediaGenerationDeadlineMs,
-            observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
-            socketEmit,
-          }),
+          ports: {
+            ...this.buildToolDispatchPorts({
+              agentRuntimeRunId,
+              sessionId,
+              userId,
+              iteration,
+              mediaAssetsProducedThisRun,
+              mediaGenerationDeadlineMs,
+              observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
+              socketEmit,
+            }),
+            ...(timeoutResumeWriteGuard ? { writeTargetGuard: timeoutResumeWriteGuard } : {}),
+          },
         });
         const toolDispatchDurationMs = Date.now() - toolDispatchStart;
         if (toolDispatchDurationMs > longestToolDispatchMsThisRun) {
@@ -5545,7 +5577,7 @@ export class AgentModeService {
       // normally writes the partial deliverable itself; if it came back empty, say the
       // time limit was hit rather than returning nothing at all.
       if (truncatedByTimeBudget && !content) {
-        content = TURN_TIME_BUDGET_FALLBACK_CONTENT;
+        content = await timeBudgetFallbackContent();
       }
 
       // Finalize guard (ENG-143/135/124): claimed-vs-executed truthfulness check at
@@ -11315,8 +11347,8 @@ export class AgentModeService {
       : leadsImpl.addLeadEngagement(listId, leadId, eventType, userId, eventData, eventDate);
   }
 
-  public async sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
-    return leadsImpl.sendEmailToLead(listId, leadId, userId);
+  public async sendEmailToLead(listId: string, leadId: string, userId: string, opts?: { acknowledgeUnverified?: boolean }): Promise<any> {
+    return leadsImpl.sendEmailToLead(listId, leadId, userId, opts);
   }
 
   /**
