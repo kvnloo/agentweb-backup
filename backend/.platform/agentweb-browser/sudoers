@@ -1,0 +1,5 @@
+# ENG-3187 phase B: the backend may start the agent's browser server only through this wrapper, which drops to a throwaway user in a sandbox.
+# Installed as /etc/sudoers.d/agentweb-browser (root:root 0440, checked with visudo first) by .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh.
+# No PAM session for it: the wrapper is a non-interactive launcher, started for every browser server.
+Defaults!/usr/local/sbin/agentweb-browser-run !requiretty, !pam_session
+webapp ALL=(root) NOPASSWD: /usr/local/sbin/agentweb-browser-run

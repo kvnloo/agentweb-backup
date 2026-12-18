@@ -2902,6 +2902,11 @@ describe('ENG-1718: list-sent-invitations never returns a bare empty result', ()
     mockListSentInvitations.mockReset();
     mockGetAllSentInvitationsByAccount.mockReset();
     mockGetAllSentInvitationsByAccount.mockResolvedValue([]);
+    // ENG-2840: listing invitations needs an account the caller may use. This block relied on
+    // whatever the earlier tests left in the mock.
+    mockGetAccountsWithOwnerIncludingOrgShared.mockResolvedValue([
+      { platform: 'unipile', account_id: 'test-account-id', userId: 'user-1' },
+    ]);
   });
 
   it('falls back to our own ledger when the live read returns the non-conforming {}', async () => {

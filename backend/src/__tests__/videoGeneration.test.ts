@@ -14,6 +14,13 @@ jest.mock('../services/imageGeneration', () => ({
   imageService: { generateImage: jest.fn() },
 }));
 jest.mock('axios');
+// ENG-2840: start and end frames are downloaded through the SSRF-guarded caller-URL fetch.
+jest.mock('../utils/callerUrlFetch', () => ({
+  ...jest.requireActual('../utils/callerUrlFetch'),
+  fetchCallerUrlBuffer: jest.fn(),
+}));
+import { fetchCallerUrlBuffer, CallerUrlBlockedError, CallerUrlTooLargeError } from '../utils/callerUrlFetch';
+const mockFetchBuffer = fetchCallerUrlBuffer as jest.Mock;
 jest.mock('../services/remotionService', () => ({
   remotionService: { compose: jest.fn() },
 }));
@@ -119,9 +126,9 @@ describe('VideoService', () => {
     });
 
     it('image-to-video and first/last-frame interpolation send image parts (first, then last) before the text', async () => {
-      mockedAxios.get
-        .mockResolvedValueOnce({ data: Buffer.from('first'), headers: { 'content-type': 'image/jpeg' } } as any)
-        .mockResolvedValueOnce({ data: Buffer.from('last'), headers: { 'content-type': 'image/png' } } as any);
+      mockFetchBuffer
+        .mockResolvedValueOnce({ buffer: Buffer.from('first'), contentType: 'image/jpeg', finalUrl: 'https://example.com/first.jpg' })
+        .mockResolvedValueOnce({ buffer: Buffer.from('last'), contentType: 'image/png; charset=binary', finalUrl: 'https://example.com/last.png' });
 
       await videoService.generateVideo({
         ...baseParams, startFrame: 'https://example.com/first.jpg', endFrame: 'https://example.com/last.png',
@@ -133,6 +140,44 @@ describe('VideoService', () => {
         { type: 'image', data: Buffer.from('last').toString('base64'), mime_type: 'image/png' },
         { type: 'text', text: 'A cat surfing' },
       ]);
+      // ENG-2840: through the guarded fetch, with a cap, a time limit and the caller named; never a plain GET.
+      expect(mockedAxios.get).not.toHaveBeenCalled();
+      expect(mockFetchBuffer).toHaveBeenCalledWith('https://example.com/first.jpg', expect.objectContaining({
+        tool: 'generate_video_frame', userId: baseParams.userId, maxBytes: 20 * 1024 * 1024, timeoutMs: 30_000,
+      }));
+    });
+
+    it.each([
+      ['an internal address', () => new CallerUrlBlockedError(), 'Failed to process start frame: That URL cannot be fetched. Use a public https link.'],
+      ['a frame over 20 MB', () => new CallerUrlTooLargeError(20 * 1024 * 1024), 'Failed to process start frame: the image is larger than 20 MB'],
+      ['a failed download (raw error never echoed)', () => new Error('connect ECONNREFUSED 10.0.0.7:80'), 'Failed to process start frame: the image could not be downloaded'],
+    ])('refuses %s with a fixed text and calls no model', async (_label, makeError, message) => {
+      mockFetchBuffer.mockRejectedValueOnce(makeError());
+
+      const result = await videoService.generateVideo({ ...baseParams, startFrame: 'http://169.254.169.254/latest/meta-data/' });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe(message);
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+    });
+
+    it.each(['binary/octet-stream', 'application/octet-stream', ''])('sends a frame served as %j as PNG, as before', async (type) => {
+      mockFetchBuffer.mockResolvedValueOnce({ buffer: Buffer.from('img'), contentType: type, finalUrl: 'https://bucket.example/frame' });
+
+      await videoService.generateVideo({ ...baseParams, startFrame: 'https://bucket.example/frame' });
+
+      const body = (mockedAxios.post.mock.calls[0] as any[])[1];
+      expect(body.input[0]).toEqual({ type: 'image', data: Buffer.from('img').toString('base64'), mime_type: 'image/png' });
+    });
+
+    it('refuses a link that is not an image', async () => {
+      mockFetchBuffer.mockResolvedValueOnce({ buffer: Buffer.from('<html>'), contentType: 'text/html', finalUrl: 'https://example.com/page' });
+
+      const result = await videoService.generateVideo({ ...baseParams, startFrame: 'https://example.com/page' });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe('Failed to process start frame: the link is not an image');
+      expect(mockedAxios.post).not.toHaveBeenCalled();
     });
 
     it('accepts every retired Veo id as an alias for gemini-omni-1.1-flash', async () => {

@@ -15,6 +15,7 @@
 
 import { AgentModeService } from '../../../services/agentModeService';
 import { buildLLMResponse, installStandardMockDeps } from './harness';
+import * as plainSynthesis from '../../../services/agentMode/core/plainSynthesis';
 
 // Standard agentMode mock block (module-hoisted — must live in the test file).
 jest.mock('openai');
@@ -84,6 +85,8 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
      * "stamped at the moment the loop starts", the capped-caller case.
      */
     turnStartMs: number | null | undefined = undefined,
+    isCancelled: (() => boolean) | undefined = undefined,
+    requireWorkPlanDisposition = false,
   ) {
     let call = 0;
     const toolsOfferedPerCall: boolean[] = [];
@@ -124,12 +127,15 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
       undefined, // onProgress
       undefined, // socketEmit
       false, // isInteractiveShare
-      undefined, // isCancelled
+      isCancelled,
       undefined, // excludeTools
       undefined, // screenshotUrl
       false, // isDelegatedAccess
       false, // persistIncrementally
       effectiveTurnStartMs,
+      undefined, // publishAuthorizationOverride
+      undefined, // approvedRevisionImageSources
+      requireWorkPlanDisposition,
     )) as any;
     return {
       result,
@@ -266,6 +272,144 @@ describe('ENG-907 — real loop wraps up before the whole-turn wall-clock cap', 
         ]),
       }),
     );
+  });
+
+  // ENG-3229: a wrap-up that answers with a tool call and no text used to end in the canned
+  // limit message, with minutes left and all the gathered work unused.
+  describe('a wrap-up that only calls tools', () => {
+    const search = (call: number) => ({ content: '', tool_calls: [{ id: `c${call}`, name: 'twitter_outreach', arguments: `{"cursor":${call}}` }] });
+    const callOf = (call: number) => (service as any).callLLM.mock.calls[call];
+
+    it('is asked once more over a plain-text history with no tools, and that answer is delivered', async () => {
+      const warn = jest.spyOn(console, 'warn');
+      const { result, elapsedMs, finalSynthesisPerCall, toolsOfferedPerCall, executedTools } = await runRealLoop(
+        (call, isFinalSynthesis) => {
+          if (isFinalSynthesis && !callOf(call)[2].tools) return { content: 'Verified: six posts. Reply continue for the rest.' };
+          return search(call);
+        },
+        20_000,
+      );
+
+      expect(result.content).toContain('Verified: six posts.');
+      // The rest of the loop sees the turn as answered, not as an empty one it must not retry.
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('suppressing empty_synthesis_retry'))).toBe(false);
+      expect(result.truncatedByTimeBudget).toBe(true);
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
+      // One send, bounded to what is left before the hard cap.
+      const options = callOf(toolsOfferedPerCall.length - 1)[2];
+      expect(options.singleAttempt).toBe(true);
+      expect(options.timeoutMs).toBeLessThanOrEqual(CAP_MS - (elapsedMs - 20_000));
+      // The delivered message carries the usage of both wrap-up calls (15 tokens each).
+      expect(result.responseMessages.filter((m: any) => m.role === 'assistant').at(-1).usage.total_tokens).toBe(30);
+      expect(toolsOfferedPerCall[toolsOfferedPerCall.length - 1]).toBe(false);
+      const sent = callOf(toolsOfferedPerCall.length - 1)[1];
+      expect(sent.some((m: any) => m.role === 'tool' || m.tool_calls)).toBe(false);
+      expect(JSON.stringify(sent)).toContain('mock:twitter_outreach');
+      // The call the wrap-up asked for never ran.
+      expect(executedTools).toHaveLength(toolsOfferedPerCall.length - 2);
+      expect(elapsedMs).toBeLessThanOrEqual(CAP_MS);
+    });
+
+    it('is not asked again when no call fits in the time left', async () => {
+      const { result, finalSynthesisPerCall, elapsedMs } = await runRealLoop((call) => search(call), 60_000);
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
+      expect(result.content).toMatch(/time limit/i);
+      expect(elapsedMs).toBeLessThanOrEqual(CAP_MS);
+    });
+
+    it('is not asked again when the time left is too short for a call', async () => {
+      const { result, finalSynthesisPerCall } = await runRealLoop((call) => search(call), 28_000);
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
+      expect(result.content).toMatch(/time limit/i);
+    });
+
+    it('is not asked again when it wrote text next to the tool call', async () => {
+      const { result, finalSynthesisPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis ? { ...search(call), content: 'Partial results so far.' } : search(call)),
+        20_000,
+      );
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(1);
+      expect(result.content).toContain('Partial results so far.');
+    });
+
+    it.each(['[Tool call: twitter_outreach {"cursor":99}]', '}]'])('does not deliver %s as the answer', async (reply) => {
+      const { result, finalSynthesisPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis && !callOf(call)[2].tools ? { content: reply } : search(call)),
+        20_000,
+      );
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
+      expect(result.content).not.toContain(reply);
+    });
+
+    it('drops the extra answer when the user pressed Stop during the call', async () => {
+      let stopped = false;
+      const { result } = await runRealLoop(
+        (call, isFinalSynthesis) => {
+          if (isFinalSynthesis && !callOf(call)[2].tools) { stopped = true; return { content: 'Too late.' }; }
+          return search(call);
+        },
+        20_000,
+        undefined,
+        () => stopped,
+      );
+
+      expect(result.content).not.toContain('Too late.');
+    });
+
+    it('waits for the extra call under its own deadline, not the transport timeout alone', async () => {
+      const deadline = jest.spyOn(plainSynthesis, 'withinDeadline').mockImplementationOnce(() => Promise.reject(new Error('no answer within the deadline')));
+      const { result, toolsOfferedPerCall } = await runRealLoop(
+        (call, isFinalSynthesis) => (isFinalSynthesis && !callOf(call)[2].tools ? { content: 'Too slow.' } : search(call)),
+        20_000,
+      );
+
+      expect(deadline).toHaveBeenCalledWith(expect.anything(), callOf(toolsOfferedPerCall.length - 1)[2].timeoutMs);
+      expect(result.content).toMatch(/time limit/i);
+      deadline.mockRestore();
+    });
+
+    const answerPlain = (call: number, isFinalSynthesis: boolean) =>
+      isFinalSynthesis && !callOf(call)[2].tools ? { content: 'Verified: six posts.' } : search(call);
+
+    it('is asked again for an answered question card in a chat without a work plan', async () => {
+      const { result } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(result.content).toContain('Verified: six posts.');
+    });
+
+    it('is asked again for an answered card in a work plan with no pending step', async () => {
+      installStandardMockDeps({
+        sessionId: 'test-session', messages: [], associatedSkills: null,
+        workPlan: { title: 'Plan', steps: [{ stepCount: 1, title: 'Step 1', status: 'completed' }], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      });
+      const { result } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(result.content).toContain('Verified: six posts.');
+    });
+
+    it('is not asked again on an answer turn of a work plan, whose own check replaces the text', async () => {
+      installStandardMockDeps({
+        sessionId: 'test-session', messages: [], associatedSkills: null,
+        workPlan: { title: 'Plan', steps: [{ stepCount: 1, title: 'Step 1', status: 'pending' }], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      });
+      const { toolsOfferedPerCall } = await runRealLoop(answerPlain, 20_000, undefined, undefined, true);
+
+      expect(toolsOfferedPerCall.every((offered) => offered)).toBe(true);
+    });
+
+    it('keeps the limit message when the extra call fails', async () => {
+      const { result, finalSynthesisPerCall } = await runRealLoop((call, isFinalSynthesis) => {
+        if (isFinalSynthesis && !callOf(call)[2].tools) throw new Error('503 upstream');
+        return search(call);
+      }, 20_000);
+
+      expect(finalSynthesisPerCall.filter(Boolean)).toHaveLength(2);
+      expect(result.content).toMatch(/time limit/i);
+    });
   });
 
   it('warns the model to wrap up before it stops honouring tool calls', async () => {

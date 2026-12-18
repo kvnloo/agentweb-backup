@@ -13,7 +13,10 @@ class MockRefusal extends Error {}
 
 const mockAuthenticate = jest.fn();
 const mockHandle = jest.fn();
-const mockManifest = jest.fn(() => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
+const mockManifest = jest.fn((..._args: any[]) => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
+
+const mockToolListRead = jest.fn(async (..._args: any[]) => undefined);
+jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a) }));
 
 jest.mock('../mcp/metaToolkitGateway', () => ({
   authenticateMetaToolkitCaller: (...a: any[]) => mockAuthenticate(...a),
@@ -21,7 +24,7 @@ jest.mock('../mcp/metaToolkitGateway', () => ({
   MetaToolkitAuthError: MockAuthError,
 }));
 jest.mock('../mcp/metaToolkitManifest', () => ({
-  getMetaToolkitManifest: () => mockManifest(),
+  getMetaToolkitManifest: (...a: any[]) => mockManifest(...a),
   MetaToolkitRefusal: MockRefusal,
 }));
 
@@ -73,12 +76,75 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.headers['www-authenticate']).toBe(`${CHALLENGE}, error="invalid_token"`);
   });
 
-  it('tools/list requires a valid bearer (401, manifest not exposed)', async () => {
+  // ENG-2747: this used to be 401 ("manifest not exposed"). The founders have since published the
+  // default tool list (docs.agentweb.pro/zoma, /api/meta-toolkit/skill.md), and MCP directories
+  // score a server on the tools/list they can make with no credentials. Signing in is still forced
+  // by initialize, and tool calls still need a token.
+  it('counts a served tool list as a read, signed in or not, and never a refused one or any other method', async () => {
+    mockToolListRead.mockClear();
+    await rpc({ jsonrpc: '2.0', id: 40, method: 'tools/list' }).expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(1);
+    mockAuthenticate.mockResolvedValueOnce({ userId: 'u1' });
+    await rpc({ jsonrpc: '2.0', id: 41, method: 'tools/list' }, 'Bearer aw_x').expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(2);
+    mockAuthenticate.mockRejectedValueOnce(new MockAuthError('expired', 401));
+    await rpc({ jsonrpc: '2.0', id: 42, method: 'tools/list' }, 'Bearer expired').expect(401);
+    await rpc({ jsonrpc: '2.0', id: 43, method: 'ping' }).expect(200);
+    expect(mockToolListRead).toHaveBeenCalledTimes(2);
+    expect(mockToolListRead.mock.calls[0][0]).toEqual(expect.objectContaining({ 'content-type': expect.any(String) }));
+  });
+
+  it('a read counter that fails or never answers cannot change the tool list', async () => {
+    mockToolListRead.mockRejectedValueOnce(new Error('counter down'));
+    await rpc({ jsonrpc: '2.0', id: 45, method: 'tools/list' }).expect(200);
+    mockToolListRead.mockReturnValueOnce(new Promise(() => undefined));
+    const res = await rpc({ jsonrpc: '2.0', id: 46, method: 'tools/list' }).expect(200);
+    expect(res.body.result.tools.length).toBeGreaterThan(0);
+  });
+
+  it('tools/list with no Authorization header returns the public manifest without authenticating', async () => {
+    const res = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }).expect(200);
+    expect(mockAuthenticate).not.toHaveBeenCalled();
+    expect(res.headers['www-authenticate']).toBeUndefined();
+    expect(res.body.result.tools).toEqual([
+      { name: 'meta_get_insights', title: 'Meta Get Insights', inputSchema: { type: 'object' }, annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+    ]);
+    // The anonymous list follows the global measurement-reports flag only (no per-user lookup).
+    expect(mockManifest).toHaveBeenCalledWith(undefined, { measurementReports: false, xMedia: false });
+    process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED = 'true';
+    try {
+      await rpc({ jsonrpc: '2.0', id: 25, method: 'tools/list' }).expect(200);
+      expect(mockManifest).toHaveBeenLastCalledWith(undefined, { measurementReports: true, xMedia: false });
+    } finally {
+      delete process.env.ZOMA_MEASUREMENT_REPORTS_ENABLED;
+    }
+  });
+
+  it('an empty Authorization header gets the same public list; a bare "Bearer" is still 401', async () => {
+    const empty = await rpc({ jsonrpc: '2.0', id: 26, method: 'tools/list' }, ' ').expect(200);
+    expect(empty.body.result.tools).toHaveLength(1);
     mockAuthenticate.mockRejectedValue(new MockAuthError('Missing access token.', 401));
-    const res = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }).expect(401);
-    expect(res.headers['www-authenticate']).toBe(CHALLENGE);
-    expect(res.body.error.message).toBe('Missing access token.');
+    await rpc({ jsonrpc: '2.0', id: 27, method: 'tools/list' }, 'Bearer').expect(401);
+    expect(mockAuthenticate).toHaveBeenCalledWith('Bearer');
+  });
+
+  it('a presented token on tools/list is still validated: invalid or expired stays 401 and nothing is listed', async () => {
+    mockAuthenticate.mockRejectedValue(new MockAuthError('Invalid access token.', 401));
+    const res = await rpc({ jsonrpc: '2.0', id: 22, method: 'tools/list' }, 'Bearer expired').expect(401);
+    expect(mockAuthenticate).toHaveBeenCalledWith('Bearer expired');
+    expect(res.headers['www-authenticate']).toBe(`${CHALLENGE}, error="invalid_token"`);
+    expect(res.body.result).toBeUndefined();
     expect(mockManifest).not.toHaveBeenCalled();
+  });
+
+  it('without a token, initialize and tools/call are still 401 even though tools/list is public', async () => {
+    mockAuthenticate.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+    const init = await rpc({ jsonrpc: '2.0', id: 23, method: 'initialize', params: {} }).expect(401);
+    expect(init.headers['www-authenticate']).toBe(CHALLENGE);
+    mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+    const call = await rpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }).expect(401);
+    expect(call.headers['www-authenticate']).toBe(CHALLENGE);
+    expect(call.body.result).toBeUndefined();
   });
 
   it('tools/list returns only the manifest for an authenticated caller', async () => {
@@ -87,7 +153,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(mockAuthenticate).toHaveBeenCalledWith('Bearer aw_x');
     // ENG-2747: an unclassified tool is advertised with the conservative (destructive) annotations.
     expect(res.body.result.tools).toEqual([
-      { name: 'meta_get_insights', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+      { name: 'meta_get_insights', title: 'Meta Get Insights', inputSchema: { type: 'object' }, annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
     ]);
   });
 
@@ -117,6 +183,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       args: { account_id: '1' },
       sessionId: 's-9',
       userAgent: 'claude-code/2',
+      // ENG-3225: the route learns whether the caller is read-only (Databricks) to shape the next step.
+      onCaller: expect.any(Function),
     });
     // ENG-3134: the result, then one actionable next step.
     expect(res.body.result.isError).toBe(false);

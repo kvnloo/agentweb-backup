@@ -29,6 +29,7 @@ import { LLM_CONNECTIONS_TABLE_SPEC } from './funding/llmConnectionDb';
 import { ATTEMPT_USAGE_TABLE_SPEC, ATTEMPT_USAGE_TABLE, ATTEMPT_USAGE_TTL_ATTRIBUTE } from './funding/dynamoAttemptUsageJournal';
 import { SMARTLEAD_PUSH_RUNS_TABLE_SPEC, SMARTLEAD_PUSH_RUNS_TABLE, SMARTLEAD_PUSH_RUNS_TTL_ATTRIBUTE } from './smartleadPushRunDb';
 import { SLACK_START_TABLE_SPEC, SLACK_START_TABLE, SLACK_START_TTL_ATTRIBUTE } from './slackStart/slackStartStore';
+import { SIGNUP_ATTRIBUTION_OUTBOX_TABLE_SPEC, SIGNUP_ATTRIBUTION_OUTBOX_TABLE, SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE } from './signupAttributionOutbox';
 
 export const CRITICAL_TABLE_SPECS: AWS.DynamoDB.CreateTableInput[] = [
   {
@@ -113,6 +114,8 @@ export const CRITICAL_TABLE_SPECS: AWS.DynamoDB.CreateTableInput[] = [
   SMARTLEAD_PUSH_RUNS_TABLE_SPEC,
   // ENG-2782 -- public Slack-start intakes, their domain-dedupe locks and rate-limit counters.
   SLACK_START_TABLE_SPEC,
+  // ENG-3386 -- sign-up attribution records waiting for the measurement service (one item per account, TTL), so a deploy cannot lose one.
+  SIGNUP_ATTRIBUTION_OUTBOX_TABLE_SPEC,
   {
     TableName: LOOP_EVENTS_TABLE,
     AttributeDefinitions: [
@@ -198,6 +201,7 @@ export const CRITICAL_TABLE_SETTINGS: Record<string, { ttlAttribute?: string; po
   [ATTEMPT_USAGE_TABLE]: { ttlAttribute: ATTEMPT_USAGE_TTL_ATTRIBUTE, pointInTimeRecovery: true },
   [SMARTLEAD_PUSH_RUNS_TABLE]: { ttlAttribute: SMARTLEAD_PUSH_RUNS_TTL_ATTRIBUTE, pointInTimeRecovery: true },
   [SLACK_START_TABLE]: { ttlAttribute: SLACK_START_TTL_ATTRIBUTE, pointInTimeRecovery: true },
+  [SIGNUP_ATTRIBUTION_OUTBOX_TABLE]: { ttlAttribute: SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE },
 };
 
 const ACTIVE_POLL_MS = 3_000;

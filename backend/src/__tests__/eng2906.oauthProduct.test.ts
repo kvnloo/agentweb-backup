@@ -1,3 +1,6 @@
+// ENG-2781: Databricks exemption is behind the launch flag; these suites test it ON, window closed.
+process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED = 'true';
+process.env.ZOMA_OPEN_TESTER_UNTIL = '2000-01-01T00:00:00Z';
 /**
  * ENG-2906 PR1 — OAuth product capture end to end through the routes:
  *   RFC 8707 `resource` (+ optional `ref`) on /oauth/authorize -> pending row keyed by the PKCE
@@ -56,6 +59,7 @@ import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
 import { buildMcpAuthChallenge } from '../mcp/oauth/authChallenge';
 import {
+  discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
   extractWWWAuthenticateParams,
   selectResourceURL,
@@ -90,6 +94,13 @@ const authorize = (extra: Record<string, string>) =>
     .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
 
 describe('GET /oauth/authorize product capture', () => {
+  it('carries a shape-checked optional C-suite code only into Zoma consent', async () => {
+    const aim_code = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+    const res = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code });
+    expect(new URL(res.headers.location).searchParams.get('aim_code')).toBe(aim_code);
+    const invalid = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code: 'private@example.test' });
+    expect(new URL(invalid.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
   it('adds a signed signup intent only to Zoma consent redirects', async () => {
     const { isZomaSignup } = require('../services/zomaSignupIntent');
     const zomaRequests: Record<string, string>[] = [{ resource: `${BASE}/api/meta-toolkit/mcp` }, { client_id: 'zoma-device-setup' }];
@@ -175,6 +186,19 @@ describe('POST /oauth/authorize/decision product propagation', () => {
     expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
   });
 
+  it('the website plan-start client is not counted as an MCP authorization and records a zoma_web_plan signup', async () => {
+    mockSvc.getClient.mockResolvedValue({ clientId: 'zoma-plan-start', clientName: 'Zoma (start your plan)', redirectUris: ['http://localhost:9/cb'], tokenEndpointAuthMethod: 'none' });
+    mockSvc.takePendingAuthorization.mockResolvedValue({ product: 'zoma', confidence: 'explicit' });
+    const res = await request(app())
+      .post('/oauth/authorize/decision')
+      .type('form')
+      .send({ client_id: 'zoma-plan-start', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', approved: 'true' });
+    expect(res.status).toBe(302);
+    await flush();
+    expect(mockAuthorized).not.toHaveBeenCalled();
+    expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_web_plan', client: 'zoma_web_plan' });
+  });
+
   it('unknown product still issues a code (attribution is never an authorization restriction)', async () => {
     mockSvc.takePendingAuthorization.mockRejectedValue(new Error('dynamo down'));
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -207,6 +231,189 @@ describe('GET /oauth/authorize skip-consent fast path', () => {
     expect(res.headers.location).toContain('/oauth/authorize');
     await flush();
     expect(mockAttr.recordSignupAttribution).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-2781 Databricks-origin OAuth clients and the Zoma seat cap', () => {
+  const DATABRICKS_REDIRECT = 'https://dbc-519ea225-682e.cloud.databricks.com/login/oauth/http.html';
+  const LOCAL_REDIRECT = 'http://localhost:9/cb';
+  const databricksClient = (over: Record<string, unknown> = {}) => ({
+    clientId: 'c1', clientName: 'Databricks', redirectUris: [DATABRICKS_REDIRECT], tokenEndpointAuthMethod: 'none', ...over,
+  });
+  // Seats are full: authorization only passes for a Databricks origin.
+  const capFull = (_userId: string, origin?: { databricks?: boolean }) => Promise.resolve(origin?.databricks ? 'approved' : 'waitlisted');
+  const decide = (redirectUri = LOCAL_REDIRECT) =>
+    request(app())
+      .post('/oauth/authorize/decision')
+      .type('form')
+      .send({ client_id: 'c1', redirect_uri: redirectUri, code_challenge: 'ch', code_challenge_method: 'S256', approved: 'true' });
+  const intentFrom = (res: request.Response) => new URL(res.headers.location).searchParams.get('mcp_signup_intent');
+  const zoma = { resource: `${BASE}/api/meta-toolkit/mcp` };
+
+  beforeEach(() => {
+    mockZomaAuthorizationAdmission.mockImplementation(capFull);
+    mockSvc.takePendingAuthorization.mockResolvedValue({ product: 'zoma', confidence: 'explicit' });
+    process.env.ZOMA_WAITLIST_ENABLED = 'true';
+  });
+  afterEach(() => { delete process.env.ZOMA_WAITLIST_ENABLED; });
+
+  describe('authorization', () => {
+    it('admits a Databricks client past the full cap, and says so to the admission service', async () => {
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const res = await decide(DATABRICKS_REDIRECT);
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toContain('code=code-1');
+      expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-9', { databricks: true, clientId: 'c1' });
+    });
+
+    it('production today (launch flag off): a Databricks client gets the unchanged one-argument admission call', async () => {
+      delete process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED;
+      try {
+        mockSvc.getClient.mockResolvedValue(databricksClient());
+        const res = await decide(DATABRICKS_REDIRECT);
+        expect(res.status).toBe(202);
+        expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+      } finally { process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED = 'true'; }
+    });
+
+    it('still waitlists a client that is not Databricks-origin, with the admission call unchanged', async () => {
+      const res = await decide();
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ code: 'waitlisted' });
+      expect(mockSvc.createAuthorizationCode).not.toHaveBeenCalled();
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+    });
+
+    it('a client that only calls itself Databricks is still waitlisted: the registered redirect URI decides', async () => {
+      mockSvc.getClient.mockResolvedValue({ ...databricksClient(), redirectUris: [LOCAL_REDIRECT] });
+      const res = await decide();
+      expect(res.status).toBe(202);
+      expect(mockSvc.createAuthorizationCode).not.toHaveBeenCalled();
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+    });
+
+    it.each([
+      'https://databricks.com.evil.example/login/oauth/http.html',
+      'https://evildatabricks.com/login/oauth/http.html',
+      'https://example.com/callback?next=https://x.cloud.databricks.com/',
+    ])('a lookalike redirect %s is still waitlisted', async (uri) => {
+      mockSvc.getClient.mockResolvedValue({ ...databricksClient({ clientName: 'Claude' }), redirectUris: [uri] });
+      expect((await decide(uri)).status).toBe(202);
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+    });
+
+    it('mirrors the read-only gate: a client with any Databricks redirect URI is Databricks-origin', async () => {
+      mockSvc.getClient.mockResolvedValue({ ...databricksClient({ clientName: 'Claude' }), redirectUris: [LOCAL_REDIRECT, DATABRICKS_REDIRECT] });
+      expect((await decide(LOCAL_REDIRECT)).status).toBe(302);
+      expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-9', { databricks: true, clientId: 'c1' });
+    });
+
+    it('never consults capacity for Emma, Databricks client or not', async () => {
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      mockSvc.takePendingAuthorization.mockResolvedValue({ product: 'emma_mcp', confidence: 'explicit' });
+      expect((await decide(DATABRICKS_REDIRECT)).status).toBe(302);
+      expect(mockZomaAuthorizationAdmission).not.toHaveBeenCalled();
+    });
+
+    it('applies on the skip-consent fast path too', async () => {
+      process.env.MCP_OAUTH_SKIP_CONSENT = 'true';
+      mockGetUserFromToken.mockResolvedValue({ user: { userId: 'user-5' } });
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const ok = await request(app())
+        .get('/oauth/authorize')
+        .query({ response_type: 'code', client_id: 'c1', redirect_uri: DATABRICKS_REDIRECT, code_challenge: 'ch', code_challenge_method: 'S256', ...zoma });
+      expect(ok.status).toBe(302);
+      expect(ok.headers.location).toContain('code=code-1');
+      expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-5', { databricks: true, clientId: 'c1' });
+
+      mockZomaAuthorizationAdmission.mockClear();
+      mockSvc.getClient.mockResolvedValue({ ...databricksClient(), redirectUris: [LOCAL_REDIRECT] });
+      const waitlisted = await authorize(zoma);
+      expect(waitlisted.status).toBe(202);
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-5']]);
+    });
+
+    it('a gate that is off is decided by the admission service as before: nothing Databricks-specific leaks', async () => {
+      delete process.env.ZOMA_WAITLIST_ENABLED;
+      mockZomaAuthorizationAdmission.mockResolvedValue('approved');
+      expect((await decide()).status).toBe(302);
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+    });
+
+    it('a gate that is off treats a Databricks-redirect client exactly as main does: ordinary intent, one-argument admission call', async () => {
+      delete process.env.ZOMA_WAITLIST_ENABLED;
+      mockZomaAuthorizationAdmission.mockResolvedValue('approved');
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const { isDatabricksSignupIntent } = require('../services/zomaSignupIntent');
+      const consent = await authorize({ ...zoma, redirect_uri: DATABRICKS_REDIRECT });
+      const intent = new URL(consent.headers.location).searchParams.get('mcp_signup_intent');
+      expect(isDatabricksSignupIntent(intent)).toBe(false);
+      expect(intent!.split('.')).toHaveLength(2);
+      const res = await decide(DATABRICKS_REDIRECT);
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toContain('code=code-1');
+      expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
+    });
+
+    it('a refusal for a Databricks client (an admin Reject surfaces as a non-approved decision) is a waitlist response, with no code issued', async () => {
+      mockZomaAuthorizationAdmission.mockResolvedValue('rejected');
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const res = await decide(DATABRICKS_REDIRECT);
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ code: 'waitlisted' });
+      expect(mockSvc.createAuthorizationCode).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('signup intent minted for the consent page', () => {
+    const { isZomaSignup, isDatabricksSignupIntent } = require('../services/zomaSignupIntent');
+
+    it('marks the intent Databricks-origin for a Databricks client while the gate is on', async () => {
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const intent = intentFrom(await authorize({ ...zoma, redirect_uri: DATABRICKS_REDIRECT }));
+      expect(isZomaSignup({ signupIntent: intent })).toBe(true);
+      expect(isDatabricksSignupIntent(intent)).toBe(true);
+    });
+
+    it('production today (launch flag off): a Databricks client gets the ordinary intent', async () => {
+      delete process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED;
+      try {
+        mockSvc.getClient.mockResolvedValue(databricksClient());
+        const intent = intentFrom(await authorize({ ...zoma, redirect_uri: DATABRICKS_REDIRECT }));
+        expect(isZomaSignup({ signupIntent: intent })).toBe(true);
+        expect(isDatabricksSignupIntent(intent)).toBe(false);
+        expect(intent!.split('.')).toHaveLength(2);
+      } finally { process.env.ZOMA_DATABRICKS_LAUNCH_ENABLED = 'true'; }
+    });
+
+    it('mints the ordinary intent for any other client', async () => {
+      const intent = intentFrom(await authorize(zoma));
+      expect(isZomaSignup({ signupIntent: intent })).toBe(true);
+      expect(isDatabricksSignupIntent(intent)).toBe(false);
+      expect(intent!.split('.')).toHaveLength(2);
+    });
+
+    it('mints the ordinary intent for a client that only calls itself Databricks', async () => {
+      mockSvc.getClient.mockResolvedValue({ ...databricksClient(), redirectUris: [LOCAL_REDIRECT] });
+      const intent = intentFrom(await authorize(zoma));
+      expect(isZomaSignup({ signupIntent: intent })).toBe(true);
+      expect(isDatabricksSignupIntent(intent)).toBe(false);
+    });
+
+    it('mints exactly the old intent while the gate is off, even for a Databricks client', async () => {
+      delete process.env.ZOMA_WAITLIST_ENABLED;
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const intent = intentFrom(await authorize({ ...zoma, redirect_uri: DATABRICKS_REDIRECT }));
+      expect(isZomaSignup({ signupIntent: intent })).toBe(true);
+      expect(isDatabricksSignupIntent(intent)).toBe(false);
+      expect(intent!.split('.')).toHaveLength(2);
+    });
+
+    it('adds no intent for an Emma authorization, Databricks client or not', async () => {
+      mockSvc.getClient.mockResolvedValue(databricksClient());
+      const res = await authorize({ resource: `${BASE}/mcp`, redirect_uri: DATABRICKS_REDIRECT });
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    });
   });
 });
 
@@ -292,5 +499,111 @@ describe('POST /oauth/token product propagation', () => {
     await flush();
     expect(mockAttr.advanceZomaStage).not.toHaveBeenCalled();
     expect(mockAttr.touchProduct).not.toHaveBeenCalled();
+  });
+});
+
+// ChatGPT discovers OAuth from Zoma's MCP URL but sends no RFC 8707 `resource`, so Zoma gets its
+// own authorization server whose authorization endpoint always means Zoma.
+describe('Zoma authorization server', () => {
+  const get = (path: string) => request(app()).get(path);
+  const sdkFetch = async (url: string | URL) => {
+    const u = new URL(String(url));
+    const res = await request(app()).get(u.pathname + u.search);
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+  };
+  const authorizeAt = (path: string, extra: Record<string, string> = {}) =>
+    request(app())
+      .get(path)
+      .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
+
+  it('points only the Zoma resource at the Zoma authorization server', async () => {
+    expect((await get('/.well-known/oauth-protected-resource/api/meta-toolkit/mcp')).body.authorization_servers).toEqual([`${BASE}/zoma`]);
+    expect((await get('/.well-known/oauth-protected-resource/mcp')).body.authorization_servers).toEqual([BASE]);
+    expect((await get('/.well-known/oauth-protected-resource')).body.authorization_servers).toEqual([BASE]);
+  });
+
+  it('serves Zoma metadata at the RFC 8414 path with shared token and registration endpoints', async () => {
+    const res = await get('/.well-known/oauth-authorization-server/zoma').expect(200);
+    expect(res.body).toMatchObject({
+      issuer: `${BASE}/zoma`,
+      authorization_endpoint: `${BASE}/oauth/zoma/authorize`,
+      token_endpoint: `${BASE}/oauth/token`,
+      registration_endpoint: `${BASE}/oauth/register`,
+      code_challenge_methods_supported: ['S256'],
+    });
+  });
+
+  it('leaves the shared metadata on the shared authorization endpoint', async () => {
+    const res = await get('/.well-known/oauth-authorization-server').expect(200);
+    expect(res.body.issuer).toBe(BASE);
+    expect(res.body.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
+  });
+
+  it('the MCP SDK follows Zoma discovery to the Zoma authorization endpoint', async () => {
+    const prm = await discoverOAuthProtectedResourceMetadata(new URL(`${BASE}/api/meta-toolkit/mcp`), {}, sdkFetch as any);
+    const asMetadata = await discoverAuthorizationServerMetadata(prm.authorization_servers![0], { fetchFn: sdkFetch as any });
+    expect(asMetadata?.issuer).toBe(`${BASE}/zoma`);
+    expect(asMetadata?.authorization_endpoint).toBe(`${BASE}/oauth/zoma/authorize`);
+  });
+
+  it('treats an authorization at the Zoma endpoint with no resource as Zoma', async () => {
+    const { isZomaSignup } = require('../services/zomaSignupIntent');
+    const res = await authorizeAt('/oauth/zoma/authorize');
+    expect(res.status).toBe(302);
+    expect(isZomaSignup({ signupIntent: new URL(res.headers.location).searchParams.get('mcp_signup_intent') })).toBe(true);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    expect(mockZomaAuthorizationAdmission).toHaveBeenCalledTimes(0);
+  });
+
+  it('keeps the shared endpoint without a resource unattributed', async () => {
+    const res = await authorizeAt('/oauth/authorize');
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('a repeated resource at the Zoma endpoint is not read as Zoma', async () => {
+    const res = await request(app()).get(
+      '/oauth/zoma/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb&code_challenge=ch&code_challenge_method=S256'
+        + `&resource=${encodeURIComponent(`${BASE}/mcp`)}&resource=${encodeURIComponent('https://other.example/mcp')}`,
+    );
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  describe('Zoma ChatGPT app on the shared endpoint', () => {
+    const ZOMA_CHATGPT = 'https://chatgpt.com/connector/oauth/AymfhyoHiI15';
+    const chatgptClient = (uri: string) =>
+      mockSvc.getClient.mockResolvedValue({ clientId: 'c1', clientName: 'ChatGPT', redirectUris: [uri], tokenEndpointAuthMethod: 'none' });
+
+    it('treats the Zoma ChatGPT app redirect with no resource as Zoma', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(true);
+      expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    });
+
+    it('an explicit resource from the Zoma ChatGPT app still wins', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT, resource: `${BASE}/mcp` });
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    });
+
+    it('another ChatGPT app redirect with no resource is not read as Zoma', async () => {
+      const other = 'https://chatgpt.com/connector/oauth/someOtherApp';
+      chatgptClient(other);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: other });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+      expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+    });
+  });
+
+  it('an explicit resource still wins at the Zoma endpoint', async () => {
+    const res = await authorizeAt('/oauth/zoma/authorize', { resource: `${BASE}/mcp` });
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'emma_mcp', confidence: 'explicit' });
   });
 });

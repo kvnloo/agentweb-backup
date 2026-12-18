@@ -48,8 +48,8 @@ export const DIAGNOSTICS_READ_DEFINITIONS = names.map((name) => ({
         account_id: { type: 'string', description: 'Connected Meta ad account; optional when exactly one is connected.' },
         since: { type: 'string', description: 'ISO date or unix seconds; earliest event.' },
         until: { type: 'string', description: 'ISO date or unix seconds; latest event.' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-        after: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Events per page, 1 to 100. Defaults to 50.' },
+        after: { type: 'string', description: 'Paging cursor: paging.cursors.after from the previous page. Omit for the first page.' },
       },
       additionalProperties: false,
     }
@@ -122,6 +122,9 @@ export async function executeActivityLogRead(
   for (const k of ['since', 'until']) {
     if (args[k] !== undefined && !TIME.test(args[k])) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
   }
+  // ENG-3336: an inverted window is refused rather than sent to Graph (an unparseable pair compares false and passes through).
+  const timeMs = (v: string) => (/^\d+$/.test(v) ? Number(v) * 1000 : Date.parse(v));
+  if (args.since !== undefined && args.until !== undefined && timeMs(args.since) > timeMs(args.until)) throw new MetaToolkitRefusal('since must be on or before until.');
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   const accountId = String(credentials.accountId ?? '').replace(/^act_/, '');
   if (!/^\d+$/.test(accountId)) throw new MetaToolkitRefusal('The selected Meta ad account id is not valid.');

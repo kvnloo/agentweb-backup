@@ -1091,6 +1091,34 @@ checkruns "${d}" '[
 run_gate "${d}"
 check 'ENG-3102: a near-miss did-not-verify title still blocks' 1 'Opslane (neutral)'
 
+# ENG-3251 — a fifth abstention wording, seen on #4343/#4141/#4344.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane couldn't verify this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: Opslane could-not-verify abstention does not block' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run failure "Opslane couldn't verify this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: an Opslane failure with the could-not-verify title still blocks' 1 'Opslane (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane couldn't verify")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: a near-miss could-not-verify title still blocks' 1 'Opslane (neutral)'
+
 cr_run() { # $1 conclusion, $2 title
   printf '{"name":"CodeRabbit","app":{"slug":"coderabbitai"},"status":"completed","conclusion":"%s","output":{"title":"%s"}}' "$1" "$2"
 }

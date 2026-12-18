@@ -98,12 +98,16 @@ export async function handleSessionResponse(
     // mcpFetch — tracked so a deploy mid-run waits for it instead of
     // abandoning it against a closed listener. The job name is derived from the
     // transport so the Slack path keeps its historical 'slackAgentTurn' key.
+    // Support access only for a message from the admin channel, in a chat opened for support.
+    const supportAccess: [] | [undefined, undefined, true] =
+      isAdminChannel === true && session.delegateInfo?.isDelegated === true ? [undefined, undefined, true] : [];
     const response = await cronJobRegistry.track(`${ref.transport}AgentTurn`, generateSessionResponse(
       session.sessionId,
       userMessage,
       user.userId,
       llmModel,
-      attachments
+      attachments,
+      ...supportAccess
     ));
 
     // Post the response to the thread

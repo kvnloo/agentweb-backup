@@ -181,7 +181,7 @@ describe('7 — CAMPAIGN CREATE accepts the nested campaign form', () => {
   });
 
   it('the Zoma schema no longer advertises a one-call campaign + ad set + ads create', () => {
-    const tool: any = getMetaToolkitManifest().find((t: any) => t.name === 'call_meta_marketing_api');
+    const tool: any = getMetaToolkitManifest().find((t: any) => t.name === 'meta_ads_write'); // ENG-3193: Meta changes are advertised on meta_ads_write
     const props = tool.inputSchema.properties.params.properties;
     expect(props.ad_set).toBeUndefined();
     expect(props.ads).toBeUndefined();

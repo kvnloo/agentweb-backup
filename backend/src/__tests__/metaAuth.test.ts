@@ -101,8 +101,7 @@ describe('Meta Auth Routes', () => {
         jest.clearAllMocks();
         mockSessionStore.clear();
         // ENG-2232: default to "no existing ads sampled" so the wrong-Page
-        // cross-check in /connect-ad-accounts is a no-op unless a test opts in —
-        // matches the real method's own never-throws-returns-[] contract.
+        // cross-check in /connect-ad-accounts is a no-op unless a test opts in.
         (metaService.getExistingAdPageIds as jest.Mock).mockResolvedValue([]);
         (metaService.checkOAuthConnectionHealth as jest.Mock).mockResolvedValue({
             pageCount: 1,

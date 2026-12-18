@@ -335,7 +335,8 @@ export async function publishBlogArticle(
   // irreversible one, exactly like the YouTube upload did. Callers that publish on a
   // schedule pass the hook so the decision is re-made against live consent at the
   // last reachable point instead.
-  assertStillAuthorized?: () => Promise<{ error: string } | null>
+  assertStillAuthorized?: () => Promise<{ error: string } | null>,
+  ownCmsOnly?: boolean
 ): Promise<any> {
   try {
     console.log('AgentMode: Publishing blog article - Title:', title, 'Status:', status);
@@ -425,7 +426,7 @@ export async function publishBlogArticle(
       // ENG-827: the check above guards entry to the publisher; this rides all the
       // way down to the CMS write itself, past the Payload probe, the user lookup
       // and each publisher's secrets fetch.
-      { userId, sessionId, assertStillAuthorized: status === 'published' ? assertStillAuthorized : undefined }
+      { userId, sessionId, assertStillAuthorized: status === 'published' ? assertStillAuthorized : undefined, ownCmsOnly }
     );
   } catch (error: any) {
     // ENG-827: a deliberate stop is not a CMS failure; reporting it as one would

@@ -25,7 +25,7 @@ jest.mock('../services/agentModeService', () => ({
 
 import { mcpToolRegistry } from '../mcp/server/registry';
 import { mcpFetch } from '../mcp/server/httpClient';
-import '../mcp/server/apiTools';
+import { extractRegistrationStatusEmails } from '../mcp/server/apiTools';
 
 const mockMcpFetch = mcpFetch as jest.MockedFunction<typeof mcpFetch>;
 
@@ -115,5 +115,117 @@ describe('get_registration_status', () => {
     );
     const body = (mockMcpFetch.mock.calls[0][0] as any).body;
     expect(body.emails).toEqual(['a@x.com', 'b@x.com']);
+  });
+
+  // ENG-3189: the model sent strings / empty lists and the route 400'd.
+  describe('input coercion (ENG-3189)', () => {
+    beforeEach(() => {
+      mockMcpFetch.mockResolvedValue({ statuses: [], summary: { total: 0, registered: 0, premium: 0 } });
+    });
+
+    it.each([
+      ['comma-separated string', 'a@x.com, b@x.com'],
+      ['JSON-encoded array string', '["a@x.com","b@x.com"]'],
+      ['newline/semicolon separated string', 'a@x.com;\nb@x.com'],
+      // Gateway string_wrap repair turns the comma string into a one-item list.
+      ['gateway-wrapped comma list', ['a@x.com, b@x.com']],
+    ])('accepts a %s', async (_label, raw) => {
+      await mcpToolRegistry.execute('get_registration_status', { emails: raw }, context);
+      expect(mockMcpFetch).toHaveBeenCalledWith(
+        expect.objectContaining({ body: { emails: ['a@x.com', 'b@x.com'], includeChatSessionCount: false } }),
+      );
+    });
+
+    it.each([
+      ['display-name contact', 'Jane Doe <a@x.com>, b@x.com'],
+      ['quoted list typed as text', '"a@x.com", "b@x.com"'],
+      ['object entries', [{ email: 'a@x.com' }, 'b@x.com']],
+    ])('extracts only the addresses from a %s', async (_label, raw) => {
+      await mcpToolRegistry.execute('get_registration_status', { emails: raw }, context);
+      expect(mockMcpFetch).toHaveBeenCalledWith(
+        expect.objectContaining({ body: { emails: ['a@x.com', 'b@x.com'], includeChatSessionCount: false } }),
+      );
+    });
+
+    it('reports entries that held no address instead of dropping them silently', async () => {
+      const result: any = await mcpToolRegistry.execute('get_registration_status', { emails: ['a@x.com', { id: 1 }] }, context);
+      expect(JSON.parse(result.content[0].text).skipped).toEqual([{ id: 1 }]);
+    });
+
+    it.each([
+      ['empty array', []],
+      ['blank strings only', ['  ', '']],
+      ['missing emails', undefined],
+    ])('turns the route 400 into an actionable error for %s', async (_label, raw) => {
+      mockMcpFetch.mockRejectedValue(new Error('API error (400): Invalid body. Required: emails (non-empty array of strings)'));
+      const result: any = await mcpToolRegistry.execute('get_registration_status', { emails: raw }, context);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('needs at least one email');
+    });
+
+    it('lets the admin 403 through for a non-admin with an empty list', async () => {
+      mockMcpFetch.mockRejectedValue(new Error('API error (403): Admin access required'));
+      await expect(mcpToolRegistry.execute('get_registration_status', { emails: [] }, context)).rejects.toThrow('403');
+    });
+  });
+
+  it('keeps punycode (IDN) top-level domains whole', () => {
+    expect(extractRegistrationStatusEmails(['a@domain.xn--p1ai']).emails).toEqual(['a@domain.xn--p1ai']);
+  });
+
+  it('reports a comma-list piece with no address in skipped', () => {
+    expect(extractRegistrationStatusEmails(['a@example.com,not-an-email'])).toEqual({ emails: ['a@example.com'], skipped: ['not-an-email'] });
+  });
+
+  it('keeps full addresses with RFC 5322 atext characters (no suffix match)', () => {
+    expect(extractRegistrationStatusEmails(['a!b@example.com', 'x=y/z@acme.io']).emails).toEqual([
+      'a!b@example.com',
+      'x=y/z@acme.io',
+    ]);
+  });
+  it('reports oversized pieces without regex-scanning them (ENG-3189)', () => {
+    const huge = 'a@' + 'b.'.repeat(5000);
+    const start = Date.now();
+    const { emails, skipped } = extractRegistrationStatusEmails(`ok@acme.com, ${huge}`);
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(emails).toEqual(['ok@acme.com']);
+    expect(skipped).toHaveLength(1);
+  });
+
+describe('extractRegistrationStatusEmails Opslane regressions (ENG-3189)', () => {
+  it('extracts every address from a long space-separated list', () => {
+    const list = Array.from({ length: 20 }, (_, n) => `lead-${n + 1}@verify.opslane.com`);
+    const { emails, skipped } = extractRegistrationStatusEmails(list.join(' '));
+    expect(emails).toEqual(list);
+    expect(skipped).toEqual([]);
+  });
+
+  it('extracts addresses with a non-ASCII domain', () => {
+    expect(extractRegistrationStatusEmails('user@bücher.de').emails).toEqual(['user@bücher.de']);
+  });
+});
+});
+
+describe('ENG-3189 extractor edge cases', () => {
+  it('keeps a "Last, First <addr>" contact as one entry', () => {
+    const r = extractRegistrationStatusEmails('Doe, Jane <jane@acme.com>, bob@acme.com');
+    expect(r.emails).toEqual(['jane@acme.com', 'bob@acme.com']);
+    expect(r.skipped).toEqual([]);
+  });
+  it('keeps a quoted "Last, First" contact as one entry (Opslane run 2493 #6)', () => {
+    const r = extractRegistrationStatusEmails('"Doe, Jane" <jane@acme.com>, bob@acme.com');
+    expect(r.emails).toEqual(['jane@acme.com', 'bob@acme.com']);
+    expect(r.skipped).toEqual([]);
+  });
+  it('an unbalanced quote does not swallow the rest of the list', () => {
+    const r = extractRegistrationStatusEmails('"Doe <jane@acme.com>, bob@acme.com');
+    expect(r.emails).toEqual(['jane@acme.com', 'bob@acme.com']);
+  });
+  it('bounds total pieces scanned', () => {
+    const many = Array.from({ length: 5000 }, () => 'x'.repeat(500)).join(',');
+    const r = extractRegistrationStatusEmails(many);
+    expect(r.emails).toEqual([]);
+    expect(r.skipped.length).toBeLessThanOrEqual(2001);
+    expect(r.skipped[r.skipped.length - 1]).toBe('[truncated: too many entries]');
   });
 });

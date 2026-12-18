@@ -8,7 +8,7 @@ jest.mock('../mcp/zomaOnboarding', () => ({
   ZomaNotReadyError: class ZomaNotReadyError extends Error {},
 }));
 
-import { executeXAdsWrite, validateXAdsWriteShape, type XAdsWriteDeps } from '../mcp/xAdsToolkitWrites';
+import { executeXAdsWrite, validateXAdsWriteShape, xWriteToCampaignChanges, type XAdsWriteDeps } from '../mcp/xAdsToolkitWrites';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { XAdsApiError } from '../services/xAdsClient';
 
@@ -271,5 +271,40 @@ describe('ENG-3142 X Ads guarded writes', () => {
   it('money: extra precision is refused, never rounded', () => {
     expect(() => validateXAdsWriteShape({ entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: 'c1', daily_budget: 10.123 }, 'USD')).toThrow(/decimals/);
     expect(() => validateXAdsWriteShape({ entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: 'c1', daily_budget: 0 }, 'USD')).toThrow(/greater than 0/);
+  });
+});
+
+describe('ENG-3265: shadow risk classification on previews (log only)', () => {
+  const t = { kind: 'line_item', id: 'l2' };
+  it('maps ops to risk-policy kinds; creates are not classified', () => {
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM PAUSE', target: t, fields: { entity_status: 'PAUSED' } }, {})[0]).toMatchObject({ kind: 'pause', provider: 'x_ads' });
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM ACTIVATE', target: t, fields: { entity_status: 'ACTIVE' } }, {})[0]).toMatchObject({ kind: 'activation' });
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'CAMPAIGN CREATE', fields: { name: 'x' } }, {})).toEqual([]);
+    const prior = { daily_budget_amount_local_micro: 20000000 };
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM UPDATE', target: t, fields: { daily_budget_amount_local_micro: 30000000 } }, prior).map((c) => c.kind)).toEqual(['budget_increase']);
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM UPDATE', target: t, fields: { daily_budget_amount_local_micro: 10000000 } }, prior).map((c) => c.kind)).toEqual(['budget_decrease']);
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM UPDATE', target: t, fields: { total_budget_amount_local_micro: 1 } }, {}).map((c) => c.kind)).toEqual(['budget_increase']);
+    expect(xWriteToCampaignChanges('u', 'a', { op: 'LINE_ITEM UPDATE', target: t, fields: { name: 'n', bid_strategy: 'MAX', bid_amount_local_micro: 5 } }, {}).map((c) => c.kind)).toEqual(['bid_adjustment', 'creative_copy_edit']);
+  });
+
+  it('emits classification without changing the preview response', async () => {
+    const args = { entity_type: 'LINE_ITEM', action: 'ACTIVATE', line_item_id: 'l2' };
+    const shadow = jest.fn();
+    const withShadow: any = await executeXAdsWrite('u1', args, session, 'USD', deps(undefined, { shadowClassify: shadow }).d);
+    const without: any = await executeXAdsWrite('u1', args, session, 'USD', deps(undefined, { shadowClassify: () => undefined }).d);
+    expect(shadow).toHaveBeenCalledTimes(1);
+    expect(shadow.mock.calls[0][0]).toMatchObject({ kind: 'activation', objectId: 'acc1:line_item:l2' });
+    expect(withShadow.status).toBe('PREVIEW');
+    expect(withShadow).toEqual(without);
+  });
+
+  it('a throwing hook never breaks the preview, and confirm does not re-run it', async () => {
+    const shadow = jest.fn(() => { throw new Error('boom'); });
+    const { d } = deps(undefined, { shadowClassify: shadow });
+    const args = { entity_type: 'LINE_ITEM', action: 'PAUSE', line_item_id: 'l3' };
+    const res: any = await executeXAdsWrite('u1', args, session, 'USD', d);
+    expect(res.status).toBe('PREVIEW');
+    await executeXAdsWrite('u1', { ...args, confirm: true, preview_token: res.preview_token }, session, 'USD', d);
+    expect(shadow).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,6 +8,7 @@ import { redactAccountSecrets } from '../utils/accountSecretRedaction';
 import { authenticateToken } from '../middleware/auth';
 import { getJwtSecret } from '../config/jwt';
 import { storeTokenSession, retrieveTokenSession } from '../services/oauthTokenSessionStore';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const router = express.Router();
 
@@ -113,7 +114,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
       redirect_uri: config.redirectUri,
     }).toString(), {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    });
+    }).catch(rethrowWithoutRequest);
 
     const { access_token, refresh_token, expires_in, scope } = tokenResponse.data as {
       access_token: string;
@@ -142,7 +143,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
     // Fetch user's Google profile
     const profileResponse = await axios.get(config.profileUrl, {
       headers: { Authorization: `Bearer ${access_token}` },
-    });
+    }).catch(rethrowWithoutRequest);
     const { email, name, picture } = profileResponse.data as {
       email: string;
       name: string;

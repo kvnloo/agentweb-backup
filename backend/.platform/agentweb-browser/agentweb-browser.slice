@@ -1,0 +1,9 @@
+# ENG-3187 phase B: every browser sandbox runs in this slice (agentweb-browser-run sets Slice=). Each sandbox has its own MemoryMax; this caps
+# them together, so a few heavy sessions cannot push the backend into an out-of-memory kill. Installed at /etc/systemd/system/ by
+# .platform/hooks/predeploy/50_agentweb_browser_sandbox.sh.
+[Unit]
+Description=AgentWeb browser sandboxes (memory-capped together)
+
+[Slice]
+MemoryMax=4G
+TasksMax=2048

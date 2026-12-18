@@ -18,7 +18,7 @@ import { YouTubeAdapter } from '../services/adapters/youtubeAdapter';
 
 jest.mock('../services/linkedInService', () => ({
   linkedInService: {
-    uploadImageFromUrl: jest.fn(),
+    uploadMediaFromUrl: jest.fn(),
     createPost: jest.fn(),
   },
 }));
@@ -39,7 +39,7 @@ describe('LinkedIn — consent is re-checked after image upload (ENG-827)', () =
 
   it('does NOT publish when consent is withdrawn while the image uploads', async () => {
     const { linkedInService } = require('../services/linkedInService');
-    linkedInService.uploadImageFromUrl.mockResolvedValue('urn:li:image:1');
+    linkedInService.uploadMediaFromUrl.mockResolvedValue('urn:li:image:1');
 
     const adapter = new LinkedInAdapter();
     const result = await adapter.createPost(
@@ -48,7 +48,7 @@ describe('LinkedIn — consent is re-checked after image upload (ENG-827)', () =
     );
 
     // The upload happened — the revocation landed during it — but nothing was posted.
-    expect(linkedInService.uploadImageFromUrl).toHaveBeenCalled();
+    expect(linkedInService.uploadMediaFromUrl).toHaveBeenCalled();
     expect(linkedInService.createPost).not.toHaveBeenCalled();
     expect(result.success).toBe(false);
     expect(result.message).toContain('consent withdrawn');
@@ -56,7 +56,7 @@ describe('LinkedIn — consent is re-checked after image upload (ENG-827)', () =
 
   it('publishes normally when consent still stands', async () => {
     const { linkedInService } = require('../services/linkedInService');
-    linkedInService.uploadImageFromUrl.mockResolvedValue('urn:li:image:1');
+    linkedInService.uploadMediaFromUrl.mockResolvedValue('urn:li:image:1');
     linkedInService.createPost.mockResolvedValue('urn:li:share:99');
 
     const adapter = new LinkedInAdapter();

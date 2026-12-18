@@ -409,7 +409,7 @@ const FETCH_CONCURRENCY = 5;
  * gate can speak about. Campaigns whose ONLY destinations are these end up with nothing to
  * check, which is the same "nothing serving" case the gate already lets through.
  */
-function isUnmeasurableByDesign(rawUrl: string): boolean {
+export function isUnmeasurableByDesign(rawUrl: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -676,3 +676,6 @@ function buildMessage(blocked: MetaUrlTrackingResult[], ownedPixels: Set<string>
     `Fix the tracking, or relaunch with an explicit tracking-check override if this destination is measured in a way this check cannot see (e.g. a client-side-only install).`
   );
 }
+
+/** ENG-3358: the launch gate rebuilds the block text for the destinations still blocked after its goal checks. */
+export const buildMetaPreflightMessage = buildMessage;

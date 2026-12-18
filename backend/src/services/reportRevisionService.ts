@@ -2,7 +2,6 @@ import { resolveModelForUser } from './modelRoles';
 import AWS from 'aws-sdk';
 import { taskDb } from './db';
 import { agentModeService } from './agentModeService';
-import axios from 'axios';
 import { settingsService } from './settingsService';
 
 // Configure AWS SDK
@@ -16,6 +15,10 @@ AWS.config.update({
 
 const dynamodb = new AWS.DynamoDB.DocumentClient();
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
+
+/** Largest report read for a revision, and the total time allowed for it (ENG-2840). */
+const REPORT_REVISION_MAX_BYTES = 5 * 1024 * 1024;
+const REPORT_REVISION_FETCH_TIMEOUT_MS = 15_000;
 
 export class ReportRevisionService {
   private s3: AWS.S3;
@@ -194,21 +197,20 @@ export class ReportRevisionService {
   }
 
   /**
-   * Fetch content from URL using axios (similar to filesController.getFileContent)
+   * Fetch a report's content from its URL through the SSRF-guarded caller-URL fetch
    */
   private async fetchContentFromUrl(url: string): Promise<string | null> {
     try {
       console.log(`🔽 Fetching content from URL: ${url}`);
 
-      const response = await axios.get(url, {
-        timeout: 15000, // 15 seconds timeout
-        responseType: 'text',
-        headers: {
-          'User-Agent': 'AgentWeb-Backend/1.0',
-        },
+      // The report URL comes from the request, so it goes through the SSRF-guarded fetch (public addresses only, every redirect
+      // checked), bounded in size and total time (ENG-2840; it was a plain axios.get).
+      const { fetchCallerUrlText } = await import('../utils/callerUrlFetch');
+      const content = await fetchCallerUrlText(url, {
+        tool: 'report_revision',
+        maxBytes: REPORT_REVISION_MAX_BYTES,
+        timeoutMs: REPORT_REVISION_FETCH_TIMEOUT_MS,
       });
-
-      const content = response.data as string;
       console.log(`✅ Successfully fetched content, length: ${content.length}`);
 
       return content;

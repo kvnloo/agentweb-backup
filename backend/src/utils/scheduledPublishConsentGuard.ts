@@ -6,6 +6,7 @@ import {
   SchedulePublishAuthorization,
 } from './schedulePublishAuthorization';
 import { extractScheduleId } from './schedulePublishApproval';
+import { API_KEY_SCOPE_CONTENT_PUBLISH } from '../mcp/server/apiKeyScopes';
 
 /**
  * ENG-827 — enforcing publish consent at the moment a publish tool RUNS.
@@ -109,6 +110,39 @@ export async function publishWithdrawnMidFlight(context: any): Promise<Scheduled
  */
 export const SCHEDULED_SESSION_HEADER = 'X-AgentWeb-Session';
 
+export type KeyStillHoldsScope = (keyId: string, userId: string, scope: string) => Promise<boolean>;
+
+const keyStillHoldsScopeInStorage: KeyStillHoldsScope = async (keyId, userId, scope) => {
+  const { agentApiKeyService } = await import('../services/agentApiKeyService');
+  return agentApiKeyService.keyStillHoldsScope(keyId, userId, scope);
+};
+
+/**
+ * ENG-2840: the last-moment re-check of an outside agent's publish or rollback. Its API key is read again, so one revoked while the work was
+ * under way changes nothing live. Used on both sides of the self-call: by the tool (mcp/server/externalPublishGate.ts) and by the route that
+ * makes the write.
+ */
+export async function outsideKeyWithdrawn(
+  toolName: string,
+  userId: string | undefined,
+  apiKeyId: string,
+  keyStillHoldsScope: KeyStillHoldsScope = keyStillHoldsScopeInStorage,
+): Promise<ScheduledPublishRefusal | null> {
+  let holds = false;
+  try {
+    holds = !!userId && await keyStillHoldsScope(apiKeyId, userId, API_KEY_SCOPE_CONTENT_PUBLISH);
+  } catch (error) {
+    console.error(`[mcp_publish] could not re-read key ${apiKeyId} before ${toolName} wrote; withholding it:`, error);
+  }
+  if (holds) return null;
+  return {
+    success: false,
+    blocked: true,
+    reason: 'publish_consent',
+    error: `${toolName} stopped before changing anything live: this API key could not be confirmed as still allowed to publish. Nothing was published.`,
+  };
+}
+
 /**
  * Rebuild the re-validation hook on the far side of a self-call.
  *
@@ -117,11 +151,20 @@ export const SCHEDULED_SESSION_HEADER = 'X-AgentWeb-Session';
  * remakes the identical hook from that id and calls `publishWithdrawnMidFlight` right
  * before it commits. Absent header means an ordinary interactive call, which is not
  * gated and gets no hook.
+ *
+ * ENG-2840: an outside agent's publish carries the id of its API key in the signed self-call token instead (middleware/auth.ts), and the
+ * hook rebuilt from it reads that key again.
  */
 export function publishRevalidationForForwardedRun(
-  req: { header(name: string): string | undefined },
+  req: { header(name: string): string | undefined; outsidePublishKeyId?: string; user?: { userId?: string } },
   toolName: string
 ): any {
+  const { outsidePublishKeyId } = req;
+  if (outsidePublishKeyId) {
+    const assertPublishStillAuthorized: AssertPublishStillAuthorized = () =>
+      outsideKeyWithdrawn(toolName, req.user?.userId, outsidePublishKeyId);
+    return { assertPublishStillAuthorized };
+  }
   const sessionId = req.header(SCHEDULED_SESSION_HEADER);
   if (!sessionId) return undefined;
   return attachPublishRevalidation(toolName, { sessionId });

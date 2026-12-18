@@ -88,7 +88,8 @@ const create = (entity: Entity, extra: any = {}) => ({
 const activate = (entity: Entity) => ({ entity_type: entity, action: 'UPDATE', account_id: '111', [ID_FIELD[entity]]: '999', params: { status: 'ACTIVE' } });
 
 describe('ENG-3034 Campaign-management parity rows', () => {
-  const mma: any = getMetaToolkitManifest().find((d: any) => d.name === 'call_meta_marketing_api');
+  // ENG-3193: Meta creates and updates are advertised on meta_ads_write.
+  const mma: any = getMetaToolkitManifest().find((d: any) => d.name === 'meta_ads_write');
   const actions: string[] = mma.inputSchema.properties.action.enum;
   const entityTypes: string[] = mma.inputSchema.properties.entity_type.enum;
 
@@ -96,14 +97,14 @@ describe('ENG-3034 Campaign-management parity rows', () => {
     ['ads_create_campaign', 'CAMPAIGN'],
     ['ads_create_ad_set', 'AD_SET'],
     ['ads_create_ad', 'AD'],
-  ])('%s is covered by an advertised call_meta_marketing_api CREATE on %s', (name, entity) => {
-    expect(row(name)).toMatchObject({ status: 'covered', zoma: { tool: 'call_meta_marketing_api', action: 'CREATE', entityType: entity } });
+  ])('%s is covered by an advertised meta_ads_write CREATE on %s', (name, entity) => {
+    expect(row(name)).toMatchObject({ status: 'covered', zoma: { tool: 'meta_ads_write', action: 'CREATE', entityType: entity } });
     expect(actions).toContain('CREATE');
     expect(entityTypes).toContain(entity);
   });
 
   it('ads_activate_entity is covered by the advertised guarded UPDATE, and the description says activation is its own approval', () => {
-    expect(row('ads_activate_entity')).toMatchObject({ status: 'covered', zoma: { tool: 'call_meta_marketing_api', action: 'UPDATE' } });
+    expect(row('ads_activate_entity')).toMatchObject({ status: 'covered', zoma: { tool: 'meta_ads_write', action: 'UPDATE' } });
     expect(actions).toContain('UPDATE');
     expect(mma.description).toContain('always created PAUSED');
     expect(mma.description).toContain('activating (status=ACTIVE) is its own separate preview and approval');

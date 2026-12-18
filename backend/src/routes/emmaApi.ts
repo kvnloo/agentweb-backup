@@ -13,10 +13,15 @@ import { registerGoogleCalendarRoutes } from './emmaGoogleCalendarRoutes';
 import { registerAssetAndOutreachAccountRoutes } from './emmaAssetRoutes';
 import { registerLeadDraftRoutes } from './emmaLeadDraftRoutes';
 import { registerKbFileReadRoutes } from './emmaKbFileReadRoutes';
+import { registerAskCrmRoutes } from './emmaAskCrmRoutes';
+import { registerCrmAnalysisRoutes } from './emmaCrmAnalysisRoutes';
+import { registerResearchReportRoutes } from './emmaResearchReportRoutes';
+import { registerHtmlTemplateRoutes } from './emmaHtmlTemplateRoutes';
 import { requireEmmaTokenBudget } from '../middleware/emmaTokenBudget';
 import { MCP_ENGAGEMENTS_PER_LEAD, MCP_ENGAGEMENT_MAX_LEAD_BYTES } from '../utils/agentEngagementLimits';
 import { chatbotDb } from '../services/chatbotService';
 import { publishRevalidationForForwardedRun, publishWithdrawnMidFlight, SCHEDULED_SESSION_HEADER } from '../utils/scheduledPublishConsentGuard';
+import { agentCallHasNoUserToAsk } from '../utils/agentCallAttendance';
 import { getMetaAdsMetricsArgsSchema } from '../utils/metaCampaignIds';
 import { assertModelInOwnerPlan } from '../services/agentMode/modelAccessInstance';
 import { buildModelUnavailableBody, isModelUnavailableError, ModelUnavailableError } from '../services/agentMode/modelUnavailable';
@@ -65,6 +70,11 @@ registerGoogleCalendarRoutes(router);
 registerAssetAndOutreachAccountRoutes(router);
 registerLeadDraftRoutes(router);
 registerKbFileReadRoutes(router);
+// ENG-2840 (W2-11a): CRM questions and analysis, bounded deep research, new HTML templates.
+registerAskCrmRoutes(router);
+registerCrmAnalysisRoutes(router);
+registerResearchReportRoutes(router);
+registerHtmlTemplateRoutes(router);
 
 // ─── Lazy service imports ───────────────────────────────────────────────────
 
@@ -286,6 +296,8 @@ router.post('/describe-media', async (req: Request, res: Response) => {
   try {
     const svc = await getAgentModeService();
     const { type, url, prompt, llm_model, return_transcript, return_scenes, start_time, end_time, session_id } = req.body;
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, session_id, false))) return;
     if (type !== 'video' && !(await modelInCallerPlan(req, res, llm_model))) return;
     let result;
     if (type === 'video') {
@@ -369,19 +381,69 @@ router.post('/email', async (req: Request, res: Response) => {
       }
       case 'send': {
         // ENG-673: an address-only send must not reach a contact marked do-not-contact.
-        const { blockedRecipients, blockedMessage } = await import('../services/contactGuard');
+        const { blockedRecipients, blockedMessage, contactCheckFailureMessage, unreadableRecipientError, tooManyRecipientsError } = await import('../services/contactGuard');
         let blocked: string[];
         try {
           blocked = await blockedRecipients([userId(req), ownerUserId], req.body.to, req.body.cc, req.body.bcc);
         } catch (e) {
           console.error('[emmaApi] do-not-contact check failed, not sending:', e);
+          // Two refusals a retry cannot fix are 422s with their own code and say what to change; anything else is a failed check (503, retry later).
+          const failure = contactCheckFailureMessage(e);
+          if (failure === unreadableRecipientError) return res.status(422).json({ code: 'recipient_unreadable', message: failure });
+          if (failure === tooManyRecipientsError) return res.status(422).json({ code: 'too_many_recipients', message: failure });
           return res.status(503).json({ code: 'do_not_contact_unverified', message: 'Could not check whether the recipient is marked do-not-contact, so nothing was sent.' });
         }
         if (blocked.length > 0) return res.status(409).json({ code: 'do_not_contact', message: blockedMessage(blocked), blocked });
+        // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
+        {
+          const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage } = await import('../services/outreachReadiness');
+          let gate;
+          try {
+            const { loadSenderConfig } = await import('../services/crmSenderService');
+            const senders = (await loadSenderConfig(ownerUserId).catch(() => null))?.senders ?? [];
+            const sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(req.body.account_id ?? '').toLowerCase());
+            gate = await checkOutreach({
+              userIds: [userId(req), ownerUserId], recipients: [req.body.to, req.body.cc, req.body.bcc],
+              senderEmail: sender?.email ?? (String(req.body.account_id ?? '').includes('@') ? req.body.account_id : undefined),
+              warmupStartedAt: sender?.warmupStartedAt,
+            });
+          } catch (e) {
+            console.error('[emmaApi] email validation check failed, not sending:', e);
+            const why = e instanceof Error ? e.message : '';
+            if (/could not be read|too long/.test(why)) return res.status(422).json({ code: 'recipient_unreadable', message: unreadableRecipientError });
+            if (/Too many recipients/.test(why)) return res.status(422).json({ code: 'too_many_recipients', message: tooManyRecipientsError });
+            return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
+          }
+          if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
+          if (gate.needsConfirmation) {
+            // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).
+            const unattended = await agentCallHasNoUserToAsk(req as AuthenticatedRequest);
+            if (req.body.acknowledge_unverified !== true || unattended) {
+              return res.status(428).json({ code: 'needs_confirmation', message: confirmationMessage(gate, unattended), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings });
+            }
+            console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
+          }
+        }
+        // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
+        let unsubscribe: { body: string; headers?: Record<string, string> };
+        try {
+          const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
+          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html });
+        } catch (e) {
+          console.error('[emmaApi] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+          return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
+        }
+        // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
+        {
+          const { reserveDirectSend } = await import('../services/directSendCap');
+          const capRefusal = await reserveDirectSend(ownerUserId, req.body.account_id, [req.body.to, req.body.cc, req.body.bcc]);
+          if (capRefusal) return res.status(capRefusal.status).json({ code: capRefusal.code, message: capRefusal.message });
+        }
         const sendResult = await provider.sendEmail(ownerUserId, req.body.account_id, {
           to: req.body.to,
           subject: req.body.subject,
-          body: req.body.body,
+          body: unsubscribe.headers ? unsubscribe.body : req.body.body, // exactly as sent when no link was added
+          ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
           cc: req.body.cc,
           bcc: req.body.bcc,
           replyToMessageId: req.body.reply_to_message_id,
@@ -441,7 +503,7 @@ router.post('/post-on-account', async (req: Request, res: Response) => {
     // YouTube's transfer — happens here, minutes later. Rebuild the run's re-check
     // hook from the session it forwarded so the adapters bind the write to consent
     // as it stands at the write. No session header means an ordinary interactive
-    // call, which is not gated and gets no hook.
+    // call, which is not gated and gets no hook. An outside agent's call carries the id of its key instead, and the hook reads that key again.
     const toolContext = buildScheduledPublishContext(req);
     const result = await svc.postOnConnectedAccount(
       userId(req), req.body.account_id, req.body.content, req.body.media_urls || [],
@@ -488,11 +550,14 @@ router.post('/publish-blog-article', async (req: Request, res: Response) => {
     const publishContext = status === 'published' ? publishRevalidationForForwardedRun(req, 'publish_blog_article') : undefined;
     const withdrawn = await publishWithdrawnMidFlight(publishContext);
     if (withdrawn) return res.json(withdrawn);
+    // ENG-2840: an outside agent's post goes only to the account's own CMS connection.
+    const outsideOnly: [ownCmsOnly?: boolean] = (req as AuthenticatedRequest).outsidePublishKeyId ? [true] : [];
     const svc = await getAgentModeService();
     return res.json(await svc.publishBlogArticle(
       args.title, args.description, args.hero_image_url, args.blog_html_url,
       userId(req), req.header(SCHEDULED_SESSION_HEADER) || '',
-      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized
+      status, args.author, args.categories, publishContext?.assertPublishStillAuthorized,
+      ...outsideOnly
     ));
   } catch (err: any) {
     return res.status(500).json({ message: err.message });
@@ -745,6 +810,9 @@ router.get('/html-templates', async (req: Request, res: Response) => {
 
 router.post('/create-html-from-template', async (req: Request, res: Response) => {
   try {
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    // Checked first, so another account's session answers 404 whatever the model, as on describe-media.
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     if (!(await modelInCallerPlan(req, res, req.body.llm_model))) return;
     const svc = await getAgentModeService();
     const result = await svc.createHtmlFromTemplate(
@@ -777,6 +845,8 @@ router.post('/create-html-template', async (req: Request, res: Response) => {
 // Supports CSS-selector, full, and legacy part modes
 router.post('/update-html-file', async (req: Request, res: Response) => {
   try {
+    // ENG-2840: the spend is recorded against this session, so it must be one of the caller's own (as /generate-video already checks).
+    if (!(await sessionAccessAllowed(req, res, req.body.session_id, false))) return;
     const svc = await getAgentModeService();
     const result = await svc.updateHtmlFile(
       req.body.file_url, req.body.update_type,

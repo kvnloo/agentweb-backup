@@ -22,18 +22,33 @@ export const SERIAL_READ_BATCH_MESSAGE =
   'multiple tool calls in a SINGLE response — they run together and cost one step. Skip lookups the task does not need ' +
   '(e.g. paging through a whole list when a tool already de-duplicates), and keep enough budget to finish the write and report steps.';
 
+/**
+ * ENG-3285: session 022db146 ignored the single nudge and ran 30 more one-search steps
+ * (you_search_web) into the 40-step cap before its required update_lead_status write.
+ * The nudge now re-fires, escalated, every further SERIAL_READ_THRESHOLD single-read
+ * steps of the same unbroken streak, at most SERIAL_READ_MAX_NUDGES times per turn.
+ */
+export const SERIAL_READ_MAX_NUDGES = 3;
+
+export const SERIAL_READ_ESCALATED_MESSAGE =
+  '[SYSTEM WARNING] You are still issuing ONE read-only lookup per step and the step budget is running out. ' +
+  'Stop researching now: finish the required writes and status updates with what you already have, batch any lookup ' +
+  'that is truly still needed into a single response, then give the report.';
+
 export interface SerialReadState {
   streak: number;
   nudged: boolean;
+  nudges: number;
 }
 
 export function createSerialReadState(): SerialReadState {
-  return { streak: 0, nudged: false };
+  return { streak: 0, nudged: false, nudges: 0 };
 }
 
 /**
  * Record one step's tool calls (OpenAI shape: { function: { name, arguments } }).
- * Returns true exactly once per turn, on the step the streak reaches `threshold`.
+ * Returns true on the step the streak reaches `threshold`, and again (ENG-3285) every
+ * further `threshold` steps of the same streak, up to SERIAL_READ_MAX_NUDGES per turn.
  * Any step with zero, several, or a write call resets the streak.
  */
 export function recordSerialReadStep(
@@ -48,7 +63,14 @@ export function recordSerialReadStep(
     typeof single?.function?.name === 'string' &&
     !isWriteToolCall({ name: single.function.name, arguments: single.function.arguments });
   state.streak = isSingleRead ? state.streak + 1 : 0;
-  if (state.nudged || state.streak < threshold) return false;
+  if (state.streak < threshold || state.streak % threshold !== 0) return false;
+  if (state.nudges >= SERIAL_READ_MAX_NUDGES) return false;
+  state.nudges += 1;
   state.nudged = true;
   return true;
+}
+
+/** First nudge asks to batch; later ones (ENG-3285) tell the model to stop and write. */
+export function serialReadNudgeMessage(state: SerialReadState, requiredToolsNote = ''): string {
+  return state.nudges <= 1 ? SERIAL_READ_BATCH_MESSAGE : SERIAL_READ_ESCALATED_MESSAGE + requiredToolsNote;
 }

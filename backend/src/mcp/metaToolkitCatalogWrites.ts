@@ -33,6 +33,7 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_WRITE_TOOL_NAMES = [
   'meta_product_create', 'meta_update_product', 'meta_delete_product', 'meta_get_suggested_filter',
@@ -87,15 +88,15 @@ const CONFIRM_PROPS = {
 };
 const PRODUCT_PROPS = {
   retailer_id: { type: 'string', description: 'Your SKU / content id; must be unique in the catalog.' },
-  name: { type: 'string' },
-  description: { type: 'string' },
+  name: { type: 'string', description: 'Product title, as shown in ads.' },
+  description: { type: 'string', description: 'Optional product description text.' },
   price: { type: 'integer', minimum: 0, description: 'Price in MINOR units of currency (e.g. 1299 = $12.99).' },
   currency: { type: 'string', description: 'ISO 4217 code, e.g. USD.' },
-  availability: { type: 'string', enum: AVAILABILITY },
-  condition: { type: 'string', enum: CONDITION },
+  availability: { type: 'string', enum: AVAILABILITY, description: 'Stock status: in stock, out of stock, preorder, available for order or discontinued.' },
+  condition: { type: 'string', enum: CONDITION, description: 'Item condition: new, refurbished or used.' },
   url: { type: 'string', description: 'Product page URL (http/https).' },
   image_url: { type: 'string', description: 'Main product image URL (http/https).' },
-  brand: { type: 'string' },
+  brand: { type: 'string', description: 'Optional brand name.' },
 };
 const { retailer_id: _immutableRetailerId, ...PRODUCT_UPDATE_PROPS } = PRODUCT_PROPS;
 
@@ -122,11 +123,11 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         ...ACCOUNT_PROP, ...CATALOG_PROP,
-        retailer_ids: { type: 'array', items: { type: 'string' }, maxItems: 500 },
+        retailer_ids: { type: 'array', items: { type: 'string' }, maxItems: 500, description: 'Match products whose retailer_id (your SKU) is any of these, 1 to 500.' },
         brand: { type: 'string', description: 'Brand contains (case-insensitive).' },
-        availability: { type: 'string', enum: AVAILABILITY },
+        availability: { type: 'string', enum: AVAILABILITY, description: 'Match products with this stock status.' },
         product_type: { type: 'string', description: 'Product type contains (case-insensitive).' },
-        name_contains: { type: 'string' },
+        name_contains: { type: 'string', description: 'Product name contains (case-insensitive).' },
         price_min: { type: 'integer', minimum: 0, description: 'Minimum price, minor units.' },
         price_max: { type: 'integer', minimum: 0, description: 'Maximum price, minor units.' },
       },
@@ -137,12 +138,12 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
   {
     name: 'meta_product_set_create',
     description: 'Create a product set (name + filter) in a catalog the ad account\'s business can use. Advantage+ catalog ads target a product set. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string' }, ...FILTER_PROP }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Product set name.' }, ...FILTER_PROP }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_update',
     description: 'Change a product set\'s name and/or filter. A new filter replaces the old one and changes which products running ads can show. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string' }, ...FILTER_PROP }, required: ['product_set_id'], additionalProperties: false },
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string', description: 'New product set name. Omit to keep the current one.' }, ...FILTER_PROP }, required: ['product_set_id'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_delete',
@@ -173,6 +174,32 @@ export interface MetaCatalogWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3268: shadow-only risk telemetry on delete PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3268 (child of ENG-1970): map a Meta catalog delete to a risk-policy change. Deletes are
+ * irreversible; a product-set delete also stops any ad set promoting it. Shadow/telemetry only.
+ */
+export function metaCatalogDeleteToCampaignChange(
+  userId: string, accountId: string, isSet: boolean, id: string, catalogId: string,
+  inUse: string[] = [], inUseUnknown = false,
+): CampaignChange {
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:${isSet ? 'product_set' : 'product'}:${id}`,
+    kind: 'delete', field: isSet ? 'product_set' : 'product',
+    value: isSet ? { catalog_id: catalogId, in_use_adset_ids: inUse, in_use_unknown: inUseUnknown } : { catalog_id: catalogId },
+    reversible: false,
+  };
+}
+
+function defaultMetaCatalogShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -519,7 +546,17 @@ export async function runMetaCatalogWriteTool(
       ].filter(Boolean).join('\n');
       const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-      if (confirm !== true) return freshPreview();
+      if (confirm !== true) {
+        // Shadow mode (ENG-3268): no standing authorization is passed; classification is telemetry only.
+        try {
+          const change = metaCatalogDeleteToCampaignChange(userId, accountId, isSet, id, catalogId, inUse.map((a) => a.id), inUseUnknown);
+          const pending = (deps.shadowClassify ?? defaultMetaCatalogShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+        return freshPreview();
+      }
       if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
         return {
           ...freshPreview(),

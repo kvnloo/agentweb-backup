@@ -16,7 +16,6 @@ import { canViewItem, canEditItem, isFeatureEffectivelyEnabled } from '../servic
 import { emailService } from '../services/emailService';
 import { Storage, Bucket } from '@google-cloud/storage';
 import { agentModeService } from '../services/agentModeService';
-import axios from 'axios';
 import AWS from 'aws-sdk';
 import { dynamodb } from '../config/aws';
 import { paginatedQuery } from '../utils/dynamoPagination';
@@ -50,6 +49,8 @@ const upload = multer({
 
 // Initialize GCS with service account credentials
 import { getGCSPPrivateKey } from '../utils/secretsManager';
+import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
+import { senderAddressProblem, sendSenderRefusal } from '../services/senderAddressPolicy';
 
 // For Elastic Beanstalk deployment:
 // 1. Replace all newlines in the private key with [NEWLINE]
@@ -574,6 +575,12 @@ router.put('/:id/email-sender', authenticateToken, async (req: AuthRequest, res:
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // ENG-3401: a sender address must be on one of this account's own sending domains (clearing it is always allowed).
+    if (emailSender) {
+      const problem = await senderAddressProblem(userId, emailSender, fromName);
+      if (problem) return sendSenderRefusal(res, problem.replace(/^Not sent: /, 'Not saved: '));
+    }
+
     // Update the task's email sender and from name
     await taskDb.updateTask(taskId, { emailSender, fromName });
     
@@ -623,14 +630,16 @@ router.get('/:id/email-domain-status', authenticateToken, async (req: AuthReques
 });
 
 router.delete('/:id', deleteTask);
-router.post('/:id/execute', executeTask);
+// Starting a browser run spends on AgentWeb's account (a scheduled run does not come through here).
+router.post('/:id/execute', requireUsageAdmission, executeTask);
 router.put('/:id/executions/:executionId', updateTaskExecution);
 router.put('/:id/executions/:executionId/interactions/:interactionId', respondToInteraction);
 
 // Upload file directly to latest execution
 router.post('/:id/upload-file', upload.single('file'), uploadFileToExecution);
 
-// Create revision execution
+// Create revision execution. Not usage-gated: the agent engine posts here after a run to reformat its report for email, with a
+// token the backend cannot tell from the owner's own, and refusing it would mail subscribers the unformatted report.
 router.post('/:id/executions/revision', authenticateToken, createRevisionExecution);
 
 // Update existing report
@@ -665,7 +674,8 @@ router.put('/:taskId/executions/:executionId/kill', authenticateToken, async (re
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above); a foreign one answers like a missing one.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1241,6 +1251,13 @@ router.put('/:taskId/executions/:executionId/archive', authenticateToken, async 
       return res.status(403).json({ message: 'Not authorized to modify this task' });
     }
 
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
+    }
+
     // Archive the execution
     const updatedExecution = await taskDb.archiveExecution(taskId, executionId);
     res.json(updatedExecution);
@@ -1269,6 +1286,13 @@ router.put('/:taskId/executions/:executionId/unarchive', authenticateToken, asyn
     // Check if user is owner or admin
     if (task.userId !== userId && !(req as AuthenticatedRequest).user?.isAdmin) {
       return res.status(403).json({ message: 'Not authorized to modify this task' });
+    }
+
+    // The execution must belong to this task (owner checked above). A foreign or missing one answers 404 before the write: the update
+    // returns the whole row, and on an unknown id it would create one.
+    const execution = await taskDb.getTaskExecutionById(executionId);
+    if (!execution || execution.taskId !== taskId) {
+      return res.status(404).json({ message: 'Execution not found' });
     }
 
     // Unarchive the execution
@@ -1560,6 +1584,10 @@ router.put('/:taskId/knowledge-base', authenticateToken, async (req: Request, re
   }
 });
 
+/** Largest result file read into a knowledge-base update, and the time allowed for it (ENG-2840; it had no limits). */
+const KB_UPDATE_RESULT_FILE_MAX_BYTES = 5 * 1024 * 1024;
+const KB_UPDATE_RESULT_FILE_TIMEOUT_MS = 15_000;
+
 // Update knowledge base from execution
 // NOTE: This is a machine-to-machine endpoint called by the agent engine after an
 // execution completes. It uses owner-only (or admin) access intentionally —
@@ -1587,7 +1615,9 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
     }
 
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    // The execution must belong to this task (owner checked above). Ids are timestamps, so a foreign one answers exactly like a missing
+    // one, before any read, model call or write.
+    if (!execution || execution.taskId !== taskId) {
       return res.status(404).json({ message: 'Execution not found' });
     }
 
@@ -1616,10 +1646,16 @@ router.post('/:taskId/executions/:executionId/update-knowledge-base', authentica
 
       for (const file of textFiles) {
         try {
-          const response = await axios.get(file.url);
-          resultFilesContent += `\n\nContent from ${file.filename}:\n${response.data}`;
-        } catch (error) {
-          console.error(`Error downloading file ${file.filename}:`, error);
+          // Through the SSRF-guarded fetch, bounded in size and time (it was a plain axios.get with no limits).
+          const text = await fetchCallerUrlText(file.url, {
+            tool: 'task_kb_update',
+            userId,
+            maxBytes: KB_UPDATE_RESULT_FILE_MAX_BYTES,
+            timeoutMs: KB_UPDATE_RESULT_FILE_TIMEOUT_MS,
+          });
+          resultFilesContent += `\n\nContent from ${file.filename}:\n${text}`;
+        } catch (error: any) {
+          console.error(`Error downloading file ${file.filename}:`, String(error?.message ?? error).slice(0, 200));
         }
       }
     }

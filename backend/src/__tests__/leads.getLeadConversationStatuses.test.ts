@@ -40,9 +40,12 @@ const leadB = { leadId: 'b', listId, firstName: 'Ben', linkedin: 'https://linked
 
 beforeEach(() => {
   jest.clearAllMocks();
-  db.getLeadListById.mockResolvedValue({ listId, name: 'Outreach', linkedInAccountId: 'acc-1' });
+  db.getLeadListById.mockResolvedValue({ listId, userId, name: 'Outreach', linkedInAccountId: 'acc-1' });
   db.canOrgMemberAccessList.mockResolvedValue(true);
-  (userDb.getUserById as jest.Mock).mockResolvedValue({ userId, emailDomain: 'me.com' });
+  // ENG-2840: the list owner holds the account assigned to the list.
+  (userDb.getUserById as jest.Mock).mockResolvedValue(
+    { userId, emailDomain: 'me.com', connected_accounts: [{ platform: 'unipile', account_id: 'acc-1', config: {} }] },
+  );
   (conns.getAllConnectionsByAccount as jest.Mock).mockResolvedValue([
     { publicProfileUrl: 'https://linkedin.com/in/anna/', connectedAt: CONNECTED },
   ]);

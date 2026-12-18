@@ -253,6 +253,10 @@ export async function getPreviousTaskResults(userId: string, sessionId: string):
     const { taskDb } = await import('../../services/db');
 
     for (const taskId of taskIds) {
+      // Only the caller's own tasks: a session can name another account's task id (create_revision had no ownership check before
+      // ENG-2840), and its results must not be attached to the caller's new work.
+      const task = await taskDb.getTaskById(taskId);
+      if (!task || !userId || task.userId !== userId) continue;
       const taskExecutions = await taskDb.getTaskExecutions(taskId);
       if (taskExecutions && taskExecutions.length > 0) {
         // Find the latest completed execution with HTML results
@@ -265,11 +269,7 @@ export async function getPreviousTaskResults(userId: string, sessionId: string):
           .sort((a, b) => new Date(b.createdAt || b.startTime).getTime() - new Date(a.createdAt || a.startTime).getTime())[0];
 
         if (latestCompleted) {
-          // Fetch task details to get the task name
-          const task = await taskDb.getTaskById(taskId);
-          if (task) {
-            latestCompleted.taskName = task.name;
-          }
+          latestCompleted.taskName = task.name;
           completedExecutions.push(latestCompleted);
         }
       }
@@ -620,9 +620,17 @@ export async function createRevision(taskId: string, executionId: string, revisi
     const { taskDb } = await import('../../services/db');
     console.log('AgentMode: Creating revision for task:', taskId, 'execution:', executionId, 'targetResultName:', targetResultName);
 
-    // Get the task to verify ownership
+    // Get the task to verify ownership. Only the task's owner or an admin may revise it, as on the portal's revision route
+    // (controllers/tasks.ts createRevisionExecution). Another account's task answers exactly like a missing one (ENG-2840: there
+    // was no ownership check here at all).
     const task = await taskDb.getTaskById(taskId);
-    if (!task) {
+    let mayRevise = !!task && !!userId && task.userId === userId;
+    if (task && userId && !mayRevise) {
+      const { userDb } = await import('../../services/db');
+      const caller = await userDb.getUserById(userId);
+      mayRevise = !!caller?.isAdmin;
+    }
+    if (!task || !mayRevise) {
       return {
         success: false,
         message: 'Task not found',
@@ -630,9 +638,9 @@ export async function createRevision(taskId: string, executionId: string, revisi
       };
     }
 
-    // Get the execution to verify it exists and is completed
+    // Get the execution to verify it exists, belongs to this task and is completed. Another task's execution answers like a missing one.
     const execution = await taskDb.getTaskExecutionById(executionId);
-    if (!execution) {
+    if (!execution || execution.taskId !== taskId) {
       return {
         success: false,
         message: 'Execution not found',

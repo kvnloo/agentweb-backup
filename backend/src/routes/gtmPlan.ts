@@ -1716,7 +1716,7 @@ router.post("/:planId/phases/:phaseId/work-items/:workItemId/start-session", aut
     // ENG-1189: this turn's tool calls self-call back into this process via
     // mcpFetch — tracked so a deploy mid-run waits for it instead of
     // abandoning it against a closed listener.
-    cronJobRegistry.track('gtmPlanAgentTurn', generateSessionResponse(session.sessionId, initialMessage, userId, modelToUse, workItemAttachments.length > 0 ? workItemAttachments : undefined))
+    cronJobRegistry.track('gtmPlanAgentTurn', generateSessionResponse(session.sessionId, initialMessage, userId, modelToUse, workItemAttachments.length > 0 ? workItemAttachments : undefined, undefined, undefined, delegateInfo?.isDelegated === true))
       .then(() => {
         console.log(`GTM work item session ${session.sessionId}: AI response generated`);
         io.to(`user:${userId}`).emit("gtm-session-ready", {

@@ -28,6 +28,8 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   call_hubspot_api: 'write',
   call_linkedin_ads_insights_api: 'write',
   call_linkedin_marketing_api: 'write',
+  // ENG-2491: StackAdapt reporting sends only GraphQL query operations (stackadaptGraphqlClient.ts refuses anything else).
+  call_stackadapt_reporting_api: 'read',
   fathom_get_meetings: 'write',
   fathom_get_transcript: 'write',
   find_or_lookup_email: 'write',
@@ -41,6 +43,12 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   inspect_linkedin_account: 'read',
   search_user_assets: 'read',
   update_email_draft_for_lead: 'write',
+  // ENG-2840 (W2-11a): ask_crm only reads the caller's lists; the analysis writes two CSVs, deep research writes its report, and the
+  // template tool stores a template. The three writers spend model calls.
+  analyze_crm_data: 'write',
+  ask_crm: 'read',
+  create_html_template: 'write',
+  perform_deep_research: 'write',
   assess_client_health: 'write',
   cancel_smartlead_push: 'write',
   check_account_tracking_health: 'write',
@@ -175,6 +183,13 @@ export const MCP_TOOL_SIDE_EFFECTS: Readonly<Record<string, McpToolSideEffect>> 
   inspect_client_usage: 'write',
   export_lead_list: 'write',
   update_landing_page_files: 'write',
+  // Lemlist MCP tools (lemlistTools.ts): read only
+  list_lemlist_campaigns: 'read',
+  get_lemlist_campaign_sequence: 'read',
+  list_lemlist_senders: 'read',
+  get_lemlist_campaign_stats: 'read',
+  get_lemlist_campaign_reply_settings: 'read',
+  preview_lemlist_push: 'read',
 });
 
 export class UnclassifiedMcpToolError extends Error {

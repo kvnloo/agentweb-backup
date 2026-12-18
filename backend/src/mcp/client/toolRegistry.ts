@@ -1,3 +1,4 @@
+import { disabledAgentToolRefusal } from './disabledAgentServers';
 import { enforceEvaluationTool } from '../../services/evaluationPolicy';
 import { isAnonymousUserId, buildAnonymousToolRefusal } from '../anonymousToolAccess';
 import { refuseUnauthorizedScheduledPublish, attachPublishRevalidation } from '../../utils/scheduledPublishConsentGuard';
@@ -64,6 +65,9 @@ export class ToolRegistry {
     await enforceEvaluationTool(context?.userId, toolName);
     const tool = this.getTool(toolName);
     if (!tool) {
+      // ENG-3215: a switched-off server's tool is not an unknown tool; say so, so the model stops retrying it.
+      const disabled = disabledAgentToolRefusal(toolName);
+      if (disabled) throw new Error(disabled);
       throw new Error(`Unknown tool: ${toolName}`);
     }
 

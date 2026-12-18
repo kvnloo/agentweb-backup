@@ -21,6 +21,7 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_EXPERIMENT_WRITE_TOOL_NAMES = [
   'ads_experiment_check_eligibility', 'ads_experiment_abtest_create_test',
@@ -70,8 +71,8 @@ const CELLS_PROP = {
   },
 };
 const SPEC_PROPS = {
-  name: { type: 'string', minLength: 1, maxLength: 200 },
-  description: { type: 'string', maxLength: 1000 },
+  name: { type: 'string', minLength: 1, maxLength: 200, description: 'Study name, 1 to 200 characters. Required to create; on an update, the new name.' },
+  description: { type: 'string', maxLength: 1000, description: 'Optional notes about the study, up to 1,000 characters. On an update, the new text.' },
   start_time: { type: 'integer', description: 'Unix seconds; must be in the future. Default: 24 hours from now.' },
   end_time: { type: 'integer', description: 'Unix seconds; 4 to 90 days after start_time.' },
 };
@@ -82,7 +83,7 @@ export const META_EXPERIMENT_WRITE_TOOL_DEFINITIONS = [
     description: 'Read-only. Check whether campaigns of the selected Meta ad account can run in a new A/B test or lift study; returns eligible plus reasons.',
     inputSchema: {
       type: 'object',
-      properties: { ...ACCOUNT_PROP, campaign_ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^[0-9]+$' } } },
+      properties: { ...ACCOUNT_PROP, campaign_ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', pattern: '^[0-9]+$' }, description: '1 to 50 campaign IDs (digits only) from the selected ad account, e.g. from list_meta_ads_campaigns.' } },
       required: ['campaign_ids'], additionalProperties: false,
     },
   },
@@ -96,7 +97,7 @@ export const META_EXPERIMENT_WRITE_TOOL_DEFINITIONS = [
     description: 'Update the name, description, start or end time of an A/B split test on this ad account. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.',
     inputSchema: {
       type: 'object',
-      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
+      properties: { ...ACCOUNT_PROP, study_id: { type: 'string', pattern: '^[0-9]+$', description: 'A/B split test ID (digits only), from ads_experiment_list_tests. It must belong to the selected ad account; lift studies cannot be updated here.' }, ...SPEC_PROPS, ...CONFIRM_PROPS },
       required: ['study_id'], additionalProperties: false,
     },
   },
@@ -114,6 +115,39 @@ export interface MetaExperimentWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3266: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3266 (child of ENG-1970): map a Meta experiment write to risk-policy changes. A study splits
+ * or holds out delivery of every campaign in its cells, so each campaign is a `targeting` change;
+ * a schedule move is `targeting`, a rename / description edit is `creative_copy_edit`.
+ * Shadow/telemetry only.
+ */
+export function metaExperimentWriteToCampaignChanges(
+  userId: string, accountNum: string, studyId: string | undefined, spec: Record<string, any>,
+): CampaignChange[] {
+  const base = { orgId: userId, provider: 'meta_ads' };
+  if (Array.isArray(spec.cells)) {
+    const ids = [...new Set((spec.cells as Array<{ campaign_ids: string[] }>).flatMap((c) => c.campaign_ids))];
+    return ids.map((id) => ({ ...base, objectId: `${accountNum}:campaign:${id}`, kind: 'targeting', field: 'ad_study_cells', value: spec.type ?? null, reversible: true }));
+  }
+  const at = { ...base, objectId: `${accountNum}:ad_study:${studyId}` };
+  const out: CampaignChange[] = [];
+  if (spec.start_time !== undefined || spec.end_time !== undefined) {
+    out.push({ ...at, kind: 'targeting', field: 'schedule', value: { start_time: spec.start_time, end_time: spec.end_time }, reversible: true });
+  }
+  const copy = ['description', 'name'].filter((k) => spec[k] !== undefined);
+  if (copy.length) out.push({ ...at, kind: 'creative_copy_edit', field: copy.join(','), value: null, reversible: true });
+  return out;
+}
+
+function defaultMetaExperimentShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const defaultDeps: MetaExperimentWriteDeps = {
@@ -322,7 +356,23 @@ export async function runMetaExperimentWriteTool(
   ].join('\n');
   const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), study_spec: spec });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaExperimentWriteToCampaignChanges(userId, accountNum, studyId, spec)) {
+        // Per-change isolation: one failing classification must not suppress telemetry for the rest.
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaExperimentShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
     return {
       ...freshPreview(),

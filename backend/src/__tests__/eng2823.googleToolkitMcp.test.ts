@@ -129,8 +129,10 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
   it('tools/list includes the Google tools only while the flag is on', async () => {
     const on = await rpc('tools/list').expect(200);
     const onNames = on.body.result.tools.map((t: any) => t.name);
-    expect(onNames).toEqual(expect.arrayContaining(['call_google_ads_api', 'call_google_ads_reporting_api']));
-    const api = on.body.result.tools.find((t: any) => t.name === 'call_google_ads_api');
+    // ENG-3193: call_google_ads_api is advertised as google_ads_read / google_ads_write / google_ads_remove.
+    expect(onNames).toEqual(expect.arrayContaining(['google_ads_read', 'google_ads_write', 'google_ads_remove', 'call_google_ads_reporting_api']));
+    expect(onNames).not.toContain('call_google_ads_api');
+    const api = on.body.result.tools.find((t: any) => t.name === 'google_ads_write');
     expect(api.inputSchema.properties.client_id).toBeUndefined();
     expect(api.inputSchema.properties.amount_micros).toBeUndefined();
 
@@ -138,7 +140,7 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     const off = await rpc('tools/list').expect(200);
     const offNames = off.body.result.tools.map((t: any) => t.name);
     expect(offNames.filter((n: string) => n.includes('google'))).toEqual([]);
-    expect(offNames).toEqual(onNames.filter((n: string) => !n.startsWith('call_google_ads')));
+    expect(offNames).toEqual(onNames.filter((n: string) => !n.includes('google_ads')));
   });
 
   it('a read goes to Google with the manager login-customer-id and is metered as google_ads', async () => {

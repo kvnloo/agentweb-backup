@@ -40,6 +40,21 @@ describe('EmailService - sendOncallAlert', () => {
     expect(mockSendMail).not.toHaveBeenCalled();
   });
 
+  it('says what happened: suppressed outside production, filed, emailed when filing failed, failed when nothing went out (ENG-3401)', async () => {
+    process.env.NODE_ENV = 'development';
+    expect(await emailService.sendOncallAlert('A', 'm')).toBe('suppressed');
+    process.env.NODE_ENV = 'production';
+    mockFileAutoIssue.mockResolvedValueOnce({ pageId: 'ENG-1', url: 'https://linear.app/x/issue/ENG-1', deduped: false, tracker: 'Linear' });
+    expect(await emailService.sendOncallAlert('A', 'm')).toBe('filed');
+    mockFileAutoIssue.mockRejectedValueOnce(new Error('linear down'));
+    mockSendMail.mockResolvedValueOnce({ id: 'r1' });
+    expect(await emailService.sendOncallAlert('A', 'm')).toBe('emailed');
+    mockFileAutoIssue.mockRejectedValueOnce(new Error('linear down'));
+    mockSendMail.mockRejectedValueOnce(new Error('resend down'));
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect(await emailService.sendOncallAlert('A', 'm')).toBe('failed');
+  });
+
   it('should send no email when a Linear issue is filed successfully', async () => {
     mockFileAutoIssue.mockResolvedValueOnce({
       pageId: 'ENG-123',

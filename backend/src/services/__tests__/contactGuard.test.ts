@@ -3,7 +3,7 @@ jest.mock("../db", () => ({
   userDb: { getUserById: jest.fn() },
   orgDb: { getOrgMembers: jest.fn() },
 }));
-import { addressesOf, blockedMessage, blockedRecipients, unverifiedContactError } from "../contactGuard";
+import { addressesOf, blockedMessage, blockedRecipients, ourLeadRowsFor, unverifiedContactError } from "../contactGuard";
 import { crmDb, orgDb, userDb } from "../db";
 
 const db = crmDb as unknown as { findAllLeadsByEmail: jest.Mock; getLeadListById: jest.Mock };
@@ -13,6 +13,29 @@ beforeEach(() => {
   jest.resetAllMocks();
   users.getUserById.mockResolvedValue({ userId: "u1" }); // no org by default
   orgs.getOrgMembers.mockResolvedValue([]);
+});
+
+describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
+  const row = (leadId: string, listId: string, extra = {}) => ({ leadId, listId, email: "pat@x.com", ...extra });
+  const ownersOf = (map: Record<string, string>) => db.getLeadListById.mockImplementation(async (id: string) => (map[id] ? { listId: id, userId: map[id] } : null));
+
+  it("returns our rows and our org's rows, never another customer's", async () => {
+    users.getUserById.mockResolvedValue({ userId: "u1", orgId: "org1" });
+    orgs.getOrgMembers.mockResolvedValue([{ userId: "u1" }, { userId: "mate" }]);
+    ownersOf({ mine: "u1", mates: "mate", theirs: "stranger" });
+    db.findAllLeadsByEmail.mockResolvedValue([row("a", "mine"), row("b", "mates"), row("c", "theirs"), row("d", "gone")]);
+    expect((await ourLeadRowsFor(["u1"], " Pat@X.com ")).map((r) => r.leadId)).toEqual(["a", "b"]);
+    expect(db.findAllLeadsByEmail).toHaveBeenCalledWith("pat@x.com", expect.any(Number), expect.any(Function));
+  });
+
+  it("refuses when the read may be cut short, and reads nothing for an empty address", async () => {
+    ownersOf({ mine: "u1" });
+    db.findAllLeadsByEmail.mockImplementation(async (_e: string, cap: number) => Array.from({ length: cap }, (_, i) => row(`l${i}`, "mine")));
+    await expect(ourLeadRowsFor(["u1"], "pat@x.com")).rejects.toThrow(/too many/);
+    db.findAllLeadsByEmail.mockClear();
+    expect(await ourLeadRowsFor(["u1"], "  ")).toEqual([]);
+    expect(db.findAllLeadsByEmail).not.toHaveBeenCalled();
+  });
 });
 
 describe("addresses in a to/cc/bcc value", () => {
@@ -165,8 +188,11 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {
     db.findAllLeadsByEmail.mockRejectedValue(new Error("dynamo down"));
     await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("dynamo down");
-    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "other", contactStatus: "active" })));
+    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "u1", contactStatus: "active" })));
     await expect(blockedRecipients(["u1"], "info@x.com")).rejects.toThrow("too many contacts share this address");
+    // ENG-3401: another customer's rows do not count towards the cap.
+    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "other", contactStatus: "active" })));
+    await expect(blockedRecipients(["u1"], "info@x.com")).resolves.toEqual([]);
   });
 
   it("long hostile input is bounded: a piece over the length limit is skipped, and 100,000 characters take well under a second", () => {

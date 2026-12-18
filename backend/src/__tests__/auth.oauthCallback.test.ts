@@ -5,6 +5,7 @@ import { emailService } from '../services/emailService';
 import { Profile } from 'passport-google-oauth20';
 import { Request } from 'express';
 import jwt from 'jsonwebtoken';
+import { mintZomaSignupIntent } from '../services/zomaSignupIntent';
 
 // Mock the dependencies
 jest.mock('../services/db');
@@ -507,6 +508,37 @@ describe('OAuth Callback - Customer Role Addition for Invited Users', () => {
       await new Promise(resolve => setImmediate(resolve));
 
       expect(mockEmailService.sendTeamIntroductionEmail).toHaveBeenCalledWith(email, displayName);
+    });
+
+    it('ENG-3233: a new Zoma user signing up with Google gets no introduction email', async () => {
+      const email = 'newzoma@gmail.com';
+      mockUserDb.getUserByEmail.mockResolvedValue(null as any);
+      mockUserDb.createUser.mockResolvedValue(newUser('user-zoma-1', email, 'Zoma User') as any);
+      (mockUserDb as any).updateUser.mockResolvedValue(undefined);
+      mockWaitlistDb.getByEmail.mockResolvedValue(null as any);
+      const done = createMockDone();
+
+      await googleCallback(createMockRequest(`customer~${mintZomaSignupIntent()}`) as Request, 'access-token', 'refresh-token', createMockProfile(email, 'Zoma User'), done);
+      await new Promise(resolve => setImmediate(resolve));
+
+      // The account is created and stamped as a Zoma consent signup, so the test is on the Zoma path.
+      expect(mockUserDb.createUser).toHaveBeenCalled();
+      expect((mockUserDb as any).updateUser).toHaveBeenCalledWith('user-zoma-1', expect.objectContaining({ signupSource: 'mcp' }));
+      expect(mockEmailService.sendTeamIntroductionEmail).not.toHaveBeenCalled();
+      expect((mockUserDb as any).updateUser.mock.calls.some((c: any[]) => c[1]?.introductionEmailSent)).toBe(false);
+    });
+
+    it('ENG-3233: a forged Zoma intent does not suppress the introduction email', async () => {
+      const email = 'forged@example.com';
+      mockUserDb.getUserByEmail.mockResolvedValue(null as any);
+      mockUserDb.createUser.mockResolvedValue(newUser('user-forged-1', email, 'Forged') as any);
+      (mockUserDb as any).updateUser.mockResolvedValue(undefined);
+      mockWaitlistDb.getByEmail.mockResolvedValue(null as any);
+
+      await googleCallback(createMockRequest('customer~9999999999.forged') as Request, 'access-token', 'refresh-token', createMockProfile(email, 'Forged'), createMockDone());
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(mockEmailService.sendTeamIntroductionEmail).toHaveBeenCalledWith(email, 'Forged');
     });
 
     it('should update introductionEmailSent timestamp after sending intro email', async () => {

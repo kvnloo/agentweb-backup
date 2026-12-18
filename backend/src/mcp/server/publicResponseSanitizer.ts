@@ -65,11 +65,31 @@ function isPrivateKey(key: string, toolName: string): boolean {
  * old 32 nulled legitimate stored values from about level 25. Deeper than this is still null.
  */
 const MAX_DEPTH = 128;
+/** How many values one answer may hold; the rest come back as null. */
+export const PUBLIC_NODE_BUDGET = 10000;
+
+/** How much of that budget a value takes (JSON held in strings included), counted no further than just past the budget. */
+export function publicNodeCount(value: unknown): number {
+  const pending: unknown[] = [value];
+  let count = 0;
+  while (pending.length > 0 && count <= PUBLIC_NODE_BUDGET) {
+    const next = pending.pop();
+    count += 1;
+    if (typeof next === 'string') {
+      const trimmed = next.trimStart();
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) continue;
+      try { pending.push(JSON.parse(next)); } catch { /* plain text */ }
+    } else if (next && typeof next === 'object') {
+      for (const child of Object.values(next)) pending.push(child);
+    }
+  }
+  return count;
+}
 
 export function stripInternalIds(value: any, depth = 0, toolName = ''): any {
   // Bound total traversal, not just depth: shared graphs can expand exponentially.
   const ancestors = new WeakSet<object>();
-  let remaining = 10000;
+  let remaining = PUBLIC_NODE_BUDGET;
   function visit(value: any, depth: number): any {
   // Never return an unvisited subtree, including encoded JSON or cyclic input.
   if (depth > MAX_DEPTH || --remaining < 0) return null;

@@ -23,6 +23,8 @@
  * + `industryClassifiedAt`. Classification is best-effort and runs after the ship response; a failure stores
  * nothing. A stored industry (user-set or classified) is never overwritten by classification.
  */
+import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from '../services/zomaBrandKit';
+import { measurementEmailBody, measurementTextForPeople } from './zomaMeasurementEmail';
 import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
@@ -41,7 +43,11 @@ import type { ZomaUserRecord } from '../services/zomaScoreboard';
 
 export const ZOMA_REPORT_SCHEDULES_TABLE = `${TABLE_PREFIX}AW-ZomaReportSchedules`;
 export const ZOMA_REPORT_SCHEDULE_TOOL = 'zoma_report_schedule';
-export const isZomaReportScheduleTool = (name: string) => name === ZOMA_REPORT_SCHEDULE_TOOL;
+/** ENG-3219: advertised read / write halves; the legacy name stays callable (report emails name it) but unlisted. */
+export const ZOMA_REPORT_SCHEDULE_READ_TOOL = 'zoma_report_schedule_read';
+export const ZOMA_REPORT_SCHEDULE_WRITE_TOOL = 'zoma_report_schedule_write';
+export const isZomaReportScheduleTool = (name: string) =>
+  name === ZOMA_REPORT_SCHEDULE_TOOL || name === ZOMA_REPORT_SCHEDULE_READ_TOOL || name === ZOMA_REPORT_SCHEDULE_WRITE_TOOL;
 export const MEASUREMENT_UNSUBSCRIBE_CONTEXT = 'zoma-measurement-report-unsubscribe';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -367,7 +373,22 @@ export function scheduleNoticeText(n: ScheduleNotice): string {
 // ---------------------------------------------------------------------------------------------
 
 const SCHEDULE_ACTIONS = ['GET', 'UPDATE', 'PAUSE', 'RESUME', 'STOP', 'SET_INDUSTRY'] as const;
+const SCHEDULE_WRITE_ACTIONS = SCHEDULE_ACTIONS.filter((a) => a !== 'GET');
 export const isReportScheduleWrite = (args: any) => String(args?.action ?? 'GET').toUpperCase() !== 'GET';
+
+/**
+ * ENG-3219: the read tool runs GET only; the write tool needs an explicit write action (no GET default).
+ * Throws MetaToolkitRefusal otherwise. The legacy name accepts every action, as before.
+ */
+export function assertReportScheduleToolCall(name: string, args: any): void {
+  const action = String(args?.action ?? 'GET').toUpperCase();
+  if (name === ZOMA_REPORT_SCHEDULE_READ_TOOL && action !== 'GET') {
+    throw new MetaToolkitRefusal(`${name} is read-only (GET). To ${action.toLowerCase()} use ${ZOMA_REPORT_SCHEDULE_WRITE_TOOL}.`);
+  }
+  if (name === ZOMA_REPORT_SCHEDULE_WRITE_TOOL && !(SCHEDULE_WRITE_ACTIONS as readonly string[]).includes(String(args?.action ?? '').toUpperCase())) {
+    throw new MetaToolkitRefusal(`${name} needs action ${SCHEDULE_WRITE_ACTIONS.join(', ')}. To read the schedule use ${ZOMA_REPORT_SCHEDULE_READ_TOOL}.`);
+  }
+}
 
 export const ZOMA_REPORT_SCHEDULE_DEFINITION = {
   name: ZOMA_REPORT_SCHEDULE_TOOL,
@@ -384,6 +405,43 @@ export const ZOMA_REPORT_SCHEDULE_DEFINITION = {
       industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: 'SET_INDUSTRY only. The user\'s industry.' },
       account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },
     },
+    additionalProperties: false,
+  },
+};
+
+/** ENG-3219: GET-only half, advertised in place of the legacy tool. */
+export const ZOMA_REPORT_SCHEDULE_READ_DEFINITION = {
+  name: ZOMA_REPORT_SCHEDULE_READ_TOOL,
+  description:
+    'Shows the proactive measurement-report email Zoma sets up when a campaign goes live: each ad account\'s schedule (cadence, next report, status, industry). Read-only. ' +
+    `To change cadence, pause, resume, stop or set the industry use ${ZOMA_REPORT_SCHEDULE_WRITE_TOOL}.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['GET'], description: 'Default GET.' },
+      account_id: { type: 'string', description: 'Meta ad account id; omit to show all of the user\'s schedules.' },
+    },
+    additionalProperties: false,
+  },
+};
+
+/** ENG-3219: write half (UPDATE / PAUSE / RESUME / STOP / SET_INDUSTRY). */
+export const ZOMA_REPORT_SCHEDULE_WRITE_DEFINITION = {
+  name: ZOMA_REPORT_SCHEDULE_WRITE_TOOL,
+  description:
+    'Changes the proactive measurement-report email Zoma sets up when a campaign goes live. ' +
+    'UPDATE sets cadence (weekly, biweekly, monthly). PAUSE and STOP turn it off (STOP also covers future launches until RESUME); RESUME turns it back on. ' +
+    'SET_INDUSTRY sets the user\'s industry, which the report compares CPA against. ' +
+    `Without account_id, a change applies to every schedule the user has. Changes only Zoma's own email, never the ads. To read the schedule use ${ZOMA_REPORT_SCHEDULE_READ_TOOL}.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: [...SCHEDULE_WRITE_ACTIONS], description: 'What to change. The tool description says what each action does.' },
+      cadence: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.cadence,
+      industry: ZOMA_REPORT_SCHEDULE_DEFINITION.inputSchema.properties.industry,
+      account_id: { type: 'string', description: 'Meta ad account id; omit to act on all of the user\'s schedules.' },
+    },
+    required: ['action'],
     additionalProperties: false,
   },
 };
@@ -496,23 +554,24 @@ const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 export function measurementReportEmail(report: MeasurementReport, unsubscribeUrl: string): { subject: string; text: string; html: string } {
   const subject = `Your Zoma measurement report (${report.date_range.since} to ${report.date_range.until})`;
   const link = report.report_url ?? '';
+  const howOften = 'To change how often this report comes, or to stop it, just ask your agent.';
   const lines = [
-    report.summary,
+    measurementTextForPeople(report),
     '',
     `Full report: ${link}`,
     '',
-    'Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.',
+    howOften,
     `Stop these measurement report emails: ${unsubscribeUrl}`,
   ];
-  const html = [
-    `<div style="max-width:600px;margin:0 auto;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#202124">`,
-    `<h2 style="margin:0 0 6px">Your Zoma measurement report</h2>`,
-    ...report.summary.split('\n').map((l) => `<p style="margin:6px 0">${escapeHtml(l)}</p>`),
-    `<p style="margin:16px 0"><a href="${escapeHtml(link)}" style="background:#2563eb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open the full report</a></p>`,
-    `<p style="color:#5f6368;font-size:13px">Change how often this comes, or stop it, by asking your agent to use zoma_report_schedule.</p>`,
-    `<p style="color:#80868b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#80868b">Stop these measurement report emails</a></p>`,
-    `</div>`,
-  ].join('');
+  const html = zomaEmail(
+    [
+      `<h2 style="${Z.heading};margin-bottom:4px">Your Zoma measurement report</h2>`,
+      measurementEmailBody(report),
+      zomaEmailButton(escapeHtml(link), 'Open the full report'),
+      `<p style="${Z.small}">${howOften}</p>`,
+      `<p style="${Z.small}"><a href="${escapeHtml(unsubscribeUrl)}" style="${Z.link}">Stop these measurement report emails</a></p>`,
+    ].join(''),
+  );
   return { subject, text: lines.join('\n'), html };
 }
 
@@ -628,7 +687,7 @@ export const defaultMeasurementRunnerDeps: MeasurementRunnerDeps = {
   },
   async sendEmail(to, subject, text, html, headers) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html, undefined, headers);
+    return emailService.sendZomaEmail(to, subject, text, html, headers);
   },
   backendUrl: getBackendUrl,
   secret: () => getJwtSecret(),

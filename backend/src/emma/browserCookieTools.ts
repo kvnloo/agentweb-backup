@@ -1,5 +1,6 @@
 import { emmaToolRegistry } from './registry';
 import { browserCookieDb } from '../services/db';
+import { isBrowserAutomationTool } from './browserCookieAutoPersist';
 
 /**
  * Extracts the text content from an MCP tool result.
@@ -127,7 +128,37 @@ emmaToolRegistry.register({
 
     const runCodeTool = findPlaywrightRunCodeTool(context.service);
     if (!runCodeTool) {
-      throw new Error('Playwright browser tools are not available. Make sure a browser session is active.');
+      const allTools: Array<{ name: string }> = context.service?.toolRegistry?.getAllTools?.() || [];
+      // Emma's own internal tools (e.g. mark_browser_session_failed) match the browser_ name
+      // pattern but are not a browser; count only real (MCP) browser tools.
+      const hasBrowserTool = allTools.some(
+        (t) => isBrowserAutomationTool(t?.name) && !emmaToolRegistry.getTool(t.name),
+      );
+      if (!hasBrowserTool) {
+        // ENG-3216 (Opslane P1 on #4285): no browser tool is registered in this session at all, so
+        // nothing will ever auto-load these cookies. Report that honestly (without throwing) so the
+        // model does not tell the user their saved session is active.
+        return {
+          success: false,
+          unavailable: true,
+          cookieCount: cookies.length,
+          message:
+            'Browser tools are not available in this session, so the saved cookies cannot be loaded. ' +
+            'Do not tell the user their saved session is active; explain that browsing is unavailable here.',
+        };
+      }
+      // ENG-3216 (CodeRabbit on #4285): a browser_* tool is registered but no browser_run_code tool,
+      // which is the only way cookies are injected (e.g. a restriction profile hides run_code, or an
+      // external MCP server supplies browser_* tools). The automatic pre-browser load would hit this
+      // same branch, so promising a deferred load would be false. Report it honestly without throwing.
+      return {
+        success: false,
+        unavailable: true,
+        cookieCount: cookies.length,
+        message:
+          `This session's browser cannot receive saved cookies, so the ${cookies.length} saved cookies were not loaded. ` +
+          'Do not tell the user their saved session is active; if a site asks for login, tell the user they need to sign in.',
+      };
     }
 
     // Inject all cookies into browser context

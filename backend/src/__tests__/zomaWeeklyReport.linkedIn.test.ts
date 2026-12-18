@@ -16,12 +16,14 @@ jest.mock('../services/linkedInAdsCredentials', () => ({
   getFreshLinkedInAdsToken: (...a: any[]) => mockGetToken(...a),
 }));
 const mockAnalytics = jest.fn();
+const mockListCampaigns = jest.fn();
 jest.mock('../services/linkedInAdsService', () => ({
   ...jest.requireActual('../services/linkedInAdsService'),
   getAdAnalytics: (...a: any[]) => mockAnalytics(...a),
+  listCampaigns: (...a: any[]) => mockListCampaigns(...a),
 }));
 
-import { adsWindows, defaultZomaWeeklyReportDeps, linkedInDailyRows, weeklyReportEmail } from '../mcp/zomaWeeklyReport';
+import { adsWindows, defaultZomaWeeklyReportDeps, linkedInDailyRows, linkedInTopCampaigns, weeklyReportEmail } from '../mcp/zomaWeeklyReport';
 import type { McpUserUsage } from '../services/mcpUsageEventsService';
 
 const accounts = jest.requireMock('../services/connectedAccountsDb');
@@ -43,6 +45,7 @@ beforeEach(() => {
   accounts.getAccountsByUserIdIncludingOrgShared.mockReset();
   mockGetToken.mockReset().mockResolvedValue({ accessToken: 'fresh', fresh: false });
   mockAnalytics.mockReset();
+  mockListCampaigns.mockReset().mockResolvedValue({ success: true, data: { elements: [] } });
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 
@@ -51,6 +54,26 @@ describe('linkedInDailyRows', () => {
     expect(linkedInDailyRows([liRow('2026-11-22', '6.5', 744, 3, 1, 2), { impressions: 5 }])).toEqual([
       { date: '2026-11-22', spend: 6.5, impressions: 744, clicks: 3, conversions: 3 },
     ]);
+  });
+});
+
+describe('linkedInTopCampaigns', () => {
+  const camp = (id: string, cost: string, conv = 0, leads = 0) => ({ pivotValues: [`urn:li:sponsoredCampaign:${id}`], costInLocalCurrency: cost, externalWebsiteConversions: conv, oneClickLeads: leads });
+
+  it('ranks CAMPAIGN-pivot rows by spend, top three, with resolved names and leads counted as conversions', () => {
+    const top = linkedInTopCampaigns(
+      [camp('1', '5', 1), camp('2', '20', 0, 2), camp('3', '0'), camp('4', '9'), camp('5', '1'), camp('2', '5')],
+      [{ id: 1, name: 'Retarget' }, { id: 'urn:li:sponsoredCampaign:2', name: ' Lead gen ' }, { id: 4, name: 'Brand' }],
+    );
+    expect(top).toEqual([
+      { name: 'Lead gen', spend: 25, conversions: 2 },
+      { name: 'Brand', spend: 9, conversions: 0 },
+      { name: 'Retarget', spend: 5, conversions: 1 },
+    ]);
+  });
+
+  it('an unresolved campaign is shown by id, not dropped; rows without a campaign pivot are ignored', () => {
+    expect(linkedInTopCampaigns([camp('77', '3'), { costInLocalCurrency: '9' }], [])).toEqual([{ name: 'Campaign 77', spend: 3, conversions: 0 }]);
   });
 });
 
@@ -68,6 +91,29 @@ describe('getAdsWeeks: LinkedIn Ads', () => {
     expect(weeks[0]).toMatchObject({ platform: 'linkedin_ads', status: 'delivered', ads: { currency: 'USD', spend: 8, impressions: 835, clicks: 4, previous: { spend: 2 } } });
     expect(mockAnalytics).toHaveBeenCalledWith('fresh', '556450004', 'ACCOUNT', 'DAILY',
       { start: { year: 2026, month: 11, day: 9 }, end: { year: 2026, month: 11, day: 22 } }, expect.arrayContaining(['costInLocalCurrency', 'dateRange']));
+  });
+
+  it('adds the top campaigns from the CAMPAIGN pivot over the report week', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([liAccount('9')]);
+    mockAnalytics.mockImplementation(async (_t: string, _id: string, pivot: string) => ({
+      success: true,
+      data: { elements: pivot === 'CAMPAIGN'
+        ? [{ pivotValues: ['urn:li:sponsoredCampaign:42'], costInLocalCurrency: '8', externalWebsiteConversions: 2 }]
+        : [liRow('2026-11-22', '8', 100, 2, 2)] },
+    }));
+    mockListCampaigns.mockResolvedValue({ success: true, data: { elements: [{ id: 42, name: 'Q4 demand' }] } });
+    const weeks = await read();
+    expect(weeks[0]).toMatchObject({ status: 'delivered', ads: { topCampaigns: [{ name: 'Q4 demand', spend: 8, conversions: 2 }] } });
+    expect(mockAnalytics).toHaveBeenCalledWith('fresh', '9', 'CAMPAIGN', 'ALL',
+      { start: { year: 2026, month: 11, day: 16 }, end: { year: 2026, month: 11, day: 22 } }, expect.arrayContaining(['pivotValues', 'costInLocalCurrency']));
+  });
+
+  it('a failed campaign breakdown still sends the LinkedIn numbers', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([liAccount('9')]);
+    mockAnalytics.mockImplementation(async (_t: string, _id: string, pivot: string) =>
+      pivot === 'CAMPAIGN' ? { success: false, status: 500 } : { success: true, data: { elements: [liRow('2026-11-22', '8', 100, 2)] } });
+    const weeks = await read();
+    expect(weeks[0]).toMatchObject({ status: 'delivered', ads: { spend: 8, topCampaigns: [] } });
   });
 
   it('an org-shared account refreshes its token on the owner', async () => {
@@ -103,10 +149,36 @@ describe('the email', () => {
     expect(e.text).not.toContain(NO_ACCOUNT);
   });
 
-  it('an unreadable LinkedIn account points to AgentWeb, not zoma_status', () => {
-    const e = email([{ platform: 'linkedin_ads', status: 'unreadable' }]);
-    expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected in AgentWeb.');
-    expect(e.text).not.toContain('zoma_status');
+  // ENG-3234: a Zoma email never sends the user to AgentWeb, and only names zoma_status when zoma_status
+  // actually offers LinkedIn (the Zoma LinkedIn flag is on).
+  describe('an unreadable LinkedIn account', () => {
+    const FLAG = 'ZOMA_LINKEDIN_ADS_ENABLED';
+    const saved = process.env[FLAG];
+    afterEach(() => { if (saved === undefined) delete process.env[FLAG]; else process.env[FLAG] = saved; });
+    const unreadable = () => email([{ platform: 'linkedin_ads', status: 'unreadable' }]);
+    const noBrand = (e: { text: string; html: string }) =>
+      // Addresses (support@agentweb.pro, docs.agentweb.pro) are not brand copy.
+      expect(`${e.text}${e.html}`.replace(/[\w.@/:-]*agentweb\.pro[\w./?=&#-]*/gi, '')).not.toMatch(/agentweb|emma/i);
+
+    it.each(['true', 'read'])('flag %s: points to zoma_status, which offers LinkedIn', (value) => {
+      process.env[FLAG] = value;
+      const e = unreadable();
+      expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected: ask your agent to run zoma_status.');
+      noBrand(e);
+    });
+
+    it.each([undefined, 'false'])('flag %s: does NOT point to zoma_status (it skips LinkedIn), and still never says AgentWeb', (value) => {
+      if (value === undefined) delete process.env[FLAG]; else process.env[FLAG] = value;
+      const e = unreadable();
+      expect(e.text).toContain('We could not read your LinkedIn Ads account this week. It may need to be reconnected where you first connected LinkedIn Ads.');
+      expect(`${e.text}${e.html}`).not.toContain('zoma_status');
+      noBrand(e);
+    });
+
+    it('flag off: other platforms keep the zoma_status advice', () => {
+      delete process.env[FLAG];
+      expect(email([{ platform: 'meta', status: 'unreadable' }]).text).toContain('ask your agent to run zoma_status.');
+    });
   });
 
   it('only X Ads connected: says it is connected but not reported, never "no ad account is connected"', () => {

@@ -139,7 +139,8 @@ import {
   getWorkspaces as getClickUpWorkspaces,
   listDocs as listClickUpDocs,
   readDocContent as readClickUpDocContent,
-  listTasks as listClickUpTasks,
+  listTaskSummaries as listClickUpTaskSummaries,
+  type ClickUpTask,
   readTaskContent as readClickUpTaskContent,
   createDoc as createClickUpDoc,
   createPageInDoc as createClickUpPageInDoc,
@@ -1185,7 +1186,24 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
     // and has a circular import back to agentModeService.ts — lazy `await
     // import()`'d here rather than a static top-level import.
     const { searchPlatformKnowledgeBase } = await import('../../services/chatbotService');
-    const searchResults = await searchPlatformKnowledgeBase(query, limitedMaxResults, userId);
+    // ENG-3258: searchPlatformKnowledgeBase rejects with KNOWLEDGE_BASE_SEARCH_TIMEOUT after
+    // 10s. Awaiting it bare failed the whole tool (21% of calls) even when Drive/ClickUp
+    // would still answer. Retry a timeout once (Vertex slowness is usually transient), then
+    // degrade: keep searching the other sources and say the platform KB was not searched.
+    // Any other platform error still fails the search as before.
+    let platformSearchTimedOut = false;
+    let searchResults: Awaited<ReturnType<typeof searchPlatformKnowledgeBase>> | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        searchResults = await searchPlatformKnowledgeBase(query, limitedMaxResults, userId);
+        platformSearchTimedOut = false;
+        break;
+      } catch (err: any) {
+        if (err?.code !== 'KNOWLEDGE_BASE_SEARCH_TIMEOUT') throw err;
+        platformSearchTimedOut = true;
+        console.log(`AgentMode: platform knowledge base search timed out (attempt ${attempt + 1}/2)`);
+      }
+    }
 
     const results: Array<{ content: string; source: string; fileName?: string }> = (searchResults || []).map(result => ({
       // ENG-1057: unlike the Drive/ClickUp sources below, Vertex results were
@@ -1316,14 +1334,14 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
           const queryLower = query.toLowerCase();
           for (const workspace of workspaces) {
             try {
-              const tasks = await listClickUpTasks(clickUpToken, workspace.id);
+              const tasks = await listClickUpTaskSummaries(clickUpToken, workspace.id);
               let clickUpTaskResultCount = 0;
               for (const task of tasks) {
                 if (clickUpTaskResultCount >= limitedMaxResults) break;
                 const nameMatch = task.name.toLowerCase().includes(queryLower);
                 const descMatch = (task.description || '').toLowerCase().includes(queryLower);
                 if (nameMatch || descMatch) {
-                  const summary = `# ${task.name}\n\n**Status:** ${task.status}${task.priority ? `\n**Priority:** ${task.priority}` : ''}${task.assignees.length > 0 ? `\n**Assignees:** ${task.assignees.join(', ')}` : ''}${task.description ? `\n\n${task.description}` : ''}`;
+                  const summary = `# ${task.name}\n\n**Status:** ${task.status}${task.priority ? `\n**Priority:** ${task.priority}` : ''}${task.assignees.length > 0 ? `\n**Assignees:** ${task.assignees.join(', ')}` : ''}\n_Custom fields and attachments are not shown here; read the task to see them._${task.description ? `\n\n${task.description}` : ''}`;
                   results.push({
                     content: truncateToolContent(summary),
                     source: `clickup-tasks/${workspace.name}/${task.name}`
@@ -1340,6 +1358,17 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
         console.log('AgentMode: Error searching ClickUp tasks:', clickUpError);
         // Don't fail the whole search if ClickUp tasks search fails
       }
+    }
+
+    if (results.length === 0 && platformSearchTimedOut) {
+      // Never report a confident "no results" when the main source was never searched.
+      return {
+        success: false,
+        retryable: true,
+        message: `The knowledge base search for "${query}" timed out and returned nothing, so absence is NOT confirmed. Retry once, or use a shorter, more specific query.`,
+        query,
+        error: 'KNOWLEDGE_BASE_SEARCH_TIMEOUT',
+      };
     }
 
     if (results.length === 0) {
@@ -1376,9 +1405,12 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
     // more exists upstream, which is why the message says "raise max_results"
     // rather than promising a specific remainder.
     const hasMore = results.length > boundedResults.length;
-    const scanIncompleteNote = driveScanIncomplete
+    const scanIncompleteNote = (platformSearchTimedOut
+      ? ' The main knowledge base search timed out, so these come from connected sources only (Drive/ClickUp) and are not exhaustive.'
+      : '') + (driveScanIncomplete
       ? ' Some Google Drive folders could not be fully scanned, so this is not confirmed exhaustive.'
-      : '';
+      : '');
+    const scanIncomplete = driveScanIncomplete || platformSearchTimedOut;
     return {
       success: true,
       message: (hasMore
@@ -1393,7 +1425,8 @@ export async function searchKnowledgeBase(query: string, maxResults: number = 5,
       // structured flags are what a future consumer will key on.
       returnedResults: boundedResults.length,
       hasMore,
-      ...(driveScanIncomplete && { scanIncomplete: true }),
+      ...(scanIncomplete && { scanIncomplete: true }),
+      ...(platformSearchTimedOut && { platformSearchTimedOut: true }),
       results: boundedResults,
     };
   } catch (error) {
@@ -2005,7 +2038,7 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
         const workspaces = await getClickUpWorkspaces(clickUpToken);
         for (const workspace of workspaces) {
           try {
-            const tasks = await listClickUpTasks(clickUpToken, workspace.id);
+            const tasks = await listClickUpTaskSummaries(clickUpToken, workspace.id);
             const clickUpTaskFiles = tasks.map(task => ({
               fileName: task.name,
               fileSize: 0,
@@ -2014,7 +2047,6 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
               priority: task.priority,
               dueDate: task.dueDate,
               assignees: task.assignees,
-              attachmentCount: task.attachments.length,
               dateCreated: task.dateCreated,
               dateUpdated: task.dateUpdated,
             }));
@@ -2215,7 +2247,7 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
 
     return {
       success: true,
-      message: `Found ${knowledgeBases.length} knowledge base(s) with ${totalFiles} file(s)${appliedFilters.length ? ` (filters: ${appliedFilters.join(', ')})` : ''}${hasMorePages ? '. Some sources have more files — use limit/offset to paginate.' : ''}${hasThrottledFolderScan ? ' Google Drive rate-limited the scan of some folders — a temporary quota answer, not a size or permissions problem; wait a minute and retry rather than narrowing.' : ''}${hasIncompleteFolderScanBeyondThrottle ? ' Some Google Drive folders were too large to fully scan or could not be accessed — their file listings may be incomplete.' : ''}${hasLowerBoundTotals ? ' Some Google Drive totalFiles counts are a lower bound, not exact — the query hit its per-page cap before counting everything.' : ''}${failedDriveCount > 0 ? ` ${failedDriveCount} Google Drive source(s) could not be fully listed (see listingFailed) — their file lists may be empty OR partial, so treat any file missing from them as unknown, not absent.` : ''}${driveEnumerationFailed ? ' Google Drive sources could not be fully enumerated — some may be missing from this listing entirely.' : ''}${hasNestedRoots ? ' Some Google Drive sources are nested inside another registered source (see nestedUnder) — their files are the same files already counted under the parent, not additional ones.' : ''}. For Google Drive files, use kb_identifier starting with "gdrive:" and the file name to read them. For ClickUp docs, use kb_identifier starting with "clickup:" and the doc name to read them — each doc file entry has a docId you can pass as parent_doc_id to write_clickup_doc to create content inside that doc. For ClickUp tasks, use kb_identifier starting with "clickup-tasks:" and the task name to read them. For ClickUp task-hierarchy folders (clickup-folder:), these are for reference only and cannot be used as doc write targets. For Foreplay ads, use kb_identifier "foreplay-swipefile" or "foreplay-board:BOARD_ID" and the ad name to read them.`,
+      message: `Found ${knowledgeBases.length} knowledge base(s) with ${totalFiles} file(s)${appliedFilters.length ? ` (filters: ${appliedFilters.join(', ')})` : ''}${hasMorePages ? '. Some sources have more files — use limit/offset to paginate.' : ''}${hasThrottledFolderScan ? ' Google Drive rate-limited the scan of some folders — a temporary quota answer, not a size or permissions problem; wait a minute and retry rather than narrowing.' : ''}${hasIncompleteFolderScanBeyondThrottle ? ' Some Google Drive folders were too large to fully scan or could not be accessed — their file listings may be incomplete.' : ''}${hasLowerBoundTotals ? ' Some Google Drive totalFiles counts are a lower bound, not exact — the query hit its per-page cap before counting everything.' : ''}${failedDriveCount > 0 ? ` ${failedDriveCount} Google Drive source(s) could not be fully listed (see listingFailed) — their file lists may be empty OR partial, so treat any file missing from them as unknown, not absent.` : ''}${driveEnumerationFailed ? ' Google Drive sources could not be fully enumerated — some may be missing from this listing entirely.' : ''}${hasNestedRoots ? ' Some Google Drive sources are nested inside another registered source (see nestedUnder) — their files are the same files already counted under the parent, not additional ones.' : ''}. For Google Drive files, use kb_identifier starting with "gdrive:" and the file name to read them. For ClickUp docs, use kb_identifier starting with "clickup:" and the doc name to read them — each doc file entry has a docId you can pass as parent_doc_id to write_clickup_doc to create content inside that doc. For ClickUp tasks, use kb_identifier starting with "clickup-tasks:" and the task name to read them; task entries here do not include custom field values or attachments, so read a task before saying it lacks either. For ClickUp task-hierarchy folders (clickup-folder:), these are for reference only and cannot be used as doc write targets. For Foreplay ads, use kb_identifier "foreplay-swipefile" or "foreplay-board:BOARD_ID" and the ad name to read them.`,
       // Same rule as the per-source objects: every completeness flag ahead of the payload,
       // because `knowledge_bases` is what pushes this result past the offload threshold and
       // anything after it falls outside the sealed prefix the model actually reads.
@@ -2240,6 +2272,15 @@ export async function listKnowledgeBaseFiles(userId: string, options?: {
   }
 }
 
+/**
+ * What the files of ONE read call share. A ClickUp task is found by name in its workspace's
+ * task list, which is fetched once per call and not once per file (ENG-3229). Never keep it
+ * beyond the call: it holds one caller's view of their workspace.
+ */
+export interface KnowledgeBaseReadContext {
+  clickUpTaskLists: Map<string, ClickUpTask[]>;
+}
+
 // Read multiple knowledge base files; each entry must include kb_identifier (taskId) and file_name
 export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: string; file_name: string }>, userId: string): Promise<any> {
   try {
@@ -2251,6 +2292,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
     }
 
     const results: any[] = [];
+    const context: KnowledgeBaseReadContext = { clickUpTaskLists: new Map() };
 
     for (const entry of files) {
       const kbIdentifier = entry?.kb_identifier;
@@ -2265,7 +2307,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
       }
 
       try {
-        const result = await readSingleKnowledgeBaseFile(kbIdentifier, fileName, userId);
+        const result = await readSingleKnowledgeBaseFile(kbIdentifier, fileName, userId, context);
         results.push(result);
       } catch (err: any) {
         results.push({
@@ -2291,7 +2333,7 @@ export async function readKnowledgeBaseFiles(files: Array<{ kb_identifier: strin
 }
 
 // Helper: read a single knowledge base file
-export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName: string, userId: string): Promise<any> {
+export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName: string, userId: string, context?: KnowledgeBaseReadContext): Promise<any> {
   // Handle Google Drive shared folder files (identifier starts with "gdrive:")
   if (kbIdentifier.startsWith('gdrive:')) {
     return await readGoogleDriveSharedFile(kbIdentifier, fileName, userId);
@@ -2305,7 +2347,7 @@ export async function readSingleKnowledgeBaseFile(kbIdentifier: string, fileName
 
   // Handle ClickUp tasks (identifier starts with "clickup-tasks:")
   if (kbIdentifier.startsWith('clickup-tasks:')) {
-    return await readClickUpTask(kbIdentifier, fileName, userId);
+    return await readClickUpTask(kbIdentifier, fileName, userId, context);
   }
 
   // Handle ClickUp docs (identifier starts with "clickup:")
@@ -2968,7 +3010,7 @@ export async function readClickUpSharedDoc(kbIdentifier: string, fileName: strin
 }
 
 // Helper: read a task from a ClickUp workspace
-export async function readClickUpTask(kbIdentifier: string, fileName: string, userId: string): Promise<any> {
+export async function readClickUpTask(kbIdentifier: string, fileName: string, userId: string, context?: KnowledgeBaseReadContext): Promise<any> {
   const workspaceId = kbIdentifier.replace('clickup-tasks:', '');
 
   try {
@@ -2985,7 +3027,11 @@ export async function readClickUpTask(kbIdentifier: string, fileName: string, us
     }
 
     // Find the task by name in the workspace
-    const tasks = await listClickUpTasks(clickUpToken, workspaceId);
+    let tasks = context?.clickUpTaskLists.get(workspaceId);
+    if (!tasks) {
+      tasks = await listClickUpTaskSummaries(clickUpToken, workspaceId);
+      context?.clickUpTaskLists.set(workspaceId, tasks);
+    }
     const task = tasks.find(t => t.name === fileName);
     if (!task) {
       return { success: false, message: `Task "${fileName}" not found in ClickUp workspace "${workspace.name}"` };

@@ -30,7 +30,8 @@ describe('ENG-2937 getLeadsNeedingFollowup account resolution', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     canOrgMemberAccessList.mockResolvedValue(true);
-    getUserById.mockResolvedValue({ emailDomain: 'acme.com' });
+    // ENG-2840: the list owner holds the account assigned to the list.
+    getUserById.mockResolvedValue({ emailDomain: 'acme.com', connected_accounts: [{ platform: 'unipile', account_id: 'acct-list', config: {} }] });
     getAllConnectionsByAccount.mockResolvedValue([]);
     getLeadsByListId.mockResolvedValue({ leads: [], lastEvaluatedKey: undefined });
   });

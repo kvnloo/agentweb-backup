@@ -309,7 +309,7 @@ describe('gateway: surface, scopes, metering', () => {
     const manifest = getMetaToolkitManifest({
       getTool: (name: string) => ({ definition: { name, description: 'x', inputSchema: { type: 'object', properties: { action: { enum: ['LIST'] } } } } }),
     } as any);
-    const tool = manifest.find((t: any) => t.name === 'call_meta_marketing_api');
+    const tool = manifest.find((t: any) => t.name === 'meta_ads_write'); // ENG-3193: Meta changes are advertised on meta_ads_write
     expect(tool.inputSchema.properties.action.enum).toContain('BULK_CREATE');
     expect(tool.description).toMatch(/headlines\[\]/);
     expect(tool.description).toMatch(/BULK_CREATE/);

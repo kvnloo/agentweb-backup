@@ -125,10 +125,11 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function buildTimeBudgetNudgePattern(kind: 'wrap_up' | 'final_synthesis'): RegExp {
+function buildTimeBudgetNudgePattern(kind: 'wrap_up' | 'final_synthesis', autoContinue = false): RegExp {
   const sample = buildTurnTimeBudgetNudge(
     { phase: kind, elapsedMs: 0, remainingMs: TIME_BUDGET_SENTINEL_SECONDS * 1000, reserveMs: 0 },
     kind,
+    { autoContinue },
   );
   const source = escapeRegExp(sample).replace(String(TIME_BUDGET_SENTINEL_SECONDS), '\\d+');
   return new RegExp(source);
@@ -137,6 +138,8 @@ function buildTimeBudgetNudgePattern(kind: 'wrap_up' | 'final_synthesis'): RegEx
 const TIME_BUDGET_NUDGE_PATTERNS = [
   buildTimeBudgetNudgePattern('wrap_up'),
   buildTimeBudgetNudgePattern('final_synthesis'),
+  // the timeout-resume chain's wording (ENG-3394)
+  buildTimeBudgetNudgePattern('final_synthesis', true),
 ];
 
 /** Count non-overlapping matches of an anchorless pattern within `haystack`. */

@@ -1846,8 +1846,51 @@ describe('AgentModeController - Scheduled Chat with 6 Iterations', () => {
         expect(mockFileAutoIssue).not.toHaveBeenCalled();
       });
 
-      it('files exactly one auto-issue when the retried run also fails', async () => {
+      // ENG-3221: a run longer than the drain ceiling can be killed by two
+      // back-to-back deploys; the second consecutive drain is still silent.
+      it('stays silent on the second consecutive drain (ENG-3221)', async () => {
         mockGenerateMarketingResponseWorkerService.runInWorker.mockRejectedValue(drainCeiling());
+        (mockChatbotDb as any).getMessagesFromMessagesTable.mockResolvedValue([
+          { role: 'user', content: 'Distribute the issue.' },
+        ]);
+
+        await runScheduledChat(
+          { ...baseSchedule, keywords: [], requiredFunctionCalls: [], zeroAssistantRetryCount: 1 } as any,
+          mockUserId,
+          false
+        );
+
+        expect(mockScheduleDb.updateSchedule).toHaveBeenCalledWith(
+          baseSchedule.scheduleId,
+          expect.objectContaining({ status: 'active', zeroAssistantRetryCount: 2 })
+        );
+        await new Promise((r) => setImmediate(r));
+        expect(mockFileAutoIssue).not.toHaveBeenCalled();
+      });
+
+      it('files exactly one auto-issue naming the drain cause on the third consecutive drain (ENG-3221)', async () => {
+        mockGenerateMarketingResponseWorkerService.runInWorker.mockRejectedValue(drainCeiling());
+        (mockChatbotDb as any).getMessagesFromMessagesTable.mockResolvedValue([
+          { role: 'user', content: 'Distribute the issue.' },
+        ]);
+
+        await runScheduledChat(
+          { ...baseSchedule, keywords: [], requiredFunctionCalls: [], zeroAssistantRetryCount: 2 } as any,
+          mockUserId,
+          false
+        );
+
+        await new Promise((r) => setImmediate(r));
+        expect(mockFileAutoIssue).toHaveBeenCalledTimes(1);
+        expect(mockFileAutoIssue.mock.calls[0][0].notionContext).toEqual(
+          expect.objectContaining({ 'Failure Cause': 'drain-ceiling shutdown, 3 consecutive' })
+        );
+      });
+
+      it('files exactly one auto-issue when the retried run fails for a non-drain reason', async () => {
+        mockGenerateMarketingResponseWorkerService.runInWorker.mockRejectedValue(
+          new Error('Worker process exited with code 137')
+        );
         (mockChatbotDb as any).getMessagesFromMessagesTable.mockResolvedValue([
           { role: 'user', content: 'Distribute the issue.' },
         ]);

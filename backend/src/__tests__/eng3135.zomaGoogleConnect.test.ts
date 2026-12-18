@@ -50,7 +50,7 @@ import { createAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
 import { completeGoogleConnect, defaultZomaGoogleDeps, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import { ZOMA_MCP_SETUP } from '../mcp/zomaSetupLinks';
-import { ZOMA_BACK_TO_AGENT } from '../mcp/zomaDeviceFlow';
+import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT } from '../mcp/zomaDeviceFlow';
 import { getZomaReadiness, type ZomaOnboardingDeps } from '../mcp/zomaOnboarding';
 
 const GRANTED = 'https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/userinfo.email';
@@ -124,7 +124,7 @@ describe('completeGoogleConnect', () => {
   it('one existing account: connected for the state user, back to the agent, nothing created', async () => {
     const step: any = await completeGoogleConnect({ code: 'c', state: zomaState('u7') }, deps());
     expect(step).toMatchObject({ kind: 'page', status: 200, title: 'Google Ads connected', done: true });
-    expect(step.message).toContain(ZOMA_BACK_TO_AGENT);
+    expect(step.message).toContain(ZOMA_AGENT_CONTINUES); // a finished connect: the waiting agent carries on
     expect(step.message).toContain('no campaign was created');
     expect(step.message).not.toMatch(/emma|app\.agentweb/i);
     expect(createAccount).toHaveBeenCalledTimes(1);

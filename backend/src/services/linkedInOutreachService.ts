@@ -2,6 +2,8 @@ import { UnipileClient } from 'unipile-node-sdk';
 import { getUnipileCredentials } from '../utils/secretsManager';
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { userDb } from './db';
+import { guardUnipileRequestPaths } from '../utils/unipileIds';
+import { probeIdForAccount, unipileIdsForAccount } from '../utils/scheduledRunAccountGate';
 
 // NOTE: Unipile actively maintains: Emails, WhatsApp, LinkedIn, Telegram, Instagram (as of March 2026).
 // Twitter/X support is suspended — see dev.md for details.
@@ -320,12 +322,13 @@ export class LinkedInOutreachService {
 
   /**
    * Get an initialized UnipileClient instance, reusing the cached client
-   * to avoid repeated Secrets Manager calls.
+   * to avoid repeated Secrets Manager calls. This is the only place the client is
+   * built: every request it sends has its path checked (ENG-2840).
    */
   async getClient(): Promise<UnipileClient> {
     if (this.client) return this.client;
     const { dsn, apiKey } = await this.getCredentials();
-    this.client = new UnipileClient(dsn, apiKey);
+    this.client = guardUnipileRequestPaths(new UnipileClient(dsn, apiKey));
     return this.client;
   }
 
@@ -659,16 +662,15 @@ export class LinkedInOutreachService {
    * Get LinkedIn profile by URL/identifier.
    */
   async getLinkedInProfile(profileUrl: string, account_id: string): Promise<any> {
-    // Extract identifier from URL (expected format: .../in/identifier/)
-    let identifier = profileUrl.trim();
-    if (identifier.endsWith('/')) {
-      identifier = identifier.substring(0, identifier.length - 1);
-    }
-    const parts = identifier.split('/in/');
-    if (parts.length < 2) {
+    // Extract identifier from URL (expected format: .../in/identifier/). It is the segment
+    // after the first /in/, which is what the profile cache keys on; a sub-path, query or
+    // fragment after it is not part of the id.
+    const url = profileUrl.trim();
+    const marker = url.indexOf('/in/');
+    const identifier = marker < 0 ? '' : url.slice(marker + '/in/'.length).split(/[/?#]/)[0];
+    if (!identifier) {
       throw new Error('Invalid LinkedIn profile URL. Must contain /in/{identifier}');
     }
-    identifier = parts[parts.length - 1];
 
     try {
       this.log(`Fetching LinkedIn profile: ${identifier}`, { account_id });
@@ -702,9 +704,9 @@ export class LinkedInOutreachService {
     try {
       const { getAccountsByUserIdIncludingOrgShared } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserIdIncludingOrgShared(userId);
-      const account = (accounts as any[]).find(
-        (a) => a.platform === 'unipile' && a.account_id === accountId
-      );
+      const rows = (accounts as any[]).filter((a) => a.platform === 'unipile');
+      const account = rows.find((a) => a.account_id === accountId)
+        ?? rows.find((a) => unipileIdsForAccount(a).includes(accountId));
       if (account?.config?.is_premium === true) {
         return LinkedInOutreachService.INVITE_MESSAGE_MAX_CHARS;
       }
@@ -1897,18 +1899,20 @@ export class LinkedInOutreachService {
   }
 
   /**
-   * List ALL of the user's own connected Unipile account_ids (no site-wide
-   * shared pool). Where `resolveUserOwnedAccountId` returns just the first,
-   * callers that must reason about ambiguity — e.g. "which account will
-   * actually send?" — need the full set. Returns [] on any failure.
+   * Every id the user's own connected Unipile accounts go by (no site-wide
+   * shared pool). A legacy row goes by two, and the one Unipile knows comes
+   * first. Callers that count accounts — e.g. "which account will actually
+   * send?" — pass `oneNamePerAccount` to get only that one. Returns [] on any
+   * failure.
    */
-  async listUserOwnedUnipileAccountIds(userId: string): Promise<string[]> {
+  async listUserOwnedUnipileAccountIds(userId: string, opts: { oneNamePerAccount?: boolean } = {}): Promise<string[]> {
     try {
       const { getAccountsByUserId } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserId(userId);
-      return (accounts as any[])
+      const ids = (accounts as any[])
         .filter((a) => a.platform === 'unipile' && a.account_id)
-        .map((a) => a.account_id as string);
+        .flatMap((a) => (opts.oneNamePerAccount ? [probeIdForAccount(a)] : [probeIdForAccount(a), a.account_id as string]));
+      return Array.from(new Set(ids));
     } catch { /* ignore */ }
     return [];
   }

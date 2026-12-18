@@ -25,6 +25,7 @@
  */
 import type { Router, Request, Response } from 'express';
 import type { AuthenticatedRequest } from '../middleware/auth';
+import type { KnowledgeBaseReadContext } from '../emma/impl/knowledgeBase';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────── limits
 
@@ -271,6 +272,7 @@ function userId(req: Request): string {
 /** Reads the entries one after another, as the caller, within the call's character and time limits. */
 export async function readKbFiles(files: KbFileEntry[], caller: string, now: () => number = Date.now): Promise<{ files: KbFileResult[]; read: number; of: number }> {
   const { readSingleKnowledgeBaseFile } = await import('../emma/impl/knowledgeBase');
+  const context: KnowledgeBaseReadContext = { clickUpTaskLists: new Map() };
   const started = now();
   let remaining = KB_FILE_READ_MAX_CALL_CHARS;
   const results: KbFileResult[] = [];
@@ -279,7 +281,7 @@ export async function readKbFiles(files: KbFileEntry[], caller: string, now: () 
     if (now() - started > KB_FILE_READ_START_WINDOW_MS) { results.push(kbFailure(entry, 'out_of_time')); continue; }
     let result: unknown;
     try {
-      result = await readSingleKnowledgeBaseFile(entry.kb_identifier, entry.file_name, caller);
+      result = await readSingleKnowledgeBaseFile(entry.kb_identifier, entry.file_name, caller, context);
     } catch (err: any) {
       console.error('[emma] /kb-file-read: a file read failed:', err?.message);
       results.push(kbFailure(entry, statusOf(err) === 429 ? 'rate_limited' : 'read_failed'));

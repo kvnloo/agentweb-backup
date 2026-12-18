@@ -70,7 +70,7 @@ describe('ENG-3195 zoma_status payment line', () => {
       const r = await status(d);
       expect(r.summary.split('\n').slice(0, 4)).toEqual([
         'Zoma setup:',
-        '  [x] AgentWeb login (new@b.co)',
+        '  [x] Zoma login (new@b.co)',
         '  [x] How familiar you are with ads (runs_ads)',
         '  [x] Meta ad account connected (111, TWD)',
       ]);
@@ -104,6 +104,14 @@ describe('ENG-3195 zoma_status payment line', () => {
     expect(d).not.toMatch(/need both a payment method/);
     expect(d).toContain('a payment method only when one is required at setup');
     expect(d).toContain('never tell the user a payment method is on file unless the checklist says so');
+  });
+
+  it('the zoma_status description matches its annotations (writes the answer, links out)', () => {
+    // Annotated readOnlyHint false (it saves ads_experience) and openWorldHint true (Stripe and
+    // ad-platform connect links); the description must say both, not read like a pure check.
+    const d = zomaToolDefinitions(false).find((t) => t.name === 'zoma_status')!.description;
+    expect(d).toMatch(/saves that answer to the user's Zoma account/);
+    expect(d).toMatch(/Stripe/);
   });
 
   it('the served guide only asks for a payment method when zoma_status lists one', () => {

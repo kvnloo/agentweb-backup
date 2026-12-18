@@ -626,3 +626,21 @@ describe('enableSessionTrackingForPage — trackers elsewhere in the repo (Drama
     expect(tree).toBe('https://api.github.com/repos/AgentWebPro/lp-spring-1234abcd/git/trees/sha0?recursive=1');
   });
 });
+
+describe('enableSessionTrackingForPage — beforeCommit (ENG-2840)', () => {
+  it('runs immediately before the commit to main', async () => {
+    const order: string[] = [];
+    const commit = mockCommit.getMockImplementation()!;
+    mockCommit.mockImplementation(async (...a: any[]) => { order.push('commit'); return commit(...a); });
+    await enableSessionTrackingForPage(page(), { beforeCommit: async () => { order.push('beforeCommit'); } });
+    expect(order).toEqual(['beforeCommit', 'commit']);
+  });
+
+  it('when it throws, nothing is committed', async () => {
+    await expect(enableSessionTrackingForPage(page(), {
+      beforeCommit: async () => { throw new SessionTrackingError('publish_withdrawn', 'withdrawn', 403); },
+    })).rejects.toMatchObject({ code: 'publish_withdrawn', httpStatus: 403 });
+    expect(mockCommit).not.toHaveBeenCalled();
+    expect(files['app/layout.tsx']).toBe(LAYOUT);
+  });
+});

@@ -128,6 +128,8 @@ export async function runWorkPlanLifecycleProbe(callTool: CallTool, opts: ProbeO
   if (typeof answered === 'string' || !answered || typeof answered !== 'object') {
     return fail('answer', `answer returned a non-object response: ${String(answered).slice(0, 200)}`);
   }
+  // The answer is saved before the turn runs, so the read-back below would pass for a turn that never finished.
+  if (answered.waitTimedOut === true) return fail('answer', 'the turn was still running when the wait for it ended');
   if (answered.success === false || answered.error !== undefined || answered.code !== undefined) {
     return fail('answer', `answer refused: ${answered.message ?? answered.error ?? answered.code ?? 'unknown'}`);
   }

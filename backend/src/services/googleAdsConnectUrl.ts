@@ -11,7 +11,7 @@ import { getJwtSecret } from '../config/jwt';
 
 const STATE_EXPIRATION = '15m';
 
-export const generateGoogleAdsOAuthState = (userId: string, extra: Record<string, string> = {}): string =>
+export const generateGoogleAdsOAuthState = (userId: string, extra: Record<string, string | number> = {}): string =>
   jwt.sign({ ...extra, userId, nonce: crypto.randomBytes(16).toString('hex') }, getJwtSecret(), { expiresIn: STATE_EXPIRATION });
 
 /**
@@ -20,7 +20,7 @@ export const generateGoogleAdsOAuthState = (userId: string, extra: Record<string
  * Only `access_type`/`prompt` are sent beyond the standard params — no locale, country or
  * account-creation hint — so nothing here can influence a Google-hosted signup.
  */
-export async function buildGoogleAdsConnectUrl(userId: string, stateExtra: Record<string, string> = {}): Promise<string> {
+export async function buildGoogleAdsConnectUrl(userId: string, stateExtra: Record<string, string | number> = {}): Promise<string> {
   const config = await getGoogleAdsConfig();
   const params = new URLSearchParams({
     response_type: 'code',

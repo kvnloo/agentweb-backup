@@ -28,7 +28,7 @@ const ALL_SET = [
 // for at setup (ZOMA_REQUIRE_PAYMENT_METHOD unset), so ENG-3195 leaves the payment line out.
 const TODAY_SUMMARY = [
   'Zoma setup:',
-  '  [x] AgentWeb login (a@b.co)',
+  '  [x] Zoma login (a@b.co)',
   '  [x] How familiar you are with ads (runs_ads)',
   '  [x] Meta ad account connected (111, TWD)',
   '',
