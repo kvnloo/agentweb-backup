@@ -138,6 +138,9 @@ describe('LinkedInOutreachService', () => {
     send.mockResolvedValueOnce({ provider_id: 'ACoAAlead', network_distance: 'FIRST_DEGREE' });
     await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi');
     expect(send).toHaveBeenCalledTimes(1);
+    // Not connected yet: LinkedIn's own answer to the message is what the sequence waits on.
+    startNewChat.mockRejectedValueOnce(Object.assign(new Error('422'), { body: { type: 'errors/no_connection_with_recipient' } }));
+    await expect(linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true })).rejects.toThrow('not a 1st-degree connection');
   });
 
   it('listRecentChats: stops at the first page that is older, and after five pages (ENG-3261)', async () => {
