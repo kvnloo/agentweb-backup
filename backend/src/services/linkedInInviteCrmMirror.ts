@@ -119,6 +119,11 @@ export interface MirrorInviteParams {
    */
   eventType?: string;
   /**
+   * ENG-3261: false from a sequence's own connection-request step. An email step never changes the contact's status, and a sequence whose condition filters
+   * on it would end right after the request. Absent or true: as before (the CRM button, Emma, the reconciliation).
+   */
+  advanceStatus?: boolean;
+  /**
    * Other lists belonging to the same owner to check before creating in `listId`.
    * One LinkedIn account can drive outreach for several lists, so an invitee may
    * already be a lead somewhere other than the caller's default target; mirroring
@@ -339,7 +344,7 @@ export async function mirrorLinkedInInviteToCrm(
     eventType === INVITE_ACCEPTED_EVENT
       ? { linkedInInviteAcceptedAt: sentAt }
       : { linkedInInviteSentAt: sentAt };
-  if (!created && UNCONTACTED_STATUSES.has(currentStatus)) {
+  if (!created && params.advanceStatus !== false && UNCONTACTED_STATUSES.has(currentStatus)) {
     leadUpdate.status = 'contacted';
   }
   // Keep the post-update item (updateLead returns ALL_NEW): it carries the fresh
