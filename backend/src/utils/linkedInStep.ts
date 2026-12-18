@@ -10,6 +10,14 @@ export const INVITE_NOTE_MAX_CHARS = 300;
 const INVITE_NOTE_ALWAYS_FITS_CHARS = 200;
 /** Longest note template that is even looked at: merge fields make a template longer than what is sent. */
 const INVITE_NOTE_TEMPLATE_MAX_CHARS = 2000;
+/**
+ * The longest LinkedIn message a step may be saved with, in a sequence with a connection request. Not a documented number: Unipile's reference for sending a
+ * message names only an error for it (`errors/too_many_characters`, "The provided content exceeds the character limit"), and LinkedIn's help gives limits
+ * for InMail (1,900 or 2,000) and ads (8,000) but not for a message between members; 8,000 is the figure commonly given for one. A message LinkedIn still
+ * refuses as too long holds the step (see linkedInMessageRefusal).
+ */
+export const LINKEDIN_MESSAGE_MAX_CHARS = 8000;
+const withoutMergeFields = (text: string): number => text.replace(/\{\{[^{}]*\}\}/g, '').trim().length;
 
 type Step = Record<string, any> | null | undefined;
 
@@ -45,9 +53,13 @@ export async function inviteStepProblem(steps: unknown, noteLimit: (step: Record
     if (onNoteRefused !== undefined && !isInviteStep(step)) {
       return `${at}: only a connection request has a choice for a refused note. Make it a connection request again, or set the step up anew.`;
     }
+    // A message in a sequence with a request (ENG-3261; a sequence with messages only is saved as before).
+    if (isLinkedInStep(step) && !isInviteStep(step) && hasInviteStep(steps) && typeof messageText === 'string' && withoutMergeFields(messageText) > LINKEDIN_MESSAGE_MAX_CHARS) {
+      return `${at}: the LinkedIn message is too long. It has ${withoutMergeFields(messageText)} characters, not counting merge fields, and LinkedIn takes at most ${LINKEDIN_MESSAGE_MAX_CHARS}. Please shorten it.`;
+    }
     if (!isInviteStep(step) || messageText === undefined || messageText === null) continue;
     if (typeof messageText !== 'string') return `${at}: the note must be text.`;
-    const length = messageText.length > INVITE_NOTE_TEMPLATE_MAX_CHARS ? messageText.length : messageText.replace(/\{\{[^{}]*\}\}/g, '').trim().length;
+    const length = messageText.length > INVITE_NOTE_TEMPLATE_MAX_CHARS ? messageText.length : withoutMergeFields(messageText);
     if (length <= INVITE_NOTE_ALWAYS_FITS_CHARS) continue;
     const limit = await noteLimit(step);
     if (length > limit) {

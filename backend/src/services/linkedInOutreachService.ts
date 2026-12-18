@@ -1839,7 +1839,10 @@ export class LinkedInOutreachService {
     profileUrlOrId: string,
     isUrl: boolean,
     messageText: string,
-    /** ENG-3261: the caller checked on its own records that this LinkedIn id is a connection: no profile read. Ignored for an address. */
+    /**
+     * ENG-3261: skip the profile read that checks the person is a connection (a profile view LinkedIn counts). For a LinkedIn id only (ignored for an
+     * address): the caller has decided to send without it, and LinkedIn's own answer (`no_connection_with_recipient`) says when they are not connected.
+     */
     opts?: { targetChecked?: boolean },
   ): Promise<any> {
     try {
