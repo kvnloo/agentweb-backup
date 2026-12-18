@@ -213,6 +213,7 @@ export async function paceLinkedInWrite(
   // CAS retry, so concurrent writers cannot lose a reservation. Failing closed
   // here matters: the actual Unipile call happens only after this returns.
   let durableRefusalReason: string | undefined;
+  let durableRetryAfterMs: number | undefined;
   let reservedWindowStartedAt: number | undefined;
   const reservedClass = dailyVolumeClassFor(action);
   try {
@@ -231,6 +232,7 @@ export async function paceLinkedInWrite(
       );
       if (!freshDailySlot.allowed) {
         durableRefusalReason = freshDailySlot.reason;
+        durableRetryAfterMs = freshDailySlot.retryAfterMs;
         return { updates: {}, skip: true };
       }
       reservedWindowStartedAt = reservedClass ? freshDailySlot.nextState[reservedClass]?.windowStartedAt : undefined;
@@ -254,6 +256,7 @@ export async function paceLinkedInWrite(
         success: false,
         message: 'LinkedIn daily volume limit reached',
         gate: 'daily_volume',
+        retryAfterMs: durableRetryAfterMs,
         error: [
           durableRefusalReason,
           '',
