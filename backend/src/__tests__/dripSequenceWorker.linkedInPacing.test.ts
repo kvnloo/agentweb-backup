@@ -173,6 +173,10 @@ describe('ENG-2529 AC2: a refusal defers the enrollment, never sends/fails/advan
     const daily = Date.parse(linkedInDeferRetryAt('daily_volume', now)) - Date.parse('2026-10-18T00:00:00.000Z');
     expect(daily).toBeGreaterThanOrEqual(0);
     expect(daily).toBeLessThan(30 * 60 * 1000);
+    // ENG-3261: the daily window is a rolling 24 hours; when the gate says when it renews, that time is used, with the same spread.
+    const renews = Date.parse(linkedInDeferRetryAt('daily_volume', now, 5 * 3600 * 1000)) - (now.getTime() + 5 * 3600 * 1000);
+    expect(renews).toBeGreaterThanOrEqual(0);
+    expect(renews).toBeLessThan(30 * 60 * 1000);
     expect(linkedInDeferRetryAt('write_pacer', now)).toBe(new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString());
   });
 });
