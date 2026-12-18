@@ -603,7 +603,7 @@ describe('never two requests to one person, whatever fails', () => {
     seq.steps = [invite()];
     lead.linkedin = undefined;
     await tick();
-    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0, claimedAt: expect.any(String) }); // passed over: under this pass's claim (ENG-3261 review)
+    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false, undefined, { step: 0, claimedAt: expect.any(String) }); // passed over: under this pass's claim (ENG-3261 review)
   });
 
   it('a step put in before the request after it went out: the request is not sent again from its new place', async () => {
@@ -1473,6 +1473,31 @@ describe('final review', () => {
       li.sendMessage.mockResolvedValue(undefined);
       await halfHourly(() => second() === 3);
       expect(li.getMessagesWithContact).toHaveBeenCalled();
+    });
+
+    it('ENG-3401: a message held on this pass is not checked for a reply stop (a failed check would pull the hold back to 30 minutes and count toward the 72-hour stop); the pass that may send checks it first', async () => {
+      const outreachStop = require('../services/outreachStop');
+      const notCheckable = Object.assign(new Error('too many rows share this profile'), { name: 'ProfileNotCheckable' });
+      const stop = jest.spyOn(outreachStop, 'isEnrollmentStopped').mockRejectedValue(notCheckable);
+      try {
+        waitingLeads(1);
+        onList(new Set([idOf(0)]));
+        g.peekLinkedInWriteRoom.mockReturnValue({ gate: 'write_pacer', reason: 'paced' });
+        for (let i = 0; i < 4; i++) await passAll();
+        expect(stop).not.toHaveBeenCalled();
+        expect(db.snoozeEnrollment.mock.calls.filter((c: any[]) => c[4] === 'profile' || c[2] === 'keep')).toEqual([]); // no profile streak, no 'keep'
+        expect(db.exitEnrollment).not.toHaveBeenCalled();
+        // The room is back: this pass may send, so the stop is read first, and a person who replied gets nothing.
+        g.peekLinkedInWriteRoom.mockReturnValue(null);
+        li.sendMessage.mockResolvedValue(undefined);
+        stop.mockResolvedValue(true);
+        await passAll();
+        expect(stop).toHaveBeenCalled();
+        expect(db.exitEnrollment).toHaveBeenCalledWith(expect.any(String), 'replied');
+        expect(li.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        stop.mockRestore();
+      }
     });
 
     it('waiting on the daily limit, with the window\'s real renewal known: due then, spread over the half hour after it', async () => {

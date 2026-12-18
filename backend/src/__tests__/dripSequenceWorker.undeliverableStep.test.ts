@@ -179,6 +179,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     await processDueEnrollments();
     expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
     expect(mockDb.snoozeEnrollment.mock.calls[0][4]).toBe('profile'); // a streak of its own (profileCheckDeferredSince), not the mailbox's
+    expect(mockDb.snoozeEnrollment.mock.calls[0][5]).toEqual({ step: 1, claimedAt: expect.any(String) }); // ENG-3261: only while this pass holds the enrollment
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     // The mailbox's streak, however old, does not count for it.
     mockDb.snoozeEnrollment.mockClear();
@@ -195,7 +196,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     mockDb.snoozeEnrollment.mockClear();
     mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     const stats = await processDueEnrollments();
-    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
     expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
     expect(stats.exited).toBe(1);
@@ -227,7 +228,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
       mockDb.getSequence.mockResolvedValue(sequence as any);
       mockDb.getAllDueEnrollments.mockResolvedValue([enrollment]);
       await processDueEnrollments();
-      expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+      expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
     }
     // Every case gets this one sentence, so it has to be true in each: it says what was not sent after the stop, never that nothing was sent at all.
@@ -435,7 +436,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
+      'e1', 'completed_no_sends', 'completed', 'linkedin', false, undefined, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
     );
   });
 
@@ -450,7 +451,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed', 'completed', 'linkedin', false, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
+      'e1', 'completed', 'completed', 'linkedin', false, undefined, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
     );
   });
 });

@@ -166,10 +166,10 @@ describe('the other writes of a LinkedIn step under a pass guard', () => {
   it('completing: not over an enrollment that already ended or moved on', async () => {
     row({ status: 'exited', exitReason: 'replied' });
     const before = { ...rows.e1 };
-    await dripSequenceDb.completeEnrollment('e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0 });
+    await dripSequenceDb.completeEnrollment('e1', 'completed_no_sends', 'completed', 'linkedin', false, undefined, { step: 0 });
     expect(rows.e1).toEqual(before);
     row({ currentStep: 0 });
-    await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, { step: 0 });
+    await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, undefined, { step: 0 });
     expect(rows.e1.status).toBe('completed');
   });
 });
@@ -217,10 +217,10 @@ describe('the review of the guard (ENG-3261): every write of a pass that outlive
 
   it('m3: the give-up exit never ends an enrollment A cleared and moved on, and says it was not written', async () => {
     const before = { ...advancedByA() };
-    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', B)).toBe(false);
+    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', undefined, B)).toBe(false);
     expect(rows.e1).toEqual(before);
     row({ claimedAt: T0 });
-    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', B)).toBe(true);
+    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', undefined, B)).toBe(true);
     expect(rows.e1).toMatchObject({ status: 'exited', exitReason: 'manual' });
     expect(rows.e1).not.toHaveProperty('claimedAt');
   });
@@ -228,10 +228,10 @@ describe('the review of the guard (ENG-3261): every write of a pass that outlive
   it('m4: a move on or completion that was refused says so; one that landed says so', async () => {
     advancedByA();
     expect(await dripSequenceDb.advanceEnrollment('e1', 1, DAY_LATER, 'linkedin', false, undefined, B)).toBe(false);
-    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, { step: 0 })).toBe(false);
+    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, undefined, { step: 0 })).toBe(false);
     row({ claimedAt: T0 });
     expect(await dripSequenceDb.advanceEnrollment('e1', 1, DAY_LATER, 'linkedin', false, undefined, B)).toBe(true);
-    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, { step: 1 })).toBe(true);
+    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, undefined, { step: 1 })).toBe(true);
   });
 
   it('m2: a note is never written over a note another server added since the pass read the list', async () => {
