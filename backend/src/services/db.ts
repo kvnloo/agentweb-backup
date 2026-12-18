@@ -8037,7 +8037,7 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any) => boolean | Promise<boolean>) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
@@ -8054,7 +8054,7 @@ export const crmDb = {
           ScanIndexForward: false,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        if (keep) { for (const item of result.Items || []) if (await keep(item)) items.push(item); }
+        if (keep) { const page = result.Items || []; for (const item of page) if (await keep(item, page)) items.push(item); }
         else items.push(...(result.Items || []));
         startKey = result.LastEvaluatedKey;
         if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
