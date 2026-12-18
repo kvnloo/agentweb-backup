@@ -86,6 +86,15 @@ describe('completeEnrollment — same contract on the terminal write', () => {
   });
 });
 
+describe('snoozeEnrollment (ENG-3401)', () => {
+  it("'keep' moves the next attempt and leaves the waiting streak fields untouched; no mode ends the streak, as before", async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'keep');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt');
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+  });
+});
+
 describe('exitEnrollment — an exit sends nothing', () => {
   it.each([
     ['unsubscribed', 'unsubscribed'],

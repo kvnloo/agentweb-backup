@@ -1,8 +1,13 @@
 /** ENG-3401 — what the CRM knows about whether each recipient can receive mail, for addresses that are leads of ours only. */
 const mockFind = jest.fn();
 const mockListById = jest.fn();
+const mockOwners = jest.fn();
 jest.mock('../services/db', () => ({
-  crmDb: { findAllLeadsByEmail: (...a: any[]) => mockFind(...a), getLeadListById: (...a: any[]) => mockListById(...a) },
+  crmDb: {
+    findAllLeadsByEmail: (...a: any[]) => mockFind(...a), getLeadListById: (...a: any[]) => mockListById(...a),
+    // One batch per call; the fixtures say who owns each list through mockListById.
+    getLeadListOwners: (...a: any[]) => mockOwners(...a),
+  },
   userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'u1' }) },
   orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
@@ -16,9 +21,17 @@ beforeEach(() => {
   mockFind.mockReset();
   // Whose a lead is comes from its list (ENG-3401: never the row's own userId).
   mockListById.mockReset().mockImplementation(async (listId: string) => ({ listId, userId: listId === 'theirs' ? 'someone-else' : 'u1' }));
+  mockOwners.mockReset().mockImplementation(async (ids: string[]) => new Map(await Promise.all(ids.map(async (id) => [id, (await mockListById(id))?.userId || undefined] as const))));
 });
 
 describe('recipientTrust', () => {
+  it('ENG-3401: reads the lists of all addresses in one batch per call', async () => {
+    mockFind.mockImplementation(async (a: string) => [lead({ listId: `list-${a}` })]);
+    await recipientTrust(['u1'], 'a@x.com, b@x.com, c@x.com');
+    expect(mockOwners).toHaveBeenCalledTimes(1);
+    expect(mockOwners.mock.calls[0][0]).toHaveLength(3);
+  });
+
   it('reports each address that is a lead of ours, by what validation found', async () => {
     mockFind.mockImplementation(async (a: string) => ({
       'a@x.com': [lead(valid('deliverable'))], 'b@x.com': [lead({})], 'c@x.com': [lead(valid('undeliverable'))], 'd@x.com': [lead(valid('risky'))],
