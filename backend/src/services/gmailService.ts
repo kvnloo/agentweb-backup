@@ -803,10 +803,13 @@ export class GmailService implements IEmailService {
       }, { signal: params.signal })
     );
 
-    // ENG-3401: an outreach send is recorded by the id Gmail gave it, so a reply to it can be told from a reply to any other email. Nothing is added to the message.
-    // Detached and bounded: the send never waits for it, and a failed record is logged and counted, never thrown (the email went out; a reply to it then stops
-    // nobody; see the dev note).
-    if (params.outreach && result.data.id) recordOutreachSent(accountId, result.data.id, userId);
+    // ENG-3401: an outreach send is recorded by the id Gmail gave it, with the lead addresses it went to, so a reply to it can be told from a reply to any other
+    // email, and only a lead's reply counts (not a colleague on Cc who replies to all). Nothing is added to the message. Detached and bounded: the send never waits
+    // for it, and a failed record is logged and counted, never thrown (the email went out; a reply to it then stops nobody; see the dev note).
+    if (params.outreach && result.data.id) {
+      const leads = params.outreach === true ? [params.to].flat().flatMap((t) => plainMailboxList(String(t ?? ''))) : params.outreach.leads;
+      recordOutreachSent(accountId, result.data.id, userId, leads);
+    }
 
     return {
       messageId: result.data.id || '',

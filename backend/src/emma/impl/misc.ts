@@ -960,17 +960,19 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
 }
 
 /**
- * ENG-3401: whether an email from a configured sender goes to a CRM lead of this user, which makes it outreach (a reply to it stops automated outreach to them).
- * When that cannot be read it counts as yes: recording a send that was not outreach only lets a reply stop someone, never lets anything through.
+ * ENG-3401: the recipients of an email from a configured sender that are CRM leads of this user: it is outreach to them (a reply by one of them stops automated
+ * outreach to them; a reply by anybody else does not). When that cannot be read every `to` address counts as a lead: recording more only lets a reply stop
+ * someone, never lets anything through.
  */
-async function isToOurLead(userId: string, to: string): Promise<boolean> {
+async function outreachLeadsOf(userId: string, to: string): Promise<{ outreach?: true | { leads: string[] } }> {
   try {
     const { addressesOf, ourLeadRowsFor } = await import('../../services/contactGuard');
-    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) return true;
-    return false;
+    const leads: string[] = [];
+    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) leads.push(address);
+    return leads.length > 0 ? { outreach: { leads } } : {};
   } catch (err) {
     console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', (err as Error)?.name);
-    return true;
+    return { outreach: true };
   }
 }
 
@@ -1168,7 +1170,7 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
-        ...((await isToOurLead(userId, to)) ? { outreach: true } : {}),
+        ...(await outreachLeadsOf(userId, to)),
       });
       emailId = sendResult.messageId;
     } catch (error: any) {

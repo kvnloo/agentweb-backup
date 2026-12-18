@@ -10,7 +10,7 @@ import { canAccessCrmList } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
 import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
-import { getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
+import { bringBackScopes, getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
 import { getReplyStopMode } from './replyOptOutMode';
 
 export type { OutreachStopKind } from './outreachStopStore';
@@ -20,12 +20,17 @@ const enforced = async (): Promise<boolean> => { const mode = await getReplyStop
 
 /**
  * Records that this person replied to our outreach (`replyId`: the provider id of their reply), in the scope of the user whose outreach it answered. A reply already
- * counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted`). `failed` > 0: call again.
+ * counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted`). A reply whose time cannot be read is skipped and logged
+ * (`skipped`): stamped "now", an old reply read again would stop somebody a person had brought back. `failed` > 0: call again.
  */
-export async function markOutreachStop(userId: string, address: string, reply: { receivedAt?: string; kind: OutreachStopKind; replyId: string }): Promise<{ stopped: number; failed: number; lifted?: true }> {
+export async function markOutreachStop(userId: string, address: string, reply: { receivedAt?: string; kind: OutreachStopKind; replyId: string }): Promise<{ stopped: number; failed: number; lifted?: true; skipped?: true }> {
   const email = stopAddress(address);
   if (!email) return { stopped: 0, failed: 0 };
-  const at = new Date(Number.isNaN(time(reply.receivedAt)) ? Date.now() : time(reply.receivedAt)).toISOString();
+  if (Number.isNaN(time(reply.receivedAt))) {
+    console.warn(`[outreachStop] reply ${String(reply.replyId).slice(0, 200)} has no readable time: not recorded`);
+    return { stopped: 0, failed: 0, skipped: true };
+  }
+  const at = new Date(time(reply.receivedAt)).toISOString();
   let result: { changed: boolean; lifted?: true };
   try {
     result = await markStop(await scopeOf(userId), email, { at, kind: reply.kind, replyId: reply.replyId });
@@ -134,8 +139,8 @@ export async function outreachStopNotice(userIds: Array<string | undefined>, lea
 }
 
 /**
- * A person brings somebody back, for their whole organisation: the stop row of every scope that is read for them (the organisation's and each user's own), each
- * only while it is as read (a reply that arrives meanwhile wins and counts as failed: look again). The display copies on the lead rows are cleared best effort.
+ * A person brings somebody back, for their whole organisation: the organisation's stop row and the own row of every current member (bringBackScopes), each only
+ * while it is as read (a reply that arrives meanwhile wins and counts as failed: look again). The display copies on the lead rows are cleared best effort.
  */
 export async function resumeOutreach(userIds: Array<string | undefined>, lead: any, by: string): Promise<{ resumed: number; failed: number }> {
   const email = stopAddress(lead?.email);
@@ -144,7 +149,7 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
   if (email) {
     let rows: StopRow[] = [];
     try {
-      const scopes = await scopesOf(userIds);
+      const scopes = await bringBackScopes(userIds);
       rows = (await Promise.all(scopes.map((scope) => getActiveStops([scope], [email], true)))).flatMap((m) => [...m.values()]);
     } catch (err) {
       failed++;
@@ -167,35 +172,34 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
   return { resumed, failed };
 }
 
-type LinkedInRefusal = { success: false; blocked: true; reason: string; error: string };
+type ChannelRefusal = { success: false; blocked: true; reason: string; error: string };
 const LINKEDIN_PROFILE_ROWS = 10; // what crmDb.findLeadsByLinkedin returns at most, across every customer
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+
+/** The CRM lead named by list_id and lead_id, with its list's owner; null when there is none or this user may not use its list. */
+async function namedLeadOf(userId: string, listId: string, leadId: string): Promise<any | null> {
+  const list: any = await crmDb.getLeadListById(listId);
+  if (!list || !(await canAccessCrmList(userId, list))) return null;
+  const lead: any = await crmDb.getLeadById(listId, leadId, { consistentRead: true } as any);
+  return lead ? { ...lead, listOwner: list.userId } : null;
+}
 
 /**
- * The CRM leads of this user a LinkedIn send is to: the one named by list_id and lead_id, or, without them, those whose stored profile URL is this profile (as given,
- * and in its canonical form with and without the trailing slash). Throws when that cannot be sure (a read failed, or so many rows share the profile that ours may
- * be missing).
+ * The CRM leads of this user whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). Throws when that
+ * cannot be sure (a read failed, or so many rows share the profile that ours may be missing).
  */
-async function linkedInLeadsOf(userId: string, listId: unknown, leadId: unknown, profileUrl: unknown): Promise<any[]> {
-  if (typeof listId === 'string' && listId && typeof leadId === 'string' && leadId) {
-    const list: any = await crmDb.getLeadListById(listId);
-    if (!list || !(await canAccessCrmList(userId, list))) return []; // not a lead of this user: the action's own checks answer that
-    const lead: any = await crmDb.getLeadById(listId, leadId, { consistentRead: true } as any);
-    return lead ? [{ ...lead, listOwner: list.userId }] : [];
-  }
-  const raw = typeof profileUrl === 'string' ? profileUrl.trim() : '';
-  if (!raw || raw.length > 500) return [];
+async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
+  const raw = profileUrl.trim();
+  if (raw.length > 500) throw new Error('The profile URL is too long to look up');
   const canonical = normalizeLinkedInUrl(raw);
   const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
-  const seen = new Set<string>();
   const ours: any[] = [];
   const lists = new Map<string, any>();
   for (const form of forms) {
     const rows = ((await crmDb.findLeadsByLinkedin(form)) || []) as any[];
     if (rows.length >= LINKEDIN_PROFILE_ROWS) throw new Error('Too many contacts share this profile to find ours');
     for (const row of rows) {
-      const key = `${row?.listId}#${row?.leadId}`;
-      if (!row?.listId || seen.has(key)) continue;
-      seen.add(key);
+      if (!row?.listId) continue;
       if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
       const list = lists.get(row.listId);
       if (list && (await canAccessCrmList(userId, list))) ours.push({ ...row, listOwner: list.userId });
@@ -204,34 +208,80 @@ async function linkedInLeadsOf(userId: string, listId: unknown, leadId: unknown,
   return ours;
 }
 
+const LINKEDIN_TEXT = {
+  noTarget: 'Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.',
+  namedMissing: 'Not sent: the CRM lead named by list_id and lead_id was not found, or is not on a list you can use, so whether this person replied to earlier outreach cannot be checked. Check list_id and lead_id, or send it with the profile URL alone.',
+  providerIdOnly: 'Not sent: a provider id cannot be matched to the CRM lead, so whether this person replied to earlier outreach cannot be checked. Send it again with the lead\'s profile URL as well.',
+  replied: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.',
+  unverified: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.',
+  dncUnverified: 'Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.',
+};
+
 /**
- * A LinkedIn send an agent makes (invite, message, InMail): refused when the person is a CRM lead of the caller that is do-not-contact or, while the setting stops
- * anybody, replied to our outreach (a LinkedIn message is automated outreach too). The lead is the one named by list_id and lead_id, or, without them, found by
- * profile URL; without either, and while the setting stops anybody, the send is refused, since who it reaches cannot be checked. Refused when it cannot be checked.
+ * A LinkedIn send an agent makes (invite, message, InMail). Judged by who it reaches: every CRM lead of the caller it can be tied to (the one named by list_id and
+ * lead_id, and every one whose stored profile URL is the profile_url), refused when one of them is do-not-contact or, while the setting stops anybody, replied to
+ * our outreach. While it stops anybody it is also refused when that cannot be told: the named lead is missing or not the caller's, or the send goes by provider
+ * id (which no lead stores) or by nothing at all. In off and detect only the named lead's do-not-contact is checked, as before. Refused when a read fails.
  */
-export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown, profileUrl?: unknown): Promise<LinkedInRefusal | null> {
-  const named = typeof listId === 'string' && !!listId && typeof leadId === 'string' && !!leadId;
+export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown, profileUrl?: unknown): Promise<ChannelRefusal | null> {
+  const named = nonEmpty(listId) && nonEmpty(leadId);
+  const url = nonEmpty(profileUrl) ? profileUrl.trim() : '';
+  const refuse = (reason: string, error: string): ChannelRefusal => ({ success: false, blocked: true, reason, error });
   let stopsOn = true; // until the setting is read: a failure to read it is answered as one that may involve the stop
   try {
     stopsOn = await enforced();
-    // Without a lead or a profile URL (a provider id only) the person cannot be looked up. As before this setting, unless it stops anybody.
-    if (!named && !(typeof profileUrl === 'string' && profileUrl.trim())) {
-      return stopsOn ? { success: false, blocked: true, reason: 'replied_unverified', error: 'Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.' } : null;
+    if (!stopsOn) { // off and detect: as before this setting, except a named lead that is do-not-contact
+      const lead = named ? await namedLeadOf(userId, listId, leadId) : null;
+      return lead && isDoNotContact(lead) ? refuse('do_not_contact', dncText(lead)) : null;
     }
-    if (!named && !stopsOn) return null; // a profile-only send in off or detect: exactly as before this setting
-    const leads = await linkedInLeadsOf(userId, listId, leadId, profileUrl);
+    if (!named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.noTarget);
+    if (named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.providerIdOnly); // the send goes to the provider id, which nothing ties to this lead
+    const leads: any[] = [];
+    if (named) {
+      const lead = await namedLeadOf(userId, listId, leadId);
+      if (!lead) return refuse('replied_unverified', LINKEDIN_TEXT.namedMissing);
+      leads.push(lead);
+    }
+    leads.push(...await linkedInLeadsByUrl(userId, url));
     const dnc = leads.find((l) => isDoNotContact(l));
-    if (dnc) return { success: false, blocked: true, reason: 'do_not_contact', error: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(dnc) ?? 'do-not-contact'}). Change their status first if that is wrong.` };
-    if (!stopsOn || leads.length === 0) return null;
+    if (dnc) return refuse('do_not_contact', dncText(dnc));
+    if (leads.length === 0) return null;
     const stops = await activeStopsOf([userId, ...leads.map((l) => l.listOwner)], leads.map((l) => l.email));
-    if (leads.some((l) => isStoppedLead(stops, l))) {
-      return { success: false, blocked: true, reason: 'replied', error: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user: a person can write to them, or bring them back on the contact page in the CRM.' };
-    }
-    return null;
+    return leads.some((l) => isStoppedLead(stops, l)) ? refuse('replied', LINKEDIN_TEXT.replied) : null;
   } catch (err) {
     console.error('[outreachStop] could not check a LinkedIn send:', (err as Error).name);
-    return stopsOn
-      ? { success: false, blocked: true, reason: 'replied_unverified', error: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' }
-      : { success: false, blocked: true, reason: 'do_not_contact_unverified', error: 'Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' };
+    return stopsOn ? refuse('replied_unverified', LINKEDIN_TEXT.unverified) : refuse('do_not_contact_unverified', LINKEDIN_TEXT.dncUnverified);
+  }
+}
+
+const dncText = (lead: any) => `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(lead) ?? 'do-not-contact'}). Change their status first if that is wrong.`;
+
+/**
+ * An X direct message an agent sends: while the setting is mark (or unreadable after mark), refused when the lead it names (lead_email, or list_id and lead_id)
+ * replied to our outreach, or when the named lead is missing or not the caller's. A message by handle alone is not checked: no lead stores an X handle we can look
+ * up (see the dev note). Refused when a read fails.
+ */
+export async function xDmRefusal(userId: string, ownerUserId: string, args: { list_id?: unknown; lead_id?: unknown; lead_email?: unknown }): Promise<ChannelRefusal | null> {
+  const refuse = (reason: string, error: string): ChannelRefusal => ({ success: false, blocked: true, reason, error });
+  const named = nonEmpty(args.list_id) && nonEmpty(args.lead_id);
+  if (!named && !nonEmpty(args.lead_email)) return null; // by handle alone: nothing to check, nothing read
+  try {
+    if (!(await enforced())) return null;
+    const emails: unknown[] = nonEmpty(args.lead_email) ? [args.lead_email] : [];
+    const owners: Array<string | undefined> = [userId, ownerUserId];
+    if (named) {
+      const lead = await namedLeadOf(userId, args.list_id as string, args.lead_id as string);
+      if (!lead) return refuse('replied_unverified', 'Not sent: the CRM lead named by list_id and lead_id was not found, or is not on a list you can use, so whether this person replied to earlier outreach cannot be checked. Check list_id and lead_id.');
+      emails.push(lead.email);
+      owners.push(lead.listOwner);
+    }
+    if (emails.length === 0) return null;
+    const stops = await activeStopsOf(owners, emails);
+    return emails.some((e) => isStoppedLead(stops, { email: e }))
+      ? refuse('replied', 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.')
+      : null;
+  } catch (err) {
+    console.error('[outreachStop] could not check an X message:', (err as Error).name);
+    return refuse('replied_unverified', 'Not sent: could not check whether this person has replied to earlier outreach, so nothing was sent. Tell the user and let them decide; do not retry in a loop.');
   }
 }
