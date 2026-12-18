@@ -972,7 +972,7 @@ describe('the wait and the unreadable streaks', () => {
     li.getMessagesWithContact.mockRejectedValue(apiError('bad request', 400));
     await tick();
     expect(rows.e1.status).toBe('active');
-    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', 'linkedIn');
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'linkedIn');
   });
 });
 
