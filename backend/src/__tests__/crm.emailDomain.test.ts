@@ -192,6 +192,8 @@ describe('CRM Email Domain Endpoints', () => {
 
     it('should return 409 if domain is used by another user', async () => {
       mockRequest.body = { domain: 'taken.com' };
+      const { emailDomainHolder } = jest.requireMock('../services/emailDomainClaimService');
+      emailDomainHolder.mockResolvedValueOnce(null); // ENG-3401: no holder row, so the other account's record decides
       (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([
         { userId: 'other-user-id', emailDomain: 'taken.com' }
       ]);
