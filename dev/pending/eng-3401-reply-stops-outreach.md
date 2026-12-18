@@ -17,17 +17,17 @@ Rules:
 2. Only a reply to OUTREACH counts: an email this platform sent in a sequence or as an agent's direct send. A reply in somebody's ordinary correspondence from the same mailbox never marks anyone.
 3. The proofs of the opt-out reader apply unchanged: verified sender, a recipient of the email it answers, a personal mail.
 4. The stop is found by address, for the whole organisation, so deleting and importing the person again does not lose it.
-5. It covers: other running sequences, later enrolments (a form post too), bulk enrolments, agents' sends, scheduled runs. It does not cover: a person writing to them from the CRM, and an agent's generic email a person in the conversation directs (never to somebody "not interested").
+5. It covers: other running sequences, later enrolments (a form post too), bulk enrolments, agents' sends, scheduled runs. It does not cover: a person writing to them from the CRM. An agent never writes to them, whoever is in the conversation (fourth round: whether a person is directing cannot be known where tools run).
 6. If the stop cannot be read, the send waits or is refused; it does not go out on a guess.
 7. An off / detect / mark setting like `reply_opt_out_mode`, shipped as detect: it counts what it would do and changes nothing.
 
 Data: additive only (new kinds of item in an existing table, nothing changed or removed).
 
-### As built (third round, after review)
+### As built (fourth round, after review)
 
-**Nothing new goes to recipients.** After a Gmail send that is outreach, the id Gmail returned for it is recorded (`outreachStopStore.recordOutreachSent`). A reply counts only when the email it answers is one of those: the reader finds the mailbox's own Sent copy of the Message-ID the reply cites, and looks its Gmail id up. Outlook and Resend sends record nothing (see the open list). The record is written detached and bounded like the sent-message ledger: the send never waits for it, its own client has at most one retry and about two seconds, at most 32 are in flight (one more is dropped), and a failure is logged by error name and counted (`outreachRecordFailures()`), never thrown.
+**Nothing new goes to recipients.** After a Gmail send that is outreach, the id Gmail returned for it is recorded with keyed digests of the LEAD addresses it went to (`outreachStopStore.recordOutreachSent`, attribute `recipients`, at most 50): the step's recipient, `send_email_to_lead`'s lead, `send_email_from_sender`'s recipients that are our leads. Cc and Bcc are never leads, so a colleague on Cc who replies to all stops nobody. A reply counts only when the email it answers is one of those AND its sender is one of the recorded leads: the reader finds the mailbox's own Sent copy of the Message-ID the reply cites, and looks its Gmail id up. Outlook and Resend sends record nothing (see the open list). The record is written detached and bounded like the sent-message ledger: the send never waits for it, its own client has at most one retry and about two seconds, at most 32 are in flight (one more is dropped), and a failure is logged by error name and counted (`outreachRecordFailures()`), never thrown.
 
-**What is outreach** (a reply to it can stop someone): a sequence step; `send_email_to_lead`; `send_email_from_sender` when a recipient is a CRM lead of this owner (when that lookup fails it is recorded: that only lets a reply stop someone). The generic `email` tool and `POST /api/emma/email` (MCP `send_email`) are never recorded. There is no `purpose` argument any more.
+**What is outreach** (a reply to it can stop someone): a sequence step; `send_email_to_lead`; `send_email_from_sender` when a recipient is a CRM lead of this owner, recorded for those recipients only (when that lookup fails every `to` address is recorded: that only lets a reply stop someone). The generic `email` tool and `POST /api/emma/email` (MCP `send_email`) are never recorded. There is no `purpose` argument any more.
 
 **Only the email actually answered counts.** That is the reply's `In-Reply-To` id, or, when it has none, the last id of `References` (`gmailOptOutSweep.answeredMessageId`, also used by `dripNativeMailCheck`).
 
@@ -35,14 +35,17 @@ Data: additive only (new kinds of item in an existing table, nothing changed or 
 
 | Partition key | What | Kept |
 |---|---|---|
-| `outreach-sent#<mailbox>#<gmail id>` (parts percent-encoded) | an outreach send (`sentAt`, `userId`) | TTL 90 days; older ones ignored when read |
-| `outreach-stop#<sha256(scope, address)>` | the stop: `scope`, `at`, `stopKind` (replied / not_interested), `replyId`, `rev`, and `resumedAt` / `resumedBy` / `seenAt` once a person brought them back. No address is stored | no TTL |
+| `outreach-sent#<mailbox>#<gmail id>` (parts percent-encoded) | an outreach send (`sentAt`, `userId`, `recipients`: keyed digests of the lead addresses) | TTL 90 days; older ones ignored when read |
+| `outreach-stop#<keyedDigest(scope, address)>` | the stop: `scope`, `at`, `stopKind` (replied / not_interested), `replyId`, `rev`, and `resumedAt` / `resumedBy` / `seenAt` once a person brought them back. No address is stored | no TTL |
+| `outreach-scope#<keyedDigest(scope)>`, sort key the stop's partition key | lists a scope's stop rows, written before a new stop row, so they can be deleted with the account | no TTL |
+
+The digests are `voice/keyedDigest` (HMAC under the server's JWT secret): an address cannot be found by hashing guesses without the secret. Changing that secret loses every stop and every recorded send (they can no longer be found): rotate it only knowing that. Stops never expire. Deleting an account (admin `DELETE /api/admin/users/:userId`) deletes its own scope's stop rows, best effort with an error log; an organisation's rows stay with the organisation.
 
 `<scope>` is `org:<orgId>`, or `user:<userId>` when the account has no organisation. The address is trimmed and lower-cased in full (`stopAddress`, not only A-Z) on every write and every read.
 
 **Scopes.** A reply is written to the scope of the user whose outreach it answered (the organisation when there is one). Reads cover the organisation's scope and each user's own: a stop written before somebody joined an organisation still holds for them. Where several scopes hold a stop for one address, one whole row decides ("not interested" first, then the later reply), never a mix of two rows.
 
-**Bringing back** (`POST /api/crm/lists/:listId/leads/:leadId/resume-outreach`): a signed-in person with edit rights on the lead's list. An agent or API key gets 403 `person_only`. Every row read for them is lifted (organisation and own scopes), each only while `rev` is what was read (a reply recorded in between wins: 503 `not_resumed`). The row keeps `seenAt`, the time of the reply the person saw. A reply no later than that never changes the row again, also once a later reply stopped them again; any later reply stops them again, even one that arrived before they clicked and was read after.
+**Bringing back** (`POST /api/crm/lists/:listId/leads/:leadId/resume-outreach`): a signed-in person with edit rights on the lead's list. An agent or API key gets 403 `person_only`. The organisation's row and the own-scope row of every current member of the organisation are lifted (any of them would keep the person out for somebody; the member list cannot be read: failed, nothing lifted), each only while `rev` is what was read (a reply recorded in between wins: 503 `not_resumed`). The row keeps `seenAt`, the time of the reply the person saw. A reply no later than that never changes the row again, also once a later reply stopped them again; any later reply stops them again, even one that arrived before they clicked and was read after.
 
 **Agents.**
 
@@ -50,12 +53,15 @@ Data: additive only (new kinds of item in an existing table, nothing changed or 
 |---|---|---|---|
 | `send_email_to_lead` | always | refused | refused |
 | `send_email_from_sender` | when a recipient is our lead | refused | refused |
-| `email` tool, a turn a person started in the app | never | sent; the send's ledger record carries `directedToStopped` and a log line counts it (no address) | refused |
-| `email` tool in a schedule, an unattended run, a run of unknown attendance (Slack, chatbot), an MCP call, a share-link visitor's turn | never | refused | refused |
+| `email` tool, any run (a person's turn, a schedule, Slack, MCP, a share-link visitor) | never | refused | refused |
 | `POST /api/emma/email` (API, MCP) | never | refused | refused |
-| LinkedIn invite / message / InMail | | refused (lead by list_id + lead_id, or found by profile URL; by provider id alone: refused while the setting stops anybody) | refused |
+| LinkedIn invite / message / InMail | | refused (see below) | refused |
+| X direct message (`twitter_outreach` send_dm) | | refused when named by `lead_email` or list_id + lead_id; by handle alone not checked | refused |
+| Automatic hot-lead phone call after a form post | | not rung (timeline `call.skipped`, reason `replied`; `replied_unverified` when it cannot be read) | not rung |
 
-"A turn a person started in the app" is `personTurnMarker`: set where `/generate` claims the session, true for a person's own login and false for an MCP self-call (`_svc` token); kept for that turn's continuations; unknown sessions (another instance, a restart) count as not a person. Refusal texts name no other tool or way to reach them.
+The refusal tells the agent to tell the user that only a person can bring them back, on the contact page. It names no other tool or way to reach them. (The third round let a person in the app direct the generic tool; that marker was set in the HTTP process while tools run in a forked worker, so it never held. It is gone.)
+
+**LinkedIn, setting mark: judged by who it reaches.** The named lead (list_id + lead_id) AND every lead of ours found by the profile URL are checked for do-not-contact and for a stop. Refused: no lead and no URL; a named lead without a URL (a provider id cannot be tied to that lead); a named lead that is missing or on a list the caller cannot use; ten or more rows on one profile; any read error. Off and detect: only the named lead's do-not-contact, as in production today; nothing is looked up by URL.
 
 **Enforced in** (setting `mark`): the sequence worker before every step (exit reason `replied`), whatever started the enrolment; enrolment, bulk too (`skippedReplied`, `skippedNotInterested`, `skippedNote`); the agent sends above (409 `replied`, 503 `replied_unverified`); Smartlead and Lemlist pushes (skip reason `replied`); the portal's group email (preview `repliedCount`, send `skippedReplied`; preview, prepare and send answer 503 `replied_unverified` when it cannot check); the Smartlead preview (503 `replied_unverified`); the forwarding webhook's auto-send of an AI draft (`skipped_replied`, `skipped_replied_unverified`); `completionRouting` (no caller yet). Not enforced: the one-off send a person makes from the CRM.
 
@@ -63,7 +69,9 @@ Data: additive only (new kinds of item in an existing table, nothing changed or 
 
 **A request to stop whose do-not-contact cannot be written** (after three tries): with `reply_stops_outreach_mode` at mark, a "not interested" stop is recorded instead (if that fails too the step waits and the reply is read again); otherwise the enrollment exits `unsubscribed` exactly as before.
 
-**Setting:** `reply_stops_outreach_mode` = off | detect | mark (PUT /api/settings/reply_stops_outreach_mode, admin). Not set = detect. A typo = off. Read once a minute per process; a failed read is not kept and counts as unknown: nobody new is stopped, somebody already stopped is still kept out.
+**Setting:** `reply_stops_outreach_mode` = off | detect | mark (PUT /api/settings/reply_stops_outreach_mode, admin). Not set = detect. A typo = off. Read once a minute per process, one shared read at a time, given up after 1.5 seconds. A failed or slow read keeps the last good value: off stays off, detect stays detect; after mark it is unknown (nobody new is stopped, somebody already stopped is still kept out); never read yet = detect. The failure answer is kept 10 seconds.
+
+**Reply reader order** (`gmailOptOutSweep`): the opt-out reading (do-not-contact) runs first and does not depend on the outreach lookup. The lookup runs after it in its own try; when it fails, with the stop setting at mark the reply is read again next run; otherwise it counts as not outreach. An absence notice known only by its text (body, quoted history left out) stops nobody, as one known by its subject. A reply with no readable time is skipped and logged, never stamped "now".
 
 **Counting before the switch:** `npx ts-node --transpile-only src/scripts/count-reply-stop-exposure.ts --tables prod` (read-only, counts only): sequences a reply does not end today, by status; email sends of the last 30 days by adapter (`sendAsSender:resend` and `sendAsSender:outlook` size the open item 1 below).
 
@@ -82,17 +90,19 @@ Data: additive only (new kinds of item in an existing table, nothing changed or 
 | Automatic reply, bounce, receipt, list mail | Nothing | Nothing |
 | Reply from an address the email was not sent to | Ends | Ends; nobody is stopped |
 | `send_email_to_lead`, `send_email_from_sender` to a stopped person | Sent | Refused |
-| Generic `email` tool to somebody who replied, a person directing | Sent | Sent, counted on the ledger record |
-| Generic `email` tool otherwise, `POST /api/emma/email` | Sent | Refused |
-| LinkedIn agent send to a CRM lead named by list_id + lead_id | Sent, also to do-not-contact | Refused to do-not-contact (any setting) and to a stopped person |
-| LinkedIn agent send by profile URL only | Sent | off / detect: as before, nothing read. Mark: the lead is looked up; refused if do-not-contact or stopped |
+| Generic `email` tool to somebody who replied, any run; `POST /api/emma/email` | Sent | Refused |
+| LinkedIn agent send to a CRM lead named by list_id + lead_id | Sent, also to do-not-contact | Off / detect: refused to a named do-not-contact lead only. Mark: refused when the named lead or any lead with that profile URL is do-not-contact or stopped; refused when the named lead is missing, or has no URL |
+| LinkedIn agent send by profile URL only | Sent | off / detect: as before, nothing read. Mark: the leads are looked up; refused if do-not-contact or stopped |
 | LinkedIn agent send by provider id only | Sent | off / detect: as before. Mark: refused (cannot be checked) |
+| X direct message to a lead named by email or list_id + lead_id | Sent | off / detect: as before. Mark: refused to a stopped person, or when the named lead is missing |
+| Hot-lead phone call after a form post | Rung | off / detect: as before. Mark: not rung to a stopped person |
+| Reply from a colleague on Cc of an outreach email | Ends | Ends; nobody is stopped |
 | Forwarding webhook auto-send of an AI draft | Sent | Not sent to a stopped person (`skipped_replied`) |
 | Smartlead / Lemlist push | Pushed | Left out, reason `replied` |
 | Group email | Sent | Left out, counted; 503 if it cannot check |
 | A form post for somebody stopped | Enrolled | Not enrolled; a person brings them back |
 
-In off and detect, what is new: Gmail outreach sends are recorded (one detached write each), the generic email tool and the email API add an `AW-SentMessages` ledger record, the LinkedIn tool refuses do-not-contact leads named by list_id + lead_id, and the reply reader marks a window cut by the listing cap as not complete. Nobody is kept out, and the stop store is not read.
+In off and detect, what is new: Gmail outreach sends are recorded (one detached write each), the generic email tool and the email API add an `AW-SentMessages` ledger record, the LinkedIn tool refuses do-not-contact leads named by list_id + lead_id, and the reply reader marks a window cut by the listing cap as not complete. The reply reader's outreach pass runs whenever the stop setting is detect or mark, even with `reply_opt_out_mode` off (it then only counts in detect; do-not-contact is still written only when `reply_opt_out_mode` is mark). Nobody is kept out, and the stop store is not read.
 
 ### Edge cases
 
@@ -104,7 +114,10 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | In-Reply-To names a hand-written email, References holds older outreach | Not outreach: nobody stopped | B "only the email actually answered counts"; D "one that only cites ours further back" |
 | No In-Reply-To | The last References id is the email answered | B "no In-Reply-To" |
 | Outreach email sent to somebody else | Nobody stopped | B "an outreach email sent to somebody else" |
-| Whether it was outreach cannot be read | The reply is read again next run | B "whether the email was outreach cannot be read" |
+| Whether it was outreach cannot be read | The reply is read again next run (stop setting mark); otherwise counted as not outreach. A request to stop is marked do-not-contact first either way | B "whether the email was outreach cannot be read", "a request to stop is marked do-not-contact first", "with the stop setting at detect" |
+| A colleague on Cc replies to all | Not a recorded lead: nobody stopped | S "only a lead it went to counts"; Q "only the leads are recorded" |
+| Absence notice known only by its body text | Nobody stopped; absence words only in quoted history do not count | B "an absence notice known only by its text", "absence words only in the quoted history" |
+| A reply with no readable time | Skipped and logged (no address), never "now" | A "a reply with no readable time is skipped" |
 | Outreach send record cannot be written, or storage hangs | The send never waits; the email counts as sent; a reply to it stops nobody (logged by error name, counted) | D "a send whose record cannot be written"; Q "the send never waits for the record"; S "the record is detached" |
 | More than 32 records in flight | One more is dropped and counted, not queued | S "at most 32 records at once" |
 | Sent before this shipped | Not recorded: a reply stops nobody (the running sequence still ends) | B "ordinary correspondence" |
@@ -117,7 +130,8 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | Not one plain address | Not a stop address: never written or looked up | S "only one plain address is a stop address" |
 | A stop written before the user joined an organisation | Still holds for them (their own scope is read too); not for the rest of the organisation | A "a member is kept out by a stop written in their own scope"; S "a member reads both" |
 | Two scopes hold a stop for one address | One whole row decides: "not interested" first, then the later reply | S "one whole row when two scopes hold one" |
-| What is stored | A hash of scope and address as the key, no address, no expiry | S "a stop row holds no address" |
+| What is stored | A keyed digest of scope and address as the key, no address, no expiry | S "a stop row holds no address" |
+| The account is deleted | Its own scope's stop rows and their listing go; an organisation's stay | S "the stop rows of a scope are listed under it"; admin.freezeUserAccount "the account's own reply-stop rows go with it" |
 | Address changed on the contact | Judged by the new address: the old stop does not follow (open) | A "a lead whose address was changed" |
 | LinkedIn-only lead | No address: not checked | A "a lead whose address was changed ... a LinkedIn-only lead" |
 | **What** | | |
@@ -149,23 +163,30 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | `#` or odd characters in an address | Encoded in the key | S "an address with a # in it" |
 | Unreadable stored value | Treated as an active "not interested" stop | S "a stored value that cannot be read" |
 | Setting off or detect | Nobody kept out, nothing read | A "setting %s"; D "exactly as before" |
-| Setting unreadable | Somebody stopped is still kept out, nobody new | A "setting unreadable" |
-| Setting read once a minute | A change takes up to a minute | R "a value read is kept a minute" |
+| Setting unreadable after mark | Somebody stopped is still kept out, nobody new | A "setting unreadable"; R "a failure after %s" |
+| Setting unreadable after off or detect, or never read | Stays off / detect (never read: detect) | R "a failure after %s", "never known"; D "detect then unreadable" |
+| Setting read hangs | Given up after 1.5 s; callers share one read | R "a read that hangs" |
+| Setting read once a minute | A change takes up to a minute; a failure is kept 10 s | R "a value read is kept a minute" |
 | Do-not-contact cannot be written | Stop setting mark: kept out as "not interested"; both fail: waits and reads again. Otherwise exits `unsubscribed` as before, nothing written | D "a request to stop whose do-not-contact cannot be written", "mark, replies stop outreach: a do-not-contact write that keeps failing", "mark, replies stop outreach %s" |
 | The reader's listing cut short (message cap, or page cap with pages left) | The window is not complete: read again next run | B "a listing the mailbox cut short", "more mail than one run reads is not complete"; Q "says when the window was not read to its end" |
 | **Agents** | | |
 | `send_email_to_lead`, `send_email_from_sender` to a stopped person | Refused, attended or not; the text names no other way | P "never sent to somebody who replied" |
 | What is recorded as outreach | Lead tool always; sender tool only to our lead (lookup fails: recorded); generic tool and API never | P "recorded as outreach ... only when the recipient is a lead of ours", "should send via Gmail"; H "never recorded as outreach"; J "a send here is never recorded as outreach" |
-| Generic tool, a person directing, somebody who replied | Sent; counted on the ledger record and in a log line without the address | H "a person in the conversation directing it may write" |
-| Generic tool in a schedule, a run of unknown attendance, an MCP turn, a share-link visitor's turn | Refused, "Nobody is directing this run" | H "refused in %s" |
-| Generic tool, somebody "not interested" among the recipients | Refused, naming only them | H "never to somebody who said they are not interested"; O "policy directed" |
+| Generic tool, somebody who replied, any run | Refused; the agent is told to tell the user only a person brings them back | H "refused in %s"; O "is refused, attended or not" |
+| Generic tool, both kinds among the recipients | Refused, naming each with why | H "names both kinds"; O "reads right for one person" |
 | Email API (MCP) | Always refused, a reply to their own message included | J "the API and MCP never write to somebody who replied" |
 | A `purpose` argument (old clients) | Ignored | H, J |
 | A send to one lead | Only that lead's own address is judged | O "a send to one lead asks only about its own address" |
 | Refusal wording | One person, several, both kinds; never suggests another tool | O "reads right for one person, for several, and for both kinds", "is refused by default" |
-| LinkedIn invite / message / InMail, lead named | Refused to do-not-contact and to a stopped person; reads not checked | A "refused for somebody who replied"; N |
-| LinkedIn send by profile URL only | Lead looked up by the URL as given and in its canonical form; another customer's lead says nothing | A "no lead named: the lead is found by profile URL"; N "the profile URL is handed over" |
-| LinkedIn send by provider id only | Mark: refused, asks for the profile URL or the lead; off / detect: as before | A "without a lead or a profile URL" |
+| LinkedIn invite / message / InMail, lead named | Refused to do-not-contact and to a stopped person; reads not checked | A "mark: refused for a named lead who replied"; N |
+| LinkedIn, harmless named lead with the URL of a lead who replied or is do-not-contact | Refused: judged by who it reaches | A "mark: judged by who it reaches" |
+| LinkedIn, named lead missing or not the caller's | Mark: refused | A "mark: refused when the named lead is missing" |
+| LinkedIn, named lead with a provider id only | Mark: refused, asks for the profile URL | A "mark: a named lead with a provider id only" |
+| LinkedIn send by profile URL only | Leads looked up by the URL as given and in its canonical form; another customer's lead says nothing | A "mark: no lead named: the lead is found by profile URL"; N "the profile URL is handed over" |
+| LinkedIn send by provider id only | Mark: refused, asks for the profile URL or the lead | A "mark: without a lead or a profile URL" |
+| LinkedIn in off / detect | As before, except a named do-not-contact lead; nothing looked up by URL | A "%s: as before this setting" |
+| X message to a stopped lead (by email or list_id + lead_id) | Mark: refused; named lead missing: refused; read error: refused; by handle alone: not checked | A "X messages to a lead"; twitterOutreach "send_dm to a lead who replied" |
+| Hot-lead call after a form post, stopped person | Not rung, `replied`; cannot read: `replied_unverified` | hotLeadCallService "somebody who replied to our outreach" |
 | Ten or more rows share the profile | Refused as unverified (ours may be missing) | A "so many rows share the profile" |
 | **Pushes and group email** | | |
 | Smartlead push | Left out, `replied`, read again before each batch | M "somebody who replied"; engine "leaves out somebody who replied"; preview "leaves out and counts" |
@@ -177,7 +198,8 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | The old reply is read again (restart, catch-up) | Stays back | A "for the whole organisation"; S "after a person brings them back" |
 | A reply they had not seen (arrived before the click, read after) | Stopped again | S "a reply the person had not seen stops them again" |
 | Stopped again, then an old reply is read | The new stop is unchanged | S "stopped again after a bring-back" |
-| A member's own older stop and the organisation's | Both lifted | A "a member's own older stop is lifted" |
+| A member's own older stop and the organisation's | Both lifted, whoever of the members brings them back | A "a member's own older stop is lifted", "the own older stop of any current member"; S "bringing back lifts the organisation's scope" |
+| The member list cannot be read when bringing back | Failed, nothing lifted | A "the member list cannot be read" |
 | The stop cannot be read when bringing back | Failed, nothing lifted | A "the stop cannot be read: failed" |
 | They reply after being brought back | Stopped again | A "they reply after being brought back" |
 | A reply arrives while a person brings them back | The reply wins; the person is told | A "a reply recorded between the read and the write"; G "says so when they are still kept out"; S "a reply recorded between reading the stop and bringing them back wins" |
@@ -194,7 +216,7 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 4. **BatchGetItem on that table is not proven** in production permissions; without it every key is read on its own (slower, same answer).
 5. **Address changed on a contact:** the stop stays with the old address.
 6. **A user who leaves an organisation** keeps their own scope's stops but no longer sees the organisation's.
-7. **"A person directing" is per process:** a turn continued on another instance, or after a restart, counts as not directed (the generic email tool then refuses somebody who replied).
+7. **X direct messages by handle alone are not checked:** no lead stores an X handle to look up, and refusing them would block every X message to somebody who is not a lead.
 8. **LinkedIn lookup by profile URL** finds a lead only when its stored URL is one of the three forms tried (as given, canonical with and without the trailing slash).
 9. **Enrolment while the stop cannot be read enrols**; the worker refuses before each send.
 10. **An outreach send whose record fails** (logged, counted): a reply to it stops nobody.
@@ -205,3 +227,7 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 15. **A sequence that ended for them does not start again** when they are brought back; people left out at enrolment can join after.
 16. **Clearing do-not-contact does not lift a stop,** and the other way round.
 17. **Two replies in the same second as the one a person saw** count as seen.
+18. **call_hubspot_api and call_attio_api are not checked:** an agent can still write to a stopped person through the customer's HubSpot or Attio (sequences, emails) with these raw API tools.
+19. **Changing the server secret (JWT secret) loses every stop and recorded send**; stops never expire otherwise.
+20. **A user's own stops go with the account only through the admin delete route**; an organisation's stops stay with the organisation when a member is deleted.
+21. **Hot-lead call skip reasons** `replied` and `replied_unverified` have no label map in the backend; the portal may show them raw.
