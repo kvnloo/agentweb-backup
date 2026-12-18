@@ -1274,7 +1274,8 @@ describe('final review', () => {
       ['a failed name lookup from the send', () => attempted(Object.assign(new Error('getaddrinfo EAI_AGAIN'), { structuredError: { code: 'EAI_AGAIN' } })), 'wait'],
       ['a connect timeout from the send', () => attempted(Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' }, structuredError: { message: 'fetch failed' } })), 'wait'],
       ['a connection never made (dual-stack connect: ETIMEDOUT, every attempt failed at connect)', () => attempted(Object.assign(new Error('fetch failed'), {
-        cause: Object.assign(new AggregateError([Object.assign(new Error('connect ETIMEDOUT 10.0.0.1:443'), { syscall: 'connect', code: 'ETIMEDOUT' }), Object.assign(new Error('connect ENETUNREACH ::1:443'), { syscall: 'connect', code: 'ENETUNREACH' })]), { code: 'ETIMEDOUT' }),
+        // The shape of Node's AggregateError (the type is not in this project's TypeScript lib).
+        cause: Object.assign(new Error(''), { name: 'AggregateError', code: 'ETIMEDOUT', errors: [Object.assign(new Error('connect ETIMEDOUT 10.0.0.1:443'), { syscall: 'connect', code: 'ETIMEDOUT' }), Object.assign(new Error('connect ENETUNREACH ::1:443'), { syscall: 'connect', code: 'ENETUNREACH' })] }),
         structuredError: { message: 'fetch failed' },
       })), 'wait'],
       ['a timeout on a made connection (ETIMEDOUT, no failed connect attempts)', () => attempted(Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' }, structuredError: { message: 'fetch failed' } })), 'maybe'],
