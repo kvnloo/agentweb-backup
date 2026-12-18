@@ -13,7 +13,7 @@ jest.mock('../services/unipileSentInvitationsDb', () => ({
   profileUrlFromPublicId: (id: string) => `https://www.linkedin.com/in/${id}/`,
 }));
 jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
-  resolveLinkedInAccountForWrite: jest.fn(), paceLinkedInWrite: jest.fn(), releaseLinkedInDailySlot: jest.fn(),
+  resolveLinkedInAccountForWrite: jest.fn(), paceLinkedInWrite: jest.fn(), releaseLinkedInDailySlot: jest.fn(), peekLinkedInWriteRoom: jest.fn(),
 }));
 jest.mock('../services/linkedInOutreachService', () => ({
   linkedInOutreachService: {
@@ -600,7 +600,7 @@ describe('a message step after a request', () => {
   it('accepted in time: the message goes out, to their LinkedIn id, with no profile read', async () => {
     accepted();
     await tick();
-    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true });
+    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true, sendTimeoutMs: 30_000 });
     expect(li.getLinkedInProfile).not.toHaveBeenCalled();
     expect(rows.e1.stepNotes).toBeUndefined();
   });
@@ -609,14 +609,14 @@ describe('a message step after a request', () => {
     accepted();
     li.resolveAccountId.mockResolvedValue('own-2');
     await tick();
-    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true });
+    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true, sendTimeoutMs: 30_000 });
   });
 
   it('the profile is only in a custom field: the message goes to the profile the request went to', async () => {
     accepted();
     lead = { ...lead, linkedin: '', customFields: { 'Person Linkedin Url': URL } };
     await tick();
-    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true });
+    expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'prov-ada', false, 'Thanks Ada', { targetChecked: true, sendTimeoutMs: 30_000 });
   });
 
   it('as the last step: waits 3 days too (never a 6-hour loop without end), then the step is passed over', async () => {
@@ -743,6 +743,7 @@ describe('a LinkedIn reply stops the sequence', () => {
     g.resolveLinkedInAccountForWrite.mockImplementation(async (_u: string, id: string) => (id === 'own-new' ? { ownerUserId: 'user-1' } : null));
     li.listUserOwnedUnipileAccountIds.mockResolvedValue(['own-other', 'own-new']);
     li.getAccountMemberId.mockImplementation(async (id: string) => (id === 'own-new' ? 'member-of-own-1' : 'somebody-else'));
+    li.resolveAccountId.mockResolvedValue('own-new'); // the owner's live account, as the lookup finds it
     replies = [reply];
     await tick();
     expect(li.getMessagesWithContact).toHaveBeenCalledWith('prov-ada', 'own-new', { oneToOne: true });
@@ -786,7 +787,7 @@ describe('a LinkedIn reply stops the sequence', () => {
     li.getAccountMemberId.mockResolvedValue('somebody-else');
     await tick();
     expect(li.getMessagesWithContact).not.toHaveBeenCalled();
-    held(6);
+    held(0.5); // no account of the owner's own can send it: the step waits for one (every 30 minutes), with no LinkedIn read
   });
 
   it('before anybody was written to: no profile lookup for the whole list, and nothing is held', async () => {
@@ -1049,7 +1050,7 @@ describe('round 2 of the review', () => {
     expect(rows.e1.linkedInAccountId).toBe('own-1');
     (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'prov-ada' });
     await tick();
-    expect(li.sendMessage).toHaveBeenCalledWith('own-9', 'prov-ada', false, 'Thanks Ada', { targetChecked: true });
+    expect(li.sendMessage).toHaveBeenCalledWith('own-9', 'prov-ada', false, 'Thanks Ada', { targetChecked: true, sendTimeoutMs: 30_000 });
   });
 
   it('a pinned account that is gone: the step waits, then is passed over and the owner told; the account that wrote is not used instead', async () => {
@@ -1210,29 +1211,94 @@ describe('final review', () => {
       expect(li.sendMessage.mock.calls.length).toBeGreaterThan(1);
     });
 
-    it('a send that hangs: the pass completes after 30 seconds, and the message is never sent again (it may have arrived)', async () => {
-      waitingLeads(2);
-      onList(new Set([idOf(0), idOf(1)]));
-      li.sendMessage.mockImplementation(() => new Promise(() => {})); // never answers
-      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'Date'] });
-      try {
-        const pass = processDueEnrollments();
-        for (let i = 0; i < 2; i++) {
-          await new Promise((r) => setImmediate(r));
-          for (let k = 0; k < 50; k++) await Promise.resolve();
-          jest.advanceTimersByTime(30 * 1000);
-          for (let k = 0; k < 50; k++) await Promise.resolve();
-        }
-        await jest.runOnlyPendingTimersAsync();
-        await pass;
-      } finally {
-        jest.useRealTimers();
+    const attempted = (error: any) => Object.assign(error, { sendAttempted: true });
+
+    it('a send that hangs (given up after 30 seconds, once the send was called): counted as sent with a note, keeps its daily slot, never sent again', async () => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
+      onList(new Set([idOf(1)]));
+      li.sendMessage.mockRejectedValue(attempted(Object.assign(new Error('LinkedIn did not answer within 30 seconds'), { isTimeout: true, structuredError: { code: 'ETIMEDOUT', isTimeout: true } })));
+      await tick();
+      expect(li.sendMessage).toHaveBeenCalledWith('own-1', idOf(1), false, expect.any(String), { targetChecked: true, sendTimeoutMs: 30_000 });
+      expect(rows.e1.currentStep).toBe(2);
+      told('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.');
+      expect(g.releaseLinkedInDailySlot).not.toHaveBeenCalled();
+      expect(db.setEnrollmentLinkedInSender).toHaveBeenCalled(); // the conversation is watched as after a send
+      expect(li.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['a failure before the send (the send was never called)', () => refused('errors/unexpected_error', 500)],
+      ['a network error before the send', () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', structuredError: { code: 'ECONNREFUSED' } })],
+      ['a 503 from the send (not taken)', () => attempted(refused('errors/service_unavailable', 503))],
+      ['a refused connection from the send', () => attempted(Object.assign(new Error('connect ECONNREFUSED'), { structuredError: { code: 'ECONNREFUSED' } }))],
+      ['an unknown host from the send', () => attempted(Object.assign(new Error('getaddrinfo ENOTFOUND'), { structuredError: { code: 'ENOTFOUND' } }))],
+    ])('%s: not sent, waits 30 minutes (the account backs off for the hour), the daily slot given back; sent once LinkedIn answers', async (_n, error) => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
+      onList(new Set([idOf(1)]));
+      li.sendMessage.mockRejectedValueOnce(error());
+      await tick();
+      expect(rows.e1.currentStep).toBe(1);
+      expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(30 * 60 * 1000);
+      expect(rows.e1.stepNotes).toBeUndefined();
+      expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+      await tick();
+      expect(li.sendMessage).toHaveBeenCalledTimes(1); // still backing off
+      li.sendMessage.mockResolvedValue(undefined);
+      clock = NOW + HOUR + 1000;
+      await processDueEnrollments();
+      expect(li.sendMessage).toHaveBeenCalledTimes(2);
+      expect(rows.e1.currentStep).toBe(2);
+    });
+
+    it('an outage (502 from the send for everybody): one person counted as maybe sent, the rest wait for the hour; then they are sent', async () => {
+      waitingLeads(10);
+      onList(new Set(Array.from({ length: 10 }, (_v, i) => idOf(i))));
+      li.sendMessage.mockRejectedValue(attempted(refused('errors/unexpected_error', 502)));
+      await passAll();
+      expect(li.sendMessage).toHaveBeenCalledTimes(1);
+      const maybe = (Object.values(rows) as any[]).filter((r) => r.currentStep === 2);
+      expect(maybe).toHaveLength(1);
+      expect(maybe[0].stepNotes[0].note).toBe('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.');
+      for (let t = 5; t < 60; t += 5) {
+        clock = NOW + t * 60 * 1000;
+        await processDueEnrollments();
       }
-      for (const r of Object.values(rows) as any[]) {
-        expect(r.currentStep).toBe(2);
-        expect(r.stepNotes[0].note).toBe('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.');
-      }
-      expect(second()).toBe(2);
+      expect(li.sendMessage).toHaveBeenCalledTimes(1);
+      li.sendMessage.mockResolvedValue(undefined);
+      clock = NOW + HOUR + 1000;
+      await processDueEnrollments();
+      expect(second()).toBe(10);
+      expect((Object.values(rows) as any[]).every((r) => r.currentStep >= 2)).toBe(true);
+    });
+
+    it('waiting on the account\'s hourly pace or daily limit: no reply check and no send at any look, nothing reserved', async () => {
+      waitingLeads(3);
+      onList(new Set([idOf(0), idOf(1), idOf(2)]));
+      g.peekLinkedInWriteRoom.mockReturnValue({ gate: 'write_pacer', reason: 'paced' });
+      for (let i = 0; i < 6; i++) await passAll();
+      expect(li.getMessagesWithContact).not.toHaveBeenCalled();
+      expect(li.sendMessage).not.toHaveBeenCalled();
+      expect(g.paceLinkedInWrite).not.toHaveBeenCalled();
+      expect((Object.values(rows) as any[]).every((r) => r.currentStep === 1)).toBe(true);
+      g.peekLinkedInWriteRoom.mockReturnValue(null);
+      li.sendMessage.mockResolvedValue(undefined);
+      await halfHourly(() => second() === 3);
+      expect(li.getMessagesWithContact).toHaveBeenCalled();
+    });
+
+    it('waiting on the daily limit: the leads come due spread over the half hour after midnight UTC', async () => {
+      waitingLeads(20);
+      onList(new Set(Array.from({ length: 20 }, (_v, i) => idOf(i))));
+      g.peekLinkedInWriteRoom.mockReturnValue({ gate: 'daily_volume', reason: 'used up' });
+      await passAll();
+      const today = new Date(); // the worker's snooze reads the real clock (only Date.now is mocked here)
+      const midnight = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + 1);
+      const at = (Object.values(rows) as any[]).map((r) => Date.parse(r.nextSendAt) - midnight);
+      expect(Math.min(...at)).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...at)).toBeLessThan(30 * 60 * 1000);
+      expect(new Set(at).size).toBeGreaterThan(1);
     });
 
     it('two servers, one with a copy read before the other sent the step: the message goes once', async () => {
@@ -1266,7 +1332,6 @@ describe('final review', () => {
         ['cannot be messaged', refused('errors/cant_send_message', 422), 'LinkedIn message not sent: LinkedIn does not let your account send this person a message.'],
         ['invalid parameters', refused('errors/invalid_parameters', 400), 'LinkedIn message not sent: LinkedIn refused the message for this person (invalid_parameters).'],
         ['any other refusal about this person', refused('errors/unprocessable_entity', 422), 'LinkedIn message not sent: LinkedIn refused the message for this person (unprocessable_entity).'],
-        ['a server error (it may have gone out)', refused('errors/unexpected_error', 500), 'LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.'],
       ])('%s: passed over at once, told, never tried again', async (_n, error, note) => {
         li.sendMessage.mockRejectedValue(error);
         await tick();
@@ -1336,8 +1401,21 @@ describe('final review', () => {
       (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'ACoAAB000000000000000000000000000000001' });
       li.sendMessage.mockResolvedValue(undefined);
       await tick();
-      expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'ACoAAB000000000000000000000000000000001', false, expect.any(String), { targetChecked: true });
+      expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'ACoAAB000000000000000000000000000000001', false, expect.any(String), { targetChecked: true, sendTimeoutMs: 30_000 });
       expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+      expect(rows.e1.currentStep).toBe(2);
+    });
+
+    it('on the list by the address under an id of another form: one profile read, counted in the pass, then sent to the id it gives', async () => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: undefined } };
+      seq.exitConditions.onLinkedInReply = false;
+      (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'ada-lovelace' });
+      li.getLinkedInProfile.mockResolvedValue(profile({ provider_id: 'ACoAAB000000000000000000000000000000007', network_distance: 'FIRST_DEGREE' }));
+      li.sendMessage.mockResolvedValue(undefined);
+      await tick();
+      expect(li.getLinkedInProfile).toHaveBeenCalledTimes(1);
+      expect(li.sendMessage).toHaveBeenCalledWith('own-1', 'ACoAAB000000000000000000000000000000007', false, expect.any(String), { targetChecked: true, sendTimeoutMs: 30_000 });
       expect(rows.e1.currentStep).toBe(2);
     });
 
