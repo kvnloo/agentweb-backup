@@ -793,12 +793,12 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
   const REPLIED_AT = '2026-12-02T10:00:00.000Z';
   const SCOPE = 'user:user-1'; // the owner has no organisation
   const { setOutreachStoreClient, getStop, markStop, resumeStop } = jest.requireActual('../services/outreachStopStore');
-  const { resetReplyStopModeCache } = jest.requireActual('../services/replyOptOutMode');
+  const { resetReplyStopModeCache, expireReplyStopModeCache } = jest.requireActual('../services/replyOptOutMode');
   const { fakeOutreachStoreClient } = jest.requireActual('../services/__tests__/helpers/fakeOutreachStoreClient');
   let store: any;
   let lead: any;
   const setModes = (stop: string | null | Error, optOut = 'mark') => {
-    resetReplyStopModeCache();
+    if (stop instanceof Error) expireReplyStopModeCache(); else resetReplyStopModeCache(); // an outage keeps the last good value
     (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) => {
       if (name === 'reply_opt_out_mode') return { settingValue: optOut };
       if (name !== 'reply_stops_outreach_mode') return settingsService.getSetting(name);
@@ -914,7 +914,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
   });
 
-  it('mark: when the stop cannot be read the step waits half an hour; with the setting unreadable only somebody stopped is stopped', async () => {
+  it('mark: when the stop cannot be read the step waits half an hour; with the setting unreadable after mark only somebody stopped is stopped', async () => {
     store.fail.batchGet = { code: 'InternalServerError', times: 1 };
     await processDueEnrollments();
     expect(mockSend).not.toHaveBeenCalled();
@@ -932,11 +932,22 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
   });
 
+  it('with the setting unreadable and never read as mark (detect before), nobody is kept out: as before this setting', async () => {
+    setModes('detect');
+    await markStop(SCOPE, LEAD, { at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    await processDueEnrollments();
+    setModes(new Error('settings down'));
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalledWith('e1', 'replied');
+  });
+
   it('what a sequence sends is recorded as outreach by the id Gmail gave it, and nothing is added to the message', async () => {
     await processDueEnrollments();
     expect(Buffer.from(mockSend.mock.calls[0][0].requestBody.raw, 'base64url').toString()).not.toMatch(/X-Send-Ref/i);
     await new Promise((r) => setImmediate(r)); // the record is detached from the send
-    expect([...store.items.values()]).toEqual([expect.objectContaining({ pk: `outreach-sent#${encodeURIComponent(MAILBOX)}#gm-1`, userId: 'user-1' })]);
+    expect([...store.items.values()]).toEqual([expect.objectContaining({ pk: `outreach-sent#${encodeURIComponent(MAILBOX)}#gm-1`, userId: 'user-1', recipients: [expect.stringMatching(/^[0-9a-f]{64}$/)] })]);
+    expect(JSON.stringify([...store.items.values()])).not.toContain(LEAD); // the lead's address is kept only as a keyed digest
   });
 
   it('a send whose record cannot be written still counts as sent (it went out), and the failure is logged and counted', async () => {

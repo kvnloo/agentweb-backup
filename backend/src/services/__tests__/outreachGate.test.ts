@@ -250,39 +250,29 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
 describe('a recipient who replied to our outreach', () => {
   const input = { userIds: ['u1'], recipients: ['a@x.com'] };
   const R = (address: string, kind: 'replied' | 'not_interested' = 'replied') => ({ address, kind });
+  const TAIL = 'so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on the contact page in the CRM.';
   beforeEach(() => { mockTrust.mockReset().mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]); jest.spyOn(console, 'error').mockImplementation(() => {}); });
   afterEach(() => jest.restoreAllMocks());
 
-  it('is refused by default (policy never), with or without the acknowledgement, and the refusal names no other way to reach them', async () => {
+  it('is refused, attended or not, with or without the acknowledgement; the refusal names no other way to reach them', async () => {
     mockStopped.mockResolvedValue([R('a@x.com')]);
-    for (const ack of [true, false]) expect(await outreachGateRefusal(input, ack, { userId: 'u1' })).toMatchObject({ success: false, blocked: true, reason: 'replied', code: 409 });
-    const error = (await outreachGateRefusal(input, true, {}))!.error;
-    expect(error).toBe('Not sent: a@x.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way. Tell the user. Only a person can bring them back, on the contact page in the CRM.');
-    expect(error).not.toMatch(/email tool|reply_to_message_id|send_email|linkedin/i);
+    for (const ack of [true, false]) for (const unattended of [true, false]) {
+      const refusal = await outreachGateRefusal(input, ack, { userId: 'u1', unattended });
+      expect(refusal).toMatchObject({ success: false, blocked: true, reason: 'replied', code: 409 });
+      expect(refusal!.error).toBe(`Not sent: a@x.com replied to one of your outreach emails, ${TAIL}`);
+      expect(refusal!.error).not.toMatch(/email tool|reply_to_message_id|send_email|linkedin/i);
+    }
     expect(mockStopped).toHaveBeenLastCalledWith(['u1'], ['a@x.com']);
   });
 
-  it('nobody directing the run: the refusal says not to retry', async () => {
-    mockStopped.mockResolvedValue([R('a@x.com')]);
-    expect((await outreachGateRefusal(input, false, { unattended: true }))!.error).toContain('Nobody is directing this run: do not retry, and report them as not sent.');
-    expect((await outreachGateRefusal(input, false, { noUser: true }))!.error).toContain('Nobody is directing this run');
+  it('somebody not interested is refused the same way, named as such', async () => {
+    mockStopped.mockResolvedValue([R('b@x.com', 'not_interested')]);
+    expect((await outreachGateRefusal({ userIds: ['u1'], recipients: ['b@x.com'] }, false, {}))!.error).toBe(`Not sent: b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
   });
 
-  it('policy directed: somebody who replied may be written to, and the caller is told how many; somebody not interested never, named alone', async () => {
-    mockStopped.mockResolvedValue([R('a@x.com')]);
-    const directed = { toStopped: 0 };
-    expect(await outreachGateRefusal({ ...input, stopPolicy: 'directed' }, false, { directed })).toBeNull();
-    expect(directed.toStopped).toBe(1);
-    mockStopped.mockResolvedValue([R('a@x.com'), R('b@x.com', 'not_interested')]);
-    const refusal = await outreachGateRefusal({ userIds: ['u1'], recipients: ['a@x.com', 'b@x.com'], stopPolicy: 'directed' }, false, { directed: { toStopped: 0 } });
-    expect(refusal).toMatchObject({ reason: 'replied', code: 409 });
-    expect(refusal!.error).toBe('Not sent: b@x.com said they are not interested, or asked you to stop, so automated outreach to them is stopped. Do not try to reach them another way. Tell the user. Only a person can bring them back, on the contact page in the CRM.');
-  });
-
-  it('a check that fails refuses too, whatever the policy', async () => {
+  it('a check that fails refuses too', async () => {
     mockStopped.mockRejectedValue(new Error('down'));
     expect(await outreachGateRefusal(input, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });
-    expect(await outreachGateRefusal({ ...input, stopPolicy: 'directed' }, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });
   });
 
   it('a send to one lead asks only about its own address (o\'brien@ also reads as brien@, which may be somebody else who replied)', async () => {
@@ -296,9 +286,9 @@ describe('a recipient who replied to our outreach', () => {
   it('reads right for one person, for several, and for both kinds', async () => {
     mockStopped.mockResolvedValue([R('a@x.com'), R('b@x.com')]);
     const two = (await outreachGateRefusal({ ...input, recipients: ['a@x.com', 'b@x.com'] }, false, {}))!.error;
-    expect(two).toContain('a@x.com, b@x.com replied to one of your outreach emails, so automated outreach to them is stopped.');
+    expect(two).toBe(`Not sent: a@x.com, b@x.com replied to one of your outreach emails, ${TAIL}`);
     mockStopped.mockResolvedValue([R('a@x.com'), R('b@x.com', 'not_interested')]);
     expect((await outreachGateRefusal({ ...input, recipients: ['a@x.com', 'b@x.com'] }, false, {}))!.error)
-      .toContain('a@x.com replied to one of your outreach emails; b@x.com said they are not interested, or asked you to stop, so automated outreach to them is stopped.');
+      .toBe(`Not sent: a@x.com replied to one of your outreach emails; b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
   });
 });

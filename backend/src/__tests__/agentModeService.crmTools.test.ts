@@ -2691,7 +2691,7 @@ describe('AgentModeService - CRM Tools', () => {
         mockStoppedRecipients.mockResolvedValue([]);
       });
 
-      it('ENG-3401: recorded as outreach (a reply to it stops them) only when the recipient is a lead of ours; when that cannot be read, recorded', async () => {
+      it('ENG-3401: recorded as outreach (a reply to it stops them) only for the recipient that is a lead of ours; when that cannot be read, for the `to` address', async () => {
         jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue({
           success: true, senders: [{ id: 'sender-g', email: 'me@gmail.com', fromName: 'M', senderType: 'gmail', gmailAccountId: 'me@gmail.com' }], defaultSenderId: 'sender-g',
         });
@@ -2700,9 +2700,9 @@ describe('AgentModeService - CRM Tools', () => {
         mockOurLeadRows.mockResolvedValue([]);
         expect(await send()).toMatchObject({ success: true });
         expect(outreachFlag()).toBeUndefined();
-        mockOurLeadRows.mockResolvedValue([{ listId: 'l', leadId: 'x' }]);
+        mockOurLeadRows.mockImplementation(async (_u: string[], a: string) => (a === 'lead@practice.com' ? [{ listId: 'l', leadId: 'x' }] : []));
         expect(await send()).toMatchObject({ success: true });
-        expect(outreachFlag()).toBe(true);
+        expect(outreachFlag()).toEqual({ leads: ['lead@practice.com'] }); // recorded for the lead only (this tool takes one recipient; gmailService never records Cc)
         mockOurLeadRows.mockRejectedValue(new Error('down'));
         expect(await send()).toMatchObject({ success: true });
         expect(outreachFlag()).toBe(true);

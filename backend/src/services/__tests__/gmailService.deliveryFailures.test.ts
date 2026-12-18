@@ -207,10 +207,17 @@ describe('gmailService: an outreach send is recorded, nothing is added to it (EN
     const plain = await raw({});
     expect(record()).not.toHaveBeenCalled();
     const outreach = await raw({ outreach: true });
-    expect(record()).toHaveBeenCalledWith('me@gmail.com', 's1', 'u1');
+    expect(record()).toHaveBeenCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com']);
     const strip = (m: string) => m.replace(/^(Message-ID|Date):.*\r\n/gim, '').replace(/boundary_[\w.-]+/g, 'B');
     expect(strip(outreach)).toBe(strip(plain));
     expect(outreach).not.toMatch(/X-Send-Ref/i);
+  });
+
+  it('only the leads are recorded with the send: the `to` addresses (never Cc or Bcc), or the leads the caller names', async () => {
+    await raw({ to: 'Pat <pat@x.com>, sam@x.com', cc: 'boss@x.com', bcc: 'me2@x.com', outreach: true });
+    expect(record()).toHaveBeenLastCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com', 'sam@x.com']);
+    await raw({ to: 'pat@x.com, colleague@x.com', outreach: { leads: ['pat@x.com'] } });
+    expect(record()).toHaveBeenLastCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com']);
   });
 
   it('the send never waits for the record: storage that hangs does not hold it up (the record is detached; outreachStopStore counts failures)', async () => {

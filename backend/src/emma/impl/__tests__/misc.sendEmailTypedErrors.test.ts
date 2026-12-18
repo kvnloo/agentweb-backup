@@ -80,7 +80,7 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
     mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);
     await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
-    expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: true });
+    expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: { leads: ['lead@example.test'] } });
     expect(mockOurLeadRows).toHaveBeenCalledWith(['u1'], 'lead@example.test');
     mockOurLeadRows.mockResolvedValue([]);
     await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));

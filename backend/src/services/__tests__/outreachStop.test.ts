@@ -13,7 +13,7 @@ jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
 import { crmDb, orgDb, userDb } from '../db';
 import { canAccessCrmList } from '../crmAccessControl';
 import {
-  enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients,
+  enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients, xDmRefusal,
 } from '../outreachStop';
 import { getStop, markStop, setOutreachStoreClient } from '../outreachStopStore';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
@@ -69,6 +69,14 @@ describe('recording a reply', () => {
     store.fail.get = { code: 'InternalServerError', times: 1 };
     expect(await reply(1)).toEqual({ stopped: 0, failed: 1 });
     expect(await reply(1)).toEqual({ stopped: 1, failed: 0 });
+  });
+
+  it('a reply with no readable time is skipped and logged, never stamped "now" (an old reply read again would undo a bring-back)', async () => {
+    for (const receivedAt of [undefined, '', 'yesterday']) {
+      expect(await markOutreachStop('owner', PAT, { receivedAt, kind: 'replied', replyId: 'r-notime' })).toEqual({ stopped: 0, failed: 0, skipped: true });
+    }
+    expect(await getStop('org:org', PAT)).toBeNull();
+    expect((console.warn as jest.Mock).mock.calls.flat().join(' ')).not.toContain(PAT);
   });
 
   it('an address that is not one plain mailbox is not recorded', async () => {
@@ -200,6 +208,21 @@ describe('bringing back', () => {
     expect(await stoppedOf(['mate'], [PAT])).toEqual([]);
   });
 
+  it('the own older stop of any current member is lifted too, whoever brings them back (the organisation sees them through that member)', async () => {
+    await reply(3);
+    await markStop('user:mate', PAT, { at: T(1), kind: 'replied', replyId: 'solo-days' });
+    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 2, failed: 0 });
+    expect(orgDb.getOrgMembers).toHaveBeenCalledWith('org');
+    expect(await stoppedOf(['mate'], [PAT])).toEqual([]);
+  });
+
+  it('the member list cannot be read: failed, nothing lifted', async () => {
+    await reply(1);
+    (orgDb.getOrgMembers as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await resumeOutreach(['owner'], find('a'), 'p')).toEqual({ resumed: 0, failed: 1 });
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
+  });
+
   it('the stop cannot be read: failed, nothing lifted, the display copy kept', async () => {
     await reply(1);
     store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
@@ -219,15 +242,38 @@ describe('LinkedIn sends to a lead', () => {
     (canAccessCrmList as jest.Mock).mockImplementation(async (_u: string, list: any) => list.userId !== 'another-customer');
     db.findLeadsByLinkedin.mockImplementation(async (value: string) => structuredClone(rows.filter((r) => r.linkedin && r.linkedin === value)));
   });
-  it('refused for somebody who replied, or who is do-not-contact; goes for anybody else', async () => {
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
+  it('mark: refused for a named lead who replied, or who is do-not-contact; goes for anybody else (the named lead with its profile URL)', async () => {
+    find('a').linkedin = URL;
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a', URL)).toBeNull();
     await reply(1);
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toMatchObject({ blocked: true, reason: 'replied' });
+    const refusal = await linkedInLeadRefusal('owner', 'l1', 'a', URL);
+    expect(refusal).toMatchObject({ blocked: true, reason: 'replied' });
+    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.');
     find('b').contactStatus = 'do-not-contact';
     find('b').listId = 'l1';
-    expect(await linkedInLeadRefusal('owner', 'l1', 'b')).toMatchObject({ blocked: true, reason: 'do_not_contact' });
+    expect(await linkedInLeadRefusal('owner', 'l1', 'b', 'https://www.linkedin.com/in/bee')).toMatchObject({ blocked: true, reason: 'do_not_contact' });
   });
-  it('no lead named: the lead is found by profile URL, as stored or in its canonical form; only our own leads count', async () => {
+  it('mark: judged by who it reaches: a harmless named lead with the profile URL of a lead who replied, or who is do-not-contact, is refused', async () => {
+    rows.push(row('fresh', { email: 'fresh@acme.com' }));
+    find('a').linkedin = URL;
+    await reply(1);
+    expect(await linkedInLeadRefusal('owner', 'l1', 'fresh', URL)).toMatchObject({ reason: 'replied' });
+    rows = rows.filter((r) => r.leadId !== 'a');
+    rows.push(row('dnc', { email: 'dnc@acme.com', linkedin: URL, contactStatus: 'do-not-contact' }));
+    expect(await linkedInLeadRefusal('owner', 'l1', 'fresh', URL)).toMatchObject({ reason: 'do_not_contact' });
+  });
+  it('mark: refused when the named lead is missing or on a list the caller cannot use, even with a profile URL', async () => {
+    const missing = await linkedInLeadRefusal('owner', 'l1', 'nobody', URL);
+    expect(missing).toMatchObject({ reason: 'replied_unverified' });
+    expect(missing!.error).toBe('Not sent: the CRM lead named by list_id and lead_id was not found, or is not on a list you can use, so whether this person replied to earlier outreach cannot be checked. Check list_id and lead_id, or send it with the profile URL alone.');
+    expect(await linkedInLeadRefusal('owner', 'theirs', 'x', URL)).toMatchObject({ reason: 'replied_unverified' });
+  });
+  it('mark: a named lead with a provider id only is refused: nothing ties the provider id to that lead', async () => {
+    const refusal = await linkedInLeadRefusal('owner', 'l1', 'a', undefined);
+    expect(refusal).toMatchObject({ reason: 'replied_unverified' });
+    expect(refusal!.error).toBe("Not sent: a provider id cannot be matched to the CRM lead, so whether this person replied to earlier outreach cannot be checked. Send it again with the lead's profile URL as well.");
+  });
+  it('mark: no lead named: the lead is found by profile URL, as stored or in its canonical form; only our own leads count', async () => {
     find('a').linkedin = URL; // stored without the trailing slash
     await reply(1);
     expect(await linkedInLeadRefusal('owner', undefined, undefined, 'HTTP://linkedin.com/in/pat/?trk=x')).toMatchObject({ reason: 'replied' });
@@ -235,30 +281,66 @@ describe('LinkedIn sends to a lead', () => {
     rows = [row('x', { listId: 'theirs', userId: 'another-customer', linkedin: URL, contactStatus: 'do-not-contact' })];
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull(); // another customer's lead says nothing here
   });
-  it('without a lead or a profile URL (a provider id only) refused while the setting stops anybody; as before otherwise', async () => {
-    expect(await linkedInLeadRefusal('owner', undefined, undefined, undefined)).toMatchObject({ blocked: true, reason: 'replied_unverified' });
-    expect((await linkedInLeadRefusal('owner', 'l1', undefined, undefined))?.error).toContain('Send it again with the profile URL');
-    mockMode.mockResolvedValue('detect');
+  it('mark: without a lead or a profile URL (a provider id only) refused', async () => {
+    const refusal = await linkedInLeadRefusal('owner', undefined, undefined, undefined);
+    expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    expect(refusal!.error).toBe('Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.');
+  });
+  it.each(['off', 'detect'])('%s: as before this setting, except a named lead that is do-not-contact; nothing is looked up by profile URL', async (mode) => {
+    mockMode.mockResolvedValue(mode);
+    find('a').linkedin = URL;
+    await markStop('org:org', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
     expect(await linkedInLeadRefusal('owner', undefined, undefined, undefined)).toBeNull();
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull();
-    expect(db.findLeadsByLinkedin).not.toHaveBeenCalled(); // a profile-only send in detect reads nothing, as before
-  });
-  it('a list the caller cannot see: nothing to check here', async () => {
-    await reply(1);
-    (canAccessCrmList as jest.Mock).mockResolvedValue(false);
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toBeNull();
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a', undefined)).toBeNull();
+    expect(await linkedInLeadRefusal('owner', 'l1', 'nobody', URL)).toBeNull();
+    expect(db.findLeadsByLinkedin).not.toHaveBeenCalled();
+    find('a').contactStatus = 'do-not-contact';
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a', undefined)).toMatchObject({ reason: 'do_not_contact' });
   });
   it('a read that fails refuses; while the setting stops nobody, the refusal speaks only of do-not-contact', async () => {
     db.getLeadById.mockRejectedValue(new Error('down'));
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a')).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    expect(await linkedInLeadRefusal('owner', 'l1', 'a', URL)).toMatchObject({ blocked: true, reason: 'replied_unverified' });
     mockMode.mockResolvedValue('off');
     const refusal = await linkedInLeadRefusal('owner', 'l1', 'a');
     expect(refusal).toMatchObject({ blocked: true, reason: 'do_not_contact_unverified' });
-    expect(refusal!.error).not.toMatch(/repl/i);
+    expect(refusal!.error).toBe('Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.');
   });
   it('so many rows share the profile that ours may be missing: refused as unverified', async () => {
     db.findLeadsByLinkedin.mockResolvedValue(Array.from({ length: 10 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'replied_unverified' });
+  });
+});
+
+describe('X messages to a lead', () => {
+  beforeEach(() => {
+    db.getLeadListById.mockImplementation(async (listId: string) => (listId === 'theirs' ? { listId, userId: 'another-customer' } : { listId, userId: 'owner' }));
+    (canAccessCrmList as jest.Mock).mockImplementation(async (_u: string, list: any) => list.userId !== 'another-customer');
+  });
+  it('mark: refused for a lead who replied, named by lead_email or by list_id and lead_id; anybody else goes', async () => {
+    expect(await xDmRefusal('owner', 'owner', { lead_email: PAT })).toBeNull();
+    await reply(1);
+    const refusal = await xDmRefusal('owner', 'owner', { lead_email: 'Pat@Acme.com' });
+    expect(refusal).toMatchObject({ blocked: true, reason: 'replied' });
+    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(await xDmRefusal('owner', 'owner', { list_id: 'l1', lead_id: 'a' })).toMatchObject({ reason: 'replied' });
+    expect(await xDmRefusal('owner', 'owner', { lead_email: 'someone@else.com' })).toBeNull();
+  });
+  it('mark: a named lead that is missing or not the caller\'s is refused; a message by handle alone is not checked (no lead stores a handle to look up)', async () => {
+    expect(await xDmRefusal('owner', 'owner', { list_id: 'theirs', lead_id: 'x' })).toMatchObject({ reason: 'replied_unverified' });
+    expect(await xDmRefusal('owner', 'owner', {})).toBeNull();
+  });
+  it.each(['off', 'detect'])('%s: nothing is checked or read', async (mode) => {
+    mockMode.mockResolvedValue(mode);
+    await markStop('org:org', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+    store.calls = {};
+    expect(await xDmRefusal('owner', 'owner', { lead_email: PAT, list_id: 'l1', lead_id: 'a' })).toBeNull();
+    expect(store.calls).toEqual({});
+    expect(db.getLeadById).not.toHaveBeenCalled();
+  });
+  it('a read that fails refuses', async () => {
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    expect(await xDmRefusal('owner', 'owner', { lead_email: PAT })).toMatchObject({ reason: 'replied_unverified' });
   });
 });
 
