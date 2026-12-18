@@ -377,7 +377,8 @@ export const register = async (req: Request, res: Response) => {
     const registrationVisitorId = req.body?.visitorId;
     void (async () => {
       await linkVisitorToAccount(newUser, "registration_completed", registrationVisitorId).catch(() => false);
-      await emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+      // Same stored createdAt as the link above, so both writes key the same account row (Opslane P1).
+      await emitAppSignal({ userId, createdAt: newUser.createdAt || new Date().toISOString() }, "registration_completed", { method: "password" });
     })().catch(() => undefined);
 
     res.status(201).json({
