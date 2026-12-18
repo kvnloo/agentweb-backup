@@ -903,6 +903,50 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
   return items;
 }
 
+/**
+ * ENG-3261: what a worker pass judged the enrollment on: the step it worked and the claim it took (`claimedAt` as claimEnrollment wrote it). A write made
+ * under it lands only while the row is still active, at that step and still under that claim. A pass that outlived its claim (another server took the stale
+ * claim and moved the enrollment on, or is working it now) never rewinds or overwrites what that server wrote.
+ */
+export interface EnrollmentPassGuard {
+  step: number;
+  claimedAt?: string;
+}
+
+/** The condition and values a guarded write adds. */
+function passCondition(guard: EnrollmentPassGuard): { ConditionExpression: string; names: Record<string, string>; values: Record<string, unknown> } {
+  return {
+    ConditionExpression: `#gPassStatus = :gPassActive AND currentStep = :gPassStep${guard.claimedAt ? ' AND claimedAt = :gPassClaim' : ''}`,
+    names: { '#gPassStatus': 'status' },
+    values: { ':gPassActive': 'active', ':gPassStep': guard.step, ...(guard.claimedAt ? { ':gPassClaim': guard.claimedAt } : {}) },
+  };
+}
+
+/**
+ * Runs an enrollment update, guarded when a guard is given. False (and one log line) when the row moved on since the pass took it: nothing is written then.
+ * Any other failure is thrown, as before.
+ */
+async function updateEnrollment(params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard?: EnrollmentPassGuard): Promise<boolean> {
+  if (!guard) {
+    await dynamodb.update(params).promise(); // exactly the write it always was
+    return true;
+  }
+  const { ConditionExpression, names, values } = passCondition(guard);
+  try {
+    await dynamodb.update({
+      ...params,
+      ConditionExpression,
+      ExpressionAttributeNames: { ...(params.ExpressionAttributeNames ?? {}), ...names },
+      ExpressionAttributeValues: { ...(params.ExpressionAttributeValues ?? {}), ...values },
+    }).promise();
+    return true;
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+    console.log(`[dripSequenceDb] Enrollment ${params.Key.enrollmentId} moved on since this pass took it at step ${guard.step}: ${what} not written`);
+    return false;
+  }
+}
+
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
 async function snoozeEnrollment(
   enrollmentId: string,
@@ -921,6 +965,8 @@ async function snoozeEnrollment(
    * read); a streak found earlier leaves the later ones as they are (they were not reached).
    */
   unreadable: 'mailbox' | 'linkedIn' | 'profile' = 'mailbox',
+  /** ENG-3261: written only while the row is where the pass judged it (see EnrollmentPassGuard). When it moved on, nothing is written. */
+  guard?: EnrollmentPassGuard,
 ): Promise<void> {
   if (mailboxUnreadable === 'keep') {
     // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over, and so is the streak of failed reads: a later
@@ -964,14 +1010,14 @@ async function snoozeEnrollment(
   }
   const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt']
     : unreadable === 'linkedIn' ? ['linkedInDeferredAt', 'linkedInDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
-  await dynamodb.update({
+  await updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
       ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
       : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
     ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
-  }).promise();
+  }, 'its snooze', guard);
 }
 
 const SENDER_REFUSAL_EMAIL_EVERY_MS = 24 * 60 * 60 * 1000;
@@ -1115,24 +1161,31 @@ async function clearSenderRefusal(sequenceId: string, key: string): Promise<void
   }
 }
 
-/** ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). */
-async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number, pausedMs = 0, reason = ''): Promise<void> {
-  await dynamodb.update({
+/**
+ * ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). With a guard,
+ * only while the row is still at that step under the pass's claim: a pass that outlived its claim never pulls a step another server already moved on back to
+ * a few minutes from now, nor leaves its reason on it. False when it moved on: nothing written.
+ */
+async function waitForLinkedIn(
+  enrollmentId: string, retryAt: string, since: string, step: number, pausedMs = 0, reason = '', guard?: EnrollmentPassGuard,
+): Promise<boolean> {
+  return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused, linkedInWaitReason = :why'
       + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
     ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs, ':why': reason },
-  }).promise();
+  }, 'its LinkedIn wait', guard);
 }
 
-async function setEnrollmentStepNotes(enrollmentId: string, stepNotes: SequenceStepNote[]): Promise<void> {
-  await dynamodb.update({
+/** The whole list is written from the pass's copy: with a guard, never over notes another server wrote since. False when the row moved on. */
+async function setEnrollmentStepNotes(enrollmentId: string, stepNotes: SequenceStepNote[], guard?: EnrollmentPassGuard): Promise<boolean> {
+  return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: 'SET stepNotes = :notes',
     ExpressionAttributeValues: { ':notes': stepNotes },
-  }).promise();
+  }, 'its step note', guard);
 }
 
 async function advanceEnrollment(
@@ -1148,10 +1201,12 @@ async function advanceEnrollment(
   delivered: boolean = true,
   /** Written in the same update that advances the step, so a sent step never lacks its ids. */
   emailSend?: SequenceEmailSend,
+  /** ENG-3261: only while the row is still where the pass judged it (see EnrollmentPassGuard). When it moved on, nothing is written. */
+  guard?: EnrollmentPassGuard,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
   const recordSend = delivered && emailSend;
-  await dynamodb.update({
+  await updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
@@ -1163,7 +1218,7 @@ async function advanceEnrollment(
       ...(delivered ? { ':sent': now() } : {}),
       ...(recordSend ? { ':none': [], ':send': [emailSend] } : {}),
     },
-  }).promise();
+  }, 'its move to the next step', guard);
 }
 
 async function completeEnrollment(
@@ -1175,10 +1230,12 @@ async function completeEnrollment(
   delivered: boolean = true,
   /** ENG-3401: written as `exitNote` only when given (every other exit writes exactly what it did before). */
   exitNote?: string,
+  /** ENG-3261: see advanceEnrollment. */
+  guard?: EnrollmentPassGuard,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
   const note = exitNote ? ', exitNote = :note' : '';
-  await dynamodb.update({
+  await updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
@@ -1192,7 +1249,7 @@ async function completeEnrollment(
       ...(delivered ? { ':sent': now() } : {}),
       ...(exitNote ? { ':note': exitNote } : {}),
     },
-  }).promise();
+  }, 'its completion', guard);
 }
 
 /**
@@ -1209,9 +1266,11 @@ async function claimEnrollment(
    * before another server sent the step and let go of its claim (or moved the step on to a later time) is not acted on, so the step is never sent twice.
    */
   atStep?: number,
+  /** ENG-3261: the claim's time, made by the caller: the pass keeps it as its claim (see EnrollmentPassGuard). Now when not given. */
+  claimAt: string = now(),
 ): Promise<boolean> {
   const staleThreshold = new Date(Date.now() - staleThresholdMs).toISOString();
-  const at = now();
+  const at = claimAt;
   try {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,

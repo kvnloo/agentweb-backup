@@ -12,7 +12,7 @@
  */
 
 import { heldSenderSetting } from './heldStepNote';
-import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
+import { dripSequenceDb, DripSequence, EnrollmentPassGuard, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
@@ -209,7 +209,9 @@ async function runDuePass(): Promise<DripPassStats> {
     let claimed: boolean;
     try {
       // Only while the row is still at the step and still due (ENG-3261): a copy read before another server sent this step is not acted on.
-      claimed = await dripSequenceDb.claimEnrollment(enrollment.enrollmentId, INSTANCE_ID, undefined, enrollment.currentStep);
+      const claimAt = new Date(Date.now()).toISOString();
+      claimed = await dripSequenceDb.claimEnrollment(enrollment.enrollmentId, INSTANCE_ID, undefined, enrollment.currentStep, claimAt);
+      if (claimed) enrollment.claimedAt = claimAt; // this pass's claim, as written: the LinkedIn step's writes are made only while it still holds (passGuard)
     } catch (err) {
       console.error(`[dripWorker] Failed to claim enrollment ${enrollment.enrollmentId}:`, err);
       continue;
@@ -263,8 +265,11 @@ async function runDuePass(): Promise<DripPassStats> {
       }
       if (err instanceof LinkedInStepWaitError) {
         const retryAt = new Date(Date.now() + err.retryMs).toISOString();
-        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why).catch(() => {});
-        console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
+        // ENG-3261: only while the row is still where this pass judged it: a pass that outlived its claim never pulls back a step another server moved on.
+        const written = await dripSequenceDb.waitForLinkedIn(
+          enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why, passGuard(enrollment),
+        ).catch(() => true);
+        if (written !== false) console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
         continue;
       }
       stats.errors++;
@@ -307,7 +312,9 @@ async function runDuePass(): Promise<DripPassStats> {
           // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
           const retryAt = new Date(Date.now() + ((linkedIn && (err as LinkedInReplyUnreadableError).retryMs) || NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS)).toISOString();
           // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
-          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt) : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable')).catch(() => {});
+          await (linkedIn
+            ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', passGuard(enrollment)) // ENG-3261: see waitForLinkedIn above
+            : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable')).catch(() => {});
           console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
@@ -316,7 +323,7 @@ async function runDuePass(): Promise<DripPassStats> {
         } else {
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
           const streak = continuous ? 'continue' : 'restart';
-          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, 'linkedIn') : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak)).catch(() => {});
+          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, 'linkedIn', passGuard(enrollment)) : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak)).catch(() => {});
           console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : `${what} not verifiable`})`);
         }
       } else if (err instanceof SenderLimitUnverifiedError) {
@@ -533,18 +540,21 @@ async function processEnrollment(
     const everDelivered = delivered
       || !!(enrollment as any).lastEmailSentAt
       || !!(enrollment as any).lastLinkedInSentAt;
+    // ENG-3261: after a LinkedIn step (its long reads and waits), only while the row is still where this pass judged it: never over a server that moved it on.
     await dripSequenceDb.completeEnrollment(
       enrollment.enrollmentId,
       everDelivered ? 'completed' : 'completed_no_sends',
       'completed',
       channel,
       delivered,
+      ...(linkedIn ? [passGuard(enrollment, false)] : []),
     );
   } else {
     const nextStep = sequence.steps[nextStepIndex];
     const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
     await dripSequenceDb.advanceEnrollment(
-      enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered, ...(emailSend ? [emailSend] : []),
+      enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
+      ...(emailSend ? [emailSend] : []), ...(linkedIn ? [undefined, passGuard(enrollment, false)] : []),
     );
   }
 
@@ -954,6 +964,17 @@ export function sameStepToSend(a: SequenceStep | undefined, b: SequenceStep | un
   return SENT_FIELDS.every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
 
+/**
+ * ENG-3261: where this pass judged the enrollment: the step it works and the claim it took (stamped on its copy when claimed). A LinkedIn step's writes land
+ * only while the row is still active at that step, so a pass that outlived its claim never pulls back a step another server moved on.
+ * A wait, snooze or hold note also needs the claim to be still this pass's: another server that took it over decides that step now. The record of what the
+ * step came to (moved on or completed, and its final note) does not: it may follow a request or message that went out, and is never lost to a later claim
+ * (a step whose send was not recorded would be sent again).
+ */
+function passGuard(enrollment: SequenceEnrollment, withClaim = true): EnrollmentPassGuard {
+  return { step: enrollment.currentStep, ...(withClaim && enrollment.claimedAt ? { claimedAt: enrollment.claimedAt } : {}) };
+}
+
 /** Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step. */
 async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string, hold = false): Promise<void> {
   const stepNumber = enrollment.currentStep + 1;
@@ -963,7 +984,8 @@ async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep
   const at = new Date().toISOString();
   try {
     const stepNotes = [...(enrollment.stepNotes ?? []), { stepNumber, stepName: step.name, note, at, ...(hold ? { hold: true } : {}) }];
-    await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes);
+    // The whole list is written from this pass's copy: only while the row is still at this step (a hold note: and under this pass's claim; see passGuard).
+    if ((await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes, passGuard(enrollment, hold))) === false) return;
     enrollment.stepNotes = stepNotes; // a final note in this same pass keeps this one
     await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
       eventType: 'linkedin.sequence.note',
