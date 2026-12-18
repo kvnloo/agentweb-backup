@@ -87,7 +87,7 @@ export function stoppedMessage(addresses: string[], notInterested: string[] = []
     ...(notInterested.length ? [`${notInterested.join(', ')} said they are not interested, or asked you to stop`] : []),
   ].join('; ');
   return `Not sent: ${who}, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. `
-    + 'Tell the user that only a person can bring them back, on the contact page in the CRM.';
+    + 'Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.';
 }
 export const stopUnverifiedMessage = 'Not sent: could not check whether a recipient has replied to earlier outreach, so nothing was sent. Tell the user and let them decide; do not retry in a loop and do not try to reach this person another way.';
 

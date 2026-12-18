@@ -36,6 +36,9 @@ const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
 const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r(?!\n)|[\u2028\u2029\u0085\u000b\u000c]/g, '\uFFFD').replace(/\r?\n[ \t]+(?=\S)/g, ' ');
 
+/** ENG-3401: a reply that stops automated outreach could not be recorded. The enrollment must neither exit nor send: it is deferred and read again. */
+class StopNotRecordedError extends Error { constructor(what: string) { super(what); this.name = 'StopNotRecordedError'; } }
+
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
   readonly accountLevel: boolean;
@@ -477,7 +480,7 @@ async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmai
   let inForce = false;
   for (const [i, m] of replies.entries()) {
     const marked = await markOutreachStop(enrollment.userId, person, { receivedAt: m.receivedAt, kind: answers[i] === 'other' ? 'replied' : 'not_interested', replyId: m.id }); // never throws: a failure of our database is `failed`, not an outage of the mailbox
-    if (marked.failed) throw new Error('a reply could not be recorded');
+    if (marked.failed) throw new StopNotRecordedError('a reply could not be recorded');
     if (marked.stopped) console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply stops automated outreach to this person`);
     if (!marked.lifted && !marked.skipped) inForce = true;
   }
@@ -511,7 +514,7 @@ async function optOutOrStop(enrollment: SequenceEnrollment, address: string, mes
   if (await markOptedOut(enrollment, address, message)) return 'unsubscribed';
   if ((await getReplyStopMode()) !== 'mark') return 'unsubscribed';
   const kept = await markOutreachStop(enrollment.userId, address, { receivedAt: message.receivedAt, kind: 'not_interested', replyId: message.id });
-  if (kept.failed) throw new Error('a request to stop could not be recorded');
+  if (kept.failed) throw new StopNotRecordedError('a request to stop could not be recorded');
   console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: do-not-contact could not be written; kept out of automated outreach instead`);
   return 'engagement';
 }
@@ -532,6 +535,7 @@ export async function checkNativeMailbox(
   let hardBounce = false;
   let provenHardBounce = false; // a status code names a missing recipient (see ThreadVerdict.bounceProven)
   let problem: string | null = null;
+  let stopNotRecorded: string | null = null; // ENG-3401: see StopNotRecordedError
   const newlyDown = new Set<string>();
   let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
 
@@ -582,6 +586,8 @@ export async function checkNativeMailbox(
           console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${verdict.bounce} bounce, address not treated as dead`);
         }
       } catch (error) {
+        // ENG-3401: a stop that could not be written ends this check at once: no later thread may exit the enrollment (as engagement or a bounce) without it.
+        if (error instanceof StopNotRecordedError) { stopNotRecorded = error.message; break; }
         const failure = describeFailure(error);
         problem = failure.message; // a later thread may still hold a definite answer
         if (failure.unreachable) { accountProblem = true; if (send.accountId) { newlyDown.add(downKey(enrollment, send)); if (/timed out/i.test(failure.message)) timedOut.add(downKey(enrollment, send)); } } // marked after the loop: this enrollment still reads its other threads
@@ -595,6 +601,7 @@ export async function checkNativeMailbox(
   }
 
   for (const key of newlyDown) accountDownUntil.set(key, Date.now() + ACCOUNT_DOWN_MS);
+  if (stopNotRecorded) throw new NativeMailCheckDeferredError(stopNotRecorded);
 
   // `bounced_unproven`: the notice reads like a dead address only from its words. The enrollment still stops (nothing more is sent to it), but the lead is not written off.
   if (hardBounce) return provenHardBounce ? 'bounced' : 'bounced_unproven';
