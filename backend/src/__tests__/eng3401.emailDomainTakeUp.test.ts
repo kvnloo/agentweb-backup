@@ -99,11 +99,13 @@ jest.mock('../services/settingsService', () => ({ settingsService: { getSetting:
 jest.mock('../services/leadListAlertService', () => ({ leadListAlertService: {} }));
 jest.mock('../utils/s3Utils', () => ({ uploadFileToS3: jest.fn() }));
 const mockResendDomains: any[] = [];
-const mockResend = { failCreate: false, createAnyway: false, failList: false, failGet: false, failRemove: false };
+const mockResend = { failCreate: false, createAnyway: false, failList: false, failGet: false, failRemove: false, noKey: false };
 jest.mock('../services/resendService', () => ({
   resendService: {
-    listDomains: jest.fn(async () => { if (mockResend.failList) throw new Error('Resend domain list error'); return mockResendDomains.map((d) => ({ ...d })); }),
-    getDomain: jest.fn(async (id: string) => (mockResend.failGet ? null : { records: [], ...mockResendDomains.find((d) => d.id === id) })),
+    listDomains: jest.fn(async () => {
+      if (mockResend.noKey) throw new Error('Could not read the domain list: Resend service not initialized'); // what the service throws when its key cannot be fetched
+      if (mockResend.failList) throw new Error('Resend domain list error'); return mockResendDomains.map((d) => ({ ...d })); }),
+    getDomain: jest.fn(async (id: string) => (mockResend.failGet || mockResend.noKey ? null : { records: [], ...mockResendDomains.find((d) => d.id === id) })),
     removeDomain: jest.fn(async (id: string) => { if (mockResend.failRemove) return false; mockResendDomains.splice(mockResendDomains.findIndex((d) => d.id === id), 1); return true; }),
     createDomain: jest.fn(async (name: string) => {
       if (mockResendDomains.some((d) => d.name.toLowerCase() === name)) return null; // Resend refuses a name it already has
@@ -139,7 +141,7 @@ beforeEach(() => {
   mockRows.clear();
   mockFail.clear();
   mockResendDomains.length = 0;
-  Object.assign(mockResend, { failCreate: false, createAnyway: false, failList: false, failGet: false, failRemove: false });
+  Object.assign(mockResend, { failCreate: false, createAnyway: false, failList: false, failGet: false, failRemove: false, noKey: false });
   for (const k of Object.keys(mockUsers)) delete mockUsers[k];
   for (const id of ['user-a', 'user-b', 'user-c']) mockUsers[id] = { userId: id, email: `${id}@x.com` };
   mockOrgs.clear();
@@ -344,17 +346,40 @@ describe.each([
     expectNotYours(await register('old.com'), 'user-b');
   });
 
-  it.each<[string, () => void]>([
-    ['the holder row cannot be read', () => mockFail.add('get:Holder')],
-    ['the Resend list cannot be read', () => { mockResend.failList = true; }],
-  ])('%s: nothing is registered or claimed', async (_name, breakIt) => {
+  it.each<[string, () => void, number]>([
+    ['the holder row cannot be read', () => mockFail.add('get:Holder'), 500],
+    ['the email provider\'s domain list cannot be read', () => { mockResend.failList = true; }, 503],
+    ['the email provider\'s key cannot be fetched', () => { mockResend.noKey = true; }, 503],
+  ])('%s: nothing is registered or claimed', async (_name, breakIt, status) => {
     verifiedInResend('old.com');
     breakIt();
-    expect((await register('old.com')).status).toBe(500);
+    const res = await register('old.com');
+    expect(res.status).toBe(status);
+    if (status === 503) expect(res.body).toEqual({ code: 'resend_unavailable', message: 'Could not read the domain list from the email provider, so nothing was changed. Try again.' });
     expect(claimRow('old.com')).toBeUndefined();
+    expect(userDb.updateUser).not.toHaveBeenCalled();
     mockFail.clear();
-    mockResend.failList = false;
+    expect(await emailDomainHolder('old.com')).toBeNull();
+    Object.assign(mockResend, { failList: false, noKey: false });
     expectNotYours(await register('old.com'), 'user-a');
+  });
+
+  it.each<[string, () => void]>([
+    ['its domain list cannot be read', () => { mockResend.failList = true; }],
+    ['its key cannot be fetched', () => { mockResend.noKey = true; }],
+  ])('when the email provider is unreachable (%s), registering a domain the account may take up answers 503 and changes nothing', async (_name, breakIt) => {
+    await register('mine.com');
+    verify('mine.com');
+    Object.assign(mockUsers['user-a'], { emailDomain: '', resendDomainId: '', emailDomains: [] }); // off its record, its claim and row still there
+    const [row, claim] = [await emailDomainHolder('mine.com'), { ...claimRow('mine.com') }];
+    (userDb.updateUser as jest.Mock).mockClear();
+    breakIt();
+    const res = await register('mine.com');
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ code: 'resend_unavailable', message: 'Could not read the domain list from the email provider, so nothing was changed. Try again.' });
+    expect(await emailDomainHolder('mine.com')).toEqual(row);
+    expect(claimRow('mine.com')).toMatchObject({ ownerUserId: claim.ownerUserId, confirmed: true });
+    expect(userDb.updateUser).not.toHaveBeenCalled();
   });
 
   it.each<[string, () => void]>([
@@ -520,10 +545,14 @@ describe.each([
       expect(resendService.removeDomain).not.toHaveBeenCalled();
     });
 
-    it.each(['failGet', 'failRemove', 'failCreate'] as const)('can be tried again after %s', async (what) => {
+    it.each([['failGet', 503], ['failRemove', 500], ['failCreate', 500]] as const)('can be tried again after %s (a failed read answers 503, a failed write 500)', async (what, status) => {
       inResend('real.com', 'not_started');
       mockResend[what] = true;
-      expect((await register('real.com')).status).toBe(500);
+      const res = await register('real.com');
+      expect(res.status).toBe(status);
+      if (status === 503) expect(res.body).toEqual({ code: 'resend_unavailable', message: 'Could not read the domain list from the email provider, so nothing was changed. Try again.' });
+      expect(await emailDomainHolder('real.com')).toBeNull();
+      expect(claimRow('real.com')).toBeUndefined();
       mockResend[what] = false;
       expect((await register('real.com')).status).toBe(200);
     });
@@ -551,7 +580,9 @@ describe.each([
     expect(claimRow('mine.com')).toEqual(before);
     Object.assign(mockUsers['user-a'], { emailDomain: '', resendDomainId: '', emailDomains: [] }); // off its record, its claim and row still there
     mockResend.failGet = true;
-    expect((await register('mine.com')).status).toBe(500);
+    const res = await register('mine.com');
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('resend_unavailable');
     expect(claimRow('mine.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true });
     expect(claimRow('mine.com').claimedAt >= before.claimedAt).toBe(true);
   });
@@ -745,7 +776,9 @@ describe.each([
     delete mockUsers['user-a'].orgId;
     as('user-b');
     mockResend.failGet = true;
-    expect((await register('corp.com')).status).toBe(500);
+    const res = await register('corp.com');
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('resend_unavailable');
     expect(claimRow('corp.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true });
   });
 
