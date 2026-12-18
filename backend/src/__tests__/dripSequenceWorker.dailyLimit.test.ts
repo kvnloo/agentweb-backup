@@ -200,7 +200,7 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
 
     expect(stats.errors).toBe(1);
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1');
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
   });
 
   it('does not snooze on a successful send — advances normally', async () => {

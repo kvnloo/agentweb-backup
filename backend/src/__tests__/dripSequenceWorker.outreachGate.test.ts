@@ -117,7 +117,7 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
   it('HOLDS a new enrollment whose lead has no validation result: nothing sent, snoozed, not advanced', async () => {
     const stats = await run(lead());
     expect(mockSendAsSender).not.toHaveBeenCalled();
-    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String));
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), undefined, undefined, 'mailbox', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     expect(db.advanceEnrollment).not.toHaveBeenCalled();
     expect(db.completeEnrollment).not.toHaveBeenCalled();
     expect(stats.sent).toBe(0);

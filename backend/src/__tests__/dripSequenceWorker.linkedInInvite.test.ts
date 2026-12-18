@@ -78,8 +78,12 @@ beforeEach(() => {
   Object.assign(db, {
     getAllDueEnrollments: jest.fn(async () => Object.values(rows).filter((r: any) => r.status === 'active' && Date.parse(r.nextSendAt) <= clock).map((r: any) => ({ ...r }))),
     getSequence: jest.fn(async () => seq),
-    // As the table does: only while the row is still at the caller's step and still due.
-    claimEnrollment: jest.fn(async (id: string, _i: string, _s?: number, atStep?: number) => atStep === undefined || (rows[id]?.currentStep === atStep && Date.parse(rows[id].nextSendAt) <= clock)),
+    // As the table does: only while the row is still at the caller's step and still due; the claim's time is kept on the row (the pass checks it holds it).
+    claimEnrollment: jest.fn(async (id: string, _i: string, _s?: number, atStep?: number, claimAt?: string) => {
+      if (atStep !== undefined && !(rows[id]?.currentStep === atStep && Date.parse(rows[id].nextSendAt) <= clock)) return false;
+      if (rows[id] && claimAt) rows[id].claimedAt = claimAt;
+      return true;
+    }),
     releaseEnrollmentClaim: jest.fn(async () => {}),
     exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; }),
     completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => { rows[id].status = status; delete rows[id].linkedInWaitReason; if (delivered) rows[id].lastLinkedInSentAt = new Date(clock).toISOString(); }),
@@ -592,7 +596,7 @@ describe('never two requests to one person, whatever fails', () => {
     seq.steps = [invite()];
     lead.linkedin = undefined;
     await tick();
-    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0 });
+    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0, claimedAt: expect.any(String) }); // passed over: under this pass's claim (ENG-3261 review)
   });
 
   it('a step put in before the request after it went out: the request is not sent again from its new place', async () => {

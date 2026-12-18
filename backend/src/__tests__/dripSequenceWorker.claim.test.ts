@@ -145,7 +145,7 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
     const stats = await processDueEnrollments();
 
     expect(stats.errors).toBe(1);
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1');
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
   });
 
   it('does NOT release the claim on success — the advance/complete write already clears it', async () => {

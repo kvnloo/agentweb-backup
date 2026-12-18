@@ -1,12 +1,14 @@
 /**
  * ENG-3261: a worker pass that outlived its 10-minute claim must not write over an enrollment another server moved on (found on the test server: pass B's
  * "contact or sequence changed" wait pulled the follow-up email of a request pass A had just sent from a day later to five minutes later, and left B's
- * step-0 wait reason on a row at step 1). The table here is in memory and keeps DynamoDB's promises for the expressions these writes use: a write with a
- * condition that does not hold changes nothing and fails with ConditionalCheckFailedException.
+ * step-0 wait reason on a row at step 1). The table here is in memory (helpers/fakeEnrollmentTable) and keeps DynamoDB's promises for the expressions these
+ * writes use: a write with a condition that does not hold changes nothing and fails with ConditionalCheckFailedException, and a request with a name or value
+ * its expressions do not use (or use without giving) is refused as DynamoDB refuses it.
  */
 const mockUpdate = jest.fn();
+const mockGet = jest.fn();
 jest.mock('aws-sdk', () => {
-  const client = () => ({ update: mockUpdate });
+  const client = () => ({ update: mockUpdate, get: mockGet });
   return {
     __esModule: true,
     default: { DynamoDB: { DocumentClient: jest.fn().mockImplementation(client) }, config: { update: jest.fn() } },
@@ -16,49 +18,18 @@ jest.mock('aws-sdk', () => {
 });
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
+import { FakeEnrollmentTable } from './helpers/fakeEnrollmentTable';
 
+let table: FakeEnrollmentTable;
 let rows: Record<string, any>;
 
-const attr = (token: string, names: Record<string, string> = {}): string => (token.startsWith('#') ? names[token] : token);
-const value = (token: string, values: Record<string, any>): any => {
-  if (!(token in values)) throw new Error(`fake table: no value for ${token}`);
-  return values[token];
-};
-
-/** `a = :v AND #b = :w`: the only condition form the guarded writes use. Anything else fails loudly, so a test never passes on a condition it ignored. */
-function holds(row: any, condition: string, names: Record<string, string>, values: Record<string, any>): boolean {
-  return condition.split(' AND ').every((term) => {
-    const m = term.trim().match(/^(#?\w+) = (:\w+)$/);
-    if (!m) throw new Error(`fake table: unsupported condition term "${term}"`);
-    return row?.[attr(m[1], names)] === value(m[2], values);
-  });
-}
-
-/** `SET a = :v, b = if_not_exists(b, :w) REMOVE c, d`. */
-function apply(row: any, expression: string, names: Record<string, string>, values: Record<string, any>): void {
-  const [, set = '', remove = ''] = expression.match(/^(?:SET (.*?))?(?: ?REMOVE (.*))?$/) ?? [];
-  for (const part of set ? set.split(/, (?![^(]*\))/) : []) {
-    const m = part.trim().match(/^(#?\w+) = (?:(:\w+)|if_not_exists\((#?\w+), (:\w+)\))$/);
-    if (!m) throw new Error(`fake table: unsupported SET "${part}"`);
-    const key = attr(m[1], names);
-    row[key] = m[2] ? value(m[2], values) : (row[key] ?? value(m[4], values));
-  }
-  for (const key of remove ? remove.split(',').map((k) => attr(k.trim(), names)) : []) delete row[key];
-}
-
 beforeEach(() => {
-  rows = {};
+  table = new FakeEnrollmentTable();
+  rows = table.rows;
   mockUpdate.mockReset();
-  mockUpdate.mockImplementation((p: any) => ({
-    promise: async () => {
-      const row = rows[p.Key.enrollmentId];
-      if (p.ConditionExpression && !holds(row, p.ConditionExpression, p.ExpressionAttributeNames, p.ExpressionAttributeValues)) {
-        throw Object.assign(new Error('The conditional request failed'), { code: 'ConditionalCheckFailedException' });
-      }
-      apply(row, p.UpdateExpression, p.ExpressionAttributeNames, p.ExpressionAttributeValues ?? {});
-      return {};
-    },
-  }));
+  mockGet.mockReset();
+  mockUpdate.mockImplementation((p: any) => table.update(p));
+  mockGet.mockImplementation((p: any) => table.get(p));
   jest.spyOn(console, 'log').mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
@@ -206,8 +177,166 @@ describe('the other writes of a LinkedIn step under a pass guard', () => {
 describe('claimEnrollment keeps the time it is given as the claim', () => {
   it('writes the caller\'s time as claimedAt and judges "due" on it', async () => {
     row({ nextSendAt: T0 });
-    mockUpdate.mockImplementation(() => ({ promise: async () => ({}) }));
     expect(await dripSequenceDb.claimEnrollment('e1', 'server-B', undefined, 0, T0)).toBe(true);
+    expect(rows.e1).toMatchObject({ claimedAt: T0, claimedBy: 'server-B' });
     expect(mockUpdate.mock.calls[0][0].ExpressionAttributeValues).toMatchObject({ ':now': T0, ':instanceId': 'server-B', ':atStep': 0 });
+  });
+});
+
+describe('the review of the guard (ENG-3261): every write of a pass that outlived its claim', () => {
+  const A = { claimedAt: T1, claimedBy: 'server-A' };
+
+  it('M1: a release after an error never removes the claim of the server working the step now (a third could send it again)', async () => {
+    row(A);
+    const before = { ...rows.e1 };
+    await dripSequenceDb.releaseEnrollmentClaim('e1', B);
+    expect(rows.e1).toEqual(before);
+  });
+
+  it('M1: a release after A moved the row on writes nothing, and never throws', async () => {
+    const before = { ...advancedByA() };
+    await expect(dripSequenceDb.releaseEnrollmentClaim('e1', B)).resolves.toBeUndefined();
+    expect(rows.e1).toEqual(before);
+  });
+
+  it('M1: the pass\'s own claim is released, with its streak and hold, as before', async () => {
+    row({ claimedAt: T0, mailDeferredSince: T0, mailDeferredAt: T0, heldReason: 'sender_not_allowed', heldAt: T0 });
+    await dripSequenceDb.releaseEnrollmentClaim('e1', B);
+    expect(rows.e1).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: T0 });
+  });
+
+  it('M1: a snooze for the pacer, the hold of a sender or a daily limit never pulls a moved-on row back, nor takes over A\'s claim', async () => {
+    for (const make of [advancedByA, () => row(A)]) {
+      const before = { ...make() };
+      await dripSequenceDb.snoozeEnrollment('e1', '2026-12-20T10:20:00.000Z', undefined, undefined, 'mailbox', B);
+      await dripSequenceDb.snoozeEnrollment('e1', '2026-12-20T10:50:00.000Z', undefined, 'sender_not_allowed', 'mailbox', B);
+      await dripSequenceDb.snoozeEnrollment('e1', '2026-12-20T10:50:00.000Z', 'continue', undefined, 'mailbox', B);
+      expect(rows.e1).toEqual(before);
+    }
+  });
+
+  it('m3: the give-up exit never ends an enrollment A cleared and moved on, and says it was not written', async () => {
+    const before = { ...advancedByA() };
+    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', B)).toBe(false);
+    expect(rows.e1).toEqual(before);
+    row({ claimedAt: T0 });
+    expect(await dripSequenceDb.exitEnrollment('e1', 'manual', B)).toBe(true);
+    expect(rows.e1).toMatchObject({ status: 'exited', exitReason: 'manual' });
+    expect(rows.e1).not.toHaveProperty('claimedAt');
+  });
+
+  it('m4: a move on or completion that was refused says so; one that landed says so', async () => {
+    advancedByA();
+    expect(await dripSequenceDb.advanceEnrollment('e1', 1, DAY_LATER, 'linkedin', false, undefined, B)).toBe(false);
+    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, { step: 0 })).toBe(false);
+    row({ claimedAt: T0 });
+    expect(await dripSequenceDb.advanceEnrollment('e1', 1, DAY_LATER, 'linkedin', false, undefined, B)).toBe(true);
+    expect(await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, { step: 1 })).toBe(true);
+  });
+
+  it('m2: a note is never written over a note another server added since the pass read the list', async () => {
+    row({ claimedAt: T0, stepNotes: [{ stepNumber: 1, stepName: 'Request', note: 'from A', at: T1, hold: true }] }); // A added it after B read none
+    expect(await dripSequenceDb.setEnrollmentStepNotes('e1', [{ stepNumber: 1, stepName: 'Request', note: 'from B', at: T0 }], { step: 0 }, 0)).toBe(false);
+    expect(rows.e1.stepNotes).toEqual([{ stepNumber: 1, stepName: 'Request', note: 'from A', at: T1, hold: true }]);
+    // Built on the list as it is now: written, A's note kept.
+    const both = [...rows.e1.stepNotes, { stepNumber: 1, stepName: 'Request', note: 'from B', at: T0 }];
+    expect(await dripSequenceDb.setEnrollmentStepNotes('e1', both, { step: 0 }, 1)).toBe(true);
+    expect(rows.e1.stepNotes).toEqual(both);
+  });
+
+  it('m2: the first note of a row with no notes yet, and a write with no count (as before), are written', async () => {
+    row({ claimedAt: T0 });
+    expect(await dripSequenceDb.setEnrollmentStepNotes('e1', [{ stepNumber: 1, stepName: 'R', note: 'n', at: T0 }], B, 0)).toBe(true);
+    expect(await dripSequenceDb.setEnrollmentStepNotes('e1', [{ stepNumber: 2, stepName: 'R', note: 'n', at: T0 }])).toBe(true);
+    expect(rows.e1.stepNotes).toEqual([{ stepNumber: 2, stepName: 'R', note: 'n', at: T0 }]);
+  });
+
+  it('a consistent read when asked for one, and the read as before otherwise', async () => {
+    row({ claimedAt: T0 });
+    expect(await dripSequenceDb.getEnrollment('e1', { consistentRead: true })).toMatchObject({ claimedAt: T0 });
+    await dripSequenceDb.getEnrollment('e1');
+    expect(mockGet.mock.calls[0][0]).toMatchObject({ ConsistentRead: true });
+    expect(mockGet.mock.calls[1][0]).not.toHaveProperty('ConsistentRead');
+  });
+});
+
+describe('every write a pass makes is a request DynamoDB accepts (no name or value left unused or undefined)', () => {
+  const NOTE = [{ stepNumber: 1, stepName: 'R', note: 'n', at: T0 }];
+  const SEND = { provider: 'resend', messageId: 'm1', to: 'lee@example.com' } as any;
+  const writes: Array<[string, (g?: any) => Promise<unknown>]> = [
+    ['snooze', (g) => dripSequenceDb.snoozeEnrollment('e1', 'next', undefined, undefined, 'mailbox', g)],
+    ['snooze held', (g) => dripSequenceDb.snoozeEnrollment('e1', 'next', undefined, 'sender_not_allowed', 'mailbox', g)],
+    ['snooze streak', (g) => dripSequenceDb.snoozeEnrollment('e1', 'next', 'continue', undefined, 'mailbox', g)],
+    ['snooze restart LinkedIn', (g) => dripSequenceDb.snoozeEnrollment('e1', 'next', 'restart', undefined, 'linkedIn', g)],
+    ['wait', (g) => dripSequenceDb.waitForLinkedIn('e1', 'next', T0, 0, 0, 'why', g)],
+    ['notes', (g) => dripSequenceDb.setEnrollmentStepNotes('e1', NOTE, g)],
+    ['notes on none', (g) => dripSequenceDb.setEnrollmentStepNotes('e1', NOTE, g, 0)],
+    ['advance sent', (g) => dripSequenceDb.advanceEnrollment('e1', 1, 'next', 'email', true, SEND, g)],
+    ['advance passed over', (g) => dripSequenceDb.advanceEnrollment('e1', 1, 'next', 'linkedin', false, undefined, g)],
+    ['complete sent', (g) => dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true, g)],
+    ['complete passed over', (g) => dripSequenceDb.completeEnrollment('e1', 'completed_no_sends', 'completed', 'linkedin', false, g)],
+    ['exit', (g) => dripSequenceDb.exitEnrollment('e1', 'manual', g)],
+  ];
+  it.each(writes)('%s: with the pass\'s guard, with a step-only guard and with none', async (_name, write) => {
+    for (const guard of [B, { step: 0 }, undefined]) {
+      row({ claimedAt: T0 });
+      await expect(write(guard)).resolves.not.toBe(false);
+    }
+  });
+
+  it('release: with the pass\'s guard and with none (it never throws, so the table\'s answer is checked)', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    for (const guard of [B, undefined]) {
+      row({ claimedAt: T0 });
+      await dripSequenceDb.releaseEnrollmentClaim('e1', guard);
+      expect(rows.e1).not.toHaveProperty('claimedAt');
+    }
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('claim: at a step and not', async () => {
+    row();
+    expect(await dripSequenceDb.claimEnrollment('e1', 'server-B', undefined, 0, T0)).toBe(true);
+    row();
+    expect(await dripSequenceDb.claimEnrollment('e1', 'server-B')).toBe(true);
+  });
+});
+
+describe('the fake table refuses what DynamoDB refuses', () => {
+  const update = (p: any) => table.update({ TableName: 't', Key: { enrollmentId: 'e1' }, ...p }).promise();
+  beforeEach(() => { row(); });
+
+  it('a value given and not used', async () => {
+    await expect(update({ UpdateExpression: 'SET nextSendAt = :next', ExpressionAttributeValues: { ':next': 'n', ':spare': 1 } }))
+      .rejects.toMatchObject({ code: 'ValidationException', message: expect.stringContaining('ExpressionAttributeValues unused') });
+  });
+
+  it('a name given and not used', async () => {
+    await expect(update({ UpdateExpression: 'SET nextSendAt = :next', ExpressionAttributeNames: { '#s': 'status' }, ExpressionAttributeValues: { ':next': 'n' } }))
+      .rejects.toMatchObject({ code: 'ValidationException', message: expect.stringContaining('ExpressionAttributeNames unused') });
+  });
+
+  it('a value or name used and not given, and a reserved word unaliased', async () => {
+    await expect(update({ UpdateExpression: 'SET nextSendAt = :next' })).rejects.toMatchObject({ code: 'ValidationException' });
+    await expect(update({ UpdateExpression: 'SET #x = :next', ExpressionAttributeValues: { ':next': 'n' } })).rejects.toMatchObject({ code: 'ValidationException' });
+    await expect(update({ UpdateExpression: 'SET nextSendAt = :next', ConditionExpression: 'status = :a', ExpressionAttributeValues: { ':next': 'n', ':a': 'active' } }))
+      .rejects.toMatchObject({ code: 'ValidationException' });
+  });
+
+  it('an unused value is refused also when the condition does not hold, and nothing is written', async () => {
+    const before = { ...rows.e1 };
+    await expect(update({ UpdateExpression: 'SET nextSendAt = :next', ConditionExpression: 'currentStep = :one', ExpressionAttributeValues: { ':next': 'n', ':one': 1, ':spare': 1 } }))
+      .rejects.toMatchObject({ code: 'ValidationException' });
+    expect(rows.e1).toEqual(before);
+  });
+
+  it('OR, parentheses, attribute_not_exists and size read as DynamoDB reads them; a missing attribute compares false', async () => {
+    await update({ UpdateExpression: 'SET a = :v', ConditionExpression: '(attribute_not_exists(claimedAt) OR claimedAt <= :t) AND currentStep = :zero', ExpressionAttributeValues: { ':v': 1, ':t': T0, ':zero': 0 } });
+    expect(rows.e1.a).toBe(1);
+    await expect(update({ UpdateExpression: 'SET a = :v', ConditionExpression: 'claimedAt = :t', ExpressionAttributeValues: { ':v': 2, ':t': T0 } })).rejects.toMatchObject({ code: 'ConditionalCheckFailedException' });
+    await expect(update({ UpdateExpression: 'SET a = :v', ConditionExpression: 'size(stepNotes) = :zero', ExpressionAttributeValues: { ':v': 2, ':zero': 0 } })).rejects.toMatchObject({ code: 'ConditionalCheckFailedException' });
+    await update({ UpdateExpression: 'SET stepNotes = list_append(if_not_exists(stepNotes, :none), :n)', ExpressionAttributeValues: { ':none': [], ':n': ['x'] } });
+    await update({ UpdateExpression: 'SET a = :v', ConditionExpression: 'size(stepNotes) = :one', ExpressionAttributeValues: { ':v': 3, ':one': 1 } });
+    expect(rows.e1).toMatchObject({ a: 3, stepNotes: ['x'] });
   });
 });
