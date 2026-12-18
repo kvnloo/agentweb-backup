@@ -167,6 +167,23 @@ describe('POST /lists/:listId/leads — sync_pending stamping', () => {
     const arg = asMock(crmDb.createLead).mock.calls[0][1];
     expect(arg.syncMetadata.syncStatus).toBe('sync_pending');
   });
+
+  it('ENG-3401: whose lead it is, its key and createLead\'s internal flags are never taken from the body; every customer field is kept', async () => {
+    asMock(crmDb.getLeadListById).mockResolvedValue(HS_UNCONNECTED_LIST);
+    const serverOwned = {
+      userId: 'another-customer', tenantId: 't', leadId: 'chosen', failIfExists: true, suppressSideEffects: true, skipEmailDuplicateCheck: true,
+      deferCreatedNotification: true, emailUniqueCreate: false, phoneUniqueCreate: true, phoneUniqueIdSeed: 's', system: { callConsent: { granted: true } },
+      contactStatusUpdatedBy: 'system', contactStatusUpdatedAt: '2020-01-01', outreachStop: { kind: 'replied' },
+    };
+    const customer = { email: 'a@x.com', firstName: 'A', company: 'C', contactStatus: 'do-not-contact', contactStatusReason: 'other', contactStatusNote: 'asked', accountOwnerUserId: 'rep-1' };
+    const req = { params: { listId: 'list1' }, body: { ...customer, ...serverOwned }, user: { userId: 'test-user-id' } };
+    const res = makeRes();
+    await handler!(req, res);
+    expect(res.status).toHaveBeenCalledWith(201);
+    const arg = asMock(crmDb.createLead).mock.calls[0][1];
+    for (const key of Object.keys(serverOwned)) expect(arg).not.toHaveProperty(key);
+    expect(arg).toMatchObject(customer);
+  });
 });
 
 // ─── Task 5: PUT update → update_pending ─────────────────────────────────────

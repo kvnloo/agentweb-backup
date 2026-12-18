@@ -345,7 +345,7 @@ export async function addLeadsToList(
 
         // Put all other fields into customFields
         Object.keys(lead).forEach(key => {
-          if (!standardFields.includes(key)) {
+          if (!standardFields.includes(key) && key !== 'email_validation') { // ENG-3401: the validation result is the validator's alone
             customFields[key] = lead[key];
           }
         });
@@ -543,7 +543,7 @@ export async function addLeadsToList(
 function projectLeadSuppression(lead: Record<string, any>): Record<string, any> {
   const fields = ['contactStatus', 'contactStatusReason', 'contactStatusNote',
     'contactStatusUpdatedAt', 'contactStatusUpdatedBy',
-    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt'];
+    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt', 'outreachStop'];
   return Object.fromEntries(fields.filter(field => lead[field] !== undefined)
     .map(field => [field, lead[field]]));
 }
@@ -1730,6 +1730,8 @@ export async function updateLead(listId: string, leadId: string, updates: Record
       Object.entries(updates).forEach(([key, value]) => {
         if (standardFields.includes(key)) {
           dbUpdates[key] = value;
+        } else if (key === 'email_validation') {
+          // ENG-3401: the validation result is the validator's alone; an agent that could write it could mark an undeliverable address deliverable.
         } else {
           customFieldUpdates[key] = value;
         }
@@ -2610,7 +2612,7 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean; unattended?: boolean } = {}): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
 
@@ -2645,6 +2647,11 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       const { isPushedToSmartlead } = await import('../../services/smartleadMarkers');
       if (isPushedToSmartlead(lead)) {
         return { success: false, message: 'Lead is in a Smartlead campaign', error: "This lead is being emailed through the customer's Smartlead campaign, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
+      }
+      // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only).
+      const { isPushedToLemlist } = await import('../../services/lemlistMarkers');
+      if (isPushedToLemlist(lead)) {
+        return { success: false, message: 'Lead is in a Lemlist campaign', error: "This lead is in one of the customer's Lemlist campaigns, so AgentWeb does not also email it. Do not try to reach this person another way: tell the user, and let them decide." };
       }
 
       if (!lead.emailDraft) {
@@ -2726,6 +2733,29 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         };
       }
 
+      // ENG-3401: nor to an address that is do-not-contact on another lead of ours (another list, a teammate's). A check that fails sends nothing.
+      {
+        const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
+        let blocked: string[];
+        try {
+          blocked = await blockedRecipients([userId, senderOwnerUserId], lead.email);
+        } catch (e) {
+          console.error('AgentMode: do-not-contact check failed, not sending:', e instanceof Error ? e.message : e);
+          return { success: false, reason: 'do_not_contact_unverified', code: 503, message: 'Could not check do-not-contact', error: contactCheckFailureMessage(e) };
+        }
+        if (blocked.length > 0) return { success: false, reason: 'do_not_contact', code: 409, message: 'Do not contact', error: blockedMessage(blocked) };
+      }
+
+      // ENG-3401: an email to a lead whose address nobody checked needs the user's yes, and an address validation found undeliverable is never sent to.
+      {
+        const { outreachGateRefusal } = await import('../../services/outreachReadiness');
+        const refusal = await outreachGateRefusal(
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
+          opts.acknowledgeUnverified === true, { userId, unattended: opts.unattended === true },
+        );
+        if (refusal) return refusal;
+      }
+
       // ENG-2984: claim the draft atomically before the provider call. Two concurrent
       // invocations both read the same draft above; only the one whose conditional claim
       // succeeds may send, so the lead gets at most one email. The draft stays stored until
@@ -2750,6 +2780,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           subject: draft.subject,
           html: draft.htmlContent,
           text: draft.textContent,
+          outreach: true, // ENG-3401: an email to a lead is outreach: a reply to it stops automated outreach to them (Gmail)
         });
         emailId = sendResult.messageId;
       } catch (error) {
@@ -2760,8 +2791,11 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         } catch (releaseError) {
           console.error('AgentMode: failed to release email draft claim after send failure (ENG-2984):', releaseError);
         }
+        if ((error as Error)?.name === 'SenderLimitUnverifiedError') {
+          return { success: false, message: 'Could not check the daily sending limit, so nothing was sent', error: (error as Error).message };
+        }
         if (error instanceof SenderDailyLimitExceededError) {
-          return { success: false, message: 'Daily sending limit reached', error: error.message };
+          return { success: false, message: error.limit === 0 ? 'Sending from this mailbox is paused (its daily limit is 0), so nothing was sent' : 'Daily sending limit reached', error: error.message };
         }
         throw error;
       }

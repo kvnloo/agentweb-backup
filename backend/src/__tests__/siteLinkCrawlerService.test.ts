@@ -103,6 +103,7 @@ describe('siteLinkCrawlerService', () => {
     expect(result.robotsSkipped).toEqual(expect.arrayContaining(['https://site.test/private/secret', 'https://site.test/private/public/child', 'https://www.site.test/a', 'https://www.site.test/b']));
     expect(calls).not.toContain('GET https://site.test/private/secret');
     expect(calls).not.toContain('GET https://www.site.test/b');
+    expect(result.robotsError).toBe('robots.txt for https://www.site.test returned HTTP 503');
     expect(calls).not.toContain('GET https://site.test/must-not-crawl');
     expect(calls).toContain('GET https://site.test/private/public');
   });
@@ -139,7 +140,10 @@ describe('siteLinkCrawlerService', () => {
     await expect(crawlWebsiteLinks('https://site.test:8443/')).rejects.toThrow(/port/);
     const deadSeed = fakeDeps({});
     deadSeed.deps.resolvePinned = async () => { throw new SsrfBlockedError('DNS lookup failed: ENOTFOUND'); };
-    expect(await crawlWebsiteLinks('https://gone.test/', {}, deadSeed.deps)).toMatchObject({ brokenLinkCount: 1, pagesScanned: 0 });
+    expect(await crawlWebsiteLinks('https://gone.test/', {}, deadSeed.deps)).toMatchObject({ success: false, brokenLinkCount: 1, pagesScanned: 0, robotsError: expect.stringMatching(/gone\.test could not be resolved/) });
+    const flakySeed = fakeDeps({});
+    flakySeed.deps.resolvePinned = async () => { throw new SsrfBlockedError('DNS lookup failed: getaddrinfo EAI_AGAIN robots-x.invalid'); };
+    expect(await crawlWebsiteLinks('https://robots-x.invalid/', {}, flakySeed.deps)).toMatchObject({ success: false, pagesScanned: 0, robotsError: expect.stringMatching(/robots\.txt .*could not be resolved/) });
     const { deps, calls } = fakeDeps({
       'GET https://site.test/robots.txt': { status: 404 },
       'GET https://site.test/': { status: 200, headers: { 'content-type': 'text/html' }, data: '<a href="https://gone.test/">Gone</a><a href="https://busy.test/">Busy</a>' },

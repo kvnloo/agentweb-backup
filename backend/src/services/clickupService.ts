@@ -2,6 +2,7 @@ import axios from 'axios';
 import { userDb, orgDb } from './db';
 import { decryptPassword } from '../utils/crypto';
 import { formatClickUpCustomFields } from '../utils/clickUpCustomFields';
+import { rethrowWithoutRequest } from '../utils/scrubHttpError';
 
 const CLICKUP_API_V2 = 'https://api.clickup.com/api/v2';
 const CLICKUP_API_V3 = 'https://api.clickup.com/api/v3';
@@ -93,7 +94,7 @@ export async function getAccessToken(userId: string): Promise<string | null> {
 export async function getWorkspaces(accessToken: string): Promise<ClickUpWorkspace[]> {
   const response = await axios.get<{ teams: any[] }>(`${CLICKUP_API_V2}/team`, {
     headers: { Authorization: accessToken },
-  });
+  }).catch(rethrowWithoutRequest);
   return (response.data.teams || []).map((team: any) => ({
     id: team.id,
     name: team.name,
@@ -114,7 +115,7 @@ export async function listDocs(accessToken: string, workspaceId: string): Promis
     const response = await axios.get<{ docs: any[]; next_cursor?: string }>(
       `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs?${params.toString()}`,
       { headers }
-    );
+    ).catch(rethrowWithoutRequest);
     allDocs.push(...(response.data.docs || []));
     cursor = response.data.next_cursor || undefined;
   } while (cursor);
@@ -139,7 +140,7 @@ export async function readDocContent(accessToken: string, workspaceId: string, d
   const listResponse = await axios.get<any>(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages`,
     { headers }
-  );
+  ).catch(rethrowWithoutRequest);
   // The v3 API returns a raw array, not { pages: [...] }
   const pagesList: any[] = Array.isArray(listResponse.data)
     ? listResponse.data
@@ -160,7 +161,7 @@ export async function readDocContent(accessToken: string, workspaceId: string, d
         const pageResponse = await axios.get<any>(
           `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages/${pageId}`,
           { headers }
-        );
+        ).catch(rethrowWithoutRequest);
         const pageData = pageResponse.data as any;
         pageContent = pageData.content || pageData.body || '';
         if (!pageTitle) pageTitle = pageData.name || pageData.title || '';
@@ -205,7 +206,7 @@ async function fetchRawTask(accessToken: string, taskId: string): Promise<any> {
   const response = await axios.get<any>(
     `${CLICKUP_API_V2}/task/${taskId}`,
     { headers }
-  );
+  ).catch(rethrowWithoutRequest);
   return response.data;
 }
 
@@ -231,7 +232,7 @@ export async function listTaskSummaries(accessToken: string, teamId: string): Pr
     const response = await axios.get<{ tasks: any[]; last_page: boolean }>(
       `${CLICKUP_API_V2}/team/${teamId}/task?${params.toString()}`,
       { headers }
-    );
+    ).catch(rethrowWithoutRequest);
     allTasks.push(...(response.data.tasks || []));
     lastPage = response.data.last_page !== false;
     page++;
@@ -283,7 +284,7 @@ export async function listSpaces(accessToken: string, workspaceId: string): Prom
   const response = await axios.get<{ spaces: any[] }>(
     `${CLICKUP_API_V2}/team/${workspaceId}/space?archived=false`,
     { headers: { Authorization: accessToken } }
-  );
+  ).catch(rethrowWithoutRequest);
   return (response.data.spaces || []).map((space: any) => ({
     id: space.id,
     name: space.name,
@@ -297,7 +298,7 @@ export async function listFolders(accessToken: string, spaceId: string): Promise
   const response = await axios.get<{ folders: any[] }>(
     `${CLICKUP_API_V2}/space/${spaceId}/folder?archived=false`,
     { headers: { Authorization: accessToken } }
-  );
+  ).catch(rethrowWithoutRequest);
   return (response.data.folders || []).map((folder: any) => ({
     id: folder.id,
     name: folder.name,
@@ -316,7 +317,7 @@ export async function createDoc(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs`,
     { name, create_page: false },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
   return { id: response.data.id, name: response.data.name };
 }
 
@@ -337,7 +338,7 @@ export async function createPageInDoc(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages`,
     { name, content },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
   return {
     id: response.data.id || response.data.doc_id || docId,
     name: response.data.name || name,
@@ -358,7 +359,7 @@ export async function editPage(
     `${CLICKUP_API_V3}/workspaces/${workspaceId}/docs/${docId}/pages/${pageId}`,
     { content },
     { headers: { Authorization: accessToken, 'Content-Type': 'application/json' } }
-  );
+  ).catch(rethrowWithoutRequest);
 }
 
 /**
@@ -469,7 +470,7 @@ export async function getListCustomFields(accessToken: string, listId: string): 
   try {
     const response = await axios.get<any>(`${CLICKUP_API_V2}/list/${encodeURIComponent(listId)}/field`, {
       headers: clickupHeaders(accessToken),
-    });
+    }).catch(rethrowWithoutRequest);
     return (response.data?.fields || []).map((f: any) => ({
       id: f.id,
       name: f.name,
@@ -567,7 +568,7 @@ export async function createTaskInList(
   try {
     const response = await axios.post<any>(`${CLICKUP_API_V2}/list/${encodeURIComponent(listId)}/task`, body, {
       headers: clickupHeaders(accessToken),
-    });
+    }).catch(rethrowWithoutRequest);
     return { id: response.data.id, name: response.data.name, url: response.data.url };
   } catch (error) {
     throw toTaskError(error);
@@ -619,7 +620,7 @@ export async function updateTask(
   let task: any;
   try {
     if (hasCustom) {
-      task = (await axios.get<any>(`${CLICKUP_API_V2}/task/${id}`, { headers: clickupHeaders(accessToken) })).data;
+      task = (await axios.get<any>(`${CLICKUP_API_V2}/task/${id}`, { headers: clickupHeaders(accessToken) }).catch(rethrowWithoutRequest)).data;
     }
   } catch (error) {
     throw toTaskNotFound(error);
@@ -633,7 +634,7 @@ export async function updateTask(
   const updatedFields: string[] = [];
   try {
     if (Object.keys(body).length > 0) {
-      const response = await axios.put<any>(`${CLICKUP_API_V2}/task/${id}`, body, { headers: clickupHeaders(accessToken) });
+      const response = await axios.put<any>(`${CLICKUP_API_V2}/task/${id}`, body, { headers: clickupHeaders(accessToken) }).catch(rethrowWithoutRequest);
       task = response.data;
       updatedFields.push(...Object.keys(body));
     }
@@ -642,7 +643,7 @@ export async function updateTask(
         `${CLICKUP_API_V2}/task/${id}/field/${encodeURIComponent(field.id)}`,
         { value: field.value },
         { headers: clickupHeaders(accessToken) }
-      );
+      ).catch(rethrowWithoutRequest);
       updatedFields.push(`custom_field:${field.id}`);
     }
   } catch (error) {

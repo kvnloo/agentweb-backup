@@ -14,9 +14,10 @@
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { resendService } from './resendService';
 import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type SentEmailResult } from './emailProviderService';
-import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM } from './crmSenderTypes';
-import { effectiveDailyLimit, SenderDailyLimitExceededError } from './senderUsageTracker';
+import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM, isMailboxSender } from './crmSenderTypes';
+import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifiedError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
+import { assertSenderAddressAllowed, formatFromLine } from './senderAddressPolicy';
 
 export { SenderDailyLimitExceededError };
 
@@ -36,6 +37,10 @@ export interface SendAsSenderParams {
    * Gmail. Dropped for Outlook: Graph's internetMessageHeaders only accepts `x-` headers.
    */
   headers?: Record<string, string>;
+  /** ENG-3401: see SendEmailParams.correlationId. Ignored by Resend and Gmail, which return real ids. */
+  correlationId?: string;
+  /** ENG-3401: see SendEmailParams.outreach. */
+  outreach?: true | { leads: string[] };
 }
 
 export interface SendAsSenderResult {
@@ -55,6 +60,22 @@ export class SenderSendError extends Error {
     this.senderId = sender.id;
   }
 }
+
+/**
+ * ENG-3236: a mailbox send that did not settle within MAILBOX_SEND_TIMEOUT_MS. Like any
+ * other post-dispatch failure it is ambiguous — the provider may still have sent it.
+ */
+export class SenderSendTimeoutError extends SenderSendError {
+  constructor(sender: Pick<CrmSender, 'senderProvider' | 'id'>, timeoutMs: number) {
+    super(sender, `The ${sender.senderProvider} send did not finish within ${Math.round(timeoutMs / 1000)}s and was abandoned.`);
+    this.name = 'SenderSendTimeoutError';
+  }
+}
+
+// ENG-3236: a provider request that never settles used to hang a background group-email run
+// forever. Must stay well under crm.ts BACKGROUND_RUN_STALE_MS (2 min) so a live run's
+// heartbeat never goes stale while it waits on one send.
+export const MAILBOX_SEND_TIMEOUT_MS = 60 * 1000;
 
 // resendService throttles itself via its own send queue. Mailbox providers
 // (Gmail/Graph) have no equivalent, and bypass that queue entirely — so a
@@ -82,6 +103,7 @@ export async function sendAsSender(
   // client-init failure proves just as little was dispatched as a missing connectedAccountId
   // does, so it shouldn't needlessly consume a reservation either.
   let mailboxProvider: IEmailService | null = null;
+  let checkedFrom: { address: string; name?: string } | null = null;
   if (sender.senderProvider === 'resend') {
     // resendService has never supported bcc (checked as of this branch: neither the
     // service nor any pre-existing caller ever wired it up) — fail loud instead of
@@ -89,6 +111,10 @@ export async function sendAsSender(
     if (params.bcc) {
       throw new SenderSendError(sender, 'This Resend sender does not support bcc.');
     }
+    // ENG-3401: an address sent through AgentWeb's Resend account must be on one of this account's own sending domains (see senderAddressPolicy).
+    // The From line is built from exactly what was checked.
+    checkedFrom = { address: sender.email, name: sender.fromName };
+    await assertSenderAddressAllowed(userId, checkedFrom.address, checkedFrom.name);
   } else {
     const platform = resolvePlatform(sender);
     await bootstrapEmailProviders();
@@ -100,9 +126,27 @@ export async function sendAsSender(
   // atomically checks the limit AND consumes the slot in one operation (not a
   // separate check-then-record pair, which would let concurrent sends all pass the
   // check before any of them records).
-  const limit = effectiveDailyLimit(sender);
-  if (limit !== null) {
-    await senderUsageTracker.reserveSend(userId, sender.id, limit);
+  //
+  // ENG-3401: for a MAILBOX sender (Gmail/Outlook) the handed entry is not trusted on its own. It can be a snapshot from
+  // before the customer paused the mailbox (a background group send keeps its sender for the whole run), one of two
+  // entries for the same mailbox (the other one stricter), or a normalized copy that dropped a stored text "0". The limit is
+  // read FRESH at every send from `userId`'s strict sender settings (every caller passes the user it resolved the sender
+  // from: the list owner for an org-shared sender), by the same rule and on the same counter as a direct send
+  // (directSendCap.reserveMailboxSends), and never weaker than the handed entry's own limit. Anything that cannot be
+  // checked refuses (SenderLimitUnverifiedError, a SenderDailyLimitExceededError, so every caller that stops on the limit
+  // stops on it too). A Resend (custom-domain) sender keeps the per-entry rule below.
+  if (isMailboxSender(sender)) {
+    const { reserveMailboxSends } = await import('./directSendCap');
+    const r = await reserveMailboxSends(userId, sender.connectedAccountId, [params.to, params.cc, params.bcc], { floor: sender });
+    if (!r.ok) {
+      if (r.reason === 'unverified') throw new SenderLimitUnverifiedError(sender.id, r.detail);
+      throw new SenderDailyLimitExceededError(r.counterId, r.limit, r.mailbox);
+    }
+  } else {
+    const limit = effectiveDailyLimit(sender);
+    if (limit !== null) {
+      await senderUsageTracker.reserveSend(userId, sender.id, limit);
+    }
   }
 
   // No release-on-failure past this point, by design: once a dispatch is attempted, an
@@ -113,7 +157,7 @@ export async function sendAsSender(
   // in senderUsageTrackerFactory.ts's release(): a reservation left consumed despite an
   // unclear outcome is the safe direction to be wrong in.
   if (sender.senderProvider === 'resend') {
-    const from = sender.fromName ? `${sender.fromName} <${sender.email}>` : sender.email;
+    const from = formatFromLine(checkedFrom!.address, checkedFrom!.name);
     const result = await resendService.sendEmail({
       from,
       to: params.to,
@@ -133,16 +177,37 @@ export async function sendAsSender(
 
   await waitForMailboxSendWindow();
 
-  const result: SentEmailResult = await mailboxProvider!.sendEmail(userId, sender.connectedAccountId!, {
-    to: params.to,
-    subject: params.subject,
-    body: params.html ?? params.text ?? '',
-    isHtml: params.html != null,
-    cc: params.cc,
-    bcc: params.bcc,
-    replyToMessageId: params.replyToMessageId,
-    headers: params.headers,
+  // The signal aborts the provider's HTTP request; the race also bounds any non-HTTP await
+  // inside the provider (token refresh, account lookup) that ignores the signal.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new SenderSendTimeoutError(sender, MAILBOX_SEND_TIMEOUT_MS));
+    }, MAILBOX_SEND_TIMEOUT_MS);
   });
+  let result: SentEmailResult;
+  try {
+    result = await Promise.race([
+      mailboxProvider!.sendEmail(userId, sender.connectedAccountId!, {
+        to: params.to,
+        subject: params.subject,
+        body: params.html ?? params.text ?? '',
+        isHtml: params.html != null,
+        cc: params.cc,
+        bcc: params.bcc,
+        replyToMessageId: params.replyToMessageId,
+        headers: params.headers,
+        signal: controller.signal,
+        ...(params.correlationId ? { correlationId: params.correlationId } : {}),
+        ...(params.outreach ? { outreach: params.outreach } : {}),
+      }),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 
   recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.messageId, adapter: `sendAsSender:${sender.senderProvider}` });
   return { provider: sender.senderProvider, messageId: result.messageId, threadId: result.threadId };

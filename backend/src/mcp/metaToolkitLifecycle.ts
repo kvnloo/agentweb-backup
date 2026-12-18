@@ -26,6 +26,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
@@ -45,6 +46,34 @@ export interface MetaToolkitLifecycleDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: Map<string, number>;
+  /** ENG-3262: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
+}
+
+/**
+ * ENG-3262 (child of ENG-1970): map a lifecycle action to the risk-policy change shape.
+ * COPY creates a new PAUSED object rather than mutating an existing one, so it has no kind.
+ */
+export function lifecycleActionToCampaignChange(
+  userId: string, accountId: string, entity: string, action: string, id: string,
+): CampaignChange | null {
+  if (action !== 'ARCHIVE' && action !== 'DELETE') return null;
+  return {
+    orgId: userId,
+    provider: 'meta',
+    objectId: `${accountId}:${entity}:${id}`,
+    kind: action === 'ARCHIVE' ? 'archive' : 'delete',
+    field: 'status',
+    value: action === 'ARCHIVE' ? 'ARCHIVED' : 'DELETED',
+    reversible: false,
+  };
+}
+
+function defaultShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 // Loaded lazily: the agentMode monolith and Meta SDK are not imported unless a write runs.
@@ -203,7 +232,18 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   ].filter(Boolean).join('\n');
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode: no standing authorization is passed, so the decision is advisory telemetry only.
+    const change = lifecycleActionToCampaignChange(userId, accountId, entity, action, id);
+    if (change) {
+      try {
+        (deps.shadowClassify ?? defaultShadowClassify)(change, classifyCampaignChange(change, null));
+      } catch {
+        /* telemetry must never break a preview */
+      }
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {

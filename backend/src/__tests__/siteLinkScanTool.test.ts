@@ -1,5 +1,7 @@
 import { emmaToolRegistry } from '../emma/registry';
-import { createScanWebsiteLinksTool, SCAN_WEBSITE_LINKS_TOOL_NAME } from '../emma/siteLinkScanTool';
+import { createScanWebsiteLinksTool, explainScanOutcome, SCAN_WEBSITE_LINKS_TOOL_NAME } from '../emma/siteLinkScanTool';
+import { toolResultError } from '../utils/toolResultError';
+import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { isReadOnlyToolName } from '../utils/toolWriteClassification';
 import type { SiteLinkCrawlerDeps } from '../services/siteLinkCrawlerService';
 
@@ -51,5 +53,76 @@ describe('scan_website_links tool (ENG-1098)', () => {
   it('surfaces crawler refusals (e.g. SSRF/private targets) as errors', async () => {
     const crawl = jest.fn().mockRejectedValue(new Error('Blocked: private or internal address'));
     await expect(createScanWebsiteLinksTool(crawl).execute({ url: 'http://127.0.0.1/' }, ctx)).rejects.toThrow(/private/);
+  });
+});
+
+describe('scan_website_links partial / failed outcomes (ENG-3197)', () => {
+  const partial = {
+    success: false, startUrl: 'https://site.test/', crawlOrigin: 'https://site.test', pagesScanned: 12, linksChecked: 40,
+    brokenLinkCount: 1, brokenLinks: [{ url: 'https://site.test/gone', kind: 'internal', status: 404, foundOn: [] }],
+    unverifiableLinkCount: 0, unverifiableLinks: [], robotsSkipped: [], truncated: true, deadlineExceeded: true,
+  };
+
+  it('returns a deadline-bounded scan that crawled pages as a successful partial result, not success=false', async () => {
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(partial)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result).toMatchObject({ success: true, partial: true, deadlineExceeded: true, truncated: true, brokenLinkCount: 1 });
+    expect(result.note).toMatch(/incomplete/);
+    expect(toolResultError(result)).toBeNull();
+  });
+
+  it('never lets a partial scan be suppressed as a clean scheduled scan', async () => {
+    const clean = { ...partial, brokenLinkCount: 0, brokenLinks: [] };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(clean)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result.success).toBe(true);
+    const messages = [{ role: 'tool', name: SCAN_WEBSITE_LINKS_TOOL_NAME, content: JSON.stringify(result) }];
+    expect(shouldSuppressScheduledNotification(messages)).toBe(false);
+  });
+
+  it('keeps success=false with a concrete error when nothing was crawled', async () => {
+    const empty = { ...partial, pagesScanned: 0, linksChecked: 0, brokenLinkCount: 0, brokenLinks: [] };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(empty)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result.success).toBe(false);
+    expect(toolResultError(result)?.message).toMatch(/time limit/);
+  });
+
+  it('explains a robots-unavailable failure instead of an opaque success=false', async () => {
+    const robots = { ...partial, deadlineExceeded: false, truncated: false };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(robots)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result.success).toBe(false);
+    expect(toolResultError(result)?.message).toMatch(/robots\.txt/);
+  });
+
+  it('passes the crawler\'s concrete reason (e.g. unresolvable host) through to the model', async () => {
+    const dead = { ...partial, pagesScanned: 0, deadlineExceeded: false, truncated: false, robotsError: 'robots.txt for https://nope.invalid was unavailable because the host nope.invalid could not be resolved (DNS lookup failed)' };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(dead)).execute({ url: 'https://nope.invalid/' }, ctx);
+    expect(result.success).toBe(false);
+    expect(toolResultError(result)?.message).toMatch(/nope\.invalid could not be resolved/);
+  });
+
+  it('keeps a robots failure as success:false even when the deadline also hit, and says only some pages were skipped', async () => {
+    const mixed = { ...partial, pagesScanned: 3, deadlineExceeded: true, robotsError: 'robots.txt for https://www.site.test returned HTTP 429' };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(mixed)).execute({ url: 'https://site.test/' }, ctx);
+    expect(result.success).toBe(false);
+    expect(result.partial).toBeUndefined();
+    const msg = toolResultError(result)?.message ?? '';
+    expect(msg).toMatch(/HTTP 429/);
+    expect(msg).toMatch(/some pages could not be crawled/);
+  });
+
+  it('surfaces the DNS/robots reason to the model for an unresolvable (.invalid) host', async () => {
+    const dns = {
+      success: false, pagesScanned: 0, linksChecked: 0, deadlineExceeded: false, brokenLinks: [], unverifiableLinks: [],
+      robotsError: 'robots.txt for https://robots-x.invalid was unavailable because the host robots-x.invalid could not be resolved (DNS lookup failed)',
+    };
+    const result = await createScanWebsiteLinksTool(jest.fn().mockResolvedValue(dns)).execute({ url: 'https://robots-x.invalid/' }, ctx);
+    expect(result.success).toBe(false);
+    const msg = toolResultError(result)?.message ?? '';
+    expect(msg).toMatch(/^Site scan could not complete: robots\.txt .* could not be resolved \(DNS lookup failed\), so pages were not crawled/);
+    expect(msg).not.toMatch(/success=false/);
+  });
+
+  it('leaves successful scans untouched', () => {
+    const ok = { success: true, deadlineExceeded: false };
+    expect(explainScanOutcome(ok)).toBe(ok);
   });
 });

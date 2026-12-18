@@ -11,34 +11,87 @@
  *      d. Otherwise: send the email via Resend, advance to next step (or complete)
  */
 
-import { dripSequenceDb, DripSequence, SequenceEnrollment, StepCondition, SequenceChannel } from './dripSequenceDb';
-import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachability';
+import { heldSenderSetting } from './heldStepNote';
+import { passGuard, PassNotHeldError, rowHoldsPass } from './dripPassGuard';
+import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
+import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
+import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
+import { SenderLimitUnverifiedError } from './senderUsageTracker';
+import { SenderAddressNotAllowedError, SENDER_CHECK_UNAVAILABLE_CODE } from './senderAddressPolicy';
+import { escapeHtml } from './dripSequenceMergeFields';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
-import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls } from '../utils/emailVariables';
+import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
+import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
 import { CrmSender } from './crmSenderTypes';
 import { settingsService } from './settingsService';
 import { v4 as uuidv4 } from 'uuid';
+import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
+import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
+import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
+import { heldAsWritten, holdIfBackingOff, LIMIT_USED_UP, LINKEDIN_SEND_TIMEOUT_MS, LINKEDIN_STEP_MAX_WAIT_MS, linkedInIdFromProfile, LinkedInMessageMaybeSent, LinkedInMessagePassOver, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, refusedAsWritten, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
+import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
+import { suppressBouncedAddress } from './bounceSuppression';
+import { isEnrollmentStopped } from './outreachStop';
+import { emailTrust, type EmailTrust } from './emailTrust';
+import { leadAddressVerdicts } from './contactGuard';
+import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
+import { withoutAddresses } from '../utils/withoutAddresses';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
 const INSTANCE_ID = uuidv4();
 
 const PINNED_ACCOUNT_SNOOZE_MS = 30 * 60 * 1000;
+/** ENG-3401: spread over this much more, so the enrollments of one held step do not all come back in the same tick. */
+const HELD_SENDER_JITTER_MS = 5 * 60 * 1000;
+/** ENG-3401: back-off when a mailbox's daily limit could not be checked (see the catch below). */
+const SENDER_LIMIT_UNVERIFIED_SNOOZE_MS = 30 * 60 * 1000;
+const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
+/**
+ * ENG-3401: an enrollment whose mailbox has been unreadable this long is stopped rather than retried for ever (a disconnected account, a
+ * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
+ */
+const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
+/**
+ * ENG-3401: shown to the customer on an enrollment that ended because its lead's LinkedIn profile could not be checked for replies (exit reason reply_check_unavailable).
+ * True whether or not earlier steps of the sequence went out (only what came after is not sent), and the portal's own sentence for this reason with the cause added.
+ * It does not offer enrolling them again: an exited enrollment keeps the lead out of this sequence (getExistingEnrollment ignores only completed_no_sends).
+ */
+export const REPLY_CHECK_UNAVAILABLE_NOTE = 'Stopped: for three days in a row this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence.';
+/** See the catch below: two unreadable checks further apart than this are not one streak. */
+const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
+/** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
+const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
+
+const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
+const OUTREACH_HOLD_JITTER_MS = 2 * 60 * 60 * 1000;
+/** A hold that has gone on for this long since enrolment is looked at less often (daily), not ended: ending it would bar the lead from the sequence for good. */
+const OUTREACH_LONG_HOLD_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+const OUTREACH_LONG_HOLD_SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+let heldValidationsInFlight = 0;
+const HELD_VALIDATIONS_MAX = 8;
+
+class OutreachHeldError extends Error {
+  constructor(readonly trust: string) { super(`email address is ${trust === 'risky' ? 'marked risky' : trust === 'unchecked' ? 'could not be checked against do-not-contact and email validation' : 'not validated'}`); this.name = 'OutreachHeldError'; }
+}
 
 /**
  * ENG-2529: the shared LinkedIn write gate (daily volume cap + hourly pacer) refused this step's send.
  * Not a failure of the step: the enrollment is deferred (snoozed, step NOT advanced) and retried later.
  */
 export class LinkedInWriteDeferredError extends Error {
-  constructor(public readonly gate: string, public readonly reason: string, public readonly accountId: string) {
+  /** `retryAfterMs`: when the gate said the room comes back (the daily window's real renewal), when it said so. */
+  constructor(public readonly gate: string, public readonly reason: string, public readonly accountId: string, public readonly retryAfterMs?: number) {
     super(`LinkedIn write deferred by ${gate} on account ${accountId}: ${reason}`);
     this.name = 'LinkedInWriteDeferredError';
   }
@@ -48,11 +101,47 @@ export class LinkedInWriteDeferredError extends Error {
 export const LINKEDIN_PACER_DEFER_MS = 30 * 60 * 1000;
 
 /** Retry time for a deferred LinkedIn send: next UTC midnight for the daily cap, else a short pacer backoff. */
-export function linkedInDeferRetryAt(gate: string, now: Date = new Date()): string {
+export function linkedInDeferRetryAt(gate: string, now: Date = new Date(), retryAfterMs?: number): string {
   if (gate === 'daily_volume') {
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
+    // When the account's daily window renews (a rolling 24 hours, so not UTC midnight), when the gate said; else the next UTC midnight. Spread over the half
+    // hour after it (ENG-3261), so the leads held by a used-up day do not all come due in the same pass.
+    const jitter = Math.floor(Math.random() * 30 * 60 * 1000);
+    const renews = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? now.getTime() + retryAfterMs
+      : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+    return new Date(renews + jitter).toISOString();
   }
   return new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString();
+}
+
+/**
+ * ENG-3401: the step holds a merge token the renderer does not fill ({{companyName}}, {{signature}}), so sending it would
+ * put the literal braces in front of the lead. The routes refuse to enrol into or activate such a sequence; this is the
+ * backstop for what they cannot see: older sequences, and leads auto-enrolled when they arrive (a form, a webhook, an
+ * import), whose creation is never blocked. The step is held (not sent, not advanced, not skipped) until the owner fixes it.
+ */
+export class UnsupportedStepVariablesError extends Error {
+  constructor(public readonly stepNumber: number, public readonly tokens: string[]) {
+    super(`step ${stepNumber} contains merge variables that would be sent as literal text: ${tokens.join(', ')}`);
+    this.name = 'UnsupportedStepVariablesError';
+  }
+}
+
+/**
+ * ENG-3401: an email step names a sender that is not in the owner's sender settings (deleted after the step was saved, or the settings could not be
+ * parsed). It used to go out quietly from the account's legacy default address, a mailbox nobody chose. Held until the owner fixes it.
+ */
+export class UnknownStepSenderError extends Error {
+  constructor(public readonly stepNumber: number) {
+    super(`step ${stepNumber} names a sender that is not in the sender settings`);
+    this.name = 'UnknownStepSenderError';
+  }
+}
+
+/** Throws UnsupportedStepVariablesError before anything is rendered or sent for a step the renderer cannot fill. */
+function assertStepRenderable(step: any): void {
+  const tokens = unsupportedVariablesInStep(step);
+  if (tokens.length > 0) throw new UnsupportedStepVariablesError(step?.stepNumber, tokens);
 }
 
 /** A LinkedIn step pins an account the sequence owner no longer owns or shares. */
@@ -63,15 +152,47 @@ export class PinnedLinkedInAccountNotConnectedError extends Error {
   }
 }
 
-export async function processDueEnrollments(): Promise<{
+/** A LinkedIn step with no pinned account, and no LinkedIn account of the owner's own that is connected. */
+export class NoOwnLinkedInAccountError extends Error {
+  constructor(userId: string) {
+    super(`No LinkedIn account of their own is connected for user ${userId}`);
+    this.name = 'NoOwnLinkedInAccountError';
+  }
+}
+
+type DripPassStats = {
   processed: number;
   sent: number;
   /** Steps the LEAD could not receive. Distinct from `errors`: nothing is wrong. */
   skipped: number;
   exited: number;
   errors: number;
-}> {
+};
+
+let passRunning = false;
+
+/**
+ * One scheduled pass. A pass that is still running when the next tick fires (reading mailboxes made passes longer) makes that tick do nothing:
+ * two passes over the same due list could each send the step the other had just sent.
+ */
+export async function processDueEnrollments(): Promise<DripPassStats> {
+  if (passRunning) {
+    console.log('[dripWorker] Previous pass is still running; this tick does nothing');
+    return { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
+  }
+  passRunning = true;
+  try {
+    return await runDuePass();
+  } finally {
+    passRunning = false;
+  }
+}
+
+async function runDuePass(): Promise<DripPassStats> {
   const stats = { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
+  const heldBySender = new Map<string, string>(); // ENG-3401: sequences with a step held by a refused sender in this pass → their owner; told after the pass
+  const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
+  startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
 
   let due: SequenceEnrollment[];
   try {
@@ -88,7 +209,10 @@ export async function processDueEnrollments(): Promise<{
     // window, so a crash never strands the enrollment permanently.
     let claimed: boolean;
     try {
-      claimed = await dripSequenceDb.claimEnrollment(enrollment.enrollmentId, INSTANCE_ID);
+      // Only while the row is still at the step and still due (ENG-3261): a copy read before another server sent this step is not acted on.
+      const claimAt = new Date(Date.now()).toISOString();
+      claimed = await dripSequenceDb.claimEnrollment(enrollment.enrollmentId, INSTANCE_ID, undefined, enrollment.currentStep, claimAt);
+      if (claimed) enrollment.claimedAt = claimAt; // this pass's claim, as written: the LinkedIn step's writes are made only while it still holds (passGuard)
     } catch (err) {
       console.error(`[dripWorker] Failed to claim enrollment ${enrollment.enrollmentId}:`, err);
       continue;
@@ -99,45 +223,145 @@ export async function processDueEnrollments(): Promise<{
     try {
       await processEnrollment(enrollment, stats);
     } catch (err: any) {
+      // ENG-3261: every write below is made only while the row is still where this pass judged it: active, at its step and under its claim. A pass that
+      // outlived its 10-minute claim (another server took it, sent the step and moved on, or is working it now) never pulls a moved-on step back to a
+      // retry, exits it, or removes the other server's claim (a third one could then send the step again). Refused, nothing is written: whoever moved the row
+      // or holds its claim owns its next write, and a claim of ours that nobody took is still ours (so a single server is never refused).
+      if (err instanceof PassNotHeldError) {
+        // ENG-3261: found right before a send: another server holds the enrollment now (or moved it on). Nothing was sent; no write is tried.
+        console.log(`[dripWorker] ${err.message}`);
+        continue;
+      }
+      const guard = passGuard(enrollment);
+      if (err instanceof OutreachHeldError) {
+        // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
+        // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
+        // be lost to the sequence for good. After two weeks it is only looked at less often.
+        const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
+        const jitter = Math.floor(Math.random() * OUTREACH_HOLD_JITTER_MS); // so a bulk enrol does not wake all its held leads in the same tick, four times a day
+        const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS) + jitter).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
+        continue;
+      }
+      if (err instanceof SenderAddressNotAllowedError) {
+        // ENG-3401: the step's sender may not be used by this account (or that could not be checked). Held like the steps below, with the reason recorded on
+        // the enrollment. A refusal is noted on the sequence by step and sender; the owner is emailed after the pass (tellOwnersOfHeldSteps).
+        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS + Math.floor(Math.random() * HELD_SENDER_JITTER_MS)).toISOString();
+        const unavailable = err.code === SENDER_CHECK_UNAVAILABLE_CODE;
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, unavailable ? 'sender_check_unavailable' : 'sender_not_allowed', 'mailbox', guard).catch(() => {});
+        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message}`);
+        const where = unavailable ? undefined : refusedAt.get(err);
+        if (where) {
+          // Written once per pass, and not when the sequence as read already shows this note with this reason; the owner is told while it is untold.
+          const passKey = `${enrollment.sequenceId}|${where.key}|${where.configured}`;
+          const known = where.known;
+          if (!notedThisPass.has(passKey) && !(known && known.problem === err.message && heldUnder(known, where.configured))) {
+            await dripSequenceDb.noteSenderRefusal(enrollment.sequenceId, where.key, {
+              senderId: where.senderId, wording: where.wording, configured: where.configured, stepNumber: where.stepNumber, problem: err.message,
+            }).catch((e) => console.error(`[dripWorker] Could not note a held step of sequence ${enrollment.sequenceId}:`, withoutAddresses(e)));
+          }
+          notedThisPass.add(passKey);
+          if (!known?.toldAt) heldBySender.set(enrollment.sequenceId, enrollment.userId);
+        }
+        continue;
+      }
+      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError) {
+        // ENG-3401: a step the owner has to fix. Nothing was sent. Retrying every tick cannot succeed, so back off; kept SHORT for the same reason as
+        // the pinned account below (an edit does not reset nextSendAt). One line, not an error with a stack: a large sequence holds many leads at once.
+        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
+        continue;
+      }
+      if (err instanceof LinkedInStepWaitError) {
+        const retryAt = new Date(Date.now() + err.retryMs).toISOString();
+        const written = await dripSequenceDb.waitForLinkedIn(
+          enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why, guard,
+        ).catch(() => true);
+        if (written !== false) console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
+        continue;
+      }
       stats.errors++;
-      console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, err);
+      console.error(`[dripWorker] Error processing enrollment ${enrollment.enrollmentId}:`, withoutAddresses(err));
       // Not-connected: snooze 6 hours so we stop hammering every 5 minutes.
       // The LinkedIn connection sync will re-enroll via auto-enroll once the
       // connection is accepted, but for manually enrolled leads we use backoff.
       if (err?.message?.includes('not a 1st-degree connection')) {
         const retryAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (not yet connected)`);
-      } else if (err instanceof PinnedLinkedInAccountNotConnectedError) {
+      } else if (err instanceof PinnedLinkedInAccountNotConnectedError || err instanceof NoOwnLinkedInAccountError) {
         // A config problem the owner has to fix (re-pick or reconnect the account). Retrying every 5-minute
         // tick cannot succeed and only burns claims and log noise, so back off. Deliberately SHORT (30 min,
         // not the 6h used for 'not yet connected'): editing a sequence does not reset an enrollment's
         // nextSendAt, so a long snooze would delay sending long after the user has fixed the step.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
-        console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (pinned LinkedIn account not connected)`);
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.name})`);
       } else if (err instanceof LinkedInWriteDeferredError) {
         // ENG-2529: the shared LinkedIn gate refused the send. Defer — do not fail, do not advance —
         // so the step is sent once the pacer/daily cap has room.
-        const retryAt = linkedInDeferRetryAt(err.gate);
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        const retryAt = linkedInDeferRetryAt(err.gate, new Date(), err.retryAfterMs);
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
+      } else if (err instanceof NativeMailCheckDeferredError) {
+        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
+        // The unreadable streak counts only while it is continuous: deferrals come every 30 minutes, so a last one older than this means a check completed (or the
+        // enrollment was paused) in between, and a failure now is the start of a new streak, not the end of an old one.
+        // ENG-3261: an unreadable LinkedIn conversation keeps a streak of its own, under the same rules.
+        const linkedIn = err instanceof LinkedInReplyUnreadableError;
+        const what = linkedIn ? 'LinkedIn conversation' : 'sending mailbox';
+        const startedAt = linkedIn ? enrollment.linkedInDeferredSince : enrollment.mailDeferredSince;
+        const last = Date.parse((linkedIn ? enrollment.linkedInDeferredAt : enrollment.mailDeferredAt) ?? '');
+        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+        const since = continuous ? Date.parse(startedAt ?? '') : NaN;
+        if (err.accountLevel) {
+          // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
+          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds. Held as
+          // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
+          const retryAt = new Date(Date.now() + ((linkedIn && (err as LinkedInReplyUnreadableError).retryMs) || NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS)).toISOString();
+          // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
+          await (linkedIn
+            ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard)
+            : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable', 'mailbox', guard)).catch(() => {});
+          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
+        } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual', undefined, guard).catch(() => true)) !== false) {
+            console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : `its ${what} could not be verified`} since ${startedAt} (${err.message}); no further email is sent to this lead from this sequence`);
+            stats.exited++;
+          }
+        } else {
+          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+          const streak = continuous ? 'continue' : 'restart';
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, linkedIn ? 'linkedIn' : 'mailbox', guard).catch(() => {});
+          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : `${what} not verifiable`})`);
+        }
+      } else if (err instanceof SenderLimitUnverifiedError) {
+        // ENG-3401: the mailbox's limit could not be checked (settings unreadable, a limit that is not a whole number, the sender gone from the
+        // settings, the counter failing). Nothing was sent. Not a midnight snooze (it may clear in minutes, or once the settings are fixed), and
+        // not a released claim (that retries every 5-minute tick): a short back-off.
+        const retryAt = new Date(Date.now() + SENDER_LIMIT_UNVERIFIED_SNOOZE_MS).toISOString();
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: ${err.message}`);
       } else if (err instanceof SenderDailyLimitExceededError) {
         // ENG-265: the sender's daily counter resets at UTC midnight — releasing
         // the claim here would just re-fail on the very next 5-minute tick until
         // then. Snooze straight to the reset instead of hammering.
         const now = new Date();
         const nextUtcMidnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, nextUtcMidnight).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, nextUtcMidnight, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${nextUtcMidnight} (sender ${err.senderId} hit its daily limit)`);
       } else {
         // Generic/transient error: release the claim so this enrollment is
         // retried on the very next tick, same as today's behavior, instead
         // of waiting out the stale-claim window.
-        await dripSequenceDb.releaseEnrollmentClaim(enrollment.enrollmentId).catch(() => {});
+        await dripSequenceDb.releaseEnrollmentClaim(enrollment.enrollmentId, guard).catch(() => {});
       }
     }
   }
+
+  await tellOwnersOfHeldSteps(heldBySender);
 
   if (stats.processed > 0) {
     console.log(`[dripWorker] Done: ${JSON.stringify(stats)}`);
@@ -160,8 +384,12 @@ async function processEnrollment(
   // Draft/paused sequences: skip silently (don't exit, just don't advance)
   if (sequence.status === 'draft' || sequence.status === 'paused') return;
 
+  // ENG-3261: a LinkedIn message after a request that will not go out on this pass (decided on our own records) is held before anything else, so no LinkedIn
+  // reply check is made for it either: the reply watch reads the account's conversations meanwhile.
+  const linkedInHold = await linkedInMessageHold(enrollment, sequence);
+
   // Check exit conditions before sending
-  const shouldExit = await checkExitConditions(enrollment, sequence);
+  const shouldExit = await checkExitConditions(enrollment, sequence, { skipLinkedInReply: linkedInHold !== null });
   if (shouldExit) {
     await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, shouldExit);
     stats.exited++;
@@ -209,7 +437,51 @@ async function processEnrollment(
   // right before the send, so it cannot be skipped by a second read failing.
   if (!lead || isDoNotContact(lead)) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${lead ? 'lead is marked do-not-contact' : 'lead no longer exists'}`);
-    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, lead ? 'unsubscribed' : 'manual');
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, lead ? ((lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed') : 'manual'); // a lead the bounce monitor wrote off exits as bounced
+    stats.exited++;
+    return;
+  }
+
+  // ENG-3401: nor one who replied to any outreach of ours (setting reply_stops_outreach_mode). When that cannot be read the step waits. A LinkedIn message held
+  // on this pass (ENG-3261, linkedInMessageHold) sends nothing whatever this says, so it is not read then: the hold alone decides when the step is looked at
+  // again (a failed read would otherwise pull it back to 30 minutes, and could end it for a profile it never needed), and it is read on the pass that may send.
+  // In a pass this check comes after the mailbox and the LinkedIn conversation were read (checkExitConditions): a streak it writes ends theirs.
+  // Its waits and its 72-hour stop are written only while this pass still holds the enrollment (ENG-3261's pass guard), like the other waits of a pass.
+  let stopped = false;
+  if (linkedInHold === null) {
+    const guard = passGuard(enrollment);
+    try {
+      stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }); // a LinkedIn step: by everyone on the lead's profile
+    } catch (err) {
+      const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+      if ((err as Error)?.name === 'ProfileNotCheckable') {
+        // The lead's LinkedIn profile cannot be checked at all (more rows than one check reads, or a URL too long to look up): retrying does not change that, so the
+        // step waits up to 72 hours, on a streak of its own (profileCheckDeferredSince; same continuity rule as the mailbox's), then the enrollment ends with its
+        // own reason and a note.
+        const last = Date.parse(enrollment.profileCheckDeferredAt ?? '');
+        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+        const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
+        if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, guard)) !== false) {
+            console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
+            stats.exited++;
+          }
+          return;
+        }
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart', undefined, 'profile', guard);
+        console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
+        return;
+      }
+      // 'keep': a passing read error leaves the profile streak as it is (a profile that could not be checked before keeps counting towards its 72 hours); the
+      // mailbox and the LinkedIn conversation were read this pass, so their streaks of failed reads end.
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep', undefined, 'mailbox', guard);
+      console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
+      return;
+    }
+  }
+  if (stopped) {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead replied to an outreach email`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'replied');
     stats.exited++;
     return;
   }
@@ -246,12 +518,39 @@ async function processEnrollment(
   // mixed sequence got its email and then jammed. Configuration problems (no sender, no
   // LinkedIn account, empty message text) still throw, because those are worth retrying
   // once the user fixes them.
-  const delivered = channel === 'linkedin'
-    ? await sendLinkedInStep(enrollment, step, lead, msgVars)
-    : await sendEmailStep(enrollment, step, user, msgVars, lead);
+  // A person or an agent choosing leads to email (the lead panel, Emma, an import, enrolling a whole list) is cold outreach and is held. What the list's own auto-enrolment
+  // created when a lead arrived (a form, a webhook) mostly welcomes people who just gave their own address, and nothing validates those leads, so holding them
+  // would stop the flow for good: they are not held, but never get an address validation found undeliverable. The record of HOW it was enrolled is on the enrollment: the
+  // sequence's trigger type cannot say (every sequence defaults to 'manual' and is auto-enrolled through its list), and it can be edited.
+  // An enrollment whose date cannot be read is held, not waved through.
+  // The exemption belongs to an address a PERSON gave: the enrollment was made under an email address (a form lead). A LinkedIn-only webhook lead is enrolled under its LinkedIn identity, not an
+  // address; if enrichment later gives it a guessed address, nobody gave that address, so it is held like any other. A form lead whose email the customer later corrects keeps the exemption
+  // (it began as a person's own address, and a correction by the customer is not a guess).
+  const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
+  const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
+  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated).catch((e) => {
+    const where = refusedAt.get(e);
+    if (where) where.known = sequence.senderRefusals?.[where.key]; // ENG-3401: the note as this pass read it
+    throw e;
+  });
+  if (emailSend === 'do_not_contact') {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead's address is marked do-not-contact on another lead of this account`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'unsubscribed');
+    stats.exited++;
+    return;
+  }
+  const linkedIn = channel === 'linkedin' ? await runLinkedInStep(enrollment, sequence, step, lead, msgVars, linkedInHold) : null;
+  const delivered = linkedIn ? linkedIn.delivered : emailSend !== null;
+  if (linkedIn?.note) await recordStepNote(enrollment, step, linkedIn.note, false, delivered);
 
   // Advance or complete either way — a skipped step is done with, not pending.
   const nextStepIndex = enrollment.currentStep + 1;
+  // ENG-3261: after any step (a LinkedIn step's long reads and waits, an email step's mailbox checks), only while the row is still where this pass judged
+  // it: never over a server that moved it on. A step that went out (or may have) is recorded at its step whoever holds the claim now (see passGuard); one
+  // passed over sent nothing from this pass, and is recorded only under this pass's own claim, so a pass that outlived it never moves on a step another
+  // server is sending, or has already moved past.
+  const stepGuard = passGuard(enrollment, !delivered);
+  let moved: boolean;
   if (nextStepIndex >= sequence.steps.length) {
     // Did this enrollment EVER send anything? The send timestamps are stamped only on
     // delivery, so their absence — plus this final step also being skipped — means the
@@ -266,21 +565,175 @@ async function processEnrollment(
     const everDelivered = delivered
       || !!(enrollment as any).lastEmailSentAt
       || !!(enrollment as any).lastLinkedInSentAt;
-    await dripSequenceDb.completeEnrollment(
+    moved = await dripSequenceDb.completeEnrollment(
       enrollment.enrollmentId,
       everDelivered ? 'completed' : 'completed_no_sends',
       'completed',
       channel,
       delivered,
+      undefined,
+      stepGuard,
     );
   } else {
     const nextStep = sequence.steps[nextStepIndex];
     const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
-    await dripSequenceDb.advanceEnrollment(enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered);
+    moved = await dripSequenceDb.advanceEnrollment(
+      enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
+      emailSend ?? undefined, stepGuard,
+    );
   }
 
-  if (delivered) stats.sent++;
-  else stats.skipped++;
+  // ENG-3261: a step this pass sent (or may have) on an enrollment that ended meanwhile (a reply, an unsubscribe, a manual exit): its move was refused, the
+  // exit stays as written, and the send is recorded at its step all the same. Never on a row another server moved on: that server recorded the step there.
+  if (moved === false && delivered) moved = await recordSendOnEndedEnrollment(enrollment, channel, emailSend ?? undefined);
+  // ENG-3261: a move another server's write made needless (refused, nothing written) is that server's to count.
+  if (moved !== false) {
+    if (delivered) stats.sent++;
+    else stats.skipped++;
+  }
+  // ENG-3401: a held step went out: its notes are removed (those for the sender it went out through, for the sender setting it has now, and those of its wording
+  // that no step matches any more: its sender was changed), so a later refusal is told again. Another step going out changes nothing, even one with the same
+  // wording and another sender.
+  const via = emailSend && typeof emailSend === 'object' ? sentVia.get(emailSend) : undefined;
+  if (delivered && sequence.senderRefusals && via !== undefined) {
+    const wording = heldStepKey(step);
+    const configured = String(step.senderId ?? '');
+    for (const [key, note] of Object.entries(sequence.senderRefusals)) {
+      if (note.wording !== wording) continue;
+      // Cleared when it went out through the note's sender, or when every step the note is about now has this step's sender setting (none left: its sender
+      // was changed). A same-wording step still held under another setting keeps it.
+      if (note.senderId === via || !heldStepsOf(sequence, note).some((st) => String(st.senderId ?? '') !== configured)) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
+    }
+  }
+}
+
+/**
+ * ENG-3261: the send record of a step that went out (or may have) on an enrollment whose move on was refused: written only while the row is still at that
+ * step (it ended there), and never fails the pass, which sent the step. False when nothing was written: the row is at another step, or the write failed.
+ */
+async function recordSendOnEndedEnrollment(enrollment: SequenceEnrollment, channel: SequenceChannel, emailSend?: SequenceEmailSend): Promise<boolean> {
+  try {
+    const recorded = await dripSequenceDb.recordStepSent(enrollment.enrollmentId, enrollment.currentStep, channel, emailSend);
+    if (recorded) console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} ended while its step ${enrollment.currentStep + 1} was sent: the send is recorded, the exit kept`);
+    return recorded;
+  } catch (err: any) {
+    console.error(`[dripWorker] Enrollment ${enrollment.enrollmentId}: the send of its step ${enrollment.currentStep + 1} was not recorded (${err?.message ?? err})`);
+    return false;
+  }
+}
+
+/**
+ * ENG-3401: which step a held-step note is about: a hash of the step's channel and wording. A step's id is made anew on every save and its number changes when
+ * steps are added or removed, so neither survives an edit; its wording does. Editing a step's subject or body makes it a new step for this purpose (it may be
+ * told about again, still at most once a day); two steps with the same wording share one note.
+ */
+export function heldStepKey(step: { channel?: string; subject?: string; bodyHtml?: string }): string {
+  return createHash('sha256').update(JSON.stringify([step.channel ?? 'email', step.subject ?? '', step.bodyHtml ?? ''])).digest('hex').slice(0, 24);
+}
+
+/** ENG-3401: the note key of a step held with this sender: its wording and the sender it was to go out through. */
+export function heldNoteKey(step: { channel?: string; subject?: string; bodyHtml?: string }, senderId: string): string {
+  return `${heldStepKey(step)}:${senderId}`;
+}
+
+/** ENG-3401: which step and sender a sender refusal came from (and the note as the pass read it). */
+const refusedAt = new WeakMap<Error, { key: string; wording: string; configured: string; stepNumber: number; senderId: string; known?: HeldStepNote }>();
+/** ENG-3401: the sender each email step went out through. */
+const sentVia = new WeakMap<SequenceEmailSend, string>();
+
+/** A sequence name as it goes in the alert: one line, at most 80 characters (as task emails do). */
+const alertSequenceName = (name: unknown) => String(name ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Untitled sequence';
+
+/** One owner email that has not answered after this long counts as failed for the pass (if it does go out later, its steps are still marked told). */
+const HELD_STEP_EMAIL_TIMEOUT_MS = 30 * 1000;
+/** All owner emails of one pass together take at most this long; the rest wait for the next pass. Sends never wait on more than this. */
+const HELD_STEP_EMAILS_PER_PASS_MS = 60 * 1000;
+
+/** ENG-3401: whether a note was held under this sender setting ('' = the default sender). */
+function heldUnder(note: HeldStepNote, configured: string): boolean {
+  return [heldSenderSetting(note.configured), ...(note.configuredAll ?? [])].includes(heldSenderSetting(configured));
+}
+
+/** ENG-3401: the steps a note is about now: same wording, with a sender setting it was held under (or naming the refused sender). */
+function heldStepsOf(sequence: Pick<DripSequence, 'steps'>, note: HeldStepNote): SequenceStep[] {
+  return (sequence.steps ?? []).filter((st) => heldStepKey(st) === note.wording && (heldUnder(note, String(st.senderId ?? '')) || st.senderId === note.senderId));
+}
+
+const stepsLabel = (numbers: number[]) => (numbers.length === 1 ? `Step ${numbers[0]}` : `Steps ${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]}`);
+
+/**
+ * ENG-3401: after the pass, each owner with held steps gets one email listing every step of their sequences not yet told about. Per sequence: at most one email
+ * a day, each step and sender told once (again after that step has gone out, or for another sender). Bounded: the emails of one pass take at most a minute.
+ */
+async function tellOwnersOfHeldSteps(heldBySender: Map<string, string>): Promise<void> {
+  if (heldBySender.size === 0) return;
+  const byOwner = new Map<string, string[]>();
+  for (const [sequenceId, ownerId] of heldBySender) byOwner.set(ownerId, [...(byOwner.get(ownerId) ?? []), sequenceId]);
+  const deadline = Date.now() + HELD_STEP_EMAILS_PER_PASS_MS;
+  for (const [ownerId, sequenceIds] of byOwner) {
+    const left = deadline - Date.now();
+    if (left <= 0) { console.warn(`[dripWorker] Owner emails about held steps took this pass's minute; the rest are tried in the next pass`); return; }
+    await tellOwnerOfHeldSteps(ownerId, sequenceIds, Math.min(HELD_STEP_EMAIL_TIMEOUT_MS, left));
+  }
+}
+
+/**
+ * ENG-3401: one owner's email. An email that fails or does not answer in time leaves its steps untold, tried again in about an hour (the lease); one that goes
+ * out after the time is up still marks them told. Never throws.
+ */
+async function tellOwnerOfHeldSteps(ownerId: string, sequenceIds: string[], timeoutMs: number): Promise<void> {
+  try {
+    const parts: Array<{ sequenceId: string; name: string; lease: string; untold: Array<{ key: string; senderId: string; numbers: number[]; problem: string }> }> = [];
+    for (const sequenceId of sequenceIds) {
+      try { // one sequence that cannot be read or leased never stops the owner's email about the others
+        const sequence = await dripSequenceDb.getSequence(sequenceId, true);
+        if (!sequence?.senderRefusals || sequence.userId !== ownerId) continue; // only the sequence's own owner is emailed about it
+        const untold: (typeof parts)[number]['untold'] = [];
+        for (const [key, note] of Object.entries(sequence.senderRefusals)) {
+          const sharing = heldStepsOf(sequence, note);
+          if (sharing.length === 0) { await dripSequenceDb.clearSenderRefusal(sequenceId, key); continue; } // edited, re-sent or deleted since
+          if (!note.toldAt) untold.push({ key, senderId: note.senderId, numbers: sharing.map((st) => Number(st.stepNumber)).sort((a, b) => a - b), problem: note.problem });
+        }
+        if (untold.length === 0) continue;
+        const lease = await dripSequenceDb.claimSenderRefusalEmail(sequenceId);
+        if (!lease) continue; // one went out in the last 24 hours, or one was started in the last hour
+        untold.sort((a, b) => a.numbers[0] - b.numbers[0]);
+        parts.push({ sequenceId, name: alertSequenceName(sequence.name), lease, untold });
+      } catch (e) {
+        console.error(`[dripWorker] Could not read the held steps of sequence ${sequenceId}; its owner is told about the others:`, withoutAddresses(e));
+      }
+    }
+    if (parts.length === 0) return;
+    const owner = await userDb.getUserById(ownerId);
+    if (!owner?.email) return;
+    const steps = parts.reduce((n, p) => n + p.untold.reduce((m, u) => m + u.numbers.length, 0), 0);
+    const subject = parts.length === 1
+      ? `Your sequence "${parts[0].name}" is not sending: its sender needs your attention`
+      : `${parts.length} of your sequences are not sending: their senders need your attention`;
+    const lines = [
+      ...parts.flatMap((p) => p.untold.map((u) => `${stepsLabel(u.numbers)} of your sequence "${p.name}" ${u.numbers.length === 1 ? 'was not sent because its sender cannot be used' : 'were not sent because their sender cannot be used'}: ${u.problem.replace(/^Not sent: /, '')}`)),
+      `Nothing was sent. We try again every 30 minutes. To fix it, open ${parts.length === 1 ? 'the sequence' : 'each sequence'} and pick a sender on one of your registered sending domains for ${steps === 1 ? 'that step' : 'those steps'}.`,
+      'We email you once for each held step and sender, and at most once a day. If a step is held again after it has gone out, or with another sender, we will tell you again.',
+    ];
+    const { emailService } = await import('./emailService');
+    // The send is kept: if it answers after the time is up and went out, its steps are still marked told (the leases hold for an hour).
+    const sending = Promise.resolve()
+      .then(() => emailService.sendEmail(owner.email, subject, lines.join('\n\n'), lines.map((l) => `<p>${escapeHtml(l)}</p>`).join('')))
+      .then(async (outcome) => {
+        if (outcome === 'failed') return 'failed' as const;
+        for (const p of parts) {
+          await dripSequenceDb.markSenderRefusalsTold(p.sequenceId, p.lease, p.untold.map(({ key, senderId }) => ({ key, senderId })))
+            .catch((e) => console.error(`[dripWorker] Could not mark the held steps of sequence ${p.sequenceId} told:`, withoutAddresses(e)));
+        }
+        return 'sent' as const;
+      })
+      .catch((e) => { console.error(`[dripWorker] Owner email about held steps (${parts.length} sequence(s)) failed:`, withoutAddresses(e)); return 'failed' as const; });
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([sending, new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), timeoutMs); })]).finally(() => clearTimeout(timer));
+    if (outcome !== 'sent') console.error(`[dripWorker] Owner email about held steps of ${parts.map((p) => p.sequenceId).join(', ')} ${outcome === 'late' ? 'did not answer in time' : 'could not be sent'}; tried again in about an hour`);
+  } catch (e) {
+    console.error(`[dripWorker] Could not tell an owner about held steps:`, withoutAddresses(e));
+  }
 }
 
 async function sendEmailStep(
@@ -289,7 +742,8 @@ async function sendEmailStep(
   user: any,
   msgVars: Record<string, any>,
   lead: any,
-): Promise<boolean> {
+  holdUnvalidated: boolean = false,
+): Promise<SequenceEmailSend | 'do_not_contact' | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
   // enrollmentIdentity). Sending to that would hand a profile URL to the mail provider.
@@ -306,7 +760,7 @@ async function sendEmailStep(
   const recipient = String(lead?.email ?? enrollment.leadEmail ?? '').trim();
   if (!isReachableEmail(recipient)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead has no email address`);
-    return false;
+    return null;
   }
 
   // ENG-673: a lead pushed to a customer's Smartlead campaign is being emailed from there. AgentWeb's own sequence must not also write to
@@ -315,7 +769,41 @@ async function sendEmailStep(
   // steps are unaffected.
   if (isPushedToSmartlead(lead)) {
     console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Smartlead`);
-    return false;
+    return null;
+  }
+
+  // The same for a lead pushed to the customer's Lemlist campaign (a signed marker only, see lemlistMarkers.ts).
+  if (isPushedToLemlist(lead)) {
+    console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead is being emailed through Lemlist`);
+    return null;
+  }
+
+  // ENG-3401: before anything is rendered or sent, and before a paid validation is asked for: a step that cannot go out as written is held.
+  assertStepRenderable({ ...step, channel: 'email' });
+
+  // ENG-3401: an address email validation has found undeliverable is never emailed; one with no validation result (or a risky one) is held when
+  // this enrollment is under the outreach gate.
+  // The address, not the row: another copy of it in another list (or a teammate's) may carry an opt-out or a newer result. A lookup that fails, or cannot see
+  // all our copies, holds the enrollment whatever it is gated by: an opt-out nobody could read must not be sent past.
+  const verdict = await leadAddressVerdicts([enrollment.userId], [recipient]).then((m) => m.get(recipient.toLowerCase())).catch(() => undefined);
+  if (verdict?.blocked) return 'do_not_contact';
+  if (!verdict || verdict.unsure) throw new OutreachHeldError('unchecked'); // held and looked at again later, not retried every tick as an error
+  const trust: EmailTrust = verdict.trust === 'unvalidated' ? emailTrust(lead) : verdict.trust; // no copy with a result found (the index can lag): the lead just read decides
+  if (trust === 'undeliverable') {
+    console.log(`[dripWorker] Email step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: the lead's address was found undeliverable by email validation`);
+    return null;
+  }
+  if (holdUnvalidated && trust !== 'deliverable') {
+    // A held enrollment would wait for ever if nothing ever validated the address (leads added by a webhook or by Emma are not validated on creation): ask for it, every time the hold is looked at.
+    // With the validator out of credits this does nothing (and the on-call has been told), and the hold stays.
+    if (trust === 'unvalidated' && heldValidationsInFlight < HELD_VALIDATIONS_MAX) {
+      heldValidationsInFlight++; // at most a few at once: hundreds of held leads coming due together must not fan out to the validator and the table (the rest are asked for at their next look)
+      void import('./enrichSoLeadValidation')
+        .then((m) => (m.isEnrichSoCreditsRecentlyExhausted() ? undefined : m.validateLeadEmailInBackground(enrollment.listId, enrollment.leadId, recipient, enrollment.userId)))
+        .catch(() => undefined)
+        .finally(() => { heldValidationsInFlight--; });
+    }
+    throw new OutreachHeldError(trust);
   }
 
   // Load configured senders for this user
@@ -334,32 +822,284 @@ async function sendEmailStep(
   // `email` param against lead.email — so the link in a cold email 403'd and the
   // recipient could not unsubscribe. This became reachable the moment the email step
   // started sending to the live address instead of skipping.
-  const unsubscribeUrl = `${CUSTOMER_FRONTEND_URL}/crm-unsubscribe?listId=${encodeURIComponent(enrollment.listId)}&leadId=${encodeURIComponent(enrollment.leadId)}&email=${encodeURIComponent(recipient)}`;
+  // ENG-3401: signed, and with the one-click header, as group and direct sends are. Only a verified signature opts the person out of every list of this
+  // customer: an unsigned link marked just this row, so they could still be emailed from another list.
+  const unsubscribeIds = { listId: enrollment.listId, leadId: enrollment.leadId, email: recipient };
+  const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: CUSTOMER_FRONTEND_URL, ...unsubscribeIds });
+  const unsubscribeHeaders = listUnsubscribeHeaders(signOneClickUnsubscribeUrl({ baseUrl: process.env.BACKEND_URL || 'https://api.agentweb.pro', ...unsubscribeIds }));
   bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl);
 
-  const selectedSender = senderConfig.senders.find(
-    (s) => s.id === (step.senderId ?? senderConfig.defaultSenderId),
-  );
-  const sender = selectedSender ?? legacyDefaultSender(user);
+  const sender = resolveStepSender(step, senderConfig, user);
 
   if (!sender) {
     console.error(`[dripWorker] Skipping enrollment ${enrollment.enrollmentId}: user ${enrollment.userId} has no email sender configured`);
     throw new Error(`No email sender configured for user ${enrollment.userId}`);
   }
 
+  // Graph's sendMail returns no id, so an Outlook send carries one we choose.
+  const correlationId = sender.senderProvider === 'outlook' ? uuidv4() : undefined;
+  await holdClaimForSend(enrollment, 'email'); // ENG-3261: the last thing before the send
   let sendResult;
   try {
     sendResult = await sendAsSender(enrollment.userId, sender, {
       to: recipient,
       subject,
       html: bodyHtml,
+      headers: unsubscribeHeaders,
+      outreach: true,
+      ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {
-    console.error(`[dripWorker] Send failed for step ${step.stepNumber} to ${recipient}:`, error);
+    console.error(`[dripWorker] Send failed for step ${step.stepNumber} of enrollment ${enrollment.enrollmentId}:`, withoutAddresses(error));
+    if (error instanceof SenderAddressNotAllowedError) {
+      const senderId = String(sender.id ?? '');
+      refusedAt.set(error, { key: heldNoteKey(step, senderId), wording: heldStepKey(step), configured: String(step.senderId ?? ''), stepNumber: Number(step.stepNumber) || enrollment.currentStep + 1, senderId });
+    }
     throw error;
   }
 
-  console.log(`[dripWorker] Sent email step ${step.stepNumber} to ${recipient} via ${sendResult.provider} (id: ${sendResult.messageId})`);
+  console.log(`[dripWorker] Sent email step ${step.stepNumber} of enrollment ${enrollment.enrollmentId} via ${sendResult.provider} (id: ${sendResult.messageId})`);
+  return withSender(String(sender.id ?? ''), {
+    provider: sendResult.provider,
+    messageId: sendResult.messageId,
+    to: recipient,
+    ...(sender.connectedAccountId ? { accountId: sender.connectedAccountId } : {}),
+    ...(sendResult.threadId ? { threadId: sendResult.threadId } : {}),
+    ...(correlationId ? { correlationId } : {}),
+  });
+}
+
+/** ENG-3401: remembers which sender a send went out through (for clearing held-step notes), without changing the record that is stored. */
+function withSender(senderId: string, send: SequenceEmailSend): SequenceEmailSend {
+  sentVia.set(send, senderId);
+  return send;
+}
+
+/**
+ * The sender an email step goes out through: the one it names, or (none named; an empty id means none, as the save says) the default sender.
+ * ENG-3401: a named sender that no longer exists is never replaced by another address; it throws and the step is held.
+ */
+function resolveStepSender(
+  step: Pick<SequenceStep, 'senderId' | 'stepNumber'>,
+  config: { senders: CrmSender[]; defaultSenderId: string | null },
+  user: Parameters<typeof legacyDefaultSender>[0],
+): CrmSender | null {
+  if (step.senderId) {
+    const named = config.senders.find((s) => s.id === step.senderId);
+    if (!named) throw new UnknownStepSenderError(step.stepNumber);
+    return named;
+  }
+  return config.senders.find((s) => s.id === config.defaultSenderId) ?? legacyDefaultSender(user);
+}
+
+/**
+ * When the wait of the due LinkedIn step began, time the sequence was paused left out, however short or long: the start moves on by what the sequence's
+ * paused total grew by since the wait was last written. Anew when nobody looked at the step for a day (the worker was down, or a wait from before the paused
+ * total was kept), and when the wait was for another step (steps were put in or taken out above it).
+ */
+function linkedInWaitStart(enrollment: SequenceEnrollment, sequence: DripSequence): number {
+  const since = Date.parse(enrollment.linkedInWaitSince ?? '');
+  const unattended = Date.now() - Date.parse(enrollment.nextSendAt) > 24 * 60 * 60 * 1000;
+  const sameStep = enrollment.linkedInWaitStep === enrollment.currentStep;
+  if (!Number.isFinite(since) || since > Date.now() || unattended || !sameStep) return Date.now();
+  const total = sequence.pausedMs ?? 0;
+  const paused = total - (enrollment.linkedInWaitPausedMs ?? total);
+  return Math.min(Date.now(), since + (Number.isFinite(paused) && paused > 0 ? paused : 0));
+}
+
+/** Why a LinkedIn write was held by the shared gate, in the owner's words: the daily limit, the hourly pace, or our own table. */
+function deferredWhy(err: LinkedInWriteDeferredError): string {
+  if (err.gate === 'daily_volume') return LIMIT_USED_UP;
+  if (err.gate === 'write_pacer') return 'your LinkedIn account had sent as many as it may in an hour';
+  return 'it could not be checked or sent because of a technical problem';
+}
+
+/**
+ * ENG-3261: a LinkedIn step, and for how long it may hold up the steps after it. A connection request waits at most LINKEDIN_STEP_MAX_WAIT_MS, whatever is in
+ * its way, and is then passed over; every attempt, the last one too, first tries to send. In a sequence with a connection-request step the same bound holds
+ * for a message the lead cannot get yet (not connected, or no account to send from). A sequence with messages only keeps waiting, as before.
+ */
+async function runLinkedInStep(
+  enrollment: SequenceEnrollment,
+  sequence: DripSequence,
+  step: SequenceStep,
+  lead: any,
+  msgVars: Record<string, any>,
+  /** What holds a message step on this pass, found before the exit checks (see linkedInMessageHold). */
+  held: unknown = null,
+): Promise<LinkedInStepOutcome> {
+  const invite = isInviteStep(step);
+  if (!invite && step.linkedInAction && step.linkedInAction !== 'message') {
+    console.error(`[dripWorker] LinkedIn step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: unknown action`);
+    return { delivered: false, note: 'LinkedIn step not sent: its action is not known.' };
+  }
+  try {
+    if (!invite) {
+      // In a sequence with a connection request, a message goes to the profile the request went to, also one found in a custom field.
+      const invites = hasInviteStep(sequence.steps);
+      const profile = invites && !canonicalLinkedInProfile(lead?.linkedin) ? leadLinkedInProfile(lead) : null;
+      const delivered = await sendLinkedInStep(enrollment, step, profile ? { ...lead, linkedin: profile } : lead, msgVars, { invites, held });
+      return { delivered, ...(!delivered && invites ? { note: 'LinkedIn message not sent: this contact has no personal LinkedIn profile saved.' } : {}) };
+    }
+    return await sendLinkedInInviteStep({
+      enrollment, step, lead, msgVars,
+      resolveAccount: () => resolveStepLinkedInAccount(enrollment, step),
+      pace: (accountId) => paceDripLinkedInWrite(enrollment.userId, accountId, 'send-invite'),
+      stillWanted: () => stillWanted(enrollment, step),
+    });
+  } catch (err: any) {
+    // ENG-3261: a message step done with now (the profile is gone or someone else's, the person cannot get messages, another refusal about them, a send
+    // LinkedIn did not confirm).
+    if (err instanceof LinkedInMessagePassOver) return { delivered: false, note: err.note };
+    // The send was called and did not answer clearly: it may have gone out, so it counts as sent (never sent again), with a note that it was not confirmed.
+    if (err instanceof LinkedInMessageMaybeSent) return { delivered: true, note: err.note };
+    if (err instanceof LinkedInStepWaitError && err.tellNow) await recordStepNote(enrollment, step, err.tellNow, true);
+    // Every wait carries the sequence's paused total it was judged against, also one that is not bounded and goes out as it came.
+    if (err instanceof LinkedInStepWaitError && err.pausedMs === undefined) err.pausedMs = sequence.pausedMs ?? 0;
+    const notAccepted = !!err?.message?.includes('not a 1st-degree connection');
+    const noAccount = err instanceof NoOwnLinkedInAccountError || err instanceof PinnedLinkedInAccountNotConnectedError;
+    // A message with no account of the owner's own to send it from waits the same 3 days in any sequence, then is passed over with a note.
+    // In a sequence with a request, a message step waits at most 3 days also as the last step: never a 6-hour loop without end.
+    const bounded = invite || noAccount || (hasInviteStep(sequence.steps) && (notAccepted || err instanceof LinkedInStepWaitError));
+    if (!bounded) throw err;
+    const why = err instanceof LinkedInStepWaitError ? err.why
+      : notAccepted ? 'this person is not connected to you yet'
+        : noAccount ? NOT_CONNECTED
+          : err instanceof LinkedInWriteDeferredError ? deferredWhy(err)
+            : 'it could not be checked or sent because of a technical problem';
+    const since = linkedInWaitStart(enrollment, sequence);
+    const left = since + LINKEDIN_STEP_MAX_WAIT_MS - Date.now();
+    if (left <= 0) {
+      console.warn(`[dripWorker] LinkedIn step ${step.stepNumber} passed over for enrollment ${enrollment.enrollmentId} after waiting since ${enrollment.linkedInWaitSince}: ${err?.message}`);
+      return { delivered: false, note: `${invite ? 'Connection request' : 'LinkedIn message'} not sent after 3 days of trying: ${why}.` };
+    }
+    // Not connected yet: looked at again in 6 hours, from the connection list only; spread over half an hour, so a list enrolled at once does not come due at once.
+    const retryMs = err instanceof LinkedInStepWaitError ? err.retryMs
+      : notAccepted ? 6 * 60 * 60 * 1000 + (invite ? 0 : Math.floor(Math.random() * 30 * 60 * 1000))
+        : noAccount ? PINNED_ACCOUNT_SNOOZE_MS : LINKEDIN_PACER_DEFER_MS;
+    const wait = new LinkedInStepWaitError(why, Math.min(retryMs, left), err);
+    wait.since = since;
+    wait.pausedMs = sequence.pausedMs ?? 0;
+    throw wait;
+  }
+}
+
+/**
+ * Nothing changed since this pass began: the enrollment and the sequence still run, the enrollment is at the same step and the step reads the same, the lead
+ * still meets the sequence's condition, and has not opted out, gone, replied (to this sequence, or to any outreach of ours by the reply rule) or been invited by
+ * hand.
+ */
+async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): Promise<boolean> {
+  const [current, sequence, lead] = await Promise.all([
+    dripSequenceDb.getEnrollment(enrollment.enrollmentId, { consistentRead: true }),
+    dripSequenceDb.getSequence(enrollment.sequenceId),
+    crmDb.getLeadById(enrollment.listId, enrollment.leadId, { consistentRead: true }) as Promise<any>,
+  ]);
+  // ENG-3261: and this pass still holds its claim. One that outlived it (another server took it over and may be sending this very step) sends nothing: its
+  // wait is then refused too, and the server holding the claim decides the step.
+  if (!rowHoldsPass(current, passGuard(enrollment)) || sequence?.status !== 'active') return false;
+  if (!lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
+  if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
+  if (!sameStepToSend(sequence.steps[enrollment.currentStep], step)) return false;
+  if (await checkExitConditions(enrollment, sequence)) return false;
+  // ENG-3261: and the person has not replied to any outreach of ours since the pass read that (ENG-3401's reply rule, read again on the fresh lead, by everyone on
+  // its profile as for any LinkedIn step). Stopped, or not readable now: not wanted from this pass, the CHANGED wait; the next pass reads the rule itself and
+  // exits as replied, or waits.
+  if (await isEnrollmentStopped(enrollment, lead, { linkedin: true }).catch(() => true)) return false;
+  // ENG-3261: last, the pass renews its claim, as before an email or a message (holdClaimForSend): the request that follows cannot be started by another
+  // server for a stale window. Refused (the claim was taken over since the read above), it is not wanted from this pass: the CHANGED wait, refused in turn.
+  return renewClaimForSend(enrollment);
+}
+
+/**
+ * The step still sends the same thing, the same way: compared by the fields that decide that, not by the text of two reads (the order of keys in a stored
+ * item is not fixed, and a field that changes nothing, such as a spam-check time, must not hold a request back).
+ */
+const SENT_FIELDS = ['stepId', 'channel', 'linkedInAction', 'messageText', 'linkedInAccountId', 'onNoteRefused', 'subject', 'bodyHtml', 'senderId'] as const;
+export function sameStepToSend(a: SequenceStep | undefined, b: SequenceStep | undefined): boolean {
+  if (!a || !b) return false;
+  return SENT_FIELDS.every((k) => (a[k] ?? null) === (b[k] ?? null));
+}
+
+/** Attempts at adding a step note when other servers keep adding theirs to the same list meanwhile. */
+const STEP_NOTE_ATTEMPTS = 3;
+
+/**
+ * Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step.
+ * `delivered`: the step went out, or may have (see passGuard); a hold note, or the note of a step passed over, needs this pass's claim.
+ */
+async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string, hold = false, delivered = false): Promise<void> {
+  const stepNumber = enrollment.currentStep + 1;
+  const guard = passGuard(enrollment, hold || !delivered);
+  const at = new Date().toISOString();
+  try {
+    // Added to the list as it is on the row (ENG-3261): the write lands only while the row still has the notes it was built on, so a note another server
+    // added at the same time is never dropped. When it changed, the row is read again: moved on, nothing is written; told already, nothing is added.
+    let notes = enrollment.stepNotes ?? [];
+    for (let attempt = 0; attempt < STEP_NOTE_ATTEMPTS; attempt++) {
+      const told = notes.filter((n) => n.stepNumber === stepNumber);
+      // One final note per step (told already, by a pass that died before it could go on); a note told while the step waits does not stop the final one.
+      if (told.some((n) => !n.hold) || (hold && told.length > 0)) return;
+      const stepNotes = [...notes, { stepNumber, stepName: step.name, note, at, ...(hold ? { hold: true } : {}) }];
+      if ((await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes, guard, notes.length)) !== false) {
+        enrollment.stepNotes = stepNotes; // a final note in this same pass keeps this one
+        await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
+          eventType: 'linkedin.sequence.note',
+          eventData: { message: `${note} (Sequence step ${stepNumber})`, sequenceId: enrollment.sequenceId }, // no sequence name: db.ts scans this text for words like "reply" and marks the contact engaged
+          createdAt: at,
+        });
+        return;
+      }
+      const row = await dripSequenceDb.getEnrollment(enrollment.enrollmentId, { consistentRead: true });
+      if (!rowHoldsPass(row, guard)) return; // moved on (or the claim is another server's now): that server tells the owner
+      notes = row?.stepNotes ?? [];
+    }
+    console.warn(`[dripWorker] Step note of enrollment ${enrollment.enrollmentId} not recorded: its notes kept changing`);
+  } catch (err: any) {
+    console.warn(`[dripWorker] Step note of enrollment ${enrollment.enrollmentId} not recorded: ${err?.message}`);
+  }
+}
+
+/**
+ * The account a LinkedIn step sends from: the pinned one, always (gone: the step waits, and the owner is told); for a step without a pin, the one that already
+ * wrote to this lead (the conversation is there), else one of the owner's own. Never one from the site-wide shared pool: nothing goes out under a stranger's name.
+ */
+async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: SequenceStep): Promise<string> {
+  if (!step.linkedInAccountId && enrollment.linkedInAccountId) {
+    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
+    if (await resolveLinkedInAccountForWrite(enrollment.userId, enrollment.linkedInAccountId)) return enrollment.linkedInAccountId;
+  }
+  if (step.linkedInAccountId) {
+    // ENG-2205: a pinned account must be the sequence owner's own or org-shared one. Checked here
+    // as well as on sequence write because sequences saved before that check may name any account.
+    // A config problem, so it throws (retried once the user fixes the step) rather than skipping.
+    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
+    if (!(await resolveLinkedInAccountForWrite(enrollment.userId, step.linkedInAccountId))) {
+      console.error(`[dripWorker] LinkedIn step ${step.stepNumber} for enrollment ${enrollment.enrollmentId}: pinned account is not connected to user ${enrollment.userId}`);
+      throw new PinnedLinkedInAccountNotConnectedError(step.stepNumber, enrollment.userId);
+    }
+    return step.linkedInAccountId;
+  }
+  const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId, { ownOnly: true });
+  if (!accountId) throw new NoOwnLinkedInAccountError(enrollment.userId);
+  return accountId;
+}
+
+/**
+ * ENG-3261: right before an email or LinkedIn message is sent, the pass renews its own claim on the enrollment, only while the row is still active, at this
+ * step and under this pass's claim. A pass that outlived its claim (another server took it after the stale window, is sending this step now, or already sent
+ * it and moved on) is refused and sends nothing: PassNotHeldError, nothing written. Renewed, the claim cannot be taken for another stale window, so no
+ * other server can start this step while this send runs. The pass's copy keeps the renewed claim: its later writes are made under it.
+ */
+async function holdClaimForSend(enrollment: SequenceEnrollment, what: string): Promise<void> {
+  if (!(await renewClaimForSend(enrollment))) throw new PassNotHeldError(enrollment.enrollmentId, what);
+}
+
+/** The renewal itself: true and the pass's copy keeps the renewed claim, or false when refused (nothing written). */
+async function renewClaimForSend(enrollment: SequenceEnrollment): Promise<boolean> {
+  const renewAt = new Date(Date.now()).toISOString();
+  if ((await dripSequenceDb.renewEnrollmentClaim(enrollment.enrollmentId, passGuard(enrollment), renewAt)) === false) return false;
+  enrollment.claimedAt = renewAt;
   return true;
 }
 
@@ -368,6 +1108,8 @@ async function sendLinkedInStep(
   step: any,
   lead: any,
   msgVars: Record<string, any>,
+  /** `invites`: the sequence has a connection-request step (ENG-3261): whether they are connected is decided on our own records, not by profile views. */
+  opts: { invites?: boolean; held?: unknown } = {},
 ): Promise<boolean> {
   // SEND THE CANONICAL URL, NOT THE RAW FIELD.
   //
@@ -396,45 +1138,72 @@ async function sendLinkedInStep(
     console.log(`[dripWorker] LinkedIn step ${step.stepNumber} skipped for enrollment ${enrollment.enrollmentId}: lead has no personal LinkedIn profile URL (${String(lead?.linkedin ?? '').trim() || 'empty'})`);
     return false;
   }
+  if (opts.invites && opts.held) throw opts.held; // held before the exit checks: not sent on this pass, whatever changed since
 
-  // Resolve which LinkedIn account to send from
-  if (step.linkedInAccountId) {
-    // ENG-2205: a pinned account must be the sequence owner's own or org-shared one. Checked here
-    // as well as on sequence write because sequences saved before that check may name any account.
-    // A config problem, so it throws (retried once the user fixes the step) rather than skipping.
-    const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
-    if (!(await resolveLinkedInAccountForWrite(enrollment.userId, step.linkedInAccountId))) {
-      console.error(`[dripWorker] LinkedIn step ${step.stepNumber} for enrollment ${enrollment.enrollmentId}: pinned account is not connected to user ${enrollment.userId}`);
-      throw new PinnedLinkedInAccountNotConnectedError(step.stepNumber, enrollment.userId);
-    }
-  }
-  const accountId = step.linkedInAccountId
-    || await linkedInOutreachService.resolveAccountId(enrollment.userId);
+  const accountId = await resolveStepLinkedInAccount(enrollment, step);
 
-  if (!accountId) {
-    console.error(`[dripWorker] LinkedIn step failed for enrollment ${enrollment.enrollmentId}: no LinkedIn account available`);
-    throw new Error(`No LinkedIn account available for user ${enrollment.userId}`);
-  }
-
+  assertStepRenderable({ ...step, channel: 'linkedin' }); // ENG-3401: before the daily slot is reserved and anything is sent
   const messageText = substituteVariables(step.messageText ?? '', msgVars);
   if (!messageText.trim()) {
     throw new Error(`LinkedIn step ${step.stepNumber} has empty message text`);
   }
 
+  // ENG-3261: in a sequence with a request, nothing goes to LinkedIn for a person who is not on the connection list (see linkedInMessageTarget). A message
+  // LinkedIn refused as written is not sent again until the step is edited; held with no call, at most 3 days.
+  const written = opts.invites ? stepTextHash(step) : '';
+  const fault = enrollment.linkedInMessageFault;
+  if (opts.invites && fault?.step === enrollment.currentStep && fault.of === written) throw heldAsWritten(fault.code);
+  let providerId = opts.invites ? (await linkedInMessageTarget(enrollment, linkedInUrl, accountId)) ?? undefined : undefined;
+  if (opts.invites) holdIfBackingOff(accountId); // checked again right before the send, and before any of the account's budget is taken
+  // On the list by the address under an id of another form: one profile read for the id, counted in the account's reads for the pass.
+  const failureKey = `${enrollment.enrollmentId}|${enrollment.currentStep}`;
+  if (opts.invites && !providerId) providerId = await linkedInIdFromProfile(linkedInUrl, accountId, failureKey);
+
   const releaseSlot = await paceDripLinkedInWrite(enrollment.userId, accountId, 'send-message');
+  // ENG-3261: a reply is looked up on the account that wrote (also after a send that may have gone out). Never fails the step.
+  const recordWriter = async (): Promise<void> => {
+    try {
+      await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await accountMemberId(accountId) });
+    } catch { /* non-critical */ }
+  };
 
   try {
-    await linkedInOutreachService.sendMessage(accountId, linkedInUrl, true, messageText);
+    await holdClaimForSend(enrollment, 'LinkedIn message'); // ENG-3261: the last thing before the send
   } catch (err) {
-    // ENG-2529: a send that failed must not keep its daily slot, or a repeatedly failing
-    // enrollment drains the account's daily budget with nothing sent.
-    await releaseSlot();
+    try { await releaseSlot(); } catch { /* the slot comes back with its window */ } // nothing was sent: the daily slot is given back
     throw err;
   }
+
+  try {
+    if (!opts.invites) await linkedInOutreachService.sendMessage(accountId, linkedInUrl, true, messageText);
+    // Only the send itself is timed: one that has not answered in time may still arrive, and is never sent again (see linkedInMessageRefusal).
+    else await linkedInOutreachService.sendMessage(accountId, providerId as string, false, messageText, { targetChecked: true, sendTimeoutMs: LINKEDIN_SEND_TIMEOUT_MS });
+  } catch (err) {
+    if (!opts.invites) {
+      // ENG-2529: a send that failed must not keep its daily slot, or a repeatedly failing
+      // enrollment drains the account's daily budget with nothing sent. (The hourly pace it used is not given back: it was a real call to LinkedIn.)
+      await releaseSlot();
+      throw err;
+    }
+    const refusal = linkedInMessageRefusal(err, accountId, failureKey);
+    if (refusal instanceof LinkedInMessageMaybeSent) {
+      // It may be out: it keeps its daily slot, and the conversation is watched as after a send.
+      await recordWriter();
+      if (!enrollment.linkedInProviderId && providerId) await dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId).catch(() => {});
+      throw refusal;
+    }
+    await releaseSlot();
+    const code = refusedAsWritten(err);
+    if (code) await dripSequenceDb.setLinkedInMessageFault(enrollment.enrollmentId, { step: enrollment.currentStep, of: written, code }).catch(() => {});
+    throw refusal;
+  }
   console.log(`[dripWorker] Sent LinkedIn step ${step.stepNumber} to ${linkedInUrl} (account: ${accountId})`);
+  await recordWriter();
 
   // Cache the provider_id so reply-exit checks don't need to re-resolve the URL
-  if (!enrollment.linkedInProviderId) {
+  if (!enrollment.linkedInProviderId && providerId) {
+    await dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId).catch(() => {});
+  } else if (!enrollment.linkedInProviderId) {
     try {
       const providerId = await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId);
       if (providerId) await dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId);
@@ -445,33 +1214,70 @@ async function sendLinkedInStep(
 
 /**
  * ENG-2529: every drip LinkedIn write goes through the same gate as the agent tool and CRM routes.
- * An account the sequence owner owns or shares gets the full gate (daily cap + hourly pacer);
- * a shared-pool fallback account has no owner record to reserve a daily slot against, so it is
- * still held to the per-account hourly pacer. Which account is used stays with ENG-1759/ENG-2347.
+ * The last check before a write: an account that is not the sequence owner's own, or shared with
+ * them in their organization, is refused here whatever chose it.
  * Throws LinkedInWriteDeferredError on refusal so the caller never sends.
  */
 export async function paceDripLinkedInWrite(userId: string, accountId: string, action: 'send-message' | 'send-invite'): Promise<() => Promise<void>> {
   const { resolveLinkedInAccountForWrite, paceLinkedInWrite, releaseLinkedInDailySlot } = await import('./agentMode/linkedInDailyVolumeGate');
   const resolved = await resolveLinkedInAccountForWrite(userId, accountId);
-  if (resolved) {
-    const paced = await paceLinkedInWrite(action, resolved, accountId);
-    if (paced.refusal) {
-      throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId);
+  if (!resolved) throw new NoOwnLinkedInAccountError(userId);
+  const paced = await paceLinkedInWrite(action, resolved, accountId);
+  if (paced.refusal) {
+    throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId, paced.refusal.retryAfterMs);
+  }
+  return () => releaseLinkedInDailySlot(action, resolved, accountId, paced.reservedWindowStartedAt);
+}
+
+/** ENG-3261: the step text a refusal "as written" is kept against: the step must be edited before it is sent again. */
+function stepTextHash(step: SequenceStep): string {
+  return createHash('sha256').update(String(step.messageText ?? '')).digest('hex').slice(0, 32);
+}
+
+/**
+ * ENG-3261: in a sequence with a request, what holds the due LinkedIn message step on this pass, decided on our own records with no LinkedIn call: the
+ * account's back-off, the message LinkedIn refused as written (unchanged since), the profile being someone else's, no account to send from, or the person
+ * not on the connection list. Null when it may go (or this cannot be told now: the step then decides as usual, after the reply check).
+ */
+async function linkedInMessageHold(enrollment: SequenceEnrollment, sequence: DripSequence): Promise<unknown> {
+  const step = sequence.steps?.[enrollment.currentStep];
+  if (!step || !hasInviteStep(sequence.steps) || isInviteStep(step) || String(step.channel ?? '').trim().toLowerCase() !== 'linkedin') return null;
+  if (step.linkedInAction && step.linkedInAction !== 'message') return null;
+  const fault = enrollment.linkedInMessageFault;
+  if (fault?.step === enrollment.currentStep && fault.of === stepTextHash(step)) return heldAsWritten(fault.code);
+  let lead: any;
+  try {
+    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId);
+  } catch {
+    return null;
+  }
+  const url = canonicalLinkedInProfile(lead?.linkedin) ?? canonicalLinkedInProfile(leadLinkedInProfile(lead));
+  if (!url) return null; // the step passes over with its own note
+  try {
+    const accountId = await resolveStepLinkedInAccount(enrollment, step);
+    await linkedInMessageTarget(enrollment, url, accountId);
+    // Room to send now, read only (nothing reserved): a lead waiting on the account's daily limit or hourly pace is not read on LinkedIn at every look.
+    const { resolveLinkedInAccountForWrite, peekLinkedInWriteRoom } = await import('./agentMode/linkedInDailyVolumeGate');
+    let resolved: Awaited<ReturnType<typeof resolveLinkedInAccountForWrite>>;
+    try {
+      resolved = await resolveLinkedInAccountForWrite(enrollment.userId, accountId);
+    } catch {
+      return null; // cannot be told now: the step decides as usual, after the reply check
     }
-    return () => releaseLinkedInDailySlot(action, resolved, accountId, paced.reservedWindowStartedAt);
+    if (!resolved) return new NoOwnLinkedInAccountError(enrollment.userId);
+    const full = peekLinkedInWriteRoom('send-message', resolved, accountId);
+    return full ? new LinkedInWriteDeferredError(full.gate, full.reason, accountId, full.gate === 'daily_volume' ? full.retryAfterMs : undefined) : null;
+  } catch (err) {
+    return err;
   }
-  const { reserveWriteSlot } = await import('./linkedInWritePacer');
-  const slot = await reserveWriteSlot(accountId);
-  if (!slot.allowed) {
-    throw new LinkedInWriteDeferredError('write_pacer', String(slot.reason ?? 'write pacer refused'), accountId);
-  }
-  return async () => {};
 }
 
 async function checkExitConditions(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
-): Promise<'converted' | 'engagement' | 'unsubscribed' | null> {
+  /** `skipLinkedInReply`: the step will not go out on this pass (ENG-3261), so its LinkedIn conversation is not read; the reply watch covers it. */
+  opts: { skipLinkedInReply?: boolean } = {},
+): Promise<'converted' | 'engagement' | 'unsubscribed' | 'bounced' | null> {
   const { exitConditions } = sequence;
 
   // Fetch lead once — needed for lifecycle, unsubscribe AND the engagement key.
@@ -480,18 +1286,20 @@ async function checkExitConditions(
   // identity — which for an address-less lead is its LinkedIn URL, and matches no Resend
   // event. The exit could never fire.
   let lead: any = null;
+  let leadReadFailed = false;
   if (
     exitConditions.onLifecycleChange?.length
     || exitConditions.onUnsubscribe
     || exitConditions.onEmailEngagement?.length
+    || enrollment.emailSends?.length // the mailbox check below needs to know where the lead is reached now
   ) {
-    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => null);
+    lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => { leadReadFailed = true; return null; });
   }
 
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
   if (exitConditions.onUnsubscribe && lead && isDoNotContact(lead)) {
-    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: lead ${enrollment.leadEmail} has unsubscribed`);
-    return 'unsubscribed';
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead has unsubscribed`);
+    return (lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed'; // a lead the bounce monitor wrote off is a bounce, not an opt-out
   }
 
   // Check lifecycle-based exit (e.g. lead became "paying")
@@ -522,9 +1330,9 @@ async function checkExitConditions(
     const emailDomains = [...domainSet];
     const emailDomain = emailDomains[0];
 
-    // A mailbox-only sender (Gmail/Outlook) has no Resend domain, and Resend webhooks are
-    // the only source of these events — so there is nothing to find. Skip rather than
-    // query with a key we know is invalid.
+    // A mailbox-only sender (Gmail/Outlook) has no Resend domain, so Resend holds no events
+    // for it. Skip rather than query with a key we know is invalid; replies to mailbox sends
+    // are read from the mailbox itself below (ENG-3401).
     if (!emailDomain) {
       console.log(
         `[dripWorker] Skipping engagement exit check for enrollment ${enrollment.enrollmentId}: ` +
@@ -617,8 +1425,35 @@ async function checkExitConditions(
     }
   }
 
+  // ENG-3401: replies to, and bounces of, the emails this enrollment sent from a connected mailbox.
+  // Throws NativeMailCheckDeferredError when the mailbox cannot be read, so nothing is sent unverified.
+  // Where the lead is reached NOW decides whether a bounce is theirs; a failed read of the lead is not a reason to guess from the address the enrollment started with.
+  if (leadReadFailed) throw new Error('the lead record could not be read'); // an error like any other failed read of the lead here: nothing is sent, the claim is released, the next tick tries again
+  const reachedAt = String((lead as any)?.email ?? '').trim() || enrollment.leadEmail;
+  const native = await checkNativeMailbox(enrollment, sequence, reachedAt);
+  if (native) {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
+    // The enrollment stops for either kind of hard bounce; only one that rests on a status code naming a missing recipient is written off as do-not-contact.
+    if (native === 'bounced') {
+      // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
+      // Awaited before the exit and retried a few times (a throttled write must not silently leave the address contactable); a failure never blocks the exit itself.
+      const note = `Delivery failure on a sequence email sent from a connected mailbox (address ${String(reachedAt).trim().toLowerCase()}, sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { flagged, failed } = await suppressBouncedAddress({ userId: enrollment.userId, listId: enrollment.listId, leadId: enrollment.leadId }, reachedAt, note);
+          console.log(`[dripWorker] bounce of ${enrollment.enrollmentId}: ${flagged} lead(s) marked do-not-contact${failed ? `, ${failed} step(s) failed (attempt ${attempt})` : ''}`);
+          if (failed === 0) break;
+        } catch (err) {
+          console.error(`[dripWorker] bounce of ${enrollment.enrollmentId}: could not mark the lead do-not-contact (attempt ${attempt}):`, (err as Error).message);
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
+      }
+    }
+    return native === 'bounced_unproven' ? 'bounced' : native;
+  }
+
   // Check LinkedIn reply exit — fetch messages and look for inbound after enrollment
-  if (exitConditions.onLinkedInReply) {
+  if (exitConditions.onLinkedInReply && !opts.skipLinkedInReply) {
     // Same canonical URL the send path uses, not a third predicate.
     //
     // This was `includes('linkedin.com')` over the RAW field, and it handed that raw
@@ -632,27 +1467,10 @@ async function checkExitConditions(
     // field holds the canonical profile URL — it IS the dedup identity.
     const linkedInUrl = canonicalLinkedInProfile(lead?.linkedin)
       ?? canonicalLinkedInProfile(enrollment.leadEmail);
-    if (linkedInUrl) {
-      try {
-        const accountId = await linkedInOutreachService.resolveAccountId(enrollment.userId);
-        if (accountId) {
-          const providerId = enrollment.linkedInProviderId
-            || await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => null);
-          if (providerId) {
-            const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
-            const enrolledAt = new Date(enrollment.enrolledAt).getTime();
-            const hasReply = messages.some(
-              (m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt,
-            );
-            if (hasReply) {
-              console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl}`);
-              return 'engagement';
-            }
-          }
-        }
-      } catch (err) {
-        console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
-        // Don't exit on error — fail open (continue sending)
+    if (linkedInUrl || enrollment.linkedInAccountId) { // an address removed from the lead since does not end the watch
+      if (await findLinkedInReply(enrollment, sequence, linkedInUrl)) {
+        console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl ?? enrollment.linkedInProviderId}`);
+        return 'engagement';
       }
     }
   }

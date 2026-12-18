@@ -122,6 +122,9 @@ export async function executeActivityLogRead(
   for (const k of ['since', 'until']) {
     if (args[k] !== undefined && !TIME.test(args[k])) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
   }
+  // ENG-3336: an inverted window is refused rather than sent to Graph (an unparseable pair compares false and passes through).
+  const timeMs = (v: string) => (/^\d+$/.test(v) ? Number(v) * 1000 : Date.parse(v));
+  if (args.since !== undefined && args.until !== undefined && timeMs(args.since) > timeMs(args.until)) throw new MetaToolkitRefusal('since must be on or before until.');
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   const accountId = String(credentials.accountId ?? '').replace(/^act_/, '');
   if (!/^\d+$/.test(accountId)) throw new MetaToolkitRefusal('The selected Meta ad account id is not valid.');

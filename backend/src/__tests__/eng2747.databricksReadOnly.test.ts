@@ -1,7 +1,9 @@
 /**
- * ENG-2747 / ENG-2781 decision 4 (option B): Zoma is read-only for OAuth clients registered from a
- * Databricks workspace. Writes are refused before any upstream call or metering, write tools are
- * hidden from tools/list, and everyone else is unaffected.
+ * ENG-2747 / ENG-2781 decision 4 (option B) made Zoma read-only for OAuth clients registered from a
+ * Databricks workspace. Databricks stage 1 (Harsha, 2026-12-16) opens writes that cannot raise spend;
+ * everything that could (turning ads on, budget / bid / schedule changes) or that deletes is still
+ * refused before any upstream call or metering, tools that only do those are hidden from tools/list,
+ * and everyone else is unaffected.
  */
 jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 const mockGetClient = jest.fn();
@@ -24,8 +26,10 @@ import { getLinkedInAdsToolkitManifest } from '../mcp/linkedInAdsToolkitManifest
 import { annotateToolkitTools, READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import {
   DATABRICKS_READ_ONLY_MESSAGE,
+  DATABRICKS_STAGE1_WRITE_TOOLS,
   databricksToolView,
   isDatabricksAllowedCall,
+  isDatabricksStage1Write,
   isDatabricksClient,
   isDatabricksRedirectUri,
 } from '../mcp/zomaDatabricksReadOnly';
@@ -115,7 +119,11 @@ describe('ENG-2747 Databricks allowed calls', () => {
   });
 
   it('refuses every other tool, including unknown and future ones', () => {
-    for (const name of ['zoma_custom_audiences', 'call_google_ads_api', 'zoma_prepare_upload', 'meta_delete_product', 'brand_new_tool']) {
+    for (const name of [
+      'zoma_custom_audiences', 'call_google_ads_api', 'meta_delete_product', 'brand_new_tool', 'meta_ads_delete', 'google_ads_remove',
+      'zoma_audiences_delete', 'ads_boost_ig_post', 'meta_catalog_create', 'meta_event_source_connect', 'ads_experiment_abtest_create_test',
+      'zoma_support_ticket', 'youtube_ads_write',
+    ]) {
       expect(isDatabricksAllowedCall(name, {})).toBe(false);
     }
   });
@@ -130,9 +138,12 @@ describe('ENG-2747 gateway enforcement', () => {
       success: false,
       message: DATABRICKS_READ_ONLY_MESSAGE,
     });
-    await expect(
-      handleMetaToolkitCall({ authorization: OAUTH, toolName: 'zoma_prepare_upload', args: {} }, deps),
-    ).resolves.toMatchObject({ success: false, message: expect.stringMatching(/read-only/) });
+    // Stage 1: turning an ad on and changing a budget are still refused.
+    for (const params of [{ status: 'ACTIVE' }, { daily_budget: 5000 }]) {
+      await expect(
+        handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { action: 'UPDATE', entity_type: 'CAMPAIGN', campaign_id: '1', params } }, deps),
+      ).resolves.toEqual({ success: false, message: DATABRICKS_READ_ONLY_MESSAGE });
+    }
     // A model that retries with its own confirm flag gets the same refusal.
     await expect(
       handleMetaToolkitCall({ authorization: OAUTH, toolName: 'call_meta_marketing_api', args: { action: 'UPDATE', confirm: true } }, deps),
@@ -195,11 +206,20 @@ describe('ENG-2747 gateway enforcement', () => {
         { authorization: OAUTH, toolName: 'call_meta_marketing_api', args: { action: 'UPDATE', confirm: true, params: { name: 'secret campaign copy' } } },
         deps,
       );
-      expect(warn).toHaveBeenCalledWith('[meta-toolkit] databricks read-only gate refused', { tool: 'call_meta_marketing_api', action: 'UPDATE' });
+      expect(warn).toHaveBeenCalledWith('[meta-toolkit] databricks gate refused', { tool: 'call_meta_marketing_api', action: 'UPDATE' });
       expect(JSON.stringify(warn.mock.calls)).not.toContain('secret campaign copy');
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('lets a Databricks-origin OAuth client make a stage-1 write (pause) through the normal guarded path', async () => {
+    const { deps, raw } = makeDeps([DATABRICKS_REDIRECT]);
+    await handleMetaToolkitCall(
+      { authorization: OAUTH, toolName: 'meta_ads_write', args: { action: 'UPDATE', entity_type: 'CAMPAIGN', account_id: '123', campaign_id: '1', params: { status: 'PAUSED' } } },
+      deps,
+    );
+    expect(raw.executeWrite).toHaveBeenCalledTimes(1);
   });
 
   it('lets a Databricks-origin OAuth client read', async () => {
@@ -261,12 +281,12 @@ describe('ENG-2747 Databricks tools/list view', () => {
   const all = annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getLinkedInAdsToolkitManifest(true)]);
   const view = databricksToolView(all);
 
-  it('shows only tools the caller may call', () => {
+  it('shows only tools the caller may call (a stage-1 write tool is listed; which of its calls run is decided per call)', () => {
     for (const t of view) {
-      expect(isDatabricksAllowedCall(t.name, {})).toBe(true);
+      expect(isDatabricksAllowedCall(t.name, {}) || DATABRICKS_STAGE1_WRITE_TOOLS.has(t.name)).toBe(true);
     }
     const names = view.map((t) => t.name);
-    for (const hidden of ['zoma_custom_audiences', 'call_google_ads_api', 'zoma_prepare_upload', 'meta_delete_product']) {
+    for (const hidden of ['zoma_custom_audiences', 'call_google_ads_api', 'meta_delete_product']) {
       expect(names).not.toContain(hidden);
     }
     expect(names).toContain('list_meta_ads_campaigns');
@@ -276,7 +296,7 @@ describe('ENG-2747 Databricks tools/list view', () => {
     const names = view.map((t) => t.name);
     const known = all.map((t) => t.name);
     // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
-    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(33); // 32 + meta_catalog_delete
     for (const name of ZOMA_UNAVAILABLE_TOOLS) {
       expect(known).toContain(name); // a renamed tool must not silently come back
       expect(names).not.toContain(name);
@@ -289,20 +309,99 @@ describe('ENG-2747 Databricks tools/list view', () => {
     expect(zomaMcpInstructions(true, true, true)).not.toMatch(/competitor/i);
   });
 
-  it('shows the LinkedIn Ads read tool and hides its write tool (and refuses it as a call)', () => {
+  it('lists the LinkedIn Ads read and write tools; the write pauses but never activates', () => {
     const names = view.map((t) => t.name);
-    expect(names).toContain('linkedin_ads_read');
-    expect(names).not.toContain('linkedin_ads_write');
+    expect(names).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
     expect(isDatabricksAllowedCall('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' })).toBe(true);
-    expect(isDatabricksAllowedCall('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE' })).toBe(false);
+    expect(isDatabricksAllowedCall('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE' })).toBe(true);
+    expect(isDatabricksAllowedCall('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'ACTIVATE' })).toBe(false);
   });
 
-  it('lists the Meta and Google read tools and hides their write and delete tools (ENG-3193)', () => {
+  it('lists the Meta and Google read and write tools and hides the delete tools and the legacy tool (ENG-3193)', () => {
     const names = view.map((t) => t.name);
-    expect(names).toEqual(expect.arrayContaining(['meta_ads_read', 'google_ads_read']));
-    for (const hidden of ['meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove', 'call_meta_marketing_api']) {
+    expect(names).toEqual(expect.arrayContaining(['meta_ads_read', 'google_ads_read', 'meta_ads_write', 'google_ads_write']));
+    for (const hidden of ['meta_ads_delete', 'google_ads_remove', 'call_meta_marketing_api']) {
       expect(names).not.toContain(hidden);
-      expect(isDatabricksAllowedCall(hidden, { action: 'CREATE' })).toBe(false);
+      expect(isDatabricksAllowedCall(hidden, { action: 'DELETE' })).toBe(false);
     }
+  });
+});
+
+describe('Databricks stage 1: only writes that cannot raise spend', () => {
+  const allowed: Array<[string, Record<string, unknown>]> = [
+    ['meta_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN', params: { name: 'x', daily_budget: 5000 } }],
+    ['meta_ads_write', { action: 'CREATE', entity_type: 'AD_SET', params: { name: 'x', status: 'PAUSED' } }],
+    ['meta_ads_write', { action: 'COPY', entity_type: 'AD', ad_id: '1' }],
+    ['meta_ads_write', { action: 'BULK_CREATE', entity_type: 'AD_CREATIVE' }],
+    ['meta_ads_write', { action: 'UPLOAD_IMAGE', entity_type: 'AD_CREATIVE' }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD', params: { status: 'PAUSED' } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD_SET', params: { name: 'y', targeting: { geo_locations: { countries: ['US'] } } } }],
+    ['google_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN', amount: 50, status: 'PAUSED' }],
+    ['google_ads_write', { action: 'ADD', entity_type: 'KEYWORD' }],
+    ['google_ads_write', { action: 'ADD_NEGATIVE', entity_type: 'KEYWORD' }],
+    ['google_ads_write', { action: 'UPLOAD', entity_type: 'ASSET' }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', status: 'PAUSED' }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'AD_GROUP', name: 'y' }],
+    ['x_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN', daily_budget: 10 }],
+    ['x_ads_write', { action: 'PAUSE', entity_type: 'LINE_ITEM' }],
+    ['x_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', name: 'y' }],
+    ['linkedin_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN' }],
+    ['linkedin_ads_write', { action: 'PAUSE', entity_type: 'CAMPAIGN' }],
+    ['linkedin_ads_write', { action: 'UPDATE', entity_type: 'CREATIVE', name: 'y' }],
+    ['zoma_audiences_write', { action: 'CREATE' }],
+    ['zoma_audiences_write', { action: 'ADD_USERS' }],
+    ['zoma_audiences_write', { action: 'EXCLUDE_CUSTOMERS' }],
+    ['zoma_prepare_upload', {}],
+  ];
+  const refused: Array<[string, Record<string, unknown>]> = [
+    // turning anything on
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', params: { status: 'ACTIVE' } }],
+    ['meta_ads_write', { action: 'CREATE', entity_type: 'AD', params: { status: 'ACTIVE' } }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', status: 'ENABLED' }],
+    ['x_ads_write', { action: 'ACTIVATE', entity_type: 'CAMPAIGN' }],
+    ['linkedin_ads_write', { action: 'ACTIVATE', entity_type: 'CAMPAIGN' }],
+    // budget, bid, cost, spend cap or schedule on an update (a raise cannot be told from a cut without a read)
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', params: { daily_budget: 100 } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', params: { lifetime_budget: 100 } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', params: { spend_cap: 100 } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD_SET', params: { bid_amount: 100 } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD_SET', params: { bid_strategy: 'LOWEST_COST_WITHOUT_CAP' } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD_SET', params: { end_time: '2027-01-01' } }],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD_SET', params: { Daily_Budget: 100 } }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'BUDGET', amount: 100 }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'AD_GROUP', cpc_bid: 2 }],
+    ['google_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', bidding_strategy: 'MAXIMIZE_CLICKS' }],
+    ['x_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', daily_budget: 10 }],
+    ['x_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', total_budget: 10 }],
+    ['x_ads_write', { action: 'UPDATE', entity_type: 'LINE_ITEM', bid_amount: 1 }],
+    ['x_ads_write', { action: 'UPDATE', entity_type: 'LINE_ITEM', end_time: '2027-01-01' }],
+    ['linkedin_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', daily_budget: 10 }],
+    ['linkedin_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', unit_cost: 10 }],
+    ['linkedin_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN_GROUP', run_schedule_end: '2027-01-01' }],
+    // removals and anything unrecognised
+    ['google_ads_write', { action: 'REMOVE', entity_type: 'KEYWORD' }],
+    ['zoma_audiences_write', { action: 'DELETE' }],
+    ['meta_ads_write', { action: 'ARCHIVE', entity_type: 'AD' }],
+    ['meta_ads_write', {}],
+    ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD', params: 'status=ACTIVE' }],
+    ['x_ads_write', { action: 'DELETE', entity_type: 'CAMPAIGN' }],
+  ];
+
+  it.each(allowed)('allows %s %j', (tool, args) => {
+    expect(isDatabricksStage1Write(tool, args)).toBe(true);
+    expect(isDatabricksAllowedCall(tool, args)).toBe(true);
+  });
+
+  it.each(refused)('refuses %s %j', (tool, args) => {
+    expect(isDatabricksStage1Write(tool, args)).toBe(false);
+    expect(isDatabricksAllowedCall(tool, args)).toBe(false);
+  });
+
+  it('decides only from tools it knows and never throws on odd input', () => {
+    for (const args of [undefined, null, 'x', 42, [], { action: { toString: () => { throw new Error('boom'); } } }]) {
+      expect(() => isDatabricksStage1Write('meta_ads_write', args)).not.toThrow();
+      expect(isDatabricksStage1Write('meta_ads_write', args)).toBe(false);
+    }
+    expect(isDatabricksStage1Write('meta_ads_delete', { action: 'ARCHIVE' })).toBe(false);
   });
 });

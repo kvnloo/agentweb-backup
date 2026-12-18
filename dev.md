@@ -1,3 +1,2612 @@
+## ENG-3261: LinkedIn connection requests in sequences, and a LinkedIn reply stops the emails (2026-12-18)
+
+Design (written before the code), then what each case does.
+
+What the customer asked for: if a lead has not replied 2 days after the second email, send a connection request with a note for that person; a reply on LinkedIn stops the sequence; the owner is told so they can answer by hand.
+
+Rules:
+
+1. A connection request never blocks the emails after it. It is sent, or the step is passed over and the sequence goes on. Waiting for the daily limit is bounded (3 days from when the step was first due).
+2. One request per person. Already connected, already invited (by us or by hand) or invited from another sequence: passed over.
+3. Same refusals as an email: a contact that opted out, is gone, or replied gets nothing. The profile must belong to the lead (the check the CRM and Emma already use); a mismatch is passed over, never sent.
+4. The daily limit of the LinkedIn account and the hourly pacer apply, on the one shared counter.
+5. A note is never dropped silently. When LinkedIn refuses notes for the month, the step follows its own setting: pass over (default) or send without a note.
+6. A LinkedIn reply stops the sequence. If LinkedIn cannot be read, the step waits and is tried again, like an unreadable mailbox; it does not send on a guess.
+7. The reply is looked up on the account that wrote to the person, not only on the default account.
+8. Nothing changes for existing sequences until their owner saves a connection-request step.
+
+Data: additive only. A step keeps `channel: 'linkedin'` and gains `linkedInAction: 'invite'` (absent = message, as today). A new channel value is not used: older code treats an unknown channel as email and would send a blank one.
+
+How it works (code: `services/dripLinkedInInvite.ts` sends, `services/dripLinkedInReply.ts` reads replies, `runLinkedInStep` in the worker bounds the wait, `utils/linkedInStep.ts` validates):
+
+- A step also has `onNoteRefused`: `skip` (default) or `send_without_note`. It covers every reason a note cannot go out: LinkedIn refuses it, it is too long for the account, or it is empty for this lead.
+- **Not set is never refused.** `linkedInAction`, `onNoteRefused` and the exit condition `onLinkedInReply` sent as null, `""` or spaces only mean "not set" (`isUnsetChoice` in `utils/linkedInStep.ts`): the default applies and the key is left out of what is stored (`withoutUnsetStepChoices`, run by both routes and by the store). Only a real unknown value is refused (400). The MCP tool (`mapSequenceSteps` in `mcp/server/apiTools.ts`) leaves out every null or blank key of a step before forwarding it. On update, steps are replaced whole (main's semantics: every save sends all steps and they get new ids), so a not-set choice on a step is that step's default. Exit conditions are merged over the stored ones (main's semantics, where a null for another exit condition is stored as null); `onLinkedInReply` sent as null or blank is left out instead, so a stored true or false is kept, because the reply watch would read a stored null as off.
+- Right before a request, two claim rows are written in the enrollments table: one by owner and profile address (`claim#invite#<user>#<sha256 of the address>`), one by the LinkedIn member who sends and the person's LinkedIn id (`claim#invite-member#<sha256>`; the same person behind two addresses, or one LinkedIn account shared by two owners). They stay for good, so nothing sends a second request: not a restart, not a second instance, not another sequence. Each carries a random token per attempt: a claim with our token is ours (our write went through although its answer was lost), and only our token removes it, which happens only when nothing was sent.
+- **Profile reads are few** (`services/dripLinkedInReads.ts`). Every read is a profile view LinkedIn counts. Before any read, our own records answer what they can: the daily limit, the invitation cooldown, the connection cache and the sent-request cache. Then the profile is read once, and that one read serves the connection check, the identity check (it is passed in) and the request (sent with `targetChecked`, so `sendInvitation` makes no read of its own). At most **5 reads per account in one worker pass** (a pass every 5 minutes): the default daily limit is 10 requests and each needs one read, so a pass never reads more than it could use; a backlog of people passed over after the read (connected, pending, another person's profile) costs at most 60 reads an hour, and none once the day's requests are used up, because the limit is checked first. An account-level refusal (429, 401, 403, restricted, the invitation cap) stops reads and requests on that account for an hour, like the invitation cooldown. A sequence with messages only reads as before.
+- A merge value in a note is put in as written (a `$&` in a name stays literal, a value is never read as a merge field), on one line, and without control characters. A standard field (name, company, title, email) longer than 80 characters is never cut: the note is "too long for this contact" and `onNoteRefused` decides, and the owner is told. A custom field has no cap of its own: it is bounded by the whole note's 200/300 limit after merging, which marks the note too long for that contact in the same way. The literal-value fix applies to every use of the shared function (emails and LinkedIn messages); the one-line rule and the 80-character rule apply to notes only.
+- The enrollment remembers the account that wrote, the LinkedIn member behind it, and the person (`linkedInAccountId`, `linkedInSenderMemberId`, `linkedInProviderId`), and when the step came into contact with the person (`linkedInWatchFrom`: a request sent, or found already connected or invited); the reply watch's 30 days count from the later of that and the last send, not from the enrolment. A member id that could not be looked up keeps the stored one when the account is the same, and removes it when the account is another one.
+- A request from a sequence records the invite on the contact (timeline, `linkedInInviteSentAt`, sent-request cache) but never changes the contact's status, as an email step does not: a sequence whose condition is on the status (for example "status is new") would otherwise end right after the request. The CRM button and Emma still mark the contact contacted (`advanceStatus` on the mirror, false only from the sequence). The mirror never changes the status of a lead whose invite is already recorded (it has `linkedInInviteSentAt`, or this invitation's engagement): the check comes before the status change, so the reconciliation of pending invitations in the 10-minute sync (`LINKEDIN_INVITE_CRM_RECONCILE`) does not mark the sequence's contact contacted either. **Side effect for the CRM and Emma:** a request sent from the CRM button or by Emma to a contact whose invite is already recorded (by a sequence, or an earlier request) no longer moves the contact to contacted; before, it did. A contact with no recorded invite is marked as before.
+- **A message step after a request** (in a sequence with a request; `linkedInMessageHold` in `services/dripSequenceWorker.ts`, `linkedInMessageTarget` in `services/dripLinkedInInvite.ts`). **No LinkedIn call is made for a person who is not on the synced connection list** (synced every 10 minutes). Decided on our own records, in this order, before the exit checks of the pass: the account's back-off (after LinkedIn refused the account, nothing is sent or read on it for anybody for the hour; the reply watch skips it too); a message LinkedIn refused as written and not edited since; the request step found the profile is someone else's (`linkedInNotThisPerson`: passed over at once, also when that profile is a connection); no account to send from; **on the list** by the LinkedIn id the request kept (the table's own key: a changed address still matches; the relations `member_id` has the same "ACoA…" form as the profile's `provider_id`, checked on the test account by the coordinator 2026-12-18), else by the address. Before the reply check, also whether the account has room to send now (`peekLinkedInWriteRoom`: the daily limit and the hourly ceiling, read only, nothing reserved; the pacer's short gap between two writes is not a refusal, the send waits it out); without room the step is deferred like any paced write (the hourly ceiling: a short while; the daily limit: to when the account's rolling daily window renews, spread over the half hour after it) with no reply check. On the list with room: the LinkedIn reply check runs, then the message is sent to the person's id (`targetChecked`, no profile read). When the list has them only by the address under an id of another form (a relation synced without `member_id`), one profile read finds the id; it is counted in the account's 5 reads for the pass. **Not on the list**: nothing is asked of LinkedIn, not even the reply check (the reply watch reads the account's conversations every 15 minutes meanwhile); the step looks at the list again in 6 hours plus up to 30 minutes (spread, so a list enrolled at once does not come due at once), and is passed over after 3 days with "LinkedIn message not sent after 3 days of trying: this person is not connected to you yet.", also as the last step. A person never invited (the request was passed over) is never on the list, so they cost nothing and are passed over after 3 days. A sequence with messages only sends as before.
+- **LinkedIn calls an hour, per account, for N people waiting at a message step:** none from the worker, whatever N is. The reply watch: one conversation list a run (4 an hour), plus one read of each watched person's conversation that moved. Sends happen only for people on the list, within the hourly pacer and the daily limit.
+- **An unclear answer from a send.** Only the send itself (`startNewChat`) is timed, at 30 seconds (`LINKEDIN_SEND_TIMEOUT_MS`); once it is called, `sendMessage` marks any error `sendAttempted`. A send given up on is not stopped: if it succeeds later, the sent-message record is still written. An unclear answer makes the account back off for the hour (on that server): always when the message may have gone out (that step ends, so it cannot repeat), and only the first time for an enrollment and step when it waits and retries, so an outage costs at most one person per account an hour, and one person whose failure repeats costs the account one hour, once. Then:
+  - After the send was called, **by default it may have gone out** (a timeout, a reset connection, a 500, 502, 504, a 408, an answer with no status such as a gateway's HTML page). It is never sent again; the step counts as sent (`lastLinkedInSentAt`, so the reply watch counts from it; it keeps its daily slot) with the note "LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice." Unipile's 408 (`errors/request_timeout`) does not say whether LinkedIn took the message, so after the send was called it is read as "may have gone out".
+  - Only answers that show the send was not taken wait and retry: a 503, a refused connection, an unknown host, a failed name lookup (`EAI_AGAIN`), a connect timeout (`UND_ERR_CONNECT_TIMEOUT`), a connection never made (Node's dual-stack connect reports it as `ETIMEDOUT` with an AggregateError cause whose every attempt failed at `connect`); and any unclear failure before the send was called (the profile read, the connection check, the client's credentials, a 408 then). Not sent: the step waits 30 minutes (in practice until the back-off ends), within the 3 days, and gives its daily slot back.
+- **Two servers:** an enrollment is claimed only while the row is still at the step the server's copy is at and still due (`claimEnrollment` with `atStep`: `currentStep = :atStep AND nextSendAt <= :now`), so a copy read before another server sent the step and let go of its claim is not acted on. This applies to every sequence (a fix for a double send, not a change in what is sent).
+- **What a refused message means** (`linkedInMessageRefusal`, by Unipile's `structuredError.code`, which `handleError` fills from the body's `type`). The person's own refusals are checked before the account ones, so a blocked person never reads as an account problem:
+  - `errors/no_connection_with_recipient` (our client turns it into "not a 1st-degree connection"): the list was wrong; waits as above.
+  - `errors/resource_not_found`, `errors/invalid_resource_identifier`, `errors/invalid_recipient`, or any 404: passed over at once, "LinkedIn message not sent: LinkedIn does not show this profile. It may have been removed or renamed."
+  - `errors/blocked_recipient`, `errors/user_unreachable`, `errors/cant_send_message` (whatever the status): passed over at once, never tried again, with "LinkedIn message not sent: LinkedIn says this person is blocked, so they cannot get messages from your account." / "LinkedIn message not sent: LinkedIn says this person cannot be reached." / "LinkedIn message not sent: LinkedIn does not let your account send this person a message."
+  - `errors/content_too_large`, `errors/too_many_characters`, `errors/invalid_message`, `errors/unescaped_characters`: the message as written. The owner is told once, "LinkedIn message on hold: LinkedIn refused the message as written for this contact ({code}). It is sent once the step is edited, or passed over after 3 days."; the step is looked at every 30 minutes with no LinkedIn call (`linkedInMessageFault` keeps a hash of the step's text) and sent once the step is edited; after 3 days it is passed over with "LinkedIn message not sent after 3 days of trying: LinkedIn refused the message as written ({code})." and the steps after it go on.
+  - `errors/invalid_account`, `errors/insufficient_credits`, `errors/payment_error`, a 429, 401, 403, a restriction or the invitation cap: the account backs off for an hour.
+  - Any other 4xx (also `errors/invalid_parameters`): passed over at once, "LinkedIn message not sent: LinkedIn refused the message for this person ({code})."
+  - No clear answer: see "An unclear answer from a send".
+  - **Verified:** the code names, from Unipile's reference for sending a message (https://developer.unipile.com/reference/chatscontroller_startnewchat, read 2026-12-18), and `no_connection_with_recipient`, `resource_not_found`, `invalid_parameters`, `too_many_requests` from our own client and tests; the relations `member_id` form (above). **Assumed:** which name LinkedIn gives in each case (not documented).
+- **The pacer:** a send takes one slot of the account's hourly pacer (shared with Emma and the CRM) and gives back its daily slot when refused; the hourly slot is not given back, as it was a real write to LinkedIn. Only people on the connection list are ever sent to, and a refused send is never repeated on the next pass (passed over, held with no call, or the account backs off), so refused sends cannot pile up. A send that may have gone out keeps its daily slot.
+- **Our own member id** is looked up once per account for the life of the process (a failed lookup is asked again on the next pass).
+- **A message too long is refused at save**, in a sequence with a request only (rule 8): "Step N: the LinkedIn message is too long. It has X characters, not counting merge fields, and LinkedIn takes at most 8000. Please shorten it." **The 8,000 is not a documented limit.** Unipile documents only that an over-long message is refused (`errors/too_many_characters`); LinkedIn documents limits for InMail (1,900 / 2,000: https://www.linkedin.com/help/linkedin/answer/a107018, https://www.linkedin.com/help/linkedin/answer/a411986) and for conversation ads (8,000: https://www.linkedin.com/help/lms/answer/a426057), but none for a message between connections. 8,000 comes from third-party write-ups (for example https://www.linkedin.com/pulse/linkedin-limits-2025-complete-breakdown-hasamud-din-ossnf), not from LinkedIn. It stops the obviously too long; a message LinkedIn still refuses as too long is held as above.
+- A message step held by an account that LinkedIn refused says so in its own words (not "requests"): after 3 days "LinkedIn message not sent after 3 days of trying: LinkedIn is not accepting new messages from your account for now."
+- They already sent the owner a connection request (`invitation.type` RECEIVED): no request is sent. The owner is told at once: "Connection request on hold: this person has already sent you a connection request; accept it in LinkedIn. The sequence goes on once you do, or after 3 days." Looked at again every 6 hours; once accepted, the connection list has them and the step is passed over as already connected (the conversation watched). A note told while a step waits is marked `hold`; the step's final note (already connected, passed over, sent without the note) still follows it, once.
+- Time a sequence is paused never counts toward a 3-day wait, however short: the sequence keeps `pausedAt` while stopped and adds each stop to `pausedMs` when it runs again; the enrollment keeps the `pausedMs` it was last judged against (`linkedInWaitPausedMs`), and the wait's start moves on by the difference. Nobody looked for a day (the worker was down, or a wait from before this was kept): the wait begins again, as before. Every wait records the sequence's total, also one that is not bounded. A save that stops the sequence keeps `pausedAt` if it is there, or sets it (`if_not_exists`); a save that resumes adds the stop up only if the status and `pausedAt` are still what it read (else it reads again, once), so a pause and a resume at the same moment cannot leave it paused with no `pausedAt`.
+- Our own member id comes from the account (`connection_params.im.id`); when that is missing, from the account's own profile looked up by its public identifier (the self-lookup the session probe already makes, `GET users/<publicIdentifier>`). Neither gives it: the step waits, and after 3 days is passed over with the note "Connection request not sent after 3 days of trying: LinkedIn could not be read." Unipile's `users/me` is not used anywhere in the code, so the existing self-lookup is the fallback.
+- When a step is passed over, or goes out differently from how it was written, one sentence goes into `stepNotes` on the enrollment and on the contact's timeline (`linkedin.sequence.note`).
+- Only the owner's own LinkedIn accounts are used, never the site-wide shared pool. A step pinned to an account always sends from its pin; a later LinkedIn step without a pin sends from the account that already wrote to the lead, when it is still the owner's.
+- The second claim needs our own LinkedIn member id. When it cannot be looked up (LinkedIn slow), the step waits; it never sends with one claim fewer.
+- After LinkedIn refuses a request, our claims are released first, each on its own, and the daily slot is given back last; a failure in one never keeps the others. A claim that cannot be removed is marked void (`voided`): it held no request, and the next attempt, of this or any enrollment, takes it over. One that cannot be marked either is remembered by this server, and the step waits until it can be removed; it is never taken for a request that may be out (no contact status, timeline, sent cache or "may have been sent" note without a real send).
+- The check right before a request compares the step by the fields that decide what is sent (step id, channel, action, text, subject, body, sender, pinned account, refused-note choice), not by the text of two reads.
+- A sequence that gets its first connection-request step (create or update) has "stop at a LinkedIn reply" turned on unless that save says otherwise; a stored true or false is never changed, and sequences with messages only are never touched. The portal sends false when the person unticks the box.
+- The activation question adds (counting every page of the enrollments), when more people the request is still ahead of are enrolled than the account can invite in 3 days: "Your LinkedIn account sends at most N connection requests a day, and a request waits at most 3 days, so about X of the Y contacts will not get one: that step is passed over for them and the sequence goes on."
+- A message step whose owner has no LinkedIn account of their own connected (or whose pinned account is gone) waits 3 days, retried every 30 minutes, then is passed over with a note, in any sequence; a pinned account that is gone is not replaced by another. Production has no sequence with a LinkedIn step today, so neither this nor "a pinned step sends from its pin" changes anybody now.
+
+### Cases
+
+Tests: **I** = `dripSequenceWorker.linkedInInvite`, **S** = `eng3261linkedInInviteStep.saving`, **O** = `linkedInOutreachService`. "Wait" = try again, 3 days at most from the first try, then pass over.
+
+| Case | What happens | Test |
+|---|---|---|
+| **Lead** | | |
+| No profile, company page, malformed address, text around it | Passed over, told | I: "a person gets one request" / "passed over, and the owner is told why" |
+| Profile only in a custom field | Used when `linkedin` is empty and exactly one field named as the person's own holds a profile; saved to `linkedin` after the send. The company's address, or two different profiles: passed over | I: "the profile is in the custom field" |
+| Two leads, or two sequences, with the same person | One request; the others are passed over and watch the same conversation | I: "two leads with the same profile", "two sequences with the same person" |
+| Profile gone / renamed | Gone: passed over, told. Renamed: LinkedIn resolves it, and a request pending under the new address is found | I: "a profile that is gone", "a request pending under the profile's present address" |
+| The profile is another person's, or of another company | Passed over, told; judged on the one read | I: "another person's profile", "a mismatch is refused on the one read" |
+| Merge values: `$&`, line breaks, control characters, a value that looks like a merge field | Literal, one line, not filled in again | I: "merge values in a note"; `emailVariables`: "puts values in as written" |
+| A name, company or other standard field longer than 80 characters | Never cut: "the note is too long for this contact (a name, company or other contact field in it has more than 80 characters)"; `onNoteRefused` decides, the owner is told | I: "longer than 80 characters is never cut" |
+| A long custom field | Not capped on its own: goes out whole when the merged note fits; otherwise "the note is too long for this contact (N characters, your LinkedIn account allows 200)" | I: "a custom field is bounded only by the whole note's limit" |
+| Opted out, replied by email, deleted, moved, invited by hand, no longer meets the sequence's condition, or moved on by another instance while the request is being prepared | Everything is checked again after the pacer, right before the request: nothing sent, the slot is given back, the next look decides | I: "while the request was being prepared" |
+| **Account** | | |
+| None connected, signed out, pinned account gone | Wait. Never another person's account | I: "waits, then passes over"; O: the `ownOnly` cases |
+| Two accounts, one signed out | The live one is used | O: the `ownOnly` cases |
+| Two owners share one LinkedIn account | The person gets one request (the member claim) | I: "two owners who share one LinkedIn account" |
+| LinkedIn refuses the account (429, signed out, restricted) | No reads or requests on it for an hour, for anybody; the steps wait | I: "LinkedIn refuses the account", "an account that is signed out" |
+| Many people due at once | At most 5 profile reads per account and pass; the rest wait for the next pass | I: "profile reads are few" |
+| More people than the account can invite in 3 days | Said in the activation question, counting only people the request is still ahead of; the rest are passed over | S: "more people wait than the account can invite" |
+| Our own member id cannot be looked up | The step waits: no profile read, nothing sent, no claim | I: "our own member id cannot be looked up" |
+| A refusal, and giving the slot back or one claim's release fails | The other claims are still released; the step is passed over as usual | I: "after a refusal the claims go first", "one claim that cannot be released" |
+| A claim that could not be removed after a refusal, then the step is tried again | Marked void and taken over: the request is sent then, and only that real request is recorded. Cannot be marked void either: the step waits, nothing recorded, until the claim can be removed | I: "a claim that could not be removed after LinkedIn refused the request" |
+| Our own member id not kept on the account | Looked up on the account's own profile; not found either: the step waits | O: "not kept on the account" |
+| Connected again under a new id | New requests: a step pinned to the old id waits, an unpinned one uses the new id. Replies: the same LinkedIn member is found under the new id | I: "connected again under a new account id" |
+| Only another member's account is left | It proves nothing about replies: the next step is held | I: "only another member's account is left" |
+| Daily limit used up, limit 0, warm-up, cooldown, pacer, rate limit | Wait; with no limit left LinkedIn is not called at all. After 3 days the note names the cause: the daily limit ("the daily limit of your LinkedIn account was used up") or the hourly pace ("your LinkedIn account had sent as many as it may in an hour") | I: "waiting is bounded" |
+| Free / Premium | The note may have 200 / 300 characters, checked when saved and again when sent | S: "the limit is the account's own"; I: "with Premium" |
+| Notes used up for the month | `onNoteRefused` decides; told either way; the slot is given back when nothing was sent | I: "LinkedIn refuses the note" |
+| **Request** | | |
+| Already connected; pending; sent by hand; withdrawn; declined | Passed over, told; the conversation is watched from then on. Our connection and sent-request caches are asked first, with no profile read. The connection list's person id is kept when it has the form a conversation shows (`ACo` + 36, 39 characters); an older row with another form costs one counted read in the request step, so the id is kept and the reply watch follows them (it lists only people whose id it has, also once the sequence has no step left). No read when the enrollment already watches a LinkedIn conversation. Reads used up for the pass or the account backing off: the step waits; any other read failure (gone, refused, unclear): passed over as connected at once with the account watched and no id (the worker's reply check can still find the conversation), so a LinkedIn outage never holds an already-connected person's later steps | I: "passed over, no slot used", "our own records say", "already connected is still watched", "kept from it", "count in the per-pass cap", "on the connection list under an id of another form" |
+| The profile is read | Once per request, for every check and the request | I: "read once per request" |
+| LinkedIn refuses to invite again for weeks | Wait | I: "a refusal to invite again for weeks" |
+| Timeout, or the process dies, after the request may have gone out | Counted as sent, never sent again, recorded on the contact (timeline, sent cache; the status is left as it is), told that LinkedIn did not confirm it | I: "no clear answer", "the process dies after LinkedIn accepted" |
+| Our claim write went through but its answer was lost | The claim is ours (same token): the request goes out once | I: "a claim written by this very attempt"; S: "ours is ours" |
+| Accepted before the next step | On the connection list by the kept id (also with the address changed since) or by the address: reply check, then sent on its next look, no profile read | I: "accepted in time", "accepted: on the list by the id", "on the list by the address" |
+| Message step, not accepted yet (also never invited) | No LinkedIn call at all, not even the reply check; looked at from the list every 6 to 6.5 hours; passed over after 3 days, also as the last step | I: "200 people who have not accepted", "a person never invited", "the waits are spread", "as the last step: waits 3 days too" |
+| LinkedIn refuses the account (429 and the other account refusals) | One call, then nothing sent or read on that account for anybody for an hour | I: "LinkedIn refuses the account (429)", "the account backs off for an hour" |
+| A refused message, by its kind | Gone or invalid id, blocked (also as a 403), unreachable, cannot be messaged, `invalid_parameters`, other 4xx, no clear answer: passed over at once with its note. As written: held with no call, told once, passed over after 3 days, later steps go on; sent once edited | I: "what a refused message means" (describe) |
+| The profile is someone else's (found by the request step) | The message step passes over at once, also when that profile is on the connection list | I: "the request found the profile is someone else's" |
+| A send that hangs | Given up after 30 seconds (the send only); counted as sent with a note, keeps its daily slot, never sent again | I: "a send that hangs", O: "sendMessage marks an error raised once the send itself was called" |
+| Unclear failure before the send, a network error, a 503 or refused connection | Not sent; waits 30 minutes within the 3 days; the account backs off for the hour | I: "a failure before the send", "a network error before the send", "a 503 from the send" |
+| An outage (502 for everybody) | One person counted as maybe sent, the rest wait the hour, then are sent | I: "an outage" |
+| Waiting on the hourly ceiling or the daily limit | No reply check, no send, nothing reserved; daily waits until the window renews (else UTC midnight), spread over the half hour after | I: "waiting on the account's hourly pace", "at the account's hourly ceiling", "waiting on the daily limit" |
+| The pacer's gap between two writes (real pacer) | Not a refusal: 20 accepted people all go in one pass, spaced | I: "the hourly pace's short gap" |
+| An unclear answer after the send was called (no status, 408) / before it (408), a failed name lookup, a connect timeout | Maybe sent, never re-sent / waits 30 minutes | I: "an unclear answer once the send was called", "a 408 before the send", "a 408 once the send was called" |
+| One person's send failing unclearly again and again | The account backs off once; the others go after the first hour | I: "one person whose send keeps failing" |
+| A step choice or `onLinkedInReply` sent as null, "" or spaces (route and MCP) | The default; not stored; a stored `onLinkedInReply` kept on update; a real unknown value still 400 | S: "a LinkedIn choice sent as null or blank is not set" (describe) |
+| A read failed unclearly, then the send goes unanswered | The account backs off again; nobody else is sent in that hour | I: "a person whose read failed unclearly" |
+| Dual-stack connect never made (ETIMEDOUT, all attempts at connect) / a timeout on a made connection | Waits 30 minutes / maybe sent | I: "a connection never made", "a timeout on a made connection" |
+| Daily limit found in the stored state (second check) | The refusal says when the window renews, like the first check | `eng3261dailyRenewal.test.ts` |
+| The one profile read on the address path fails | Account refused: waits the hour. Gone: passed over. Unclear: waits 30 minutes. Reads used up: waits 5 minutes | I: "the one profile read for a person on the list by the address" (describe) |
+| On the list by address under an id of another form | One counted profile read, then sent to its id | I: "on the list by the address under an id of another form" |
+| Two servers, one with a stale copy | Sent once | I: "two servers", S: "a claim is taken only while the row is still at the caller's step" |
+| A LinkedIn message over 8,000 characters, sequence with a request | Refused at save with a sentence; merge fields not counted | S: "a LinkedIn message longer than LinkedIn takes" |
+| They already invited the owner | Nothing sent; the owner is told to accept it; accepted: passed over as already connected, and told that too | I: "they sent the owner a connection request" |
+| A sequence whose condition is on the contact's status | The request leaves the status as it is, also when the 10-minute reconciliation finds the pending request; the sequence goes on | I: "a sequence whose condition is on the contact status"; reconcile: "whose invite is recorded" |
+| A claim read back as void after our write was refused | The write is tried once more; never taken for a request | S: "a claim read back as void" |
+| Message step after a request | Sent from the account that wrote (a pinned step: from its pin), to the profile the request went to (also one from a custom field) | I: "a later LinkedIn step sends from", "sends from its pin", "only in a custom field" |
+| Pinned account gone | Waits 3 days, then passed over, told; not replaced by the account that wrote | I: "a pinned account that is gone" |
+| Message step, no account of the owner's own (any sequence) | Waits 3 days, then passed over, told once | I: "a message step with no account of the owner's own" (describe) |
+| **Reply** | | |
+| In an older conversation; several; a file without text | Only messages since the enrollment count; any of them stops the sequence | I: "the sequence stops", "is not a reply" |
+| A reaction, or LinkedIn's "you are now connected" | Not a message; the reader leaves these out | (existing reader) |
+| Our own message reported as inbound; a message without a sender; a notice; a group the lead is in | Not a reply. In a sequence with a request, in a one-to-one conversation (type 0), every message with a sender that is not our own member, and not flagged as ours (`is_sender` 1), is the lead's, whatever form the lead's id has. Our own member id is the reading account's, looked up live; the one stored when we wrote is used only when that lookup fails; and the rule is used only when our id has the form a conversation shows ("ACo" + 36). When the type is not given, or our own member id is unknown or of another form, only a message under the lead's own id counts. The reader looks at up to 10 conversations with the person and reads every one-to-one among them, merged newest first, each message once (with none marked one-to-one, the first whose type is not given and that names this person, or nobody, as its other person); our own member id is looked up at most once per account in one worker pass or one reply-watch run; the reply watch reads the conversation that moved by its id. A sequence with messages only judges as before | I: "is not a reply", "a message not from us is theirs", "the one the account has now", "the live lookup fails", "of another form than a conversation shows", "our own member id not known"; R: "is not a reply", "read directly"; O: "oneToOne", "getMessagesInChat" |
+| LinkedIn cannot be read after we wrote | The next step is held, also an email: every 6 hours while the account is the problem; every 30 minutes, then ended after 3 days, when it is this one person. This streak is kept apart from the mailbox's | I: "nothing is sent on a guess", "keeps its own streak" |
+| Nobody wrote yet | In a sequence with a request: no profile lookup for the whole list, an email is not held. A sequence with messages only looks, as before | I: "before anybody was written to" |
+| The address is removed from the lead later | The conversation is still watched | I: "the profile was removed" |
+| **Sequence** | | |
+| Paused, archived or edited, or the lead removed, while waiting or while the request is prepared | Looked at again each time; the old text is never sent; time paused is never counted as waiting, however short | I: "the sequence is ... while", "time the sequence was paused", "also a pause shorter than a day"; S: "added up, for every pause" |
+| A step put in or taken out above a waiting step | The wait begins again for the step now due | I: "a wait that was for another step" |
+| "Stop at a LinkedIn reply" unticked | Stored as false and kept through every later save | S: "an explicit false" |
+| A step changed from LinkedIn to email that still carries the LinkedIn fields | Refused with a sentence a portal user can act on | S: "the sentence a person in the portal can act on" |
+| Step inserted before a request that went out | Not sent again from its new place | I: "a step put in before the request" |
+| Request first, last, alone, or twice | Alone and passed over: the lead can be enrolled again. Twice: the second is passed over | I: "a request step alone", "a second request step" |
+| Enrollment from before this change | Replies are read on the owner's live account | I: "an enrollment from before this version" |
+| Action or setting nobody knows | Refused when saved (400); in the table already: passed over, never sent as a message | S: "what may be saved"; I: "an action this version does not know" |
+| **Runtime** | | |
+| Two instances, double tick | The claim decides; the loser gives its slot back | I: "two instances at the same moment" |
+| A failure at any table read or write, before or after it took effect | One request in the end, the sequence goes on, the owner is told once | I: "fails once", "does not tell them twice" |
+| Clock: unreadable or future start, other time zone | The wait begins again / is the same moment; all times are UTC instants | I: "a start of the wait that is" |
+
+### The reply watch
+
+Every 15 minutes (`cron/linkedInReplyWatchCron.ts`, `services/linkedInReplyWatch.ts`) the conversations of each account that wrote from such a sequence are listed, and those of watched people that moved are read. The sequences and enrollments are read page by page, narrowed in the query (reply stop on; not archived before the window; written to within it, reply not yet dealt with). The alert names the sequence. A reply ends the enrollment, goes on the timeline and is told to the owner once, with the same alert as a Smartlead or Lemlist reply (so only if the lead list alerts on `email.received`, the default). People are watched for 30 days after we last wrote. Read-only on LinkedIn. Off without a deploy: `PUT /api/settings/linkedin_reply_watch_mode` with `off`; a typo or a failed read is also off, and the check before each step still works.
+
+Test **R** = `eng3261linkedInReplyWatch`.
+
+| Case | What happens | Test |
+|---|---|---|
+| A reply after the last step, or after the sequence was archived | Told; "This contact has finished this sequence." only when the enrollment completed every step; any other end (a reply, an opt-out, a bounce, removed) reads "This sequence has stopped for this contact."; the enrollment is left as it is | R: "a reply after the sequence ended", "still says \"stopped\"" |
+| Several messages; one person in two sequences; two instances; a restart | One alert per person and day | R: "several messages", "over several runs" |
+| One person in two customers' accounts | Each owner is told of their own conversation | R: "two customers' accounts" |
+| The alert or a table write fails | The next run finishes the work | R: "an alert that fails", "fails once" |
+| One account fails, hangs or is signed out | The others go on | R: "one account that fails", "the account is signed out" |
+| The contact was deleted | Nobody to tell about; not looked at again | R: "the contact was deleted" |
+| The owner chose not to stop at a LinkedIn reply | Not watched | R: "conversations are not read" |
+| Passed over as already connected long after the enrolment | Watched for 30 days from when the step ran | R: "passed over as already connected long after the enrolment" |
+| Many sequences or enrollments; old archived sequences | Every page read; archived before the 30-day window: skipped in the scan | `dripSequenceDb.linkedInReplyWatch` |
+
+### Proven on a real account
+
+- **2026-12-18**, read-only probe on the test server (test LinkedIn account, build c26b6afc5): our own member id (`getAccountMemberId`) is "ACoA…", 39 characters. The account's conversations are all type 0, with `attendee_provider_id` "ACoA…", 39 characters. In each one-to-one conversation the other person's messages have `sender_id` equal to `attendee_provider_id`, and ours have `sender_id` equal to our own member id. So the sender test above works on the real form; the one-to-one rule ("not our own member", used only when our id has that form) also covers a lead id in another form.
+
+### Left open
+
+- **The connection list can lag.** The 10-minute sync reads only the newest 3 pages of relations (about 60) after a watermark exists; a full walk runs only for an empty or partial cache. An acceptance that falls outside those pages between walks is not seen, and that person waits and is passed over after 3 days with "not connected to you yet", although they accepted.
+- **The address lookup reads at most 5 rows** for a profile address (`getConnectionByProfileUrlAndAccount`, the address index filtered by account, `Limit: 5`). When more than 5 rows share the address across accounts, this account's row can be missed; the kept id (the table's own key) is matched first, so this only matters for people with no kept id.
+- **"Already invited" paths without a kept id:** when the request step passes over because our records say the person was already invited, no LinkedIn id is kept (they are not connected, so there is no conversation for the reply watch to miss); the message step then matches by address only (with the two limits above), and an address changed since is not matched.
+
+- **A lead whose profile is only in a custom field cannot be enrolled in a LinkedIn-only sequence.** The enrolment rule is shared with message sequences and decides the enrolment's identity; changing it touches existing sequences.
+- **A reply within the second between the last check and the request** cannot be caught; the same is true of an email.
+- **An owner who disconnects LinkedIn for good** has the later emails of people already written to held until they reconnect, or turn off "stop at a LinkedIn reply". An email after an unseen reply is worse than a late one.
+- **Rollback:** older code reads a request step as a direct message: a person who is not connected is retried every 6 hours, a connected one would get the note as a message. Pause such sequences before rolling back.
+- **Only a real account can show:** the exact error of a refused note, whether a note or an early reply appears as a conversation before acceptance, and whether an account-level refusal reads as 429/401/403 or "restricted".
+- **A conversation with no type and no named other person** (no `attendee_provider_id`) is read as before, as the person's conversation. On the real account every conversation had both fields (2026-12-18), so this path was not seen.
+- **Crash between claim and send:** a server that dies after writing the claim and before LinkedIn answers leaves a claim that reads as "may have been sent". That person is never invited by this owner again (at most once, never twice), although the request may not have gone out. The owner is told LinkedIn did not confirm it.
+- **Decided otherwise than the review asked, to keep rule 8:** the "nobody written to yet, no lookup" rule and the stricter reply test (sender is the lead, one-to-one) apply to sequences with a connection request only. Applied to every sequence they change sequences with messages only: an existing test (a reply-exit regression fix) shows such a sequence must still be stopped by a reply in an older conversation before its first message, and a reply whose `sender_id` is missing would no longer count.
+- **A send that dies half way can repeat** (all channels, not new here): if the server dies during the 30-second send, or advancing the enrollment throws after a sent or maybe-sent message, the claim goes stale and the step can be sent again.
+- **A 503 is read as "not taken"**: Unipile does not document what a 503 from the send means; we assume it was refused before reaching LinkedIn, so the step waits and retries (a 503 after LinkedIn took the message would send it twice).
+- **Profile reads are counted per server**, and the hour-long back-off is kept in memory: two servers can each make their 5 reads in a pass, an outage can cost one person per account per server an hour, and a restart forgets a back-off (and which people already caused one).
+- **An alert is lost if the server dies between claiming it and sending it** (the alternative is sending it twice). The sequence has stopped and the reply is on the timeline by then.
+- **The Premium flag is the one saved on the account.** If it is wrong, or cannot be read at that moment, the limit is taken as 200 and a longer note follows `onNoteRefused`.
+- **A claim that can be neither removed nor marked void** after a refusal is remembered only by the server that wrote it. If that server restarts before the claim can be removed, a later attempt reads it as "may have been sent" (the old behaviour): the person is then not invited, and the owner is told LinkedIn did not confirm it. It takes two table writes failing in a row and a restart.
+- **Which refusal LinkedIn gives in which case is not documented** (see "What a refused message means"): a refusal named otherwise than we expect falls under "any other 4xx" and is passed over at once with its code in the note, or under "no clear answer" and is passed over without a second try.
+- **The message fault is per enrollment and step, and keyed on the step's text:** a refusal caused by a merge value (a contact's long field) is held until the step is edited or the 3 days are over; a change to the contact alone does not release it.
+- **Time paused before this version** is not known: a wait that began before it counts as before (a pause longer than a day still begins the wait again).
+
+### Opslane run 3187 (head 79587132c), 2026-12-18
+
+Checked against its recordings (AC1-head.mp4, AC2-head.mp4: the transcript of each check) and against the real worker, step and `sendInvitation` with only Unipile's client faked (`dripSequenceWorker.linkedInInvite.opslane3187.test.ts`).
+
+- **P1-B (too-long note: nothing sent, step 0) is timing, not a hold.** The check slept 120 s after enrolling (05:56:06Z); the worker runs every 5 minutes and had last run at 05:54:24Z (it sent AC1's request then), so the next pass was due about 05:59:24Z, after the check. The enrollments it read had no `claimedBy`, `claimedAt`, `stepNotes` or `linkedInWaitSince`; a pass writes `claimedBy` before it does anything else, so no pass had reached them. Played through a pass, the same setup (a `{{customFields.LongNote}}` note of 260 characters, a 200-character account) passes Jo over with "the note is too long for this contact (260 characters, your LinkedIn account allows 200)" and sends Sam's request without the note.
+- **P1-A (two requests to Lee) is not reproduced.** The enrollment the check read shows one send, recorded at 05:54:25.5Z by the success path (`lastLinkedInSentAt`, `linkedInWatchFrom`, `linkedInAccountId`, step 1), and Unipile's twin answered one request at 05:54:25.345Z with 200. Hypotheses checked: the SDK does not retry (one `fetch` per call, no response validation by default); the only second request in our code is `sendInvitationRequest` sending again without the note after LinkedIn refuses the note, and only when the step is set to `send_without_note` (the default holds; the first request was refused, so one request reaches the person); an unclear answer is recorded as maybe sent and never sent again; a pass and the next one (and two servers) are kept apart by the conditional enrollment claim and the two request claims, which every path writes before the send; nothing after a send (CRM mirror, timeline, step advance, reply watch, the email a day later) calls the invite endpoint; the only callers of it are this step, the CRM button and Emma's send-invite. At Unipile's boundary the AC1 setup makes one request for every answer (taken, 500, note refused, 429), and two only in the `send_without_note` case above.
+- **Fixed on the way:** a LinkedIn step that waits now says why on the enrollment (`linkedInWaitReason`, the words the owner is told if it is passed over), replaced by a later wait and removed when the step is done with. Before, the reason was only in the server log, which is what made P1-B look like a hold.
+- **A pass that outlived its claim no longer writes over an enrollment another server moved on** (found live on the test server). When pass B was still working an enrollment after its 10-minute claim went stale, server A took the claim, sent the request and moved on to the email a day later; B then stopped at "the contact or the sequence changed" and its unconditional `waitForLinkedIn` pulled that email back to 5 minutes later, with B's step-0 wait reason on a row at step 1 (never a second request). The worker now stamps its claim time (`claimEnrollment(..., claimAt)`) on its copy, and the LinkedIn step's writes go under a pass guard (`EnrollmentPassGuard`, a ConditionExpression; a failed condition writes nothing and logs one line): the wait, the LinkedIn-conversation snoozes and a hold note need the row to be active, at the pass's step and still under its claim; the move on or completion after a LinkedIn step and its final note need it active and at the step only, so a send is never left unrecorded (and sent again) because another server took the claim meanwhile. Email-step writes are unchanged. Tests: `dripSequenceDb.passGuard.test.ts`, `dripSequenceWorker.linkedInStalePass.test.ts`.
+- **One request is recorded on the contact once, whoever records it** (the leftover of the stale-pass race). B, still working the enrollment, found A's request claim (same enrollment and step, so it reads as B's own earlier attempt) and recorded the request again from its stale lead copy, without LinkedIn's id. The CRM mirror told requests apart by `invitationId` only: B's id-less record before A's (`inv-1`) gave a second "request sent" entry on the timeline; after A's, it rewrote `linkedInInviteSentAt` and the cached request's id to `''`. Both recorders now pass the request claim's token as `requestKey`: the mirror reads the contact consistently, keeps the key on the engagement, and when the same key (or, as before, a match by id) is on the contact already writes nothing; an id-less record never overwrites the cached request once it is recorded. A different key is a different request (a new one after a withdrawal is recorded again); a record with no key (CRM button, Emma, the reconciliation) is matched as before, and callers without a key are unchanged. Left: when both read the contact before either writes, the engagement is still written once (the CAS append), but the sent date is whichever of the two writes, seconds apart, landed last. Tests: `dripLinkedInInvite.recordOnce.test.ts`, `linkedInInviteCrmMirror.test.ts` (requestKey identity).
+- **Review of the pass guard: what a pass that outlived its claim may still write** (independent review of PR #4562). Four gaps, all the same race, closed:
+  - *The error handling of the pass was unguarded* (M1). A message step's pacer refusal, a "not a 1st-degree connection" error, any error of a messages-only sequence, and every email-step hold or limit reached `runDuePass`'s catch block, whose snoozes and claim release were unconditional: a stale B pulled the email A had moved on to back to minutes later, and its release removed A's claim while A was sending, so a third server could claim the step and send the message again. Every write in that catch block is now made under the pass guard (active, at the pass's step, under its claim), for all channels: the snoozes, the LinkedIn wait, the give-up exit (`exitEnrollment(..., guard)`, m3) and the release (`releaseEnrollmentClaim(id, guard)`: only the pass's own claim is removed). A single server is never refused (its claim is still on the row, also after more than 10 minutes alone), and a refused write leaves nothing stuck: whoever moved the row or holds its claim owns its next write, and a claim nobody took still expires after 10 minutes.
+  - *A stale pass treated a live server's request claim as its own dead attempt* (M2). B found the request claim of the server now holding the enrollment (same enrollment and step), recorded the request without LinkedIn's id, wrote "LinkedIn did not confirm..." and moved on before that server's answer came; when that answer was a refusal the contact showed a request that never went out, and every later sequence passed the person over as already invited. `claimed()` now reads the enrollment consistently first: a claim of its own step is the pass's own only while the pass still holds the enrollment's claim; otherwise it throws a `LinkedInStepWaitError`, whose guarded wait writes nothing. `stillWanted()` checks the same (consistent read), so a pass that outlived its claim neither writes a request claim nor sends. A step that was passed over (nothing sent from this pass) is now moved on, and its note written, only under the pass's own claim; a step that went out (or may have) is still recorded at its step whoever holds the claim, so it is never sent again. The "process died after LinkedIn accepted" guarantee holds: the next pass that claims the enrollment holds its claim and records the request once.
+  - *LinkedIn's id was lost when the id-less record came first* (m1). The server that sent the request now puts its id on that request's entry (same `requestKey`, `crmDb.setLeadEngagementInvitationId`, compare-and-swap on the lead, read again when it changed), so the reconciliation and Emma's send-time check find it by id and add nothing.
+  - *A note written from a stale list dropped another server's note* (m2): `setEnrollmentStepNotes(..., basedOn)` lands only while the row has exactly the notes the list was built on; otherwise the worker reads the row again (consistently) and adds its note to that list, or stops when the row moved on or the step's note is there.
+  - *Pass stats counted a refused move* (m4): `advanceEnrollment`, `completeEnrollment` and `exitEnrollment` return whether they wrote; a refused one is not counted.
+  - Tests: `dripSequenceDb.passGuard.test.ts` and `dripSequenceWorker.linkedInStalePass.test.ts` now run the real writes against `__tests__/helpers/fakeEnrollmentTable.ts`, an in-memory table that, like DynamoDB, refuses a request with a name or value its expressions do not use (it found one: a guard-less note write with a count sent an empty `ExpressionAttributeNames`); `dripLinkedInInvite.recordOnce.test.ts` (M2, m1, re-mirror by the reconciliation and Emma).
+  - Left: a request whose sender died after LinkedIn accepted it is recorded without an id, and the reconciliation may log it once more with the id (as noted above for keyless records). It stays open because it is a second timeline entry, never a second request: the sender died before it knew the id, and telling the two entries apart afterwards would mean matching an id-less record to a request by profile and time, which would also merge a real second request (one sent again after a withdrawal). The other two items are closed below.
+- **No email or LinkedIn message from a pass that outlived its claim; no move on of an email step it passed over** (the two items the review of #4562 left open, closed in the same PR although they predate it):
+  - *A message or email could be sent twice* by a pass that outlived its claim: nothing checked the claim right before `sendMessage` or `sendAsSender`, so a pass held up past the 10-minute stale window (a slow mailbox or LinkedIn read, the pacer) sent the step after another server had taken the claim, or had already sent it and moved on. Right before each send the pass now renews its own claim (`dripSequenceDb.renewEnrollmentClaim`: one conditional write, only while the row is active, at the pass's step and under its claim, the same condition as the pass guard). Refused, it sends nothing and writes nothing (`PassNotHeldError`: any guarded write would be refused by the same condition, so none is tried; a LinkedIn message gives its daily slot back). Renewed, the claim cannot be taken for another 10 minutes, so no other server starts the step while this send runs (a read-only check left a window: a pass checking at 9 minutes 59 could still be sending when another server took the claim). Its later writes (a refusal's snooze, the move on) are made under the renewed claim.
+  - *An email step passed over* (no address, a Smartlead or Lemlist marker, undeliverable) was moved on unguarded: a stale pass rewound a row another server had moved on (sending a step again) or moved it past a step that server was sending (whose record was then refused, so the step was sent again). It is now moved on, or completed, only under this pass's claim; a sent email is recorded at its step whoever holds the claim (as a LinkedIn step is), so a send is never left unrecorded.
+  - The exits before a step (the lead opted out, is gone or no longer meets the condition, the sequence was archived, a reply) stay unguarded: they are true of the lead whichever server finds them.
+  - Crash points: a server that dies after renewing and before the send leaves the step to the next pass 10 minutes after the renewal; one that dies during the send, or before recording it, can still have it sent again (see "A send that dies half way can repeat" above: only the provider could tell).
+  - Tests: `dripSequenceWorker.staleSend.test.ts` (real pass and writes on the strict fake table); the worker suites that mock `dripSequenceDb` mock the renewal.
+- **The connection request renews the claim too; a step sent on an enrollment that ended during the send keeps its send record** (the two minor items of the review of #4562 at 36f95ce82):
+  - *The request step only read the claim before `sendInvitation`* (n1): `stillWanted()` checked it with a consistent read but did not renew it, so a pass passing that check at 9 minutes 59 could still be waiting on LinkedIn when another server took the stale claim; that server found the request claim of its own step, recorded an id-less "request sent" with "may have been sent" and moved on, and when LinkedIn then refused the first server's request the contact showed a request that never went out (and later sequences passed the person over as already invited). `stillWanted()` now ends with the same renewal as an email or a message (`renewClaimForSend`, shared with `holdClaimForSend`): after every other check, right before the request claims and the send. Refused, it is the existing CHANGED wait (the slot and request claims are given back; the wait is refused in turn, nothing is written); renewed, the pass's later writes (a pass-over after LinkedIn refuses the request) are made under the renewed claim; a database error is a retry, as any error there was.
+  - *A sent step lost its send record when the enrollment ended during the send* (n2): a reply, an unsubscribe, a manual exit or the LinkedIn reply watch landing between the send and the move made the move (guarded on `status = active` since the stale-pass fix) refused, so a real email had no `lastEmailSentAt` or `emailSends` entry (a LinkedIn message or request no `lastLinkedInSentAt`). On a refused move or completion after a step that went out (or may have), the worker now writes the send record alone (`dripSequenceDb.recordStepSent`: the channel's sent time and, for an email, its ids), only while the row is still at that step: status, exit reason, end time, step and claim stay as the exit wrote them, so an exit is never overwritten with "completed" and nothing is sent again (the row is no longer active). A row another server moved on (it sent and recorded the step there) is not written, as before. The send is counted in the pass stats when its record is written. A failed record write is logged and never fails the pass.
+  - Left: a note of a step that went out (sent without its note, LinkedIn did not confirm) is still dropped on an enrollment that ended during the send (`recordStepNote` keeps its active-row guard); the final email of a completed sequence records `lastEmailSentAt` but no `emailSends` entry (as before this PR: `completeEnrollment` never wrote it).
+  - Tests: `dripSequenceWorker.linkedInStalePass.test.ts` (n1: renewed claim holds through the request; claim taken between the read and the renewal; renewal order; later writes under the renewed claim; renewal error; n2: request on an ended enrollment), `dripSequenceWorker.staleSend.test.ts` (n2: email and final email and LinkedIn message on an ended enrollment, moved on by another server, claim taken at the same step, a passed-over step, a failed record write, `recordStepSent` itself).
+
+### Merged after ENG-3401
+
+Rebased onto the reply rule (#4564), which merges first; both behaviours are kept. What had to be decided when the two met:
+
+- **The reply rule's conditional writes under the pass guard.** `snoozeEnrollment` has two writes that depend on the reason already on the row: a hold keeps `heldAt` only while `heldReason` is the same reason (else a second write starts it now), and `'keep'` ends a hold only while it is `mailbox_unreadable` (else a second write moves the next look and ends the streaks, keeping the hold). Both now go through `conditionalSnooze`: the first write's condition is the pass guard AND the reason (`updateEnrollment`'s extra condition is always ANDed with the guard, never in place of it). When it is refused, the row is read again consistently and the guard judged on it (`rowHoldsPass`, the same condition): if the pass no longer holds the row, nothing at all is written (no second write that would put this pass's reason, time or next look on a row another server moved on, ended, or holds); only if the pass still holds it and the reason alone differs is the second write made, and it carries the guard too. A call with no guard works exactly as before (no re-read). A row that is gone is never recreated by a hold.
+- **`'keep'`** still removes `claimedAt`, `mailDeferredSince` and `mailDeferredAt` (and `heldReason`, `heldAt` in its mailbox branch), and now also `linkedInDeferredSince` / `linkedInDeferredAt`: it comes only after this pass read the mailbox and the LinkedIn conversation (both in `checkExitConditions`), so neither streak of failed reads goes on. The profile streak is kept.
+- **One streak per cause, in the order of a pass**: mailbox, then the LinkedIn conversation (`checkExitConditions`), then the reply-stop check with its profile (`isEnrollmentStopped`). This order is kept: the conversation read can end the enrollment on its own (`engagement`), and the stop check needs the lead row read after it. A streak found later ends the earlier ones (they were read): the LinkedIn streak ends the mailbox's, the profile streak ends both. One found earlier leaves the later ones as they are. A hold (`mailbox_unreadable` or a sender hold) ends all three, so a mailbox outage never counts toward the LinkedIn or profile 72-hour stop; an unreadable LinkedIn conversation (streak, or its account-level wait) ends the mailbox streak and a `mailbox_unreadable` hold (the mailbox was read on that pass) and never feeds the mailbox or profile streak.
+- **`waitForLinkedIn` also ends the profile streak.** A LinkedIn wait is not a failed check: either this pass checked the profile and it could be read, or (a message held on this pass, below) nothing could be sent and no check was made. Ending it only ever puts the `reply_check_unavailable` stop later, never earlier, and no send happens without a check that passes on its own pass.
+- **A LinkedIn message held on this pass is not checked for a reply stop** (`linkedInMessageHold` not null): it sends nothing whatever the check says, a failed check would pull the hold's longer wait back to 30 minutes, and a profile that cannot be checked would count toward ending an enrollment that is not sending. The check runs on the pass that may send, before the send.
+- **The worker's account-level branch**: a sending mailbox that cannot be read at all is the `mailbox_unreadable` hold, written under the pass guard. A LinkedIn account that cannot be read (#4562) is not the mailbox: it keeps its own guarded wait with no hold.
+- **Guarded writes from the reply rule's part of a pass**: the profile streak snooze, `'keep'` and the `reply_check_unavailable` exit are written only while the pass holds the enrollment, like the mailbox give-up exit (a stale pass must not end or rewind a row another server moved on on the strength of streak fields it read before). The `replied` exit stays unguarded, like the other exits before a step: it is true of the lead whichever server finds it.
+- **Arguments**: `completeEnrollment(..., delivered, exitNote?, guard?)` and `exitEnrollment(id, reason, exitNote?, guard?)`; `snoozeEnrollment`'s fifth argument is `'mailbox' | 'linkedIn' | 'profile'`, the sixth the guard. `completeEnrollment` writes `exitNote` (reply rule) and removes `linkedInWaitReason`; `advanceEnrollment` and the plain snooze remove all three streak sets.
+- **A send on an ended enrollment** (`recordStepSent`) writes only the send time and ids: the status, exit reason and `exitNote` the reply rule wrote stay.
+- Tests: `dripSequenceDb.replyRuleWithPassGuard.test.ts` (strict in-memory table: guard refused, nothing written and no fallback, for the hold and for `'keep'`; row moved on, ended or gone; the claim taken between the re-read and the fallback; guard holds and the reason differs, the fallback carries the guard; a stale pass cannot clear another server's `mailbox_unreadable` hold; each cause's streak kept apart; a LinkedIn wait feeds none; the exit note kept on a send record), `dripSequenceWorker.linkedInInvite` (a held message is not stop-checked; the sending pass is, and a person who replied gets nothing), `dripSequenceWorker.nativeReply` (the mailbox hold and `'keep'` under the pass's claim).
+- **The connection request reads the reply rule again before it goes out** (m1 of the review of #4562 at 48d38752f): a pass read the rule once (`isEnrollmentStopped`, before the step), then made its LinkedIn reads (the request claim, the account and the person's id, the pacer) before `sendInvitation`. A reply to any outreach of ours recorded in that window did not stop the request, although `stillWanted()` is the last check that the person has not replied. `stillWanted()` now reads the rule again, after the exit conditions and before the claim renewal, on the lead it has just read (consistent read) and by everyone on its profile (`{ linkedin: true }`). Stopped, or not readable now (any error, `ProfileNotCheckable` included): the existing CHANGED wait (no request claim, the daily slot given back, nothing sent); the next pass reads the rule itself and exits as `replied`, waits, or sends. Left: like the pass's own read, the rule reads `lead.linkedin`; an invite sent to a profile found only in a custom field is judged by the row's own address only (true of the pass's read before this PR too).
+- **A guarded write's two conditions are each in parentheses** (the nit of the same review): the pass guard and a write's own condition were ANDed with parentheses around the latter only when it held an uppercase `OR`. DynamoDB reads AND, OR and NOT in any case, so a future condition written with `or` could have made the guard one side of an OR. `guardedConditionExpression` now always sends `(guard) AND (condition)` when both are there; one alone is sent as it is. The test tables read parentheses at any depth and the keywords in any case, as DynamoDB does: `helpers/fakeEnrollmentTable` (keywords in any case) and `helpers/inMemoryDynamo` (a group holding AND was split at its inner AND and threw; it now reads groups whole, AND tighter than OR).
+- Tests: `dripSequenceWorker.linkedInInvite` (a reply recorded while the request was being prepared: no request, no request claim, the slot given back, then exit as replied; the rule read again on the fresh lead with `{ linkedin: true }` before the send; unreadable or not checkable at the last check: not sent, sent on a later pass), `dripSequenceDb.guardedCondition` (`or`, `Or` and `not ... or` in a write's own condition cannot escape the guard on the strict table; a held row is written, a refused condition is not; a real hold sends both in parentheses), `inMemoryDynamo.conditionGroups` (groups, nesting, precedence, keywords in any case, an unknown form still throws).
+
+## ENG-3444: Meta optimisation-event gate contract tests (2026-12-18)
+
+- New suite `backend/src/mcp/__tests__/eng3444.metaToolkitConversionGateContract.test.ts` (38 tests) for `mcp/metaToolkitConversionGate.ts` called directly: which promoted objects skip the check, each custom-conversion and pixel-event refusal, the "could not check" wrapping of a failed lookup, and the pixel stats parser.
+- Test-only. The Meta lookup is injected; no Meta call and no stored data.
+
+## ENG-3443: Meta Page access refusal helper contract tests (2026-12-18)
+
+- New suite `backend/src/mcp/__tests__/eng3443.metaPageAccessRefusalContract.test.ts` (28 tests) for the pure helpers in `mcp/metaPageAccessRefusal.ts`: which stored Page states count as "no Page at all", the fix steps for each state, and the refusal text layout.
+- Test-only. No Meta call, no mocks, no stored data.
+
+## ENG-3441: MCP API key scopes fail closed on a malformed stored value (2026-12-18)
+
+- `effectiveApiKeyScopes` gives the default read+execute scopes only to a key record with no `scopes` attribute. A stored value that is present but not a list (null, string, object, set) now grants nothing; it used to get the defaults.
+- `InMemoryMcpSessionStore.touch` no longer extends a session that is already past its ttl; it is evicted and the next read is not found.
+- No live key changes access: a read-only scan of `AW-AgentApiKeys` on 2026-12-18 11:05Z found 118 keys, all storing `scopes` as a list.
+
+## ENG-3440: YouTube create read-back contract, remaining cases (2026-12-18)
+
+- Six tests added to `backend/src/mcp/__tests__/eng3429.youtubeAdsWriteContract.test.ts` for `readBackCreate`: Maximize conversions without a target CPA, unexpected and missing locations and languages, excluded criteria beside approved ones, and a criteria list at `CRITERIA_READ_LIMIT` (UNCONFIRMED, audience not claimed).
+- Test-only. Most of ENG-3440 was already covered by the ENG-3429 suite; these are the cases it did not pin.
+
+## ENG-3439: X Ads OAuth route contract tests (2026-12-18)
+
+- New suite `backend/src/__tests__/eng3439.xAdsAuthRouteContract.test.ts` (25 tests) for `routes/xAdsAuth.ts`, which had no test: per-IP rate limit (429, `Retry-After` >= 1, JSON error), 302 on a redirect step, status + Zoma HTML page on a page step, and a 502 fallback page that does not carry the thrown error's text.
+- Test-only. The connect logic and the limiter are mocked; no X call and no stored data.
+
+## ENG-3401: a person who replied is kept out of automated outreach (2026-12-18)
+
+Design (written before the code).
+
+Today a reply ends only the sequence it answered. Nothing on the contact says that they replied, so another running sequence, a later one or a direct send by an agent can still email them. A bare "stop" and "not interested" are only counted.
+
+| What a real person replies to an outreach email | What happens |
+|---|---|
+| A clear request to stop, a bare "stop" included | Do not contact, as today |
+| Clearly not interested, or "no thanks" | All automated outreach stops; only a person in the portal can bring them back |
+| Anything else | All automated outreach stops; a person can bring them back on purpose |
+| Out of office, automatic reply, bounce, list mail | Nothing changes |
+
+Rules:
+
+1. Stopping never depends on understanding the words. The wording only decides between the first three rows, and "not sure" is the third row.
+2. Only a reply to OUTREACH counts: an email this platform sent in a sequence or as an agent's direct send. A reply in somebody's ordinary correspondence from the same mailbox never marks anyone.
+3. The proofs of the opt-out reader apply unchanged: verified sender, a recipient of the email it answers, a personal mail.
+4. The stop is found by address, for the whole organisation, so deleting and importing the person again does not lose it.
+5. It covers: other running sequences, later enrolments (a form post too), bulk enrolments, agents' sends, scheduled runs. It does not cover: a person writing to them from the CRM. An agent never writes to them, whoever is in the conversation (fourth round: whether a person is directing cannot be known where tools run).
+
+**Stated plainly (decision open with the owner before mark):** with the setting at mark, the generic `email` tool and the email API (MCP `send_email`) refuse somebody who replied even when the user is in the chat and asks for it in so many words. The agent tells the user that a person must bring them back on the contact page first. Nothing in the code tells a person's own turn from an unattended one where tools run, so there is no exception for it.
+6. If the stop cannot be read, the send waits or is refused; it does not go out on a guess.
+7. An off / detect / mark setting like `reply_opt_out_mode`, shipped as detect: it counts what it would do and changes nothing.
+
+Data: additive only (new kinds of item in an existing table, nothing changed or removed).
+
+### As built (ninth round, after review; rebased onto main with #4563)
+
+**Nothing new goes to recipients.** After a Gmail send that is outreach, the id Gmail returned for it is recorded with keyed digests of the LEAD addresses it went to (`outreachStopStore.recordOutreachSent`, attribute `recipients`, at most 50): the step's recipient, `send_email_to_lead`'s lead, `send_email_from_sender`'s recipients that are our leads. Cc and Bcc are never leads, so a colleague on Cc who replies to all stops nobody. A reply counts only when the email it answers is one of those AND its sender is one of the recorded leads: the reader finds the mailbox's own Sent copy of the Message-ID the reply cites, and looks its Gmail id up. Outlook and Resend sends record nothing (see the open list). The record is written detached and bounded like the sent-message ledger: the send never waits for it, its own client has at most one retry and about two seconds, at most 32 are in flight (one more is dropped), and a failure is logged by error name and counted (`outreachRecordFailures()`), never thrown.
+
+**What is outreach** (a reply to it can stop someone): a sequence step; `send_email_to_lead`; `send_email_from_sender` from a Gmail sender when a recipient is a CRM lead of this owner, recorded for those recipients only (other senders: no lead lookup at all, since only Gmail sends are recorded) (the lookup starts before the do-not-contact and outreach checks and runs alongside them, so it adds about no wait; its 1.5 seconds count from when those checks are done, so slow checks never use them up; when it fails, or is not done 1.5 seconds after the checks, the send goes on and every `to` address is recorded: that only lets a reply stop someone). The generic `email` tool and `POST /api/emma/email` (MCP `send_email`) are never recorded. There is no `purpose` argument any more.
+
+**Only the email actually answered counts.** That is the reply's `In-Reply-To` id, or, when it has none, the last id of `References` (`gmailOptOutSweep.answeredMessageId`, also used by `dripNativeMailCheck`).
+
+**Where it is kept.** Two kinds of small item in the existing table `AW-SmartleadPushRuns` (TTL attribute `ttl`, point-in-time recovery, nothing scans it), sort key `OUTREACH`, none of the attributes its indexes use:
+
+| Partition key | What | Kept |
+|---|---|---|
+| `outreach-sent#<mailbox>#<gmail id>` (parts percent-encoded) | an outreach send (`sentAt`, `userId`, `recipients`: digests of the lead addresses) | TTL 90 days; older ones ignored when read |
+| `outreach-stop#<sha256("aw-outreach-stop:v1\0" scope "\0" address)>` | the stop: `scope`, `at`, `stopKind` (replied / not_interested), `replyId`, `rev`, and `resumedAt` / `resumedBy` / `seenAt` once a person brought them back. No address is stored | no TTL |
+| `outreach-scope#<sha256("aw-outreach-scope:v1\0" scope)>`, sort key the stop's partition key | lists a scope's stop rows, written before a new stop row, so they can be deleted with the account or organisation | no TTL |
+
+The digests are plain versioned SHA-256 with a distinct prefix per kind (`aw-outreach-stop:v1`, `aw-outreach-scope:v1`, `aw-outreach-recipient:v1`, parts NUL-separated). They are deliberately NOT keyed by a server secret (the fourth round used `voice/keyedDigest` under the JWT secret): rotating that secret would make every stop unfindable and silently let the people it kept out be written to again. A keyed digest would protect nothing worth that: the table holds nothing `AW-Leads` does not already hold in clear (the addresses themselves). Stops never expire. Deleting an account (admin `DELETE /api/admin/users/:userId`) deletes its own scope's stop rows; deleting an organisation (`DELETE /api/org/:orgId`) deletes the organisation's. Both best effort, with an error log. Deleting an organisation's rows first drops, on that instance, every cached scope entry that writes to or reads the organisation (`forgetScope`), so no member's stale entry writes a new stop there; another instance's cache can still do so for up to a minute (that row is never read again: the person is not stopped by that reply).
+
+**Decision for the owner: deleting an organisation un-stops everyone it had stopped.** Its members keep only their own scopes' stops (written before they joined, or while they had no organisation). Whoever replied to the organisation's outreach can then be enrolled and written to again by the former members. The alternative is to keep the organisation's rows and read them for its former members (it needs a record of who was a member). Not decided here.
+
+`<scope>` is `org:<orgId>`, or `user:<userId>` when the account has no organisation. The address is trimmed and lower-cased in full (`stopAddress`, not only A-Z) on every write and every read.
+
+**Scopes.** A reply is written to the scope of the user whose outreach it answered (the organisation when there is one). Reads cover the organisation's scope and each user's own: a stop written before somebody joined an organisation still holds for them. Whose scopes each check reads: enrolment and the sequence worker, the sequence owner's AND the lead's list owner's, the list owner always read from the list (enrolment judges each lead by its own list's owner, as the worker does); Smartlead and Lemlist pushes and the portal's group email, the pusher's or sender's and the list owner's; the forwarding webhook's auto-send and the hot-lead call, the list owner's (the auto-send and the call are the list owner's; no other user is involved); agent sends, the caller's and the owner's, plus the list owner of each lead found. So a stop written in the list owner's own scope before they joined an organisation keeps the lead out of a teammate's sequence and enrolment too. Where several scopes hold a stop for one address, one whole row decides ("not interested" first, then the later reply), never a mix of two rows.
+
+**Bringing back** (`POST /api/crm/lists/:listId/leads/:leadId/resume-outreach`): a signed-in person with edit rights on the lead's list. An agent or API key gets 403 `person_only`. The organisation's row and the own-scope row of every current member of the organisation are lifted (any of them would keep the person out for somebody; the member list cannot be read: failed, nothing lifted), each only while `rev` is what was read (a reply recorded in between wins: 503 `not_resumed`). When the write loses because the row was lifted meanwhile (two people bring them back at the same moment), a consistent re-read of that scope shows no active stop and the call answers 200 `{resumed: 0}`; 503 only when a stop is still active after the attempt, or the re-read fails. The row keeps `seenAt`, the time of the reply the person saw. A reply no later than that never changes the row again, also once a later reply stopped them again; any later reply stops them again, even one that arrived before they clicked and was read after.
+
+**Agents.**
+
+| Send | Recorded as outreach | Somebody who replied | Somebody "not interested" |
+|---|---|---|---|
+| `send_email_to_lead` | always | refused | refused |
+| `send_email_from_sender` | when a recipient is our lead | refused | refused |
+| `email` tool, any run (a person's turn, a schedule, Slack, MCP, a share-link visitor) | never | refused | refused |
+| `POST /api/emma/email` (API, MCP) | never | refused | refused |
+| LinkedIn invite / message / InMail | | refused (see below) | refused |
+| X direct message (`twitter_outreach` send_dm) | | refused when named by `lead_email` or list_id + lead_id; by handle alone not checked | refused |
+| Automatic hot-lead phone call after a form post | | not rung (timeline `call.skipped`, reason `replied`; `replied_unverified` when it cannot be read) | not rung |
+
+The refusal tells the agent to tell the user that only a person can bring them back, on their contact page; somebody not in the CRM yet is first added as a lead, then brought back on their contact page. It names no other tool or way to reach them. (The third round let a person in the app direct the generic tool; that marker was set in the HTTP process while tools run in a forked worker, so it never held. It is gone.)
+
+**Whose a lead row is: always its list's owner.** A lead row's own `userId` is never trusted for ownership: until this round a client could set it (`POST /api/crm/lists/:listId/leads` passed the body to `crmDb.createLead`, which stores `leadData.userId` as given), and most rows have none anyway (`batchCreateLeads` never writes it). Every ENG-3401 check, and the do-not-contact guard's `ourLeadRowsFor` / `blockedRecipients` / `recipientTrust` (`contactGuard.isOurs`), reads the row's list and takes its owner. With #4563 the guard leaves other customers' rows out while it reads the address index (`crmDb.findAllLeadsByEmail` with a filter), so they never fill the 200-row cap. The filter reads the lists of each index page in one batch (`crmDb.getLeadListOwners`, 100 keys per request), and a list read once in a call is not read again (lookups running side by side share it); so a call makes one batch read per index page that brings a new list, not one per call. `blockedRecipients` looks only at do-not-contact rows (only their lists are read): in the do-not-contact check, unmarked rows of ours no longer fill the cap and refuse the send (the index read goes on past them, bounded by its 50 pages), and 200 or more marked rows of ours block. Validation trust is unchanged and still reads every row of ours: `recipientTrust` (used by `crmSendGuard.undeliverableRefusal` and `outreachReadiness.checkTrust`) still cannot read an address shared by 200 or more rows of ours, marked or not, so the send is refused (a CRM send answers 503 `email_validation_unverified`; an agent send's outreach check throws and nothing is sent). Kept on purpose: the verdict is built from every row's validation reading, so reading only some rows could pass an address one unread row says is undeliverable; it fails safe. `leadAddressVerdicts` (#4563: group email, sequence step, form auto-reply) reads once with the blocking rule and takes validation only from rows whose list is ours. A failed read refuses, as a failed lookup always did. For blocking only (`blockedRecipients`), a row whose list is gone or names no owner falls back to its own `userId` (counting it wrongly can only refuse a send). The create route and its bulk import now drop the server-owned keys (`utils/leadWriteGuard.SERVER_OWNED_CREATE_KEYS`): `userId`, `tenantId`, `leadId`, `failIfExists`, `suppressSideEffects`, `skipEmailDuplicateCheck`, `deferCreatedNotification`, `emailUniqueCreate`, `phoneUniqueCreate`, `phoneUniqueIdSeed`, `system` (call consent), `contactStatusUpdatedBy`, `contactStatusUpdatedAt`, `outreachStop`; the dropped key names are logged. Kept as before: contact status, its reason and note, `accountOwnerUserId`, attribution, sync metadata and every other customer field. Other create paths checked: the MCP add (refuses these keys by name, then calls the same route), the forwarding webhook, the public form route, Calendly, HubSpot and Attio webhooks and pulls, CSV import (column mapping) and Emma's `add_leads` all build the row from a fixed list of fields; none passes a client `userId`.
+
+**LinkedIn, setting mark: judged by who it reaches.** The named lead (list_id + lead_id) AND every lead of ours found by the profile URL are checked for do-not-contact and for a stop. "Ours": the lists of all rows found are read in batches (`crmDb.getLeadListOwners`: BatchGetItem, 100 lists a call, list id and owner only, each list once per check), and a row counts only when its list's owner is the caller or an organisation member whose CRM the caller may read (`getReadableOrgMemberIds`, once per check). Other customers' rows are read past and never judged, so another customer's do-not-contact note never reaches an agent. Refused: no lead and no URL; a named lead without a URL (a provider id cannot be tied to that lead); a named lead that is missing or on a list the caller cannot use; any read error. The profile index (`LinkedinLookupIndex`, all customers) is read with a budget of 2,000 rows per URL form, in pages of 100; the query asks only for the attributes judged, which trims what comes back but not the read cost (a query is charged by the index items it reads). After 2,000 rows a one-row probe tells "exactly 2,000" (complete) from "more". Only when there are more is the send refused, with its own words (reason `replied_unverified`), and logged with a count (`linkedInReadBudgetSpent()`). Off and detect: the LinkedIn check is exactly as main before this work: nothing read, nothing refused, no new failure. (The do-not-contact guard, `contactGuard`, is not behind the setting: it reads list owners in every mode, in one batch per call, as main mostly did with one read per list.)
+
+**A sequence's LinkedIn step** (setting mark) is checked the same way: the step's lead row first (a person whose own address is stopped ends as `replied` without any profile read), then every lead of ours on its profile URL, so a person stopped through another row's address is kept out even when this row has no address. The profile is the path segment after `/in/` of the normalised URL, as the LinkedIn service reads it, so a URL with extra path (`/in/jane-doe/overlay/contact-info/`, `/in/jane-doe/en`) is the same person and `https://www.linkedin.com/in/<id>` (with and without the trailing slash) is looked up too. A value with no such segment ("n/a", a bare `linkedin.com`, a company page) is nobody's profile: nothing is looked up, for the step and for an agent's LinkedIn send. The step's own address is read again in the scopes of the other rows' list owners (a stop may sit only there). A read error makes the step wait, as for any stop that cannot be read, and leaves the 72-hour count below as it is (it neither starts nor ends it). A profile that cannot be checked at all (more than the budget, or a URL longer than 500 characters) is remembered for that enrollment for 6 hours (a retry does not pay the budget again) and the step waits up to 72 hours on a streak of its own (`profileCheckDeferredSince` / `profileCheckDeferredAt`, same continuity rule as the mailbox's; each cause keeps its own streak: the mailbox's `mailDeferred*`, the profile's; the mailbox is checked first in a pass, so a profile streak ends the mailbox's, which was read; a mailbox streak leaves the profile's; a passing read error leaves the profile's and ends the mailbox's, which this pass read; a step done with, a held step or any other snooze ends them); after 72 hours the enrollment ends with exit reason `reply_check_unavailable` and `exitNote`: "Stopped: for three days in a row this person's LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence." (true whether or not earlier steps went out; it offers no re-enrol, since an exited enrollment keeps the lead out of this sequence: getExistingEnrollment ignores only `completed_no_sends`). The customer portal shows `exitNote` as written (draft portal PR #1369), and falls back to the same sentence without the cause. Do-not-contact on those other rows is not part of it (the step's own row is checked as before).
+
+**Enforced in** (setting `mark`): the sequence worker before every step (exit reason `replied`), whatever started the enrolment; enrolment, bulk too (`skippedReplied`, `skippedNotInterested`, `skippedNote`); the agent sends above (409 `replied`, 503 `replied_unverified`); Smartlead and Lemlist pushes (skip reason `replied`; stops read in the pusher's scopes and the list owner's, at preview and at the run, like group email); the portal's group email (preview `repliedCount`, send `skippedReplied`; preview, prepare and send answer 503 `replied_unverified` when it cannot check); the Smartlead preview (503 `replied_unverified`); the forwarding webhook's auto-send of an AI draft (`skipped_replied`, `skipped_replied_unverified`); `completionRouting` (no caller yet). Not enforced: the one-off send a person makes from the CRM; a result endpoint's automatic delivery to the lead (`skipReview`, see the open list).
+
+**Forms do not bring anybody back.** A post to the forwarding webhook (landers and emma-forms post there too) proves nothing about who sent it, so it neither exempts an enrolment nor the auto-send from a stop.
+
+**A request to stop whose do-not-contact cannot be written** (after three tries): with `reply_stops_outreach_mode` at mark, a "not interested" stop is recorded instead (if that fails too the step waits and the reply is read again); otherwise the enrollment exits `unsubscribed` exactly as before.
+
+**Setting:** `reply_stops_outreach_mode` = off | detect | mark (PUT /api/settings/reply_stops_outreach_mode, admin). Not set = detect. A typo = off. Read once a minute per process, one shared read at a time, given up after 1.5 seconds. A failed or slow read keeps the last good value: off stays off, detect stays detect; after mark it is unknown (nobody new is stopped, somebody already stopped is still kept out); never read yet = detect. The failure answer is kept 10 seconds. So a process that starts (a deploy, a restart) while the settings table cannot be read treats the setting as detect until it can: nobody is kept out by it in that window, even if the stored value is mark (failing closed there would hold every send of every customer on a settings outage).
+
+**Reply reader, off and detect are exactly main.** In off and detect the reader reads Gmail and the store exactly as before this work: the email a reply answers is looked up only among the first five ids it cites (as main), and the "no sent email found yet, try again" flag is the same. Only mark looks up an answered email beyond those five. Detect still reads the outreach record for counting when the answered email was among the five (no Gmail read), so detect counts no reply whose answered email lies past the first five ids.
+
+**A stop that cannot be written in the sequence worker's mailbox check** defers the step (it neither exits nor sends); the logs say the outreach store failed, not the mailbox, and it is counted (`nativeStopWriteFailures()`).
+
+**A sending mailbox that cannot be read at all** (not connected, access revoked, short of read access, the provider down: `NativeMailCheckDeferredError.accountLevel`): the step is held with `heldReason: 'mailbox_unreadable'` and looked at again every 6 hours; nothing is sent, and the enrollment is never ended for it. The hold ends the 72-hour unreadable streaks (they count only a continuous run of unreadable checks, and this wait is not one), so a message that cannot be read once the mailbox is back starts its own streak from then. The portal shows the hold (customer portal PR #1369). The hold goes when the mailbox can be read again: a step sent, the enrollment ended, any other wait or error after the read, and also a passing failure of the reply check that follows the read (`snoozeEnrollment(..., 'keep')`, which keeps every other hold and the profile streak). `'keep'` also ends the mailbox streak (`mailDeferredSince` / `mailDeferredAt`): it comes only after this pass read the mailbox, so a message unreadable after it starts a streak of its own. Before, the streak survived the read, and an unreadable message within 6 hours went on counting from the old start, so a 70-hour streak, a good read, then one unreadable message could end the enrollment within the next couple of passes. **`heldAt` is the time the current reason began, for every hold:** the same reason again keeps it, a different earlier reason (a `sender_not_allowed` hold before a `mailbox_unreadable` one, or the other way round) starts it again (a write conditioned on `heldReason = :why`, then an unconditioned one that sets `heldAt = :now`). Before this, `heldAt` was `if_not_exists`, so a hold kept the time of an earlier hold for another reason.
+
+**Reply reader order** (`gmailOptOutSweep`): the opt-out reading (do-not-contact) runs first and does not depend on the outreach lookup. The lookup runs after it in its own try; when it fails, with the stop setting at mark the reply is read again next run; otherwise it counts as not outreach. An absence notice known only by its text (body, quoted history left out) stops nobody, as one known by its subject. A reply with no readable time is skipped and logged, never stamped "now".
+
+**Counting before the switch:** `npx ts-node --transpile-only src/scripts/count-reply-stop-exposure.ts --tables prod` (read-only, counts only): sequences a reply does not end today, by status; email sends of the last 30 days by adapter (`sendAsSender:resend` and `sendAsSender:outlook` size the open item 1 below).
+
+### Before and after
+
+"Ends" = the sequence that was answered ends, if it is set to end on a reply.
+
+| Input | Before (and now in off or detect) | Mark |
+|---|---|---|
+| Clear request to stop | Do not contact (when `reply_opt_out_mode` is mark) | Same; if that cannot be written, kept out as "not interested" |
+| Bare "stop" | Ends | Do not contact (when `reply_opt_out_mode` is mark; otherwise kept out as "not interested") |
+| "Not interested", "no thanks" | Ends | Ends; kept out everywhere; only a person brings back |
+| Anything else from the person | Ends | Ends; kept out everywhere; a person can bring back |
+| Reply to a hand-written email, a group email, or an email sent before this shipped | Nothing | Nothing |
+| Reply to a hand-written email in a thread that began with outreach | Nothing | Nothing |
+| Automatic reply, bounce, receipt, list mail | Nothing | Nothing |
+| Reply from an address the email was not sent to | Ends | Ends; nobody is stopped |
+| `send_email_to_lead`, `send_email_from_sender` to a stopped person | Sent | Refused |
+| Generic `email` tool to somebody who replied, any run; `POST /api/emma/email` | Sent | Refused |
+| LinkedIn agent send to a CRM lead named by list_id + lead_id | Sent, also to do-not-contact | Off / detect: as before (sent). Mark: refused when the named lead or any lead with that profile URL is do-not-contact or stopped; refused when the named lead is missing, or has no URL |
+| LinkedIn agent send by profile URL only | Sent | off / detect: as before, nothing read. Mark: the leads are looked up; refused if do-not-contact or stopped |
+| LinkedIn agent send by provider id only | Sent | off / detect: as before. Mark: refused (cannot be checked) |
+| X direct message to a lead named by email or list_id + lead_id | Sent | off / detect: as before. Mark: refused to a stopped person, or when the named lead is missing |
+| Hot-lead phone call after a form post | Rung | off / detect: as before. Mark: not rung to a stopped person |
+| Reply from a colleague on Cc of an outreach email | Ends | Ends; nobody is stopped |
+| Forwarding webhook auto-send of an AI draft | Sent | Not sent to a stopped person (`skipped_replied`) |
+| Smartlead / Lemlist push | Pushed | Left out, reason `replied` (the pusher's and the list owner's stops) |
+| Work plan result auto-delivered to the lead (`skipReview`) | Sent | Sent (not covered, see the open list) |
+| `send_email_from_sender` from a Resend or Outlook sender | Sent | Sent; not recorded as outreach and no lead lookup (only Gmail sends are recorded) |
+| Group email | Sent | Left out, counted; 503 if it cannot check |
+| A form post for somebody stopped | Enrolled | Not enrolled; a person brings them back |
+
+In off and detect, what is new: Gmail outreach sends are recorded (one detached write each, also in off: a reply only counts when the email it answers was recorded at send time, so recording only from the switch to mark would leave every email sent before it unable to stop anybody), the generic email tool and the email API add an `AW-SentMessages` ledger record, and the reply reader marks a window cut by the listing cap as not complete. The LinkedIn and X tools behave exactly as before. The reply reader's outreach pass runs whenever the stop setting is detect or mark, even with `reply_opt_out_mode` off (it then only counts in detect; do-not-contact is still written only when `reply_opt_out_mode` is mark). In production `reply_opt_out_mode` is already mark (since 2026-12-18 02:02 IST), so the reply reader runs today either way. Nobody is kept out, and the stop store is not read.
+
+### Edge cases
+
+Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/outreachStopStore.test.ts`, B `gmailOptOutSweep.test.ts`, C `optOutReply.test.ts`, D `dripSequenceWorker.nativeReply.test.ts`, E `gmailBounceMonitorCron.test.ts`, F `dripSequenceDb.repliedSkipped.test.ts`, G `crm.resumeOutreachRoute.test.ts`, H `emma/emailTool.test.ts`, J `emmaApi.readEmailOwnMailbox.test.ts`, I `crmDb.outreachStop.test.ts`, K `crm.groupEmail.test.ts`, L `lemlistPush.test.ts`, M `smartleadEligibility.test.ts`, `smartleadPushEngine.test.ts`, `smartleadPushPreview.test.ts`, N `emma/impl/__tests__/linkedin.leadRefusal.test.ts`, O `outreachGate.test.ts`, P `agentModeService.crmTools.test.ts`, Q `gmailService.deliveryFailures.test.ts`, R `replyOptOutMode.test.ts`, U `dripSequenceRouting.test.ts`, V `webhooks.leadForwarding.test.ts`, W `smartleadPushService.test.ts`.
+
+| Case | What happens (setting on mark) | Test |
+|---|---|---|
+| **Which email was answered** | | |
+| In-Reply-To names a hand-written email, References holds older outreach | Not outreach: nobody stopped | B "only the email actually answered counts"; D "one that only cites ours further back" |
+| No In-Reply-To | The last References id is the email answered | B "no In-Reply-To" |
+| Outreach email sent to somebody else | Nobody stopped | B "an outreach email sent to somebody else" |
+| Whether it was outreach cannot be read | The reply is read again next run (stop setting mark); otherwise counted as not outreach. A request to stop is marked do-not-contact first either way | B "whether the email was outreach cannot be read", "a request to stop is marked do-not-contact first", "with the stop setting at detect" |
+| A colleague on Cc replies to all | Not a recorded lead: nobody stopped | S "only a lead it went to counts"; Q "only the leads are recorded" |
+| Absence notice known only by its body text | Nobody stopped; absence words only in quoted history do not count | B "an absence notice known only by its text", "absence words only in the quoted history" |
+| A reply with no readable time | Skipped and logged (no address), never "now" | A "a reply with no readable time is skipped" |
+| Outreach send record cannot be written, or storage hangs | The send never waits; the email counts as sent; a reply to it stops nobody (logged by error name, counted) | D "a send whose record cannot be written"; Q "the send never waits for the record"; S "the record is detached" |
+| More than 32 records in flight | One more is dropped and counted, not queued | S "at most 32 records at once" |
+| Sent before this shipped | Not recorded: a reply stops nobody (the running sequence still ends) | B "ordinary correspondence" |
+| Nothing added to the message | Byte for byte the same as before | Q "an outreach send is recorded"; D "recorded as outreach by the id Gmail gave it" |
+| **Who** | | |
+| Colleague, assistant, alias or plus address, forwarded stranger, forged sender | Nobody is stopped | B "%s stops nobody"; D "a forged sender, a colleague..." |
+| Shared inbox (info@) | The address is stopped for the whole organisation | A "one row for the organisation and address" |
+| Several lists, other letter case, a teammate's lists | One row covers them all; another customer's never | A "one row for the organisation and address", "a teammate's sequence is stopped too" |
+| Letters outside A-Z (Å) | Lower-cased the same way on write and read | S "letters outside A-Z" |
+| Not one plain address | Not a stop address: never written or looked up | S "only one plain address is a stop address" |
+| A stop written before the user joined an organisation | Still holds for them (their own scope is read too); not for the rest of the organisation | A "a member is kept out by a stop written in their own scope"; S "a member reads both" |
+| Two scopes hold a stop for one address | One whole row decides: "not interested" first, then the later reply | S "one whole row when two scopes hold one" |
+| What is stored | A keyed digest of scope and address as the key, no address, no expiry | S "a stop row holds no address" |
+| The account is deleted | Its own scope's stop rows and their listing go; an organisation's stay | S "the stop rows of a scope are listed under it"; admin.freezeUserAccount "the account's own reply-stop rows go with it" |
+| Address changed on the contact | Judged by the new address: the old stop does not follow (open) | A "a lead whose address was changed" |
+| LinkedIn-only lead | No address: not checked | A "a lead whose address was changed ... a LinkedIn-only lead" |
+| **What** | | |
+| Empty, signature only, quoted text, attachment, emoji, question, "ask me in March" | Kept out, can be brought back | B "%s stops automated outreach"; C |
+| "No thanks" | Kept out, only a person brings back | B, same table |
+| Replies that disagree | "Not interested" is never softened by another reply; only a person brings them back. The time kept is the latest | S "\"not interested\" is never softened" |
+| **Machines** | Out of office, ticket system, receipt, bounce, list mail, calendar, spam folder: nothing | B "%s stops nobody" |
+| **When** | | |
+| Reply there before the sent email can be found | Looked at again | B "a reply that is there before the sent email can be found" |
+| Reply during a send | The next step reads the stop first | D "a reply to other outreach ends this sequence before its first email" |
+| Reader down | Read back to the last complete reading, three days at most | E |
+| **Our side** | | |
+| Deleted and imported again, or never in the CRM | Still stopped | A "deleted and imported again, or never a lead row at all" |
+| Display copy cannot be written | The stop holds; the copy is best effort | A "a display copy that cannot be written" |
+| Stop cannot be written | Reported failed; the reply is read again. The enrollment waits: no later sent email of it may end it (engagement or bounce) without the stop | A "the stop itself cannot be written"; D "a stop that cannot be written", "is never followed by an exit without it" |
+| Two instances record the same reply | One change | S "the same reply again changes nothing", "two instances recording at once" |
+| Stop cannot be read before a step | The step waits 30 minutes | D "when the stop cannot be read" |
+| Stop cannot be read on a direct send | 503 `replied_unverified` | J "refuses with its own code"; O "a check that fails refuses too" |
+| Stop cannot be read at enrolment | Enrolled; the worker checks before each send | A "enrolling many" |
+| Stop cannot be read for a push | Smartlead: batch retried; Lemlist preview 503, start stops `read_failed` | M "when who replied cannot be read"; L "preview: when who replied cannot be checked", "a check that fails stops the push" |
+| Stop cannot be read for a group email | 503 `replied_unverified` on preview, prepare and send, nothing sent | K "send: when who replied cannot be checked", "%s: when who replied cannot be checked" |
+| Stop cannot be read for a Smartlead preview | 503 `replied_unverified` | M preview "a failed lookup fails the preview"; W "who replied to earlier outreach cannot be read" |
+| Stop cannot be read for the webhook auto-send | Not sent, `skipped_replied_unverified` | V "skips auto-send for somebody who replied" |
+| Stop cannot be read for LinkedIn | Refused; in off / detect the refusal speaks only of do-not-contact | A "a read that fails refuses" |
+| Stop cannot be read for the contact page | No notice shown | A "on the contact" |
+| Many enrolments | One batch read; 244 keys = 3 calls | A "enrolling many"; S "one batch read per 100 addresses" |
+| Unprocessed batch keys | Six tries with waits of 50 ms doubling (about 1.55 s), then it fails | S "keys DynamoDB leaves unprocessed" |
+| No BatchGetItem permission | Falls back to one read per key | S "where the role may not batch-read" |
+| `#` or odd characters in an address | Encoded in the key | S "an address with a # in it" |
+| Unreadable stored value | Treated as an active "not interested" stop | S "a stored value that cannot be read" |
+| Setting off or detect | Nobody kept out, no stop read (the do-not-contact guard still reads list owners, in every mode) | A "setting %s"; D "exactly as before" |
+| Setting unreadable after mark | Somebody stopped is still kept out, nobody new | A "setting unreadable"; R "a failure after %s" |
+| Setting unreadable after off or detect, or never read | Stays off / detect (never read: detect) | R "a failure after %s", "never known"; D "detect then unreadable" |
+| Setting read hangs | Given up after 1.5 s; callers share one read | R "a read that hangs" |
+| Setting read once a minute | A change takes up to a minute; a failure is kept 10 s | R "a value read is kept a minute" |
+| Do-not-contact cannot be written | Stop setting mark: kept out as "not interested"; both fail: waits and reads again. Otherwise exits `unsubscribed` as before, nothing written | D "a request to stop whose do-not-contact cannot be written", "mark, replies stop outreach: a do-not-contact write that keeps failing", "mark, replies stop outreach %s" |
+| The reader's listing cut short (message cap, or page cap with pages left) | The window is not complete: read again next run | B "a listing the mailbox cut short", "more mail than one run reads is not complete"; Q "says when the window was not read to its end" |
+| **Agents** | | |
+| `send_email_to_lead`, `send_email_from_sender` to a stopped person | Refused, attended or not; the text names no other way | P "never sent to somebody who replied" |
+| What is recorded as outreach | Lead tool always; sender tool only to our lead (lookup fails: recorded); generic tool and API never | P "recorded as outreach ... only when the recipient is a lead of ours", "should send via Gmail"; H "never recorded as outreach"; J "a send here is never recorded as outreach" |
+| Generic tool, somebody who replied, any run | Refused; the agent is told to tell the user only a person brings them back | H "refused in %s"; O "is refused, attended or not" |
+| Generic tool, both kinds among the recipients | Refused, naming each with why | H "names both kinds"; O "reads right for one person" |
+| Email API (MCP) | Always refused, a reply to their own message included | J "the API and MCP never write to somebody who replied" |
+| A `purpose` argument (old clients) | Ignored | H, J |
+| A send to one lead | Only that lead's own address is judged | O "a send to one lead asks only about its own address" |
+| Refusal wording | One person, several, both kinds; never suggests another tool | O "reads right for one person, for several, and for both kinds", "is refused by default" |
+| LinkedIn invite / message / InMail, lead named | Refused to do-not-contact and to a stopped person; reads not checked | A "mark: refused for a named lead who replied"; N |
+| LinkedIn, harmless named lead with the URL of a lead who replied or is do-not-contact | Refused: judged by who it reaches | A "mark: judged by who it reaches" |
+| LinkedIn, named lead missing or not the caller's | Mark: refused | A "mark: refused when the named lead is missing" |
+| LinkedIn, named lead with a provider id only | Mark: refused, asks for the profile URL | A "mark: a named lead with a provider id only" |
+| LinkedIn send by profile URL only | Leads looked up by the URL as given and in its canonical form; another customer's lead says nothing | A "mark: no lead named: the lead is found by profile URL"; N "the profile URL is handed over" |
+| LinkedIn send by provider id only | Mark: refused, asks for the profile URL or the lead | A "mark: without a lead or a profile URL" |
+| LinkedIn in off / detect | Exactly as before: nothing read, nothing refused, a failing read changes nothing | A "%s: exactly as before this setting" |
+| X message to a stopped lead (by email or list_id + lead_id) | Mark: refused; named lead missing: refused; read error: refused; by handle alone: not checked | A "X messages to a lead"; twitterOutreach "send_dm to a lead who replied" |
+| Hot-lead call after a form post, stopped person | Not rung, `replied`; cannot read: `replied_unverified` | hotLeadCallService "somebody who replied to our outreach" |
+| 300 other customers' rows (do-not-contact) and one own row that did not reply on the profile | Mark: sent; lists read in one batch, none one by one | A "other customers' rows never matter" |
+| Own stopped row (a teammate's) behind 1,500 other customers' rows | Mark: refused, `replied` | A "an own row that replied, behind many" |
+| Rows without `userId` (bulk-created) | Their lists decide, each list once in one batch | A "rows without a userId"; crmDb.findLeadsBy "1,000 rows across 50 lists" |
+| A row in customer A's list forged with `userId` B | Counts as A's (its list's) only: B's LinkedIn send not refused and A's note not shown to B; B's sequence not stopped; A's sequence does not read B's scopes | A "a row's own userId never decides"; contactGuard "whose a row is comes from its list"; recipientTrust "another customer's lead" |
+| Create body carrying `userId`, `system`, `leadId` or other server-owned keys | Dropped (single create and bulk import); customer fields kept | crm.leads.syncStatus "never taken from the body"; crm.bulkImport "server-owned keys" |
+| Profile with exactly 2,000 rows / with 2,001 | Read in full / mark: refused, "could not be checked in full" (reason `replied_unverified`), counted and logged | A "the read budget runs out"; crmDb.findLeadsBy "exactly the budget", "the budget is in rows" |
+| Sequence LinkedIn step, row without an address, person stopped through another row | Mark: exits `replied`; read error: waits | A "a LinkedIn step on a row with no address"; dripSequenceWorker.undeliverableStep "ENG-3401" |
+| Sequence LinkedIn step, profile not checkable (budget, URL over 500 characters) | Waits (remembered 6 h per enrollment); after 72 h exits `reply_check_unavailable` with the note | A "a LinkedIn step on a row with no address"; dripSequenceWorker.undeliverableStep "cannot be checked at all" |
+| Sending mailbox unreadable at all, first pass / later passes | Held `mailbox_unreadable` from the first pass, 6-hour retries, never ended, `heldAt` kept; the 72-hour streak fields are cleared | dripSequenceWorker.nativeReply "holds the step as mailbox_unreadable"; dripSequenceDb.mailboxHold "first pass", "later passes" |
+| Sender hold, then mailbox hold (and the other way round) | `heldAt` starts again at the new reason; the same reason again keeps it | dripSequenceDb.mailboxHold "does not lend its time", "the other way round"; dripSequenceDb.mailDeferred "another reason starts it again" |
+| Mailbox readable again | Hold cleared: step sent, enrollment ended, any other wait or error, or a passing reply-check failure after the read (a sender hold is kept there) | dripSequenceDb.mailboxHold "the mailbox can be read again"; dripSequenceWorker.nativeReply "can be read again"; dripSequenceDb.deliveredStamp "'keep'" |
+| One message unreadable after the outage | Its own streak from now (`restart`), the outage not counted | dripSequenceWorker.nativeReply "starts a streak of its own"; dripSequenceDb.mailboxHold "starts a streak of its own" |
+| 70 h mailbox streak, a pass that reads the mailbox then fails the reply check (`'keep'`), then a message unreadable again | A fresh streak from then (`restart`), no exit at 72 h from the old start; the profile streak is kept | dripSequenceWorker.nativeReply "ends the mailbox streak"; dripSequenceDb.mailboxHold "the mailbox streak are gone"; dripSequenceDb.deliveredStamp "'keep'" |
+| Stop in the list owner's own scope from before they joined; a teammate's sequence or enrolment | Mark: kept out | A "the list owner's scopes count too" |
+| Enrolment from several lists at once | Each lead judged by its own list owner's scopes | A "enrolling from several lists at once" |
+| Reply citing more than five ids, answered email last | Off/detect: as main (not looked up, not counted); mark: looked up and stopped | gmailOptOutSweep "a reply citing more than five ids" |
+| Stopped person on a hot-lead call whose skip cannot be recorded | Still refused `replied` (never relabelled `replied_unverified`) | hotLeadCallService "skip cannot be recorded" |
+| `send_email_from_sender` lead lookup hangs | Sent after 1.5 s, recorded as outreach | misc.sendEmailTypedErrors "never holds the send up past 1.5 s" |
+| Checks before that send take 2 s, lookup answers "not a lead" after 1.8 s | Not recorded as outreach (the 1.5 s start after the checks) | misc.sendEmailTypedErrors "slow checks before the send" |
+| Rows of one guard call spread over 50 lists | One batched list read per index page; a list read once in the call is not read again | contactGuard "read in ONE batch"; recipientTrust "the lists are read in batches" |
+| 200 unmarked rows of ours for an address (blocking) | Not refused by the do-not-contact check (only marked rows count); 200 marked rows block. Validation trust (`recipientTrust`) still reads all rows and refuses (CRM send 503 `email_validation_unverified`; agent send not sent) | contactGuard "refuses (throws) when the lookup failed" |
+| Two people bring one person back at the same moment | One 200 `{resumed: 1}`, the other 200 `{resumed: 0}`; a stop still active after the attempt, or a failed re-read: 503 | A "two people bring them back at the same moment" |
+| LinkedIn profile not checkable while the mailbox had its own old streak | The profile's streak starts anew (one streak per cause) | dripSequenceWorker.undeliverableStep "cannot be checked at all"; dripSequenceDb.deliveredStamp "a streak of its own" |
+| Do-not-contact row whose list is gone or names no owner, row `userId` = caller | Blocked (blocking only; never counted as ours for marking or trust) | contactGuard "read in ONE batch" |
+| List read fails inside the guard | Refused (503 / step held), as for a failed lookup | contactGuard "a list read that fails" |
+| LinkedIn step, own address stopped, profile not checkable | Ends `replied`, profile never read | A "a LinkedIn step whose own row replied" |
+| LinkedIn value "n/a", bare linkedin.com, company page | Nothing looked up; not a crowded profile | A "not a personal profile" |
+| Agent send to `/in/jane-doe/overlay/contact-info/` or `/in/jane-doe/en`, row stored plain, person replied | Refused `replied` | A "a profile URL with extra path" |
+| LinkedIn step; stop for the own address only in another profile row's list owner's scope | Stopped | A "the own address is also read" |
+| Profile not checkable, then a passing read error, then not checkable again | The 72 h count keeps its start | dripSequenceWorker.undeliverableStep; dripSequenceDb.deliveredStamp "'keep'" |
+| `send_email_from_sender` lead lookup as slow as the checks | Runs alongside them: no added wait | misc.sendEmailTypedErrors "runs alongside the checks" |
+| Worker mailbox check: stop cannot be written | Waits; logs name the outreach store; counted | dripSequenceWorker.nativeReply "logs blame the outreach store" |
+| **Pushes and group email** | | |
+| Smartlead push | Left out, `replied`, read again before each batch | M "somebody who replied"; engine "leaves out somebody who replied"; preview "leaves out and counts" |
+| Lemlist push | Left out, `replied`; read again before each contact | L |
+| A teammate pushes the owner's list | Stops of the pusher's and the list owner's scopes | W "a teammate's preview"; L "a teammate's push" |
+| Organisation deleted | Its stop rows go (everyone it stopped is un-stopped: owner's decision); this instance's cached scopes for it are dropped first | org "deletes the organisation's reply-stop rows"; outreachStopStore "drops its members' cached scope first" |
+| Group email preview, prepare, send | Left out and counted the same in all three | K "people who replied to the customer's outreach" |
+| Newsletter segment after a sequence | Not added | U |
+| **Coming back** | | |
+| A person brings them back | For the whole organisation; who is recorded (a delegated admin as the admin) | G "a person brings them back"; A "for the whole organisation" |
+| The old reply is read again (restart, catch-up) | Stays back | A "for the whole organisation"; S "after a person brings them back" |
+| A reply they had not seen (arrived before the click, read after) | Stopped again | S "a reply the person had not seen stops them again" |
+| Stopped again, then an old reply is read | The new stop is unchanged | S "stopped again after a bring-back" |
+| A member's own older stop and the organisation's | Both lifted, whoever of the members brings them back | A "a member's own older stop is lifted", "the own older stop of any current member"; S "bringing back lifts the organisation's scope" |
+| The member list cannot be read when bringing back | Failed, nothing lifted | A "the member list cannot be read" |
+| The stop cannot be read when bringing back | Failed, nothing lifted | A "the stop cannot be read: failed" |
+| They reply after being brought back | Stopped again | A "they reply after being brought back" |
+| A reply arrives while a person brings them back | The reply wins; the person is told | A "a reply recorded between the read and the write"; G "says so when they are still kept out"; S "a reply recorded between reading the stop and bringing them back wins" |
+| An agent or API key tries | 403, with where a person can | G "an agent or an API key cannot" |
+| No edit rights on the list | 403 | G "nor can somebody without edit rights" |
+| A form post afterwards (anybody can post anybody's address) | Not enrolled, the sequence does not run, no auto-send; a person brings them back | A "however the enrollment came"; D "a form post afterwards does not bring them back"; F "an enrolment from a form post is held like any other"; V "skips auto-send for somebody who replied" |
+| The contact page | Says why, from the address's stop, also on a row without a copy | G "says in plain words"; A "on the contact" |
+
+### OPEN (decided to leave, or not knowable here)
+
+1. **Not stopped, by design for now: replies to Resend outreach, replies to Outlook outreach, and people already inside Smartlead or Lemlist campaigns.** Only Gmail sends are recorded as outreach, and the reader reads Gmail only; a Smartlead or Lemlist campaign stops the person in that tool, not here. People stopped through Gmail are kept out of Outlook, Resend, Smartlead and Lemlist sends. The count script's per-adapter numbers size the first two.
+2. **The portal must come first.** Before switching to mark the contact page needs the notice (`outreachStopNotice`) and a bring-back button, and the push and group-email screens need the `replied` reason, `repliedCount` and `skippedReplied`.
+3. **New kinds of item in an existing table** (`AW-SmartleadPushRuns`). The repo rule asks for Harsha before merging data-plane work; flagged for the merge decision.
+4. **BatchGetItem on that table is not proven** in production permissions; without it every key is read on its own (slower, same answer).
+5. **Address changed on a contact:** the stop stays with the old address.
+6. **A user who leaves an organisation** keeps their own scope's stops but no longer sees the organisation's.
+7. **X direct messages by handle alone are not checked:** no lead stores an X handle to look up, and refusing them would block every X message to somebody who is not a lead.
+8. **LinkedIn lookup by profile URL** finds a lead only when its stored URL is one of the forms tried (as given; canonical with and without the trailing slash; `https://www.linkedin.com/in/<id>` with and without it). A row stored with extra path (`/in/jane-doe/en`) is found only by a send with that same URL.
+9. **Enrolment while the stop cannot be read enrols**; the worker refuses before each send.
+10. **An outreach send whose record fails** (logged, counted): a reply to it stops nobody.
+11. **A form the person really sent does not bring them back**: a form post cannot be told from a forged one, so a person brings them back on the contact page.
+12. **`completionRouting` has no caller**: the new argument takes effect when one is wired.
+13. **Do-not-contact that could not be written** is not retried later; with the stop setting at mark the person is kept out as "not interested" and exits as `engagement`.
+14. **Longer than three days** of nobody reading: those replies stop nobody.
+15. **A sequence that ended for them does not start again** when they are brought back; people left out at enrolment can join after.
+16. **Clearing do-not-contact does not lift a stop,** and the other way round.
+17. **Two replies in the same second as the one a person saw** count as seen.
+18. **call_hubspot_api and call_attio_api are not checked:** an agent can still write to a stopped person through the customer's HubSpot or Attio (sequences, emails) with these raw API tools.
+19. **Hot-lead do-not-call keys depend on JWT_SECRET** (`voice/hotLeadCallDnc.ts`, untouched here): rotating it loses those. The reply stops no longer do.
+20. **Stops go with an account only through the admin delete route, and with an organisation through its delete route**; an organisation's stops stay when a member is deleted. Stops never expire otherwise.
+22. **A LinkedIn profile with more than 2,000 rows in one URL form** (any customers) cannot be checked within the read budget: in mark every agent LinkedIn send to it is refused, and a sequence's LinkedIn step to it waits up to 72 hours and then ends (`reply_check_unavailable`), each logged and counted. The customer portal shows the new exit reason's `exitNote` (draft portal PR #1369). Rows already stored with a forged `userId` stay as they are; they are no longer trusted anywhere in these checks.
+23. **A result endpoint's automatic delivery to the lead (`skipReview`) is not covered.** The result endpoint runs as an anonymous `anon_<uuid>` session, and its configuration is a global admin setting that names no customer, so there is no customer scope to read; the check the fifth round added read an empty scope and has been removed. A stopped person who is the `leadEmail` of a result endpoint call still gets the result.
+24. **Deleting an organisation un-stops everyone it stopped** (decision for the owner, see "Where it is kept").
+21. **Hot-lead call skip reasons** `replied` and `replied_unverified` have no label map in the backend; the portal may show them raw.
+25. ~~An enrollment waiting because its sending mailbox cannot be read at all shows no reason in the portal.~~ Done: held as `mailbox_unreadable` (see "A sending mailbox that cannot be read at all" above; portal PR #1369).
+
+## Zoma: a caller with no token gets connect steps for this server (2026-12-17)
+
+- An MCP request to `/api/meta-toolkit/mcp` with no `Authorization` header still answers `401` with the same
+  `WWW-Authenticate` challenge. Only the JSON-RPC error message changed: `zomaNotConnectedMessage()` in
+  `backend/src/routes/metaToolkit.ts` now gives the device-flow steps (PR #4546, decisions tracked in ENG-3425).
+- Setup, poll and guide URLs are built from `getBackendUrl()`, the same source as the challenge header. The first
+  version hardcoded `https://api.agentweb.pro`, so a staging caller got a staging challenge and production sign-in
+  URLs in one response, and would have ended up with a production token.
+- The caller's own `?ref=` is kept on the setup URL (`validateRef`, default `connect_error`), so a client that came
+  through `/mcp?ref=registry_x` is not recorded as `connect_error`.
+- A presented but bad token keeps its own error (for example `Invalid or revoked Zoma token.`). A caller that
+  presented no token, meaning no header or `Bearer` with nothing after it, gets the connect steps.
+- The plain HTTPS routes (`/tools`, `/tools/:name/call`) keep `error: "Missing access token."` and now add the same
+  steps as `next_step`.
+- `backend/zoma-guides/` in the same PR is not imported by anything and is not run by CI. Review found problems that
+  must be fixed before it is wired in (parallel requests bypass the per-IP limit; claimed tokens never expire).
+
+## ENG-3428: YouTube Ads toolkit refuses inherited entity names cleanly (2026-12-18)
+
+`assertYouTubeAdsToolkitCall` looked an `entity_type` up on a plain object, so `constructor` or `__proto__` reached `Object.prototype` and threw a `TypeError` instead of the normal refusal. The read and write surface lookups now use own keys only (`surfaceActions` in `backend/src/mcp/youtubeAdsToolkitManifest.ts`), so those names get the same "is not part of the YouTube Ads read/write surface" refusal as any unknown entity. No valid call changes. Covered by `backend/src/mcp/__tests__/eng3428.youtubeAdsManifestGatewayContract.test.ts` (47 mocked tests of the manifest and gateway).
+
+## ENG-3401: a sequence step with a merge variable nothing fills is refused, and never sent as literal braces (2026-12-17)
+- Two draft sequences used "{{companyName}}" and "{{signature}}", which would have gone to leads as typed (found before anything was sent): the drip worker fills only `firstName`, `lastName`, `email`, `company`, `title`, `senderName`, `senderEmail`, the spaced `first name`/`last name` forms, `customFields.<name>` and, in an email body only, `unsubscribeUrl`/`unsubscribe_url`; anything else was left in the email. Only the by-list enrol warned, and its `confirm` let the user send anyway; the per-lead enrol and activation checked nothing.
+- Threat model. (1) Input: step subject/body/LinkedIn text, written by the customer, Emma, or an MCP/API caller, and senderIds in the same request. (2) Harm: literal template text in front of a cold lead, and a step sent from a mailbox nobody chose (an unknown senderId fell back to the account's legacy default address). (3) Paths: POST/PUT /api/crm/sequences (Emma and MCP `manage_crm_sequence` create/update/activate call these), both enrol routes, and auto-enrolment on lead arrival (crm.ts, webhooks.ts, imports), which must not block lead creation. (4) Strict by default: the check is the renderer itself (`unrenderedTokens` renders with an empty lead the way the worker does and reports whatever `{{...}}` is left, plus an unclosed `{{`), so a name list cannot disagree with what is sent (`{{ firstName }}` with spaces, `{{unsubscribeUrl}}` in a subject, `{{{{firstName}}}}`); a non-string senderId is unknown; missing settings mean every pinned sender is unknown. (5) Backstop for what the routes cannot see: the worker holds such a step.
+- Routes (422): enrolling, per lead or by list, into a sequence with such a token (`code: 'unsupported_variables'`, `unsupported` lists the tokens as written, `supported` the spellings; the by-list `confirm` now overrides missing values only, and its `warnings.unsupported` stays in the response, always empty); creating a sequence as `active`, or an update that sets `status: 'active'` or saves steps onto an active sequence, when the steps it will hold carry one (a rename or a pause of an older active sequence is not refused, also when the client sends `status: 'active'` back with it; another user's stored steps are never judged or echoed); saving an email step whose `senderId` is not in the caller's sender settings (`code: 'unknown_sender'`, `unknownSenderIds`; empty means the default sender, and the worker now reads it so; an id already stored on the sequence is let through, since its sender may have been deleted and an unrelated edit must still save, except when the update activates; a senderId left on a LinkedIn step is not used to send and is not judged).
+- Worker: an email or LinkedIn step with such a token is not rendered or sent (and no LinkedIn daily slot is reserved), not advanced and not skipped; the enrollment is snoozed 30 minutes with a warning naming the tokens, so it goes out once the owner edits the step. An email step naming a sender that is no longer in the settings (or whose settings cannot be parsed) is held the same way; it used to go out from the legacy default address. A step naming no sender still uses the default sender, then the legacy address. The check runs before a paid address validation is asked for, and a hold is one warning line, not an error.
+- By-list enrol: `{{first name}}` counts as `firstName` when missing values are listed, so it still asks for confirmation. The custom-field pattern is linear on a long run of unclosed tokens.
+- Known and left: the customer portal swallows an enrol error (SequencesTab `handleEnrollFromList` only logs it), so a 422 there shows nothing yet; a portal change to show `message` is needed. A race between an activation and a concurrent step save can still leave an active sequence with a token; the worker holds it.
+
+## ENG-3401: sender addresses belong to the account, and the CRM send screens check who they reach (2026-12-17)
+
+Rules a send must meet:
+
+1. The From address and the sender name are checked on every send, wherever they were set.
+2. An address sent through AgentWeb's Resend account must be on a sending domain the account may use (rule 6): exact domain match, a plain ASCII address, and exactly the address that was checked is sent. Public mail domains (gmail.com and the like) are never accepted as a sending domain, whatever a record says. AgentWeb's own domains (agentweb.pro and below) are accepted only for AgentWeb staff (`isAdmin`) and for an account whose own record has them: never through a teammate's record or a holder row. Nobody can register them or have staff assign them. A sender name is refused as soon as its length or characters fail. An email address written in the name (an at-sign followed by a domain, after Unicode normalization, with or without text before the at-sign) must be on a domain the account may use; a name with an at-sign and a dot that is not ASCII, or with a non-ASCII character in the text right after an at-sign, is refused; at most three domains written in it are looked up.
+3. Anything that cannot be read or confirmed sends nothing. There is no fallback to an unchecked address. A rule that could not be read is answered as that (503 `sender_check_unavailable`, "Not sent: could not confirm that this sender address belongs to your account. Try again."), never as "not your domain".
+4. A contact who opted out on any of the account's lists is not emailed from another one; an address validation found undeliverable is not emailed. This holds for a person's send, Emma's lead send, the sequence worker and the form auto-reply.
+5. "Send anyway" for unverified addresses is a person's answer, so it is not taken from an agent's call that has nobody to ask.
+6. Once a domain has a holder row, that row alone says who may use it. The row is written when the domain is registered, taken up or assigned by staff: the registering account's organization if it is in one at that moment, else the account alone. A row with an organization: the current members of that organization. A row without one, or one whose organization has been deleted: the account, and while it is in an organization, that organization's current members (read live, so leaving ends it without a write). A domain on a member's own record grants nothing by itself when a row exists. Joining, leaving, being removed and coming back never change the row.
+7. A domain with no holder row (registered before rows existed) is decided as before: the account's own record and its current teammates' records. Records of Fathom draft accounts (created by the onboarding automation) count for nothing until the account is activated (`isActive`), and a holder row naming one not yet activated lets nobody use the domain. `src/scripts/backfill-email-domain-holders.ts` writes the rows for these from the records as they are when it runs, so that the answer stays what it is today: a domain on one account's record gets a row for that account alone (its teammates still may, while they are teammates); one on the records of two or more members of one organization that exists gets a row for that organization; anything else is left for a person. Public mail domains and AgentWeb's own domains get no row.
+8. A domain is given up only by a removal: by the account a row without an organization names (or whose organization is deleted), or by an owner or admin of the organization a row names; that marks the row given up (`released`) and frees the claim. Removing or replacing a domain that stays on the account under another entry gives nothing up, and a replaced domain is given up only once the account no longer names it. A given-up domain is used by nobody, whatever records say, until it is registered or assigned again: the account the row named (not its teammates), or for an organization that still exists a member of it, registers it again and a fresh row is written; anybody else goes through support when it was verified, or gets it made anew when it never was; the row is kept rather than deleted so that the records of accounts that still have it (teammates, former members) do not decide again under rule 7. A member who does not run the organization removes only their own entry. Deleting an account gives up the domains it holds alone, once the account is deleted (a failure then is logged as CRITICAL and does not undo the deletion; a row naming a deleted account lets nobody send); a domain its organization holds stays with the organization. Staff move a domain with `transfer: true`. Nothing else moves it.
+9. A domain already in Resend that no account holds is sent to support, unless it was never verified: then it is made anew for whoever registers it and needs its own DNS records. That is never done for a domain AgentWeb sends from, nor for a domain an organization that still exists holds (its members register it; others are told it is not theirs).
+10. A holder row is written only over the row the decision was read from (same `writeId`, or still absent). When another request changed it in between, nothing is written, the claim is freed, and the answer is 409 `domain_changed`, "This domain was changed by another request just now. Try again." A registration that keeps the row as it is checks, before it finishes, that the row is unchanged and was not given up meanwhile (a conditional write; giving up does not change `writeId`), with the same answer.
+11. When the holder row lets the account register the domain, other accounts that have it on their records do not stop it (no "in use" answer), and another account's finished claim is taken over (given back to that account, finished, if the registration then fails). Registering a domain already on the account (any case) answers 409 "You have already registered this domain" on both routes. Taking up a domain that is on the account's record but has no row yet writes a row for the account alone; "on the account's record" is read from the account itself, not from the index of records (which can still list a domain the account just removed).
+
+Where:
+
+- `services/senderAddressPolicy.ts` holds the sender rule. `sendAsSender` applies it to every Resend sender before a daily-limit slot is used, so CRM, sequence, drip and Emma sends are covered. The CRM, sequence and task routes answer 403 `sender_not_allowed`, or 503 `sender_check_unavailable` when the rule could not be read; the inbound auto-reply records `skipped_sender_not_allowed` or `skipped_sender_check_failed`, and the owner's alert says which; a drip step is held for 30 minutes at a time, as a step with a deleted sender is, with `heldReason` (`sender_not_allowed` or `sender_check_unavailable`) and `heldAt` on the enrollment until the step goes out or is held for another reason. A refusal is noted on the sequence (`senderRefusals`), one entry per step wording and sender (`heldNoteKey`). A step's wording is a hash of its channel, subject and body (`heldStepKey`): step ids are made anew on every save and numbers change when steps are added or removed, so a renumbered step keeps its entry, and editing a step's subject or body makes it a new step (it may be told about again). Steps with the same wording and the same sender share an entry and are listed together ("Steps 2 and 3"), also when one names the sender and another uses it as the default (the entry keeps every sender setting it was held under, `configuredAll`); with different senders each has its own. A note is written once per pass, and not when the sequence as read already shows it with the same reason; a changed reason is brought up to date without telling the owner again. Held enrollments come back after 30 to 35 minutes. After the pass each owner gets one email listing every sequence and step of theirs not yet told about (only sequences that owner owns; a sequence that cannot be read, or whose steps cannot be marked told, does not stop the others); per sequence at most one a day (`senderRefusalEmailAt`, taken as a one-hour lease before sending and moved 24 hours on once the email went out). An email that fails, or was started and never finished, leaves its steps untold and is tried again in about an hour. One that does not answer within 30 seconds is left running: if it goes out later its steps are still marked told. All owner emails of one pass take at most a minute; owners not reached wait for the next pass, so sends never wait longer on them. An entry is removed when its step goes out through that sender or with the sender setting it was held with, or when a step of its wording goes out and no step matches the entry any more (its sender was changed), or when no step matches it at email time; another step going out changes nothing, even one with the same wording and another sender; a refusal with another sender is a new entry and is told again. `releaseEnrollmentClaim` clears an enrollment's held reason (completing or exiting already did). The sequence name in the email is put on one line and cut at 80 characters. When the refused domain has a holder row, the reason says the domain was removed only to the account the row names; anyone else is told it is registered to another account or organization. Connected Gmail and Outlook mailboxes are not affected.
+- Task notification emails: `PUT /api/tasks/:id/email-sender` refuses an address that does not pass. A stored one that does not pass is not used, and the email goes out from the account's default sender or the system address.
+- `services/crmSendGuard.ts` holds the recipient rule for one lead (send, reply) and for test sends; the group send uses `leadAddressVerdicts`. An address with no validation result is still left to the person pressing Send. A reply to an email the address really sent is not stopped by an "undeliverable" result. A test send always reaches the user's own addresses: the login email and the addresses of connected Gmail and Outlook mailboxes. Every other test recipient is checked, including a teammate's login and an address saved as a sender.
+- `POST /api/emma/email` takes `acknowledge_unverified` from a login token, or from an agent's call that names an ordinary chat session of the same user (`utils/agentCallAttendance.ts`).
+- Whose a domain is: `services/emailDomainClaimService.ts` keeps an `emailDomainHolder:<domain>` row in AW-Configs (no new table) with the account and, when it was in one, its organization (`mayUseHeldDomain` is rule 6). It is written before the domain is created in Resend, so a registration that fails half way can be repeated; a registration that fails puts the row it replaced back exactly (unless the row changed since). `userDb.clearOrgMembership` no longer writes anything about domains. `userDb.deleteUserById` deletes the account first, then frees its claims and marks given up the domains it holds alone, reading the domains from the record's raw fields (so a Fathom draft account's too).
+- Logs: the sequence worker's send logs and the group send's failure logs name the enrollment or the lead, not the address, and addresses in error messages are replaced (`utils/withoutAddresses.ts`).
+- Registering: `services/emailDomainRegistration.ts`, used by both routes. It decides before it takes the claim. Every read from the email provider (the domain list, one domain) goes through `readEmailProvider`: when the read fails, takes more than 20 seconds, or cannot start because the provider's key could not be fetched, both customer routes and the staff route give the one answer `emailProviderUnavailable`, 503 `resend_unavailable`, "Could not read the domain list from the email provider, so nothing was changed. Try again." A failed read after the holder row was written puts the row back and frees the claim (or gives it back, or keeps the account's own finished claim) as before. A failed write to the provider (the domain was not created, or the unverified one could not be removed) still answers 500 ("Failed to create domain in Resend" on the single-domain route, "Failed to register domain in Resend" on the other) with the same restore. Removing or resetting a domain does not call the provider. An account registering again a domain whose claim it already holds refreshes that claim and keeps it if the attempt fails. Finding the accounts that have a domain on their record ignores case. Answers: 400 `public_mail_domain`, `agentweb_domain`, 409 `domain_not_yours`, `domain_in_use`, `domain_registration_in_progress`, `domain_changed`. Any other failure answers a fixed message ("Failed to create email domain", "Failed to reset email domain", "Failed to remove email domain"), never the error's own text.
+- Staff: `PUT /api/admin/users/:userId/email-sender` gives a domain to an account. When an account outside its organization has it on its record, or the holder row names an organization or account that still exists and the account may not use the domain, the answer is 409 `domain_held_elsewhere`; `transfer: true` in the request moves it and rewrites the row, and the move is logged. AgentWeb's own domains and public mail domains are refused (400). The Resend domain list is read first; when it cannot be, the answer is 503 `resend_unavailable`, "Could not read the domain list from the email provider, so nothing was changed. Try again.", and nothing is written. The domain replaced is given up only after the account is written.
+- `resendService.listDomains()` reads every page and throws when it cannot: "not in the list" decides who may register a domain.
+- Before release: `src/scripts/count-sender-address-refusals.ts --tables dev|prod` counts, per account, the stored senders the rule does not accept, by reason (`address_not_plain`, `domain_not_registered`, `agentweb_domain`, `public_mail_domain`, `name_not_allowed`, `account_not_found`). It reads records only, not holder rows (rule 7, as before the backfill), counts AgentWeb staff as allowed on AgentWeb's domains, and ignores Fathom draft records. `src/scripts/backfill-email-domain-holders.ts --tables dev|prod --dry-run` prints, per domain (as a short hash unless `--show-domains`), whether a row exists, would be written and for whom, or is left for a person because accounts outside one organization have it; it also lists every domain two or more accounts have on their records, with how many organizations they are in, and the Fathom draft accounts it ignored, with how many domains their records name. Without `--dry-run` it writes only the rows it would, never over one that exists. Ids only, no addresses or names.
+
+Limits: a step whose default sender is changed back to a refused sender the owner was already told about is not told again. An owner whose account has no email address takes an hourly lease and gets no email. Two server instances may each email one owner, within seconds, about different sequences. after an owner email went out, if moving the next email 24 hours on fails, its steps are emailed again in about an hour; if that move succeeds but marking a step told fails, that step is emailed again after 24 hours (rare and bounded; nothing else repeats). the drip pass reads the sequence without a strongly consistent read, so a step that goes out seconds after its note was written may not clear it; the next send of that step clears it, but if there is none a later refusal of the same step and sender is not told again. A Fathom draft account counts like any account from the moment it is activated (`isActive`); a domain on its record without a holder row is then decided by records (rule 7), like any domain registered before rows existed; while it is a draft, deleting it still frees its claims and rows. the self-call does not say whether somebody is present in this turn, only which session it belongs to. The group email preview still counts per lead, so a send can skip a few more contacts than the preview showed; the result reports them. A verified domain that was removed before this change has no holder row, so registering it again goes through support, for the account that removed it too. The same goes for a domain somebody else added and asked Resend to check: its status no longer shows whether it was ever verified. A member removed from an organization may still pass the sender check for a few seconds while the index catches up (the account and its organization's members are read through eventually consistent indexes; DynamoDB has no strongly consistent read on them). An account that joins an organization while it is being deleted: the deletion gives domains up as the record read before the delete says (a row it held alone is given up, one written for the new organization in that moment stays with the organization). The portal does not yet show the 409 `domain_changed`, 503 `resend_unavailable` or a held step's reason in its own words; it shows the message. The reply exception for undeliverable addresses (an email that arrived on the domain) still reads the records of the account and its teammates. LinkedIn steps of a sequence look at the lead's own status, not at its address. Saving a sender in the CRM settings is not checked; sending from it is.
+
+Edge cases (tests are in `backend/src/__tests__`; T = `eng3401.emailDomainTakeUp`, S = `eng3401.senderAddressOwnership`, W = `dripSequenceWorker.outreachGate`):
+
+| Case | What happens | Test |
+|---|---|---|
+| A member leaves or is removed, the domain registered in the organization | The organization keeps sending from it; the member stops, even with it on their record; the row does not change | T: belongs to the organization |
+| That member joins another organization | Neither the member nor the new organization sends from it or registers it | T: a member who leaves and joins another organization |
+| That member comes back | Sends from it again | T: a member who comes back |
+| Two organizations | Neither sends from or registers the other's domain | T: two organizations |
+| A domain registered outside any organization, then the account joins one, then leaves | The organization sends from it while the account is a member; after that only the account; the row never changes | T: a domain somebody registered alone; S: a domain an account holds alone |
+| A member who does not run the organization removes an organization's domain, in it or after leaving | Only their entry goes; the organization keeps it, and a member takes it up | T: removed by a member who does not run the organization |
+| An organization owner or admin removes it | Given up: the row is marked, the claim freed; members and former members who still have it on their records cannot send from it | T: removed by an organization owner/admin |
+| The account named in an organization's row is deleted | The claim is freed; the organization keeps the domain and a member takes it up; nobody else | T: the account that registered it is deleted |
+| An account holding a domain alone is deleted | Given up; the verified domain goes through support | T: an account without an organization is deleted; S: a domain an account holds alone (deleted) |
+| The organization named in the row is deleted | The account the row names keeps it alone (and its organization's members while it is in one), and gives it up by removing it; staff need `transfer` to give it to somebody else | T: the organization is deleted |
+| Account deletion fails | The account stays, nothing is given up; can be repeated | T: an account deletion that fails keeps the account |
+| Giving the domains up fails after the account is deleted | Still deleted; logged as CRITICAL; nobody sends from the domain | T: an account deleted while giving its domains up fails |
+| A domain on the account's record, held by another account | Refused (403) | S: a domain held by another account is refused |
+| A domain registered before holder rows existed | Sent from by the records; taking it up writes the row; removing it gives it up | T: a domain registered before holder records existed |
+| A verified domain removed by its holder | Nobody sends from it; the holder registers it again (fresh row); everybody else goes through support; another record of it decides nothing | T: a verified domain its holder removed; S: a domain given up is refused |
+| An organization's domain removed by its admin | A member registers it again for the organization; an outsider goes through support | T: an organization domain an admin removed |
+| A domain removed while it stays on the account under another entry | Nothing given up; still sent from | T: removing a domain that stays on the account |
+| Replacing the single domain when the account cannot be written (by the account or by staff) | The old one is kept | T: keeps the old one when the account could not be written; replaced by staff while the account cannot be written |
+| The holder row changes between the decision and its write | Nothing written, claim freed, 409 `domain_changed` | T: the holder record changing between the decision and its write |
+| An unforeseen failure while registering | 500 with a fixed message | T: a failure the route did not foresee |
+| Staff assignment when the Resend list cannot be read | 503 `resend_unavailable`; nothing written | T: when the Resend domain list cannot be read |
+| Registering (either customer route) when the provider's list cannot be read, its key cannot be fetched, or a read takes over 20 seconds | 503 `resend_unavailable`, the staff route's message; no row, no claim, account unchanged | T: the email provider's domain list cannot be read; the email provider's key cannot be fetched; `eng3401.emailProviderRead` |
+| Taking up, or replacing an unverified domain, when the provider's read of that domain fails | 503 `resend_unavailable`; row put back, claim as before | T: when the email provider is unreachable; can be tried again after failGet; an account registering again a domain it has finished registering; a registration that took over |
+| The provider fails to create the domain, or to remove the unverified one | 500 as before; row put back, claim freed | T: can be tried again after failRemove / failCreate |
+| A domain removed before it was verified | Made anew for whoever registers it next | T: a domain its holder removed before verifying it |
+| The holder row or the Resend list cannot be read | Nothing is registered | T: nothing is registered or claimed |
+| A write or Resend fails during registration, or Resend times out after creating the domain | The same account registers it on the next try | T: the same account registers it on the next try |
+| A registration fails after the holder row was written (Resend refuses, or a later write fails) | The row it replaced comes back exactly, whether it named an organization, an account or nobody; a row written by somebody else since is left alone | T: the record of %s comes back exactly; a later step that fails; a record written by somebody else |
+| The row cannot be put back | Still a failure answer, the claim is freed, logged as CRITICAL | T: when it cannot be put back |
+| A domain the organization keeps is gone from Resend, and another account registers it | That account gets it (it must add the DNS records), and the organization's senders on it are refused from then on; they could not send through Resend without the domain anyway | T: a domain the organization keeps that is gone from Resend |
+| An account registers again a domain whose claim it holds, and the attempt fails | The claim is refreshed, never released | T: an account registering again a domain it has finished registering |
+| The claim cannot be confirmed | The domain is registered; logged | T: a domain is registered even when its claim cannot be confirmed |
+| A removal fails half way | The domain stays on the account (once the row is marked, it is already given up); can be repeated | T: a removal that fails at |
+| A verified domain: the rightful account and another one register it at the same moment, either order | The rightful one gets it (this holds for domains already verified in Resend; a new domain goes to whichever is first, next row) | T: two accounts at the same moment |
+| Two accounts register the same new domain at the same moment | One gets it, the other is told it is in use | T: two accounts registering the same new domain |
+| The same account registers twice at once | Told to wait ten minutes | T: an unfinished attempt of |
+| A claim is left by an account that is gone | Replaced | T: a claim left behind by an account that is gone |
+| Another account has the domain on its record, written with capitals | Found; told it is in use | T: a domain registered before holder records existed |
+| In Resend, held by nobody, never verified | Made anew for the account that registers it | T: is made anew for the account that registers it |
+| The same, but the status can mean it was verified before, or is unknown | Support | T: is not when its status is |
+| The same, but an organization that still exists holds it | Not made anew; an outsider is told it is not theirs; once the organization is gone it is | T: is not when an organization that still exists holds it |
+| AgentWeb's own domains (agentweb.pro and below) | Never registered or assigned (400 `agentweb_domain`); as a sender: AgentWeb staff, and accounts with it on their or a teammate's record (or allowed by a holder row); everybody else refused, saying it belongs to AgentWeb, also when written in the name | T: is never when it is; S: refuses %s to an account that has nothing to do with it; sends from %s for AgentWeb staff; sends from agentweb.pro for an account that has it |
+| The status changes between the decision and the deletion | Not deleted | T: is not deleted when its status changed |
+| Making it anew fails half way | Can be tried again | T: can be tried again after |
+| gmail.com and other public mail domains | Told to connect the mailbox, as a domain to register, a staff assignment or a sender | T: cannot be registered; T: is refused (staff); S: refuses gmail.com even when; S: answers a public mail address |
+| Registering another single domain, or staff replacing or clearing it, replaces the old one | The old one is given up (one its organization holds stays with the organization) and its claim freed | T: gives the old one up; replaced or cleared by staff |
+| Staff assign a domain written with capitals or spaces, or not a domain | Normalized, or 400 | T: normalized, claimed, and registered; is refused |
+| Staff assign a domain another account or organization holds | 409 until `transfer: true`; then moved, the row rewritten, logged | T: needs transfer; that an account holds alone needs transfer; with transfer it leaves the other account; that another organization keeps |
+| Staff assign a teammate's domain | Shared; the teammate keeps it | T: that a teammate holds is shared |
+| A transfer fails half way | Completed by sending it again | T: a transfer that fails at |
+| A non-ASCII sender address (a KELVIN SIGN, an accent) | Refused | S: refuses a KELVIN SIGN; an accented local part |
+| A sender name too long, with control characters, with more than three domains in it, with a public mail domain in it, or with an at-sign and a dot that is not ASCII | Refused before anything is read | S: refuses a name ... without reading anything |
+| AgentWeb's own domain on a teammate's record, or in a holder row | Refused; only staff and the account's own record count | S: refuses agentweb.pro to an account whose teammate has it; sends from agentweb.pro for an account that has it on its own record |
+| A domain another account or organization keeps, or one given up, as a sender | Refused, saying which | S: says why a domain somebody else keeps |
+| A holder row naming a Fathom draft account | Nobody sends from it | S: a holder row naming a Fathom draft account; T: a holder row naming a Fathom draft account lets nobody send |
+| A Fathom draft account is deleted | Its domains are given up and its claims freed | T: a Fathom draft account that is deleted |
+| A domain an account held alone, given up, and its teammate registers | Support; only the account registers it again | T: a domain an account held alone and gave up |
+| A member registers the organization's domain while a former member still has it on record (and holds the finished claim) | Goes through; the claim is taken over | T: a member registering a domain the organization keeps |
+| The organization's row is given up while a member's registration that keeps it is running | 409 `domain_changed`; nothing written; claim freed | T: a registration that keeps the organization's row fails |
+| Registering a domain already on the account, in any case | 409 "You have already registered this domain" | T: registering again a domain already on the account |
+| A domain on the record but not set up in Resend for the account | Taken up with a row for the account alone | T: a domain on the account's record but not set up in Resend |
+| A sender name with an address and nothing before its at-sign ("Sales @tenant-b.com") | Checked like any address in a name; "Sales @ Acme" still sends | S: refuses an address written in a name even with nothing before; keeps sending a name with an at-sign |
+| A teammate, or the account, is a Fathom draft account | Its record lends no domain | S: a teammate that is a Fathom draft account; `eng3401.countSenderAddressRefusals` |
+| A sequence step refused by the sender rule | Held 30 to 35 minutes at a time with `heldReason`; noted by wording and sender; one email per owner after the pass for all steps not yet told about, never twice in 24 hours per sequence; a check that could not be made emails nobody | `dripSequenceWorker.dailyLimit`: one step held; a held enrollment comes back after 30 to 35 minutes |
+| Two steps held with the same refused sender, across enrollments, for days | One email listing both; nothing more | `dripSequenceWorker.dailyLimit`: two steps held with the same refused sender |
+| Several sequences of one owner held in one pass | One email listing them all | `dripSequenceWorker.dailyLimit`: one email per owner |
+| Many enrollments of one held step in a pass, and later passes | One note write per pass, none when already recorded with the same reason; a changed reason is updated, not re-told | `dripSequenceWorker.dailyLimit`: a note is written once per pass; a changed reason |
+| The owner email fails, or the process stops after taking the lease | No second email in that pass; tried again in about an hour | `dripSequenceWorker.dailyLimit`: an email that fails; a step noted but whose email was never attempted |
+| The owner email does not answer in 30 seconds | Left running; no second email in that pass; if it goes out later its steps are marked told, otherwise tried again in about an hour | `dripSequenceWorker.dailyLimit`: an email that times out; an email that goes out after the time is up |
+| The email provider hangs for many owners | The pass spends at most about a minute on owner emails; its sends still go; the rest next pass | `dripSequenceWorker.dailyLimit`: owner emails waiting on a provider that does not answer |
+| A held step renumbered by an edit | Still told once | `dripSequenceWorker.dailyLimit`: a step renumbered by an edit |
+| A held step goes out, then is held again | Its entry is cleared; told again, not within 24 hours of the last email | `dripSequenceWorker.dailyLimit`: a held step that goes out |
+| A held step's sender is changed to an allowed one | It goes out; its old entry is dropped and never emailed | `dripSequenceWorker.dailyLimit`: a held step whose sender is changed to an allowed one |
+| A held step's sender is changed to an allowed one, it goes out, then is changed back | Told again (not within 24 hours of the last email) | `dripSequenceWorker.dailyLimit`: a held step whose sender is changed to an allowed one, sent, then changed back |
+| A held step's sender is changed to another refused one | Told again, at most once a day | `dripSequenceWorker.dailyLimit`: a step whose sender is changed |
+| Two steps with the same wording: one allowed and one refused; both refused with different senders; both refused with the same sender | Refused one told once, not cleared by the other going out; each told once; one line "Steps 2 and 3" | `dripSequenceWorker.dailyLimit`: two steps with the same wording (three tests) |
+| Two steps with the same wording, one naming the refused sender and one using it as the default | One entry, both listed ("Steps 2 and 3") | `dripSequenceWorker.dailyLimit`: one naming the refused sender and one using it as the default |
+| One of an owner's sequences cannot be read, or cannot be marked told | The email about the others still goes, and they are marked | `dripSequenceWorker.dailyLimit`: one sequence that cannot be read; a sequence whose steps cannot be marked told |
+| A held-step note on a sequence another account owns | Not emailed to the enrollment's account | `dripSequenceWorker.dailyLimit`: only the sequence's own owner |
+| A long or multi-line sequence name | One line of 80 characters in the subject | `dripSequenceWorker.dailyLimit`: a sequence name with line breaks |
+| A Fathom draft account that was activated | Counts like any account (its record, its row, as a teammate, in both scripts) | S: a Fathom draft account once activated; T: a holder row naming a Fathom draft account; backfill and count tests |
+| A registration that took over a former member's claim fails | The claim goes back to that member, finished | T: a registration that took over a former member's claim |
+| The index of records still lists a domain the account removed | Not taken up as its own | T: a stale index entry naming this account |
+| A domain another account gave up, as a sender | "registered to another account or organization" | S: a domain another account gave up |
+| Invisible characters or an encoded word in the sender name | Refused | S: refuses (names) |
+| The account or a holder row cannot be read | Nothing is sent; 503 `sender_check_unavailable`; the auto-reply records `skipped_sender_check_failed` and the alert says the check could not be done | S: refuses when the account's domains cannot be read; S: sends nothing when the record of who keeps the domain cannot be read; `webhooks.leadForwarding`: a sender check that could not be done; `leadListAlertService.apiEvents` |
+| Replying to an email that arrived on a teammate's domain | Allowed when validation said undeliverable; never past an opt-out | S: answers an email that arrived on a teammate's domain |
+| A test send to a connected mailbox address, a teammate's login, or an address saved as a sender | The mailbox is the user's own; the others are checked like anyone | S: test send ... connected mailbox; a prospect listed as a sender |
+| A send fails with an error that quotes the recipient | Logged without the address | S: a group send that fails logs no address; `dripSequenceWorker.senderRouting`: the send logs name no address |
+| Another customer has many contacts with the same address | They do not count | `contactGuard.recipientTrust`: counts only our own contacts |
+| We have 200 or more contacts with one address | Not sent | S: group send skips and counts |
+| The account cannot be read while a task email goes out | The record already loaded decides, the sender stays | S: keeps the sender while the account cannot be read again |
+| A sequence step to an address that opted out on another lead | The enrollment ends as unsubscribed | W: an address that opted out on another lead |
+| The address cannot be checked in a sequence | Held and tried again later, whatever the enrollment | W: a lookup that fails holds an enrollment |
+| Emma sends to a lead who opted out elsewhere, or who cannot be checked | Refused, the draft stays | `sendEmailToLead.draftClaim`: an address that opted out on another lead |
+| The form auto-reply to an address that opted out, is undeliverable or cannot be checked | Not sent; the owner's alert says why | `webhooks.leadForwarding`: auto-send to an address that |
+| An agent's call from an image, video or report session | Counts as a person's when a person opened it | `emmaApi.readEmailOwnMailbox`: is taken from |
+| Backfill: one account, members of one organization, accounts outside one organization, a row already there, deleted accounts, Fathom draft accounts, public mail domains, AgentWeb's own domain | Written for the account alone, or for the organization when two or more of its members have it; listed and not written; left alone; ignored; ignored and listed; no row; no row | `eng3401.backfillEmailDomainHolders` |
+
+## ENG-3401: a reply that says "unsubscribe" marks the person do-not-contact (2026-12-17)
+
+A person who answers an email sent from a connected Gmail mailbox with "Unsubscribe" was not marked: nothing read replies to direct sends, and a reply to a
+sequence only ended that one enrollment. Two readers now use one detector (`services/optOutReply.ts`):
+
+- a second pass in the Gmail bounce monitor run (every 15 minutes, last 4 hours) over each connected Gmail mailbox with read access (`services/gmailOptOutSweep.ts`);
+- the sequence worker's existing mailbox check (`services/dripNativeMailCheck.ts`).
+
+### Threat model (written before the code)
+What must not happen: somebody other than the person gets them marked; words that are not a request, or are not theirs, mark them; a hostile mail makes the pass
+slow or stops the bounce pass; addresses or text reach the logs. Everything in an inbound mail (headers, ids, names, body) is written by a stranger.
+
+A mark needs ALL of these. Anything else is only counted.
+1. The reply cites (In-Reply-To / References) an email this mailbox really sent: exact Message-ID and the SENT label.
+2. It has exactly one From header with one plainly written address, and that address is a recipient of that sent email.
+3. Google's own first Authentication-Results header shows DMARC pass for exactly the From domain, or, only when there is no DMARC result, one single DKIM pass signed
+   by that domain or its parent, or one single SPF pass whose envelope address is at exactly the From domain, written last, with no DKIM result that is not a pass
+   (18 of the 46 domains of the first customer's contacts have SPF only). The header is read by a closed grammar: quotes, unknown entries or a result in an unexpected place are refused.
+4. It is not in Spam or Trash, not an automatic reply, a bounce or list mail.
+5. The person's own words (quoted mail, signature, "Sent from my ..." and confidentiality notices removed) are, as a whole, a request to stop: every clause must be on
+   the closed list in `optOutReply.ts`, at least one is a request, and nothing is left over. "How do I unsubscribe my patients?" and a long mail with the word in it are not.
+
+All parsing is linear and length-capped. Headers are read first (list mail and automatic replies stop there); the body is fetched only for a reply that passes 1 to 4.
+
+### What a mark does
+`suppressAddress` (the bounce path with the reason as an input; a bounce writes exactly what it wrote before) sets do-not-contact with reason `opted-out` on every row
+with the address in the owner's and the owner's organisation's lists. A row set back to active after the reply is left alone. An active enrollment of a marked row
+ends at its next due step, before anything is sent; the sequence that was answered ends at once.
+
+### Mode
+App setting `reply_opt_out_mode`: `off`, `detect` (default when the setting does not exist) or `mark`. `detect` reads and logs counts only. A value that is not one of the
+three, or a failed read, means `off`. Admins change it with the existing admin-only route (a delegated session is refused), no deploy needed:
+`PUT /api/settings/reply_opt_out_mode` with `{"settingValue": "mark", "description": "Replies that ask to unsubscribe"}`.
+After a switch to `mark` the next run also handles the requests of the last 4 hours that `detect` only counted.
+
+### Known limits
+- Gmail only. Outlook gives no authentication result we read, so an Outlook reply never marks (a sequence reply still ends the enrollment as before).
+- An address corrected after the email was sent: the old address still speaks for the row it was sent for. Its signed link marks that row, and its opt-out reply ends that
+  enrollment. Usually it is the same person with a newer address; dropping a request to stop is the worse mistake. The owner can set the lead back to active.
+- A domain with neither DMARC, DKIM of its own nor SPF (2 of those 46) is never marked from a reply: a person has to read it.
+- An HTML-only reply is read without what stands between its first and last quote and up to 8,000 characters of HTML.
+- If marking fails for the whole 4-hour window (for example an address on more than 200 rows), the owner's own rows can be marked and the organisation's other rows not; the log counts it as failed.
+- No backfill: replies older than the 4-hour window are not read. English wording only. An unclear request is counted, not acted on.
+- Mail authentication proves the domain, not the person: a colleague at the same company domain who knows the Message-ID could write as them. An SPF pass also proves only a server the domain
+  allows: another tenant of a sending service that domain allows and that does not check envelope addresses could pass (DMARC has the same weakness).
+- What is read, also in `detect`: the headers of the new mail of every connected Gmail mailbox that granted read access, and the body only of a reply to an email sent from that mailbox. There is no
+  switch per customer. Which mails were read is kept in memory, so a deploy reads the last 4 hours again.
+- A reply to an email whose own subject looks like an automatic reply ("Out of office coverage for ...") is taken for one and not read.
+- At most 100 new messages per mailbox and run are looked at, newest first; the rest wait for the next run.
+
+### Sequence unsubscribe links
+A sequence email's unsubscribe link was unsigned, so it opted the person out of one list only, and the email had no one-click header. The link is now signed for the row and the address it was sent
+to, and the email carries `List-Unsubscribe` and `List-Unsubscribe-Post` (Gmail and custom-domain senders; Microsoft Graph cannot set them), as group and direct sends do. Links in emails already sent
+still work and still mark one row.
+
+## ENG-3401: a mailbox's daily limit (0 = paused) is read fresh at every send, by one rule, on one counter (2026-12-17)
+- Direct sends already used the strictest limit of a mailbox's entries, read fresh (eng-3401-direct-send-caps.md). Everything that goes through `sendAsSender` (sequences, group email, CRM lead send/reply, test emails, Emma's sender and lead-draft sends) applied only the entry it was handed: a background group email started before a pause kept sending to the end of the list, a second entry for the same mailbox with no limit was uncapped, and a stored text "0" read as no limit.
+- Threat model. (1) Input: the stored sender settings (written by the portal, Emma and API callers, so any JSON shape) and a sender object a caller resolved earlier. (2) Harm: cold email leaving a mailbox the customer paused or capped. (3) Paths: every Gmail/Outlook send, through `sendAsSender` or the direct send. (4) Strict by default: unreadable or misshapen settings, a limit that is not a whole number on any entry of that mailbox, a mailbox no longer in the settings, or a failing counter all refuse. (5) Ownership: the settings and counter are those of the user passed to `sendAsSender`, which every caller also resolved the sender from (the list owner for an org-shared sender, ENG-299).
+- `directSendCap.reserveMailboxSends` is now the one rule, used by `reserveDirectSend` and, for Gmail/Outlook senders, by `sendAsSender`. The handed entry's own limit still applies as a ceiling. One slot per distinct recipient across to, cc and bcc (`sendAsSender` used to take one slot per message). Custom-domain (Resend) senders are unchanged.
+- One counter per mailbox: the smallest id among its entries, not the strictest entry's id (what direct sends used), because the strictest entry changes when a limit is edited and the mailbox would move to an unused counter mid-day. A mailbox with one entry keeps its counter. `GET /api/crm/sender-emails` reads `sentToday` from the same counter.
+- Refusals: `SenderDailyLimitExceededError` no longer says "Try another sender"; it says paused for 0. `SenderLimitUnverifiedError` (could not check) extends it, so group sends stop and keep the remaining leads owed, and the CRM routes report it as they report the limit; Emma's sender tools say the limit could not be checked (`mailbox_limit_unverified`, 503, as a direct send does). The drip worker still snoozes to UTC midnight on the limit, and 30 minutes when it could not check.
+- Known and left: a mailbox configured twice starts its shared count from the smallest-id entry's count on the day this deploys, so sends already counted on the other entry that day are not included. The same happens on a day an entry with a smaller id is added to or removed from a mailbox. Two connected accounts with the same address are one mailbox (one counter, the strictest limit), for direct sends too. A run started with a lower limit keeps it as a ceiling until it is started again. A send already handed to the provider when the pause is saved still goes out.
+
+## ENG-3401: mailbox reply check follow-ups (2026-12-17)
+- The "this mailbox just failed" memory is per owner, provider and mailbox, written after an enrollment's loop; a mailbox that times out is not read again for that enrollment's other sends.
+- A lead's reply is no longer read as out-of-office because of the words in OUR subject: only the text the sender put around our subject is judged, and only when our subject contains such words. A subject without them is classified whole.
+- `addressOf` reads the last `<address>` (not `<mailto:...>` or a name) and strips a trailing comment; the 5.4.1 recipient-rejected pattern and the notice text are bounded (a lead writes both), so long white space runs cost linear time.
+- The Gmail new-thread search accepts an apostrophe in the lead's address.
+- Known and left: a permanent failure that looks like an outage waits with no visible reason; the in-flight cutoff date; the same-domain rule on company domains; a lead whose own address is `postmaster@...`.
+
+## ENG-3401: HubSpot contact properties: an existing internal name is no longer collapsed, and a throttled upsert is not split (2026-12-17)
+- Before an upsert the sync makes sure each mapped contact property exists. That "ensure" step reshaped every key (it collapsed runs of underscores), so a mapping to a customer's existing property `lead_source___campaign` (three underscores) looked for, and created, a junk property `lead_source_campaign`, while the contact write used the real key. When a key that already is an internal name with consecutive or trailing underscores names a property that EXISTS in the portal, that exact property is now the answer and nothing is created next to it. When it does not exist, the ensure step runs exactly as before (it looks for, or creates, the collapsed name), so no config that works or is blocked today starts creating or writing anything new. The contact WRITE and the pull are unchanged (raw key as given, as on main); a key with no usable name is refused before HubSpot is called.
+- A throttled (429) email upsert that outlasts the single retry is no longer bisected into more calls (each extra call hit the limit again): every lead of that batch is recorded as failed.
+- A disabled or pull-only list-identity mapping no longer makes an email-less lead's first name look like list identity.
+- Known and left (deliberately, from six reviews of a larger version that also normalized writes, resolved labels and handled collisions: each such change altered what a deploy does to an existing config): a mapping key that differs from the real property only in letter case is still written as given; two keys that name one property are still resolved by the later mapping winning; labels still do not work for writes; deal properties; webhook subscriptions; a 429 that outlasts one Retry-After fails the whole chunk of up to 100 leads with no automatic re-push; 502/503/504 still bisect; a new Keensight sync config defaults to `autoSyncEnabled: true` and enabled deal mappings: save it with auto-sync off and no deal mapping on a list that holds only test leads.
+
+## ENG-3401 / ENG-2981: Gmail bounces of emails sent directly are read and the lead is marked do-not-contact (2026-12-17)
+- A bounce of an email sent directly from a connected Gmail mailbox (Emma's own sends, a manual send) lands in the mailbox inbox and nothing read it, so the address stayed contactable (sequence sends were already read from the sent message's thread). A cron (`cron/gmailBounceMonitorCron.ts`, every 15 minutes, registered in `server.ts` like the Outlook monitor) now scans each connected Gmail mailbox that has read access for delivery-failure notices (from mailer-daemon or postmaster) of the last four hours. Nothing is stored (no cursor, no new attribute): the windows overlap and the marking is idempotent; an in-process set of notice ids only saves repeat work.
+- A notice marks a lead do-not-contact (reason `bounced`, by `system`, in every list of the owner) only when it names its failed recipient in its machine-readable part (Final-Recipient / X-Failed-Recipients, never guessed from the text; but only a Final-Recipient block of the delivery report that names the address can supply the proving status code: X-Failed-Recipients alone can end an enrollment, never write a lead off), it refers (In-Reply-To / References) to an email THIS mailbox sent whose recipients include that address (looked up in the Sent folder: a notice for an email this mailbox did not send marks nobody), the notice is Gmail's own (the raw From header is exactly `mailer-daemon@googlemail.com`, with a display name at most and no comment or second address around it; the FIRST Authentication-Results header, which Google's own server writes, starts `mx.google.com; dkim=pass header.i=@googlemail.com` with that exact domain; not in Spam or Trash; and it has exactly one To header with exactly one address, the From of the email it is about (or the connected mailbox itself, for a send-as alias), because a genuine notice that was addressed to someone else and sent on to us unchanged keeps a valid DKIM signature: anyone who has seen a Message-ID we sent could write a mail that looks like a notice for it), and the bounce is hard and rests on a status code the server itself reported (the delivery-status part, or a code right after an SMTP reply code), naming a missing recipient. A version or clause number in a body that quotes our own email is not a status code; our own subject echoed in the notice is removed first.
+- Addresses in the proof path are read strictly: the failed recipient (Final-Recipient / X-Failed-Recipients) and the To of the notice must be plainly written addresses (no quoted local part, comment, list or second address), and quoted strings are dropped from the sent email's recipient headers, so an address that only appears INSIDE a quoted local part (`"x<victim@live.example>"@evil.example`) is never read as that address.
+- Read-only on the mailbox: a search of up to five pages of 50 per run, one read per unhandled notice, and a Sent-folder lookup per referenced message (up to five). A notice younger than 30 minutes whose sent email is not found yet is looked at again by the next run. Rollback is a revert.
+- A lead is written off only from ITS OWN block of the delivery report: exactly one block holding exactly one Final-Recipient field (read whole and strictly: printable ASCII only, only plain space or tab around it) equal to the lead, and that block's own status code names a missing recipient. A co-recipient's block, the notice's headers and the body never supply the proof. Every sub-part of the delivery-status part is its own block.
+- Known and left, pre-existing on main: a lead whose stored email has capitals (enrichment V3 and Apollo bulk enrich store the provider's casing) is not found by the send guards, the do-not-contact check or the bounce marking, because they look the address up in lowercase in a case-sensitive index; the fix is lowercasing on write plus a backfill (a data change, not done here).
+- Known and left (minor, from the last review): fake notices from other senders use up fetch slots before they are discarded (50 slots per run); `550 5.2.1 ... temporarily disabled` counts as a dead address; with no status code in Diagnostic-Code the first code of the block is read, which could be inside the Final-Recipient address; a hung Gmail call keeps its mailbox skipped until the server restarts; the in-memory set of handled notices is empty after a restart, so a restart re-applies the last four hours (a lead the user set back to active in that time is marked again); a duplicate row of the same address in one list is not marked (the lookup returns one row); mail brought into the mailbox by POP fetch or import may carry the sender's Authentication-Results header first (the check assumes the notice was received by Google's own servers); Message-ID is the only binding between a notice and our send (anyone who can make Google itself bounce to our envelope address passes); a dead address that the remote answers with a generic code (outlook.com says `550 5.5.0 mailbox unavailable`) is not written off, only a specific code is; Outlook keeps its own monitor; a notice that arrives while the service is down for more than four hours is missed; a notice with no status code is only logged (the lead is not written off); a mailbox is read at most five pages of 50 per run, newest first, skipping handled ones, and at most `max` (50 by default) notices are fetched per run; each mailbox has a three-minute limit per run, and a mailbox whose sweep is still running is skipped until it ends.
+- A refusal of OUR sender address (Exim's sender callout: "verification failed for <me@...>", "sender verify failed") is a policy refusal even when it quotes a 5.1.1 for our own address. A lead the monitor wrote off exits its sequence enrollments as `bounced`, not `unsubscribed`. A run starts only when the previous one has finished; notices already handled are not read again.
+
+## ENG-3401: send gate follow-ups from the last reviews (2026-12-17)
+- The "held" answers name their boundary: leads enrolled before the gate date (`OUTREACH_GATE_FROM`, default 2026-12-17T00:00Z), or that came in by a form or webhook, are not held. `held` counts only the leads a call really enrolled (`bulkEnroll` now returns `enrolledLeadIds`) and only those with an email address.
+- An unattended (scheduled) run that gets the "needs the user's yes" refusal is told there is nobody to ask and not to retry.
+- Held enrollments are re-looked-at after 6 hours plus up to 2 hours of random jitter (daily plus jitter after two weeks), so a bulk enrol does not wake all its leads in the same tick.
+- Variation selectors, tag characters and every other default-ignorable Unicode character in a recipient's domain are treated as a look-alike: the send is refused, not looked up as written.
+- Known and left: an address with an apostrophe (`o'brien@x.com`) is also looked up as its tail (`brien@x.com`), because an apostrophe can be quoting; a refusal naming the other address is the price. Held enrollments with `onLinkedInReply` still poll LinkedIn on every look. Group email is not gated.
+- The "enrolled by the list's own auto-enrolment" exemption from the hold belongs to an address a PERSON gave: the enrollment was made under an email address (a form lead). A LinkedIn-only webhook lead is enrolled under its LinkedIn identity, not an address, so an address that enrichment later gives it (a guess) is held like any other. A form lead whose email the customer corrects keeps the exemption (as on main): the new address is validated in the background and an address validation found undeliverable is still never emailed.
+- The due-enrollment scan follows `LastEvaluatedKey` (DynamoDB applies its 1 MB page limit before the filter); the table is ~200 KB today, so this only matters once it grows.
+- `held` counts only leads with a reachable address that validation did not find undeliverable; CRM Send answers 422 (not "try again") when the lead's stored address cannot be read safely; a send with more than 1,000 recipient addresses is refused and the address de-duplication is linear.
+- A reply that continues our own subject after a gateway prefix (`Re: Out of office until Jan 5`) is the sender's own sentence; only tags after our subject (`[SEC=OFFICIAL]`, `(Automatic reply)`) make it an echo of ours.
+- The gate tells Emma what to change for an unreadable address and for more than 1,000 recipients, instead of "could not check"; the enroll responses no longer carry the enrolled ids.
+- Known and left (this PR, from the last review): the "enrolled before 2026-12-17" exemption still belongs to the enrollment (a LinkedIn-only lead enriched later); a public webhook can enroll scraped leads unheld (`routes/webhooks.ts`, existing behavior); a server-authored approval-inbox resume turn does not set the unattended flag; 200+ lead rows sharing one address make the gate refuse it; the send claim checks only the claim time, not status or step; the contact parser is still quadratic on a run of apostrophes; the domain-age lookup queries the full host; a rate-limited mailbox is read once per recorded send.
+
+## ENG-3401: direct sends to one lead carry an unsubscribe link and List-Unsubscribe (2026-12-17)
+
+Cold emails Emma sent directly (`email` tool, POST /api/emma/email) had no unsubscribe link or header; a Keensight lead replied "Unsubscribe" and nothing read it. Now, when a direct send has exactly ONE recipient (one written address in to, none in cc or bcc; an apostrophe address counts once, but o'neil@ and neil@ are two people) and that address is a lead of ours (caller, mailbox owner or their org), `services/directSendUnsubscribe.ts` adds the signed link group emails use (an explicit `{{unsubscribeUrl}}` placeholder is replaced; otherwise the standard footer (HTML) or a last `Unsubscribe: <url>` line (text); the agent's own links are never rewritten) and the one-click `List-Unsubscribe` / `List-Unsubscribe-Post` headers (Gmail only: Microsoft Graph cannot set them). The public route then marks that lead unsubscribed (opted-out, by lead-self) AND every other row of ours with that address (same owner or their org): sequences and group emails check only their own row, so one opt-out must cover every list. That applies to every unsubscribe whose signature was verified, group emails included, while the row still holds the signed address; an unsigned legacy link marks only its own row (anyone can add a lead to a public list), and a row already do-not-contact keeps its reason. A resubscribe still reverses only the named row. The newest row is named in the link. A lookup failure refuses the send (503 `unsubscribe_unavailable`) before a slot of the mailbox limit is used. Any other send (colleague, group, a customer's own correspondence) is unchanged.
+
+## ENG-3401: direct sends respect the mailbox daily limit (2026-12-17)
+
+Found while checking Keensight's hold: all six mailbox limits were set to 0 to stop outreach, but only sequence sends checked them (sendAsSender). A direct send (Emma's `email` tool, POST /api/emma/email) went straight to the mailbox provider, so Emma could still send to any validated lead.
+
+- `services/directSendCap.ts` `reserveDirectSend(ownerUserId, accountId)`: finds the configured CRM sender(s) that are this mailbox (by address or connected account id, case-insensitive), takes the strictest effective limit (warmup ramp included) and reserves one slot PER DISTINCT RECIPIENT (to, cc and bcc; an apostrophe address counts once) from the SAME per-sender daily counter sequence sends use, giving back a partial reservation when a later slot is refused. The settings are read consistently with a strict loader: a corrupt or wrong-shaped value, or a stored limit that is not a whole number, refuses (503). Only mailbox entries (Gmail/Outlook) count. 0 means paused. Called last, right before dispatch, in both direct paths, so a send refused for another reason never uses a slot; like sequence sends, a slot is not given back after a dispatch is attempted.
+- Answers: 429 `mailbox_daily_limit` (paused, or limit reached; tells the agent not to switch mailboxes to get around it), 503 `mailbox_limit_unverified` when the sender settings or the counter cannot be read (strict: nothing is sent).
+- Not covered here (next PR): sequence/group/CRM sends (sendAsSender) apply the one entry they were given, read at run start; Emma's send_email_from_sender and lead-draft send likewise; Resend sends using a customer address. A save of the sender list through the settings route rejects a limit of 0 and a save that omits it lifts the pause (pre-existing).
+- Unchanged: a mailbox that is not a configured CRM sender, or a sender with no limit, has no limit to apply (as before). A reply sent from a paused mailbox is refused too: the limit is the mailbox's, not only for cold outreach.
+
+## ENG-3401: a hard bounce found in a connected mailbox keeps the address out of later sends (2026-12-17)
+- The drip worker ended only the enrollment when it found a permanent delivery failure in the sending Gmail/Outlook mailbox; the lead stayed contactable, so a re-import or a new enrollment of the same address would send to it again. It now also marks as do-not-contact (reason `bounced`, by `system`, the bounced address in the note) the enrolled lead itself when it carries the address, and every lead carrying the address in the lists of the sequence owner AND of the owner of the enrolled list (org-shared lists belong to a teammate). This is the marking a Resend or Outlook bounce already makes; the import path inherits do-not-contact from any row of the same list owner, so one marked row keeps a re-import out.
+- Only a hard bounce that rests on a status code naming a missing recipient AND comes in a notice that is Gmail's own (see eng-3401-gmail-bounce-monitor.md: another sender, Spam or no Google DKIM pass never writes a lead off) (5.1.1/2/3/6/10, 5.2.1, 5.4.310, Microsoft's 5.4.1 "recipient address rejected: access denied"), taken from a Final-Recipient block of the delivery report that names the lead, writes the lead off. A notice that reads like a dead address only from its words still stops the enrollment, but marks nobody. The classifier also no longer reads OUR subject: a labelled `Subject:` line of the notice and our subject wherever it is echoed are removed first (an Exchange notice repeats it in its body, so a subject like "Your website doesn't exist" used to look like a dead address). The list of the enrolled lead is swept only while the sequence owner still has access to it.
+- The marking runs before the enrollment exits, up to three attempts when a step fails (a throttled write must not leave the address contactable); a failure never blocks the exit. A policy rejection, a soft bounce or an unclassifiable notice still marks nobody.
+- Known and left: a bounce is read only when the enrollment is due again, so a bounce of the LAST step (or of a one-step sequence) is not read by the sequence worker (a Gmail bounce of it is read by the Gmail bounce monitor, see eng-3401-gmail-bounce-monitor.md; an Outlook one by the Outlook monitor); a failure notice with no status code that looks like a permanent failure (for example text about the sender's own domain) counts as a hard bounce for the enrollment (it is not written off as do-not-contact); the mark is per address and all channels (a shared `info@` mailbox stops for every lead that carries it, and correcting the email does not lift it); a bounce of an email Emma sent directly (not through a sequence) is read for Gmail by the Gmail bounce monitor (eng-3401-gmail-bounce-monitor.md) and for Outlook by the Outlook monitor.
+
+## ENG-3386: Zoma daily key usage, hardened after review (2026-12-17)
+
+What the job does: once a day, for the previous UTC day, it counts verified Zoma API-key tool calls per key and sends one whole-day total per key to the measurement service. After review it behaves like this:
+
+- **Window, not a timer.** A check runs every 15 minutes and does something only from 00:05 to 06:05 UTC (`usageDayDue`). A deploy or a failed read around 00:05 no longer loses the day; a day is never reported later than six hours after it ends.
+- **One instance per day, with a lease.** The instance that wins a conditional write of a claim row (`signup_usage_day_claim#<NODE_ENV>#<day>` in the events table, one row a day, ignored by every usage reader, PutItem only) holds the day for 10 minutes; a failed or dead holder lets the lease run out and the next check takes the day over; the holder marks it delivered only after the platform took the rows. Previously every instance sent its own rows (random event ids), so the dashboard could count a day once per instance.
+- **Sent at once, and must be accepted.** After the day's rows are queued, `finishDailyKeyUsage` writes them and sends (two passes, tracked so shutdown waits) and throws unless the platform took them. Before, they waited for the kit's hourly timer and died with the instance on a deploy. A failed send is retried without queueing the rows twice.
+- **Not gameable by a free account.** Calls of tools that need no ad account (`ads_get_errors`, `ads_get_help_article`, `zoma_status`, `zoma_usage`, `zoma_support_ticket`, `zoma_industry_benchmark`, and the three `zoma_report_schedule*` tools) are not counted, and one key reports at most 5000 calls a day.
+- **Quiet without secrets.** Needs `AIM_KEYS_SECRET` (not set in production today; someone with infrastructure rights must set it). Without it `usageReady()` is false: no claim, no table read, no log line. A refused row is said once per process with the kit's reason word only.
+- Limits kept: a retry after a partly sent day can send some rows twice (the kit gives each row a random id; the totals are whole-day, so the platform is expected to keep the latest per key and day: to be confirmed with the C-suite dashboard owners); the read is eventually consistent on purpose (a closed day).
+
+## ENG-3278: YouTube Ads launch copy (2026-12-17)
+
+- Added the user release note and, while `ZOMA_YOUTUBE_ADS_ENABLED` is on, "(Search and YouTube ads)" on the Google Ads line of `zoma_status`.
+- Copy approved by Anurag on 2026-12-17.
+- Not yet confirmed with real delivery data: the report split by in-stream, in-feed and Shorts (checked on a test account only).
+
+## ENG-2747: Zoma on Databricks makes changes that cannot raise spend (stage 1) (2026-12-17)
+
+- **Decision:** Harsha, 2026-12-16: Databricks gets writes in two stages. Stage 1 (this change) opens writes that cannot raise spend. Stage 2 puts spend-raising writes behind a server-enforced human approval link.
+- **Gate:** `isDatabricksStage1Write` in `backend/src/mcp/zomaDatabricksReadOnly.ts` decides from the arguments alone, before any upstream call, deny-by-default. It allows `meta_ads_write`, `google_ads_write`, `x_ads_write`, `linkedin_ads_write`, `zoma_audiences_write` and `zoma_prepare_upload`, except:
+  - turning anything on (`isZomaPublishWrite`, plus Meta `status` ACTIVE and Google `status` ENABLED in any case);
+  - any UPDATE key matching budget / bid / cost / spend / amount / micro / cap / start_time / end_time / schedule. A cut cannot be told from a raise without reading the current value, so budget cuts wait for stage 2 too;
+  - removals (Google REMOVE, audience DELETE, Meta ARCHIVE / DELETE) and every other tool: deletes, boost, experiments, catalogs, pixel connections, YouTube writes, support tickets, the legacy `call_meta_marketing_api` writes.
+- **Creates keep their budgets.** Every create on the guarded paths is PAUSED (Meta, Google, X; Meta COPY forces `status_option=PAUSED`) or DRAFT (LinkedIn), so nothing spends until a separate activation, which Databricks cannot make.
+- **zoma_status:** a Databricks caller gets `databricks: true`. Its `writes_enabled` ignores the payment method: stage-1 writes never go live, and only going live is billed (`zomaBilling.ts`). It gets no checkout link and no plan section. The Meta "reconnect for changes" and missing-Page steps now apply to Databricks too.
+- **Wording:** the MCP instructions, next steps and the gate's refusal name what works from Databricks and what does not yet. The listing's "read-only by design" text must change when this ships.
+
+## Zoma zoma_status description matches its annotations (2026-12-16)
+
+- `zoma_status` is annotated `readOnlyHint: false` (it saves the ads_experience answer on the user record via
+  `defaultAdsExperienceStore`) and `openWorldHint: true` (it hands out Stripe and ad-platform connect links,
+  `toolkitToolAnnotations.ts`). Its description only said it "Checks the user's Zoma setup", which reads read-only.
+- OpenAI's ChatGPT app scan flagged it for human review. The two other flagged tools cleared on rescan once their
+  wording matched their annotations (#4531 meta_ads_write, #4535 zoma_industry_benchmark).
+- The description now adds that the link is a Zoma, ad platform or Stripe page and that ads_experience is saved to the
+  user's Zoma account. The ENG-3195 payment wording is unchanged.
+
+## Zoma: agent guide title names LinkedIn when LinkedIn Ads is on (2026-12-16)
+
+- `/api/meta-toolkit/skill.md` already served its LinkedIn Ads section once `ZOMA_LINKEDIN_ADS_ENABLED` went on in prod (2026-12-16), but the title and intro, built by `zomaSkillDocTitle` in `routes/metaToolkit.ts`, still read "Meta, Google and X". An agent reading the guide for a LinkedIn job could conclude Zoma has no LinkedIn.
+- The title now lists every enabled platform in the order Meta, Google, LinkedIn, X, and the "do not call ... directly" line names the LinkedIn Marketing API.
+
+## Zoma meta_ads_write no longer advertises Emma's params.confirm (2026-12-16)
+
+- Zoma's `meta_ads_write` schema is built from Emma's `call_meta_marketing_api` definition. `narrowDefinition`
+  (`backend/src/mcp/metaToolkitManifest.ts`) already replaced the top-level `confirm`, but the nested
+  `params.confirm` kept Emma's text: "Does nothing on its own… approval-deck UI… See MANDATORY TARGET
+  CONFIRMATION above". That contradicted the tool description (confirm=true + preview_token runs the write)
+  and named a section Zoma does not have. OpenAI's ChatGPT app scan flagged `meta_ads_write` for human review.
+- `params.confirm` was already inert in code (adsApis.ts ignores it as a trust signal), so it is now deleted
+  from the Zoma schema. Emma's own definition is unchanged.
+- If more Emma params are reused on Zoma, scan the live `tools/list` for Emma-only wording
+  (approval-deck, MANDATORY, list_connected_accounts) before a store submission.
+
+## Zoma: fixes from the LinkedIn Ads prod live test (2026-12-16)
+
+- **How found:** the first full prod run of `linkedin_ads_read` / `linkedin_ads_write` (mvarma, account 551713854, Claude Code client) right after `ZOMA_LINKEDIN_ADS_ENABLED=true`. Reads, preview → confirm writes, read-back and the refusals all behaved; these four were wrong.
+- **Group status filter:** `LIST_CAMPAIGN_GROUPS` with `COMPLETED` in `status` failed the whole call: LinkedIn answers `"COMPLETED" is not an enum symbol` for groups (COMPLETED is a campaign status only). The handler now drops it for groups and answers an empty list when it was the only status; campaigns still send it.
+- **Next step after LinkedIn calls:** reads pointed at `zoma_ads_report` (Meta only); confirmed writes said "campaigns, ad sets and ads stay PAUSED" (Meta wording; LinkedIn creates DRAFT). Both now have LinkedIn wording in `zomaNextStep`.
+- **zoma_usage:** "Writes sent to Meta: N" counted LinkedIn (and Google / X) writes too; it now says "Writes sent to ad platforms".
+- **Stale test:** `zomaLinkedInAdsManifest` still expected `openWorldHint: false` on `linkedin_ads_write`; 6df1dc0d0 made writes that can make ads live open-world on purpose. The expectation now matches.
+- **Store review:** no change to anything ChatGPT or claude.ai clients see except the zoma_usage line text; LinkedIn tools stay held back from both (`LINKEDIN_HIDDEN_DIRECTORY_CLIENTS`).
+- **Gotcha:** LinkedIn Campaign Manager offers only Delete (no Archive) for a DRAFT campaign group; direct Campaign Manager URLs bounce to the new-advertiser wizard on an account with no live campaigns (click "Create later", then use the side nav).
+
+## Zoma: LinkedIn Ads held back from the Claude and ChatGPT directories while they review Zoma (2026-12-16)
+
+- **Why:** LinkedIn's Advertising API moved to Standard tier, so `ZOMA_LINKEDIN_ADS_ENABLED=true` can go on in prod. But both store listings are in review against the tool list scanned at submission (Claude directory 2026-12-14, ChatGPT app directory 2026-12-16). Two new tools plus "LinkedIn" in zoma_status could make a reviewer hit something the scan never saw.
+- **What:** `LINKEDIN_HIDDEN_DIRECTORY_CLIENTS` (`zomaToolDefinitions.ts`) lists `claude` and `chatgpt`, detected from the OAuth client's redirect URIs (`zomaDirectoryClients.ts`). A caller from one of them gets no LinkedIn tools in tools/list, no routing (the call is refused like any unknown tool), no LinkedIn in the initialize instructions, and no LinkedIn block, answer option or setup step in zoma_status. Claude Code (loopback redirect), Cursor, Codex, Databricks (reads only, as before), API keys and Zoma tokens all get LinkedIn.
+- **Gotcha:** the zoma_status wait loop now reads readiness with the caller's directory audience. Without it the baseline read included LinkedIn and the final read did not, so every wait from ChatGPT/claude.ai reported a change at once.
+- **Not covered:** anonymous tools/list (no Authorization header, used by public MCP directories) follows the flag alone, so it lists LinkedIn. ChatGPT and Claude always send a token.
+- **To undo, per store:** once a directory's verdict is in, remove it from `LINKEDIN_HIDDEN_DIRECTORY_CLIENTS`. When the set is empty, the helper can stay or be inlined back to `linkedInAdsToolkitEnabled()`.
+
+## Zoma: server-held PKCE for confidential clients on Zoma's authorization endpoint (2026-12-16)
+Microsoft's MCP server certification (Copilot Studio, Foundry) says its client does not support PKCE, and our OAuth server made PKCE mandatory. On `/oauth/zoma/authorize` only, a client registered as confidential (client_secret_basic/post, with a stored secret hash) may omit `code_challenge`. The server then mints a verifier, sends the consent page its S256 challenge as usual (the customer portal is unchanged), stores the verifier on the pending-authorization row and then on the authorization code, and at `/oauth/token` uses it only when the client authenticated with its secret and sent no verifier. Public clients and the shared (Emma) endpoint still require PKCE. If the pending row cannot be written, `/authorize` returns 500 instead of continuing.
+Open question: whether Microsoft's DCR registration asks for a confidential client. If it registers as `none`, it still gets refused; confirm with a Copilot Studio test before submission.
+
+## Zoma industry benchmark definition says the website is not visited (2026-12-16)
+
+- `zoma_industry_benchmark` is annotated closed-world (`openWorldHint: false`, `toolkitToolAnnotations.ts`): it reads only the
+  connected account's own ad creatives from Meta. Its definition said the industry is "classified from the ads' destination
+  website", which reads as if Zoma browses that site. OpenAI's ChatGPT app scan flagged the tool for human review.
+- The definition now says classification uses the destination links and text of the account's own ads, the website itself is
+  not visited, and one AI model call sees up to five short pieces of ad text and the link. This matches
+  `classifyFromAdDestinations` / `classifyIndustryWithLlm` and the zomamcp.com privacy notice ("AI model for industry benchmarks").
+- If classification ever starts fetching the website, switch the annotation to open-world and update this wording and the privacy notice together.
+
+## The on-call is paged when a paid vendor refuses us for credits (2026-12-16)
+
+- enrich.so (email validation) made its last successful call on 2026-09-16 and was out of credits from then on; the product logged
+  "email validation is disabled until enrich.so is topped up" and carried on, so for three months nothing was validated and nobody
+  was told. `services/vendorCreditMonitor.ts` now watches the answers of enrich.so and Apollo (each has its own HTTP client, used
+  only with our key) and pages the on-call when one refuses us for credits (HTTP 402, or a 400/403/422/429 whose text says credits
+  or quota; a 429 that talks about speed is a rate limit and does not page) or rejects our key (any 401 on those clients).
+- A page is an email to the on-call (`sendOncallEmailOnly`) AND the tracked issue (`emailService.sendOncallAlert`, which says what happened:
+  filed / emailed / failed / suppressed; when filing failed it already emailed, so no second copy). Only an email counts as delivered:
+  filing can succeed without anyone being told (it joins an open issue by title). Production only.
+- One page per vendor and kind per 12 hours, across server processes: the time of the page is kept in the AW-Settings table
+  (`vendor-alert:page:<kind>:<vendor>`; production, and the Dev- table in development, nowhere else). Kept only in memory it would page
+  again on every deploy, and this repo deploys many times a day. The row is created only if absent, so two processes cannot both
+  page, and it is first only a 15-minute lease: it becomes a full-window page once the email went out, and is given back if it did
+  not, so a process that dies between claiming and sending (every deploy ends processes) does not silence the page for 12 hours. A
+  process that finds a page or a lease held looks again once the lease could have run out (a timer that does not keep the process alive,
+  so it also happens when nobody is calling the vendor). A row older than the window is taken over (the table's expiry
+  is lazy). If the table cannot be reached the process pages anyway. A vendor that answers some calls and refuses others does not
+  reopen the window: one incident, one page per window.
+- A page that reached nobody gives its claim back and is retried no sooner than 10 minutes later, so an outage of our own mail is
+  not hit on every failing call.
+- `cron/vendorProbeCron.ts` asks enrich.so with a real validation every 6 hours (first run 2 minutes after start), with an address
+  nobody asked about before, so the page comes within hours even when no customer is validating. On a production server where
+  enrich.so did not start the probe says so (kind "unavailable"), and so it does once every probe has failed some other way
+  (enrich.so down, DNS, our own store) for 18 hours; the first and last failure times are kept in the same table (a row whose last
+  failure is over 13 hours old is an old streak, since nothing in the table expires rows) so restarts do not reset it. A probe that gets a refusal (no credits, key rejected) is not a failure of this kind.
+- Enigma reports its own 402 and key refusals (it calls the vendor with `fetch`, so it calls the monitor directly).
+- It only reads answers: it never changes, retries or delays a call, and nothing in it throws into the caller.
+- Deliberately NOT installed on the shared default HTTP client: that one also carries calls to customer-supplied URLs with customers'
+  own keys, whose refusals are not ours.
+- Not covered: Twilio, Resend (its inbound reads use the shared default HTTP client), OpenRouter and the LLM SDKs, 2captcha, You.com
+  and ElevenLabs (the shared default HTTP client, `fetch` or an SDK: not a dedicated client). `cron/openRouterKeyBudgetCron.ts`
+  still covers the OpenRouter key budget. Each needs an explicit call to `reportVendorFailure` at its call site.
+
+## Outreach to an address nobody checked is held until the user says yes (2026-12-16)
+
+- 41 cold emails went out from three new Google Workspace domains on 2026-12-15 to leads whose addresses had never been validated (enrich.so had been out of credits since 2026-09-16); 27 bounced (all dead addresses). Emma then called them "verified" and "Delivered". Nothing in the product stopped or even asked.
+- What counts as checked: only `customFields.email_validation` (`services/emailTrust.ts`), which only the validator writes (`crmDb.setLeadEmailValidation`): `createLead`, `batchCreateLeads`, `updateLead`, `setLeadFields` (enrichment) and the public session merge drop one that a caller brings (public form, webhook, import, API, Emma, MCP), keep the stored one when a whole customFields map (or a null) leaves it out, and bind a result that names no address to the OLD address when a lead's address is changed (a result that already names its address is left alone, so changing the address away and back keeps the verdict on the original, until the middle address is validated: the result is a single slot per lead) (so a corrected or guessed address is not judged by the old result). New results record the address they checked. A result dated in the future counts as undated. `deliverable` sends; `undeliverable` is never sent by the covered paths (the three Emma email tools, `/api/emma/email`, CRM Send, the drip worker; group email has a per-address override and `reply-email` is outside the gate); `risky` (also a catch-all "deliverable") asks like "unvalidated"; `unknown` or nothing is "unvalidated". For one address across several leads the newest result wins. Apollo's own status fields and guessed patterns do not count.
+- Emma's `email` tool (also a reply), `send_email_to_lead`, `send_email_from_sender` and `POST /api/emma/email` (which the internal MCP `send_email` calls): an undeliverable recipient is refused (409), an unvalidated one needs `acknowledge_unverified: true` (428 with the counts first), a failed lookup refuses (503). A reply id waives nothing (Outlook ignores it and Gmail does not compare recipients with that message). An unattended run's acknowledgement does not count in the three Emma tools (the internal MCP `send_email` forwards the flag as given). The CRM lead panel's Send button refuses an undeliverable address too (409); an address nobody has validated yet is still sent from there, because that is a person pressing Send on one lead and asking first needs a portal confirmation.
+- A young sending domain (RDAP age under `YOUNG_DOMAIN_DAYS`, default 60) with no warm-up is a reason to ask by itself, but only for a recipient that is a CRM lead of ours (an address that is not a lead is not looked at).
+- A recipient with a line break in it, one the parser cannot read an address from, an address with a comment, a quoted local part or a source route in it (`dead(x)@lead.com`, `Pat <"dead"@lead.com>`) refuses the send (it could add headers or recipients the checks never see); this also applies to the do-not-contact check. A quoted display name with a comma (`"Doe, John" <john@acme.com>`) is one recipient. Smartlead and Lemlist eligibility now judge the address by the same rule (a lead edited since it was validated is unvalidated; a catch-all "deliverable" is risky).
+- Sequences: an enrollment made by a person or an agent choosing leads (the lead panel, Emma, an import, enrolling a whole list, or a lead added by hand or by an agent to a list that auto-enrolls; NOT one the list's auto-enrolment created when a lead arrived through the inbound webhook (`forward-lead`), which is recorded on the enrollment as `autoEnrolled` and welcomes people who sent their own address; a lead added in the CRM, by Emma or through MCP, or one that a webhook post only updated, is held even when its list auto-enrolls) made on or after `OUTREACH_GATE_FROM` (default 2026-12-17T00:00:00Z, must name its zone) is held, nothing sent, checked every 6 h (daily after two weeks), while the address (looked up across all copies) is not `deliverable` (a held unvalidated address is also sent for validation each time the hold is looked at, since nothing else validates a lead Emma or a webhook added; with the validator out of credits that does nothing), unless the sequence has `allowUnvalidated: true` (set through `POST/PUT /api/crm/sequences`). A hold is never ended by time: an exited enrollment cannot be enrolled again. An address found undeliverable is always skipped. Enrollments made before the date run as before; one whose date cannot be read is held.
+- Not covered (known): the model can still set `acknowledge_unverified` itself in an attended chat (the tool text tells it to show the numbers and get the user's yes first), and one yes is not tied to a count; addresses that are not CRM leads are not gated; `notify_session` (a model-written mail to a recipient the agent chooses) and turns that nobody types in but that do not set `isUnattendedRun` (approval inbox execution, GTM plan) are not covered; CRM group email, test sends, the lead `reply-email` route, the form/API lead auto-send (inbound leads who gave their own address) and review/report mail are outside this gate; an email step that is held also holds the later LinkedIn steps of the same sequence; an address that appears on 200 or more lead rows (all tenants) cannot be checked, so a gated enrollment stays held and the CRM Send button answers "try again"; until enrich.so is topped up and the list validated, every Emma cold send to an unvalidated lead asks first.
+- A send the gate declines comes back from the three Emma email tools as `success: false, blocked: true`, so a work plan does not count it as done and the repeated-failure breaker does not trip on it (through MCP `send_email` it is an ordinary tool failure: `API error (428)` / `(409)`).
+- The enrollment hold applies to enrollments made on or after `OUTREACH_GATE_FROM` (default 2026-12-17T00:00Z): if the deploy slips past that moment, enrollments made in between are held from their next step; set the variable to the deploy time to avoid it. A validation is requested for a held lead each time the hold is looked at, up to 8 in flight.
+- Known and left: a held enrollment with `onLinkedInReply` on still polls LinkedIn for a reply every look (the provider id is cached, so one conversation read per look); the young-domain warning looks up the sender's full host, so a sending subdomain (`mail.brand.com`) gets no warning; a display name that holds an at-sign (`Sam @ Stripe <sam@stripe.com>`) is refused until written as a plain address.
+- A held lead is no longer invisible: enrolling a list or leads returns `held` (how many of them have no passing validation) and a note, and `list_crm_sequences` / sequence summaries carry `allow_unvalidated` and, for an active sequence that holds, a `sending_note` ("active" no longer reads as "everyone is being emailed"). A recipient written with look-alike or invisible characters (`dead@lead。com`) is refused like any other unreadable one, and an unreadable recipient gets its own message (write a plain address), not the do-not-contact "could not check" one.
+- The "held" answers are scoped to what is true: enrolling reports `held` only for NEWLY enrolled leads, only from the gate date (`OUTREACH_GATE_FROM`, default 2026-12-17T00:00Z), and says leads enrolled earlier or that arrived by a form or webhook are not held; sequence summaries carry the same note only from the gate date. The explicit enrol route reads each lead's own CRM row for its validation result.
+
+## ENG-3401: Drip sequences read the sending mailbox for replies and hard bounces (2026-12-16)
+
+- A drip email sent from a connected Gmail or Outlook mailbox (no Resend domain) used to skip the reply exit entirely
+  (`dripSequenceWorker.checkExitConditions`: "no sending domain, so no email events exist"), so step 2 went out after a lead
+  had replied. `dripNativeMailCheck.ts` now reads the conversation of each email the enrollment sent, through the sequence
+  owner's own mailbox (ids recorded on the enrollment as `emailSends`), and exits on a human reply (when the sequence asks
+  for it) or a hard bounce (`exitReason: bounced`, status `bounced`). Auto-replies and out-of-office notices never exit.
+- Gmail also searches for mail from the lead since enrollment (`findInboundFrom`): a reply that changes the subject starts
+  a new Gmail conversation that the sent message's own thread never shows. Outlook reads the conversation only.
+- It fails closed: if the mailbox cannot be read the step is deferred 30 minutes and nothing is sent. Failures of one read
+  (a timeout, a 5xx) that go on for 72 hours without a single successful check stop the enrollment (`exitReason: manual`, log
+  line "Stopped enrollment ..."); the clock counts continuous failure only: an advance or any other snooze ends it, and two unreadable checks more than 6 hours apart are two streaks. A mailbox the ACCOUNT cannot reach (not
+  connected, grant revoked, a 401 or 403 from Gmail or Graph, no read scope; a missing single message or thread is not one) is never given up on: the enrollment waits (looked at every 6 hours, a warning in the
+  log) because an exited enrollment cannot be enrolled again, and reconnecting the mailbox releases it. Nobody is notified yet.
+- An email that went to an address since corrected still counts for a REPLY (the lead may have answered "use my other
+  address"); only a bounce of the old address is ignored.
+- Bounce wording: Microsoft 365's "550 5.4.1 Recipient address rejected: Access denied" (its documented rejection of a recipient that is not in
+  the tenant; 10 of one customer's 27 first-send bounces) is a dead address; 5.2.1 "receiving mail at a rate that prevents additional messages" and 5.2.0 / 5.4.14 are soft; an Outlook NDR is read
+  without its "Original message headers" block. A delivery report is read up to 64 KB (folded header lines joined), its `Final-Recipient` field with a
+  linear pattern; a delivery RECEIPT (`Action: delivered`) is not a bounce.
+- Enrollments that started before send ids were recorded (`emailSends` absent) are not checked and say so in the log; they
+  cannot be told from other mail the owner sent that person.
+- A reply's HTML loses its head and style blocks, is cut to 8 000 characters and has its quoted history removed, all without a backtracking pattern (a hostile reply
+  with tens of thousands of unclosed tags used to block the server for seconds).
+- Mail found only by searching for the lead's address does not count as a reply when it answers something else (In-Reply-To / References pointing elsewhere) or is bulk mail (a list header); a fresh message from the lead still counts; a gateway tag such as [EXTERNAL] on a reply's subject is ignored when telling the reply from our own subject; an Outlook report names the lead only as a whole address. - Only one worker pass runs at a time per server process (during a deploy two processes can overlap; the claim does not check the
+  step, a known gap). Sequences created through the API have no reply exit unless they ask for one.
+
+## ENG-3401: Emma says how an email was found, and no longer calls a guess "verified" (2026-12-16)
+
+- On a customer's account Emma told the operator she had "100% verified direct business emails" and reported sends as "Accepted / Delivered [verified: Gmail API]". The lookup tool had the facts and dropped them: `find_or_lookup_email` returned only `found`, `email`, `confidence` and `fromCache`, while the waterfall behind it knows which provider answered, which tier, Apollo's own status.
+- `find_or_lookup_email` now returns `provider`, `tier`, `emailStatus`, and three derived fields: `guessed` (a pattern guess or an Apollo "guessed" / "extrapolated"), `verified` (true only for Apollo's own "verified" or a pattern guess that email validation found deliverable) and `basis` (the sentence to repeat). A provider's confidence is not a verification. The tool text tells the model to repeat `basis`, never to call an address verified unless `verified` is true, and to say how many of a batch are not.
+- The system prompt's Truthful Reporting section now says what a send is: accepted by the provider, not delivered; what "verified" may be used for; that a LinkedIn profile URL is never built from a name or company; and that a refused or confirmation-needing send is explained to the user with the numbers, not routed through another send tool.
+- Not done: nothing in code stops the model from building a LinkedIn URL (the prompt says not to; a check that every URL given to a lead write appeared in a tool result needs a record of tool results per session). Gmail bounce detection for Emma's own sends (ENG-2981) is separate.
+- A search that came back empty while enrich.so or Apollo could not run (the service did not start on that server) now says so (`reason: provider_unavailable`, "NOT evidence that no email exists") instead of a bare not-found: when the service did not start, when the vendor is out of credits or its key was rejected, and for the profile lookup by address (not started, a 401/402 or an unhealthy vendor); finder lookups no longer need enrich.so's own service (only the profile lookup by address does). `enrich_leads_preview`, `enrich_lead_custom` and the lead read tools (`search_leads`, `get_leads`, `get_lead_details`) tell the model that a found email is not verified just because it was found. The prompt tells an unattended run to skip cold-outreach recipients that a finder or guess produced and nobody verified, and to count them (an instruction to the model, in the truthful-reporting rule, both unattended directives and the scheduled-run rules; not a code check). Not done: a Tier 1 (enrich.so finder) hit is never `verified` and Emma has no tool to validate it in-session, so a scheduled find-and-email run will skip most such hits until a validation step exists; MCP readers of lead emails carry no such caveat; Apollo's catch-all flag is not read.
+
+## ENG-3394: continuation prompt no longer asks for a second summary; two stale ENG-2854 tests brought in line with ENG-3254 (2026-12-16)
+
+**Continuation wording.** When a time-limited turn with no numbered list is continued, `buildHandoffDirective` (`backend/src/services/agentMode/timeoutResume.ts`) now also says: if nothing is left to do, do not repeat earlier work or write a second summary of it; if the closing reply the request asked for was already given, say in one line that everything is done, otherwise give only that closing reply. The numbered-list directive gets the matching rule for research-only items already answered in the chat: do not redo them or re-summarise them, carry on with the other remaining items in order, and give the closing reply only after the last one. It never applies to creating, editing or sending: those are done only if listed under Already completed or Every write already done, and a partly done item needs only its missing part. A read-only list never has "completed" items, so without this the directive would tell the model that every item remains (independent review, two rounds: the first found the missing list rule, the second a contradiction with the write lists). Seen on production (session e3c0d1dc, 2026-12-16): the limit arrived just as all 30 items were done, so round 2 wrote a second comparative summary (no tool calls, about 30 seconds). Only the model-facing text changes: no new mechanism and no stored-data change. The recovery path (a server adopting a released round) uses the same text. Rollback: revert the one sentence.
+
+**Two red tests on main (`agentModeController.completionGateRun.test.ts`).** Not a regression of the feature: ENG-3254 (`cf4bc7534`, 2026-12-07) deliberately made a step-capped scheduled run with no missing keyword or function count as delivered (`status: 'success'`, with `terminationReason: 'iteration_limit'` kept on the stored record). It did not update the two ENG-2854 tests that still asserted `status !== 'success'` for a schedule with no keywords or required calls, which is exactly that case. Per the contract-first rule the tests were not bent to pass: the invariants that still hold are kept (one attempt after exhaustion, no retry after a continuation exhausts, a capped run with an unmet requirement is a `failure`), and the one that ENG-3254 replaced (a capped run with nothing missing is not `success`) is now asserted the new way, including that the cap stays on the stored run record.
+
+**One more stale test (HubSpot).** `emmaToolArgContracts.test.ts` (ENG-2792) used `/crm/v3/objects/deals` as its example of an unknown endpoint that must stay `invalid`. Deals search was added on purpose later (`644bbcbe9`, `crmToolArgs.ts`: a bare collection GET means "search deals"), so that endpoint is now repaired. The invariant (an unknown endpoint is not repaired) still holds, so the example is now `/crm/v3/objects/tickets`; no production code changed.
+
+No production code outside the two directive sentences changed.
+
+## ENG-3277: YouTube ad create opts out of Google's automatic video and text generation (2026-12-16)
+
+- A Demand Gen video responsive ad has `GENERATE_VERTICAL_YOUTUBE_VIDEOS`, `GENERATE_SHORTER_YOUTUBE_VIDEOS` and `GENERATE_LANDING_PAGE_TEXT` on by default ([Google's table](https://developers.google.com/google-ads/api/docs/assets/asset-automation-settings)), so it could serve video cuts or text the user never approved. `youtube_ads_write` CAMPAIGN CREATE now sends `OPTED_OUT` for all three on the `AdGroupAd`, says so in the preview, and the read-back reports MISMATCH if any is not opted out.
+- v26 also turns `OVERLAY_TEXT_ON_VIDEOS` on by default. It is not in the v24 enum: add it to `YOUTUBE_OPTED_OUT_AUTOMATIONS` in the same change that moves to v26 (ENG-3283).
+- Unverified: nothing has run against a real account. The live check must confirm that Google accepts the opt-outs on create and returns them on `ad_group_ad.ad_group_ad_asset_automation_settings`.
+
+## ENG-3277: Google test accounts could not be connected (2026-12-16)
+
+Connecting a Google user whose accounts sit under a test manager failed with
+`manager_without_connectable_accounts`. Google reports every test account as
+`CLOSED` ([CustomerStatusEnum](https://developers.google.com/google-ads/api/reference/rpc/latest/CustomerStatusEnum.CustomerStatus)),
+and `listManagerLeaves` asked only for `ENABLED` children.
+
+The query now also returns `CLOSED` children and keeps one only when
+`customer_client.test_account` is true. Closed billable accounts stay hidden.
+
+The UI label "This account is closed and cannot be reactivated" on a test client is
+this same status, not a broken account.
+
+## Zoma: OpenAI plugin domain verification (2026-12-15)
+
+- `GET https://api.agentweb.pro/.well-known/openai-apps-challenge` returns the token issued in the OpenAI Platform plugin dashboard (Plugins > Zoma > MCPs > Connect > Domain verification), as plain text, with no authentication. The dashboard needs it to connect the Zoma MCP server for the ChatGPT plugin directory submission.
+- The token is public by design. If OpenAI issues a new one (for example, a new plugin), update `OPENAI_APPS_CHALLENGE_TOKEN` in `backend/src/routes/openaiAppsChallenge.ts`.
+
+## Zoma has its own OAuth authorization server (2026-12-15)
+
+- ChatGPT discovers OAuth from Zoma's MCP URL but sends no RFC 8707 `resource` to `/oauth/authorize`, so its sign-in showed Emma's consent page and Emma's permissions. Prod nginx logs of the first connect show the order: Zoma's protected-resource metadata, then the root authorization-server metadata, then `/oauth/register`, then `/oauth/authorize` with no `resource`.
+- Zoma's protected-resource metadata (`/.well-known/oauth-protected-resource/api/meta-toolkit/mcp`) now names `https://<backend>/zoma` as its authorization server. Its metadata is served at `/.well-known/oauth-authorization-server/zoma`, with issuer `https://<backend>/zoma` and authorization endpoint `/oauth/zoma/authorize`. Token and registration endpoints are the shared ones, so existing clients and tokens are unaffected.
+- `/oauth/zoma/authorize` is the shared authorize handler with Zoma's MCP resource as the default only when the client sends no `resource` at all; any `resource` it sends (even repeated) is used as before. Emma's metadata and `/oauth/authorize` are unchanged.
+- The `authorizationUrl` in the ChatGPT plugin's `mcp.json` is not used: a probe URL there never received a request. ChatGPT reuses its saved discovery on Reconnect, so a fresh discovery is what picks this up.
+
+## Zoma ChatGPT app keeps the shared authorize endpoint (2026-12-15)
+
+- OpenAI saves a ChatGPT app's OAuth settings (endpoints and the DCR client) when the app's draft is created. Reconnect and every later sign-in reuse them; re-uploading the plugin ZIP does not refresh them, and replacing the MCP server on an existing plugin is refused ("Create a new plugin to change MCP servers").
+- The Zoma ChatGPT app was created before Zoma had its own authorization server, so it keeps calling `/oauth/authorize` with no `resource` and got Emma's consent page.
+- `/oauth/authorize` now treats a request with no `resource` whose redirect URI is the Zoma ChatGPT app's (`https://chatgpt.com/connector/oauth/AymfhyoHiI15`, `ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS` in `oauthRoutes.ts`) as Zoma. A `resource` the client sends still wins; other redirect URIs are unchanged.
+- If the Zoma ChatGPT app is ever recreated, its new redirect URI (shown as "OAuth redirect URI" on the plugin's MCP tab) must be added to that set, or the new app's fresh discovery will use `/oauth/zoma/authorize` and need nothing.
+
+## ENG-3394: pilot owners allowlisted for portal auto-continue, still off until an org flag is set (2026-12-15)
+
+`TIMEOUT_RESUME_OWNER_ALLOWLIST` (`backend/src/services/agentMode/timeoutResume.ts`) now lists three session owners: the designated production test account, and the two xCures owners (together they own all 14 historical time-limit stops). The list is pinned by `timeoutResumeAllowlist.test.ts`, so any change to it needs a reviewed edit there too.
+
+- **Listing does not turn the feature on.** An owner's org must also carry `portalTimeoutResumeEnabled = true` in AW-Organizations. No org carries it yet, so every turn still behaves as before. For a listed owner the only difference is a few small reads on that owner's own turns (the session's chain record, the user, the org).
+- **The recovery sweep now runs** (one AdminUpdatedAtIndex query per server every 2 minutes, at most 20 pages). With no active chain it finds nothing; measured 0.5 capacity units on an empty window.
+- **Order of enabling:** test org first (`cb165842-ef71-4cf8-ba29-5edc25daeaac`, one user), one watched real long read-only request, then the xCures org (`3583d005-434b-449f-901d-1b250452d19d`). Each is a single attribute write on that org item and needs the owner's explicit go; the xCures write changes a real customer account.
+- **Rollback:** set the org field back to false (takes effect at the next round) or remove the ids and deploy. Stored run records are inert.
+- No new table, index or attribute: the org field and the `timeoutResume` session attribute were approved with #4516 (2026-12-15).
+
+## ENG-3386: sign-up reports survive a deploy and an outage, and do not depend on C-suite (2026-12-15)
+
+- Each new Zoma sign-up is written to a new table, `AW-SignupAttributionOutbox` (account id, time, tracking code; TTL; created at boot like `AW-SmartleadPushRuns`), then sent at once and marked sent only when the measurement service accepted it. A recovery job every 10 minutes sends what is still pending. C-suite's fixed event id keeps a repeat from counting twice.
+- C-suite is one adapter (`signupAttributionCsuite.ts`) behind a small interface (`SignupAttributionSink`); the flow, the outbox and the table name no vendor, and a test fails if one does. Swap or remove the service in `signupAttributionService.ts`. Kill switch: `SIGNUP_ATTRIBUTION_ENABLED=false`.
+- Records older than the service allows (C-suite: 23 hours) are given up and logged. With no connection key set, records wait, so sign-ups made before the key is added are still sent.
+- If the table cannot be written, sign-ups are sent as before and the log says so once. Registration does not wait for any of it (the call is not awaited); the queue write itself is capped at 1.5 seconds.
+- Data-plane note: one new table, additive, no change to existing data. Asked for by Harsha's agent in the ENG-3386 thread (DynamoDB, retries, no duplicates). The project CLAUDE.md lists persistent table changes as needing Harsha before merge; his agent asked for this design, but his own OK on the table is still wanted before merge. Needs `CreateTable`/`DescribeTable`/`UpdateTimeToLive`/`PutItem`/`UpdateItem`/`Query` for the backend credentials.
+
+## ENG-3394: portal timeout resume for opted-in orgs (2026-12-14)
+
+A portal `/generate` turn that hits its soft (turn time budget) or hard (whole-turn cap) timeout can now continue on its own, plan-free, for an owner listed in the static `TIMEOUT_RESUME_OWNER_ALLOWLIST` (`backend/src/services/agentMode/timeoutResume.ts`, shipped empty) whose org also has `Organization.portalTimeoutResumeEnabled === true`. No env var. With the allowlist empty nothing is read on any turn and the recovery sweep runs no query. Every other caller (scheduled, verified, share, Slack, plan route, answers, deck replies, continue) is unchanged.
+
+- **When it resumes:** for enumerable requests (a numbered or bulleted list of two or more), after real new progress (a write completed or a new read this round), with items still unfinished. No-list requests use the read-only timeout evidence described below. Each round is a normal attended turn under the same whole-turn cap as an interactive turn, measured from that round's own start. A round is claimed once, through a conditional update. The existing media-batch and work-plan continuations take precedence, and this chain never runs alongside them.
+- **State:** the incremental persisted history plus one additive `timeoutResume` attribute on the existing AW-ChatSessions item (chain id, round, status, root time, spend baseline, taint flag, a write-target ledger of up to 200 entries). No new table. List-mode writes are conditional on the chain id, so a superseded chain cannot write into a newer one.
+- **Write-target guard (before dispatch, across workers):** each create/edit/send resolves to a target (a normalized name for creates, a recipient for sends, an id for edits) and is claimed in the ledger before it runs. A repeat of a done target, including a paraphrased create, is refused with "already completed" and the existing id. A target pending in another worker, or with an unknown outcome, stops and asks. An unresolvable target taints the chain in round 1 (the turn runs as today but is never resumed); in a resume round the call is refused with stop-and-ask. The handoff carries prior read excerpts for reuse; repeat reads, verification and status polls are allowed.
+- **Handoff:** a hidden `[SYSTEM]` directive, persisted with the existing `metadata.kind: 'auto-continuation'` (a divider in the portal, never a user bubble). It contains the original request, completed items with their IDs, retrieved data excerpts, the remaining items in order, and "Start with item N". Each round's reply is a separate assistant message, pushed over `session-message-appended`.
+- **Stops on:** any genuine user message on `/generate` (not only a new list; stopped durably in the session record before the lock is taken, so further resumed writes are refused; already-dispatched actions may still finish, and the original attended turn may finish its own writes under its existing ownership fence), Stop or cancellation, a done send or edit that matches no request item (stop and ask, never redo the item), done, a question or approval request, no progress, session limit (ENG-2812), usage allowance, org switch off, unknown state (no intent, superseded, tainted, missing original request), an existing scheduler taking over, a busy lock, an error, or the 100-round fuse.
+- **Logs:** content-free JSON (`event: timeout_resume` / `timeout_resume_guard`): ids, round, action, reason, counts, and `spendUsd` from the session-limit spend counter (null when session limits are off).
+
+Data-plane note: this PR adds the additive `timeoutResume` session attribute and the org field. It needs Harsha's approval before merge. Nothing sets the org field yet: no admin route or portal toggle exists.
+
+Historical verification before the local 62c48007 handover fixes (not rerun typecheck evidence): 65 new tests in four suites (pure decision and handoff logic, the guard through the real `executePreparedTools`, the chain orchestrator, and `/generate` wiring through the real handler). 526 existing tests in the touched dispatch, continuation, timeout, stop, `/generate` and wiring suites pass unchanged. A scoped `tsc --noEmit` over the changed files and their import graph (controller and agentModeService included) is clean. A full `npm run typecheck` was OOM-killed by the 9 GB host and was not completed. No push, deploy, staging or live run.
+
+#4516 second review:
+- Superseded by the point-4 addendum below: neutral timeout wording is used only when current evidence permits continuation; an ineligible chain uses the existing manual timeout response. A scope alone never promises continuation.
+- A round-1 failure that is not a timeout uses the chain stop/warning path (left for recovery while draining).
+- Actual crashes and failures before a scheduled round starts retain the single-winner warning, including uncertain action outcomes. Ordinary ineligible timeout replies do not add a second stop note (point-4 addendum). Never after the user wrote.
+- Retrieved inbox/web excerpts in the handoff are JSON-escaped inside an untrusted-data fence.
+- One `social_post` target family; LinkedIn profile URLs normalized; only clause-opening verbs make an item compound; item lines are trimmed before matching.
+
+Enable for one customer (after merge and the data-plane approval above):
+1. Add the owner's user id to `TIMEOUT_RESUME_OWNER_ALLOWLIST` in a one-line PR and merge it.
+2. Set `portalTimeoutResumeEnabled = true` on that owner's org item (a single attribute write; Harsha).
+3. Test: in that owner's portal, send a numbered list of six lead lists to create. Expect a neutral partial reply at the time limit, hidden-continuation dividers, each list created once, and the chain stopping as `done` (`event: timeout_resume` logs). Send a plain follow-up mid-chain: expect `stop` reason `user_input` and no further rounds.
+4. Rollback: remove the id from the allowlist (deploy) or set the org field false (takes effect at the next round).
+
+### #4516 — No-list continuation (disabled by default)
+- The same opted-in authenticated portal path now arms plain requests too. The empty allowlist/default-off fast path, org opt-in, caller exclusions, and numbered/bulleted-list behavior are unchanged. No flag, allowlist, rollout, or production change.
+- For no-list requests, either soft or hard timeout establishes unfinished work. Every round must add BOTH a new tool plus canonical arguments AND successful nonempty content not seen anywhere earlier in the chain. The actual dispatch S3 header is stripped before canonicalizing content; volatile time/research results from the same call and changed arguments returning the same data do not advance the chain; repeated results, errors, null/empty results and success-only empty wrappers cannot advance it. Unlike list mode, there is no two-read-round cap; the existing 100-round fuse remains.
+- Any write attempt ends no-list eligibility: successful, failed, pending, uncertain, unknown/unclassified, malformed, or orphan history; any ledger entry; or the durable taint flag. The first write and the rest of its current round may finish normally, including in a resumed round. Before dispatch the existing taint update requires the active chain and its lease atomically, so a failed/deferred write cannot lose the evidence. At the first subsequent timeout the chain stops and uses the ordinary manual-continue timeout response, with no second note; it never restarts itself. Ordinary initial writes remain allowed.
+- Reuses the existing hidden handoff, escaped untrusted tool-data fence, round claims, recovery, cancellation/user-input/approval/credit gates, and completion handling. Pending recovery and pre-fire checks reject write evidence, missing requests, or absent prior-round read progress. No new stored attribute, scheduler, or continuation mode flag; only the existing taint operation gains optional ownership conditions.
+- Historical no-list verification at 62c48007: 295 focused Jest tests in 13 suites passed; 49 independent guard mutations were killed by assertion failures and source was restored after each. Initial red-first run: 31 failed / 44 passed; additional orphan-history, ownership-race, and error-format regressions were also demonstrated red before their fixes.
+- Historical decision replay (opt-in and credits simulated): 6 of 14 would schedule another round. Seven stopped on write or unclassified activity, one lacked a qualifying read. This tests eligibility, not live completion. No-list live verification remains pending.
+- Complexity: extends the existing chain with one no-list branch and reuses its taint state; no new service or persistence field.
+
+### #4516 — Timeout replies and handover (disabled)
+- No-list progress requires both a new tool/argument combination and new result content. Strip the per-call storage header and reject tool errors. Questions anywhere in the timed-out reply stop continuation.
+- Ineligible turns use the ordinary manual timeout reply with no second note. Eligible turns avoid asking for a manual reply. After a crash during a no-list write, warn once to check the action and never retry it.
+- Resumed rounds claim and release the same shared activeRun guard as /generate. A follow-up stops continuation before busy rejection, without cancelling the original attended turn. Already-dispatched actions may finish; follow-ups must not assume failure. The existing shared guard still fails open on storage errors.
+- Local verification: 954 tests across 31 suites and 99 mutation checks. Live two-server verification and full typecheck pending.
+
+## ENG-3386: Zoma sign-up tracking: send at once, stay in test mode (2026-12-14)
+
+- A Zoma sign-up record is sent to C-Suite as soon as it is written, not on the kit's hourly timer, so a deploy that replaces the server cannot lose it while it waits (`backend/src/aim-signup.mjs`). A send that fails stays in the server's local log for the hourly retry, and a deploy still drops that.
+- `stay_test: true` in `backend/src/aim.config.json`: C-Suite cannot switch tracking to live from their side. Going live needs that line removed and `mode: live`.
+
+## ENG-3386: the Enigma team list moved out of the environment (2026-12-14)
+
+- Production's environment variables were at 3,990 of 4,096 bytes; `ENIGMA_ENRICHMENT_USER_ALLOWLIST` alone was 236.
+- The list is now `ENIGMA_TEAM_ACCOUNT_IDS` in `enigmaCardRevenueEnrichment.ts`, used when the variable is unset and `NODE_ENV` is production (prod) or development (staging, and a local run that switches Enigma on). Same accounts.
+- The variable still wins if set; an empty value still means nobody. Rollback: `ENIGMA_ENRICHMENT_ENABLED="false"`.
+
+## ENG-3371: failed Zoma connects reach a waiting zoma_status (2026-12-14)
+
+- A browser connect that ends on a failure page (declined, no ad account on that login, a provider error) is stored on the AW-Users item as `zomaLastConnectFailure` (platform, page title/message, time) and cleared by the next successful connect. `zoma_status` shows it and a running `wait=true` returns on it. Harsha approved the attribute (OPS-263).
+- Only a spent authorization code goes unreported, because it is what a reloaded "connected" page sends: OAuth `invalid_grant`, or Meta OAuthException subcode 36009. `isSpentAuthorizationCode` reads `error.response.data`, so the token exchanges must keep throwing the provider's axios error (Google's `rethrowWithoutRequest` keeps `response`; Meta and LinkedIn throw it raw). Wrapping that error would make every reload look like a failure.
+- Zoma connect flows cannot be live-tested on env1: the Google OAuth client rejects env1's ngrok redirect (`redirect_uri_mismatch`), the X and LinkedIn flags are off there, and the dev Meta app disallows the domain. Test on prod with a test login.
+
+## ENG-3358: Zoma preview wording after the tracking-gate change (2026-12-14)
+
+- A Zoma launch preview that waives the tracking check quotes the gate's reason, which can tell the reader to "relaunch with an explicit tracking-check override". Zoma users have no such override: approving the preview is the override. The waiver header says so; the reason text stays as is because Emma users do have the override.
+- The PAUSE_AND_VERIFY note on Meta budget previews runs on decreases too, so it says "the change", not "the increase".
+
+## ENG-3286: Lemlist replies get the same alert as Smartlead replies (2026-12-14)
+
+- A reply that comes back through Lemlist now sends the plain-language email (subject `A new lead "<name>" replied to your campaign`, the person's own words quoted, time with its zone) and the same sentence on Slack and WhatsApp, instead of the generic `Lead list alert: email.received`.
+- When Lemlist's notice carries no text, the words are read from the contact's thread. Quoted email is left out. Nothing of the reply is stored on the contact.
+
+## ENG-3286: what a live Lemlist run showed (2026-12-14)
+
+- With a campaign's "add an unsubscribe link" setting on, Lemlist writes `<a href="{{unsubscribeUrl}}">` into every step. It is Lemlist's variable: not reported as missing.
+- With auto-launch off (`automation.autoReview: false`, the default), a contact added by API to a running campaign waits in Lemlist until someone launches it. The approval card says so.
+- A contact refused as already in another campaign (409) is recorded as held by Lemlist (`system.lemlistElsewhere`, signed): AgentWeb's own senders skip it. It is not a push marker.
+- The approval covers the auto-launch setting: the push digest and the token carry it, and start refuses if it moved. An unread setting is "unknown", never "already sending".
+- Contacts held by another campaign are placed at the end of the cohort, so they are retried without keeping new contacts out of it.
+
+## ENG-3376: Restore full backend semantic typechecking (2026-12-11)
+
+Repair four existing test fixtures to match their current production dependency and error types. Remove a duplicate import, provide the required granted-pages reader, preserve the LinkedIn connection-error constructor contract, and infer typed first-ad write mocks without an `any` cast. Behavioral assertions and production code are unchanged.
+
+Validation on Atem: full semantic TypeScript compiler with an 8192MiB heap exits 0 with zero diagnostics; production build exits 0; four affected suites pass all 40 tests. Jest reports an existing worker teardown warning. No database/data-plane or external-copy changes.
+
+## ENG-3373: Zoma setup log and link boundary contracts (2026-12-11)
+
+- Added 84 pure/mocked tests for per-secret redaction, JSON-line/timeline shape,
+  signed-link purpose/expiry/binding, encoded return URLs, and invalid-link fallbacks.
+- `zomaSetupLinks.ts` owns paths and the codec; URL assembly is exercised through
+  `continueInBrowser`/`resumeInBrowser` with mocked storage and provider boundaries.
+- Scoped Jest: 156 tests across six suites pass with `--maxWorkers=1`.
+  Narrow strict TypeScript proof passes for the two helpers and their new unit suites.
+  The broader device-flow dependency-graph proof was killed (137); full baseline
+  semantic verification remains tracked by ENG-3376.
+- No runtime, dependency, data-plane, or customer-copy changes. Revert the test/doc
+  commit to roll back; no state restoration is required.
+
+## ENG-3370: publish consent and self-call timeout contracts (2026-12-11)
+
+Added 19 pure/mocked contract cases for structured refusal/audit metadata, revoked consent serialization, confirmed consent context isolation, malformed MCP result cooldowns, definitive HTTP refusals, and timeout identity/serialized follow-up instructions. Existing publish gates and runtime behavior are unchanged.
+
+Verification on Atem: four scoped Jest suites pass (161 tests). Three temporary regressions were rejected: bypassing the scope guard (1 failure), releasing uncertain attempts (5 failures), and treating any Error as a timeout (2 failures); source restored before the green run. Bounded TypeScript transpile and JavaScript syntax checks pass for the new suite and its three relevant runtime modules. No full-project typecheck, production build, live publish, database access, browser, or deployment was run for this test-only change.
+
+## ENG-3369: anonymous MCP quota and transport contracts (2026-12-11)
+
+Added contract tests for exact rolling-window expiry, UTC daily reset without
+forgiving recent IP usage, refusal accounting, bounded fallback configuration,
+structured IP/global quota responses before network work, malformed session
+headers, mixed request batches, and invalid credentials that must not downgrade
+to anonymous discovery. The existing policy is per-IP plus global daily quotas
+for the single anonymous tool; session identity is separate, not a new quota.
+
+Validation: 68 tests across the limiter, anonymous transport, and existing site
+review suites pass. Three temporary regressions (inclusive expiry, clearing IP
+history at midnight, and bypassing credentials) produce five failures and 37
+passes; all mutations were restored. Targeted strict TypeScript emit of the two
+helpers and emitted CommonJS smoke pass. Production behavior and complexity are
+unchanged. No live platform calls or data-plane writes. Revert the test commit
+to roll back; a full backend build remains part of the eventual exact-head gate.
+
+## ENG-3361: Zoma device-store and industry-benchmark contract tests (2026-12-11)
+
+Tests-only: mocked DynamoDB contract tests for DynamoZomaDeviceStore (TTL, single-use resolve/issue, slow_down, idempotent revoke) and benchmark lookup/arg refusal.
+
+## ENG-3359: LinkedIn Ads & X Ads toolkit contract tests (2026-12-11)
+
+Tests-only: `backend/src/__tests__/eng3359.linkedInXAdsToolkitContract.test.ts` pins manifest shape/annotations, LinkedIn gateway refusal/throttle/credential/metering paths, and linkedInAdsCall retry/classification/redaction. No production change.
+
+## ENG-3355: Zoma report-schedule, measurement-email and billing-guard contract tests (2026-12-11)
+
+Test-only: 20 contract tests for nextSlot/firstReportAt cadence, report-schedule read/write split, measurement email formatting/escaping, connect-page text, and billing-tier publish guard (plan state, overage, publish-write classification). No runtime change.
+
+## ENG-3353: Zoma report aggregation contract tests (2026-12-11)
+
+- Added mocked contract tests for zomaAdsReport, zomaMeasurementReport and zomaWeeklyReport aggregation: true-sum totals, zero-spend/empty windows stay finite, malformed rows normalize.
+- Fix: a null/non-object row in a Meta insights page is dropped instead of crashing zoma_ads_report / the daily read with a TypeError.
+
+## ENG-3344: Zoma catalog/feed/event-source guard contract tests (2026-12-11)
+
+Test-only. Pins preview/confirm, forged/cross-tool token rejection, single-write replay safety and UNCONFIRMED on outcome-unknown writes across all six guarded catalog/feed/event-source tools.
+
+## ENG-3343: Zoma signals/pixel/custom-conversion preflight contract tests (2026-12-10)
+
+Test-only: mocked contract tests pinning that invalid signals-read payloads are refused before any Graph call and that the optimisation-event preflight never passes an unverified custom event.
+
+## ENG-3341: Zoma multi-variant creative and video-by-URL contract tests (2026-12-10)
+
+Added backend/src/__tests__/eng3341.zomaCreativeContracts.test.ts: mocked contract tests for asset_feed_spec serialization and rejections, video-by-URL and carousel validation, and preview-before-dispatch on creative writes. Test-only.
+
+## ENG-3333: Meta write-safety invariant contract tests (2026-12-10)
+
+Test-only: CAMPAIGN/AD_SET/AD CREATE matrix asserting PAUSED default, ACTIVE-on-create refusal, and missing/mismatched/expired preview tokens refuse with zero dispatch. Boost covered by eng3033.
+
+## ENG-3332: Zoma landing links and signup contracts (2026-12-10)
+
+- Added 51 deterministic Jest contract cases against the existing Zoma route registrations, browser page renderer, plan-start flow, OAuth authorization handler, password signup handler, and signed signup intents. Requests cover mobile Safari (390×844) and desktop Chrome (1440×900) metadata.
+- Checks all exported setup path constants, website plan entry/callback routes, application mounts, activation forms, picker/retry links, consent redirect/PKCE/state preservation, signup validation, duplicate/waitlisted accounts, and rejected or cancelled/expired callbacks. External destinations are exact URL expectations.
+- Uses in-memory handler calls with mocked I/O, fixed time/randomness, and failing network guards; no server, browser, or live requests. No production behavior change or new runtime abstraction; complexity impact is test-only.
+- Scope limitation: this worktree does not contain the zomamcp.com landing-page or customer-portal source. These tests cover backend-owned browser entry points and expected external destinations; exhaustive landing-page CTA/navigation enumeration remains on ENG-3332 pending that source. Linear's connector required reauthentication, so no issue-state update was possible.
+- Validation: `npx --no-install jest src/mcp/__tests__/eng3332.zomaLandingSignupContract.test.ts --runInBand --no-cache` (51 passed); scoped strict TypeScript with `node node_modules/typescript/bin/tsc --noEmit --strict --skipLibCheck --esModuleInterop --target es2020 --module commonjs --types jest,node src/mcp/__tests__/eng3332.zomaLandingSignupContract.test.ts`. Temporarily replacing three callback constants with dead routes produced exactly 3 failures and 48 passes; all mutations were restored.
+- Rollback: remove the new test file and this fragment. No deployment or production smoke applies to this unpushed, test-only commit.
+
+## ENG-3331: Zoma first-ad creation and launch mocked contract tests (2026-12-10)
+
+Adds a client-driven Jest contract journey through the existing `executeMetaToolkitWrite`
+and `executeMetaToolkitCreative` entry points: campaign → ad set → creative → ad →
+separately approved campaign/ad-set/ad activation. A deterministic in-memory Meta fixture
+preserves created IDs and relationships; real guards, currency normalization, preview-token
+signing/consumption, and read-back verification run unchanged.
+
+Covers PAUSED creation defaults, refusal of ACTIVE creates, explicit confirmation and token
+binding (expiry, user, target, arguments, provider state, tampering), creation-token rejection
+on activation, and replay of an outcome-unknown confirmation without another dispatch.
+Every stage is exercised after its successful predecessors with provider rejection, timeout,
+5xx, unreadable read-back, and mismatched state; creates also cover missing IDs and status-bearing
+writes cover missing status. Launch errors retain recovery instructions, object IDs where
+known, and throttling backoff. Readiness is checked again when confirming a launch.
+
+Validation: `cd backend && npx jest src/mcp/__tests__/eng3331.zomaFirstAdLaunch.test.ts --runInBand --no-cache`
+— **62 passed, 62 total**. Strict TypeScript compiler diagnostics scoped to the new file,
+resolving real dependency types (`strict`, `noEmit`, `skipLibCheck`, `esModuleInterop`,
+`resolveJsonModule`, ES2018/CommonJS, Node/Jest types): **0 diagnostics**.
+Local CodeRabbit review: **0 findings** across both files.
+HTTP, HTTPS, fetch, and socket connections are blocked and asserted unused; all provider
+and persistence dependencies are injected/mocked. No dev server, browser, or live provider call.
+
+Scope: this checks the production toolkit entry points with provider/shared-dispatch seams
+mocked, not MCP transport, actual Meta delivery/review, billing storage, or live infrastructure.
+Configured ACTIVE with effective status PENDING_REVIEW is preserved in the response.
+Complexity: no production code, dependencies, persistence, or customer-facing copy added;
+one test suite and this note. Rollback: remove these two files. Local commit only, no push.
+
+## ENG-3330: Zoma launch status accuracy classifier (2026-12-10)
+
+Pure `backend/src/mcp/zomaLaunchStatus.ts` classifies staged launch results (campaign, ad set, creative, ad, submit) as success, partial, or failure. Any non-2xx, missing id, or platform rejection names the failed stage, lists created ids, and never yields a success message. Not yet wired into the write path. Mocked contract tests only.
+
+## ENG-3329: Zoma fresh-account onboarding prerequisites (2026-12-10)
+
+Pure `backend/src/mcp/zomaOnboardingPrerequisites.ts` aggregates the ENG-3326 connection preflight across Meta/Google/X and adds the Meta Facebook Page prerequisite, so a fresh account completes onboarding with an actionable prerequisite list instead of crashing or silently succeeding. Not yet wired into the onboarding flow. Mocked contract tests only.
+
+## ENG-3327: Zoma fresh-account multi-run isolation harness (2026-12-10)
+
+Pure `backend/src/mcp/zomaFreshAccountRunHarness.ts` runs mocked fresh-account first-ad runs with per-run state; contract tests prove 3 consecutive passes, no cross-run leakage, and honest mid-flight failure in run #2 with clean run #3. Stacked on ENG-3326.
+
+## ENG-3326: Zoma ad-platform connection preflight (2026-12-10)
+
+Pure `backend/src/mcp/zomaPlatformConnectionPreflight.ts` classifies Meta/Google/X connections (missing connection, expired/revoked token, missing ads scope, no ad account) into structured non-throwing results with reason codes and remediation hints. Not yet wired into the write path. 27 mocked contract tests.
+
+## ENG-3325: Zoma fresh-account readiness baseline report & P0/P1/P2 classifier (2026-12-10)
+
+Pure helper `backend/src/mcp/zomaReadinessBaseline.ts` turns a fresh-account first-ad run transcript into a deterministic readiness report (P0 -> P1 -> P2, then step order); malformed input fails closed as P0. Tests: `src/mcp/__tests__/eng3325.zomaReadinessBaseline.test.ts`.
+
+## ENG-3324: Pilot human-intervention vs harness-outcome attribution splitter (2026-12-10)
+
+Added `backend/src/observability/pilotOutcomeAttribution.ts`: pure splitter partitioning pilot request records into autonomous_verified / human_assisted_verified / unverified_or_failed with per-bucket counts, rates and median durations; malformed records go to `invalidRecords` and are excluded from all denominators. Jest-covered, not yet wired.
+
+## Lemlist integration MVP: native Lemlist connection, push, events and stop-on-reply (2026-12-09)
+
+Native Lemlist integration modelled on the Smartlead one (ENG-673), for KeenSight (campaigns + 7 mailboxes already in Lemlist). Ships dark. Two hard requirements drive the design: (1) when a lead really replies, their sequence stops (a pause, which Lemlist can undo); (2) an out-of-office or other automatic reply must not count as a reply. When it is unclear, a message COUNTS: a person paused by mistake can be resumed in Lemlist with one click, a lost reply cannot be recovered.
+
+**Switches (both off unless exactly `true`; read on every call):**
+- `LEMLIST_INTEGRATION_ENABLED`: the whole integration. Off: `/api/oauth/lemlist/*` (except `GET /status`, below), `/api/lemlist/*` answer 404, Emma's and MCP's Lemlist tools refuse (Emma's are not even offered to the model), the hourly poll does nothing, and the webhook receiver answers 200 and does nothing (never 404, see "Webhook answers").
+- `LEMLIST_PUSH_ENABLED` (needs the integration switch too): kill switch for everything that leads to MORE email: adding contacts (checked before a push and before every contact), and changing a campaign's reply handling so that repliers keep being emailed (`continue`) or out-of-office detection is switched off. It never blocks opt-outs, bounces, stop-on-reply or a protective settings change (stop, pause, detection on).
+- `GET /api/oauth/lemlist/status` (any signed-in user) answers `{ "enabled": <integration switch> }` and nothing else, also while the switch is off, so the portal can tell "not available here" from "not connected". It is sent with `Cache-Control: no-store` and limited to 60 requests a minute per user.
+
+**Secrets:**
+- `LEMLIST_WEBHOOK_SECRET` (falls back to the JWT secret): keys the webhook URL tokens. Rotating it is the answer to a leaked webhook URL; the connections then re-register their webhooks on the next sync/poll.
+- `LEMLIST_MARKER_SECRET` (falls back to the webhook secret chain): keys the signature of the per-lead push records (below). ROTATION RULE: never change or remove the webhook secret (or the JWT secret it may fall back to) while `LEMLIST_MARKER_SECRET` is unset. Before any rotation set `LEMLIST_MARKER_SECRET` to the CURRENT value of whatever the markers are using now, deploy, and only then rotate the webhook secret. Without that every marker stops verifying at once: pushed contacts look un-pushed (a re-push is possible) and their opt-outs, bounces and replies stop being matched to them. Rotating `LEMLIST_MARKER_SECRET` itself has the same effect and is only for a leaked marker secret, followed by clearing the records and re-pushing. If no secret can be read, pushes refuse (fail closed) and no marker is trusted. While the integration is on and `LEMLIST_MARKER_SECRET` is unset, startup logs one error line saying that the markers will be orphaned if the webhook or JWT secret ever rotates.
+- `LEMLIST_API_BASE_URL` only in development/test.
+
+**Storage: no new tables.** The key is a connected account (`platform: 'lemlist'`, id `lemlist-<userId>`, key encrypted in `access_token`, `team_id`, a short plain-text team label, `needs_reconnect`, `recentEvents`). Per-lead push state is the CRM lead's `system.lemlist_<campaignId>` marker (same mechanism as `system.smartlead_<id>`). The marker is SIGNED (HMAC over the connection id, campaign id, address, Lemlist lead id, state and time, under a key derived from the marker secret): anyone who can edit a CRM list can write any `system` key of their own leads, so an unsigned or wrongly signed marker counts as absent everywhere. The marker must also match the lead's own address. This is what stops tenant A from planting a marker naming tenant B's connection to receive B's replies.
+
+**Which contacts an event reaches:** a bounce or an unsubscribe reaches every contact with a signed marker of the connection. A reply (and an interested / not interested mark) reaches the connection owner's own lists on any campaign, and anyone else's list (a shared connection) only with a marker for that campaign.
+
+**Partial push:** once a start has begun it answers with counts, never an error. If a contact's marker cannot be written the push stops and returns `notRecorded`, `stopped: "not_recorded"` and a `warning` (that contact is NOT protected from AgentWeb's own senders; preview and add again to record it). A contact that cannot be read stops it with `read_failed`.
+
+**Logs:** every email address is replaced by `[email]` in Lemlist log lines and error messages, also URL-encoded, non-ASCII or with an apostrophe. A reply's subject and campaign name are made one line before they reach the owner's plain-text alert.
+
+**Push (preview, then start):** a signed preview token (30 minutes, at most 100 contacts per push, at most 5,000 scanned) names the exact lead ids, the campaign and its status, whether the campaign is active or lacks an unsubscribe link, and the lead fields the campaign's emails use. Start re-reads the campaign and its sequence and refuses with `campaign_changed` when the campaign status, the unsubscribe state or the fields in use changed since the preview. Contacts are added with `deduplicate=true`: Lemlist answers 409 `LEAD_ALREADY_IN_OTHER_CAMPAIGN` for someone already in another campaign of the team, skipped and counted (no marker, so a later push can add them), and 409 `LEAD_ALREADY_IN_CAMPAIGN` is recorded as pushed (`preexisting: true`). Contacts with no value for a `{{variable}}` the emails use (and no `{{variable|fallback}}`) are left out with the reason `missing_<field>` instead of getting "Hi ,"; `{{email}}` is always sent. A variable guarded by its own `if` / `unless` block (Handlebars or Liquid) or with a fallback cannot leave a gap and is neither required nor reported. `{{signature}}` and the documented `{{sender.*}}` variables are filled by Lemlist from the sender's settings and need no acknowledgement (a sender with none saved sends it empty). As strict as the Smartlead sequence check: a probable typo (`{{firstname}}`) **blocks** the push; a variable AgentWeb sends no value for (custom ones, which Lemlist may or may not fill itself), emails that could not be read, and campaigns with no email text need their own acknowledgement (`blankFieldsAccepted` on `POST /push/start`; the approval card says so in words). Start refuses with `campaign_changed` when the emails were edited since the preview to use a new field, a typo, a new blank variable or no text; if they cannot be read at start, the preview's check stands. The card lists every preview warning and every reason contacts are left out. An approval is bound to the exact preview (user, session, list, campaign, status, fingerprint, cohort, unverified option, the confirmations and the warnings) by a digest and is single-use, through `lemlist_approval:` question kinds that the model cannot ask for itself.
+
+**Stop-on-reply and out-of-office (the two hard requirements):**
+- The webhook's 200 answer is only `{ "ok": true }` (plus `ignored` with its reason); what was matched and paused, by campaign id, is in the server log.
+- A real reply pauses the lead in the customer's OTHER Lemlist campaigns: `GET /leads/{email}` lists the placements, then `POST /leads/pause/{lea_...}?campaignId=<other>` for each live one (reversible, deletes nothing). Never `end` (irreversible, one campaign only, deletes opportunities). The campaign the reply came from follows its own "on reply" setting. A pause Lemlist refuses is a failure: the webhook answers 5xx so Lemlist retries. It runs for any reply on the connected team, CRM match or not. A stop that finds NO placement at all (not even the campaign the reply came from) is not marked done, so the poll tries it again within its lookback.
+- Lemlist's own out-of-office detection logs an `outOfOffice` activity instead of (we believe) `emailsReplied`; that type is never subscribed to or counted. For replies that still arrive as `emailsReplied` there are three further checks: (1) a Lemlist-specific wording filter (`looksLikeLemlistAutoReply`): strong machine labels ("Automatic reply:", "Auto-Reply:", "Automated response:", at the start of the subject, also behind gateway tags such as `[EXTERNAL]` or `***SPAM***`, or opening the body) ignore regardless of length, EXCEPT behind a `Re:` / `AW:` / `Fwd:` prefix, where the subject may be ours coming back: there the text must also be empty or a notice, and the mail-server and calendar words, `Auto:` and a label that merely ends a sentence are not labels; a person's refusal or opt-out ("No thank you", "Take us off your list") counts whatever absence line follows it; weak signals (a FIRST-PERSON absence statement, an unattended mailbox, a departure, an acknowledgement, a closure) ignore only when the message has the shape of a notice (600 characters at most, no question mark, nothing conversational). Third-person or topical mentions of leave and out-of-office are real replies. It is deliberately NOT the shared drip classifier, which matches "auto-reply" anywhere and would swallow "please stop sending auto-reply style emails". (2) A reply with no text of its own but a contact id (webhook or poll) is read back from the contact's thread (`GET /inbox/{contactId}`, one call, at most 1 MB) and run through the same filter; an unreadable or empty thread counts the reply. (3) A cross-check against Lemlist's own activity log: one `GET /activities?version=v2&type=outOfOffice&leadId=...` with `minDate`/`maxDate` five minutes either side of the reply, rows compared again by their own date; a hit means the reply is ignored entirely (no pause, no CRM engagement, no alert); if that call fails the stop goes ahead.
+- **A wrongly counted auto-reply is not fully reversible.** It leaves a permanent CRM engagement and an alert email to the list owner; only the pause can be undone (resume the lead in Lemlist).
+- **Counted although they may be automatic** ("when in doubt, count"; listed in `AMBIGUOUS_COUNTED` and `SUBJECT_AMBIGUOUS` in the tests): "Re: Intro (Ticket #1234)" or "Re: Office closure over Christmas" with no body; an absence word only later in a subject ("Re: intro (on sabbatical)", "Re: Quick question (OOO)"); an absence with no return date that asks us to get in touch; one that says it can still help; one with a question; a notice over 600 characters; an acknowledgement that asks something; "I am no longer with the company, please remove me".
+- **Quoted history:** the filter strips it as `>` lines, a one-line `On ... wrote:`, `Original Message`, or a `From:` header. When nothing stands above the header (a bottom-posted reply), the unquoted lines after the first `>` line are read as the person's words; an HTML body that quotes with `<blockquote>` carries no `>` and is not covered. An out-of-office whose quoted history comes in another form (an `On ... wrote:` wrapped over two lines, or no marker) is judged together with our own email and is counted if that email brings a question, conversational wording or more than 600 characters. The real payload's `text` includes quoted history (below); which form it takes for an out-of-office is still to be checked.
+- **Processed-event memory:** replies that were settled (stopped with no failure, or ignored) are remembered in the process (5,000 entries, 3 hours) AND on the connection's own connected-account record (`config.recentEvents`, at most 300 entries, 72 hours, merged as a union under the record's compare-and-swap), so a restart or another instance does not count an ignored reply or pause again a lead the customer resumed by hand. What remains: two instances handling the same reply at the same moment can both send the pause (a repeat pause is expected to change nothing on Lemlist's side; not verified live), and if the write to the record fails (logged, never fails the webhook) only that process remembers.
+- A campaign's reply handling (stop / pause / continue on reply, Lemlist's out-of-office detection) can be read through `GET /api/lemlist/campaigns/:id/settings` and by outside agents (`lemlist:read`, read-only MCP tools, grantable by the account owner and refused from a delegated session); it is changed only by Emma's `update_lemlist_campaign_reply_settings`, after the person approves a card. See the kill switch above for which changes need `LEMLIST_PUSH_ENABLED`.
+
+**Webhook answers (why):** Lemlist switches a webhook OFF for good when its address answers 404 or 410 (or does not resolve), and a disabled webhook silently loses every reply, bounce and opt-out (it stays in `GET /hooks` with `disabled: true` and counts toward the 200-hook cap). So the receiver never answers 404/410: a bad token or a body secret that is not ours is 401; a good token while the integration is off, or for a connection that no longer exists, is 200 and nothing is done; 5xx only when a retry can help (the CRM write or the pause failed; every effect is idempotent). Webhooks are team wide, one per event type, URL `/api/webhooks/lemlist/<accountId>/<type>/<hmac>`; the token is also registered as Lemlist's `secret` and must match when the body echoes one. A hook Lemlist has disabled is deleted and registered again on connect, on every sync and on every hourly poll.
+
+**Polling fallback:** hourly `GET /activities?version=v2&type=...` per subscribed type (`emailsUnsubscribed` also delivers `apiUnsubscribed` and `manualUnsubscribed`), 2-hour lookback, up to 10 pages of 100 per type per run (said out loud when reached); the activity `_id` is the dedupe key on the poll and the webhook. Connections are found with one users-table scan per hour (there is no index by platform; HubSpot's portal lookup and three crons do the same); each pass logs how many users were read, how long it took and how many Lemlist connections it found.
+
+**Disconnect:** AgentWeb's webhooks are removed from the customer's Lemlist team BEFORE the stored key is deleted, waiting at most 10 seconds in all (reading and probing the key included); the record is deleted whatever happens, a timeout carries on in the background with the key already read and logs a warning, and a webhook that survives hits a receiver that answers 200 and ignores it. The customer's own webhooks (Zapier, n8n) are never touched.
+
+**AgentWeb's own senders leave a Lemlist contact to Lemlist,** exactly as they do for Smartlead (`isPushedToLemlist`): group email preview, prepare and send (`lemlistCount`, `skippedLemlist`; a contact in both is counted under Smartlead), drip email steps, form auto-send (`skipped_lemlist`) and Emma's send are skipped; sending one email by hand answers 409 `pushed_to_lemlist` until `confirmPushedToLemlist` is sent. Only a validly signed marker for the contact's current address counts, so a forged or copied one suppresses nothing; a released marker does not count; with no readable secret nothing counts. It applies whether or not the integration switch is on. Nothing releases a marker yet.
+
+**Design differences from Smartlead, on purpose:** no run table or resumer (a push is synchronous, 100 contacts at most; idempotency is the markers plus Lemlist's own 409); pause instead of end; a Lemlist-specific auto-reply filter; webhooks answer 200 where Smartlead's answer 404.
+
+**LIVE FINDINGS (2026-12-10, a real Lemlist trial):**
+1. The real `emailsReplied` webhook payload carries `text` (including quoted history), `html`, `messagePreview`, plus `bot` (false on a real reply), `paused`, `stopped`, `isFirst`, and echoes `secret`. Lemlist's docs list no reply-text field.
+2. A real reply reached AgentWeb about 150 s after sending and produced one `email.received` engagement.
+3. All 7 webhook types registered.
+4. A one-step campaign turns "ended" once its leads finish, and AgentWeb's push refuses an ended campaign.
+5. The meaning of `bot` for automatic replies is unverified.
+
+Out-of-office live result (Gmail vacation auto-reply, exact replying address, 2026-12-10): the auto-reply reached the sending mailbox; 31 minutes later Lemlist had recorded only emailsSent, sent no webhook, and the CRM contact was unchanged. So a Gmail auto-reply produces no reply event. Microsoft 365 and other automatic replies are untested.
+
+**LIVE VERIFICATION CHECKLIST (do with JC's real key before turning the integration on for anyone; each item is something the docs do not settle; the live findings above answer part of 1 and 2):**
+1. Connect, then `GET /hooks` on the team: seven AgentWeb webhooks, none `disabled`. Send one test event of each type and read the logs.
+2. Reply text on `emailsReplied`: which field carries the message (we read `text`, `textBody`, `body`, `message`, `html`)? Does it carry a subject? Does a real reply and an out-of-office both arrive with it?
+3. Address field of `variableUnsubscribed` (and of `entityUnsubscribed`): is the lead's address in `email` / `leadEmail`, or only a lead id? If only an id, those opt-outs cannot be matched yet.
+4. `GET /leads/{email}`: the shape of a lead in two campaigns (is it a list or an object keyed by campaign, what is each placement's status string, is the lead id `lea_...` on each placement). The reply-stop's finished and not-launched status lists are our guesses from the docs.
+5. `POST /leads/pause/{lea_...}?campaignId=<other>`: does it pause that placement only? What does a pause WITHOUT `campaignId` do (it must never be sent without it; confirm it would pause everywhere or fail)? Does `POST /leads/start/{lea_...}` resume it?
+6. `GET /campaigns`: paging (does it return everything or a page; which parameters), and whether a campaign's status strings match the ones we branch on (draft, running, paused, ended...).
+7. Out-of-office: send a real out-of-office reply to a test lead in a campaign. Does `emailsReplied` fire for it, or only `outOfOffice`? How late does the `outOfOffice` activity appear (we allow plus or minus 5 minutes) and does `GET /activities?type=outOfOffice&leadId=...` return it?
+8. Does the poll see `apiUnsubscribed` / `manualUnsubscribed` through `type=emailsUnsubscribed`, or are those separate types we must request?
+9. Webhook delivery retries: after we answer 5xx, does Lemlist retry, how often and for how long? After a 401?
+10. `GET /inbox/{contactId}`: which plan needs it (a refusal is logged as `inbox_failed` and the reply is counted); the message field (`message` HTML or `body`) and its dates.
+11. `deduplicate=true` on add-lead: the exact 409 body for a lead already in another campaign, and for the same campaign.
+12. A reply pauses a test lead that sits in a second campaign, and a reply from an out-of-office address pauses nothing (check Lemlist's activity log for both).
+13. Is the webhook's `_id` equal to the `_id` of the same activity in `GET /activities` (the processed-event memory and the dedupe rest on it), and what format is the activity's date (we read an ISO string, or epoch seconds or milliseconds on inbox messages; the webhook path reads `createdAt` as a string)?
+
+**Not done in this MVP (follow-ups):** no push-runs table; no withdrawal sweep pushing CRM opt-outs to Lemlist; no release-from-Lemlist tool; the portal card ships in the customer-portal PR.
+
+- Production settings: Elastic Beanstalk's environment is full, so `LEMLIST_INTEGRATION_ENABLED`, `LEMLIST_PUSH_ENABLED` and `LEMLIST_MARKER_SECRET` are read from the Secrets Manager secret `prod/AgentWeb/Lemlist` (a JSON object), falling back to the environment. The secret wins; it is re-read every 5 minutes. To switch off, set the value to `false`: deleting the secret only takes effect at the next restart.
+
+## ENG-3231: Zoma X Ads media upload + promoted-only ad post from it (2026-12-01)
+
+- **Before:** `x_ads_write` could only promote posts that already existed, so an X ad from the user's own image or video meant leaving Zoma for ads.x.com.
+- **After:** `MEDIA UPLOAD` (image or video: public https URL or `zoma_prepare_upload` file_url) uploads to X with the chunked v2 media endpoints (`api.x.com/2/media/upload` initialize / append / finalize, STATUS polled up to 120s), registers the media in the account media library and reads it back. It cannot spend, so like Meta `AD_CREATIVE UPLOAD_*` and Google `ASSET UPLOAD` it runs without a preview, behind the same write gate. A video still processing returns `status: PROCESSING` with its `media_key`; calling again with `media_key` only finishes it without re-uploading. `AD_POST CREATE` makes a nullcast post (1-4 images or one video, optional website card) via preview → confirm → apply once → read-back as the account's FULL promotable user, and its `post_id` feeds `PROMOTED_TWEET CREATE`.
+- **Flag:** both actions (and X as a `zoma_prepare_upload` destination) sit behind `ZOMA_X_ADS_MEDIA_ENABLED` (default off), separate from `ZOMA_X_ADS_ENABLED`; off, they are refused, unlisted and left out of skill.md. `ZOMA_X_ADS_MEDIA_USER_IDS` (comma-separated Zoma user ids) turns them on for those users only while the server-wide flag is off, so they can be tried on one production account first; a signed-out `tools/list` follows the server-wide flag only. With both unset the advertised tool list is byte-identical to `main`'s.
+- **Spend:** nothing new can start delivery. A nullcast post shows nowhere until promoted on an ACTIVE line item; neither new action is an `ACTIVATE`, so `isZomaPublishWrite` leaves them free (paywall parity with `zomaXAdsPaywall.test.ts`). `PROMOTED_TWEET CREATE` onto a line item that is already ACTIVE now needs the Zoma plan (checked in the write, since only the line item read knows).
+- **Limits:** the file is streamed (SSRF-safe `openPublicStreamFollowingRedirects`) straight into APPEND segments, holding at most one 4 MB segment; at most 2 uploads per process. Videos capped at 512 MB (X allows 1 GB) and need a declared size; images 5 MB, GIFs 15 MB. File type is sniffed from bytes, not the name. INIT sends `additional_owners` = the FULL promotable user (or `as_user_id`). Website-card images are checked at preview: JPG/PNG/BMP, ≤3 MB, ≥800 px wide.
+- **Errors:** any X error once the file reached X (STATUS, uncertain FINALIZE, media library) returns the `media_key` and a re-check `next_step`; an unknown `AD_POST` outcome points to ads.x.com (x_ads_read cannot list posts), and a card failure before the post says no post was created.
+- **Unverified live:** endpoint shapes (v2 media upload paths/fields, `media_library`, `cards` components, `accounts/:id/tweet`, `accounts/:id/tweets` read-back) are from X docs and are exercised only against mocks. First real-account run should check: OAuth 1.0a token from the X Ads connect has media-upload write access; `media_library` accepts a key right after FINALIZE; the website card JSON shape.
+
+## ENG-3323: Pilot fallback-to-Emma-MCP config validator (2026-12-10)
+
+Pure fail-closed validator for pilot fallback-to-Emma-MCP config (`backend/src/services/pilotMcpFallbackValidator.ts`): client/org scope, https-only endpoint, same-client credential ref, explicit fallback mode. Not wired into runtime yet.
+
+## Zoma: billing text for ChatGPT, starting a plan from the website, and server instructions (2026-12-10)
+
+- **Who counts as a store caller:** an OAuth client whose registered redirect URI is Claude's hosted callback (`https://claude.ai/api/mcp/auth_callback`) or ChatGPT's connector callback (`https://chatgpt.com/connector/oauth/...` or `/connector_platform_oauth_redirect`). Detection is exact: https only, exact host and path (`zomaDirectoryClients.ts`). Claude Code (loopback redirect), Cursor, Codex, Databricks, `aw_` keys and device tokens are not tagged.
+- **Only ChatGPT callers get the neutral billing text** (`restrictsInChatSelling` in `zomaBilling.ts`): no price, trial, checkout or Stripe link, and no Checkout session is created. A write that makes ads live without a plan gets "This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at https://zomamcp.com/pricing." OpenAI's app guidelines §5.1 forbid showing plans, starting subscriptions or linking to checkout from inside the app, but allow linking an informational plans page. Claude's directory rules say nothing about prices or checkout links in tool results, so Claude callers keep today's text and the in-chat checkout link (Manan, 2026-12-10).
+- **Starting a plan from the website:** `GET /api/zoma/plan/start` -> Zoma sign-in (first-party client `zoma-plan-start`) -> `GET /api/zoma/plan/callback` -> the same checkout redirect the chat link uses (`/api/zoma/billing/checkout/:id`). The "Start your plan" page on zomamcp.com links to it; the chat never does. The state is held in an HttpOnly cookie on api.agentweb.pro and must match on the callback, so a callback link cannot be sent to someone else to make them pay for the wrong account. The PKCE verifier is an HMAC of the state, so nothing new is stored. Users with a plan, or who need none, get a page saying so instead of a checkout. Funnel: `paywall_shown` with `surface: web_plan_page`.
+- **Release order:** this backend first, then the lp-zoma PR with `/pricing` and `/start`. Until lp-zoma ships, `zomamcp.com/pricing` (named in ChatGPT's text) is a 404.
+- **All clients:** the server instructions no longer carry the scripted greeting or the broad "use Zoma whenever…" trigger, and `serverInfo.title` is `Zoma`. OpenAI does not allow "MCP" in a product name.
+
+## ENG-3322: Per-work-type Slack comfort survey schema & aggregation (2026-12-10)
+
+Added `backend/src/observability/slackComfortSurvey.ts`: fail-closed validator for pilot Slack-comfort responses (strategy, asset_creation_review, reporting, debugging; integer 1-5) and a non-mutating per-account/overall per-work-type aggregator. Pure, jest-covered, not yet wired.
+
+## ENG-3318: Remy proactive CSM post-approval policy evaluator (2026-12-10)
+
+Added pure `evaluateRemyCsmAction` (`backend/src/services/remyCsmActionPolicy.ts`). Fail-closed: non-pilot channels, missing config, tenant mismatch, or no post-approval grant require approval; destructive/billing/spend classes are always denied. Not wired into Remy yet (follow-up under ENG-3166).
+
+## ENG-3317: Principal-policy tenant-binding validator (2026-12-10)
+
+Pure `validateTenantBindings` in `backend/src/observability/tenantBindingValidator.ts` rejects missing/empty/wildcard client orgId/accountId and conflicting duplicate principals.
+
+## ENG-3316: Pure tenant-binding evaluator for principal-policy (2026-12-10)
+
+Added `backend/src/observability/tenantBindingEvaluator.ts`: client principals may act only on their bound org/account; missing/blank/wildcard/cross-tenant fails closed; internal/admin defer to existing role capability. Pure, jest-covered, not yet wired.
+
+## ENG-3314: Zoma offer display/checkout pricing contract (2026-12-10)
+
+Pure `backend/src/mcp/zomaOffer.ts` resolver shared by display and checkout discount projection; fail-closed to list price. Dark: not wired into live checkout.
+
+## ENG-3312: Client-scoped Hermes profile & API-key fallback validator (2026-12-10)
+
+Pure `validateClientProfile` in `backend/src/observability/clientProfileValidator.ts` fails closed on missing/wildcard/multi-org scope, cross-client or shared-admin credential scopes, and missing API-key fallback provider (ENG-2850 pilot). No runtime wiring yet.
+
+## ENG-3311: Pilot outcome & human-intervention telemetry aggregator (2026-12-10)
+
+Pure `backend/src/observability/pilotTelemetry.ts` folds Emma→Hermes pilot events into per-client/per-workType completion, intervention and median/p90 time-to-complete metrics, flagging malformed events. Not wired to runtime yet; no DB or copy change.
+
+## ENG-3310: Zoma first-ad failure-classification contract tests (2026-12-10)
+
+Mock-only jest suite pinning structured, deterministic classification of first-ad upstream failures (expired token, missing Page permission, billing rejection, invalid creative, rate-limit/5xx). No runtime change.
+
+## ENG-3309: Zoma first-ad step-coverage contract harness (2026-12-10)
+
+Mock-only Jest suite mapping the fresh-account first-ad journey tools (zoma_status, list_meta_ads_campaigns, ads_get_ad_account_pages, zoma_prepare_upload, meta_ads_read, meta_ads_write): registration + schema, preview->confirm gating (PREVIEW_MISMATCH, nothing dispatched), and campaign->ad set->ad id chaining. Test-only.
+
+## ENG-3305: Zoma ad-launch PAUSED-default and read-back contract tests (2026-12-10)
+
+- Contract tests: Meta CAMPAIGN/AD_SET/AD creates are sent PAUSED, ACTIVE-on-create is refused, activation is a separate guarded UPDATE.
+- Read-back is classified CONFIRMED / MISMATCH / UNCONFIRMED; when a status is expected (every CREATE, and an UPDATE that sets `status`), a read-back without a status field is now UNCONFIRMED (was MISMATCH).
+
+## ENG-3250: narrow-key list_knowledge_bases wording follow-up (2026-12-10)
+
+Text-only follow-up to #4387. The narrow-key `list_knowledge_bases` message no longer says "(the ones it may write)", and the comment above `isNarrowKnowledgeKey` now says writes are checked by owner, not type: a knowledge key lists only its own private knowledge bases but may also write its own public ones by `kb_id`. Matches `backend/docs/skill.md`. No behaviour change.
+
+## ENG-3246: Asset-tier Meta refusals no longer say "reconnect" (2026-12-10)
+
+`buildMetaAdsScopeError` takes the recorded `ads_scope_tier`; asset tier gets the account-access message and `needsReconnect: false` (agentModeService pre-flight + adsApis read failure). Zoma `resolveProviderAccount` uses the same message for asset-tier Meta connections.
+
+## ENG-2491: StackAdapt read-only reporting tool (2026-12-10)
+
+**What shipped (dark).** `call_stackadapt_reporting_api` (readOnly) with actions `list_advertisers`, `list_campaigns`,
+`campaign_stats`, `line_item_stats`, `creative_stats`. One body (`backend/src/services/stackadapt/stackadaptTool.ts`),
+registered for Emma (`emma/stackadaptTools.ts`) and MCP (`mcp/server/stackadaptReportingTool.ts`).
+
+**Read-only by construction.** `stackadaptGraphqlClient.ts` only POSTs to `https://api.stackadapt.com/graphql`, and
+`assertQueryOnly` refuses any document that is not made only of `query` operations and fragments (mutation,
+subscription, SDL, unparseable) before `fetch` is called. The model never writes GraphQL: it picks an action enum,
+and the documents are fixed strings in `stackadaptReporting.ts`.
+
+**Token storage and scope.** Stored like Smartlead: a `connected_accounts` row (`platform: 'stackadapt'`,
+`account_id: stackadapt-<userId>`), token encrypted in `config.access_token` (covered by `redactAccountSecrets`),
+org-bound: when the connector has an org, connect saves `sharedWithOrg: true` (new `createAccount` option
+`shareWithOrg`) and records `config.org_id`; with no org the row is private (`resetSharing`). `resolveStackAdapt`
+uses the caller's own row only when its `org_id` equals the caller's current org (or both are empty: no org on the
+row and none on the caller), read consistently (`getUserByIdConsistent`); an own row bound to another org, or one
+with no `org_id` while the caller now has an org, is skipped, including for its owner. A teammate's row (from
+`getAccountsWithOwnerIncludingOrgShared`) is used only when its `org_id` equals both the caller's and the
+connector's current org, so leaving or switching org cuts off the connector and former teammates alike, with no
+write. A skipped row stays stored until its connector disconnects it. Several usable teammate rows are refused as ambiguous; the ciphertext must decrypt to its owner. Token is never
+logged (`scrubStackAdaptSecrets`) or returned.
+
+**Ships dark.** Offered only when `hasStackAdaptConnection(userId)`: Emma via `agentModeService.getFilteredTools`
+(`applyConnectionGatedTools` adds or removes it by `function.name`, the wire-format definition, and keeps the turn's
+`allowedToolNames` in step; it is also in `SKILL_ONLY_TOOL_NAMES` so the `__other_skills__` pool never offers it); MCP via
+`toolDiscovery.connectedToolNamesFor` in `tools/list` and `emma_search_tools`. Calling it by name without a
+connection returns `not_connected` with no request made. Blocked for share-link visitors.
+
+**Endpoints (for a future portal Settings card; no UI in this repo).**
+- `POST /api/oauth/stackadapt/connect` body `{ "api_token": "..." }` → lists advertisers, then stores. 200
+  `{ success, account (redacted), advertiser_count, warning? }`; 400 bad input; 409 a teammate already connected
+  StackAdapt for the org (checked before any outbound call, nothing stored); 422 rejected token; 429; 502.
+- `POST /api/oauth/stackadapt/validate` → re-lists advertisers with the org's saved token. 200
+  `{ valid, advertiser_count?, shared_by_teammate? }`; 404 not connected; 409 ambiguous/unreadable.
+- `DELETE /api/oauth/stackadapt/disconnect` → removes the org's connection when the caller is its connector or an
+  org owner/admin (`org:accounts:manage`, consistent reads); otherwise 403.
+- Connection status for the card: the existing connected-accounts list (`platform: 'stackadapt'`).
+
+**UNVERIFIED until a real token.** StackAdapt's GraphQL reference is behind a login, so every schema name is
+assumed (listed in the header of `stackadaptReporting.ts`): Bearer auth; `first`/`after`/`nodes`/`pageInfo`;
+`advertisers`; `campaigns(filterBy: { advertiserIds })` with `campaignStatus { state }`, `advertiser`;
+`campaignDelivery` / `lineItemDelivery` / `adDelivery` with `date: { from, to }`, `filterBy`, `granularity: TOTAL`,
+`dataType: TABLE`, `... on <X>DeliveryOutcome { records(first, after) { nodes { ... } pageInfo } }` (stats read 100
+records per page, at most 10 pages; past that the answer has `truncated: true`); entity keys `campaign`/`lineItem`/`ad`;
+`metrics { cost impressions clicks ctr conversions cpa }`; GraphQL error codes `UNAUTHENTICATED`/throttling. First
+step with a token: run an introspection query and correct that file. "Line item" may be StackAdapt's "campaign group".
+
+## ENG-3308: Zoma fresh-account first-ad preflight contract tests (2026-12-09)
+
+Mock-only Jest suite (backend/src/mcp/__tests__/eng3308.zomaFirstAdPreflight.test.ts) walking unlinked -> missing prerequisites -> valid preflight -> first-ad preview/confirm through the real readiness and write gates; asserts typed refusals with next actions, no dispatch on preview, PAUSED-only first create, zero network calls.
+
+## ENG-3304: Meta launch failure-reporting contract tests (2026-12-09)
+
+Mocked contract tests prove failed Meta CREATE dispatches (4xx, rejected creative, 5xx, timeout, partial creation with failed read-back) never return success. No handler change needed.
+
+## ENG-3297: AgentSuite spend/publish approval gate (2026-12-09)
+
+Added `backend/src/services/agentSuiteApprovalGate.ts`: task-scoped approval records (requester, action class, payload hash, channel, expiry), Approve/Reject Block Kit builders (placeholder text), and request/decision/execution audit via the existing `recordAdminAudit` log pattern. Store is injected; durable store held at the database gate.
+
+## ENG-3296: AgentSuite slack-start funnel events + internal daily line (2026-12-09)
+
+Added `backend/src/services/slackStartFunnelEvents.ts`: seven typed slack-start funnel events on the existing loop-events table (loop `slack-start-funnel`, no new tables), each with product=agentsuite, org id and ms since submitted; plus pure `buildSlackStartDailyLine` for the internal ops channel. Call-site wiring follows ENG-3294/3295 flows.
+
+## ENG-3293: AgentSuite Slack Connect provisioning decoupled from Emma (2026-12-09)
+
+New `agentSuiteSlackProvision.ts`: own flag `SLACK_START_PROVISION_ENABLED` (default off), allowlist `SLACK_START_PROVISION_ALLOWLIST`, own token `AGENTSUITE_SLACK_BOT_TOKEN`; typed errors disabled/not_allowlisted/token_missing. Emma path unchanged. Dark: no caller yet.
+
+## ENG-3292: Signup intent carries a product enum (zoma | agentsuite) (2026-12-09)
+
+`zomaSignupIntent.ts` now mints/reads `<expiry>.as.<mac>` AgentSuite intents. Zoma intents are byte-identical; an AgentSuite intent is never a Zoma intent, so it cannot reach Zoma admission or the brand build. No caller wired yet.
+
+## ENG-3290: Shadow risk classification on Meta AD_CREATIVE CREATE (2026-12-09)
+
+AD_CREATIVE CREATE now logs a shadow `campaign_change_risk_shadow` classification (creative_copy_edit, reversible) after the creative is prepared and before dispatch. Telemetry only; no behavior change.
+
+## ENG-3289: Shadow risk classification on Meta event-source connect/disconnect previews (2026-12-09)
+
+`meta_event_source_connect`/`disconnect` previews now log a shadow `campaign_change_risk_shadow` classification (conversion_definition, reversible). Telemetry only; no behavior change.
+
+## ENG-3285: Re-fire escalated serial-read nudge (2026-12-09)
+
+The ENG-2863 batch-lookups nudge fired once per turn; prod session 022db146 ignored it and spent 30 one-search steps into the 40-step cap before its required `update_lead_status`. It now re-fires every further `SERIAL_READ_THRESHOLD` single-read steps (max 3 per turn) with an escalated stop-researching message that names the scheduled run's uncalled required tools.
+
+## ENG-3247: Healthy capability sweep clears stale Meta connect-time permissions error (2026-12-09)
+
+A successful ad-account read in `metaAdsCapabilitySync` now unsets `meta_oauth_health_error` (only when set against the same token), so Settings stops showing "Reconnect required" after a transient connect-time `/me/permissions` failure.
+
+## ENG-3245: Org connected-accounts list reports Meta ads capability status (2026-12-09)
+
+`GET /api/org/:orgId/connected-accounts` now returns the same `ads_capable`, `capability_warning`, `status`, `expiry_message` and `ad_account_access_needed` as the personal list for Meta ad accounts, via the shared `utils/metaAdsConnectionStatus.ts`. Portal follow-up (use these on org-only rows) is separate.
+
+## ENG-3221: Second consecutive drain-ceiling kill of a scheduled chat stays silent (2026-12-09)
+
+Zero-output scheduled runs killed by the deploy drain ceiling now get two silent requeues (was one) before an oncall issue is filed; filed issues carry `Failure Cause: drain-ceiling shutdown, N consecutive`.
+
+## ENG-3276: YouTube Ads write tool `youtube_ads_write` behind ZOMA_YOUTUBE_ADS_ENABLED=true (2026-12-09)
+
+- New tool `youtube_ads_write`, listed and routed only when `ZOMA_YOUTUBE_ADS_ENABLED=true` (and `ZOMA_GOOGLE_ENABLED=true`). In `read` it is not listed and is refused at call time, before the scope check, the paywall and any lookup. Same two-call preview -> `confirm` + `preview_token` -> apply once -> read-back flow as the other Zoma writes; metered on platform `google_ads` with the tool name; write scope required; refused on Databricks.
+- `CAMPAIGN CREATE` makes a Demand Gen campaign limited to YouTube in ONE atomic `googleAds:mutate`: own (non-shared) daily budget, campaign `DEMAND_GEN` PAUSED, ad group (no type, PAUSED, all seven `selected_channels` flags set, `audience_setting.use_audience_grouped=true` because it cannot be set later), location + language criteria on the ad group (at least one of each; no worldwide default), an optional `Audience` (age, gender, the account's own user lists, Google interest segments; no lookalike creation), YouTube video assets (reused when the account already has one) and a Demand Gen video responsive ad (PAUSED). The preview sends the same request with `validateOnly`, so Google's errors show before approval. `contains_eu_political_advertising` is required from the caller, never assumed. Bidding: Maximize clicks (`target_spend`), or Maximize conversions only when the account recorded conversions in the last 30 days; with a `target_cpa` it is sent as Google's Target CPA strategy (`Campaign.target_cpa`), because Demand Gen rejects a target on `MaximizeConversions`. Videos are YouTube ids or links only (no file upload yet).
+- `UPDATE` status on a campaign, ad group or ad of a Demand Gen campaign, and `BUDGET UPDATE`. Every ENABLE re-reads each ad group's channel controls from Google and refuses a campaign that is not YouTube only (MULTI_CHANNEL or unreadable); the preview says what is still paused and never claims live until the campaign, an ad group and an ad are all enabled. Pausing needs no check. Classic Video campaigns can be read but not changed (the API cannot).
+- Per-currency daily budget limits for Demand Gen in `YOUTUBE_CURRENCY_LIMITS` (USD, EUR, GBP, AUD, CAD, INR, JPY), max change ratio 2x, applied to creates, budget updates and enabling (fail closed when the budget cannot be read). A missing or unlisted currency is refused. **Values are provisional: confirm with Harsha.** The Search/X ceiling compares raw micros whatever the currency; that is untouched and still a separate problem for the existing Google Search and X writes.
+- Landing-page measurement: warns at the create preview, blocks at every enable preview (no override for external callers) and again, persisted, through `enforceGoogleAdsLaunchGate` (now exported from `emma/impl/adsCrmApis.ts`) when applied.
+- `google_ads_write` now refuses by campaign TYPE: it will not enable, edit, re-budget or add an ad group to a Demand Gen or Video campaign (or change their budgets); pausing stays allowed (it is the kill path when the flag is off). `googleAdsService.batchMutate` takes an optional `validateOnly`.
+- Paywall: enabling is `status === 'ENABLED'`, already a go-live write in `isZomaPublishWrite('google_ads')`; creates and pauses are free.
+- Review hardening (PR #4385): pausing works for any currency (only enabling, creating and budget changes need a limit); `BUDGET UPDATE` applies the same YouTube-only channel check as enabling; the enable and budget checks refuse a campaign with more than 50 ad groups (or 200 ads) instead of reading a truncated list; "live" needs an enabled ad inside an enabled ad group; a channel setting Google returns without `channelConfig` is read from its flags; the account currency is read live from Google and must equal the one Zoma holds; removed targets and no-op changes are refused at the preview; the create read-back also verifies the target CPA and the ad text, the result status is the one read back, and the success message names only what was verified (the audience's contents are not read back); text is trimmed before it is sent; the preview notes fewer than 3 unique headlines, long headlines or descriptions, and a logo under 144x144.
+- Unverified: nothing has run against a real account. Field names come from the v24 RPC field pages where they were reachable and otherwise from Google's v26 Demand Gen guides (the v24 REST pages were not reachable): `target_spend`, `target_cpa.target_cpa_micros`, `contains_eu_political_advertising`, `AdGroup.audience_setting`, `DemandGenAdGroupSettings`, `Audience.dimensions`, `AdGroupCriterion.{location,language,audience}`, `DemandGenVideoResponsiveAdInfo`. The live check must confirm on v24: `audienceOperation` inside `GoogleAdsService.Mutate`, `use_audience_grouped`, `selected_channels.maps`, the empty `target_spend` object, `campaign.target_cpa.target_cpa_micros` as a GAQL field, the ad text GAQL fields used by the read-back, whether Google returns `channel_config` at all, whether 1 or 2 headlines are accepted (Google's help says 3), deduplication of an existing YouTube video asset, and the 128x128 logo minimum (the API reference says 128, Google's help says 144).
+- Second review round (PR #4385): enabling re-reads the budget, channels and statuses right before the change is sent (Google has no write-time precondition, so the window is narrowed, not closed); `CAMPAIGN_CONVERSION_GOAL UPDATE` in `google_ads_write` follows the same Demand Gen / Video rule when YouTube writes are on; a failing usage meter no longer hides a write that reached Google; the create read-back ties the audience and the ad text to the resources the mutation returned; non-text `video_ids` entries are refused; the delivery diagnosis judges video policy per ad and honours Google's blocking campaign `primary_status`. A pause still needs a connected account and a payment method on file, like every Zoma write.
+
+## ENG-3276: YouTube Ads read tool behind ZOMA_YOUTUBE_ADS_ENABLED (2026-12-09)
+
+- New flag `ZOMA_YOUTUBE_ADS_ENABLED`: unset (off), `read`, `true`. Needs `ZOMA_GOOGLE_ENABLED=true`. `true` adds `youtube_ads_write` (see eng-3276-youtube-ads-write.md); `read` does not list it and refuses it at call time. Off, every Zoma surface (tool list, routing, guide, instructions) is unchanged. Production is at the 4096-character environment limit (see the LinkedIn flag note); free a property before setting it there.
+- New tool `youtube_ads_read` (read-only, closed world, Databricks-allowed). Runs fixed GAQL on the user's existing Google Ads connection (API v24): `CAMPAIGN LIST` (Demand Gen and Video campaigns, labelled YOUTUBE_ONLY / MULTI_CHANNEL / CLASSIC_VIDEO / UNKNOWN from each ad group's channel controls), `AD_GROUP LIST`, `AD LIST` (review state and the YouTube videos used), `CAMPAIGN REPORT` (TrueView views, view rate, cost per view, quartiles, optional split by YouTube surface), `CAMPAIGN DIAGNOSE` (first blocker among campaign, budget, ad group, ad review, video review).
+- Metered as one tool-use event on platform `google_ads` carrying the tool name `youtube_ads_read`; a call that reports failure in-band is not metered.
+- Inputs are ids matched against digits, dates matched against a real calendar date, and values from closed lists. There is no free-form query argument.
+- The existing Search-only diagnosis in `googleAdsService.getServingChainStatus` is untouched; `youtube_ads_read DIAGNOSE` covers Demand Gen and Video campaigns.
+- Unverified: nothing here has run against a real YouTube campaign. Most field names were checked against the v24 RPC field pages and the Demand Gen guides (written for v26); the first real read is the live check.
+
+## ENG-3274: Pure risk-policy classifier for proposed campaign mutations (2026-12-09)
+
+Adds backend/src/services/adsActionRiskPolicy.ts (shadow-only, no callers, no persistence). High-risk kinds never auto; unknown kinds fail closed.
+
+## ENG-3261: MCP manage_crm_sequence accepts exit_conditions; create defaults to exit on email reply (2026-12-09)
+
+`manage_crm_sequence` create/update now take `exit_conditions` {on_email_engagement, on_linkedin_reply}. Create defaults onEmailEngagement to [replied] unless the caller sends a list (empty list = opt out). Update writes only what is sent. Reply exits still fire only for Resend sending domains (dripSequenceWorker).
+
+## ENG-3244: ads_get_user_pages falls back to Business Manager-granted Pages (2026-12-09)
+
+- `me/accounts` returns `[]` for Pages granted through Business Manager (Facebook Login for Business),
+  so the Zoma `ads_get_user_pages` tool reported no Pages for those users. When `me/accounts` is empty
+  (and not paged), it now uses `metaService.getGrantedPages`: the same strict debug_token
+  `granular_scopes` → `pages_show_list.target_ids` lookup as the connect check/sweep (PR #4320/#4321),
+  with no 50-Page cap. It reads at most `limit` Pages.
+- Fallback results carry `source: "granular_scopes"` and a note. `incomplete: true` means some granted
+  Pages could not be read, or the lookup failed outright (never reported as a confirmed zero).
+  `truncated: true` means more Pages were granted than `limit`. Page `tasks` are not readable on these Pages.
+- Page access tokens are stripped twice: in `getGrantedPages` and again in the tool.
+- `ads_get_ad_account_pages` (promote_pages) now adds a note when it returns no Pages, suggesting
+  `ads_get_user_pages`, because promote_pages can omit Business-granted Pages. Gating is unchanged.
+
+## ENG-3236: Background mailbox group email silently stalls mid-run (2026-12-09)
+
+- **Symptom:** `runMailboxGroupEmailBackground` (backend/src/routes/crm.ts) stopped mid-list twice with
+  no error. The heartbeat went stale and the lead marked attempted before its send was left unsent.
+- **Root cause (likely):** `sendAsSender` awaited the mailbox provider (`gmailService.sendEmail` /
+  `outlookService.sendEmail`) with no timeout. A Gmail or Graph request that never settles blocks the
+  loop forever. Nothing throws, so nothing is logged.
+- **Fix:**
+  - `sendAsSender` gives every mailbox send `MAILBOX_SEND_TIMEOUT_MS` (60s). An `AbortController`
+    signal is passed through `SendEmailParams.signal` to the Gmail request options and to the Graph
+    axios config. A `Promise.race` also bounds awaits that ignore the signal, such as a token refresh.
+    It rejects with `SenderSendTimeoutError`, which is a `SenderSendError`.
+  - The background loop records a timeout like any other failed send: the lead stays owed for resume
+    and the run continues.
+  - Every exit of a background run now logs
+    `[ENG-3236] background group email stopped {reason, sent, failed, timedOut, total, runId}`. The
+    reasons are `completed`, `completed_with_failures`, `daily_limit`, `cancelled`, and `error`;
+    `error` is logged and the error is rethrown.
+  - `GET /api/crm/lists/:listId/group-email/pending` adds `backgroundStatus: 'running' | 'stalled'`
+    when a run claims the record. `stalled` means the heartbeat is older than
+    `BACKGROUND_RUN_STALE_MS` (2 min). The handler also logs a warning. The response is unchanged
+    when no run owns the record.
+- **Invariant:** `MAILBOX_SEND_TIMEOUT_MS` must stay well below `BACKGROUND_RUN_STALE_MS`. Otherwise a
+  live run that is waiting on one slow send looks stalled. A test pins this.
+- **Not done:** auto-resume of stalled runs. A new send or resume already supersedes a stale run, and
+  doing it automatically would need a resumer with its own ownership semantics. The customer portal
+  does not yet show `backgroundStatus`.
+- **Ambiguity kept on purpose:** a timed-out send may still have been delivered by the provider. It is
+  treated like every other post-dispatch failure: counted as failed and kept owed for resume. Daily
+  quota is not released.
+
+## ENG-3269: Direct-provider SDK ratchet covers legacy @google/generative-ai (2026-12-08)
+
+Added `@google/generative-ai` to the ENG-3259 ratchet module list and inventoried `src/emma/impl/searchResearch.ts` as an exception (ENG-1452 AC1).
+
+## ENG-2840: support access is per turn, not per chat (2026-12-09)
+
+A chat opened through support access (or the admin Slack channel, or a work item started by support) is also the
+customer's own chat. Support access now applies to a turn only when whoever started that turn has it: the support
+request itself, a message from the admin Slack channel, a work item started by support, and the automatic follow-ups of
+those. It is no longer read from the stored chat. Admin tools are listed only for turns with admin access.
+
+If a server-side path should act for support, pass `isDelegatedAccess` to `generateSessionResponse`. Never derive it
+from `session.delegateInfo` alone.
+
+A turn without admin access also does not read back earlier turns in which an admin tool ran (chat, sidebar, voice,
+share link): use `omitAdminTurns` wherever stored history is handed to a model. The Emma sidebar runs tools itself,
+so it checks admin access there too.
+
+Limit: only the turns that ran an admin tool are left out. A later turn in which support repeats or summarises the
+result stays readable.
+
+## ENG-3259: Direct-provider SDK import inventory + ratchet guard (2026-12-08)
+
+Added `backend/src/config/directProviderSdkInventory.ts` (12 inventoried direct LLM SDK imports with owner/review date/removal condition) and a Jest ratchet that fails on any new non-inventoried provider SDK import or a stale entry. No runtime change. Child of ENG-1452.
+
+## Zoma: the agent carries on by itself after every browser step (2026-12-08)
+
+- **Why a blocking call:** an MCP server cannot start a model turn. The only place the agent is listening is an open tool call, so `zoma_status` with `wait=true` polls the user's setup every 3 s for up to 45 s (under client tool timeouts) and returns as soon as it changes. Prod ALB and nginx idle timeouts are 600 s.
+- **setup_state and since:** every status returns `setup_state`, a 12-hex hash of what the user can finish in a browser (`setupSignature` in `mcp/zomaOnboarding.ts`). The agent passes it back as `since`, so a step finished between two calls is seen at once instead of becoming the new baseline. A wait without `since` returns the current state at once.
+- **Never mint while waiting:** polls read with `mintLinks:false`, and the plan with `getPlan(userId, {mintLink:false})`, so no Stripe Checkout session, OAuth state or funnel event is created. Only the final status read mints, as a plain call does.
+- **Plan reads:** the plan is polled only while a plan step is open, the ads question is answered, and it could be read, and only every 3rd poll (Stripe's customer search is rate-limited). A plan read that fails (`check_failed`) is "unknown", never a change; a `since` minted while the plan was unknown matches on everything else.
+- **Meta-side steps:** Custom Audience Terms and an ad-account payment method are finished on Meta's site, which Zoma's records do not show. `waiting_for=meta_custom_audience_terms|meta_payment_method` plus a numeric `account_id` reads `tos_accepted` / `funding_source` from the user's own ad account. If it is already set, the reply says Meta already shows it, not that the user just finished: a declined card still has a `funding_source`.
+- **Two "No payment method" messages:** Meta's "No Payment Method" (capitalised) is the ad account's billing; Zoma's own "No payment method on file" is the Zoma plan's card. `META_NO_PAYMENT_METHOD` in `zomaNextStep.ts` is case-sensitive to keep them apart.
+- **Metering:** an idle wait (no change) is neither billed nor counted.
+
+## Zoma: tool titles and annotations for the Claude and ChatGPT stores (2026-12-08)
+
+- **What the stores check:** OpenAI's plugin guidelines (section 6) require explicit `readOnlyHint`, `destructiveHint` and `openWorldHint` on every tool. `readOnlyHint` is false for anything that changes external state, persists an artifact (our S3 measurement report) or starts a stateful job (`call_meta_ads_insights_api` POSTs a Meta report run). `openWorldHint` may be false for a tool confined to the user's own private account; it must be true for public data, caller-supplied URLs, and writes that post to public platforms or publish content. The Meta, X and LinkedIn writes can make ads live, so they stay open world.
+- **Where it lives:** `backend/src/mcp/toolkitToolAnnotations.ts` (`READ_ONLY_TOOLKIT_TOOLS`, `CLOSED_WORLD_TOOLKIT_TOOLS`, `EXPLICIT_ANNOTATIONS`, titles). Unclassified tools default to non-read-only, destructive, open world.
+- **Hints change client behaviour:** gateways (Databricks included) use these hints to decide what needs approval. Making a tool non-read-only can make a client ask before running it, even when our own allowlist still treats it as a read.
+- **Advertised schema vs call time:** the split read and delete tools advertise only their own inputs (`ZOMA_SPLIT_ADS_TOOLS` in `metaToolkitManifest.ts`). The gateway does not check arguments against the advertised schema; only `toolAcceptsAccountId` reads it.
+- **Emma-only wording:** shared Emma descriptions mention tools and fallbacks Zoma does not have. `ZOMA_DESCRIPTION_FIXES` in `metaToolkitManifest.ts` rewrites them for Zoma only, and `zomaDirectoryListing.test.ts` checks that no description names a tool Zoma does not advertise.
+
+## ENG-2840: the usage limit now covers landing page generation and browser task starts (2026-12-08)
+
+Found by auditing what outside agents can spend. Nothing checked the monthly limit on `/api/landing-pages/v0`
+(generate, iterate, duplicate) or on starting browser work (`/api/tasks/:id/execute`, `/api/workflows/:id/run`,
+`.../rerun`), from the portal or over MCP. They now use the same admission as `/api/emma/*`
+(`requireUsageAdmission`): 429 with the usage-block copy. Publishing and reverting an existing page stay open.
+Production at the time: no account that would be refused.
+
+Blog article text booked to "system" when it came through the REST route; it now carries the customer.
+
+**Not covered.** Task revisions (`/executions/revision`) stay open: the agent engine posts there itself after a run, to
+reformat the report for email, with a token the backend cannot tell from the owner's. Gating it needs the engine to
+identify those calls first. Batch-review rejection and Slack revision requests start revisions too. Deploy can still make
+paid correction calls, but only for a draft that already exists. Scheduled runs do not pass these routes; browser tasks' image and video costs are still not recorded
+(agent engine). Knowledge base search is still not recorded (no rate in the code).
+
+## ENG-3254: Step-capped scheduled runs with no misses count as delivered (2026-12-08)
+
+A scheduled run that hits the step cap (terminationReason iteration_limit) but met every required function and keyword is now scored delivered instead of filing "Scheduled Chat Failed". session_limit pauses and capped runs with any miss still fail. Helper: backend/src/utils/scheduledRunDelivered.ts.
+
+## ENG-3226: Zoma Meta catalogs on for AgentWeb admins until Meta App Review (2026-12-08)
+
+- **Why the tools were hidden:** Zoma's Meta catalog tools need `business_management` (catalogs belong to the Business portfolio; even `act_X?fields=business` fails without it: "(#100) Requires business_management permission to access the field.") and `catalog_management` for writes. On the AgentWeb Meta app (1842366079956363) both are at Standard access. Only people with a role on the app can grant them, until App Review grants Advanced access. `business_management` alone was rejected in App Review on 2025-10-17 (Developer Policy 1.6, "not needed to support its core functionality"). Apply with `catalog_management` as the main permission and `business_management` as its dependency.
+- **Who gets them now:** `backend/src/mcp/zomaCatalogAccess.ts` turns the catalog tools on for AgentWeb admins (AW-Users `isAdmin`) or for everyone when `ZOMA_META_CATALOGS=on`. Set that only after Meta grants Advanced access. Before that, also add the payment write gate (`assertZomaWriteReady`) to catalog writes; they skip it today.
+- **Scopes on connect:** only Zoma's own connect links (state carries the `zoma` claim) ask for the two scopes. The portal link never does. They are not in `flowCfg.scopes`, so declining them does not mark the connection unhealthy.
+- **Deleting a catalog on Meta:** `DELETE /{catalog_id}` is blocked by Meta while the catalog has live product sets, unless `allow_delete_catalog_with_live_product_set=true`. Error 3970 means the caller must be an admin of the catalog. Zoma sends the override only with `confirm_in_use`.
+- **Testing:** env1 runs the separate dev Meta app (1281816352875498). Calls made through it do not count toward App Review on the prod app. Record the screencast on prod.
+
+## ENG-2840: emma_edit_landing_page no longer offers plain-language revising (2026-12-08)
+
+Every revise call failed: the tool sent `instructions` where the generator's iterate route requires `message`. Sending
+`message` would not have fixed it. Iterate edits the page in the generator, not on `draft/agentweb-preview`, so the
+preview would not show the change and `publish: true` would ship whatever else the draft held.
+
+The tool now previews, publishes or reverts only. An edit is written with `list_landing_page_files`,
+`read_landing_page_file` and `update_landing_page_files`. A call that still passes `instructions` changes and publishes
+nothing, and says so. A preview answer now carries `build_status` (and `build_error`), and takes the `commit_sha` of the
+staged change so an older build is not shown as the preview.
+
+Found in review and fixed with it:
+- With `instructions` gone every publish of a page looked identical, so a second one was refused for 10 minutes. The tool
+  now counts as safe to repeat, like `publish_landing_page_changes`.
+- A key with `content:publish` and `tools:execute` is now offered the page list, file and publish tools in `tools/list`
+  (many clients can only call listed tools). A key without `tools:execute` could not call them and is no longer offered
+  the publisher.
+- A call carrying both `instructions` and `revert_last_publish` is refused rather than rolling the live page back.
+- `update_landing_page_files` could fail with "Not Found" right after a publish: the draft it had just recreated was not
+  visible to GitHub yet. That 404 is now retried, only when the branch was created by the same request.
+
+**Found, not fixed.** When publish answers `draft_behind_main`, it says to re-run the edit, but
+`update_landing_page_files` does not rebuild the draft on `main`.
+
+## ENG-3256: classify LinkedIn "Unable to obtain activity for urn" as config (2026-12-07)
+
+All five post-#4222 `tool-failure:linkedin_manage_post:bug` samples (Dev-AW-LoopEvents, 12-03..12-07) are one daily scheduled `list_comments` on `urn:li:share:7527955882241044480`, which LinkedIn can no longer resolve. None carry the ENG-3176 "Syntax exception in path variables" signature. A deleted/inaccessible post is a missing resource, so `classifyToolFailureType` now returns `config` for it (`backend/src/utils/toolFailureType.ts`). Historical rows are not backfilled.
+
+## ENG-3216: classify load_browser_cookies "unavailable" results as config (2026-12-07)
+
+Post-deploy, every load_browser_cookies failure (Dev-AW-LoopEvents, 12-03..12-06, 6/6 sampled) was the #4285 honest "Browser tools are not available in this session" result, still tagged failureType=bug. These are sessions with no cookie-capable browser, an environment gap; CONFIG_RE in backend/src/utils/toolFailureType.ts now matches both unavailable wordings. Real injection errors stay bug.
+
+## ENG-2840: custom domains stay with their account, and a site settings save writes only what changed (2026-12-07)
+
+**Custom domains.** `addCustomDomain` refuses a host whose registrable domain already has an `AW-CustomDomains` record of an
+account outside the caller's organization (the portal route and the reachability job both pass through it).
+
+- "Registrable domain" is `tldts` with private suffixes, so two owners under `github.io` or `co.uk` stay separate.
+- A record of any status counts, so whoever adds a name first holds the domain, DNS proven or not. Two separate accounts that
+  share one domain on purpose, or one person's old and new account, need support.
+- Not counted: a record on the project being added to (a colleague who connected it may have left), and a row the
+  reachability job claimed but never confirmed (`unconfirmed`).
+- A bare suffix (`co.uk`, `github.io`) is refused. Two adds at the same instant can both pass.
+- The lookup reads the whole table (no index by domain). Move it to an index if the table grows large.
+- Adding again a host the caller already has on that project is always allowed.
+- Not covered: a domain attached in Vercel with no record, and page records with no domain record. A record stays with the
+  account that added it when its page is transferred or that person leaves, so it can still add names under that domain.
+
+**Site integrations save** (`saveIntegrationsForPage`).
+
+- A variable sent back as listed is left alone, so a save no longer deletes and recreates every variable or widens its
+  targets. It still redeploys, so saving again retries a redeployment that failed.
+- A reCAPTCHA key to be written must be letters, numbers, `-`, `_`; otherwise 400 and nothing is written.
+- The landing page router and service, and the domain routes that call Vercel, log an error's stack, code and the
+  provider's explanation (`utils/errorForLog`): a request error object carries its headers and body.
+- Not changed: renaming a variable's key in the screen still leaves the old key in place.
+
+## ENG-2840: failed Google and ClickUp sign-in and Ads calls no longer carry their request (2026-12-07)
+
+An HTTP client error holds the request it made, headers, body and query string included, and callers log or pass on that error.
+
+- `utils/scrubHttpError` takes the request off the error where the call is made: Google Ads (API calls, account list,
+  location search, token refresh, code exchange), the Gmail, Drive and YouTube sign-in exchanges and profile reads, the
+  YouTube adapter (every call and its token refresh), the ClickUp code exchange, token check and service calls, and the
+  Gemini code-execution call that carries the platform key.
+- The same error object is rethrown, so code that reads `err.response.data` is unaffected. `err.config` now holds only
+  method and the address before any query string.
+- Gmail calls made through `google-auth-library` are left to the library, which redacts its own errors.
+- Calls to other providers are not changed, and some of them still log whole request errors.
+
+## ENG-2840: the app checker's seed could not write to its local database (2026-12-07)
+
+From 2026-12-04 Opslane reported `base didn't boot: seed: seed failed (exit 1)`. Run locally, the seed's sign-up answers
+500 with `Protocol "http:" not supported. Expected "https:"`.
+
+- `services/db.ts` gives the AWS SDK v2 global config a keep-alive **https** agent (`utils/awsHttpOptions.ts`, ENG-749). Only
+  `DYNAMODB_LOCAL_ENDPOINT` turns it off (ENG-2598). The checker sets `DYNAMODB_ENDPOINT`.
+- `.opslane/aws-local.cjs` now gives DynamoDB clients an http agent when the endpoint is plain http. It runs only in the
+  checker; production does not load it.
+- The same happens on the commit before the first failing runs, so no application change is shown to have started it.
+  What differed on the checker's side before 2026-12-04 is not known.
+
+## ENG-3251: merge-evidence.sh treats Opslane "couldn't verify this commit" as an abstention (2026-12-06)
+
+- Pass 4 abstention allowlist gains a fifth Opslane neutral title, "Opslane couldn't verify this commit" (summary: "This check doesn't block the merge."). It failed the gate on #4343, #4141, #4344.
+- Match is still app slug + name + neutral + exact title; failures and other titles still block. To undo, remove the title from OPSLANE_NOOP_TITLES.
+
+## ENG-3243: navigate_to no longer rejected when destination is omitted (2026-12-06)
+
+Dropped `destination` from navigate_to required args; the handler already defaults to Connected Accounts. Regression test in backend/src/emma/__tests__/navigateTools.contract.test.ts.
+
+## ENG-3230: update_clickup_task tool (2026-12-06)
+
+Emma can now edit existing ClickUp tasks: name, description, status, priority, due date, and schema-validated custom fields (PUT /task + POST /task/{id}/field/{field}). Share-link sensitive + third-party-write classified.
+
+## ENG-3229: the forced time-limit wrap-up could end with no answer at all (2026-12-04)
+
+Symptom: after a slow tool, a turn was forced to wrap up with minutes still on the clock and replied only "I hit the time limit for this request before I could finish everything".
+
+Cause: the wrap-up call keeps offering the tools with `tool_choice: 'auto'` (a history with tool blocks is rejected by some providers without a tool list) and discards any call. When the model called a tool and wrote nothing, the empty-synthesis retry was suppressed ("the turn's time budget is spent") even with 170 to 300 seconds left. Production, 14 days to 2026-12-04: 19 time-budget wrap-ups, 8 of them ended this way.
+
+What does not work (probed on the live models through `callLLM`): `tool_choice: 'none'` (gemini-3.8-flash still returned a tool call; Claude returned nothing when it wanted a tool), and removing the tool list while the history keeps its tool calls (gemini still called).
+
+Fix: when a time-limit wrap-up returns only tool calls and a call still fits before the hard cap, ask once more with the history rewritten as plain text (`core/plainSynthesis.ts`) and no tools. The extra call runs at most once a turn, is sent once with no retry inside one wall-clock deadline (a retry with the full timeout could run past the hard cap, and the SDK timeout stops at the response headers), and is skipped after Stop, at the session limit and on work-plan answer turns. A reply that imitates the rewritten tool lines or repeats the instruction is discarded. The call is metered, counted against the session limit and added to the message usage. The step-budget wrap-up is unchanged: it has its own report of what ran (ENG-2778, ENG-2854). 7 further empty endings in the same 14 days came from that path.
+
+## ENG-3229: reading one ClickUp task downloaded the whole workspace (2026-12-04)
+
+Symptom: a customer's agent turns on ClickUp tasks kept ending in "I hit the time limit" and needed "continue" again and again.
+
+Cause: `readClickUpTask` called `listTasks`, which pages every task in the workspace and then fetches each task without attachments one by one (the list pages do not carry them), and it did that again for every file in the call. In a 718-task workspace that is about 700 requests and 60 to 80 seconds per task; production reads of 4 and 5 tasks took 284 to 413 seconds, and one ran 700 seconds, past the 10 minute turn cap. Knowledge base search and the file listing paid the same cost.
+
+Fix: `listTaskSummaries` (list pages only, one request per 100 tasks) for reads, search and the file listing; one read call fetches the list once and then only the tasks asked for. `listTasks` (with the per-task attachment fetch) is used only by the Knowledge Bases page route, which shows attachments. The file listing no longer reports `attachmentCount`.
+
+Second defect: a task read carried no custom fields, so the agent said tasks lacked values they had. `readTaskContent` now lists every custom field (`utils/clickUpCustomFields.ts`). ClickUp documents how to write each field type but not what a read returns; drop-down values are accepted as option id or order index, and unknown shapes are shown raw.
+
+Not changed: tasks are still matched by name (the first of several tasks with the same name wins); the Knowledge Bases page is still slow in large workspaces.
+
+## ENG-3226: No Zoma client lists the catalog, business-Page and Ad Library tools (2026-12-04)
+
+The Databricks-only hide (`DATABRICKS_UNLISTED_TOOLS`, 2026-12-02) left the same tools listed in Claude, ChatGPT, Codex and Cursor, where they fail the same way: the Meta call uses the customer's own token, whatever the client.
+
+- Catalog, product, product-set, feed, feed-rule, catalog event-source and business-Page tools (15 reads, 16 writes) all start by reading the ad account's Business portfolio, which needs `business_management`. `meta.marketingScopes` does not request it (removed 2026-03-11, `a8eaf7d182`), and AgentWeb has not applied for it in Meta App Review (Manan, 2026-12-03), so no customer can grant it. Product writes would also need `catalog_management`.
+- `ads_library_search` is refused for the app itself: code 10, subcode 2332004, "Application does not have permission for this action". Undocumented; it needs a check by an admin of Meta app 1842366079956363.
+- Prod usage events (`Dev-AW-LoopEvents`, loop `emma-mcp`, 2026-07-10 to 2026-12-03, 33,829 rows): no `mcp_tool_used`, `mcp_tool_failed` or `mcp_write_executed` row for any of the 32 tools. A control query with the same filter found 220 rows for `zoma_status`, `ads_get_ad_account_pages` and `meta_event_source_get_health`.
+
+`ZOMA_UNAVAILABLE_TOOLS` in `mcp/zomaUnavailableTools.ts` replaces the Databricks set. `toolkitManifest` leaves them off every `tools/list` (signed in or not, REST and MCP), and the gateway refuses a direct call before any Meta call or metering with a plain reason. The connect instructions no longer offer "seeing competitor ads". The refusal's next step tells the agent not to retry or call `zoma_status` (otherwise "permission" in the message routed it to the setup fix). `meta_event_source_get_health` stays. The tool code and its use-when lead-ins are kept; the catalog suites pass `unavailableToolMessage: () => null` so they still cover gating and metering for when the tools return.
+
+To bring tools back: Meta approves Advanced Access for `business_management` and `catalog_management` (catalogs), or the Ad Library refusal is resolved; add the scopes, remove the names from the set.
+
+Rollback: revert the merge commit.
+
+## ENG-2840: removal requests stay inside the caller's own Vercel project and domains (2026-12-04)
+
+**Why.** An environment variable id and a main domain that a caller names are put into Vercel URLs signed with the team token. The HTTP
+client's URL parser reads more as structure than the old code assumed, so such a request was not confined to the caller's own project.
+(File paths into GitHub URLs are covered by the landing page file path note.)
+
+**Rule.** An id or domain a caller names is checked against what the caller's own project lists before it is used, and goes into a Vercel
+URL through `utils/urlPathSegment.ts`.
+
+**Behaviour changes.**
+- Saving integrations with a removal that names an environment variable id the project does not list answers 400 and writes nothing.
+- Removing a page subdomain needs a main domain attached to the page's project (403 otherwise), as setting one already did. A page left
+  with a prefix after its main domain was removed needs that domain attached again first. A page record with a prefix and no Vercel project
+  answers 400.
+
+## ENG-3241: Settings no longer says "Reconnect required" for ad-account access refusals (2026-12-03)
+
+For `ads_scope_tier: 'asset'` the app permission is granted but the ad account has not given the person
+access, so reconnecting the same login cannot fix it. `GET /api/oauth/connected-accounts` now labels that
+row "Ad account access needed — ask an admin to add you in Meta Business Settings" only when the
+asset-access warning is the one returned (declined permissions or a failed permissions check outrank it)
+and the stored token is not expired; otherwise it still says "Reconnect required". The row stays
+`disconnected`. The twice-daily sweep now re-checks the tier on every denied probe and saves a definitive
+answer that differs, so the label follows Meta when the missing grant changes.
+The same row, and no other, carries `ad_account_access_needed: true`; the customer portal words its badge
+and teammate hint from that field instead of matching the label. The field is omitted otherwise.
+The customer portal has to keep this label on org-merged rows (separate portal PR).
+
+## ENG-3237: keep the Meta wrong-Page verdict consistent across sweep and reconnect (2026-12-03)
+
+Two gaps left after agentweb#4321. The twice-daily sweep applied the incomplete-Page-list rule to the
+config it read before the Page lookup, so a reconnect landing mid-lookup could be overwritten (verdict
+lost, or a cleared one restored); the rule now runs on the fresh read inside the persist callback. A
+reconnect whose Page lookup failed carried `has_meta_pages: false` over but dropped
+`existing_ads_page_id`; the Page ID is now carried with it.
+
+A reconnect also carries `meta_page_count` with a carried-over Page list, which the Zoma ad CREATE gate
+reads. The sweep writes no Page answer when the stored access token is no longer the one its lookup used.
+
+A failed lookup of the Pages an account's existing ads use is now "unverified" (`getExistingAdPageIds`
+returns `undefined`), not "no ads" (`[]`). On a complete Page list the sweep and reconnect used to lift
+a recorded wrong-Page verdict when that lookup failed; both now keep it unless the recorded Page is
+among the readable Page IDs.
+
+## ENG-3234: zoma_status offers a Meta reconnect when the ads permission is missing (2026-12-03)
+
+- A Meta connection whose `granted_scopes` lacks `ads_management` (or has none recorded) reads fine, but the write gate (`metaToolkitWrites.ts`) refuses every change and tells the user to "run zoma_status for the link". zoma_status said "All set" with no link.
+- `getZomaReadiness` now sets `meta.reason: 'meta_reconnect_for_changes'` and a fresh Meta connect link (auth_type=rerequest) when any connected Meta ad account lacks the grant. The checklist adds "[ ] Meta permission to change ads", `next_step` is the reconnect text, and `writes_enabled` is false unless some account has the grant.
+- `meta.ready` is unchanged, so the device flow and reads behave as before. Read-only (Databricks) callers never get the step.
+
+## ENG-3234: Zoma emails and browser pages carry the zomamcp.com look (2026-12-03)
+
+- New `backend/src/services/zomaBrandKit.ts`: the site's colours, mark and type, an email frame and a page frame.
+- Emails: password reset (Zoma accounts only), waitlist invite, weekly report, measurement report and trial reminder. Links are unchanged; the trial reminder gains the subject as a heading and a clickable cancel link.
+- Browser pages: connect steps, account pickers, checkout result, unsubscribe, X Ads result and the measurement report page. The pages' Content-Security-Policy is unchanged (no external requests), so they use system fonts.
+- The email logo is `public/zoma-email-logo.png` on the customer portal (`CUSTOMER_FRONTEND_URL`). Ship the portal change first, or emails show the alt text "ZOMA" until it lands.
+- AgentWeb and Emma emails are untouched; a test pins the AgentWeb reset email byte for byte.
+- Measurement report email: laid out for a person (figure tiles, one block per finding) in `mcp/zomaMeasurementEmail.ts`. The agent-facing `summary` and report data are unchanged; tool names and agent instructions no longer reach the email or the full report page a person opens, and that page's tables fit narrower screens.
+- Weekly report email: charts and up/down tones use the Zoma palette instead of Meta blue and Google green.
+- Finish pages: politer wording, with "go back to your agent" set apart as the next step. X Ads no longer prints "zoma" in lower case in two of its messages.
+- LinkedIn connect page: the Zoma account stands on its own, then the warning, then the account list; the "only reads your accounts" line sits under the button. Nothing about who can connect what has changed.
+- The Zoma waitlist invite and the weekly report's docs link now go to https://zomamcp.com instead of the Zoma page inside the AgentWeb docs site.
+- Phones: the four-across figure tiles and the email frame are drawn tighter so they fit a 360px screen, and the weekly report puts figures two across once an amount reaches 10,000.
+- An expired AgentWeb Meta connect link routes as it did before; only Zoma links are routed after expiry. The measurement email's plain-text part puts Meta's objective codes in words.
+
+## ENG-3234: Zoma page titles stay smaller than the logo (2026-12-03)
+
+- Zoma browser pages (`ZOMA_PAGE_CSS` in `services/zomaBrandKit.ts`): the title is now 1.35rem, under the 1.55rem ZOMA wordmark; it was 1.65rem and outweighed the logo on phones.
+- Full measurement report page: the title is now 21px, under the 22px wordmark in its header band (was 28px).
+- CSS only. The same change for the portal's Zoma screens is customer-portal#1353.
+- Zoma emails (`ZOMA_EMAIL_STYLE.heading`): the title is now 20px (was 24px), below the ZOMA logo.
+
+## ENG-3234: the Zoma agent guide no longer says billing is off (2026-12-03)
+
+- `backend/docs/meta-toolkit-skill.md` (served at `/api/meta-toolkit/skill.md`) told agents "Billing is not enabled yet; usage is only recorded." Billing is on in production. It now says making ads live needs the Zoma plan, that `zoma_status` shows the plan line and its link, and that reads, drafts and paused creates are free until the plan starts.
+- A write refused for the Zoma plan is relayed as given (it states the price); only a Meta connection refusal sends the agent to `zoma_status`.
+- Text only; no code change.
+
+## ENG-2840: a leaked Zoma ad-account connect link could be renewed for ever and worked on all three platforms (2026-12-03)
+
+**Was.** The Meta, Google Ads and LinkedIn Ads connect links `zoma_status` hands an MCP user are bearer
+links: the signed OAuth state (10 min Meta, 15 min Google and LinkedIn) names the user. The public
+failure pages minted a new link with a fresh lifetime, and the state plus an `error` parameter (or a
+junk code) was enough to reach them. Pages after an account picker, including Meta's Facebook Page
+blocker, re-issued links too. A state did not say which platform it was for, so each of the three
+callbacks also took the other two's.
+
+**Now.** The first link's signed `iat` rides every re-issued state and picker token as `chainIat`.
+These browser pages offer a new link only within `ZOMA_REISSUE_WINDOW_SEC` (one hour) of it; after
+that they keep their title and text and send the user back to their agent. A state that cannot be
+dated gets no new link. Links the agent asks for start a new chain. Helpers: `mcp/zomaSetupLinks.ts`.
+The log shows `outcome: rejected, reason: reissue_window_over` on `meta_link`, `google_link` or
+`linkedin_link`.
+
+Every MCP connect state, first or re-issued, is minted through `zomaMcpStateClaims` and names its
+platform in `zomaPlatform` (`meta`, `google_ads`, `linkedin_ads`). A callback given a state that
+names another platform shows its invalid-link page and exchanges, connects and offers nothing
+(`reason: other_platform_state` on `meta_callback`, `google_callback` or `linkedin_callback`). A
+state that names none is accepted, so never write these claims by hand; the window test scans the
+source for that.
+
+**Upper bound.** The window limits when a new link may be offered, not how long that link lives. The
+last one can be opened until just under 70 min (Meta) or 75 min (Google, LinkedIn) after the first,
+at its own platform's callback, and an account picker reached then lasts 10 more minutes. For a chain
+begun before the deploy, "the first" means its last undated state (see Deploy). A new page here that
+offers a connect link must pass `chainIat` on.
+
+**Deploy.** No data change. States and pickers signed before the deploy have no `chainIat`, so their
+own `iat` starts the chain; their states name no platform, so all three callbacks still take them
+until they expire (15 minutes at most). Older instances ignore both claims, so a connect in progress
+survives a rolling deploy in either direction. Until the last of them is gone, they still renew
+without limit and take any platform's state, and a state they sign has neither claim.
+
+**Checked, unchanged.** Device-flow retry links are `continue` tokens that open nothing once the
+device record expires (`/done?canceled=1` still re-signs the token itself). The X Ads pages never
+offer a new link; its 15-minute start link can start an X authorization that stays pending for
+another 15 minutes.
+
+**Not covered.** Within the window the link is still a bearer link, not bound to a browser, and can be
+used more than once; Meta and Google connect a single account with no confirmation page (LinkedIn
+names the Zoma account and waits for Connect).
+
+## ENG-2840: Unipile account ids and paths stay inside the caller's own accounts (2026-12-03)
+
+Every Unipile call runs under the one platform API key, so the provider does not scope anything to a
+customer: our checks are the only boundary. Several entry points trusted an account id or a path id
+from the caller.
+
+### Rules for new code
+
+- Build the Unipile client only in `linkedInOutreachService.getClient()`. It wraps
+  `client.request.send` (`utils/unipileIds.ts`), which every SDK resource goes through, and refuses
+  a path segment that could change which endpoint is called. The SDK does not encode segments.
+- An account id that comes from a request, a tool argument or a model must pass an ownership check
+  before it is used: `resolveLinkedInAccountForWrite` (own or org-shared) for use,
+  `findOwnUnipileAccount` (own record only) for disconnect and reconnect.
+- Site-wide accounts serve background work (sequence steps, enrichment), the list-wide connection
+  sync, the prospect preview and the Emma read actions that fall back to them. A send a person asks
+  for never borrows one.
+- A `list_id` or `lead_id` from a model must pass `canDestructiveCrmList` before anything is
+  written to the lead.
+- Never use `list.linkedInAccountId` as stored. Ask `resolveListLinkedInAccountId(list)`; null means
+  the list has no usable assignment.
+- A send on a CRM list asks `isSendRefusedOnLapsedList` before it picks a sender. Falling back to
+  another account is for reads and drafts only.
+- To disconnect a LinkedIn row, ask `planUnipileDisconnect` which id to revoke and which rows stop
+  working. Two rows can name one Unipile account.
+- The Unipile SDK drops the HTTP status of a failed request and keeps only the response body. A
+  status is known only if the body states it (`structuredError.status`).
+
+### What changed
+
+- Disconnect and reconnect act only on a row of the caller's own record; anything else answers 404
+  (disconnect) or 403 (reconnect). A legacy row answers to either of its two ids and the provider is
+  called with Unipile's id. Removing a legacy row that a later row has replaced leaves the provider
+  account alone.
+- A profile URL is reduced to the segment after its first `/in/`, the same one the profile cache
+  keys on. A request refused by the path check is not cached.
+- Adding an account the user does not already hold needs all of: a well-formed id, not a site-wide
+  account, not on a teammate's record, no cached connections or sent invitations under the id, and
+  either a provider record created in the last 30 minutes or "not found" on every lookup (the
+  provisioning-delay placeholder). Any other lookup failure answers 503 and the user connects again.
+  Cached rows outlive a disconnect and nothing deletes them. Saving an account the user already holds
+  is unchanged.
+- The account assigned to a CRM list holds while the list owner has it on their record, or a current
+  member of the owner's org has it and either shares it with the org or may still change the list
+  (org owner, org admin, listed CRM editor). Otherwise every reader treats the list as having no
+  assignment; the stored value is left in place. So after a list changes hands the former owner's
+  account stops being used, and sync and drafts fall back to the acting user's own account where
+  they already did for an unassigned list, without a separate notice (sends: next item). The lead
+  connection sync and the Emma conversation-status read report that the assigned account is no longer
+  available, the connected-leads filter returns nothing and the connection-alert cron skips the list.
+  A member who left and kept the list keeps its assignment.
+- On a list whose assignment has lapsed, no other account is quietly sent from. The CRM invite route
+  and Emma `send-invite` with `list_id` refuse when no account is named, since the sender would have
+  come from the list, and when the lapsed one is. The CRM message route and Emma `send-message` /
+  `send-inmail` with `list_id` refuse when the lapsed one is named. An account named on purpose, the
+  sender's own included (the portal fills in the user's default, on any list), sends as on any list.
+  The refusal has code `list_linkedin_account_unavailable` (HTTP 400 on the routes) and asks for
+  another account in the list settings. A list with a working assignment, or none, behaves as before.
+- A message typed in the CRM goes from the account named, or else from one of the sender's own. It no
+  longer falls back to a site-wide account; a user with none is asked to connect one.
+- When the list's account cannot be checked (a failed read), invite-note drafting, lead details and
+  the follow-up read use the acting user's own account; the conversation-status read reports
+  connection state as unknown. The three lead reads say it could not be checked (lead details only
+  when it would otherwise answer "not connected").
+- Anyone who may change a list can give it one of their own accounts or clear it. Either id of a
+  row on their record is accepted and the list stores Unipile's; before, a legacy row was turned
+  down under the id the portal sends.
+- Emma `linkedin_outreach` refuses a named account the caller may not use, for every action.
+- `POST /api/crm/check-linkedin-connections` takes the account from a list only if the caller can
+  read that list.
+- Admin assign refuses a malformed id.
+- Emma `send-inmail` still sends, but records on a lead only when the caller may change its list.
+  `update-conversation-history` refuses otherwise. `withdraw-stale-invitations` still withdraws,
+  but records nothing on a named list the caller may not change.
+- The org-share guard (disconnect route and Emma `revoke_linkedin_account`) covers every row of the
+  user that the revoke would cut off.
+- Emma `revoke_linkedin_account` revokes Unipile's id for a legacy row and pauses actions queued
+  under any id that goes out of use. For a replaced legacy row it removes the row only and says so.
+- The shared profile and company caches ask the provider under the id with surrounding spaces
+  removed. A failed or empty lookup is served again only to the same spelling, because the cache key
+  lower-cases ids.
+- Neither shared lookup cache stores a failure of the account that made the lookup (auth status,
+  rate limit, or wording or error type naming a disconnect, credentials, checkpoint, restriction or
+  removed account) or a timeout; the next lookup asks the provider. Server and validation faults and
+  an unknown target are cached as before. The rule is `isCacheableUnipileLookupFailure`.
+- `listUserOwnedUnipileAccountIds` returns both ids of a legacy row, Unipile's first (pass
+  `oneNamePerAccount` to count accounts). The CRM sent and received invitation lists and the daily
+  quota accept either, and default to Unipile's.
+
+### Assumptions to confirm against the live provider
+
+- A hosted-auth "create" connection always yields a new account whose `created_at` is current.
+- An account that is not yet provisioned answers 404, with `status: 404` in a JSON body, not another
+  error. The body reading is covered against the real SDK and a local server
+  (`unipileAccountLookup.sdk.test.ts`); what the provider actually sends is not.
+
+If either is wrong the symptom is a refused first connection; refusals are logged as
+`Refused to add account`.
+
+The error types and wording that mark a lookup failure as the account's own, beyond a 401, 403 or
+429 status, have also not been seen from the live provider.
+
+### Not covered
+
+- Account records saved before this change are not re-checked. Whether another customer outside the
+  caller's org already holds an id cannot be answered without an index on Unipile id, which is a
+  data-plane change. For an account with nothing cached yet, the 30-minute window is what protects it
+  across orgs.
+- A cached failure cannot be overwritten before it expires, so while one lasts, other spellings of
+  the id ask the provider each time.
+- Asking the CRM sent-invitation list for a legacy row by its stored id answers an empty list, as
+  before: the cache is filed under Unipile's id.
+- The lapsed-list refusal needs the list to be named: an Emma send without `list_id` consults no
+  list. A send that names the sender's own account still goes. A CRM message that names no account
+  goes from the sender's own, because no message path takes its account from a list.
+- An account stored under a legacy id is still named by that id when a send names none, as for
+  invitations before.
+- Sequence steps and the list-wide connection sync still fall back to a site-wide account for a user
+  with none of their own, as before.
+- In the customer portal (separate repo) the list settings offer to clear an assignment only when
+  the assigned account is one of the viewer's own, so a lapsed one can be replaced there but not
+  cleared; the API accepts the clear. After a legacy row is assigned the settings do not mark it as
+  the list's account, since the list holds Unipile's id.
+
+## ENG-2840: sockets check delegate tokens, and the Stripe and ClickUp callbacks trust only their own state (2026-12-03)
+
+- A delegate token was checked against the accounts over HTTP only. The socket handshake (sandbox delegates included) and the socket chat
+  handler now ask the same question (`delegateTokenStanding` in `middleware/auth.ts`): the delegator is still an admin or an assigned
+  contractor, nothing has revoked the token since, and it has not expired.
+- A socket stays open after its handshake, keeps the customer's room and can hold a voice call. For delegate sockets only
+  (`services/delegateSocketGuard.ts`), `live:start` and `live:text` ask again and every open socket is re-checked once a minute; audio
+  chunks are not checked. A definite refusal drops the socket and ends its calls. A failed account read is not a refusal: the voice event or
+  chat message is refused, the socket stays. So access withdrawn on an open socket can last up to a minute (longer only while reads fail;
+  expiry is always enforced). A dropped client does not reconnect by itself.
+- A socket's calls are closed by asking the voice service which sessions it owns (`closeLiveSessionsOfSocket`), not from the list kept on the
+  socket: with the account check ahead of a start, a superseded start used to drop the newer call from that list, and a failed restart already
+  did. A superseded start leaves the list alone and says nothing about a check that failed late.
+- The Stripe Connect callback has no session, so its signed state alone names the account. States now claim `integration: 'stripe-connect'`
+  and the callback requires it. A connect link opened before this shipped (states live 15 minutes) answers "invalid state"; starting the
+  connection again works.
+- The ClickUp callback redirected the code to a frontend read from an unverified state. It now reads only a state we signed, and
+  `/init` and `/callback` allow only our own frontends (`utils/ownFrontendOrigin.ts`): `CUSTOMER_FRONTEND_URL` and `FRONTEND_URL`,
+  `agentweb.pro` and `hireemma.ai` (one subdomain level) over https, loopback, an IP address equal to `BACKEND_URL`'s, and tunnels or private
+  networks with the CORS list's developer opt-in. Everything else, `agentwebforms.com` included, goes to the configured portal. A test
+  environment whose portal is anywhere else must set one of the two variables to it.
+
+Rules: a callback without a session must require a claim only its own flow signs, and must not take a destination from anything it has not
+verified and checked against our own origins. A check made at a socket handshake has to be repeated while the socket stays open.
+
+## ENG-2840: a page created by an outside agent must find its folder empty on the live branch (2026-12-03)
+
+**Why.** A sub-page is committed straight to the live branch at `app/<slug>/`. The refusal added with the publish scope looks at page
+records, and a repository can hold files no record knows of (a route that came with the site's first generation, or added by hand). Page
+creation needs no publish scope, so an outside agent could replace such files.
+
+**What.** For outside callers only: before anything is recorded or generated, and again right before the commit, `app/<slug>` must not
+exist on the live branch. Anything but a clear "not found" refuses. A name that yields an empty slug is refused too.
+
+**A refusal after generation keeps no page.** A failed record would keep the address: `getDeploymentStatus` reads a failed page as
+deployed once its URL answers, and deleting it removes `app/<slug>/`, which here is not its own. So the record is archived, the repository
+is not touched, and the v0 chat is freed (otherwise a later in-product build of the name would commit the outside agent's page).
+
+**Behaviour changes (outside agents only).** A build that committed and then failed leaves its folder behind, so a retry under the same
+name is refused; choose another name. A GitHub error that stays through three looks, or a platform GitHub
+token that cannot be read, refuses the build (502). In-product creation is
+unchanged.
+
+**Not covered.** The folder is looked at, not the address (a catch-all route can answer it today). Shared files the platform writes during
+a sub-page build. Pages Emma builds inside a turn an outside key started carry no outside mark.
+
+## ENG-2840: outside agents publish directly only with the content:publish scope (2026-12-03)
+
+**What was wrong.** Every direct publish by an outside MCP agent was refused as an "unattended scheduled run". The MCP server puts the
+connection's transport session id in `context.sessionId`; `refuseUnauthorizedScheduledPublish` (and, over the self-call header, the
+publish routes) looks that id up as a chat session, finds none and refuses. It failed closed, but with a misleading message.
+
+**What it does now.** From an external caller, a publish-class call (`isPublishCall`), `revert_landing_page_publish`,
+`delete_landing_page`, and `emma_edit_landing_page` with `publish` or `revert_last_publish` go through
+`mcp/server/externalPublishGate.ts` instead (`liveAction`): an `aw_` key holding `content:publish` only (OAuth refused), a `[mcp_publish]`
+log line (ids only), and a last-moment strongly consistent re-read of the key. Publishes and removals are limited to 10 per account per
+rolling hour. The same publish or removal is refused while it runs, and for an hour when we stopped waiting for it during the write (10
+minutes when we stopped before it). A social or blog post
+(and `emma_edit_landing_page` with `publish`) is also refused for 10 minutes after; a landing publish, session tracking and a removal are
+not, because repeating them writes nothing twice. A route that answers `success: false` after the key was re-read still costs its slot.
+Rollbacks are not counted. The handler gets no `sessionId`, so no `X-AgentWeb-Session` header travels. Emma, scheduled runs, the Claude
+plan route and the internal token are unchanged.
+
+**The key is re-read on both sides of the self-call.** The gate puts the key id on the handler context; `mcpFetch` signs it into the
+self-call token (`_opk`, trusted only on `_svc` tokens). `publishRevalidationForForwardedRun` rebuilds the check from it, so the landing
+publish, rollback, session tracking and delete routes and the posting adapters read the key again immediately before they write.
+
+**Blog destination.** Emma's in-product blog publish sends a post to AgentWeb's own CMS when that credential is configured, and falls back
+to shared Webflow or WordPress credentials. An outside agent's publish uses only the account's own Webflow or WordPress connection.
+
+**Creating over a live page.** A page that is not `deployed` and not mid-build does not count as taken when a page of the same name is
+created or duplicated, so the new build wrote over the live version (a page with unpublished changes sits in `draft`, or `failed`). Outside
+callers are refused. The page building tools hand the outside flag to `mcpFetch` (`pageBuildCtx`), which signs it into the self-call
+token (`_ext`, trusted only on `_svc`). The generate and duplicate routes refuse before writing anything when their own look finds the
+page, and `findReusablePageForRoute` refuses again on the read it decides from (a refusal there can follow the lead-list step). Any
+non-reused page at that address that has a URL counts, so a new page whose first build failed or was abandoned also refuses a retry under
+the same name. Records without a `siteId` count too: only a page known to sit in another repository is ignored, and without a `site_id`
+every site of the account is looked at. An outside agent's sub-page never goes to the coding-agent engine (`CODING_AGENT_SUBPAGES`, not
+set in production), which merges the whole draft branch into the live one by itself. It does so for the account holder's own builds too,
+including changes staged there earlier: settle that before setting the flag. Files in a repository that have no page record are not
+detected.
+
+**Direct writes to a live page.** `edit_landing_page_file` committed any content straight to `main` (also the default) for any key or
+sign-in. Outside callers must now name `draft/agentweb-preview`; publishing it goes through the gate.
+
+**Also fixed.** A live MCP session was reusable by any credential of the same user, while handlers read the opener's key scopes.
+`ownsLocalSession` now requires the same auth method and, for API keys, the same key; others get 404 and reinitialize, and cannot end it
+with `DELETE /mcp`. A second OAuth sign-in of the same user still matches. A session that exists only in the shared store (not live on the
+instance) is still rehydrated or deleted by user: neither lends scopes, since rehydration uses the current request's.
+
+**Behaviour changes for outside callers.** `revert_landing_page_publish`, the `emma_edit_landing_page` rollback and `delete_landing_page`
+were open to default keys and sign-ins; they now need the scope. `edit_landing_page_file` without the draft branch is now refused. No
+outside call to any of these was recorded between 2026-09-01 and 2026-12-03. A page cannot be created or duplicated over one that may be
+live (see above).
+
+**Not covered.** A `tools:execute` key or a sign-in can still cause posts without this scope or cap through Emma turns (`emma_send_message` and the other
+agent-execution tools), through schedules that require a publish tool (a new schedule counts as authorized) and through browser tasks. That
+is the agent-execution scope decision noted in `agentExecutionTools.ts` (ENG-2910). Creating pages is unchanged: `generate_landing_page`,
+`emma_create_landing_page` (by default a new page under the existing site's address) and `deploy_landing_page`. So are settings that touch a
+live site without writing caller content (`set_landing_page_lead_list`, `configure_landing_page_subdomain`). In an org, a member's scoped
+key can publish to an account or page shared with the org, and the hourly limit is per member.
+
+**Found, not fixed.** `emma_edit_landing_page` cannot revise: it sends `instructions` where the iterate route requires `message`, and iterate
+does not write the draft branch the tool then previews and publishes, so renaming the field alone would report success for nothing.
+
+**Operating it.** Scoped keys are minted through `POST /api/v1/agent/api-keys` (see `backend/docs/skill.md`); the portal key form does not
+offer opt-in scopes. The counters are in memory: exact on one instance, per instance if the backend ever scales out.
+
+**Adding a publish tool.** If an outside agent can call it, `liveAction` (or `isPublishCall`) must classify it, or the gate never sees it.
+It must call `publishWithdrawnMidFlight(context)` immediately before the write:
+that is where the key is re-read, and the limiter's settle rules depend on it. Its route should do the same with
+`publishRevalidationForForwardedRun`. `mcp.externalPublishGate.test.ts` fails until a new tool that calls one of the publish, rollback or
+delete routes it knows is listed there; it does not see a new route or a tool that publishes in process. A new route that builds a page must
+check `isOutsideAgentCall` and pass `outsideCaller`, and a tool that calls it must use `pageBuildCtx`.
+
+## ENG-2840: only a login token opens a session (2026-12-03)
+
+`JWT_SECRET` signs logins and also other things: the `state` of account-connect links, one-purpose links and the wrapper around a stored
+password (`utils/crypto.ts`). The login verifiers (HTTP middleware and the socket handlers) now go through `utils/loginToken.ts`, which
+refuses a token that claims `nonce`, `purpose` or `password`, or that names no `userId`. Login, delegated, self-call and agent-engine
+tokens claim none of those, so no one is signed out.
+
+Rules:
+- Verify a login with `verifyLoginToken`, never with `jwt.verify` and the login secret.
+- Anything else signed with the login secret must claim `nonce` or `purpose` (the password wrapper is recognised by `password`). A key of
+  its own is better still (`subscriberTokens.ts`, `zomaSetupLinks.ts`).
+- `security.loginToken.test.ts` lists every `jwt.sign` and `jwt.verify` call; a new one has to be put in the right list.
+
+## ENG-2840: landing page file paths are checked and encoded before they reach a GitHub URL (2026-12-03)
+
+**Why.** A file path a caller names is put into a GitHub URL signed with the organisation token. The HTTP client's URL parser reads more
+as structure than the old check assumed, so such a request was not confined to the page's own repository.
+
+**Rule.** A file path becomes part of a GitHub URL only through `utils/repoFilePath.ts`: `isSafeRepoFilePath` accepts a caller's path,
+`encodeRepoFilePath` builds the URL. This includes file names read back from a repository, because its owner chooses them. Do not rely on
+looking for `..` in the raw string. (`sessionTrackingService` has its own check and encoding; branch names and commit ids are validated
+separately.)
+
+**Behaviour changes.** github-edit, update-files, file-content and file-at-commit refuse, with an explanation, paths with `%`,
+backslashes, control characters, `.` or empty parts, a leading slash, a space at either end or more than 1024 characters, and anything
+under `.github/` in any letter case. Catch-all route folders such as `app/[...slug]/` are now accepted (the old check refused them by
+accident), by the one-file history filter too. A file whose name holds a literal `%` can be listed but not read or written through these
+routes. The coding agent tidies `./`, leading slashes and backslashes before it reads, and refuses to stage a delete of a path the routes
+would refuse (staged, it would block every later commit of the session).
+
+`read_landing_page_file`, `edit_landing_page_file` and `update_landing_page_files` rewrite `./x`, `/x` and backslash spellings to the
+plain path before they call the routes, which judge the result; a direct route call must send the plain path itself.
+
+## ENG-3234: Zoma unified brand — no Emma/AgentWeb on Zoma surfaces (2026-12-02)
+
+- Zoma emails (weekly report, measurement report, billing/receipts, password reset for
+  `signupProduct=zoma` accounts) send as `Zoma <hi@updates.agentweb.pro>` via `emailService.sendZomaEmail`.
+  Everything else still sends as AgentWeb.
+- Password reset for a Zoma account: Zoma-branded email, and the link carries `&product=zoma` so the
+  portal reset page shows the Zoma brand (portal companion PR). The brand comes from the stored
+  `signupProduct`, never from the request.
+- MCP `serverInfo.title` is `ZomaMCP` (was `ZomaMCP by AgentWeb`, #4293). `ZomaMCP` still distinguishes
+  us from zoma.ai, which was #4293's reason.
+- Left as-is on purpose: hostnames and addresses (api/app/docs.agentweb.pro, support@agentweb.pro,
+  hi@updates.agentweb.pro). Moving those needs Zoma domains and is a separate decision.
+- Builds on ENG-3233 (#4316 + portal#1348: Zoma sign-in screens, no Emma welcome email).
+
+## ENG-3233: a Zoma signup no longer gets Emma's introduction email (2026-12-02)
+
+A person who signed up through a Zoma connector ("Continue with Google" from claude.ai) received Emma's team introduction email. Both send sites in `backend/src/controllers/auth.ts` (password register and the customer-portal Google callback) now also require `!zomaSignup`. No replacement email is sent. Emma signups and the partner-portal path are unchanged. The sign-in screens are fixed in agentweb-customer-portal under the same ticket.
+
+The introduction email is skipped altogether when `NODE_ENV=development`, so a test env cannot show this change; it is covered by tests and needs a fresh signup on prod to confirm.
+
+Rollback: revert the merge commit.
+
+## ENG-3226: Databricks no longer lists Zoma reads that fail for every customer (2026-12-02)
+
+With the Databricks listing public, 16 of the 47 tools a Databricks connection listed could not work. Each was called through the Databricks gateway on 2026-12-02:
+
+- Catalog, feed, event-source and business-Page reads (15 tools) fail with Meta `(#100) Requires business_management permission`. `meta.marketingScopes` does not request it (removed 2026-03-11, `a8eaf7d182`); the April 2026 note in dev.md records that Meta gives it to customers only with Advanced Access.
+- `ads_library_search` fails with Meta "Application does not have permission for this action". Cause not confirmed.
+
+`DATABRICKS_UNLISTED_TOOLS` in `mcp/zomaDatabricksReadOnly.ts` leaves them off the Databricks `tools/list`, and the read-only connection instructions no longer offer competitor ads. The call gate is unchanged (a direct call still returns Meta's reason), and Claude, ChatGPT, Codex and Cursor see the same list as before. `meta_event_source_get_health` stays listed: it reports pixel firing and says when catalogs could not be read.
+
+To bring a tool back: confirm it works with a customer's token, remove its name from the set.
+
+Rollback: revert the merge commit.
+
+Superseded 2026-12-04: `ZOMA_UNAVAILABLE_TOOLS` (`mcp/zomaUnavailableTools.ts`) replaces this set, hides 32 tools from every client and refuses direct calls (see the ENG-3226 "No Zoma client lists" note).
+
+## ENG-2840: `create_html_template` over MCP refuses a public template's name (2026-12-02)
+
+- `create_html_template` over MCP (`POST /api/emma/new-html-template`) refused a name only when the caller's OWN list already used it.
+  A name used by one of AgentWeb's public templates (`templates_public`) went through, and `list_html_templates` then showed both: a model
+  that picks a template by name could take the new one for the public one. Found by a live check on production.
+- Now that name is refused too, with 409 and before any model call. A failed read of the public setting is a failure (500). A stored
+  public value that is not a list shows no public templates anyway, so the save goes on and a warning is logged. Both name checks of this
+  path compare names as a reader sees them: compatibility forms folded, invisible characters and a dot written above i or j dropped, runs
+  of space as one, case ignored.
+- Not covered: letters of another alphabet that merely look alike; and Emma's own save (portal, chat, and a turn an outside agent sends
+  her), which is unchanged. Templates already saved under such a name are not touched.
+- Also corrects the 17:16 to 17:18 UTC timing in the note for the long-Emma-turn change.
+
+## ENG-2840: an outside agent is told Emma is still working when a turn outlives the MCP wait (2026-12-02)
+
+- The four MCP tools that send Emma a turn (`emma_send_message`, `emma_run_marketing_task`, `emma_answer_question_deck`,
+  `emma_answer_work_plan_input`) wait 5 minutes for `POST /api/agent-mode/generate`. Giving up closes only the MCP side: the route does not
+  notice (its `req.on('close')` does not fire for an aborted POST), so the turn keeps running and keeps acting.
+- Before: the caller got a bare error. For `emma_run_marketing_task` on a new task it did not even get the task id, so a retry started a
+  second session and could repeat real actions.
+- Seen in production 3 times in the 14 days of log retention. On 2026-12-01 the caller got the error at 17:16:48 UTC and the turn kept
+  going: Emma added leads to a list at 17:17:18 and finished the reply at about 17:17:59.
+- Now, only when our own wait runs out:
+  - the three session tools answer `{content, stillBuilding: true, waitTimedOut: true, sessionId}`, the shape the route already uses for a
+    detached build;
+  - `emma_run_marketing_task` answers `status: "running"`, `completion_confirmed: false` and its `task_id`;
+  - both say not to send the request again and to follow it with `emma_get_session`. `isGenerating` true means still working; false or
+    missing with no new reply is not proof it finished (deck writes before the session lock, the 600 s cap and automatic continuations can
+    all read false while work goes on).
+- Any other failure is still an error. A timed-out self-call is now its own class (`SelfCallTimeoutError`) with the same message as
+  before, so no other tool changes.
+- The five tool descriptions involved say this. `isGenerating` was already returned to the session's owner; with the active-run guard (on
+  in production) it covers interactive turns on other instances, not automatic continuations.
+- `emma_get_session` on a long session, for outside agents (`mcp/server/sessionForAgent.ts`):
+  - the public sanitiser nulls everything past 10,000 values, in order, so a long session came back with its newest messages and
+    `isGenerating` as `null`, which is exactly what a caller following a turn needs;
+  - now the state fields go first and the budget is spent from the newest message back: a message too big to fit whole keeps its role,
+    text and time (`detailsOmitted: true`), and only what does not fit even so, the oldest, is left out and counted in
+    `omittedEarlierMessages`; the newest message is always kept;
+  - sessions within the budget, and in-process callers, get every message whole, as before.
+- The work-plan verifier probe now fails an answer whose turn was still running when the wait ended (the answer is saved first, so its
+  read-back alone would pass).
+- No new stored data, route or setting. The 5-minute wait is unchanged.
+- Review: one fresh review returned FIX FIRST (long sessions, over-strong wording, the probe) and the check of those fixes found one more
+  (a heavy reply pushed itself and everything older out); both are fixed here. The cases where `isGenerating` reads false during ongoing
+  work are handled by wording only.
+- Proof: new tests use the real sanitiser on a 3,000-message session (they fail without the fix); one real 5-minute run against a local
+  late-answering server answered "still working" at 300 s, the turn was sent once and the route finished afterwards.
+
+## ENG-3228: ASG termination guard no longer disables itself on a transient IMDS 404 (2026-12-01)
+
+- **Problem:** `asgLifecycleGuard` stopped for good on the first 404 from `autoscaling/target-lifecycle-state`. On prod-3, instances that had read their state normally for hours hit a 404 about 2 minutes after EB began tearing down an immutable deploy's temporary ASG. `i-0ee492fd3ec111c40` logged it at 04:23:35Z (EB teardown started 04:21:30Z) and `i-039a1dfff6a5ed9e0` at 23:17:24Z on Nov 30 (teardown 23:15:31Z), with no process restart. `i-078ccde3d415a5b77` did not hit it and drained correctly.
+- **Effect:** when those instances were later replaced, nothing drained them or completed `agentweb-drain-before-terminate`. Removal waited out the 600s ALB deregistration plus the full 900s hook timeout: 26 minutes on the 2026-12-01 env update (05:42 → 06:08Z). The old instance ran scheduled jobs until 06:04Z and was shut down mid-flight, which is the ENG-764 failure mode.
+- **Fix:** after a successful read, a 404 is transient: the guard keeps polling, warns once per episode, and resets the Terminated confirmation count. With no successful read since boot, after `OFF_ASG_READS_REQUIRED` (12, ~60s) unavailable reads it slows to one read a minute (`SLOW_POLL_EVERY_TICKS`) instead of stopping, so a process that restarts during a 404 window still recovers. An empty 200 body no longer counts as being in an ASG.
+- **Not proven:** that the temporary-ASG teardown causes the 404. The timing matches on both affected instances.
+- **Check after deploy:** the old instance must log `drained — lifecycle action completed` and EB's "Removed instance" must follow "Terminating old instances" by about 10 min, not 25. If the 404 lasts until termination, the guard cannot see `Terminated` and removal still takes the full hook time.
+
+## ENG-3226: An expired Zoma sign-up link says to restart from the app (2026-12-01)
+
+- A Zoma sign-up link (the signed `mcp_signup_intent` that `/oauth/authorize` mints) lives one hour.
+  Found live on prod in the Databricks fresh-consumer test: a sign-up submitted 72 minutes after the
+  link was minted got `invalid_signup_intent` with "Please try again later." Retrying cannot work,
+  because the page keeps the same expired link; the person has to restart the connection from the
+  app (Databricks, Claude, ChatGPT...), which mints a new one.
+- `register` now refuses an expired or invalid intent first, with "This sign-up link has expired.
+  Go back to the app you were connecting and start the connection again." The check moved above the
+  company-email check, so a personal email with an expired link no longer gets "Please use a company
+  email address", and above the existing-user lookup. Same code (`invalid_signup_intent`), same 400,
+  same `zomaAdmissionEnabled()` gate: with admission off nothing changes.
+- The intent is now read once at the top of `register`, and every later check reuses that result.
+  Moving the refusal above the user lookup had opened a race (found by independent review, reproduced
+  in jest): an intent valid at the first checks that expired during the lookup made the admission
+  check see "not a Zoma sign-up", so a personal-email sign-up with seats full got an account (201)
+  instead of the waitlist (202). Reading once closes that; a jest case expires the link inside the lookup.
+- An existing user with an expired link is now told to restart from the app, then gets "User already
+  exists" on the fresh link (before, they got "User already exists" straight away).
+- Not changed: the Google path. An expired intent in Google's `state` still parses as a non-Zoma
+  signup (`parseGoogleOAuthState`), so a personal Google account gets the company-email refusal.
+
+## ENG-3225: Zoma on Databricks is never offered a change (2026-12-01)
+
+- Zoma is read-only for Databricks-origin OAuth clients (ENG-2747), but its `initialize` instructions and the "Next step:" line on every tool result still offered "a change — every change is previewed before it runs". On Manan's 2026-11-27 install test the model then offered to activate, re-budget and delete campaigns over the Databricks connection, which the gateway refuses.
+- `handleMetaToolkitCall` now takes an optional `onCaller` callback, called once after authentication, so the route learns `databricksOrigin` without authenticating twice (authentication also spends the per-credential rate limit).
+- For a Databricks caller, `zomaNextStep(..., { readOnly: true })` drops the change offer and says Zoma is read-only here; `zomaMcpInstructions(google, linkedin, true)` describes reporting only and says changes need Zoma connected from Claude, ChatGPT, Codex or Cursor. Every other caller gets byte-identical text.
+- Failed calls too: `zomaErrorNextStep(message, { readOnly: true })` never tells a Databricks caller to preview or confirm. A write action sent to `meta_ads_read` (its refusal lists PREVIEW among the read actions), a stray `preview_token` or a read-only refusal get "Use a read tool here ..."; a Meta validation error on a read says "retry the corrected read". Setup and account-choice steps are unchanged.
+- `zoma_status` for a Databricks caller (Opslane P1): `getZomaReadiness(..., { readOnly: true })` reports every `writes_enabled` as false, skips the payment-method step, the Facebook Page blocker and the plan line (they only matter for changes, and no payment, Page or checkout link is minted), and the summary says "This connection is read-only ...". `read_only: true` marks the result. Other callers are unchanged.
+- Not changed: tool lists (already filtered by `databricksToolView`).
+
+## ENG-3223: LinkedIn marketing tool returns valid actions on unknown action (2026-12-01)
+
+`call_linkedin_marketing_api` no longer throws on an unsupported entity/action pair (e.g. INMAIL/GET); it returns `{success:false, error}` listing the valid actions so the model self-corrects (adsCrmApis convention).
+
+## ENG-3187: the agent's browser server runs in a sandbox of its own (phase B) (2026-12-01)
+
+**Why.** Phase A (#4246, #4251) took the backend's environment and working folder away from the Playwright MCP browser server, but the server still ran as the backend's OS user on the backend's network. Code that escapes `browser_run_code`'s Node `vm` could read `/proc/<backend pid>/environ`, call the backend on loopback and get a cloud metadata token. The browser has been switched off for the agent in production since 2026-11-26 (Harsha's decision: `excludeFromAgent` on `playwright` in AW-Settings `mcp_servers`) until this was closed.
+
+**What runs now.** The backend starts the browser server through `sudo /usr/local/sbin/agentweb-browser-run`, the only thing `webapp` may run as root (no PAM session). The wrapper fixes its own `PATH` and starts the server under `systemd-run` with:
+
+- **Identity:** `DynamicUser` (a new throwaway uid each time, in the shared group `agentweb-browser`).
+- **Processes and system:** `ProtectProc=invisible`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateIPC`, and a `/dev/shm` tmpfs of its own.
+- **Files it can see:** of the work root, only its own folder (`TemporaryFileSystem` plus `BindPaths`). `/run` is an empty tmpfs, so there are no systemd transient unit files, no D-Bus, and no journal or syslog. `InaccessiblePaths` covers `/opt/elasticbeanstalk`, `/var/log`, `/var/lib/cfn-init`, `/etc/cfn`, `/var/app/staging` and `/etc/sudoers.d`.
+- **Network:** `PrivateNetwork`, so it has only its own loopback.
+- **Kernel limits:** no capabilities, `NoNewPrivileges`, `RestrictNamespaces`, native syscalls only, restricted address families.
+- **Resource limits:** `MemoryMax=1536M` (`OOMPolicy=continue`, so one tab running out of memory does not stop the whole browser), `TasksMax=512`, `RuntimeMaxSec=12h`, and `TimeoutStopSec=5s` with `KillMode=control-group`.
+- **All sandboxes together:** they share `agentweb-browser.slice` (`MemoryMax=4G`, `TasksMax=2048`), so a few heavy sessions cannot push the backend into an out-of-memory kill.
+- **Disk:** the work root is a 2 GiB tmpfs (its own mount unit), so a sandbox cannot fill the root volume. The wrapper refuses to start if the work root is not mounted.
+- **Cleanup:** once the unit has stopped, the wrapper removes the session's folder as root, including anything the backend's user could not enter.
+
+**The way out.** Its only way out is `agentweb-browser-egress.service`, a small CONNECT/HTTP proxy on the Unix socket `/var/lib/agentweb-browser/egress/proxy.sock`. `launch.js` forwards the sandbox's own `127.0.0.1:3128` to it, and Playwright MCP gets `--proxy-server`.
+
+The proxy runs as the static user `agentweb-egress`, which owns that folder (mode 0750, group `agentweb-browser`). Sandboxes can use the socket but cannot replace it. The folder is not a systemd `RuntimeDirectory`: one of those is recreated on every proxy restart and would strand running sandboxes on the deleted copy. The proxy:
+
+- reaches only public IPv4 addresses on web ports (80, 443, 8080, 8443), and refuses IPv6 entirely along with this host's own addresses;
+- resolves every name itself and refuses if any answer is not allowed, then connects to the address it checked;
+- survives hostile responses, with idle timeouts and a connection cap;
+- uses a fresh upstream connection per plain-http request;
+- passes the tail of a response before closing;
+- exits if it cannot listen.
+
+Its own unit repeats the rule in the kernel (`IPAddressDeny` of the private, loopback and link-local IPv4 ranges and all of IPv6; DNS to the resolver is allowed). The proxy uses the instance's network identity, as the browser always did: anything that trusts the instance's public or NAT address also trusts the browser.
+
+**Install.** All of this lives in `backend/.platform/agentweb-browser/` and is installed by `.platform/hooks/predeploy/50_agentweb_browser_sandbox.sh` on every application deploy (prod-3 deploys are immutable, so that means every fresh instance). The hook stops at the first failed step and never fails the deploy. Its line, `agentweb-browser-sandbox: installed` or `NOT installed …`, is in `/var/log/eb-hooks.log`. The backend side is `backend/src/mcp/client/browserSandbox.ts`. Sandbox folders are removed with GNU `rm -rf --one-file-system`, which does not follow links the sandbox may plant (`fs.rmSync` walks by path).
+
+**Fail-closed.** Anywhere `NODE_ENV` is not `development` or `test`, a browser server starts only inside the sandbox, and only after the sandbox's self-check passed. That includes Elastic Beanstalk, where `NODE_ENV` is unset, and a local `npm run dev` without `NODE_ENV=development`. This is checked both when the launch is decided and in `createStdioTransport` itself, on the resolved command line, recognising the server by package or bin name.
+
+The self-check runs `probe.js` in the same sandbox, and from the backend's side also checks that the work root is a size-capped tmpfs. It runs once at start-up and again on the next launch if a failure is more than a minute old. It logs one of:
+
+- `MCP: browser sandbox self-check PASS in 0.6s (public page through the egress proxy: 200)`;
+- a warning, when the sandbox holds but a public page did not load;
+- `… FAIL …: <what failed>`.
+
+**Proven on an AL2023 host** (the test instance, 2026-12-01; systemd 252 like prod-3), with real Chrome 158 and @playwright/mcp 0.0.70 driven through the wrapper as `webapp`. From inside `browser_run_code`, via the `vm` escape:
+
+- it ran as a dynamic uid with only the sandbox's 8 variables;
+- the backend process and the platform's env file were unreachable;
+- the work root listed only its own folder;
+- `/run/systemd/transient` and D-Bus did not exist;
+- `/dev/shm` was empty (its own);
+- `unshare -U` was refused;
+- the metadata address, the host's address and loopback got ENETUNREACH directly and 403 through the proxy;
+- public https pages and plain http (`http://example.com`) loaded, including after the egress proxy was restarted mid-session;
+- on close, no unit or Chrome process was left, and a 0700 sub-folder the sandbox made was removed with its session folder.
+
+The bundled real module passed its self-check in 0.6 s. With `PrivateNetwork` and `ProtectProc` removed from the installed wrapper, the self-check failed and the launch was refused.
+
+**Not covered.**
+
+- Chrome still runs with `--no-sandbox` and site isolation off (the stealth settings); the systemd sandbox is the boundary.
+- All sandboxes share one proxy, whose connection cap is not per session, so one session could hold every slot. They also share the 2 GiB work tmpfs, so one or two sessions could fill it and make other sessions' screenshots and downloads fail until they end.
+- The proxy allows ports 80, 443, 8080 and 8443. prod-3's security group allows only port 80, and only from its load balancer, so the instance's own public address is not reachable on the backend's port 8080.
+- `http://neverssl.com` shows `ERR_BLOCKED_BY_CLIENT` with or without the sandbox (Playwright's behaviour).
+
+**After deploy.**
+
+- `agentweb-browser-sandbox: installed` in `/var/log/eb-hooks.log`.
+- `MCP: browser sandbox self-check PASS` in CloudWatch `/aws/elasticbeanstalk/Agentweb-backend-env-prod-3/var/log/web.stdout.log`.
+
+Turning the browser back on for the agent is a separate decision (Harsha/Yugo, AW-Settings).
+
+**Rollback.** Revert the PR. The next immutable deploy lands on a fresh instance without the sandbox, and the reverted backend no longer calls it. The browser then runs as before this PR (phase A only).
+
+## ENG-2840: CRM questions and analysis, bounded deep research and new HTML templates over MCP (2026-12-01)
+
+- Four more of Emma's tools are on the MCP server for outside agents, on the caller's own account and under Emma's names. Each follows the
+  wave-2 pattern:
+  - arguments are checked by name and value;
+  - a new metered `/api/emma/*` route checks them again and runs as `req.user.userId` only;
+  - a 4xx passes through and a 5xx gets a fixed text;
+  - answers are built from fixed fields;
+  - a `CallGuard` per tool;
+  - every wait ends before the load balancer's 10-minute cut.
+- The tools:
+  - `ask_crm` (`POST /api/emma/ask-crm`): ranks up to 500 leads of the caller's lists against a question. No model is used, and it is
+    read-only. It returns contact details in bulk, so it needs `tools:execute` like `search_leads` (a `tools:read`-only key is refused).
+  - `analyze_crm_data` (`POST /api/emma/crm-analysis`): exports a list's leads and the caller's email events to CSV, then runs Gemini code
+    execution on them.
+    - A list the caller cannot read answers like a missing one.
+    - At most 5,000 leads (more is refused) and the newest 50,000 events.
+    - `time_range_days` is an integer from 1 to 365.
+    - One analysis per user at a time, in a server process.
+    - One 8-minute deadline for the whole call: the event scan stops at it, and the model request gets only the time left. The MCP wait
+      is 9 minutes.
+    - These limits apply to the MCP route only.
+  - `perform_deep_research` (`POST /api/emma/research-report`; the old `/deep-research` route is unchanged):
+    - the research runs under a 450 s deadline that includes the upload, and the MCP wait is 510 s;
+    - out of time gives a fixed answer;
+    - the report comes back cut at 50,000 characters.
+  - `create_html_template` (`POST /api/emma/new-html-template`): create only.
+    - Inline HTML of at most 90 KB; no URL is fetched.
+    - A name already in use (ignoring case) is refused.
+    - At most 25 templates and 300 KB of stored value, checked before the model call and again at write time with a conditional write.
+      This keeps the shared AW-Settings item under its 400 KB limit.
+- `emma_publish_blog_post` with `deep_research: true` and `publish: true` is refused over MCP, with a pointer to `perform_deep_research`.
+  Its 5-minute wait was shorter than the research, so a caller got an error while the server finished and spent. A preview is unaffected.
+- Changes to Emma's own code:
+  - The portal route `POST /api/crm/lists/:listId/analyze` (used by Emma's `analyze_crm_data`) had no admission check and gave a 500 for
+    a non-numeric `time_range_days`. Changes:
+    - It now runs the same usage admission as the `/api/emma` metered routes.
+    - A `time_range_days` that is not a positive number is a 400.
+    - A range longer than 100 years means every event.
+    - Everything else is as before, so Emma's own tool behaves the same: every lead, every event, no single flight, no instruction cap.
+      Numeric strings and fractions still work.
+    - Malformed values that used to give 200 with an odd range (a negative number, the string "0", `true`, `[30]`) now get 400. Emma's
+      schema asks for a number.
+  - The CSV cache now includes the time range in its key, so a different range no longer silently reuses another range's events file.
+    The key also says whether limits applied, so a capped MCP export never answers Emma, and Emma's uncapped export never lets an MCP
+    call skip the lead cap.
+  - `performDataAnalysis`, the deep research service and Emma's template save take optional bounds that only the new routes set. Emma's
+    own calls are unchanged.
+- The MCP inventory goes from 156 to 160 tools.
+- Known, not changed:
+  - The email-events read still queries the whole domain, because `EmailDomainIndex` has no sort key. Memory is bounded, read volume is
+    not, and a sorted index would be a data-plane change.
+  - The OpenRouter gateway retries a transient failure once with a full timeout, so Emma's own deep research can run about 18 minutes.
+    The new route stops waiting at its deadline but cannot cancel a request still in flight.
+- Review fixes before the PR:
+  - The MCP limits were first shared with the portal route. That would have changed Emma's own tool (for example, an 8,000-lead list
+    refused, or "last 2 years" refused), so they now apply only to the MCP route.
+  - `ask_crm` needs `tools:execute`.
+  - The analysis has one deadline, with 30 s kept back for the analysis's own file reads and chart uploads.
+  - Delta review MUST-FIX: the file cache was shared by both paths. It is now keyed by whether limits applied.
+  - Descriptions now say what the code does: the in-process cache, at most 200 leads per list for `ask_crm`, and that a report file may
+    be saved after the deadline.
+- Proof:
+  - New tests: routes, MCP tools, the CRM analysis module, the deep research budget, template limits and the blog-post refusal.
+  - A sweep of every affected suite after the review fixes: 290 suites, 6,416 tests, all passing.
+  - An earlier near-full run (1,033 suites) also passed, except `emmaToolArgContracts.test.ts`, whose `call_hubspot_api` case fails the
+    same way on main.
+  - `npm run typecheck`: exit 0.
+
+## ENG-2840: Task routes and Emma's revisions act only on their own task's executions; video and revision fetches are guarded (2026-12-01)
+
+- Four task routes checked that the caller owns the task named in the path, then loaded the execution by its id alone. Execution ids are
+  millisecond timestamps (`Date.now()`), so they can be guessed. Each route now acts only on an execution of that task. A foreign
+  execution answers exactly like a missing one, before any read, model call or write:
+  - `POST /api/tasks/:taskId/executions/:executionId/update-knowledge-base`:
+    - Before: another account's execution (result, error and result-file contents) went into a model prompt, and the output was saved
+      into the caller's own task knowledge base. The foreign execution was also stamped `knowledge_base_updated_at`.
+    - Result files are now read through the SSRF-guarded caller-URL fetch: 5 MB per file, 15 s. They were a plain `axios.get` with no
+      limits.
+  - `PUT /api/tasks/:taskId/executions/:executionId/kill`: could stop another account's running execution.
+  - `PUT /api/tasks/:id/executions/:executionId/interactions/:interactionId`: could answer another account's pending question, and
+    returned that execution in full.
+  - `GET /api/tasks/:id/executions/:executionId` with a temporary `task-` id (workflow tasks) skipped the owner check. The execution's
+    own `userId` is now checked; an admin may still read it, as on the other branch.
+- More routes of the same kind, found by the PR review:
+  - `PUT /api/tasks/:id/executions/:executionId` (feedback), `PUT .../archive` and `PUT .../unarchive`:
+    - they wrote to any execution id and returned the whole row (`ALL_NEW`), and an unknown id created a row;
+    - now the execution must belong to the task, and the check runs before the write.
+  - `POST /api/tasks/:id/executions/revision`: `original_execution_id` could name another task's execution, whose result files went into
+    the revision prompt. It must now belong to the route's task.
+  - `POST /api/tasks/executions/update-report`: the storage task id came from the body. It is now always the execution's own task.
+  - Emma's `create_revision` (also `POST /api/emma/revision`) had no ownership check at all. It listed another account's result files
+    (names and URLs) and queued a revision on their task. Now:
+    - only the task's owner or an admin may revise it, as on the portal route;
+    - the execution must belong to the task;
+    - a foreign task or execution answers like a missing one.
+  - The report revision service read the caller-given report URL with a plain `axios.get`, and the model's revision of it came back to
+    the caller. It now goes through the guarded fetch (5 MB, 15 s).
+  - Emma's previous-task context (`getPreviousTaskResults`) attached the newest results of any task id named in the session. It now
+    uses only the caller's own tasks.
+  - "Execution not found for this task" told a caller that a guessed id exists, and two of those routes need no login. A missing
+    execution and another task's execution now get the same answer.
+  - A revision's `original_execution_id` must be text.
+- `mux_video_with_audio` downloaded both caller URLs with a plain `axios.get`, which followed redirects and had no size cap, so a
+  private or metadata address was reachable and a huge body was held in memory. It now goes through `fetchCallerUrlBuffer`:
+  - video at most 200 MB, audio at most 50 MB, 120 s each;
+  - a refused URL gets the generic message.
+- `generate_video` start and end frames (Omni path, and the Omni fallback after a Seedance failure) were also a plain `axios.get`.
+  - Now: `fetchCallerUrlBuffer`, at most 20 MB, 30 s.
+  - A link with a clearly non-image type is refused. A frame served with no type or as octet-stream is sent as PNG, as before.
+  - A mux whose other download failed now removes the file it already wrote to /tmp.
+  - The caller gets a fixed text instead of the transport's error.
+- Found while researching the W2-11 MCP tools. Emma chat reaches both video tools, and so does MCP through `emma_send_message`; the frame
+  fetch is also reachable through `POST /api/emma/generate-video`.
+- Proof:
+  - New `tasks.executionOwnership.test.ts` and `emma.createRevisionOwnership.test.ts`, covering two tenants, the owners' own paths and
+    the admin path.
+  - Guarded-fetch, frame-type and cleanup tests added to `voiceoverService.test.ts` and `videoGeneration.test.ts`.
+  - Mutation checks: 17 tests fail with the first round of fixes removed, and 14 fail with the second round removed.
+  - All 68 suites that import the changed modules: 1,054 tests pass.
+  - `npm run typecheck`: exit 0.
+
+## ENG-2840: three /api/emma routes check that session_id is the caller's own (2026-11-30)
+
+- `POST /api/emma/create-html-from-template`, `/update-html-file` and `/describe-media` took `session_id` from the body and recorded the
+  call's model spend against it, without checking whose session it was. A caller could put their spend on another account's session in
+  the usage ledger (attribution only: no data was read or written through it).
+- They now run `sessionAccessAllowed(req, res, session_id, false)`, the check `/generate-video` and the other session-carrying routes
+  already use. No session id: unchanged. Another account's session: 404 "Session not found".
+- Callers checked: the MCP tools send no `session_id`; Emma calls the implementations directly, not these routes; neither portal calls
+  them.
+- Found in the W2-8 research (finding 9). `/data-analysis` no longer takes a session at all, so it needed nothing.
+- Proof: `emmaApi.sessionAccess.test.ts` (the three routes added to its table: own session, another account's session, none, admin) and
+  `emmaApi.describeMediaDefaultModel.test.ts`.
+
+## ENG-2747: Every Zoma toolkit argument now has a description (2026-11-30)
+
+- **Before:** 34 of the 75 public Zoma tools had at least one argument with no description (68 arguments in all; for example `limit`/`after` paging, `pixel_id`, `study_id`, product `name`/`availability`, Google `entity_type`/`name`, X `action`/`campaign_id`). mcptry scores "share of tools whose arguments are all described" (up to 4 of its 15 tool-quality points), and agents pick arguments better when each one says what it is.
+- **After:** every top-level argument of every toolkit tool (Meta, Google, X, LinkedIn, report schedule, audiences) carries a description, and `eng2747.toolkitArgDescriptions.test.ts` fails the build if a new one ships without one.
+- **Schema only:** no argument, enum, required list or behaviour changed. Text only, checked against each handler (defaults such as paging 100 / activity log 50 / ALL / ALL_ON_TWITTER come from the code).
+- **Rollback:** revert the merge commit.
+
+## ENG-2747: Zoma MCP lists its tools without sign-in so directories can score them (2026-11-30)
+
+`POST /api/meta-toolkit/mcp` `tools/list` with no `Authorization` header now returns the default public tool list (`toolkitManifest(false)`, the same list published on docs.agentweb.pro/zoma and in `/api/meta-toolkit/skill.md`). Before, it answered 401, so MCP directories that probe without credentials (mcptry re-sends `tools/list` alone after `initialize` returns 401) saw no tools and scored ZomaMCP 0/15 for tool quality (mcptry score 67/100 on 2026-11-30).
+
+Unchanged: `initialize` still answers 401 + the RFC 9728 challenge, which is what starts OAuth in Claude Code, Claude.ai, ChatGPT, Cursor and Databricks; `tools/call` still needs a token; a presented token on `tools/list` is still validated (an invalid or expired one stays 401 with `error="invalid_token"`, so refresh is unchanged); per-user lists (measurement reports, Databricks read-only view) still need a token. The router's per-IP limit (60/min) covers the anonymous path.
+
+Rollback: revert the merge commit.
+
+## ENG-3197: scan_website_links returns deadline-bounded scans as partial results (2026-11-28)
+
+- Every production `scan_website_links` "bug" failure was the crawler's 60s deadline on a real site; the crawler returned `success:false` with no message, so real partial findings became an opaque "Tool returned success=false".
+- `backend/src/emma/siteLinkScanTool.ts` `explainScanOutcome`: a deadline hit after >=1 crawled page returns `success:true, partial:true` plus a note telling the model the scan is incomplete; `truncated`/`deadlineExceeded` stay true so scheduled-notification suppression never treats it as clean. Zero-page and robots-unavailable failures keep `success:false` with a concrete error.
+- MCP `scan_website_links` (siteScanAndLookupTools.ts) unchanged.
+
+## ENG-2781: Databricks-origin Zoma sign-ups skip the free-seat cap (2026-11-25)
+
+Once the 60 free Zoma seats are taken, a brand-new customer arriving from the Databricks Marketplace listing would see "You are on the waitlist" at registration or at consent. A sign-up that starts at an OAuth client registered with a Databricks redirect URI (`isDatabricksClient`, the same registered-redirect-URI test the gateway uses to give that client's tokens the read-only tool view) is now admitted without taking a seat and without a waitlist row. Behaviour:
+
+- `zomaSeatExemption` has a fourth reason, `databricks`, taken from a new `origin` argument on `zomaSeatExemption` / `admitZomaSignup`. It consumes nothing and records nothing on the account, so it is decided per sign-up or authorization: the same account authorizing through Claude or Cursor later is capped like anyone else.
+- An admin Reject still stands: on the Databricks path the waitlist row is read once, and a `rejected` row is not exempted (the decision falls through and `admitZoma` returns the stored `rejected`, so the person sees the waitlist response). A `waitlisted` row is exempted, since the cap does not apply to Databricks, and its row is left as it was. An unreadable row throws, so the sign-up fails closed (503) rather than being exempted.
+- Authorization time: `/oauth/authorize/decision` and the skip-consent fast path pass the loaded client; `admitZomaAuthorizationSignup(userId, { databricks: true, clientId })` for a Databricks client while the gate is on, the unchanged one-argument call for every other client and whenever the gate is off.
+- Registration time (`/api/auth/register`, Google callback) never sees the OAuth client, so `/oauth/authorize` mints the Zoma signup intent as `<expiry>.db.<mac>` for a Databricks client (gate on only), with the mac covering the `db` marker. The portal forwards the intent opaquely, so no portal change is needed. Every other client still gets the original `<expiry>.<mac>` intent. A bolted-on marker fails validation and is refused before any seat decision (`invalid_signup_intent`, for a personal address too since ENG-3226).
+- The client's `client_name` is never consulted: a client that calls itself "Databricks" but registers no Databricks host is capped as before.
+- Traceability, with nothing stored on the account and no email in the log: an exemption at authorization logs `[zoma-waitlist] Databricks-origin signup admitted without a free seat (authorization):` with the `clientId` and `userId`; at registration it logs that a signed intent marker was used (no client exists there). Nothing is logged for a grandfathered, rejected or ordinary signup.
+
+Known limits, stated plainly: the exemption is a cost bypass that anyone can trigger by registering a client with a Databricks redirect URI (dynamic client registration is open and does not prove who owns the host, and `*.databricksapps.com` is open to any Databricks customer). Read-only binds the tokens issued to that client, not the account: the account created through the exemption is an ordinary account, it just holds no seat. `aw_` keys already skip seats (the cap is checked only at Zoma-intent registration and OAuth authorization). A rejected applicant is NOT exempted.
+
+Flag: nothing new. Everything sits behind `ZOMA_WAITLIST_ENABLED=true`; with it off the intent is minted exactly as before and no admission call changes. There is no kill switch other than `ZOMA_WAITLIST_ENABLED=false` (which drops the whole cap) or reverting the change; no environment variable was added. Rolling deploy: a Databricks intent minted by a new instance fails validation on an old one for the minutes both run.
+
+Not verified live: no OAuth round trip with a real Databricks client was run (offline jest only, including a cross-seam test that runs a real signed intent through the real register, Google and authorization admission with only DynamoDB faked), whether Databricks sends the RFC 8707 `resource` that marks the request as Zoma, and the deployed portal passing the longer intent through (code read only). Billing (`ZOMA_BILLING_ENABLED`) is untouched.
+
+## ENG-3108: inspect_linkedin_account lists LinkedIn accounts a teammate shared with the organization (2026-11-16)
+
+`inspect_linkedin_account` (`backend/src/emma/linkedInAccountRevokeTools.ts`) read only the
+caller's own user record, while `list_connected_accounts` also returns accounts a teammate
+shared with the organization. In the 2026-11-11 scheduled run the two tools returned five and
+six LinkedIn accounts; the missing one was the account the run was sending from.
+
+- Inspect now reads `getAccountsWithOwnerIncludingOrgShared`. A teammate's shared account is
+  listed with two extra fields, `sharedByTeammate: true` and `revocableByCaller: false`. The
+  caller's own entries are unchanged, so a caller with nothing shared gets the same result.
+- Asking for a teammate's shared account by id returns `account` (that entry) and no error.
+  Its queued actions are not read: they sit on the owner's schedules.
+- An id the caller cannot reach at all keeps the existing "No LinkedIn Outreach account ... is
+  connected to this user." text.
+- `revoke_linkedin_account` is not changed and still reads the caller's own record only.
+- No new sentences in the result or the tool description. Wording questions stay on ENG-3097.
+
+## ENG-3072: Zoma first-ad check covers Google Ads (2026-11-16)
+
+- `verifyZomaFirstAds` used to drop every go-live approval whose platform was not Meta. It now
+  picks the provider reads by the approval event's platform: the top-level `FirstAdDeps` reads
+  are Meta's, `deps.google` are Google's (`googleFirstAdDeps`, three GAQL reads through
+  `googleAdsService.queryReporting`). An event with no platform is still treated as Meta.
+- The Google gateway never recorded `writeKind`, so a Google `UPDATE status=ENABLED` was stored
+  as a plain `UPDATE` and classified `edit`. It now records `approve` for CAMPAIGN, AD_GROUP,
+  AD and ASSET_GROUP (enabling a keyword stays `edit`) and `pause` for status=PAUSED.
+- Not retroactive: Google updates recorded before this deploys carry no status, so an earlier
+  Google go-live is not counted until the campaign is approved through Zoma again. Nothing is
+  inferred from old events and there is no backfill.
+- `zomaFirstAdLive.platform` on the user row can now hold `google_ads` as well as `meta`.
+  For Google, `campaignId` and `approvedEntity.id` are resource names
+  (`customers/<cid>/campaigns/<id>`) and `effectiveStatus` is Google's word (`ENABLED`, `PAUSED`).
+- Lifetime impressions: `SELECT metrics.impressions FROM campaign WHERE campaign.resource_name = ...`
+  with no date segment. Not checked against a live Google account.
+
+## ENG-3030: Zoma ads_get_opportunity_score + ads_get_ad_entities parity (2026-11-15)
+
+- `ads_get_opportunity_score` is a third tool in `backend/src/mcp/metaToolkitHealth.ts`. It makes two Graph reads on the caller's own account: `act_<id>?fields=opportunity_score` and `act_<id>/recommendations`. Because it is in `META_HEALTH_TOOL_NAMES`, the manifest, the v1 guard and the gateway branch pick it up with no further wiring. The only other edits are the read-only annotation and the `recommendations` edge in `readToolkitMetaAccountGraph`'s allow-list.
+- Source: Meta's "Opportunity Score and Recommendations" page (developers.facebook.com/documentation/ads-commerce/marketing-api/overview/performance-recommendations, updated 2026-11-03). It says the score is "a field of an ad account" and documents `GET act_<id>/recommendations` with no `fields` or `limit` parameter (those are listed for the business-level edge only). So the edge is called with no parameters and `limit` is applied in our code.
+- `recommendation_signature` comes back from Meta and is not passed on. It is the perishable handle for Meta's apply call, and Zoma has no apply path.
+- The documented account-level response is grouped: `data: [{ recommendations: [...] }]`, with `opportunity_score_lift` inside `recommendation_content`. The summarizer reads that, and also a top-level lift and a flat list. None of this was run against a live account, and the doc example is v27.0 while our default `META_API_VERSION` is v25.0. A missing score is returned as null with a note, never 0.
+- `ads_get_ad_entities` got no new tool. `call_meta_marketing_api` LIST on CAMPAIGN / AD_SET / AD already returns each entity with `status` and `effective_status`. Known difference: AD LIST leaves out DELETED and ARCHIVED ads on purpose (`NON_LIVE_AD_STATUSES` in `metaService.ts`).
+- Unlike the two older health tools, this one refuses unknown or malformed arguments in the runner itself, before any Graph read, rather than relying on the advertised schema.
+
 ## ENG-3215: switched-off browser tools fail with a clear refusal, not "Unknown tool" (2026-11-29)
 
 Production has the `playwright` MCP server off for the agent (`excludeFromAgent`, ENG-3187, since 2026-11-26). Every `playwright_browser_*` call the model still made failed as `Unknown tool: ...`, classified `bug` and filed as ENG-3215. The registry now records switched-off server prefixes (`backend/src/mcp/client/disabledAgentServers.ts`) and refuses those calls with "is switched off for the agent in this deployment. Do not retry it"; the classifiers map that to `tool_unavailable` / `model_uninstalled_tool`, so it leaves the investigate set. Genuinely unknown tools keep the old message. The browser is NOT re-enabled.

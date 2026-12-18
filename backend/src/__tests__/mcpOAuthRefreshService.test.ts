@@ -112,6 +112,14 @@ beforeEach(() => {
 });
 
 describe("refreshExpiringOAuthTokens", () => {
+  it("reports only the server name on rejection exactly at the refresh boundary", async () => {
+    const now = Date.now();
+    seedServer({ oauthExpiresAt: now + OAUTH_REFRESH_LEAD_MS });
+    tokenFailMode = true;
+    expect(await refreshExpiringOAuthTokens(now)).toStrictEqual({ refreshed: [], failed: ["oauthsrv"] });
+    expect(tokenCalls).toBeGreaterThan(0);
+  });
+
   it("refreshes a server whose token is within the lead window", async () => {
     const now = Date.now();
     seedServer({ oauthExpiresAt: now + 60 * 1000 }); // 1 min left → due

@@ -38,6 +38,8 @@ export interface ZomaDeviceRecord {
   lastPollOutcome?: string;
   /** ENG-2906: validated attribution ref from POST /api/zoma/setup (?ref= or body.ref). */
   ref?: string;
+  /** Attribution: how the assistant picked Zoma (validateChoice), from POST /api/zoma/setup `chose`. */
+  chose?: string;
 }
 
 export interface ZomaTokenRecord {

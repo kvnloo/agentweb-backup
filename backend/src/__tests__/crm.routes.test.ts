@@ -46,13 +46,20 @@ import { createLLMService } from '../utils/llmService';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { validateLeadEmailInBackground } from '../services/enrichSoLeadValidation';
 import router from '../routes/crm';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 // Mock dependencies
 jest.mock('../services/db', () => ({
   crmDb: {
+    findAllLeadsByEmail: jest.fn().mockResolvedValue([]), // ENG-3401: the send-email route looks the address up for an undeliverable result
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the email checks read list owners in one batch; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLeadList: jest.fn(),
     deleteLeadList: jest.fn(),
     getLeadsByListId: jest.fn(),
@@ -103,12 +110,11 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  }
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/resendService', () => ({
   resendService: {
@@ -1701,6 +1707,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
@@ -1783,6 +1794,49 @@ describe('CRM Routes', () => {
       });
     });
 
+    describe('ENG-3401 — an address email validation found undeliverable is not sent to', () => {
+      const send = async (lead: Record<string, unknown>, copies: Array<Record<string, unknown>> = [], lookupError?: Error) => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', name: 'L', userId: 'test-user-id' });
+        (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com', ...lead });
+        if (lookupError) (crmDb.findAllLeadsByEmail as jest.Mock).mockRejectedValue(lookupError);
+        else (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue(copies);
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'email-id-123' });
+        (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+        mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+        mockRequest.body = { senderEmail: 'sender@example.com', senderName: 'Sender Name', subject: 'Subject', htmlContent: '<p>Hi</p>' };
+        const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+        await handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      };
+      const undeliverable = { customFields: { email_validation: { status: 'undeliverable' } } };
+      afterEach(() => { (crmDb.findAllLeadsByEmail as jest.Mock).mockReset().mockResolvedValue([]); }); // a lookup failure set here must not leak into the next test
+
+      it('refuses with 409 and sends nothing (the lead\'s own result)', async () => {
+        await send(undeliverable, [{ leadId: 'lead1', listId: 'list1', userId: 'test-user-id', email: 'lead@example.com', ...undeliverable }]);
+        expect(mockResponse.status).toHaveBeenCalledWith(409);
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'undeliverable' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.updateLead).not.toHaveBeenCalled(); // the draft is kept
+      });
+
+      it('refuses when another copy of the address in another list was found undeliverable more recently', async () => {
+        await send({}, [{ leadId: 'other', listId: 'list2', userId: 'test-user-id', email: 'lead@example.com', customFields: { email_validation: { status: 'undeliverable', checkedAt: '2026-12-15T00:00:00Z' } } }]);
+        expect(mockResponse.status).toHaveBeenCalledWith(409);
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('an address nobody has validated yet is still sent by the person pressing Send', async () => {
+        await send({});
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not send when the lookup fails', async () => {
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        await send({}, [], new Error('dynamo'));
+        expect(mockResponse.status).toHaveBeenCalledWith(503);
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+      });
+    });
+
     describe('ENG-673 — a lead pushed to Smartlead', () => {
       const pushedLead = { leadId: 'lead1', listId: 'list1', email: 'lead@example.com', system: { smartlead_77: { state: 'pushed', pushedAt: 'x', runId: 'r', payloadHash: 'h' } } };
       const send = async (body: Record<string, unknown> = {}) => {
@@ -1813,6 +1867,63 @@ describe('CRM Routes', () => {
         (crmDb.getLeadById as jest.Mock).mockResolvedValue({ ...pushedLead, system: { smartlead_77: { ...pushedLead.system.smartlead_77, state: 'released' } } });
         await send();
         expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('a lead in a Lemlist campaign', () => {
+      const CAMPAIGN = 'cam_abcd1234';
+      const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+      // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+      const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+        ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+        ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+        ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+        ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+        ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+      ];
+      const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+      beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+      afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+      const send = async (system: Record<string, unknown>, body: Record<string, unknown> = {}) => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', name: 'L', userId: 'test-user-id' });
+        (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com', system });
+        (resendService.sendEmail as jest.Mock).mockReset().mockResolvedValue({ id: 'email-id-123' });
+        (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+        (mockResponse.status as jest.Mock).mockClear();
+        (mockResponse.json as jest.Mock).mockClear();
+        mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+        mockRequest.body = { senderEmail: 'sender@example.com', senderName: 'Sender Name', subject: 'Subject', htmlContent: '<p>Hi</p>', ...body };
+        const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+        await handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      };
+      const mine = () => ({ [`lemlist_${CAMPAIGN}`]: signed('lead@example.com') });
+
+      it('asks for confirmation before sending by hand, and sends once the person confirms', async () => {
+        await send(mine());
+        expect(mockResponse.status).toHaveBeenCalledWith(409);
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'pushed_to_lemlist', message: expect.stringContaining('Lemlist campaign') }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        await send(mine(), { confirmPushedToLemlist: true });
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+
+      it('the Smartlead confirmation does not stand in for it, and each is asked for when a lead is in both', async () => {
+        await send(mine(), { confirmPushedToSmartlead: true });
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'pushed_to_lemlist' }));
+        const both = { ...mine(), smartlead_77: { state: 'pushed', pushedAt: 'x', runId: 'r', payloadHash: 'h' } };
+        await send(both, { confirmPushedToLemlist: true });
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'pushed_to_smartlead' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        await send(both, { confirmPushedToLemlist: true, confirmPushedToSmartlead: true });
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not ask for a released or forged marker', async () => {
+        for (const [what, system] of [['released', { [`lemlist_${CAMPAIGN}`]: signed('lead@example.com', 'released') }], ...forged('lead@example.com')] as Array<[string, Record<string, unknown>]>) {
+          await send(system);
+          expect([what, (resendService.sendEmail as jest.Mock).mock.calls.length]).toEqual([what, 1]);
+        }
       });
     });
 
@@ -2009,6 +2120,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/reply-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     const findHandler = () =>
       router.stack.find((r: any) =>
         r.route?.path === '/lists/:listId/leads/:leadId/reply-email' && r.route?.methods?.post

@@ -7,7 +7,8 @@ MCP server: `https://api.agentweb.pro/api/meta-toolkit/mcp` (Streamable HTTP). I
 ## "Get set up with Zoma" — do the whole setup yourself
 When the user asks to get set up with Zoma, run this flow. Only relay links; never ask the user to copy tokens or edit config.
 
-1. `curl -s -X POST https://api.agentweb.pro/api/zoma/setup`
+1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
+   Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
@@ -27,8 +28,8 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 To revoke a token: `curl -s -X POST https://api.agentweb.pro/api/zoma/token/revoke -H "Authorization: Bearer <access_token>"`.
 
-Alternative (no token): `claude mcp add --transport http zoma https://api.agentweb.pro/api/meta-toolkit/mcp` or
-`codex mcp add zoma --url https://api.agentweb.pro/api/meta-toolkit/mcp`; the first connection opens the Zoma login in the browser.
+Alternative (no token): `claude mcp add --transport http zoma 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'` or
+`codex mcp add zoma --url 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'`; the first connection opens the Zoma login in the browser.
 
 ## Setup status (each step is verified by a tool — never assume)
 1. Call `zoma_status`. The first time, it returns "Hey, welcome to Zoma." and one question: "How familiar are you with ads?". Say the welcome, ask the question, and call `zoma_status` again with `ads_experience` set to the answer (`runs_ads`, `new_to_ads` or `not_interested`).
@@ -125,8 +126,23 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 - **Negative keywords:** `KEYWORD ADD_NEGATIVE` with `keywords` and exactly one of `campaign_resource_name` or `ad_group_resource_name`.
 - **Responsive search ad:** `AD CREATE` with `ad_group_resource_name`, 3–15 `headlines` (≤30 characters each), 2–4 `descriptions` (≤90 each) and an https `final_url`. Copy and URL cannot be edited later. Enable with `AD UPDATE` (`ad_resource_name`, `status`).
 - **Assets:** `ASSET UPLOAD` runs without a preview, because an asset can't spend until something uses it. Use `asset_type` IMAGE or LOGO with `data` set to an https image URL or the `file_url` from `zoma_prepare_upload`, TEXT with the text as `data`, or VIDEO with a YouTube video id. It returns the asset resource name.
+- **Search campaign, end to end:** (1) `BUDGET CREATE`; (2) `LOCATION SEARCH` (`query`) for the location ids; (3) `CAMPAIGN CREATE` with `name`, `type: SEARCH`, `budget_resource_name`, a `bidding_strategy` (or `bidding_strategy_resource_name`) and `location_target_ids` (omit only to serve in every country; `target_search_network` / `target_content_network` stay off unless true); (4) `AD_GROUP CREATE` with `name`, `campaign_resource_name`, `type: SEARCH_STANDARD` and optional `cpc_bid`; (5) `KEYWORD ADD` and, if needed, `KEYWORD ADD_NEGATIVE`; (6) `AD CREATE` (responsive search ad, above); (7) enable the ad, ad group and campaign, each with its own UPDATE `status: ENABLED` approval.
 - **Performance Max, end to end:** (1) upload the logo (`LOGO`), the square and landscape images (`IMAGE`); (2) `BUDGET CREATE`; (3) `CAMPAIGN CREATE` with `type: PERFORMANCE_MAX`, `brand_business_name` (≤25 characters) and `brand_logo_asset_resource_name`; (4) `ASSET_GROUP CREATE` with `name`, `campaign_resource_name`, `final_url`, 3–15 `headlines` (≤30), 1–5 `long_headlines` (≤90), 2–5 `descriptions` (≤90, at least one ≤60), `square_image_assets`, `landscape_image_assets`, and optionally `logo_assets` / `video_assets`; (5) `ASSET_GROUP UPDATE status: ENABLED`, then `CAMPAIGN UPDATE status: ENABLED`, each with its own approval.
 <!-- zoma-google:end -->
+<!-- zoma-youtube:start -->
+## YouTube Ads (when enabled for the account)
+YouTube ads are Demand Gen and Video campaigns on the connected Google Ads account. `youtube_ads_read` reads them and changes nothing: `CAMPAIGN LIST`, `AD_GROUP LIST` and `AD LIST` (`campaign_id`), `CAMPAIGN REPORT` (optional `campaign_id`, `date_range` or `start_date` + `end_date`, `split_by_surface` for in-stream, in-feed and Shorts) and `CAMPAIGN DIAGNOSE` (`campaign_id`). Money is in the account currency, major units.
+- **Where it serves:** each campaign carries a `channels` label. `YOUTUBE_ONLY` means every ad group is limited to YouTube. `MULTI_CHANNEL` also serves beyond YouTube (Discover, Gmail, Display, Maps): say so and never call its spend YouTube spend. `UNKNOWN` means the setting could not be read: do not call it YouTube only. `CLASSIC_VIDEO` is a Video campaign made in Google Ads: Zoma reads and reports it and can only pause it (`google_ads_write` `CAMPAIGN UPDATE` with `status` PAUSED, through the normal preview and confirm).
+- **Reports:** TrueView views, view rate and quartile rates are Google's own figures (fractions: 0.25 = 25%); `cost_per_view` is cost divided by TrueView views. The YouTube surface split exists only for Demand Gen campaigns.
+- **Why it is not delivering:** `CAMPAIGN DIAGNOSE` names the first blocker (campaign, budget, ad group, ad, or ad and video review) or says it is ready or delivering today. If a result says it could not be verified, say that; do not guess.
+- Creating or changing YouTube ads is possible only when the `youtube_ads_write` tool is listed.
+<!-- zoma-youtube-writes:start -->
+- **Changes:** `youtube_ads_write` uses the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule. `CAMPAIGN CREATE` makes a Demand Gen campaign limited to YouTube (in-stream, in-feed, Shorts) in ONE request: its own daily budget, the campaign, an ad group, location, language and optional audience targeting, and a video ad. Everything is created `PAUSED`, and Google has already checked the exact request when the preview is shown. Ask the user for each value, because nothing is defaulted: `name`, `amount` (daily budget, major units of the account currency), `bidding_strategy` (`MAXIMIZE_CLICKS`, or `MAXIMIZE_CONVERSIONS` only when the account has recent conversions; adding `target_cpa` makes it Google's Target CPA strategy), `contains_eu_political_advertising` (ask the user; never assume), `location_target_ids` (at least one; `google_ads_read` `LOCATION SEARCH`), `language_ids`, `final_url`, `business_name`, `logo_asset_resource_name` (a square logo uploaded with `google_ads_write` `ASSET UPLOAD` `asset_type` LOGO), `video_ids` (1-5 YouTube ids or links, rights confirmed by the user; public videos are the safe choice, because Google says an unlisted video may not serve, and a video under 10 seconds does not serve in-stream), `headlines`, `long_headlines`, `descriptions` (Google recommends at least 3 unique of each; fewer are accepted with a note); audience is optional (`age_ranges`, `genders`, `user_list_resource_names`, `user_interest_resource_names`).
+- **Going live is three approvals:** `UPDATE` `status=ENABLED` on the `CAMPAIGN`, an `AD_GROUP` and an `AD`, each its own preview. Never say the campaign is live until the result shows all three enabled (`delivery`). Zoma re-reads the channels from Google before every enable and refuses a campaign that is not limited to YouTube (`MULTI_CHANNEL`); it also blocks enabling while the landing page cannot be shown to measure conversions, and that cannot be overridden. Pausing is always allowed, for any account currency. `BUDGET UPDATE` changes the daily budget of a Demand Gen campaign that is limited to YouTube; it is refused for a campaign that also serves elsewhere, and a change that sets the value already in place is refused. A campaign with more ad groups than Zoma can check (50) is refused, never judged on part of the list.
+- **Zoma's safety limit (by currency):** a daily budget must be within a per-currency range (for example 5 to 100 USD), and one change may raise a budget by at most 2x. A currency that is not supported yet, or an account with no currency on file, is refused: tell the user, suggest Zoma support (support@agentweb.pro), and never split a change into smaller ones to get around it.
+- **Classic Video campaigns** (made in Google Ads) can be read and reported, and paused with `google_ads_write` `CAMPAIGN UPDATE` `status` PAUSED (preview, then confirm). Any other change is not possible: Google's API does not allow it. Say so and point the user to Google Ads.
+<!-- zoma-youtube-writes:end -->
+<!-- zoma-youtube:end -->
 <!-- zoma-linkedin:start -->
 
 ## LinkedIn Ads (when enabled for the account)
@@ -147,10 +163,16 @@ Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes
 - **Changes:** `x_ads_write` uses the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule.
 - **Budgets live on line items.** X no longer accepts campaign budgets: `CAMPAIGN CREATE` takes `name`, a `funding_instrument_id` (an ACTIVE one from `LIST_FUNDING_INSTRUMENTS`; none means the user must add a payment method at ads.x.com Billing) and optional `start_time`/`end_time`, with no budget.
 - `LINE_ITEM CREATE` takes `campaign_id`, `name`, `objective` (ENGAGEMENTS, WEBSITE_CLICKS, REACH, FOLLOWERS, VIDEO_VIEWS, APP_INSTALLS, APP_ENGAGEMENTS, PREROLL_VIEWS), `daily_budget`, and optionally `total_budget`, `bid_amount` (omit for automatic bidding), `placements` (default ALL_ON_TWITTER) and `targeting` (`locations`, `keywords`, `follower_lookalike_user_ids`). A line item runs 30 days from its start unless `end_time` is set. `UPDATE` changes `name`, `bid_amount`, `daily_budget` or `total_budget`.
-- `PROMOTED_TWEET CREATE` promotes 1–50 existing posts (`tweet_ids`) on a line item.
+- `PROMOTED_TWEET CREATE` promotes 1–50 existing posts (`tweet_ids`) on a line item. Promoting onto a line item that is already ACTIVE can start spend, so like `ACTIVATE` it needs the Zoma plan.
+<!-- zoma-x-media:start -->
+- **Ads from the user's own image or video:** `MEDIA UPLOAD` (`media_type` IMAGE or VIDEO, `media_url` = a public https file URL or the `file_url` from `zoma_prepare_upload`, optional `name` up to 100 characters, optional `as_user_id`) uploads it to X and adds it to the account media library, returning a `media_key`. It cannot spend, so it runs without a preview and is read back. A video X is still processing comes back `status: PROCESSING` (or `NEEDS_RECHECK` after an X error); follow its `next_step`: call again with `media_type` and `media_key` (no `media_url`, not the file) to finish.
+- `AD_POST CREATE` (`text` up to 280 characters, `media_keys`: 1–4 images or 1 video; optional `website_url` + `headline` for a website card with exactly one media, whose image must be JPG, PNG or BMP, at most 3 MB and at least 800 px wide) creates a promoted-only post with the usual preview and approval. It does not show on the profile and spends nothing; it runs only once `PROMOTED_TWEET CREATE` puts the `post_id` from `AD_POST CREATE` on a line item that is ACTIVE.
+<!-- zoma-x-media:end -->
 - Budgets and bids are major units of the account currency (`daily_budget: 50` = 50.00/day); the preview echoes the micros.
 - New campaigns and line items are always created PAUSED. Turning one on is `PAUSE`/`ACTIVATE` with its own preview and approval; activating a campaign can spend up to the sum of its line items' daily budgets, so say that when asking.
 
 <!-- zoma-x:end -->
 ## Usage
+Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.
+
 Call `zoma_usage` when the user asks what they have used this month. Making ads live needs the Zoma plan: `zoma_status` shows a "Zoma plan" line, with a link when one is needed. Reads, drafts and paused creates are free until the plan starts; after that every successful call counts, reads included.

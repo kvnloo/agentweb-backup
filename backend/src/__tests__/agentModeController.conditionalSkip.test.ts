@@ -419,6 +419,7 @@ describe('scheduledRunSignalsConditionalSkip', () => {
       expect(readOnlyTools.map((t) => t.name).sort()).toEqual([
         'call_google_ads_reporting_api',
         'call_linkedin_ads_insights_api',
+        'call_stackadapt_reporting_api',
         'perform_deep_research',
         'scan_website_links', // ENG-1098: site-wide broken-link scan, fetches pages only
       ]);

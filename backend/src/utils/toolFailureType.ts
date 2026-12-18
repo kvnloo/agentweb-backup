@@ -101,8 +101,14 @@ const SCHEMA_RE =
 // ENG-3191: "access token has expired and could not be refreshed … reconnect your
 // <provider> account" (metaAccountCredentials / agentModeService) is an expired
 // OAuth grant the customer fixes by reconnecting — a credential gap, not a bug.
+// ENG-3216: load_browser_cookies' honest "unavailable" results (browserCookieTools.ts) mean this
+// session has no browser that can take cookies — an environment gap, not a handler bug.
+// ENG-3256: LinkedIn's "Unable to obtain activity for urn" = the post is deleted or no longer
+// readable by this member — a missing resource (same class as "does not exist"), not a handler bug.
+// Anchored to LinkedIn's own "LinkedIn Error: ... urn:" form so the phrase echoed inside a caller
+// argument (e.g. our invalid post_urn refusal) or a 5xx body is not misfiled as config.
 const CONFIG_RE =
-  /\b429\b|http\s*402|status(?:\s+code)?\s+402|out of credits|payment required|too many requests|rate.?limit|quota exceeded|insufficient_quota|exceeded your current quota|check your plan and billing details|unauthorized|forbidden|invalid api key|missing credentials|bad credentials|authentication failed|does not exist|not configured|not a member of channel|not authorized|no secrets configured|account connected|specified bucket|job timed out|insights job|unable to retrieve a summarizer|status code 404|operation was aborted|\bnot connected\b[\s\S]*connected accounts|\bno [\w ]{1,40} is configured\b|hubspot portal does not have marketing hub|hubspot connection was authori[sz]ed for crm access only|access token has expired and could not be refreshed|please reconnect your [\w ]{1,30} account/i;
+  /\b429\b|http\s*402|status(?:\s+code)?\s+402|out of credits|payment required|too many requests|rate.?limit|quota exceeded|insufficient_quota|exceeded your current quota|check your plan and billing details|unauthorized|forbidden|invalid api key|missing credentials|bad credentials|authentication failed|does not exist|not configured|not a member of channel|not authorized|no secrets configured|account connected|specified bucket|job timed out|insights job|unable to retrieve a summarizer|status code 404|operation was aborted|\bnot connected\b[\s\S]*connected accounts|\bno [\w ]{1,40} is configured\b|hubspot portal does not have marketing hub|hubspot connection was authori[sz]ed for crm access only|access token has expired and could not be refreshed|please reconnect your [\w ]{1,30} account|browser tools are not available in this session, so the saved cookies cannot be loaded|this session's browser cannot receive saved cookies|linkedin error: unable to obtain activity for urn:(?![\s\S]*\b5\d\d\b)/i;
 
 /**
  * @param errorClass  output of classifyToolErrorClass (may be '', undefined)

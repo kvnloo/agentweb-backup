@@ -27,6 +27,8 @@ export interface SiteLinkScanResult {
   robotsSkipped: string[];
   truncated: boolean;
   deadlineExceeded: boolean;
+  /** Concrete reason robots.txt could not be read (DNS failure, HTTP 429/5xx, fetch error). */
+  robotsError?: string;
 }
 
 const UA = 'AgentWebLinkChecker';
@@ -153,6 +155,7 @@ export async function crawlWebsiteLinks(
   const deadlineAt = now() + bounded(options.deadlineMs, 60_000, 300_000);
   const robotsByOrigin = new Map<string, ReturnType<typeof robotsParser> | null>();
   let robotsUnavailable = false;
+  let robotsError: string | undefined;
 
   async function robotsAllows(url: URL): Promise<boolean> {
     if (robotsByOrigin.has(url.origin)) return robotsByOrigin.get(url.origin)?.isAllowed(url.toString(), UA) === true;
@@ -163,6 +166,7 @@ export async function crawlWebsiteLinks(
       });
       if (reply.status === 429 || reply.status >= 500) {
         robotsUnavailable = true;
+        robotsError ??= `robots.txt for ${url.origin} returned HTTP ${reply.status}`;
         robotsByOrigin.set(url.origin, null);
         return false;
       }
@@ -170,9 +174,15 @@ export async function crawlWebsiteLinks(
       robotsByOrigin.set(url.origin, rules);
       return rules.isAllowed(url.toString(), UA) !== false;
     } catch (error) {
-      if (error instanceof SsrfBlockedError && !isTerminalDns(error)) throw error;
+      // ENG-3197: any DNS failure (incl. transient EAI_AGAIN) must surface as the robots reason,
+      // not escape as a bare SSRF error that hides why the scan could not run.
+      const dnsFailure = isTerminalDns(error) || /^DNS lookup failed/i.test(error instanceof Error ? error.message : String(error));
+      if (error instanceof SsrfBlockedError && !dnsFailure) throw error;
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
+      robotsError ??= dnsFailure
+        ? `robots.txt for ${url.origin} was unavailable because the host ${url.hostname} could not be resolved (DNS lookup failed)`
+        : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
     }
@@ -218,7 +228,17 @@ export async function crawlWebsiteLinks(
     } catch (error) {
       if (error instanceof ScanDeadlineError) { deadlineExceeded = truncated = true; break; }
       if (error instanceof RobotsDeniedError) { robotsSkipped.push(error.url); continue; }
-      if (pagesScanned === 0 && error instanceof SsrfBlockedError && !isTerminalDns(error)) throw error;
+      const seedDnsFailure = pagesScanned === 0 && requestedUrl === start
+        && (isTerminalDns(error) || /^DNS lookup failed/i.test(error instanceof Error ? error.message : String(error)));
+      if (pagesScanned === 0 && error instanceof SsrfBlockedError && !isTerminalDns(error) && !seedDnsFailure) throw error;
+      if (seedDnsFailure) {
+        // ENG-3197: the seed host never resolved, so robots.txt and every page were unreachable.
+        // Report that as a failed scan with a concrete reason instead of a "successful" empty scan
+        // (ENOTFOUND) or a bare SSRF throw (EAI_AGAIN) — either way the model never learned why.
+        const seed = new URL(start);
+        robotsUnavailable = true;
+        robotsError ??= `robots.txt for ${seed.origin} was unavailable because the host ${seed.hostname} could not be resolved (DNS lookup failed)`;
+      }
       if (requestedUrl !== start) checked.add(requestedUrl);
       const message = error instanceof Error ? error.message : 'Request failed';
       if (/maximum size/i.test(message)) truncated = true;
@@ -308,5 +328,6 @@ export async function crawlWebsiteLinks(
     robotsSkipped,
     truncated,
     deadlineExceeded,
+    ...(robotsError ? { robotsError } : {}),
   };
 }

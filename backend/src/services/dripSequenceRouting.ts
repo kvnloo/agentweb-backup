@@ -27,9 +27,12 @@ export function completionRouting(
   outcome: CompletionOutcome,
   everDelivered: boolean,
   config: CompletionRoutingConfig,
+  /** ENG-3401: the person replied to some outreach of ours (outreachStop): a newsletter segment is automated outreach too. The caller must read it before routing. */
+  outreachStopped = false,
 ): CompletionRoutingDecision {
   // Stop reasons first: unsubscribed/bounced are compliance exits; replied/booked belong to sales.
   if (STOP_REASONS.has(outcome)) return { action: 'none', reason: outcome as StopReason };
+  if (outreachStopped) return { action: 'none', reason: 'replied' };
   if (outcome !== 'no_response') return { action: 'none', reason: 'unknown_outcome' };
   // Never enroll an untouched lead in a newsletter.
   if (!everDelivered) return { action: 'none', reason: 'completed_no_sends' };

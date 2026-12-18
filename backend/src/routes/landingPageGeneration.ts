@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { emitLanderLifecycle, landerChannelFromRequest } from "../services/landerLifecycleEvents";
 import axios from "axios";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
+import { requireUsageAdmission } from "../middleware/emmaTokenBudget";
 import { settingsService } from "../services/settingsService";
 import { userDb, orgDb, crmDb } from "../services/db";
 import { resolveOrgProfileField } from "../services/orgProfileResolver";
@@ -67,6 +68,7 @@ import { verifyLanderLiveMapping } from "../services/landerLiveMappingCheck";
 import { assertOwnedMetaPixel } from "../services/metaAccountCredentials";
 import { evaluateRequiredTestsGate } from "../services/publishGateVerifier";
 import { encodeRepoFilePath, isSafeRepoFilePath, REPO_FILE_PATH_RULE } from "../utils/repoFilePath";
+import { errorForLog } from "../utils/errorForLog";
 
 const router = Router();
 
@@ -150,7 +152,7 @@ async function resolveOrCreateDefaultLeadList(
       try {
         return await resolveDefaultListOnce(userId);
       } catch (firstError) {
-        console.warn(`[LP GENERATION] Default lead list resolution failed once, retrying:`, firstError);
+        console.warn(`[LP GENERATION] Default lead list resolution failed once, retrying:`, errorForLog(firstError));
         return await resolveDefaultListOnce(userId);
       }
     })();
@@ -206,7 +208,7 @@ async function ensureLeadListAcceptsPublicSubmissions(leadListId: string): Promi
     console.log(`[LP GENERATION] Auto-enabled public access on lead list ${leadListId}`);
     return undefined;
   } catch (err) {
-    console.warn(`[LP GENERATION] Could not auto-enable public access on lead list ${leadListId}:`, err);
+    console.warn(`[LP GENERATION] Could not auto-enable public access on lead list ${leadListId}:`, errorForLog(err));
     return (
       "Lead list saved, but public form submissions could not be enabled on it, so this page's " +
       "form will keep rejecting every lead. Enable public access on the list in CRM settings."
@@ -440,7 +442,7 @@ router.get("/site", async (req: Request, res: Response) => {
       deployStatus,
     });
   } catch (err) {
-    console.error("GET /site failed:", err);
+    console.error("GET /site failed:", errorForLog(err));
     return res.status(500).json({ error: "Failed to load site" });
   }
 });
@@ -484,7 +486,7 @@ async function resolveOriginatingSessionId(
  * POST /api/landing-pages/v0/generate
  * Generate a new landing page using v0 Platform API + brand guidelines
  */
-router.post("/generate", rateLimiter, async (req, res: Response) => {
+router.post("/generate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {
@@ -785,7 +787,7 @@ router.post("/generated/:id/deploy", rateLimiter, async (req, res: Response) => 
     void emitLanderLifecycle("deploy_retried", { pageId: auth.page.id, userId, channel: landerChannelFromRequest(req) });
     res.json(result);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error deploying:", error);
+    console.error("[LP GENERATION] Error deploying:", errorForLog(error));
     // ENG-2083: a page that is already deployed (or otherwise in a non-deployable state) is
     // a 409, not a 500 — the request is invalid, the server is fine, and retrying it can
     // never succeed. Checked by `code` rather than `instanceof` so it survives re-wrapping.
@@ -803,7 +805,7 @@ router.post("/generated/:id/deploy", rateLimiter, async (req, res: Response) => 
  * POST /api/landing-pages/v0/generated/:id/iterate
  * Refine a landing page with follow-up instructions
  */
-router.post("/generated/:id/iterate", rateLimiter, async (req, res: Response) => {
+router.post("/generated/:id/iterate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {
@@ -829,7 +831,7 @@ router.post("/generated/:id/iterate", rateLimiter, async (req, res: Response) =>
     void emitLanderLifecycle("iterated", { pageId: auth.page.id, userId, channel: landerChannelFromRequest(req), mode: "incremental" });
     res.json(result);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error iterating:", error);
+    console.error("[LP GENERATION] Error iterating:", errorForLog(error));
     const status = error.message?.includes("not found") ? 404 : 500;
     res.status(status).json({ error: error.message || "Failed to iterate" });
   }
@@ -1027,7 +1029,7 @@ router.get("/generated", async (req, res: Response) => {
 
     res.json({ pages: annotated });
   } catch (error) {
-    console.error("[LP GENERATION] Error listing pages:", error);
+    console.error("[LP GENERATION] Error listing pages:", errorForLog(error));
     res.status(500).json({ error: "Failed to list landing pages" });
   }
 });
@@ -1052,7 +1054,7 @@ router.get("/generated/:id", async (req, res: Response) => {
     const editable = await canUserEditLandingPage(auth.page, userId);
     res.json({ ...auth.page, editable });
   } catch (error) {
-    console.error("[LP GENERATION] Error getting page:", error);
+    console.error("[LP GENERATION] Error getting page:", errorForLog(error));
     res.status(500).json({ error: "Failed to get landing page" });
   }
 });
@@ -1098,7 +1100,7 @@ router.delete("/generated/:id", async (req, res: Response) => {
     const { githubCleanupWarning } = await deleteLandingPageByRecord(page);
     res.json({ success: true, ...(githubCleanupWarning ? { warning: githubCleanupWarning } : {}) });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error deleting page:", error);
+    console.error("[LP GENERATION] Error deleting page:", errorForLog(error));
     const status = error.message?.includes("not found") ? 404
       : error.message?.includes("Cannot delete") ? 400
       : 500;
@@ -1114,7 +1116,7 @@ router.delete("/generated/:id", async (req, res: Response) => {
 // expensive as /generate and is gated identically — the shared `rateLimiter`
 // (same quota as generate/deploy/iterate, so it cannot be used to bypass them)
 // and "edit" access, matching /iterate rather than the old "view".
-router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) => {
+router.post("/generated/:id/duplicate", requireUsageAdmission, rateLimiter, async (req, res: Response) => {
   try {
     const userId = (req as unknown as AuthenticatedRequest).user?.userId;
     if (!userId) {
@@ -1186,7 +1188,7 @@ router.post("/generated/:id/duplicate", rateLimiter, async (req, res: Response) 
   } catch (error: any) {
     if (error?.name === "LivePageUnderEditError") return res.status(409).json({ error: error.message });
     if (error?.name === "OutsidePageCreateRefused") return res.status(error.status).json({ error: error.message });
-    console.error("[LP GENERATION] Error duplicating:", error);
+    console.error("[LP GENERATION] Error duplicating:", errorForLog(error));
     res.status(500).json({ error: "Failed to duplicate landing page" });
   }
 });
@@ -1491,9 +1493,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
     const { token } = await getGitHubOrgToken();
     const ghHeaders = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.v3+json" };
 
-    if (branch !== "main") {
-      await ensureBranchExists(`https://api.github.com/repos/${owner}/${repoName}`, branch, ghHeaders, 30_000);
-    }
+    // False for "main"; true when the draft was just made (for example, right after a publish deleted it).
+    const branchJustCreated = await ensureBranchExists(`https://api.github.com/repos/${owner}/${repoName}`, branch, ghHeaders, 30_000);
 
     const { pushedCommitSha } = await commitFilesToRepoMain(
       repoFullName,
@@ -1502,7 +1503,8 @@ router.put("/generated/:id/update-files", editRateLimiter, async (req, res: Resp
       commit_message,
       4,
       branch,
-      expected_base_sha
+      expected_base_sha,
+      branchJustCreated
     );
 
     const isStaging = branch !== "main";
@@ -1563,7 +1565,7 @@ router.get("/generated/:id/verify-live-mapping", async (req, res: Response) => {
     const result = await verifyLanderLiveMapping(auth.page);
     res.json(result);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error verifying live mapping:", error);
+    console.error("[LP GENERATION] Error verifying live mapping:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to verify live mapping" });
   }
 });
@@ -1584,7 +1586,7 @@ router.get("/generated/:id/deployment-status", async (req, res: Response) => {
     const result = await getDeploymentStatus(auth.page.id, auth.page.userId);
     res.json(result);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error checking deployment status:", error);
+    console.error("[LP GENERATION] Error checking deployment status:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to check deployment status" });
   }
 });
@@ -1642,7 +1644,7 @@ router.get("/generated/:id/files", async (req, res: Response) => {
 
     res.json({ files, repo: `${owner}/${repoName}`, branch: effectiveBranch });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error listing files:", error);
+    console.error("[LP GENERATION] Error listing files:", errorForLog(error));
     res.status(500).json({ error: "Failed to list files" });
   }
 });
@@ -1717,7 +1719,7 @@ router.get("/generated/:id/file-content", async (req, res: Response) => {
     const content = Buffer.from(fileRes.data.content, "base64").toString("utf-8");
     res.json({ path: filePath, content, sha: fileRes.data.sha });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error reading file:", error);
+    console.error("[LP GENERATION] Error reading file:", errorForLog(error));
     res.status(500).json({ error: "Failed to read file" });
   }
 });
@@ -1796,7 +1798,7 @@ router.get("/generated/:id/commits", async (req, res: Response) => {
 
     res.json({ commits });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error listing commits:", error);
+    console.error("[LP GENERATION] Error listing commits:", errorForLog(error));
     res.status(500).json({ error: "Failed to list commits" });
   }
 });
@@ -1846,7 +1848,7 @@ router.get("/generated/:id/file-at-commit", async (req, res: Response) => {
     const content = Buffer.from(fileRes.data.content, "base64").toString("utf-8");
     res.json({ path: filePath, content, sha: fileRes.data.sha, commit_ref: ref });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error reading file at commit:", error);
+    console.error("[LP GENERATION] Error reading file at commit:", errorForLog(error));
     const ghStatus = error.response?.status;
     if (ghStatus === 404) {
       return res.status(404).json({ error: "File not found at the specified commit" });
@@ -2352,7 +2354,7 @@ router.post("/generated/:id/gtm", editRateLimiter, async (req, res: Response) =>
 
     res.json({ success: true, gtmContainerId: containerId, message: `GTM container ${containerId} injected. Your site will redeploy shortly.` });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error injecting GTM:", error);
+    console.error("[LP GENERATION] Error injecting GTM:", errorForLog(error));
     const httpStatus = error?.httpStatus ?? 500;
     res.status(httpStatus).json({ error: error.response?.data?.message || error.message || "Failed to inject GTM" });
   }
@@ -2389,7 +2391,7 @@ router.get("/generated/:id/preview-url", async (req, res: Response) => {
     const result = await getPreviewDeploymentUrl(vercelProjectId, branch, commitSha);
     res.json(result);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error getting preview URL:", error);
+    console.error("[LP GENERATION] Error getting preview URL:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to get preview URL" });
   }
 });
@@ -2430,6 +2432,8 @@ async function loadIntegrationsForPage(page: GeneratedLandingPage): Promise<{
 }
 
 const UNKNOWN_ENV_VAR_ID = "This project has no environment variable with that id. Reload and try again.";
+const INVALID_RECAPTCHA_KEY = 'reCAPTCHA keys use only letters, numbers, "-" and "_". Nothing was saved.';
+const RECAPTCHA_KEY = /^[A-Za-z0-9_-]+$/;
 
 // ---------------------------------------------------------------------------
 // Helper: save integrations for a given page (no auth check).
@@ -2461,28 +2465,32 @@ async function saveIntegrationsForPage(
   const updated: string[] = [];
   const allTargets = ["production", "preview", "development"];
 
-  if (recaptcha) {
-    const cfg = INTEGRATIONS.recaptcha;
-
-    if (recaptcha.siteKey !== undefined) {
-      const existing = envMap[cfg.siteKey.envKey];
-      if (recaptcha.siteKey === "") {
-        if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
-      } else {
-        await upsertEnvVar(vercelProjectId, cfg.siteKey.envKey, recaptcha.siteKey, cfg.siteKey.target as string[], existing?.ids, cfg.siteKey.type);
-      }
-      updated.push(cfg.siteKey.envKey);
+  // A save writes only what differs from what the project holds. A reCAPTCHA value that cannot be a key (a sign-in filled by a
+  // browser, say: the site key is public in the page's code) is refused here, before anything is written. "" removes a key.
+  const recaptchaWrites: Array<{ field: "siteKey" | "secretKey"; value: string }> = [];
+  for (const field of ["siteKey", "secretKey"] as const) {
+    const sent = recaptcha?.[field];
+    if (sent === undefined) continue;
+    const stored = envMap[INTEGRATIONS.recaptcha[field].envKey];
+    if (sent === "") {
+      if (stored) recaptchaWrites.push({ field, value: "" });
+      continue;
     }
+    if (stored && sent === stored.value) continue;
+    const value = typeof sent === "string" ? sent.trim() : "";
+    if (!RECAPTCHA_KEY.test(value)) throw new Error(INVALID_RECAPTCHA_KEY);
+    if (value !== stored?.value) recaptchaWrites.push({ field, value });
+  }
 
-    if (recaptcha.secretKey !== undefined) {
-      const existing = envMap[cfg.secretKey.envKey];
-      if (recaptcha.secretKey === "") {
-        if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
-      } else {
-        await upsertEnvVar(vercelProjectId, cfg.secretKey.envKey, recaptcha.secretKey, cfg.secretKey.target as string[], existing?.ids, cfg.secretKey.type);
-      }
-      updated.push(cfg.secretKey.envKey);
+  for (const { field, value } of recaptchaWrites) {
+    const cfg = INTEGRATIONS.recaptcha[field];
+    const existing = envMap[cfg.envKey];
+    if (value === "") {
+      if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
+    } else {
+      await upsertEnvVar(vercelProjectId, cfg.envKey, value, cfg.target as string[], existing?.ids, cfg.type);
     }
+    updated.push(cfg.envKey);
   }
 
   if (Array.isArray(custom)) {
@@ -2493,14 +2501,20 @@ async function saveIntegrationsForPage(
         if (existing?.ids) await Promise.all(existing.ids.map(id => deleteEnvVar(vercelProjectId, id)));
       } else {
         const existing = envMap[entry.key];
+        // The screen sends every variable back with each save. One that is as it was listed is left alone: rewriting it deletes it
+        // first, gives it every target, and would store whatever text was listed for a secret one as its new value.
+        if (existing && entry.value === existing.value && (entry.secret === true) === (existing.type === "encrypted")) continue;
         await upsertEnvVar(vercelProjectId, entry.key, entry.value, allTargets, existing?.ids, entry.secret ? "encrypted" : "plain");
       }
       updated.push(entry.key);
     }
   }
 
-  // Trigger a redeployment so the new env vars take effect
-  if (updated.length > 0 && page.githubRepoUrl) {
+  // Trigger a redeployment so the new env vars take effect. A save that named anything redeploys even when nothing differed:
+  // saving again is how a redeployment that failed is tried again.
+  const named = recaptcha?.siteKey !== undefined || recaptcha?.secretKey !== undefined ||
+    (Array.isArray(custom) && custom.some((entry) => entry?.key));
+  if (named && page.githubRepoUrl) {
     try {
       const repoMatch = page.githubRepoUrl.match(/github\.com\/([^\/]+)\/([^\/]+)/);
       if (repoMatch) {
@@ -2532,7 +2546,7 @@ router.get("/generated/:id/integrations", editRateLimiter, async (req: Request, 
     const payload = await loadIntegrationsForPage(page);
     res.json(payload);
   } catch (error: any) {
-    console.error("[LP GENERATION] Error getting integrations:", error);
+    console.error("[LP GENERATION] Error getting integrations:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to get integrations" });
   }
 });
@@ -2559,13 +2573,13 @@ router.put("/generated/:id/integrations", editRateLimiter, async (req: Request, 
       const { updated } = await saveIntegrationsForPage(page, req.body);
       res.json({ success: true, updated });
     } catch (saveErr: any) {
-      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID) {
+      if (saveErr.message?.includes("no Vercel project") || saveErr.message === UNKNOWN_ENV_VAR_ID || saveErr.message === INVALID_RECAPTCHA_KEY) {
         return res.status(400).json({ error: saveErr.message });
       }
       throw saveErr;
     }
   } catch (error: any) {
-    console.error("[LP GENERATION] Error updating integrations:", error);
+    console.error("[LP GENERATION] Error updating integrations:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to update integrations" });
   }
 });
@@ -2905,7 +2919,7 @@ router.post("/generated/:id/google-ads", editRateLimiter, async (req, res: Respo
         : "Google Ads tag removed. Your site will redeploy shortly.",
     });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error installing Google Ads tag:", error);
+    console.error("[LP GENERATION] Error installing Google Ads tag:", errorForLog(error));
     const httpStatus = error?.httpStatus ?? 500;
     res.status(httpStatus).json({ error: error.response?.data?.message || error.message || "Failed to install Google Ads tag" });
   }
@@ -3107,7 +3121,7 @@ router.post("/generated/:id/meta-pixel", editRateLimiter, async (req, res: Respo
       ...(captureWarning ? { warnings: [captureWarning] } : {}),
     });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error injecting Meta Pixel:", error);
+    console.error("[LP GENERATION] Error injecting Meta Pixel:", errorForLog(error));
     const httpStatus = error?.httpStatus ?? 500;
     res.status(httpStatus).json({ error: error.response?.data?.message || error.message || "Failed to inject Meta Pixel" });
   }
@@ -3216,7 +3230,7 @@ router.post("/site/gtm", async (req, res: Response) => {
     await saveGtmForPage(site, isRemove ? "" : gtmContainerId);
     return res.json({ ok: true, gtmContainerId: isRemove ? "" : gtmContainerId });
   } catch (err: any) {
-    console.error("POST /site/gtm failed:", err);
+    console.error("POST /site/gtm failed:", errorForLog(err));
     const httpStatus = err?.httpStatus ?? 500;
     return res.status(httpStatus).json({ error: err?.message ?? "Failed to save GTM" });
   }
@@ -3233,7 +3247,7 @@ router.get("/site/integrations", async (req: Request, res: Response) => {
     const payload = await loadIntegrationsForPage(site);
     return res.json(payload);
   } catch (err) {
-    console.error("GET /site/integrations failed:", err);
+    console.error("GET /site/integrations failed:", errorForLog(err));
     return res.status(500).json({ error: "Failed to load integrations" });
   }
 });
@@ -3254,8 +3268,9 @@ router.put("/site/integrations", async (req: Request, res: Response) => {
     const payload = await loadIntegrationsForPage(site);
     return res.json(payload);
   } catch (err) {
-    console.error("PUT /site/integrations failed:", err);
-    if ((err as Error)?.message === UNKNOWN_ENV_VAR_ID) return res.status(400).json({ error: UNKNOWN_ENV_VAR_ID });
+    console.error("PUT /site/integrations failed:", errorForLog(err));
+    const message = (err as Error)?.message;
+    if (message === UNKNOWN_ENV_VAR_ID || message === INVALID_RECAPTCHA_KEY) return res.status(400).json({ error: message });
     return res.status(500).json({ error: "Failed to save integrations" });
   }
 });
@@ -3303,7 +3318,7 @@ router.patch("/generated/:id/context", authenticateToken, async (req, res: Respo
     await updateLandingPageContext(req.params.id, page.userId, context.trim());
     res.json({ success: true });
   } catch (error: any) {
-    console.error("[LP GENERATION] Error updating context:", error);
+    console.error("[LP GENERATION] Error updating context:", errorForLog(error));
     res.status(500).json({ error: error.message || "Failed to update context" });
   }
 });
@@ -3385,7 +3400,7 @@ router.patch("/generated/:id/lead-list", async (req, res: Response) => {
     // it yet, and dropping the joined field would silently mute the toast.
     return res.json({ ...updated, captureSyncWarning: warnings.join(" "), warnings });
   } catch (err) {
-    console.error("PATCH /lead-list failed:", err);
+    console.error("PATCH /lead-list failed:", errorForLog(err));
     return res.status(500).json({ error: "Failed to update lead list" });
   }
 });

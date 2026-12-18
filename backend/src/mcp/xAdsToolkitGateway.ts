@@ -14,6 +14,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import type { XAdsCredentials } from '../utils/secretsManager';
+import { xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
   assertXAdsToolkitCall, executeXAdsRead, isXAdsToolkitTool, isXAdsToolkitWrite, X_ADS_READ_TOOL, type XAdsSession,
@@ -39,7 +40,13 @@ export interface XAdsToolkitGatewayDeps {
   /** Encrypted stored value → plaintext (utils/crypto decryptPassword). */
   decrypt?: (ciphertext: string) => string;
   executeRead?: typeof executeXAdsRead;
-  executeWrite?: (userId: string, args: any, session: XAdsSession, currency: string) => Promise<any>;
+  executeWrite?: (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => Promise<any>;
+  /** The gateway's Zoma plan paywall, for writes the args alone cannot classify (ENG-3231 PROMOTED_TWEET on an ACTIVE line item). */
+  assertPublishAllowed?: () => Promise<void>;
+}
+
+export interface XAdsWriteExtra {
+  assertPublishAllowed?: () => Promise<void>;
 }
 
 const defaultDecrypt = (ciphertext: string) => {
@@ -50,8 +57,11 @@ const defaultDecrypt = (ciphertext: string) => {
 
 const defaultAppCredentials = async () => (await import('../utils/secretsManager')).getXAdsCredentials();
 
-const defaultWrite = async (userId: string, args: any, session: XAdsSession, currency: string) =>
-  (await import('./xAdsToolkitWrites')).executeXAdsWrite(userId, args, session, currency);
+const defaultWrite = async (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => {
+  const w = await import('./xAdsToolkitWrites');
+  const paywall = extra?.assertPublishAllowed;
+  return w.executeXAdsWrite(userId, args, session, currency, paywall ? { ...w.defaultXAdsWriteDeps, assertPublishAllowed: () => paywall() } : w.defaultXAdsWriteDeps);
+};
 
 export async function handleXAdsToolkitCall(
   caller: XAdsToolkitCaller,
@@ -59,7 +69,7 @@ export async function handleXAdsToolkitCall(
   deps: XAdsToolkitGatewayDeps,
 ) {
   const args = { ...(request.args ?? {}) };
-  assertXAdsToolkitCall(request.toolName, args);
+  assertXAdsToolkitCall(request.toolName, args, xAdsMediaEnabledForUser(caller.userId));
 
   const accounts = await deps.listAccounts(caller.userId);
   const resolved = resolveProviderAccount(X_ADS_PROVIDER, accounts, args.account_id, deps.now());
@@ -93,7 +103,7 @@ export async function handleXAdsToolkitCall(
 
   const write = isXAdsToolkitWrite(request.toolName);
   const result = write
-    ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency)
+    ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed })
     : await (deps.executeRead ?? executeXAdsRead)(args, session);
 
   // Only a write with a read-back verdict reached X (same rule as Meta/Google).

@@ -1,5 +1,5 @@
 /**
- * The email a list owner gets when a contact replies to a Smartlead campaign (ENG-673, slice 3).
+ * The email a list owner gets when a contact replies to a Smartlead (ENG-673, slice 3) or Lemlist (ENG-3286) campaign, or on LinkedIn to a sequence (ENG-3261).
  *
  * This is customer-facing: the owner is the AgentWeb customer, so it carries plain words, a time with its zone, and one button, never an
  * internal event name or a raw id. Only this one alert uses it; every other lead list alert keeps the generic email in
@@ -11,13 +11,21 @@
 
 import { hasVisibleText, sliceSafe, stripUnsafeChars } from "./smartleadSafeText";
 
+/** Where the replies that get this email come from. */
+export type ReplyAlertProduct = "Smartlead" | "Lemlist" | "LinkedIn";
+
 export interface SmartleadReplyAlertInput {
+  /** Whose campaign the reply came through. Smartlead when absent. */
+  product?: ReplyAlertProduct;
   /** What AgentWeb calls the contact (a name, else the address). */
   leadName: string;
   /** The contact's address, when there is one. */
   leadEmail?: string;
   listName: string;
+  /** The campaign; for a LinkedIn reply, the sequence. */
   campaignName?: string;
+  /** LinkedIn (ENG-3261): the reply came after the sequence had already ended for this contact. */
+  sequenceEnded?: boolean;
   /** The subject of the reply. */
   replySubject?: string;
   /** What the contact wrote (plain text, no quoted thread). Shown in a quoted block, shortened; omitted when absent. */
@@ -34,9 +42,12 @@ export interface AlertEmailContent {
   html: string;
 }
 
-/** True for the one alert this file builds: a reply that came back through Smartlead. */
-export const isSmartleadReplyAlert = (eventType: string, eventData: unknown): boolean =>
-  String(eventType).trim().toLowerCase() === "email.received" && !!eventData && typeof eventData === "object" && (eventData as { source?: unknown }).source === "smartlead";
+/** Whose reply this alert is, when it is one this file builds: a reply that came back through Smartlead, Lemlist or LinkedIn. Undefined otherwise. */
+export const replyAlertProduct = (eventType: string, eventData: unknown): ReplyAlertProduct | undefined => {
+  if (String(eventType).trim().toLowerCase() !== "email.received" || !eventData || typeof eventData !== "object") return undefined;
+  const source = (eventData as { source?: unknown }).source;
+  return source === "smartlead" ? "Smartlead" : source === "lemlist" ? "Lemlist" : source === "linkedin" ? "LinkedIn" : undefined;
+};
 
 const escapeHtml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -63,9 +74,10 @@ export function smartleadReplyContactLabel(leadName: unknown, leadEmail: unknown
  * The one sentence every channel uses for a Smartlead reply: A new lead "Manan Test" replied to your campaign. With neither a name nor an
  * address there is nothing to quote.
  */
-export function smartleadReplyHeadline(leadName: unknown, leadEmail: unknown): string {
+export function smartleadReplyHeadline(leadName: unknown, leadEmail: unknown, product?: ReplyAlertProduct): string {
   const who = smartleadReplyContactLabel(leadName, leadEmail);
-  return who ? `A new lead "${who}" replied to your campaign` : "A new lead replied to your campaign";
+  const did = product === "LinkedIn" ? "replied to you on LinkedIn" : "replied to your campaign";
+  return who ? `A new lead "${who}" ${did}` : `A new lead ${did}`;
 }
 
 /** "Nov 3, 2026, 9:23 AM UTC". The zone is always shown: no timezone is stored for a user. Undefined when the time is missing or unreadable. */
@@ -78,8 +90,9 @@ export const formatUtcTime = (iso: string | undefined): string | undefined => {
 };
 
 const FOOTER = "You are getting this because this lead list sends an alert for new replies. You can turn it off in the lead list's settings in AgentWeb.";
-const NOTE_WITH_REPLY = "Smartlead keeps the full thread. Open your Smartlead inbox to answer.";
-const NOTE_WITHOUT_REPLY = "Smartlead keeps the full reply. Open your Smartlead inbox to read it and answer.";
+const linkedInState = (ended?: boolean) => ended ? "This contact has finished this sequence." : "This sequence has stopped for this contact.";
+const noteWithReply = (product: ReplyAlertProduct, ended?: boolean) => product === "LinkedIn" ? `${linkedInState(ended)} Open LinkedIn to answer.` : `${product} keeps the full thread. Open your ${product} inbox to answer.`;
+const noteWithoutReply = (product: ReplyAlertProduct, ended?: boolean) => product === "LinkedIn" ? `${linkedInState(ended)} Open LinkedIn to read the reply and answer.` : `${product} keeps the full reply. Open your ${product} inbox to read it and answer.`;
 /** The most of a reply the email shows. */
 const REPLY_SHOWN_MAX = 600;
 const REPLY_SHOWN_LINES = 15;
@@ -106,6 +119,7 @@ const shownReply = (value: unknown): string => {
 };
 
 export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): AlertEmailContent {
+  const product = input.product ?? "Smartlead";
   const email = oneLine(input.leadEmail, 200);
   const rawName = oneLine(input.leadName, 120);
   // A name that is just the address is shown once.
@@ -113,14 +127,15 @@ export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): 
   const who = name || email;
 
   // The contact's name sits in straight quotes: "A new lead "Manan Test" replied to your campaign". With neither a name nor an address there is nothing to quote.
-  const subject = smartleadReplyHeadline(input.leadName, input.leadEmail);
+  const subject = smartleadReplyHeadline(input.leadName, input.leadEmail, product);
   const heading = who ? `A new lead "${oneLine(who, 60)}" replied` : "A new lead replied";
   const quotedWho = who ? `"${who}"` : "A contact";
-  const intro = name && email ? `"${name}" (${email}) replied to an email sent from your Smartlead campaign.` : `${quotedWho} replied to an email sent from your Smartlead campaign.`;
+  const to = product === "LinkedIn" ? "to you on LinkedIn" : `to an email sent from your ${product} campaign`;
+  const intro = name && email ? `"${name}" (${email}) replied ${to}.` : `${quotedWho} replied ${to}.`;
 
   const rows: Array<[string, string]> = [];
   const campaign = oneLine(input.campaignName, 160);
-  if (campaign) rows.push(["Campaign", campaign]);
+  if (campaign) rows.push([product === "LinkedIn" ? "Sequence" : "Campaign", campaign]);
   const list = oneLine(input.listName, 160);
   if (list) rows.push(["Lead list", list]);
   const replySubject = oneLine(input.replySubject, 200);
@@ -129,7 +144,7 @@ export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): 
   if (received) rows.push(["Received", received]);
 
   const reply = shownReply(input.replyText);
-  const note = reply ? NOTE_WITH_REPLY : NOTE_WITHOUT_REPLY;
+  const note = reply ? noteWithReply(product, input.sequenceEnded) : noteWithoutReply(product, input.sequenceEnded);
   const url = input.contactUrl && /^https?:\/\//i.test(input.contactUrl) ? input.contactUrl : "";
 
   const text = [
@@ -162,7 +177,7 @@ export function buildSmartleadReplyAlertEmail(input: SmartleadReplyAlertInput): 
     ? `<p style="margin:0 0 18px;"><a href="${escapeHtml(url)}" style="display:inline-block;background-color:#1976d2;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:4px;font-size:15px;font-weight:bold;">View contact in AgentWeb</a></p>`
     : "";
   // The inbox preview line is fixed wording: the contact's own text must never be able to pose as AgentWeb there.
-  const preheader = escapeHtml(`${oneLine(who || "A contact", 60)} replied to your campaign`);
+  const preheader = escapeHtml(`${oneLine(who || "A contact", 60)} replied ${product === "LinkedIn" ? "to you on LinkedIn" : "to your campaign"}`);
 
   const html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(subject)}</title></head>` +

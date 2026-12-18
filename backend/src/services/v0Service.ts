@@ -31,6 +31,7 @@ import { getPersistedBrandLogoUrl } from "./agentMode/brandLogo";
 import { getLandingPageLaunchReadiness } from "../utils/landingPageLaunchReadiness";
 import { buildCallConsentNotice, CALL_CONSENT_NOTICE_VERSION } from "./voice/callConsent";
 import { registeredBusinessNameOf, type ConsentNameSources } from "./voice/callConsentName";
+import { errorForLog } from "../utils/errorForLog";
 export { registeredBusinessNameOf, type ConsentNameSources };
 // ENG-2087: syntax-only validation of generated modules (see findUnparseableModule).
 // Already a runtime dependency, not a devDependency.
@@ -1259,7 +1260,7 @@ async function loadDefaultTemplateOutline(): Promise<string | undefined> {
       return outline;
     }
   } catch (err) {
-    console.warn("[V0 SERVICE] Could not load from email_templates_public:", err);
+    console.warn("[V0 SERVICE] Could not load from email_templates_public:", errorForLog(err));
   }
 
   try {
@@ -1271,7 +1272,7 @@ async function loadDefaultTemplateOutline(): Promise<string | undefined> {
       return outline;
     }
   } catch (err) {
-    console.warn("[V0 SERVICE] Could not load from templates_public:", err);
+    console.warn("[V0 SERVICE] Could not load from templates_public:", errorForLog(err));
   }
 
   try {
@@ -1282,7 +1283,7 @@ async function loadDefaultTemplateOutline(): Promise<string | undefined> {
       return outline;
     }
   } catch (fsErr) {
-    console.warn("[V0 SERVICE] Filesystem template fallback failed:", fsErr);
+    console.warn("[V0 SERVICE] Filesystem template fallback failed:", errorForLog(fsErr));
   }
 
   return undefined;
@@ -1896,7 +1897,7 @@ async function generateFirstPage(
     const deployed = await deployLandingPage(id, userId, { fromGeneration: true });
     return deployed;
   } catch (error: any) {
-    console.error("[V0 SERVICE] Generation failed:", error);
+    console.error("[V0 SERVICE] Generation failed:", errorForLog(error));
 
     if (isDeadEndV0Failure(error)) {
       // The chat is a dead end — v0 marked it failed, its output will not validate, or its
@@ -2007,7 +2008,9 @@ export async function commitFilesToRepoMain(
   commitMessage: string,
   maxAttempts = 4,
   branch = "main",
-  expectedBaseSha?: string
+  expectedBaseSha?: string,
+  /** The caller created `branch` just now: GitHub can still answer 404 for it, so that is retried. */
+  branchJustCreated = false
 ): Promise<{ pushedCommitSha: string; pushTimestampMs: number }> {
   const getMainSha = async (): Promise<string> => {
     const refRes = await axios.get<any>(
@@ -2099,7 +2102,8 @@ export async function commitFilesToRepoMain(
       }
 
       const { retryable, reason } = isRetryableGithubPushError(err);
-      if (!retryable || attempt === maxAttempts) {
+      const notVisibleYet = branchJustCreated && err?.response?.status === 404;
+      if ((!retryable && !notVisibleYet) || attempt === maxAttempts) {
         console.error(`[V0 SERVICE] commit to ${repoFullName} failed after ${attempt} attempt(s) (${reason}): ${err?.message}`);
         throw err;
       }
@@ -3058,7 +3062,7 @@ async function addPageToExistingRepo(
 
     return deployedSubPage;
   } catch (error: any) {
-    console.error("[V0 SERVICE] Failed to add page to repo:", error);
+    console.error("[V0 SERVICE] Failed to add page to repo:", errorForLog(error));
 
     if (error?.name === "OutsidePageCreateRefused") {
       // ENG-2840: whatever sits at this address is not this build's. A failed page would keep the address: it could read as deployed once
@@ -4010,7 +4014,7 @@ export async function deployLandingPage(
 
     return deployedRecord;
   } catch (error: any) {
-    console.error("[V0 SERVICE] Deployment failed:", error);
+    console.error("[V0 SERVICE] Deployment failed:", errorForLog(error));
 
     // Update DB record to "failed" so user/Emma knows what happened and can retry
     try {
@@ -4029,7 +4033,7 @@ export async function deployLandingPage(
         })
         .promise();
     } catch (dbError) {
-      console.error("[V0 SERVICE] Failed to update DB after deploy error:", dbError);
+      console.error("[V0 SERVICE] Failed to update DB after deploy error:", errorForLog(dbError));
     }
 
     // Re-wrapping with a bare `new Error(...)` destroyed `error.code`. deployLandingPage is
@@ -6747,7 +6751,7 @@ export async function iterateLandingPage(
 
     return await finishIteration(id, record, newVersionId);
   } catch (error: any) {
-    console.error("[V0 SERVICE] Iteration failed:", error);
+    console.error("[V0 SERVICE] Iteration failed:", errorForLog(error));
     // Deliberately NOT flipping the record to `failed`: the page is still live at its URL, and
     // `pendingIteration` is deliberately LEFT in place so the retry resumes instead of
     // re-sending. The status is untouched for the same reason.

@@ -1,4 +1,5 @@
 import { Router, Request, Response } from "express";
+import { describeMetaAdsConnectionStatus } from "../utils/metaAdsConnectionStatus";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
 import { userDb, orgDb, Organization } from "../services/db";
 import { defaultShareSettings } from "../services/orgShareService";
@@ -298,6 +299,23 @@ function respondIfSeatLimitReached(error: unknown, res: Response): Response | nu
     return res.status(409).json({ error: error.message, code: SEAT_LIMIT_REACHED });
   }
   return null;
+}
+
+/**
+ * ENG-3245: the same Meta capability annotation, status and message the
+ * personal connected-accounts list returns, so an org owner never sees a
+ * teammate's refused ad account as "Active · Connected". Empty for every row
+ * whose status the capability does not decide.
+ */
+function orgConnectedAccountCapabilityStatus(account: any): Record<string, unknown> {
+  const meta = describeMetaAdsConnectionStatus(account);
+  if (!meta.override) return { ...meta.capability };
+  return {
+    ...meta.capability,
+    status: meta.override.status,
+    expiry_message: meta.override.expiry_message,
+    ...(meta.override.ad_account_access_needed ? { ad_account_access_needed: true } : {}),
+  };
 }
 
 function sanitizeConnectedAccountForOrgResponse(account: any): any {
@@ -1186,6 +1204,13 @@ router.delete("/:orgId", async (req: Request, res: Response) => {
 
     // Delete the org
     await orgDb.deleteOrg(orgId);
+    // ENG-3401: the organisation's "replied to outreach" stop rows go with it. Best effort: logged when it fails.
+    try {
+      const { deleteScopeStops } = await import("../services/outreachStopStore");
+      await deleteScopeStops(`org:${orgId}`);
+    } catch (err) {
+      console.error(`[org] could not delete the outreach stop rows of deleted organization ${orgId}:`, (err as Error)?.name);
+    }
     // Loaded here, not at the top: the number provisioning chain reaches the Twilio and Secrets Manager clients, which the
     // org routes (and every test that mounts them) should not load unless an organization is actually deleted.
     const { releaseNumberOfDeletedOrg } = await import("../services/voice/numberProvisioning");
@@ -1303,6 +1328,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
       for (const account of org.connected_accounts) {
         allAccounts.push({
           ...sanitizeConnectedAccountForOrgResponse(account),
+          ...orgConnectedAccountCapabilityStatus(account),
           addedBy: "organization",
           addedByName: org.name,
           isOrgLevel: true,
@@ -1321,6 +1347,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
           if (!account.sharedWithOrg && !ownerCanManageOrgAccounts) continue;
           allAccounts.push({
             ...sanitizeConnectedAccountForOrgResponse(account),
+            ...orgConnectedAccountCapabilityStatus(account),
             addedBy: member.userId,
             addedByName: member.displayName || member.email,
             isOrgLevel: false,
