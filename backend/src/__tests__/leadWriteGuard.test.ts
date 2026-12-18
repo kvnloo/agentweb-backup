@@ -74,6 +74,9 @@ describe('guardLeadPutBody (ENG-2157)', () => {
     const { r } = run({ contactStatus: 'do-not-contact', contactStatusUpdatedBy: 'forged@example.invalid', contactStatusUpdatedAt: '2020-01-01T00:00:00.000Z' }, 'enforce');
     expect(r.body).toEqual({ contactStatus: 'do-not-contact', contactStatusUpdatedBy: 'user-1' });
   });
+  it('enforce: a lead update cannot lift or set the mark of somebody who replied (ENG-3401)', () => {
+    expect(run({ notes: 'n', outreachStop: null }, 'enforce').r.body).toEqual({ notes: 'n' });
+  });
   it('enforce: no stamp when contactStatus is absent or null (updateLead writes no actor/time then)', () => {
     expect(run({ contactStatusUpdatedBy: 'x', notes: 'n' }, 'enforce').r.body).toEqual({ notes: 'n' });
     expect(run({ contactStatus: null, contactStatusUpdatedBy: 'x' }, 'enforce').r.body).toEqual({ contactStatus: null });

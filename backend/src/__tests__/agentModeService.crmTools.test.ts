@@ -42,12 +42,18 @@ const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any
 const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
 jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: jest.fn().mockResolvedValue(null) })); // ENG-3401: no holder records, the accounts' own records decide
 jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
+// ENG-3401: who replied to our outreach (the store has its own tests): nobody unless a test says so.
+const mockStoppedRecipients = jest.fn(async (..._a: any[]): Promise<Array<{ address: string; kind: string }>> => []);
+const mockOurLeadRows = jest.fn(async (..._a: any[]): Promise<any[]> => []);
+jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), stoppedRecipients: (...a: any[]) => mockStoppedRecipients(...a) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
   recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
   unverifiedContactError: 'Not sent: could not check do-not-contact',
   contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
+  addressesOf: (v: unknown) => String(v ?? '').split(',').map((a) => a.trim()).filter(Boolean),
+  ourLeadRowsFor: (...a: any[]) => mockOurLeadRows(...a),
 }));
 
 jest.mock('../services/resendService', () => ({
@@ -2290,6 +2296,19 @@ describe('AgentModeService - CRM Tools', () => {
         mockRecipientTrust.mockReset().mockResolvedValue([]);
       });
 
+      it('ENG-3401: never sent to somebody who replied, attended or not; the refusal names no other way to reach them', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue([{ address: 'john@acme.com', kind: 'replied' }]);
+        for (const unattended of [false, true]) {
+          const refusal = await service.sendEmailToLead(listId, leadId, userId, { unattended, acknowledgeUnverified: true } as { acknowledgeUnverified?: boolean }); // the wrapper passes opts through as is
+          expect(refusal).toMatchObject({ success: false, reason: 'replied', code: 409 });
+          expect(refusal.error).not.toMatch(/email tool|reply_to_message_id|send_email/i);
+        }
+        expect(mockStoppedRecipients).toHaveBeenCalledWith(expect.arrayContaining([userId]), ['john@acme.com']);
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        mockStoppedRecipients.mockResolvedValue([]);
+      });
+
       it('refuses an address validation found undeliverable, even with the acknowledgement, and sends nothing', async () => {
         mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'undeliverable' }]);
         const result: any = await service.sendEmailToLead(listId, leadId, userId, { acknowledgeUnverified: true });
@@ -2475,6 +2494,7 @@ describe('AgentModeService - CRM Tools', () => {
       expect(result.success).toBe(true);
       expect(result.emailId).toBe('gmail-msg-1');
       expect(result.from).toBe('shopify@pmps.ai');
+      expect((mockGmail.sendEmail as jest.Mock).mock.calls[0][2].outreach).toBe(true); // ENG-3401: an email to a lead is outreach
       expect(mockGmail.sendEmail).toHaveBeenCalledWith(
         userId,
         'shopify@pmps.ai',
@@ -2659,6 +2679,34 @@ describe('AgentModeService - CRM Tools', () => {
         jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue(resendSenders);
         mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
         mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('ENG-3401: never sent to somebody who replied, whatever an argument says', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue([{ address: 'lead@practice.com', kind: 'not_interested' }]);
+        const refusal = await send({ purpose: 'transactional' });
+        expect(refusal).toMatchObject({ success: false, reason: 'replied', code: 409 });
+        expect(refusal.error).toContain('said they are not interested');
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        mockStoppedRecipients.mockResolvedValue([]);
+      });
+
+      it('ENG-3401: recorded as outreach (a reply to it stops them) only for the recipient that is a lead of ours; when that cannot be read, for the `to` address', async () => {
+        jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue({
+          success: true, senders: [{ id: 'sender-g', email: 'me@gmail.com', fromName: 'M', senderType: 'gmail', gmailAccountId: 'me@gmail.com' }], defaultSenderId: 'sender-g',
+        });
+        mockGmail.sendEmail.mockResolvedValue({ messageId: 'g-1', threadId: 't-1' } as any);
+        const outreachFlag = () => (mockGmail.sendEmail as jest.Mock).mock.calls.at(-1)[2].outreach;
+        mockOurLeadRows.mockResolvedValue([]);
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toBeUndefined();
+        mockOurLeadRows.mockImplementation(async (_u: string[], a: string) => (a === 'lead@practice.com' ? [{ listId: 'l', leadId: 'x' }] : []));
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toEqual({ leads: ['lead@practice.com'] }); // recorded for the lead only (this tool takes one recipient; gmailService never records Cc)
+        mockOurLeadRows.mockRejectedValue(new Error('down'));
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toBe(true);
+        mockOurLeadRows.mockReset().mockResolvedValue([]);
       });
 
       it('refuses an address validation found undeliverable, even when the user said yes', async () => {

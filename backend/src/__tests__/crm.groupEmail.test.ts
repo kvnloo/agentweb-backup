@@ -105,6 +105,10 @@ jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: jest.fn().mockResolvedValue(undefined),
 }));
 
+// ENG-3401: who replied to the customer's outreach (the store has its own tests); nobody unless a test says so.
+const mockStoppedAmong = jest.fn();
+jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), stoppedAmong: (...a: any[]) => mockStoppedAmong(...a) }));
+
 jest.mock('../services/leadListAlertService', () => ({
   leadListAlertService: { handleLeadEvent: jest.fn() },
 }));
@@ -146,6 +150,7 @@ describe('CRM Group Email Endpoints', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockStoppedAmong.mockReset().mockResolvedValue(new Map());
     mockReq = {
       user: { userId: 'test-user-id', email: 'test@example.com' },
       params: { listId: 'list-1' },
@@ -209,6 +214,7 @@ describe('CRM Group Email Endpoints', () => {
         smartleadCount: 0,
         lemlistCount: 0,
         noEmailCount: 1,
+        repliedCount: 0,
         undeliverableCount: 0,
         riskyCount: 0,
         invalidCount: 0,
@@ -244,6 +250,7 @@ describe('CRM Group Email Endpoints', () => {
         smartleadCount: 0,
         lemlistCount: 0,
         noEmailCount: 0,
+        repliedCount: 0,
         undeliverableCount: 0,
         riskyCount: 0,
         invalidCount: 0,
@@ -378,6 +385,57 @@ describe('CRM Group Email Endpoints', () => {
       expect(response.skippedSmartlead).toBe(2);
       expect(response.sent).toBe(2);
       expect(response.total).toBe(2);
+    });
+  });
+
+  describe('people who replied to the customer\'s outreach (ENG-3401)', () => {
+    const items = [
+      { leadId: '1', email: 'plain@agentweb.pro' },
+      { leadId: '2', email: 'Replied@AgentWeb.pro' },
+      { leadId: '3', email: 'dnc@agentweb.pro', contactStatus: 'do-not-contact' },
+    ];
+    beforeEach(() => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+      (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items, lastEvaluatedKey: undefined });
+      mockStoppedAmong.mockResolvedValue(new Map([['replied@agentweb.pro', { kind: 'replied' }], ['dnc@agentweb.pro', { kind: 'replied' }]]));
+      (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+    });
+
+    it('preview leaves them out and counts them (somebody also do-not-contact is counted once, as do-not-contact), asking for the caller and the list owner', async () => {
+      await findHandler('/lists/:listId/group-email/preview', 'post')!(mockReq, mockRes);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ totalLeads: 3, eligibleLeads: 1, repliedCount: 1, doNotContactCount: 1 });
+      expect(mockStoppedAmong).toHaveBeenCalledWith(['test-user-id', 'test-user-id'], ['plain@agentweb.pro', 'Replied@AgentWeb.pro']);
+    });
+
+    it('prepare counts the same recipients as preview', async () => {
+      mockReq.body = { subject: 'Hello', htmlContent: '<p>No variables here</p>' };
+      await findHandler('/lists/:listId/group-email/prepare', 'post')!(mockReq, mockRes);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ eligibleCount: 1, readyCount: 1 });
+    });
+
+    it('send never emails them, even when selected, and says how many it left out', async () => {
+      mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>', leadIds: ['1', '2'] };
+      await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+      expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['plain@agentweb.pro']);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ total: 1, sent: 1, skippedReplied: 1 });
+    });
+
+    it.each([['preview', '/lists/:listId/group-email/preview', {}], ['prepare', '/lists/:listId/group-email/prepare', { subject: 'Hello', htmlContent: '<p>Hi</p>' }]])(
+      '%s: when who replied cannot be checked, 503 replied_unverified (not a 500)', async (_n, path, body) => {
+        mockStoppedAmong.mockRejectedValue(new Error('down'));
+        mockReq.body = body;
+        await findHandler(path, 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(503);
+        expect(mockRes.json).toHaveBeenCalledWith({ code: 'replied_unverified', message: 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.' });
+      });
+
+    it('send: when who replied cannot be checked, nothing is sent and the customer is told why', async () => {
+      mockStoppedAmong.mockRejectedValue(new Error('down'));
+      mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+      await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+      expect(resendService.sendEmail).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(503);
+      expect(mockRes.json).toHaveBeenCalledWith({ code: 'replied_unverified', message: 'Nothing was sent: could not check who has replied to your earlier outreach. Try again in a minute.' });
     });
   });
 

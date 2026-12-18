@@ -146,6 +146,14 @@ describe("selectSmartleadLeads (ENG-673)", () => {
     expect(selectSmartleadLeads([lead("c", { email: "same@example.com" })], ctx({ suppressedEmails: suppressed })).skipped[0].reason).toBe("do_not_contact");
   });
 
+  it("somebody who replied to the customer's outreach is left out with reason \"replied\", after do-not-contact (ENG-3401)", () => {
+    const r = selectSmartleadLeads([lead("a", { email: " Pat@Example.com " }), lead("b"), lead("c", { email: "lee@example.com", contactStatus: "do-not-contact" })], ctx({ stoppedEmails: new Set(["pat@example.com", "lee@example.com"]) }));
+    expect(r.eligible.map((e: any) => e.input.email)).toEqual(["b@example.com"]);
+    expect(r.counts).toMatchObject({ replied: 1, do_not_contact: 1 });
+    expect(r.skipped.find((x: any) => x.leadId === "a")).toMatchObject({ reason: "replied" });
+    expect(selectSmartleadLeads([lead("a")], ctx()).eligible).toHaveLength(1); // nobody given: exactly as before
+  });
+
   it("reports markup and over-long values with their own reason", () => {
     expect(selectSmartleadLeads([lead("a", { company: "<b>x</b>" })], ctx()).skipped[0]).toMatchObject({ reason: "unsafe_text", tag: "company_name" });
   });

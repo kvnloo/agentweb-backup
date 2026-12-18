@@ -339,6 +339,51 @@ describe("LemlistPushService: a contact without a value for a variable the email
   });
 });
 
+describe("LemlistPushService: somebody who replied to the customer's outreach (ENG-3401)", () => {
+  const replied = (who: string[]) => jest.fn(async (_u: string[], emails: string[]) => new Set(emails.map(e => e.trim().toLowerCase()).filter(e => who.includes(e))));
+
+  it("preview leaves them out and counts them as \"replied\"; nobody given, exactly as before", async () => {
+    const outreachStopped = replied(["p2@acme.com", "p3@acme.com"]);
+    const { svc } = setup([lead(1), lead(2, { email: "P2@Acme.com" }), lead(3, { contactStatus: "unsubscribed" })], { outreachStopped });
+    const r = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r.ok) throw new Error(r.message);
+    expect(r.preview.list).toMatchObject({ total: 3, eligible: 1, skipped: { replied: 1, do_not_contact: 1 } });
+    expect(outreachStopped).toHaveBeenCalledWith(["u1"], ["p1@acme.com", "P2@Acme.com", "p3@acme.com"]);
+  });
+
+  it("a teammate's push reads stops in their own scopes and the list owner's, at preview and again before each contact", async () => {
+    const outreachStopped = replied([]);
+    const { svc } = setup([lead(1)], { outreachStopped, getList: jest.fn(async () => ({ listId: "l1", name: "KeenSight targets", userId: "owner" })) as any });
+    const r = await svc.preview("mate", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r.ok) throw new Error(r.message);
+    await svc.start("mate", { token: r.preview.token, acknowledgements: ACK });
+    expect(outreachStopped.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of outreachStopped.mock.calls) expect(call[0]).toEqual(["mate", "owner"]);
+  });
+
+  it("preview: when who replied cannot be checked, nothing is previewed and the customer is told why", async () => {
+    const { svc } = setup([lead(1)], { outreachStopped: jest.fn(async () => { throw new Error("down"); }) });
+    expect(await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id })).toEqual({ ok: false, status: 503, code: "replied_unverified", message: "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute." });
+  });
+
+  it("start checks each contact again right before adding it: a reply since the preview wins; a check that fails stops the push", async () => {
+    const who: string[] = [];
+    const outreachStopped = jest.fn(async (_u: string[], emails: string[]) => new Set(emails.filter(e => who.includes(e))));
+    const { svc, deps } = setup([lead(1), lead(2), lead(3)], { outreachStopped });
+    const r1 = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r1.ok) throw new Error(r1.message);
+    who.push("p2@acme.com");
+    expect(await svc.start("u1", { token: r1.preview.token, acknowledgements: ACK })).toMatchObject({ ok: true, added: 2, skipped: { replied: 1 } });
+    expect((deps.lemlist.addLead as jest.Mock).mock.calls.map((c: any[]) => c[2].email)).toEqual(["p1@acme.com", "p3@acme.com"]);
+
+    const second = setup([lead(4)], { outreachStopped: jest.fn().mockResolvedValueOnce(new Set()).mockRejectedValueOnce(new Error("down")) });
+    const r2 = await second.svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r2.ok) throw new Error(r2.message);
+    expect(await second.svc.start("u1", { token: r2.preview.token, acknowledgements: ACK })).toMatchObject({ ok: true, added: 0, stopped: "read_failed" });
+    expect(second.deps.lemlist.addLead).not.toHaveBeenCalled();
+  });
+});
+
 describe("LemlistPushService.start", () => {
   async function previewToken(svc: LemlistPushService, extra: any = {}) {
     const r = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id, ...extra });
