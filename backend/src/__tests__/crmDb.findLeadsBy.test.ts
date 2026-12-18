@@ -226,8 +226,30 @@ describe('crmDb.getLeadListOwners (ENG-3401)', () => {
       const params = batchGetSpy.mock.calls[batchGetSpy.mock.calls.length - 1][0];
       return { Responses: {}, UnprocessedKeys: { [table(params)]: { Keys: params.RequestItems[table(params)].Keys } } };
     });
-    await expect(crmDb.getLeadListOwners(['a'])).rejects.toThrow();
-    expect(batchGetSpy).toHaveBeenCalledTimes(4);
+    // Waits are recorded, not slept.
+    const waits: number[] = [];
+    const sleep = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms: number) => { waits.push(ms); fn(); return 0 as any; }) as any);
+    try {
+      await expect(crmDb.getLeadListOwners(['a'])).rejects.toThrow('Some lead list owners could not be read');
+    } finally { sleep.mockRestore(); }
+    expect(batchGetSpy).toHaveBeenCalledTimes(6);
+    expect(waits).toEqual([50, 100, 200, 400, 800]); // about 1.55 s in all, then it throws
+  });
+
+  it('keys left unprocessed five times and read on the sixth try: answered, not thrown', async () => {
+    let calls = 0;
+    batchGetPromiseMock.mockImplementation(async () => {
+      const params = batchGetSpy.mock.calls[batchGetSpy.mock.calls.length - 1][0];
+      calls++;
+      return calls < 6
+        ? { Responses: {}, UnprocessedKeys: { [table(params)]: { Keys: params.RequestItems[table(params)].Keys } } }
+        : { Responses: { [table(params)]: [{ listId: 'a', userId: 'u-a' }] } };
+    });
+    const sleep = jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void) => { fn(); return 0 as any; }) as any);
+    try {
+      expect((await crmDb.getLeadListOwners(['a'])).get('a')).toBe('u-a');
+    } finally { sleep.mockRestore(); }
+    expect(batchGetSpy).toHaveBeenCalledTimes(6);
   });
 
   it('no lists: nothing read', async () => {
