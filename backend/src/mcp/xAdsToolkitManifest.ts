@@ -81,8 +81,10 @@ export function assertXAdsToolkitCall(name: string, args: any, media: boolean = 
   }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if (!(xAdsWriteSurface(media)[entity] ?? []).includes(action)) {
-    throw new MetaToolkitRefusal(X_ADS_WRITES[entity]?.includes(action)
+  // Own keys only: an inherited key ("constructor", "__proto__") is not an entity and must be refused, not crash.
+  const actionsOf = (surface: Record<string, readonly string[]>): readonly string[] => (Object.prototype.hasOwnProperty.call(surface, entity) ? surface[entity] : []);
+  if (!actionsOf(xAdsWriteSurface(media)).includes(action)) {
+    throw new MetaToolkitRefusal(actionsOf(X_ADS_WRITES).includes(action)
       ? `${entity} ${action} is not enabled for X Ads yet.`
       : `${entity} ${action} is not part of the X Ads toolkit surface.`);
   }
