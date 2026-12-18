@@ -67,6 +67,27 @@ describe("executeRun (ENG-673)", () => {
     expect(t.leads[0].system[smartleadMarkerKey(CAMPAIGN)]).toMatchObject({ state: "pushed", runId: "run1", smartleadLeadId: "9000", email: "p1@example.com" }); // the address that was pushed: the sweep trusts the id only while it matches
   });
 
+  it("ENG-3401: leaves out somebody who replied to the customer's outreach, read right before each batch, and counts them", async () => {
+    const t = setup(3);
+    const asked: string[][] = [];
+    t.deps.outreachStopped = async (emails) => { asked.push(emails); return new Set(["p2@example.com"]); };
+    await expect(executeRun(t.run, t.deps)).resolves.toEqual({ outcome: "completed" });
+    expect(asked).toEqual([["p1@example.com", "p2@example.com", "p3@example.com"]]);
+    expect(t.sl.posts).toEqual([["p1@example.com", "p3@example.com"]]);
+    expect(t.run.counts.skippedByReason).toEqual({ replied: 1 });
+    expect(t.marked()).toBe(2);
+  });
+
+  it("ENG-3401: when who replied cannot be read, the batch sends nothing and is tried again", async () => {
+    const t = setup(3);
+    let calls = 0;
+    t.deps.outreachStopped = async () => { if (++calls === 1) throw new Error("down"); return new Set<string>(); };
+    await executeRun(t.run, t.deps);
+    expect(calls).toBe(2);
+    expect(t.sl.posts).toEqual([["p1@example.com", "p2@example.com", "p3@example.com"]]);
+    expect(t.run.status).toBe("completed");
+  });
+
   it("sends at most 400 a request and moves the cursor exactly to the last lead examined", async () => {
     const t = setup(900);
     const cursors: Array<string | undefined> = [];

@@ -396,7 +396,7 @@ router.post('/email', async (req: Request, res: Response) => {
         if (blocked.length > 0) return res.status(409).json({ code: 'do_not_contact', message: blockedMessage(blocked), blocked });
         // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
         {
-          const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage } = await import('../services/outreachReadiness');
+          const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage, stoppedMessage, stopUnverifiedMessage } = await import('../services/outreachReadiness');
           let gate;
           try {
             const { loadSenderConfig } = await import('../services/crmSenderService');
@@ -414,6 +414,8 @@ router.post('/email', async (req: Request, res: Response) => {
             if (/Too many recipients/.test(why)) return res.status(422).json({ code: 'too_many_recipients', message: tooManyRecipientsError });
             return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
           }
+          if (gate.stopUnverified) return res.status(503).json({ code: 'replied_unverified', message: stopUnverifiedMessage });
+          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped, gate.stoppedNotInterested), stopped: gate.stopped });
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
           if (gate.needsConfirmation) {
             // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).
@@ -449,6 +451,8 @@ router.post('/email', async (req: Request, res: Response) => {
           replyToMessageId: req.body.reply_to_message_id,
           isHtml: req.body.is_html,
         });
+        const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+        recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email' });
         result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId };
         break;
       }

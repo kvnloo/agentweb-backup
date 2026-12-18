@@ -6,12 +6,13 @@ jest.mock('../services/db', () => ({ userDb: { scanWithFilter: (...a: any[]) => 
 jest.mock('../services/gmailService', () => ({ gmailService: { name: 'gmail' } }));
 jest.mock('../services/gmailBounceSweep', () => ({ sweepGmailBounces: (...a: any[]) => mockSweep(...a) }));
 jest.mock('../services/gmailOptOutSweep', () => ({ sweepGmailOptOuts: (...a: any[]) => mockOptOutSweep(...a) }));
-jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode() }));
+const mockStopMode = jest.fn();
+jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode(), getReplyStopMode: () => mockStopMode() }));
 const mockCronEnabled = jest.fn();
 jest.mock('../utils/instanceState', () => ({ isCronEnabled: () => mockCronEnabled() }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: (id: string) => id.startsWith('eval-') }));
 
-import { runGmailBounceMonitor, GMAIL_BOUNCE_WINDOW_MS } from '../cron/gmailBounceMonitorCron';
+import { runGmailBounceMonitor, GMAIL_BOUNCE_WINDOW_MS, REPLY_CATCH_UP_MS } from '../cron/gmailBounceMonitorCron';
 
 const gmail = (id: string, scopes: string[] = ['gmail.send', 'gmail.readonly'], extra: Record<string, unknown> = {}) => ({ platform: 'gmail', account_id: id, config: { granted_scopes: scopes, ...extra } });
 
@@ -20,6 +21,7 @@ beforeEach(() => {
   mockCronEnabled.mockReturnValue(true);
   mockSweep.mockResolvedValue({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
   mockMode.mockResolvedValue('off');
+  mockStopMode.mockResolvedValue('off');
   mockOptOutSweep.mockResolvedValue({ scanned: 3, replies: 2, optOuts: 1, unclear: 1, flagged: 0, failed: 0 });
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -146,5 +148,36 @@ describe('the opt-out pass of the same run', () => {
     expect(mockOptOutSweep).toHaveBeenCalledTimes(1);
     release({ scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0 });
     await first;
+  });
+});
+
+describe('replies to outreach in the same pass', () => {
+  const HOUR = 60 * 60 * 1000;
+  const at = (h: number) => new Date(Date.parse('2026-12-18T00:00:00Z') + h * HOUR);
+  const box = (id: string) => mockScan.mockResolvedValue([{ userId: 'u7', connected_accounts: [gmail(id)] }]);
+  const windowOf = (call: number) => (mockOptOutSweep.mock.calls[call][3].after as Date).getTime();
+  const RESULT = { scanned: 1, replies: 1, optOuts: 0, unclear: 0, flagged: 0, failed: 0, outreachReplies: 1, stops: 0, notInterested: 1, stopped: 2, complete: true };
+
+  it('runs when only that setting is on; an unreadable setting marks nobody', async () => {
+    box('m1@x.com');
+    mockOptOutSweep.mockResolvedValue(RESULT);
+    mockStopMode.mockResolvedValue('unknown');
+    await runGmailBounceMonitor(at(0));
+    expect(mockOptOutSweep).not.toHaveBeenCalled();
+    mockStopMode.mockResolvedValue('detect');
+    await runGmailBounceMonitor(at(0));
+    expect(mockOptOutSweep.mock.calls[0][3]).toMatchObject({ mode: 'off', stopMode: 'detect' });
+    expect(windowOf(0)).toBe(at(0).getTime() - GMAIL_BOUNCE_WINDOW_MS); // detect reads no further back than before
+    const line = (console.log as jest.Mock).mock.calls.map((c) => String(c[0])).find((l) => l.includes('Replies to outreach'));
+    expect(line).toContain('(detect) — replies=1 stops=0 notInterested=1 stopped=2');
+    expect(line).not.toContain('@');
+  });
+
+  it('mark: reads back three days at first, then the usual window, and back to the last complete reading after a gap (a disconnected mailbox, a reader that was down)', async () => {
+    box('m2@x.com');
+    mockStopMode.mockResolvedValue('mark');
+    mockOptOutSweep.mockResolvedValueOnce({ ...RESULT, complete: false }).mockResolvedValue(RESULT);
+    for (const h of [0, 1, 2, 30, 300]) await runGmailBounceMonitor(at(h));
+    expect([0, 1, 2, 3, 4].map(windowOf)).toEqual([at(0).getTime() - REPLY_CATCH_UP_MS, at(1).getTime() - REPLY_CATCH_UP_MS, at(2).getTime() - GMAIL_BOUNCE_WINDOW_MS, at(2).getTime(), at(300).getTime() - REPLY_CATCH_UP_MS]);
   });
 });

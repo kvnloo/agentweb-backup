@@ -3851,6 +3851,13 @@ router.delete("/users/:userId", async (req, res) => {
     const deleteResult = await userDb.deleteUserById(userId);
 
     if (deleteResult.success) {
+      // ENG-3401: the account's own "replied to outreach" stop rows go with it (an organisation's stay with the organisation). Best effort: logged when it fails.
+      try {
+        const { deleteScopeStops } = await import("../services/outreachStopStore");
+        await deleteScopeStops(`user:${userId}`);
+      } catch (err) {
+        console.error(`[admin] could not delete the outreach stop rows of deleted user ${userId}:`, (err as Error)?.name);
+      }
       res.status(200).json({ message: `User ${userId} deleted successfully.` });
     } else {
       res

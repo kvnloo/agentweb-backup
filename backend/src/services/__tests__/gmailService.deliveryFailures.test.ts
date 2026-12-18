@@ -12,6 +12,7 @@ jest.mock('../connectedAccountsDb', () => ({
   updateAccountTokens: jest.fn(),
   getAccountsWithOwnerIncludingOrgShared: jest.fn(),
 }));
+jest.mock('../outreachStopStore', () => ({ recordOutreachSent: jest.fn() }));
 
 import { gmailService } from '../gmailService';
 
@@ -40,7 +41,7 @@ describe('gmailService.getSentRecipients', () => {
     mockGet.mockResolvedValue({ data: { id: 's1', labelIds: ['SENT'], payload: { headers: [{ name: 'Message-ID', value: '<out-1@mail.gmail.com>' }, { name: 'To', value: 'Pat <Pat@Contractor.com>, lee@x.com' }, { name: 'Cc', value: 'pat@contractor.com' }, { name: 'Subject', value: 'Hello' }, { name: 'From', value: 'Me <me@gmail.com>' }] } } });
     const r = await gmailService.getSentRecipients('u1', 'me@gmail.com', '<out-1@mail.gmail.com>');
     expect(mockList.mock.calls[0][0].q).toBe('rfc822msgid:out-1@mail.gmail.com in:sent');
-    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>' });
+    expect(r).toEqual({ recipients: ['pat@contractor.com', 'lee@x.com'], subject: 'Hello', from: 'Me <me@gmail.com>', id: 's1' });
   });
 
   it('returns null when the Sent folder has no such message', async () => {
@@ -162,9 +163,76 @@ describe('gmailService: reading replies (ENG-3401)', () => {
     expect(out[0]).toMatchObject({ fromHeaders: ['Pat <pat@acme.com>', 'eve@evil.example'], authenticationResults: 'mx.google.com; a', bodyText: '', headers: { 'in-reply-to': '<out-1@x>' } });
   });
 
+  it('says when the window was not read to its end: the message cap, or the page cap with pages left; not when the listing ran out', async () => {
+    mockGet.mockResolvedValue({ data: { id: 'n', labelIds: ['INBOX'], payload: { headers: [] } } });
+    const after = new Date('2026-12-17T00:00:00Z');
+    mockList.mockReset().mockResolvedValue({ data: { messages: [{ id: 'a' }, { id: 'b' }] } });
+    let cut = { value: false };
+    await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 5, cut });
+    expect(cut.value).toBe(false);
+    cut = { value: false };
+    await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 2, cut });
+    expect(cut.value).toBe(true);
+    mockList.mockReset().mockResolvedValue({ data: { messages: [{ id: 'seen' }], nextPageToken: 'more' } }); // every page already handled, and more pages
+    cut = { value: false };
+    const out = await gmailService.listInboundHeaders('u1', 'me@gmail.com', { after, max: 100, skip: () => true, cut });
+    expect(out).toHaveLength(0);
+    expect(mockList).toHaveBeenCalledTimes(5);
+    expect(cut.value).toBe(true);
+  });
+
   it('reads one message in full by its id', async () => {
     mockGet.mockResolvedValue({ data: { id: 'n1', labelIds: ['INBOX'], payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'pat@acme.com' }], body: { data: b64('Unsubscribe') } } } });
     expect(await gmailService.getInboundMessage('u1', 'me@gmail.com', 'n1')).toMatchObject({ id: 'n1', bodyText: 'Unsubscribe', fromHeaders: ['pat@acme.com'] });
     expect(mockGet.mock.calls[0][0]).toMatchObject({ id: 'n1', format: 'full' });
+  });
+});
+
+describe('gmailService: an outreach send is recorded, nothing is added to it (ENG-3401)', () => {
+  const mockSend = jest.fn();
+  const record = () => jest.requireMock('../outreachStopStore').recordOutreachSent as jest.Mock;
+  beforeEach(() => {
+    jest.requireMock('googleapis').google.gmail.mockImplementation(() => ({ users: { messages: { list: (...a: any[]) => mockList(...a), get: (...a: any[]) => mockGet(...a), send: (...a: any[]) => mockSend(...a) } } }));
+    mockSend.mockReset().mockResolvedValue({ data: { id: 's1', threadId: 't1' } });
+    mockList.mockResolvedValue({ data: { messages: [{ id: 's1' }] } });
+    record().mockReset().mockReturnValue(undefined);
+    require('../connectedAccountsDb').getAccountById.mockResolvedValue({ config: { email: 'me@gmail.com', access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } });
+  });
+  const raw = async (over: object) => {
+    await gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', ...over } as any);
+    return Buffer.from(mockSend.mock.calls.pop()[0].requestBody.raw, 'base64url').toString();
+  };
+
+  it('an outreach send is recorded by the id Gmail returned; the message is byte for byte what any other send is; other sends record nothing', async () => {
+    const plain = await raw({});
+    expect(record()).not.toHaveBeenCalled();
+    const outreach = await raw({ outreach: true });
+    expect(record()).toHaveBeenCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com']);
+    const strip = (m: string) => m.replace(/^(Message-ID|Date):.*\r\n/gim, '').replace(/boundary_[\w.-]+/g, 'B');
+    expect(strip(outreach)).toBe(strip(plain));
+    expect(outreach).not.toMatch(/X-Send-Ref/i);
+  });
+
+  it('only the leads are recorded with the send: the `to` addresses (never Cc or Bcc), or the leads the caller names', async () => {
+    await raw({ to: 'Pat <pat@x.com>, sam@x.com', cc: 'boss@x.com', bcc: 'me2@x.com', outreach: true });
+    expect(record()).toHaveBeenLastCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com', 'sam@x.com']);
+    await raw({ to: 'pat@x.com, colleague@x.com', outreach: { leads: ['pat@x.com'] } });
+    expect(record()).toHaveBeenLastCalledWith('me@gmail.com', 's1', 'u1', ['pat@x.com']);
+  });
+
+  it('the send never waits for the record: storage that hangs does not hold it up (the record is detached; outreachStopStore counts failures)', async () => {
+    record().mockReturnValue(new Promise(() => undefined)); // would hang forever if awaited
+    await expect(gmailService.sendEmail('u1', 'me@gmail.com', { to: 'pat@x.com', subject: 's', body: 'b', outreach: true } as any)).resolves.toEqual({ messageId: 's1', threadId: 't1' });
+    expect(record()).toHaveBeenCalledTimes(1);
+  });
+
+  it('the Sent copy is found by Message-ID and its Gmail id returned, only from Sent', async () => {
+    const sent = (labelIds: string[]) => {
+      mockGet.mockResolvedValue({ data: { id: 's1', labelIds, payload: { headers: [{ name: 'Message-ID', value: '<o@x>' }, { name: 'To', value: 'pat@x.com' }] } } });
+      return gmailService.getSentRecipients('u1', 'me@gmail.com', '<o@x>');
+    };
+    expect(await sent(['SENT'])).toEqual({ recipients: ['pat@x.com'], subject: '', from: '', id: 's1' });
+    expect(mockGet.mock.calls[0][0].metadataHeaders).not.toContain('X-Send-Ref');
+    expect(await sent(['INBOX'])).toBeNull();
   });
 });

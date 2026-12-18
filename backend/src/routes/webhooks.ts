@@ -1569,6 +1569,20 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       else if ((verdict.trust === 'unvalidated' ? emailTrust(freshLead ?? lead) : verdict.trust) === 'undeliverable') autoSendStatus = 'skipped_undeliverable';
                       if (autoSendStatus) console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${autoSendStatus}`);
                     }
+                    // ENG-3401: a person who replied to our outreach gets no automated email, this one included: a form post proves nothing about who sent
+                    // it (anybody can post anybody's address), so it does not bring them back. When that cannot be read, nothing is sent.
+                    if (!autoSendStatus) {
+                      try {
+                        const { stoppedAmong, isStoppedLead } = await import('../services/outreachStop');
+                        if (isStoppedLead(await stoppedAmong([leadList.userId], [leadEmail]), { email: leadEmail })) {
+                          console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} replied to earlier outreach`);
+                          autoSendStatus = 'skipped_replied';
+                        }
+                      } catch (err) {
+                        console.error(`Auto send skipped: could not check whether lead ${lead.leadId} replied to earlier outreach:`, (err as Error)?.name);
+                        autoSendStatus = 'skipped_replied_unverified';
+                      }
+                    }
 
                     if (!autoSendStatus) {
                       // Resolve sender

@@ -139,6 +139,22 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       e.sl.status = "DRAFTED"; e.sl.campaignMissing = true;
       expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 404, code: "campaign_not_found" });
     });
+
+    it("ENG-3401: a teammate's preview reads stops in their own scopes and the list owner's (as the run and group email do)", async () => {
+      const e = env();
+      e.editors.add("mate");
+      const asked: string[][] = [];
+      (e.deps.crm as any).outreachStopped = async (userIds: string[]) => { asked.push(userIds); return new Set<string>(); };
+      await e.svc.preview("mate", { listId: e.listId, campaignId: CAMPAIGN });
+      expect(asked.length).toBeGreaterThan(0);
+      for (const ids of asked) expect(ids).toEqual(["mate", "owner"]);
+    });
+
+    it("ENG-3401: who replied to earlier outreach cannot be read: 503 replied_unverified, not a 500", async () => {
+      const e = env();
+      (e.deps.crm as any).outreachStopped = async () => { throw new Error("down"); };
+      expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 503, code: "replied_unverified" });
+    });
   });
 
   describe("campaigns", () => {

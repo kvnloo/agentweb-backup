@@ -219,6 +219,16 @@ describe('POST /lists/:listId/leads/bulk-import', () => {
     );
   });
 
+  it('ENG-3401: a bulk row\'s server-owned keys (whose it is, the system sidecar, internal flags) are dropped; its customer fields kept', async () => {
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-123', userId: 'test-user-id' });
+    (crmDb.batchCreateLeads as jest.Mock).mockResolvedValue({ successCount: 1, newCount: 1, mergedCount: 0, errorCount: 0, errors: [] });
+    mockReq.body = { leads: [{ ...validLeads[0], userId: 'another-customer', tenantId: 't', system: { callConsent: { granted: true } }, leadId: 'chosen', status: 'new' }] };
+    await handler!(mockReq, mockRes);
+    const row = (crmDb.batchCreateLeads as jest.Mock).mock.calls[0][1][0];
+    for (const key of ['userId', 'tenantId', 'system', 'leadId']) expect(row).not.toHaveProperty(key);
+    expect(row).toMatchObject({ ...validLeads[0], status: 'new' });
+  });
+
   it('should report skipped leads when batchCreateLeads merges duplicates', async () => {
     (crmDb.getLeadListById as jest.Mock).mockResolvedValue({
       listId: 'list-123',

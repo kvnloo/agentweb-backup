@@ -52,6 +52,8 @@ export interface EngineDeps {
   readLeads(listId: string, after: LeadCursor | null, limit: number): Promise<{ items: Lead[]; hasMore: boolean }>;
   /** One lead with a CONSISTENT read (the page query is eventually consistent), or null if it is gone. */
   readLeadConsistent(listId: string, leadId: string): Promise<Lead | null>;
+  /** ENG-3401: of these addresses (lower-cased as given), the people kept out of automated outreach because they replied to it. Throws when it cannot be sure. */
+  outreachStopped?(emails: string[]): Promise<Set<string>>;
   writeMarker(listId: string, leadId: string, markerKey: string, marker: SmartleadMarker): Promise<void>;
   smartlead: {
     addLeads(leads: SmartleadLeadInput[]): Promise<SmartleadAddLeadsResult>;
@@ -255,7 +257,16 @@ export async function executeRun(run: PushRun, deps: EngineDeps): Promise<RunOut
       const fresh = await mapWithConcurrency(eligible, 10, e => deps.readLeadConsistent(run.listId, String(e.lead.leadId)));
       const present = fresh.filter((l): l is Lead => !!l);
       add(skipped, "lead_missing", fresh.length - present.length);
-      const recheck = selectSmartleadLeads(present, { ...ctx, seenEmails: new Set<string>(), suppressedEmails: new Set(suppressed) });
+      // ENG-3401: who replied to the customer's outreach, read now, on the addresses about to be sent. Unreadable: the batch is tried again.
+      let stoppedNow: Set<string>;
+      try {
+        stoppedNow = deps.outreachStopped ? await deps.outreachStopped(present.map(l => (typeof l.email === "string" ? l.email : "")).filter(Boolean)) : new Set();
+      } catch {
+        const stop = await failBatch();
+        if (stop) return stop;
+        continue;
+      }
+      const recheck = selectSmartleadLeads(present, { ...ctx, seenEmails: new Set<string>(), suppressedEmails: new Set(suppressed), stoppedEmails: stoppedNow });
       for (const [reason, n] of Object.entries(recheck.counts)) add(skipped, reason, n);
       // A lead THIS run marked between the page read and now (an older worker of the same run finishing its marking) is in Smartlead:
       // it counts toward the ceiling like any other own marker, not as a skip.
