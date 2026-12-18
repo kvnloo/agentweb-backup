@@ -653,6 +653,7 @@ describe('a LinkedIn reply stops the sequence', () => {
     ['a group, from the lead', { chat_type: 2, sender_id: 'prov-ada' }],
     ['a message without a sender', { sender_id: undefined }],
     ['a notice', { is_event: 1 }],
+    ['flagged as ours, its sender id in another form than our own', { is_sender: 1, sender_id: 'ACoAAus-in-another-form' }],
     ['a message from before the enrollment', { timestamp: '2026-12-01T00:00:00Z' }],
   ])('%s is not a reply', async (_n, over) => {
     replies = [{ ...reply, ...over }];
@@ -662,7 +663,6 @@ describe('a LinkedIn reply stops the sequence', () => {
 
   it.each([
     ['the lead\'s id in another form than the one we keep', { sender_id: 'ACoAAAlead-in-another-form' }],
-    ['flagged as ours by mistake, from the lead', { is_sender: 1 }],
   ])('in a conversation with only the lead, a message not from us is theirs: %s', async (_n, over) => {
     replies = [{ ...reply, ...over }];
     await tick();
@@ -1035,5 +1035,26 @@ describe('round 2 of the review', () => {
     expect(rows.e1.currentStep).toBe(2);
     expect(li.sendMessage).not.toHaveBeenCalled();
     expect(rows.e1.stepNotes.at(-1).note).toMatch(/^LinkedIn message not sent after 3 days of trying: /);
+  });
+});
+
+describe('round 4 of the review', () => {
+  it('one member-id lookup per account in one worker pass, however many people are due', async () => {
+    rows = Object.fromEntries(['e0', 'e1', 'e2', 'e3'].map((id, i) => [id, enrollment({ enrollmentId: id, leadId: `lead-${i}` })]));
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, id: string) => ({ ...lead, leadId: id, linkedin: `https://www.linkedin.com/in/person-${id}/` }));
+    li.getLinkedInProfile.mockImplementation(async (url: string) => profile({ provider_id: `prov-${url}`, public_identifier: url.split('/in/')[1].replace('/', '') }));
+    await tick(NOW);
+    expect(li.sendInvitation).toHaveBeenCalledTimes(4);
+    expect(li.getAccountMemberId.mock.calls.filter((c: any[]) => c[0] === 'own-1')).toHaveLength(1);
+    await tick(NOW + 60_000);
+    expect(li.getAccountMemberId.mock.calls.filter((c: any[]) => c[0] === 'own-1')).toHaveLength(2); // a new pass asks again
+  });
+
+  it('a failed lookup is not asked again in the same pass', async () => {
+    rows = Object.fromEntries(['e0', 'e1', 'e2'].map((id, i) => [id, enrollment({ enrollmentId: id, leadId: `lead-${i}` })]));
+    li.getAccountMemberId.mockResolvedValue(null);
+    await tick(NOW);
+    expect(li.getAccountMemberId).toHaveBeenCalledTimes(1);
+    expect(li.sendInvitation).not.toHaveBeenCalled();
   });
 });

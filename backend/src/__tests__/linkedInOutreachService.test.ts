@@ -2476,6 +2476,12 @@ describe('LinkedInOutreachService', () => {
       read.mockResolvedValueOnce({ items: [msg('d', '2026-01-01T00:00:00Z')] });
       expect((await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).map((m) => m.id)).toEqual(['d']);
       expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['unknown']);
+      // A conversation with no type that names another person is not this one; one that names this person is.
+      read.mockReset();
+      chats.mockResolvedValueOnce({ items: [{ id: 'other', attendee_provider_id: 'someone-else' }, { id: 'theirs', attendee_provider_id: 'attendee-id' }] });
+      read.mockResolvedValueOnce({ items: [msg('e', '2026-01-01T00:00:00Z')] });
+      await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true });
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['theirs']);
       read.mockClear();
       chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'channel', type: 2 }] });
       expect(await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).toEqual([]);
