@@ -263,6 +263,17 @@ describe('final review: the store', () => {
       .rejects.toThrow('the connection request claim changed while it was read');
   });
 
+  it('a claim is taken only while the row is still at the caller\'s step and still due (a copy read before another server sent it is not acted on)', async () => {
+    table.c1 = { enrollmentId: 'c1', currentStep: 2, nextSendAt: '2026-12-20T10:00:00.000Z' };
+    mockUpdate.mockClear();
+    await dripSequenceDb.claimEnrollment('c1', 'server-b', undefined, 1);
+    const call = mockUpdate.mock.calls.at(-1)[0];
+    expect(call.ConditionExpression).toBe('(attribute_not_exists(claimedAt) OR claimedAt <= :staleThreshold) AND currentStep = :atStep AND nextSendAt <= :now');
+    expect(call.ExpressionAttributeValues[':atStep']).toBe(1);
+    await dripSequenceDb.claimEnrollment('c1', 'server-b');
+    expect(mockUpdate.mock.calls.at(-1)[0].ConditionExpression).toBe('attribute_not_exists(claimedAt) OR claimedAt <= :staleThreshold');
+  });
+
   describe('the time a sequence did not run', () => {
     let clock: number;
     const set = (status: string) => dripSequenceDb.updateSequence('p', 'user-1', { status } as any);
