@@ -17,6 +17,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     setEnrollmentLinkedInProviderId: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -90,6 +91,7 @@ beforeEach(() => {
   mockRecipientTrust.mockReset().mockResolvedValue([]); // by default the lookup finds nothing: the lead's own record decides
   (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
   db.claimEnrollment.mockResolvedValue(true);
+  db.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   db.snoozeEnrollment.mockResolvedValue(undefined as any);
   db.exitEnrollment.mockResolvedValue(undefined as any);
@@ -250,6 +252,7 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     jest.clearAllMocks();
     jest.spyOn(Date, 'now').mockReturnValue(TODAY);
     db.claimEnrollment.mockResolvedValue(true);
+    db.renewEnrollmentClaim.mockResolvedValue(true);
     db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
     db.getAllDueEnrollments.mockResolvedValue([enrollment() as any]);
     db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true }) as any);

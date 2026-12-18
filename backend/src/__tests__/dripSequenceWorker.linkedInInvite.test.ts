@@ -85,6 +85,13 @@ beforeEach(() => {
       return true;
     }),
     releaseEnrollmentClaim: jest.fn(async () => {}),
+    // As the table does (ENG-3261): renewed only while the row is active, at the pass's step and under its claim.
+    renewEnrollmentClaim: jest.fn(async (id: string, guard: { step: number; claimedAt?: string }, renewAt: string) => {
+      const row = rows[id];
+      if (!row || row.status !== 'active' || row.currentStep !== guard.step || (guard.claimedAt && row.claimedAt !== guard.claimedAt)) return false;
+      row.claimedAt = renewAt;
+      return true;
+    }),
     exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; }),
     completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => { rows[id].status = status; delete rows[id].linkedInWaitReason; if (delivered) rows[id].lastLinkedInSentAt = new Date(clock).toISOString(); }),
     advanceEnrollment: jest.fn(async (id: string, step: number, next: string, channel: string, delivered: boolean) => {

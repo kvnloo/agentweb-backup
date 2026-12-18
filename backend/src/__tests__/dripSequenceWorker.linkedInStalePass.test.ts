@@ -54,7 +54,7 @@ import AWS from 'aws-sdk';
 import type { FakeEnrollmentTable } from './helpers/fakeEnrollmentTable';
 
 /** The enrollment writes and reads that run as they are, against the table. */
-const REAL = ['claimEnrollment', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes'] as const;
+const REAL = ['claimEnrollment', 'renewEnrollmentClaim', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes'] as const;
 const real = jest.requireActual('../services/dripSequenceDb').dripSequenceDb;
 const table = new AWS.DynamoDB.DocumentClient() as unknown as FakeEnrollmentTable;
 
