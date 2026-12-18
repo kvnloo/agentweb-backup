@@ -199,7 +199,9 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
     for (const row of rows) {
       try {
         if (await resumeStop(row, by)) resumed++;
-        else failed++;
+        // The row changed since it was read. Lifted meanwhile (someone else brought them back at the same moment): nothing left to do here. Still active
+        // (a new reply arrived): this person stays kept out.
+        else if ((await getActiveStops([row.scope], [email], true)).has(email)) failed++;
       } catch (err) {
         failed++;
         console.error('[outreachStop] could not bring a contact back:', (err as Error).name);
