@@ -868,7 +868,9 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(write()).not.toHaveBeenCalled();
   });
 
-  it('mark: a stop that cannot be written makes the sequence wait, and nothing is sent', async () => {
+  it('mark: a stop that cannot be written makes the sequence wait, and nothing is sent; the logs blame the outreach store, not the mailbox, and it is counted', async () => {
+    const { nativeStopWriteFailures } = require('../services/dripNativeMailCheck');
+    const before = nativeStopWriteFailures();
     db.getSequence.mockResolvedValue(sequence([]) as any);
     store.fail.put = { code: 'InternalServerError', times: 99 };
     replyWith('Call me Friday');
@@ -876,6 +878,11 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(db.exitEnrollment).not.toHaveBeenCalled();
     expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(nativeStopWriteFailures()).toBe(before + 1);
+    const logs = (['log', 'warn', 'error'] as const).flatMap((m) => (console[m] as jest.Mock).mock.calls.flat().map(String)).join('\n');
+    expect(logs).toContain('a reply could not be recorded in the outreach store');
+    expect(logs).not.toContain('mailbox not verifiable');
+    expect(logs).not.toContain('Could not verify replies and bounces in the sending mailbox');
   });
 
   it('mark: a stop that cannot be written is never followed by an exit without it: a hard bounce in the next sent email of the enrollment does not end it; it waits', async () => {

@@ -91,6 +91,21 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     expect(mockSendAsSender.mock.calls[2][2]).toMatchObject({ outreach: true });
   });
 
+  it('the lead lookup never holds the send up past 1.5 s: past it the email goes, recorded as outreach (ENG-3401)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+      mockOurLeadRows.mockImplementation(() => new Promise(() => undefined)); // a lookup that hangs
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const sending = sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+      await jest.advanceTimersByTimeAsync(1499);
+      expect(mockSendAsSender).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await sending;
+      expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: true });
+    } finally { jest.useRealTimers(); }
+  });
+
   it('a sender that is not Gmail: nobody is looked up as a lead and nothing is marked as outreach (only Gmail sends are recorded) (ENG-3401)', async () => {
     mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
     mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);

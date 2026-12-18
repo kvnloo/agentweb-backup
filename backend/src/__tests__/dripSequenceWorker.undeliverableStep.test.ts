@@ -15,7 +15,8 @@
  */
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
-jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+const mockIsStopped = jest.fn(async (..._a: any[]) => false);
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: (...a: any[]) => mockIsStopped(...a) })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -140,6 +141,21 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     // Advanced to the LinkedIn step rather than completing or jamming.
     expect(mockDb.advanceEnrollment).toHaveBeenCalledTimes(1);
     expect(mockDb.advanceEnrollment.mock.calls[0][1]).toBe(1);
+  });
+
+  it('ENG-3401: a LinkedIn step on a lead row with no address is checked by its profile (everyone of ours on it), and a stop there exits it unsent', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(1, 'https://www.linkedin.com/in/li-only') as any]);
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/li-only' } as any);
+    mockIsStopped.mockImplementation(async (_e: any, _l: any, step: any) => !!step?.linkedin);
+    await processDueEnrollments();
+    expect(mockIsStopped.mock.calls[0][2]).toEqual({ linkedin: true });
+    expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith(expect.anything(), 'replied');
+    mockIsStopped.mockReset().mockResolvedValue(false);
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(0, 'mail@x.com') as any]);
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', email: 'mail@x.com' } as any);
+    await processDueEnrollments();
+    expect(mockIsStopped.mock.calls[0][2]).toEqual({ linkedin: false }); // an email step: by the row's address alone
   });
 
   it('a reachable step still SENDS — skipping is not the default', async () => {

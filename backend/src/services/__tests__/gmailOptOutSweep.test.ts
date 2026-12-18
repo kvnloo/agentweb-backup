@@ -161,6 +161,28 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     expect(mockIsOutreach).not.toHaveBeenCalledWith('me@gmail.com', 'g-out-1', PAT);
   });
 
+  it('a reply citing more than five ids, the email answered last: off and detect read and skip exactly as before (no sixth Gmail read, nothing counted); mark reads it and stops', async () => {
+    const refs = '<h1@x> <h2@x> <h3@x> <h4@x> <h5@x> <out-1@mail.gmail.com>';
+    const long = () => reply({ headers: { references: refs }, bodyText: 'Unsubscribe' });
+    for (const stopMode of ['off', 'detect'] as const) {
+      jest.clearAllMocks();
+      const p = provider([long()], OURS);
+      const seen = new Set<string>();
+      const r = await sweep(p, stopMode, 'mark', seen);
+      expect(p.getSentRecipients.mock.calls.map((c: any[]) => c[2])).toEqual(['h1@x', 'h2@x', 'h3@x', 'h4@x', 'h5@x']);
+      expect(p.getInboundMessage).not.toHaveBeenCalled();
+      expect(r).toMatchObject({ replies: 0, optOuts: 0, flagged: 0 });
+      expect(suppress).not.toHaveBeenCalled();
+      expect(mockIsOutreach).not.toHaveBeenCalled();
+      expect(seen.size).toBe(1); // no sent email found and not young: skipped for good, as before
+    }
+    jest.clearAllMocks();
+    const p = provider([long()], OURS);
+    expect(await sweep(p, 'mark', 'mark')).toMatchObject({ replies: 1, optOuts: 0, outreachReplies: 1, stops: 1 });
+    expect(p.getSentRecipients).toHaveBeenCalledWith('u1', 'me@gmail.com', 'out-1@mail.gmail.com');
+    expect(suppress).toHaveBeenCalledTimes(1); // the outreach reader's "stop": do-not-contact through that path, not the opt-out reader's
+  });
+
   it('no In-Reply-To: the last id of References is the email answered', async () => {
     const hand = { recipients: [PAT], subject: 'Re: Idea', from: 'me@gmail.com', id: 'g-hand' };
     const answersOutreach = reply({ headers: { references: '<hand@x> <out-1@mail.gmail.com>' }, bodyText: 'ok' });

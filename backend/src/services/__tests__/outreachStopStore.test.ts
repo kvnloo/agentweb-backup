@@ -141,6 +141,17 @@ describe('outreach sends', () => {
     db.fail.query = { code: 'InternalServerError', times: 1 };
     await expect(deleteScopeStops('org:org1')).rejects.toThrow();
   });
+  it('deleting an organisation\'s rows drops its members\' cached scope first (even when the delete then fails): nothing here writes to the deleted organisation', async () => {
+    expect(await scopeOf('owner')).toBe('org:org1');
+    expect(await scopeOf('solo')).toBe('user:solo');
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id })); // the members were taken out of it
+    db.fail.query = { code: 'InternalServerError', times: 1 };
+    await expect(deleteScopeStops('org:org1')).rejects.toThrow();
+    expect(await scopeOf('owner')).toBe('user:owner'); // read again, not the cached organisation
+    (userDb.getUserById as jest.Mock).mockClear();
+    expect(await scopeOf('solo')).toBe('user:solo');
+    expect(userDb.getUserById).not.toHaveBeenCalled(); // another scope's entry stays cached
+  });
 });
 
 describe('the keys do not depend on the server secret', () => {
