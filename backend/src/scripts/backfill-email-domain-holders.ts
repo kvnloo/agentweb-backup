@@ -1,8 +1,10 @@
 /**
  * ENG-3401: one-off. Writes the holder row (who owns a sending domain, see services/emailDomainClaimService) for every domain on an account's record that has
- * none yet, from the records as they are now: the account's organization if it is in one that exists, else the account alone. A domain several accounts
- * have on their records is written only when they are all in the same existing organization; otherwise it is listed for a person to decide, and nothing is
- * written for it. Domains nobody may register (AgentWeb's own, public mail services) get no holder row.
+ * none yet, from the records as they are now, so that the rule decides as it does today:
+ * - on one account's record: a row for that account alone (it and, while it is in an organization, that organization's current members may use it);
+ * - on two or more accounts' records, all members of one organization that exists: a row for that organization;
+ * - anything else is listed for a person to decide, and nothing is written for it.
+ * Public mail domains get no row. Fathom draft accounts (system-created) count for nothing; they are listed with how many domains their records name.
  *
  * It also lists every domain that two or more accounts have on their records, or that accounts in two organizations have.
  *
@@ -14,14 +16,14 @@
 import AWS from 'aws-sdk';
 import { createHash, randomUUID } from 'crypto';
 import { ownedSendingDomains } from '../services/senderAddressPolicy';
-import { reservedDomainProblem } from '../services/publicMailDomains';
+import { isPublicMailDomain } from '../services/publicMailDomains';
 import { paginatedQuery, paginatedScan } from '../utils/dynamoPagination';
 
 const PARTITION = '__system__:emailDomainClaims';
 const HOLDER_PREFIX = 'emailDomainHolder:';
 const CLAIM_PREFIX = 'emailDomainClaim:';
 
-type User = { userId?: string; orgId?: string; emailDomain?: string; emailDomains?: unknown };
+type User = { userId?: string; orgId?: string; emailDomain?: string; emailDomains?: unknown; fathomDraftAccount?: boolean };
 export type Decision =
   | { decision: 'exists' }
   | { decision: 'reserved' }
@@ -30,10 +32,18 @@ export type Decision =
 export type Plan = { domain: string } & Decision;
 
 /** The decision for every domain on a live account's record. `orgs`: the organizations that exist. `claims`: domain -> the account holding its claim. */
-export function planHolderBackfill(users: User[], existingHolders: Set<string>, orgs: Set<string>, claims: Map<string, string>): { plans: Plan[]; shared: Array<{ domain: string; accounts: Array<{ userId: string; orgId?: string }> }> } {
+export function planHolderBackfill(users: User[], existingHolders: Set<string>, orgs: Set<string>, claims: Map<string, string>): {
+  plans: Plan[]; shared: Array<{ domain: string; accounts: Array<{ userId: string; orgId?: string }> }>; fathomDrafts: Array<{ userId: string; domains: number }>;
+} {
   const byDomain = new Map<string, Array<{ userId: string; orgId?: string }>>();
+  const fathomDrafts: Array<{ userId: string; domains: number }> = [];
   for (const u of users) {
     if (!u.userId || u.userId.startsWith('deleted_')) continue;
+    if (u.fathomDraftAccount) {
+      const domains = ownedSendingDomains({ emailDomain: u.emailDomain, emailDomains: u.emailDomains }).size;
+      if (domains > 0) fathomDrafts.push({ userId: u.userId, domains });
+      continue;
+    }
     const orgId = u.orgId && orgs.has(u.orgId) ? u.orgId : undefined;
     for (const d of ownedSendingDomains(u)) byDomain.set(d, [...(byDomain.get(d) ?? []), { userId: u.userId, ...(orgId ? { orgId } : {}) }]);
   }
@@ -42,16 +52,18 @@ export function planHolderBackfill(users: User[], existingHolders: Set<string>, 
   for (const [domain, accounts] of [...byDomain.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (accounts.length > 1) shared.push({ domain, accounts });
     if (existingHolders.has(domain)) { plans.push({ domain, decision: 'exists' }); continue; }
-    if (reservedDomainProblem(domain)) { plans.push({ domain, decision: 'reserved' }); continue; } // nobody may register or send from it: no holder
+    if (isPublicMailDomain(domain)) { plans.push({ domain, decision: 'reserved' }); continue; } // nobody sends from it through Resend: no holder
     const orgIds = new Set(accounts.map((a) => a.orgId));
-    if (accounts.length === 1 || (orgIds.size === 1 && accounts[0].orgId)) {
+    if (accounts.length === 1) {
+      plans.push({ domain, decision: 'write', holderUserId: accounts[0].userId }); // the account alone: its current teammates still may, as today
+    } else if (orgIds.size === 1 && accounts[0].orgId) {
       const holder = accounts.find((a) => a.userId === claims.get(domain)) ?? [...accounts].sort((a, b) => a.userId.localeCompare(b.userId))[0];
-      plans.push({ domain, decision: 'write', holderUserId: holder.userId, ...(holder.orgId ? { orgId: holder.orgId } : {}) });
+      plans.push({ domain, decision: 'write', holderUserId: holder.userId, orgId: accounts[0].orgId });
     } else {
       plans.push({ domain, decision: 'conflict', accounts });
     }
   }
-  return { plans, shared };
+  return { plans, shared, fathomDrafts };
 }
 
 const label = (domain: string, show: boolean) => (show ? domain : `sha256:${createHash('sha256').update(domain).digest('hex').slice(0, 12)}`);
@@ -66,7 +78,7 @@ async function main(): Promise<void> {
   const show = process.argv.includes('--show-domains');
   const prefix = tables === 'prod' ? '' : 'Dev-';
   const client = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' });
-  const users = await paginatedScan<User>(client, { TableName: `${prefix}AW-Users`, ProjectionExpression: 'userId, orgId, emailDomain, emailDomains' });
+  const users = await paginatedScan<User>(client, { TableName: `${prefix}AW-Users`, ProjectionExpression: 'userId, orgId, emailDomain, emailDomains, fathomDraftAccount' });
   const orgs = new Set((await paginatedScan<{ orgId?: string }>(client, { TableName: `${prefix}AW-Organizations`, ProjectionExpression: 'orgId' })).map((o) => o.orgId!).filter(Boolean));
   const rows = await paginatedQuery<{ configId: string; ownerUserId?: string }>(client, {
     TableName: `${prefix}AW-Configs`,
@@ -76,7 +88,7 @@ async function main(): Promise<void> {
   });
   const existing = new Set(rows.filter((r) => r.configId.startsWith(HOLDER_PREFIX)).map((r) => r.configId.slice(HOLDER_PREFIX.length)));
   const claims = new Map(rows.filter((r) => r.configId.startsWith(CLAIM_PREFIX) && r.ownerUserId).map((r) => [r.configId.slice(CLAIM_PREFIX.length), r.ownerUserId!]));
-  const { plans, shared } = planHolderBackfill(users, existing, orgs, claims);
+  const { plans, shared, fathomDrafts } = planHolderBackfill(users, existing, orgs, claims);
 
   let written = 0;
   let writtenMeanwhile = 0;
@@ -102,6 +114,7 @@ async function main(): Promise<void> {
     counts: { domains: plans.length, alreadyHaveHolder: count('exists'), reserved: count('reserved'), toWrite: count('write'), conflicts: count('conflict'), written, writtenMeanwhile, sharedByAccounts: shared.length },
     decisions: plans.map((p) => ({ ...p, domain: label(p.domain, show) })),
     sharedByAccounts: shared.map((s) => ({ domain: label(s.domain, show), organizations: new Set(s.accounts.map((a) => a.orgId ?? '(none)')).size, accounts: s.accounts })),
+    fathomDraftAccountsIgnored: fathomDrafts,
   }, null, 2));
 }
 

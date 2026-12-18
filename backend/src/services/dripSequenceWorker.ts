@@ -17,7 +17,8 @@ import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
 import { SenderLimitUnverifiedError } from './senderUsageTracker';
-import { SenderAddressNotAllowedError } from './senderAddressPolicy';
+import { SenderAddressNotAllowedError, SENDER_CHECK_UNAVAILABLE_CODE } from './senderAddressPolicy';
+import { escapeHtml } from './dripSequenceMergeFields';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
@@ -196,7 +197,17 @@ async function runDuePass(): Promise<DripPassStats> {
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
       }
-      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError || err instanceof SenderAddressNotAllowedError) {
+      if (err instanceof SenderAddressNotAllowedError) {
+        // ENG-3401: the step's sender may not be used by this account (or that could not be checked). Held like the steps below, with the reason recorded on
+        // the enrollment; for a refusal the owner is told once per sequence (again only after a step of it has gone out).
+        const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
+        const unavailable = err.code === SENDER_CHECK_UNAVAILABLE_CODE;
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, unavailable ? 'sender_check_unavailable' : 'sender_not_allowed').catch(() => {});
+        console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message}`);
+        if (!unavailable) await tellOwnerOfSenderRefusal(enrollment, err.message);
+        continue;
+      }
+      if (err instanceof UnsupportedStepVariablesError || err instanceof UnknownStepSenderError) {
         // ENG-3401: a step the owner has to fix. Nothing was sent. Retrying every tick cannot succeed, so back off; kept SHORT for the same reason as
         // the pinned account below (an edit does not reset nextSendAt). One line, not an error with a stack: a large sequence holds many leads at once.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
@@ -434,6 +445,39 @@ async function processEnrollment(
 
   if (delivered) stats.sent++;
   else stats.skipped++;
+  // ENG-3401: a step went out, so a later sender refusal in this sequence is told to the owner again.
+  if (delivered && sequence.senderRefusalAlertedAt) await dripSequenceDb.clearSenderRefusalAlert(sequence.sequenceId).catch(() => {});
+}
+
+/**
+ * ENG-3401: emails the sequence owner that a step was held because its sender may not be used, once per sequence until a step of it goes out. Never throws:
+ * a failed email clears the mark, so the next held step tries again.
+ */
+async function tellOwnerOfSenderRefusal(enrollment: SequenceEnrollment, problem: string): Promise<void> {
+  try {
+    if (!(await dripSequenceDb.markSenderRefusalAlerted(enrollment.sequenceId))) return;
+    try {
+      const [sequence, owner] = await Promise.all([dripSequenceDb.getSequence(enrollment.sequenceId), userDb.getUserById(enrollment.userId)]);
+      if (!owner?.email) return;
+      const name = sequence?.name?.trim() || 'Untitled sequence';
+      const step = enrollment.currentStep + 1;
+      const reason = problem.replace(/^Not sent: /, '');
+      const subject = `Your sequence "${name}" is not sending: its sender needs your attention`;
+      const lines = [
+        `Step ${step} of your sequence "${name}" was not sent because its sender cannot be used: ${reason}`,
+        'Nothing was sent. We try again every 30 minutes. To fix it, open the sequence and pick a sender on one of your registered sending domains for that step.',
+        'We email you about this once. If it happens again after the sequence has sent, we will tell you again.',
+      ];
+      const { emailService } = await import('./emailService');
+      const outcome = await emailService.sendEmail(owner.email, subject, lines.join('\n\n'), lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(''));
+      if (outcome === 'failed') throw new Error('the alert email could not be sent');
+    } catch (e) {
+      await dripSequenceDb.clearSenderRefusalAlert(enrollment.sequenceId).catch(() => {});
+      throw e;
+    }
+  } catch (e) {
+    console.error(`[dripWorker] Could not tell the owner of sequence ${enrollment.sequenceId} about a held step:`, withoutAddresses(e));
+  }
 }
 
 async function sendEmailStep(

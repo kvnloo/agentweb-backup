@@ -17,7 +17,7 @@
 
 import AWS from 'aws-sdk';
 import { randomUUID } from 'crypto';
-import { userDb } from './db';
+import { orgDb, userDb } from './db';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'production' ? '' : 'Dev-';
 const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
@@ -214,14 +214,36 @@ export async function emailDomainHolder(normalizedDomain: string): Promise<Email
   return asHolder(await holderRow(normalizedDomain));
 }
 
+/** Which holder row a decision was made from: its writeId, `null` when there was no row, `''` for a row written without one. */
+export type EmailDomainHolderVersion = string | null;
+const versionOf = (item: AWS.DynamoDB.DocumentClient.AttributeMap | null): EmailDomainHolderVersion => (item ? (typeof item.writeId === 'string' ? item.writeId : '') : null);
+
+/** The holder row and its version, so that a write based on it can be made only if the row is still the one read. */
+export async function readEmailDomainHolder(normalizedDomain: string): Promise<{ holder: EmailDomainHolder | null; version: EmailDomainHolderVersion }> {
+  const item = await holderRow(normalizedDomain);
+  return { holder: asHolder(item), version: versionOf(item) };
+}
+
+/** The holder row changed between the decision and the write (another registration, removal or assignment): nothing was written. */
+export class EmailDomainHolderChangedError extends Error {
+  constructor(readonly normalizedDomain: string) {
+    super(`The holder record of ${normalizedDomain} changed since it was read`);
+    this.name = 'EmailDomainHolderChangedError';
+  }
+}
+
 /**
  * May this account send from (and take up) a domain with this holder row? An organization's domain: its current members. One account's: that account, and
- * the current members of the organization that account is in now (looked up, so leaving ends it without a write). A domain given up: nobody. A failed read
- * throws.
+ * the current members of the organization that account is in now (looked up, so leaving ends it without a write). An organization that no longer exists:
+ * read as the account's alone. A domain given up: nobody. A failed read throws.
  */
 export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { userId?: string; orgId?: string | null }): Promise<boolean> {
   if (holder.released) return false;
-  if (holder.orgId) return !!account.orgId && account.orgId === holder.orgId;
+  if (holder.orgId) {
+    if (account.orgId === holder.orgId) return true;
+    if (await orgDb.getOrgById(holder.orgId)) return false;
+    // The organization no longer exists: the row is read as the account's alone.
+  }
   if (account.userId && holder.holderUserId === account.userId) return true;
   if (!account.orgId) return false;
   const holderAccount = await userDb.getUserById(holder.holderUserId);
@@ -231,13 +253,27 @@ export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { use
 /** What recordEmailDomainHolder replaced, so that a registration that fails afterwards can put it back. */
 export interface EmailDomainHolderWrite { previous: AWS.DynamoDB.DocumentClient.AttributeMap | null; writeId: string }
 
-/** Writes the holder row for this account: its organization if it is in one, else the account alone. A failed read or write throws. */
-export async function recordEmailDomainHolder(normalizedDomain: string, account: Account): Promise<EmailDomainHolderWrite> {
+/**
+ * Writes the holder row for this account: its organization if it is in one, else the account alone. Only over the row the decision was made from (`expected`,
+ * from readEmailDomainHolder); when it has changed since, nothing is written and EmailDomainHolderChangedError is thrown. A failed read or write throws.
+ */
+export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, expected: EmailDomainHolderVersion): Promise<EmailDomainHolderWrite> {
   const previous = await holderRow(normalizedDomain);
+  if (versionOf(previous) !== expected) throw new EmailDomainHolderChangedError(normalizedDomain);
   const writeId = randomUUID();
-  await client()
-    .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(account.orgId ? { orgId: account.orgId } : {}), recordedAt: new Date().toISOString(), writeId } })
-    .promise();
+  const unchanged = expected === null
+    ? { ConditionExpression: 'attribute_not_exists(configId)' }
+    : expected === ''
+      ? { ConditionExpression: 'attribute_exists(configId) AND attribute_not_exists(writeId)' }
+      : { ConditionExpression: 'writeId = :writeId', ExpressionAttributeValues: { ':writeId': expected } };
+  try {
+    await client()
+      .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(account.orgId ? { orgId: account.orgId } : {}), recordedAt: new Date().toISOString(), writeId }, ...unchanged })
+      .promise();
+  } catch (err: any) {
+    if (err?.code === 'ConditionalCheckFailedException') throw new EmailDomainHolderChangedError(normalizedDomain);
+    throw err;
+  }
   return { previous, writeId };
 }
 

@@ -9,8 +9,9 @@
 
 import { orgDb, userDb, type User } from './db';
 import {
-  claimEmailDomain, releaseEmailDomainHolder, EmailDomainAlreadyClaimedError, emailDomainClaimOwner, emailDomainHolder, mayUseHeldDomain,
-  moveEmailDomainClaim, putBackEmailDomainHolder, recordEmailDomainHolder, refreshEmailDomainClaim, releaseEmailDomainClaim, type EmailDomainHolderWrite,
+  claimEmailDomain, releaseEmailDomainHolder, EmailDomainAlreadyClaimedError, EmailDomainHolderChangedError, emailDomainClaimOwner, emailDomainHolder, mayUseHeldDomain,
+  moveEmailDomainClaim, putBackEmailDomainHolder, readEmailDomainHolder, recordEmailDomainHolder, refreshEmailDomainClaim, releaseEmailDomainClaim,
+  type EmailDomainHolder, type EmailDomainHolderVersion, type EmailDomainHolderWrite,
 } from './emailDomainClaimService';
 import { roleOf } from './orgAuthz';
 import { isAgentWebDomain, reservedDomainProblem } from './publicMailDomains';
@@ -18,7 +19,7 @@ import { resendService } from './resendService';
 
 /** A refusal with the status, code and message the route answers. */
 export class EmailDomainRefusedError extends Error {
-  constructor(readonly status: 400 | 409, readonly code: string, message: string) {
+  constructor(readonly status: 400 | 409 | 503, readonly code: string, message: string) {
     super(message);
     this.name = 'EmailDomainRefusedError';
   }
@@ -33,6 +34,7 @@ export function assertRegistrableDomain(domain: string): void {
 const notYours = () => new EmailDomainRefusedError(409, 'domain_not_yours',
   'This domain is already set up in AgentWeb but is not registered to your account. Contact support@agentweb.pro to have it added to your account.');
 const inUse = () => new EmailDomainRefusedError(409, 'domain_in_use', 'This domain is already in use by another account');
+const changed = () => new EmailDomainRefusedError(409, 'domain_changed', 'This domain was changed by another request just now. Try again.');
 const inProgress = () => new EmailDomainRefusedError(409, 'domain_registration_in_progress', 'This domain is already being set up on your account. Wait ten minutes, then try again.');
 
 type Account = Pick<User, 'userId'> & { orgId?: string | null; orgRole?: string };
@@ -41,7 +43,11 @@ type ResendDomain = NonNullable<Awaited<ReturnType<typeof resendService.getDomai
  * `keepHolder`: the holder row already lets this account use the domain and stays as it is. `claimKept`: the account's own finished claim was renewed, not
  * taken anew, so a failure does not free it. `written`: set once the holder row was written, so that a failure can put the old row back.
  */
-export type EmailDomainPlan = ({ kind: 'create' } | { kind: 'take' | 'replace'; resendId: string }) & { keepHolder?: boolean; claimKept?: boolean; written?: EmailDomainHolderWrite };
+export type EmailDomainPlan = ({ kind: 'create' } | { kind: 'take' | 'replace'; resendId: string }) & {
+  keepHolder?: boolean; claimKept?: boolean; written?: EmailDomainHolderWrite;
+  /** The holder row the decision was made from: the row is written only if it is still that one. */
+  holderVersion?: EmailDomainHolderVersion;
+};
 
 /**
  * `not_started` (the domain was added and nobody ever asked Resend to check it) is the only status a domain that was once verified cannot have: a verified
@@ -54,18 +60,31 @@ const neverVerified = (d: { status: string; records?: Array<{ status: string }> 
  * its record. `alreadyHolds`: it is on this account's own record (only counts for a domain with no holder row yet).
  */
 export async function planEmailDomainRegistration(domain: string, account: Account, alreadyHolds: boolean): Promise<EmailDomainPlan> {
-  const [domains, holder] = await Promise.all([resendService.listDomains(), emailDomainHolder(domain)]);
+  const [domains, { holder, version }] = await Promise.all([resendService.listDomains(), readEmailDomainHolder(domain)]);
+  const plan = (p: EmailDomainPlan): EmailDomainPlan => ({ ...p, holderVersion: version });
   const existing = domains.find((d) => d.name.toLowerCase() === domain);
-  if (holder) {
-    if (await mayUseHeldDomain(holder, account)) return existing ? { kind: 'take', resendId: existing.id, keepHolder: true } : { kind: 'create', keepHolder: true };
-    if (!existing) return { kind: 'create' }; // gone from Resend: whoever registers it must add the DNS records
+  if (holder?.released) {
+    // Given up: the ones it was given up by register it again as anyone registers a domain, with a fresh row; everybody else as if nobody held it.
+    if (await mayUseHeldDomain({ holderUserId: holder.holderUserId, ...(holder.orgId ? { orgId: holder.orgId } : {}) }, account)) {
+      return plan(existing ? { kind: 'take', resendId: existing.id } : { kind: 'create' });
+    }
+    if (!existing) return plan({ kind: 'create' });
+  } else if (holder) {
+    if (await mayUseHeldDomain(holder, account)) return plan(existing ? { kind: 'take', resendId: existing.id, keepHolder: true } : { kind: 'create', keepHolder: true });
+    if (!existing) return plan({ kind: 'create' }); // gone from Resend: whoever registers it must add the DNS records
   } else {
-    if (!existing) return { kind: 'create' };
-    if (alreadyHolds) return { kind: 'take', resendId: existing.id };
+    if (!existing) return plan({ kind: 'create' });
+    if (alreadyHolds) return plan({ kind: 'take', resendId: existing.id });
   }
   // Added by somebody and never verified: it proves nothing about whose it is, so it must not stand in the way. Made anew, it needs its own DNS records.
-  if (existing.status === 'not_started' && !isAgentWebDomain(domain)) return { kind: 'replace', resendId: existing.id };
+  // Not one an organization that still exists holds: it is set up for its members.
+  if (existing.status === 'not_started' && !isAgentWebDomain(domain) && !(await heldByLiveOrganization(holder))) return plan({ kind: 'replace', resendId: existing.id });
   throw notYours();
+}
+
+/** Whether this holder row names an organization that still exists (and was not given up). */
+async function heldByLiveOrganization(holder: EmailDomainHolder | null): Promise<boolean> {
+  return !!holder?.orgId && !holder.released && !!(await orgDb.getOrgById(holder.orgId));
 }
 
 /**
@@ -98,7 +117,14 @@ export async function carryOutEmailDomainPlan(plan: EmailDomainPlan, domain: str
     if (!now) return null;
     if (!neverVerified(now)) throw notYours();
   }
-  if (!plan.keepHolder) plan.written = await recordEmailDomainHolder(domain, account);
+  if (!plan.keepHolder) {
+    try {
+      plan.written = await recordEmailDomainHolder(domain, account, plan.holderVersion ?? null);
+    } catch (e) {
+      if (e instanceof EmailDomainHolderChangedError) throw changed();
+      throw e;
+    }
+  }
   if (plan.kind === 'take') return resendService.getDomain(plan.resendId);
   if (plan.kind === 'replace' && !(await resendService.removeDomain(plan.resendId))) return null;
   return resendService.createDomain(domain);
@@ -132,10 +158,20 @@ export async function letGoOfEmailDomain(domain: string, account: Account, opts:
   const normalized = domain.trim().toLowerCase();
   if (!normalized) return;
   const holder = await emailDomainHolder(normalized);
-  if (holder && !holder.released && (holder.orgId ? !!opts.byPerson && (await runsOrganization(account, holder.orgId)) : holder.holderUserId === account.userId)) {
+  // A row naming an organization that no longer exists is the account's alone (as mayUseHeldDomain reads it).
+  const orgLives = !!holder?.orgId && !!(await orgDb.getOrgById(holder.orgId));
+  if (holder && !holder.released && (orgLives ? !!opts.byPerson && (await runsOrganization(account, holder.orgId!)) : holder.holderUserId === account.userId)) {
     await releaseEmailDomainHolder(normalized, holder);
   }
   await releaseEmailDomainClaim(normalized, account.userId);
+}
+
+/** Whether the domain is still on the account's record once one entry of it is removed: the legacy single field, or the emailDomains[] entry with this id. */
+export function domainStaysOnAccount(user: User, domain: string, removing: { scalar: true } | { entryId: string }): boolean {
+  const d = domain.trim().toLowerCase();
+  const same = (x: unknown) => typeof x === 'string' && x.trim().toLowerCase() === d;
+  if (!('scalar' in removing) && same(user.emailDomain)) return true;
+  return (user.emailDomains ?? []).some((e) => same(e.domain) && ('scalar' in removing || e.id !== removing.entryId));
 }
 
 /** Whether the account's legacy single domain is one it also keeps in emailDomains[] (then letting the single one go changes nothing). */
@@ -165,21 +201,30 @@ async function takeOffAccount(user: User, domain: string): Promise<void> {
  */
 export async function assignEmailDomain(domain: string, target: User, transfer: boolean): Promise<string[]> {
   assertRegistrableDomain(domain);
-  const [registered, claimOwner, holder] = await Promise.all([userDb.getUsersByEmailDomainAnyCase(domain), emailDomainClaimOwner(domain), emailDomainHolder(domain)]);
+  const [registered, claimOwner, { holder, version }] = await Promise.all([userDb.getUsersByEmailDomainAnyCase(domain), emailDomainClaimOwner(domain), readEmailDomainHolder(domain)]);
   const holders = registered.filter((u) => u.userId !== target.userId);
   const claimUser = claimOwner && claimOwner !== target.userId ? holders.find((u) => u.userId === claimOwner) ?? ((await userDb.getUserById(claimOwner)) as User | undefined) : null;
   if (claimUser && !holders.includes(claimUser)) holders.push(claimUser);
   const teammate = (u: User) => !!target.orgId && u.orgId === target.orgId;
   const outside = holders.filter((u) => !teammate(u));
   const targetMayUse = !!holder && (await mayUseHeldDomain(holder, target));
-  const heldElsewhere = !!holder && !holder.released && !targetMayUse && !!(holder.orgId ? await orgDb.getOrgById(holder.orgId) : await userDb.getUserById(holder.holderUserId));
+  // Held by an organization that exists, or (no organization, or one that no longer exists) by an account that exists, and not given up.
+  const liveOrg = await heldByLiveOrganization(holder);
+  const heldElsewhere = !!holder && !holder.released && !targetMayUse && (liveOrg || !!(await userDb.getUserById(holder.holderUserId)));
   if ((outside.length > 0 || heldElsewhere) && !transfer) {
-    const who = outside.map((u) => u.userId).join(', ') || (holder!.orgId ? `organization ${holder!.orgId}` : holder!.holderUserId);
+    const who = outside.map((u) => u.userId).join(', ') || (liveOrg ? `organization ${holder!.orgId}` : holder!.holderUserId);
     throw new EmailDomainRefusedError(409, 'domain_held_elsewhere',
       `${domain} is registered to another account or organization (${who}). Their senders on it will stop working if it is moved. Send the request again with transfer: true to move it.`);
   }
   for (const user of outside) await takeOffAccount(user, domain);
   if (!claimUser || !teammate(claimUser)) await moveEmailDomainClaim(domain, target.userId, claimOwner);
-  if (!targetMayUse || transfer) await recordEmailDomainHolder(domain, target);
+  if (!targetMayUse || transfer) {
+    try {
+      await recordEmailDomainHolder(domain, target, version);
+    } catch (e) {
+      if (e instanceof EmailDomainHolderChangedError) throw changed();
+      throw e;
+    }
+  }
   return outside.map((u) => u.userId);
 }
