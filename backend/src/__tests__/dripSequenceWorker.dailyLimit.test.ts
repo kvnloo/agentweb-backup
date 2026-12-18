@@ -6,7 +6,7 @@
  * dripSequenceWorker.notConnected.test.ts.
  */
 
-import { processDueEnrollments, heldStepKey } from '../services/dripSequenceWorker';
+import { processDueEnrollments, heldNoteKey } from '../services/dripSequenceWorker';
 import { SenderDailyLimitExceededError, SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 
 jest.mock('../services/dripSequenceDb', () => ({
@@ -170,7 +170,7 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
     expect(wait).toBeLessThanOrEqual(30 * 60 * 1000);
   });
 
-  it('ENG-3401: waits 30 minutes, without advancing, when the sender address is not on a domain of the account', async () => {
+  it('ENG-3401: waits 30 to 35 minutes, without advancing, when the sender address is not on a domain of the account', async () => {
     mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
     mockDb.getSequence.mockResolvedValue(emailSequence as any);
     mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
@@ -186,7 +186,7 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
     expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
     const wait = new Date(mockDb.snoozeEnrollment.mock.calls[0][1]).getTime() - before;
     expect(wait).toBeGreaterThanOrEqual(30 * 60 * 1000);
-    expect(wait).toBeLessThan(31 * 60 * 1000);
+    expect(wait).toBeLessThan(35 * 60 * 1000 + 1000); // spread over five minutes
   });
 
   it('releases the claim (immediate retry) for an unrelated send failure', async () => {
@@ -222,12 +222,11 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   const HOUR = 3600 * 1000;
   const REFUSED = 'Not sent: the sender address is not on a sending domain registered to your account. Register x.com as a sending domain in the CRM, or pick another sender.';
 
-  // The sequence record as the database keeps it, with the conditions of dripSequenceDb (the expressions themselves: dripSequenceDb.mailDeferred.test.ts).
-  let state: { senderRefusals?: Record<string, any>; senderRefusalEmailAt?: string };
-  let steps: any[];
-  let name: string;
-  const step = (n: number, senderId: string, subject: string) => ({ stepId: `id-${subject}`, stepNumber: n, name: subject, channel: 'email', delayDays: 0, subject, bodyHtml: `<p>${subject}</p>`, senderId });
-  const at = (n: number, currentStep: number) => ({ ...emailEnrollment, enrollmentId: `e${n}`, leadId: `lead-${n}`, currentStep });
+  // Sequence records as the database keeps them, with the conditions of dripSequenceDb (the expressions themselves: dripSequenceDb.mailDeferred.test.ts).
+  let db: Record<string, { name: string; steps: any[]; senderRefusals?: Record<string, any>; senderRefusalEmailAt?: string }>;
+  const seq1 = () => db['seq-1'];
+  const step = (n: number, senderId: string, subject: string) => ({ stepId: `id-${n}-${subject}`, stepNumber: n, name: subject, channel: 'email', delayDays: 0, subject, bodyHtml: `<p>${subject}</p>`, senderId });
+  const at = (n: number, currentStep: number, sequenceId = 'seq-1', userId = 'user-1') => ({ ...emailEnrollment, enrollmentId: `e${n}-${sequenceId}`, leadId: `lead-${n}`, currentStep, sequenceId, userId });
   const pass = async (...enrollments: any[]) => {
     mockDb.getAllDueEnrollments.mockResolvedValue(enrollments);
     const done = processDueEnrollments();
@@ -236,43 +235,42 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   };
   const later = (ms: number) => jest.setSystemTime(Date.now() + ms);
   const emails = () => mockSendEmail.mock.calls.length;
-  const refuse = (...senderIds: string[]) => mockSendAsSender.mockImplementation(async (_u: string, sender: any) => {
-    if (senderIds.includes(sender.id)) throw new SenderAddressNotAllowedError(REFUSED);
-    return { provider: 'resend', messageId: 'm' };
-  });
+  const noteOf = (i: number, senderId: string) => seq1().senderRefusals?.[heldNoteKey(seq1().steps[i], senderId)];
+  let refused: string[];
+  const refuse = (...senderIds: string[]) => { refused = senderIds; };
 
   beforeEach(() => {
     jest.useFakeTimers({ now: Date.parse('2026-12-18T00:00:00Z') });
-    state = {};
-    name = 'Q4 <launch>';
-    steps = [step(1, 's-1', 'Opener'), step(2, 's-2', 'Follow up'), step(3, 's-2', 'Last call')];
+    db = { 'seq-1': { name: 'Q4 <launch>', steps: [step(1, 's-1', 'Opener'), step(2, 's-2', 'Follow up'), step(3, 's-2', 'Last call')] } };
     (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({
-      senders: [
-        { id: 's-1', email: 'me@acme.com', fromName: 'Me', senderProvider: 'resend' },
-        { id: 's-2', email: 'me@foreign.com', fromName: 'Me', senderProvider: 'resend' },
-        { id: 's-3', email: 'me@other.com', fromName: 'Me', senderProvider: 'resend' },
-      ],
+      senders: ['s-1', 's-2', 's-3', 's-4'].map((id) => ({ id, email: `me@${id}.com`, fromName: 'Me', senderProvider: 'resend' })),
       defaultSenderId: 's-1',
     }) });
-    mockDb.getSequence.mockImplementation(async () => ({ ...emailSequence, name, steps, ...JSON.parse(JSON.stringify(state)) } as any));
+    mockDb.getSequence.mockImplementation(async (id: string) => (db[id] ? ({ ...emailSequence, sequenceId: id, ...JSON.parse(JSON.stringify(db[id])) } as any) : null));
     mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
     refuse('s-2');
-    (mockDb as any).noteSenderRefusal.mockImplementation(async (_s: string, key: string, note: any) => {
-      const map = (state.senderRefusals ??= {});
-      if (map[key] && map[key].senderId === note.senderId) return false;
+    mockSendAsSender.mockImplementation(async (_u: string, sender: any) => {
+      if (refused.includes(sender.id)) throw new SenderAddressNotAllowedError(REFUSED);
+      return { provider: 'resend', messageId: 'm' };
+    });
+    (mockDb as any).noteSenderRefusal.mockImplementation(async (id: string, key: string, note: any) => {
+      const map = (db[id].senderRefusals ??= {});
+      if (map[key]) { map[key].problem = note.problem; return false; }
       map[key] = { ...note, heldAt: new Date().toISOString() };
       return true;
     });
-    (mockDb as any).claimSenderRefusalEmail.mockImplementation(async () => {
-      if (state.senderRefusalEmailAt && Date.parse(state.senderRefusalEmailAt) > Date.now()) return null;
-      return (state.senderRefusalEmailAt = new Date(Date.now() + HOUR).toISOString());
+    (mockDb as any).claimSenderRefusalEmail.mockImplementation(async (id: string) => {
+      const r = db[id];
+      if (r.senderRefusalEmailAt && Date.parse(r.senderRefusalEmailAt) > Date.now()) return null;
+      return (r.senderRefusalEmailAt = new Date(Date.now() + HOUR).toISOString());
     });
-    (mockDb as any).markSenderRefusalsTold.mockImplementation(async (_s: string, lease: string, told: any[]) => {
-      if (state.senderRefusalEmailAt === lease) state.senderRefusalEmailAt = new Date(Date.now() + 24 * HOUR).toISOString();
-      const map = state.senderRefusals ?? {};
+    (mockDb as any).markSenderRefusalsTold.mockImplementation(async (id: string, lease: string, told: any[]) => {
+      const r = db[id];
+      if (r.senderRefusalEmailAt === lease) r.senderRefusalEmailAt = new Date(Date.now() + 24 * HOUR).toISOString();
+      const map = r.senderRefusals ?? {};
       for (const t of told) if (map[t.key]?.senderId === t.senderId) map[t.key].toldAt = new Date().toISOString();
     });
-    (mockDb as any).clearSenderRefusal.mockImplementation(async (_s: string, key: string) => { delete state.senderRefusals?.[key]; });
+    (mockDb as any).clearSenderRefusal.mockImplementation(async (id: string, key: string) => { delete db[id].senderRefusals?.[key]; });
   });
   afterEach(() => jest.useRealTimers());
 
@@ -292,6 +290,18 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     expect(html).not.toContain('<launch>');
   });
 
+  it('a held enrollment comes back after 30 to 35 minutes, so one step\'s enrollments do not all return in the same tick', async () => {
+    const random = jest.spyOn(Math, 'random');
+    random.mockReturnValue(0);
+    await pass(at(1, 1));
+    random.mockReturnValue(0.999);
+    await pass(at(2, 1));
+    random.mockRestore();
+    const [first, second] = mockDb.snoozeEnrollment.mock.calls.map((c) => Date.parse(c[1] as string));
+    expect(second - first).toBeGreaterThan(4 * 60 * 1000); // spread by about five minutes, beyond the 31 seconds between the passes
+    expect(second - first).toBeLessThan(5 * 60 * 1000 + 32 * 1000);
+  });
+
   it('two steps held with the same refused sender, over several days: exactly one email covering both, no alternation', async () => {
     await pass(at(1, 0), at(2, 1), at(3, 2), at(4, 1), at(5, 2), at(6, 0));
     expect(emails()).toBe(1);
@@ -300,6 +310,23 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     expect(text).toContain('\n\nStep 3 of your sequence');
     expect(text).toContain('for those steps.');
     for (let i = 0; i < 4 * 24; i++) { later(HOUR); await pass(at(1, 0), at(2, 1), at(3, 2)); i % 2 ? await pass(at(5, 2)) : await pass(at(4, 1)); }
+    expect(emails()).toBe(1);
+  });
+
+  it('a note is written once per pass, and not at all when the sequence already shows it with the same reason', async () => {
+    await pass(at(1, 1), at(2, 1), at(3, 1), at(4, 1));
+    expect((mockDb as any).noteSenderRefusal).toHaveBeenCalledTimes(1);
+    later(HOUR);
+    await pass(at(1, 1), at(2, 1));
+    expect((mockDb as any).noteSenderRefusal).toHaveBeenCalledTimes(1);
+  });
+
+  it('a changed reason is brought up to date on the note without telling the owner again', async () => {
+    await pass(at(1, 1));
+    mockSendAsSender.mockImplementation(async () => { throw new SenderAddressNotAllowedError('Not sent: something else now'); });
+    later(25 * HOUR);
+    await pass(at(1, 1));
+    expect(noteOf(1, 's-2').problem).toBe('Not sent: something else now');
     expect(emails()).toBe(1);
   });
 
@@ -319,6 +346,17 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     expect(emails()).toBe(2);
   });
 
+  it('an email that goes out after the time is up still marks its steps told: no second email the next hour', async () => {
+    mockSendEmail.mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve('sent'), 31 * 1000)));
+    await pass(at(1, 1));
+    expect(noteOf(1, 's-2').toldAt).toBeDefined();
+    later(HOUR + 1000);
+    await pass(at(1, 1));
+    later(HOUR);
+    await pass(at(1, 1));
+    expect(emails()).toBe(1);
+  });
+
   it('an email that fails is tried again in about an hour, not once per held enrollment', async () => {
     mockSendEmail.mockResolvedValueOnce('failed');
     await pass(at(1, 1), at(2, 1), at(3, 1));
@@ -330,23 +368,47 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
 
   it('a step noted but whose email was never attempted (the process stopped) is told later, not never', async () => {
     const claim = (mockDb as any).claimSenderRefusalEmail.getMockImplementation();
-    (mockDb as any).claimSenderRefusalEmail.mockImplementationOnce(async () => {
-      const lease = await claim();
+    (mockDb as any).claimSenderRefusalEmail.mockImplementationOnce(async (id: string) => {
+      const lease = await claim(id);
       mockUserDb.getUserById.mockRejectedValueOnce(new Error('stopped')); // the process stops right after taking the lease
       return lease;
     });
     await pass(at(1, 1));
     expect(emails()).toBe(0);
-    expect(state.senderRefusals?.[heldStepKey(steps[1])]?.toldAt).toBeUndefined();
+    expect(noteOf(1, 's-2').toldAt).toBeUndefined();
     later(HOUR + 1000);
     await pass(at(1, 1));
     expect(emails()).toBe(1);
   });
 
+  it('owner emails waiting on a provider that does not answer take at most about a minute of the pass; the sends of the pass still go', async () => {
+    mockSendEmail.mockImplementation(() => new Promise(() => {}));
+    for (let i = 0; i < 10; i++) db[`seq-${i + 10}`] = { name: `S${i}`, steps: seq1().steps };
+    const held = Array.from({ length: 10 }, (_, i) => at(i, 1, `seq-${i + 10}`, `owner-${i}`));
+    mockDb.getAllDueEnrollments.mockResolvedValue([at(99, 0), ...held] as any);
+    let finished = false;
+    const done = processDueEnrollments().then((r) => { finished = true; return r; });
+    await jest.advanceTimersByTimeAsync(61 * 1000);
+    expect(finished).toBe(true);
+    expect((await done).sent).toBe(1);
+    expect(emails()).toBeLessThanOrEqual(2); // two tries of 30 seconds; the other owners wait for the next pass
+  });
+
+  it('one email per owner, listing every sequence of theirs with steps held in the pass', async () => {
+    db['seq-2'] = { name: 'Winter', steps: [step(1, 's-2', 'Hello')] };
+    await pass(at(1, 1), at(2, 0, 'seq-2'));
+    expect(emails()).toBe(1);
+    const [, subject, text] = mockSendEmail.mock.calls[0];
+    expect(subject).toBe('2 of your sequences are not sending: their senders need your attention');
+    expect(text).toContain('Step 2 of your sequence "Q4 <launch>" was not sent');
+    expect(text).toContain('Step 1 of your sequence "Winter" was not sent');
+    expect(text).toContain('To fix it, open each sequence and pick a sender on one of your registered sending domains for those steps.');
+  });
+
   it('a step renumbered by an edit is still told once', async () => {
     await pass(at(1, 1));
     expect(emails()).toBe(1);
-    steps = [step(1, 's-1', 'Intro'), step(2, 's-1', 'Opener'), step(3, 's-2', 'Follow up'), step(4, 's-2', 'Last call')].map((st) => ({ ...st, stepId: `new-${st.subject}` })); // saved: new ids, new numbers
+    seq1().steps = [step(1, 's-1', 'Intro'), step(2, 's-1', 'Opener'), step(3, 's-2', 'Follow up'), step(4, 's-2', 'Last call')]; // saved: new ids, new numbers
     for (let d = 0; d < 3; d++) { later(25 * HOUR); await pass(at(1, 2)); }
     expect(emails()).toBe(1);
   });
@@ -354,10 +416,10 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   it('a held step that goes out has its note cleared: held again later, the owner is told again (not within 24 hours of the last email)', async () => {
     await pass(at(1, 1));
     expect(emails()).toBe(1);
-    refuse(); // the owner fixed the sender: step 2 goes out
+    refuse(); // the sender is allowed now: step 2 goes out
     later(HOUR);
     await pass(at(7, 1));
-    expect(state.senderRefusals?.[heldStepKey(steps[1])]).toBeUndefined();
+    expect(noteOf(1, 's-2')).toBeUndefined();
     refuse('s-2');
     later(HOUR);
     await pass(at(8, 1));
@@ -367,18 +429,71 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     expect(emails()).toBe(2);
   });
 
+  it('a held step whose sender is changed to an allowed one goes out and its old note is dropped', async () => {
+    mockSendEmail.mockResolvedValueOnce('failed'); // the owner was never told
+    await pass(at(1, 1));
+    seq1().steps = seq1().steps.map((st) => (st.stepNumber === 2 ? { ...st, senderId: 's-1' } : st));
+    later(HOUR + 1000);
+    await pass(at(1, 1), at(2, 2)); // step 2 goes out through s-1; step 3 is still held with s-2
+    expect(noteOf(1, 's-2')).toBeUndefined();
+    expect(emails()).toBe(2);
+    expect(mockSendEmail.mock.calls[1][2]).toMatch(/^Step 3 of your sequence/);
+    expect(mockSendEmail.mock.calls[1][2]).not.toContain('Step 2');
+  });
+
+  it('a held step whose sender is changed to an allowed one, sent, then changed back: the owner is told again (after a day)', async () => {
+    await pass(at(1, 1));
+    expect(emails()).toBe(1);
+    seq1().steps = seq1().steps.map((st) => (st.stepNumber === 2 ? { ...st, senderId: 's-1' } : st));
+    later(HOUR);
+    await pass(at(7, 1)); // goes out through s-1; nothing else held in this pass
+    expect(noteOf(1, 's-2')).toBeUndefined();
+    seq1().steps = seq1().steps.map((st) => (st.stepNumber === 2 ? { ...st, senderId: 's-2' } : st));
+    later(24 * HOUR);
+    await pass(at(8, 1));
+    expect(emails()).toBe(2);
+  });
+
   it('another step going out leaves a held step\'s note alone', async () => {
     await pass(at(1, 1));
     for (let i = 0; i < 5; i++) { later(30 * 60 * 1000); await pass(at(10 + i, 0)); }
-    expect(state.senderRefusals?.[heldStepKey(steps[1])]?.toldAt).toBeDefined();
+    expect(noteOf(1, 's-2').toldAt).toBeDefined();
     later(30 * HOUR);
     await pass(at(1, 1));
     expect(emails()).toBe(1);
   });
 
+  it('two steps with the same wording, one allowed and one refused: the refused one is told once, and the allowed one going out does not clear it', async () => {
+    seq1().steps = [step(1, 's-1', 'Same'), step(2, 's-2', 'Same')];
+    await pass(at(1, 0), at(2, 1));
+    expect(emails()).toBe(1);
+    expect(mockSendEmail.mock.calls[0][2]).toMatch(/^Step 2 of your sequence/);
+    for (let d = 0; d < 3; d++) { later(25 * HOUR); await pass(at(3 + d, 0), at(2, 1)); }
+    expect(noteOf(1, 's-2').toldAt).toBeDefined();
+    expect(emails()).toBe(1);
+  });
+
+  it('two steps with the same wording, both refused with different senders: each told once, no daily repeats', async () => {
+    seq1().steps = [step(1, 's-2', 'Same'), step(2, 's-3', 'Same')];
+    refuse('s-2', 's-3');
+    await pass(at(1, 0), at(2, 1));
+    expect(emails()).toBe(1);
+    const text: string = mockSendEmail.mock.calls[0][2];
+    expect(text).toContain('Step 1 of your sequence');
+    expect(text).toContain('Step 2 of your sequence');
+    for (let d = 0; d < 3; d++) { later(25 * HOUR); await pass(at(1, 0), at(2, 1)); }
+    expect(emails()).toBe(1);
+  });
+
+  it('two steps with the same wording and the same refused sender share one note and are listed together', async () => {
+    seq1().steps = [step(1, 's-1', 'Opener'), step(2, 's-2', 'Same'), step(3, 's-2', 'Same')];
+    await pass(at(1, 1), at(2, 2));
+    expect(mockSendEmail.mock.calls[0][2]).toMatch(/^Steps 2 and 3 of your sequence "Q4 <launch>" were not sent because their sender cannot be used: /);
+  });
+
   it('a step whose sender is changed to another refused one is told again, at most once a day', async () => {
     await pass(at(1, 1));
-    steps = steps.map((st) => (st.stepNumber === 2 ? { ...st, senderId: 's-3' } : st));
+    seq1().steps = seq1().steps.map((st) => (st.stepNumber === 2 ? { ...st, senderId: 's-3' } : st));
     refuse('s-2', 's-3');
     later(HOUR);
     await pass(at(1, 1));
@@ -389,7 +504,7 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   });
 
   it('a check that could not be made is recorded as such, noted nowhere and emails nobody', async () => {
-    mockSendAsSender.mockRejectedValue(new SenderAddressNotAllowedError('Not sent: could not confirm that this sender address belongs to your account. Try again.'));
+    mockSendAsSender.mockImplementation(async () => { throw new SenderAddressNotAllowedError('Not sent: could not confirm that this sender address belongs to your account. Try again.'); });
     await pass(at(1, 1));
     expect(mockDb.snoozeEnrollment.mock.calls[0][3]).toBe('sender_check_unavailable');
     expect((mockDb as any).noteSenderRefusal).not.toHaveBeenCalled();
@@ -397,7 +512,7 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
   });
 
   it('a sequence name with line breaks or over 80 characters is put on one line and cut in the subject', async () => {
-    name = `Spring\r\nBcc: x\u2028${'y'.repeat(100)}`;
+    seq1().name = `Spring\r\nBcc: x\u2028${'y'.repeat(100)}`;
     await pass(at(1, 1));
     const subject: string = mockSendEmail.mock.calls[0][1];
     expect(subject).not.toMatch(/[\r\n\u2028\u2029]/);
