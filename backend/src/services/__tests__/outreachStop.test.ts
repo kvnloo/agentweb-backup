@@ -9,11 +9,11 @@ jest.mock('../db', () => ({
   crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), findLeadsByLinkedinPaged: jest.fn() },
   userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
 }));
-jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
+jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn(), getReadableOrgMemberIds: jest.fn() }));
 import { crmDb, orgDb, userDb } from '../db';
-import { canAccessCrmList } from '../crmAccessControl';
+import { canAccessCrmList, getReadableOrgMemberIds } from '../crmAccessControl';
 import {
-  enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients, xDmRefusal,
+  enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients, xDmRefusal, linkedInReadBudgetSpent,
 } from '../outreachStop';
 import { getStop, markStop, setOutreachStoreClient } from '../outreachStopStore';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
@@ -122,6 +122,36 @@ describe('who is kept out', () => {
     expect(await isEnrollmentStopped(enrollment({ userId: 'mate' }), find('c'))).toBe(true);
     expect(await stoppedOf(['mate'], [PAT])).toEqual([PAT]);
     expect(await isEnrollmentStopped(enrollment({ userId: 'owner' }), find('a'))).toBe(false); // the teammate's own scope is not the organisation's
+  });
+
+  it('the list owner\'s scopes count too: a stop in the list owner\'s own scope from before they joined keeps the lead out of a teammate\'s sequence and enrolment', async () => {
+    db.getLeadListById.mockImplementation(async (listId: string) => ({ listId, userId: listId === 'l3' ? 'mate' : 'owner' }));
+    await markStop('user:owner', PAT, { at: T(1), kind: 'replied', replyId: 'solo-days' });
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate', listId: 'l1' }), find('a'))).toBe(true);
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate', listId: 'l1' }), { ...find('a'), userId: undefined })).toBe(true); // an old row: its list says
+    expect(await isEnrollmentStopped(enrollment({ userId: 'mate', listId: 'l3' }), find('c'))).toBe(false); // the teammate's own list: not the owner's scope
+    const check = (await enrollmentStops('mate', [{ leadEmail: PAT, listId: 'l1' }]))!;
+    expect(check({ leadEmail: PAT })).toBe('replied');
+    expect((await enrollmentStops('mate', [{ leadEmail: PAT, listId: 'l3' }]))!({ leadEmail: PAT })).toBeNull();
+    db.getLeadListById.mockRejectedValue(new Error('down'));
+    expect(await enrollmentStops('mate', [{ leadEmail: PAT, listId: 'l1' }])).toBeNull(); // enrols: the worker checks again
+  });
+
+  it('a LinkedIn step on a row with no address: judged by every lead of ours on that profile, as an agent\'s LinkedIn send', async () => {
+    const URL = 'https://www.linkedin.com/in/pat';
+    db.findLeadsByLinkedinPaged.mockImplementation(async (value: string, o: any) => {
+      const all = rows.filter((r) => r.linkedin === value);
+      return { items: all.filter((r) => !o.keep || o.keep(r)), complete: all.length <= o.pageSize * o.maxPages };
+    });
+    (getReadableOrgMemberIds as jest.Mock).mockResolvedValue(['mate']);
+    find('a').linkedin = URL;
+    const linkedInOnly = row('li', { email: undefined, linkedin: URL });
+    rows.push(linkedInOnly);
+    await reply(1);
+    expect(await isEnrollmentStopped(enrollment({ listId: 'l1' }), linkedInOnly, { linkedin: true })).toBe(true);
+    expect(await isEnrollmentStopped(enrollment({ listId: 'l1' }), linkedInOnly)).toBe(false); // an email step to it reaches nobody who replied
+    rows.push(...Array.from({ length: 2001 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
+    await expect(isEnrollmentStopped(enrollment({ listId: 'l1' }), linkedInOnly, { linkedin: true })).rejects.toThrow(); // cannot be read in full: the step waits
   });
 
   it.each(['off', 'detect'])('setting %s: nobody is kept out, even with stops from before, and nothing is read', async (mode) => {
@@ -240,7 +270,13 @@ describe('LinkedIn sends to a lead', () => {
   beforeEach(() => {
     db.getLeadListById.mockImplementation(async (listId: string) => (listId === 'theirs' ? { listId, userId: 'another-customer' } : { listId, userId: 'owner' }));
     (canAccessCrmList as jest.Mock).mockImplementation(async (_u: string, list: any) => list.userId !== 'another-customer');
-    db.findLeadsByLinkedinPaged.mockImplementation(async (value: string) => ({ items: structuredClone(rows.filter((r) => r.linkedin && r.linkedin === value)), complete: true }));
+    // As the index would: pages of pageSize rows, at most maxPages of them; only kept rows are returned.
+    db.findLeadsByLinkedinPaged.mockImplementation(async (value: string, o: any) => {
+      const all = rows.filter((r) => r.linkedin && r.linkedin === value);
+      const budget = o.pageSize * o.maxPages;
+      return { items: structuredClone(all.slice(0, budget).filter((r) => !o.keep || o.keep(r))), complete: all.length <= budget };
+    });
+    (getReadableOrgMemberIds as jest.Mock).mockImplementation(async (id: string) => (id === 'owner' ? ['mate'] : []));
   });
   it('mark: refused for a named lead who replied, or who is do-not-contact; goes for anybody else (the named lead with its profile URL)', async () => {
     find('a').linkedin = URL;
@@ -248,7 +284,7 @@ describe('LinkedIn sends to a lead', () => {
     await reply(1);
     const refusal = await linkedInLeadRefusal('owner', 'l1', 'a', URL);
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied' });
-    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
     find('b').contactStatus = 'do-not-contact';
     find('b').listId = 'l1';
     expect(await linkedInLeadRefusal('owner', 'l1', 'b', 'https://www.linkedin.com/in/bee')).toMatchObject({ blocked: true, reason: 'do_not_contact' });
@@ -305,20 +341,34 @@ describe('LinkedIn sends to a lead', () => {
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
     expect(refusal!.error).toBe('Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.');
   });
-  it('mark: a profile shared by many rows (199 of other customers) is paged through and judged: ours is found among them', async () => {
-    const many = Array.from({ length: 199 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL }));
+  it('mark: other customers\' rows never matter: 300 of them on the profile and one own row that did not reply: sent; no list read per row', async () => {
+    rows.push(...Array.from({ length: 300 }, (_, i) => row(`z${i}`, { listId: `theirs${i}`, userId: 'another-customer', linkedin: URL, contactStatus: 'do-not-contact' })));
     find('a').linkedin = URL;
-    rows.push(...many);
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull();
-    expect(db.findLeadsByLinkedinPaged).toHaveBeenCalledWith(URL, 200);
+    expect(db.getLeadListById).not.toHaveBeenCalled();
+    expect(canAccessCrmList).not.toHaveBeenCalled();
+    expect(db.findLeadsByLinkedinPaged).toHaveBeenCalledWith(URL, expect.objectContaining({ pageSize: 100, maxPages: 20, attributes: expect.arrayContaining(['userId', 'email', 'contactStatus']) }));
+    expect(getReadableOrgMemberIds).toHaveBeenCalledTimes(1); // once per check, whatever the forms and rows
+  });
+  it('mark: an own row that replied, behind many other customers\' rows, is found and refused; a teammate\'s row counts as the caller\'s', async () => {
+    rows.push(...Array.from({ length: 1500 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
+    rows.push(row('mine', { listId: 'l3', userId: 'mate', linkedin: URL }));
     await reply(1);
     expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'replied' });
   });
-  it('mark: more rows share the profile than are read: refused, with its own words (not "replied")', async () => {
-    db.findLeadsByLinkedinPaged.mockResolvedValue({ items: Array.from({ length: 200 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })), complete: false });
+  it('mark: an old row without its owner falls back to its list, read once', async () => {
+    rows.push(row('old1', { userId: undefined, listId: 'l9', linkedin: URL, contactStatus: 'do-not-contact' }), row('old2', { userId: undefined, listId: 'l9', linkedin: URL }));
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'do_not_contact' });
+    expect(db.getLeadListById).toHaveBeenCalledTimes(1);
+  });
+  it('mark: the read budget runs out before the profile\'s rows were all seen: refused in its own words, and counted', async () => {
+    rows.push(...Array.from({ length: 2001 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
+    const before = linkedInReadBudgetSpent();
     const refusal = await linkedInLeadRefusal('owner', undefined, undefined, URL);
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
-    expect(refusal!.error).toBe('Not sent: more than 200 contacts share this LinkedIn profile, so whether this person replied to earlier outreach or is marked do-not-contact cannot be checked. Tell the user that an agent cannot reach this profile until the duplicate contacts are removed; do not retry.');
+    expect(refusal!.error).toBe('Not sent: this LinkedIn profile could not be checked in full, so whether this person replied to earlier outreach or is marked do-not-contact is not known. Tell the user and let them decide; do not retry.');
+    expect(linkedInReadBudgetSpent()).toBe(before + 1);
+    expect((console.warn as jest.Mock).mock.calls.flat().join(' ')).toContain('ran out of its read budget');
   });
 });
 

@@ -145,30 +145,38 @@ describe('crmDb.findLeadsByNameCompany', () => {
 
 describe('crmDb.findLeadsByLinkedinPaged (ENG-3401)', () => {
   beforeEach(() => { jest.clearAllMocks(); queryPromiseMock.mockReset(); });
-  const rows = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ leadId: `l${from + i}` }));
+  const rows = (n: number, from = 0, userId = 'u') => Array.from({ length: n }, (_, i) => ({ leadId: `l${from + i}`, userId }));
 
   it('empty value: nothing read, complete', async () => {
     expect(await crmDb.findLeadsByLinkedinPaged('  ')).toEqual({ items: [], complete: true });
     expect(querySpy).not.toHaveBeenCalled();
   });
 
-  it('pages LinkedinLookupIndex until it ends: everything returned, complete', async () => {
-    queryPromiseMock.mockResolvedValueOnce({ Items: rows(10), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(5, 10) });
-    const r = await crmDb.findLeadsByLinkedinPaged('https://www.linkedin.com/in/pat', 200);
-    expect(r.items).toHaveLength(15);
+  it('walks LinkedinLookupIndex page by page until it ends, reading only the attributes asked for: complete', async () => {
+    queryPromiseMock.mockResolvedValueOnce({ Items: rows(100), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(5, 100) });
+    const r = await crmDb.findLeadsByLinkedinPaged('https://www.linkedin.com/in/pat', { pageSize: 100, maxPages: 20, attributes: ['listId', 'email'] });
+    expect(r.items).toHaveLength(105);
     expect(r.complete).toBe(true);
     expect(querySpy).toHaveBeenCalledTimes(2);
-    expect(lastQueryParams()).toMatchObject({ IndexName: 'LinkedinLookupIndex', KeyConditionExpression: 'linkedin = :linkedin', ExclusiveStartKey: { k: 1 } });
+    expect(lastQueryParams()).toMatchObject({
+      IndexName: 'LinkedinLookupIndex', KeyConditionExpression: '#lk = :linkedin', Limit: 100, ExclusiveStartKey: { k: 1 },
+      ProjectionExpression: '#p0, #p1', ExpressionAttributeNames: { '#lk': 'linkedin', '#p0': 'listId', '#p1': 'email' },
+    });
   });
 
-  it('exactly the cap with nothing after it is complete; one row past the cap is not, and only the cap is returned', async () => {
-    queryPromiseMock.mockResolvedValueOnce({ Items: rows(200) });
-    expect(await crmDb.findLeadsByLinkedinPaged('x', 200)).toMatchObject({ complete: true });
-    queryPromiseMock.mockResolvedValueOnce({ Items: rows(150), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(51, 150), LastEvaluatedKey: { k: 2 } });
-    const r = await crmDb.findLeadsByLinkedinPaged('x', 200);
-    expect(r).toMatchObject({ complete: false });
-    expect(r.items).toHaveLength(200);
-    expect(querySpy).toHaveBeenCalledTimes(3); // stops reading once past the cap
+  it('keeps only the rows asked for, dropping the rest as they are read', async () => {
+    queryPromiseMock.mockResolvedValueOnce({ Items: [...rows(3, 0, 'other'), ...rows(1, 3, 'me')] });
+    const r = await crmDb.findLeadsByLinkedinPaged('x', { keep: (row) => row.userId === 'me' });
+    expect(r).toEqual({ items: [{ leadId: 'l3', userId: 'me' }], complete: true });
+  });
+
+  it('the budget runs out with rows left: not complete, and no page is read past it', async () => {
+    queryPromiseMock.mockResolvedValue({ Items: rows(100), LastEvaluatedKey: { k: 1 } });
+    const r = await crmDb.findLeadsByLinkedinPaged('x', { pageSize: 100, maxPages: 20 });
+    expect(r.complete).toBe(false);
+    expect(querySpy).toHaveBeenCalledTimes(20);
+    queryPromiseMock.mockReset().mockResolvedValueOnce({ Items: rows(100), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(100) });
+    expect(await crmDb.findLeadsByLinkedinPaged('x', { pageSize: 100, maxPages: 2 })).toMatchObject({ complete: true }); // the last page ends the index: complete
   });
 
   it('a failed read throws', async () => {

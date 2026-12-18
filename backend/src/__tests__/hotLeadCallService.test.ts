@@ -769,6 +769,18 @@ describe('somebody who replied to our outreach (ENG-3401)', () => {
     expect(provider.placedCalls).toHaveLength(0);
   });
 
+  it('a stopped person whose skip cannot be recorded is still refused as replied, never relabelled replied_unverified', async () => {
+    mockStoppedAmong.mockResolvedValue(new Map([['jane@example.com', { kind: 'replied' }]]));
+    const add = jest.spyOn(store, 'addEvent').mockRejectedValueOnce(new Error('store down'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0][3]).toEqual({ reason: 'replied' });
+    expect(store.events).toEqual([]); // no second, wrong label
+    expect(provider.placedCalls).toHaveLength(0);
+    expect(warn.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('reply-stop check unavailable');
+  });
+
   it('anybody else is rung as before', async () => {
     await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
     expect(provider.placedCalls).toHaveLength(1);
