@@ -814,7 +814,8 @@ async function snoozeEnrollment(
   retryAt: string,
   /**
    * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
-   * streak now; 'keep' leaves the streak fields exactly as they are (a passing error in between), and every hold but `mailbox_unreadable` (see below).
+   * streak now; 'keep' (a passing error after this pass read the sending mailbox) ends the mailbox streak and a `mailbox_unreadable` hold, and leaves the
+   * profile streak and every other hold as they are (see below).
    */
   mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
@@ -826,17 +827,19 @@ async function snoozeEnrollment(
   unreadable: 'mailbox' | 'profile' = 'mailbox',
 ): Promise<void> {
   if (mailboxUnreadable === 'keep') {
-    // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over; any other hold (and every streak) stays.
+    // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over, and so is the streak of failed reads: a later
+    // unreadable message starts a streak of its own, never one that began before this read. The profile streak (this pass could not tell either way) and any other hold stay.
+    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt';
     try {
       await dynamodb.update({
         TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
-        UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt, heldReason, heldAt',
+        UpdateExpression: `SET nextSendAt = :next ${ended}, heldReason, heldAt`,
         ConditionExpression: 'heldReason = :mailbox',
         ExpressionAttributeValues: { ':next': retryAt, ':mailbox': 'mailbox_unreadable' },
       }).promise();
     } catch (err: any) {
       if (err?.code !== 'ConditionalCheckFailedException') throw err;
-      await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt', ExpressionAttributeValues: { ':next': retryAt } }).promise();
+      await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: `SET nextSendAt = :next ${ended}`, ExpressionAttributeValues: { ':next': retryAt } }).promise();
     }
     return;
   }
