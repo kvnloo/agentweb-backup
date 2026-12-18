@@ -63,24 +63,51 @@ describe('ENG-3401: why a step is held', () => {
     expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
   });
 
-  it('the owner alert mark names the step and sender, and is refused for the same ones or within 24 hours of the last email', async () => {
-    mockUpdate.mockImplementationOnce(ok).mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
-    const mark = await dripSequenceDb.markSenderRefusalAlerted('s1', 2, 'snd');
-    expect(typeof mark).toBe('string');
-    const p = last();
-    expect(p.UpdateExpression).toBe('SET senderRefusalAlertedAt = :mark, senderRefusalLastAlertAt = :mark, senderRefusalStep = :step, senderRefusalSenderId = :sender');
-    expect(p.ConditionExpression).toBe('attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusalLastAlertAt) OR senderRefusalLastAlertAt < :dayAgo) AND (attribute_not_exists(senderRefusalAlertedAt) OR senderRefusalStep <> :step OR senderRefusalSenderId <> :sender)');
-    expect(Date.parse(mark!) - Date.parse(p.ExpressionAttributeValues[':dayAgo'])).toBe(24 * 3600 * 1000);
-    expect(p.ExpressionAttributeValues).toMatchObject({ ':step': 2, ':sender': 'snd' });
-    expect(await dripSequenceDb.markSenderRefusalAlerted('s1', 2, 'snd')).toBeNull();
+  const conditional = () => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) });
+
+  it('a held step is noted only when it has no note, or one for another sender; the map is made first when the sequence has none', async () => {
+    mockUpdate
+      .mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('The document path provided in the update expression is invalid for update'), { code: 'ValidationException' })) }))
+      .mockImplementationOnce(ok)
+      .mockImplementationOnce(ok)
+      .mockImplementationOnce(conditional);
+    expect(await dripSequenceDb.noteSenderRefusal('s1', 'k1', { senderId: 'snd', stepNumber: 2, problem: 'Not sent: x' })).toBe(true);
+    const calls = mockUpdate.mock.calls.map((c: any[]) => c[0]);
+    expect(calls[0].UpdateExpression).toBe('SET senderRefusals.#k = :entry');
+    expect(calls[0].ConditionExpression).toBe('attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusals.#k) OR senderRefusals.#k.senderId <> :sender)');
+    expect(calls[0].ExpressionAttributeNames).toEqual({ '#k': 'k1' });
+    expect(calls[0].ExpressionAttributeValues[':entry']).toMatchObject({ senderId: 'snd', stepNumber: 2, problem: 'Not sent: x' });
+    expect(calls[1].UpdateExpression).toBe('SET senderRefusals = :empty');
+    expect(calls[1].ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals)');
+    expect(calls[2].UpdateExpression).toBe('SET senderRefusals.#k = :entry');
+    expect(await dripSequenceDb.noteSenderRefusal('s1', 'k1', { senderId: 'snd', stepNumber: 2, problem: 'Not sent: x' })).toBe(false);
   });
 
-  it('clearing needs the sequence and the same step; a failed condition changes nothing and does not throw', async () => {
-    mockUpdate.mockImplementation(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
-    await expect(dripSequenceDb.clearSenderRefusalAlert('gone', 2)).resolves.toBeUndefined();
-    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusalStep = :step');
-    expect(last().UpdateExpression).toBe('REMOVE senderRefusalAlertedAt, senderRefusalStep, senderRefusalSenderId');
-    await expect(dripSequenceDb.undoSenderRefusalAlert('gone', 'm')).resolves.toBeUndefined();
-    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusalAlertedAt = :mark');
+  it('the owner email lease: taken only when no email is due later, and runs out after an hour', async () => {
+    mockUpdate.mockImplementationOnce(ok).mockImplementationOnce(conditional);
+    const lease = await dripSequenceDb.claimSenderRefusalEmail('s1');
+    const p = last();
+    expect(p.UpdateExpression).toBe('SET senderRefusalEmailAt = :lease');
+    expect(p.ConditionExpression).toBe('attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusalEmailAt) OR senderRefusalEmailAt <= :now)');
+    expect(Date.parse(lease!) - Date.parse(p.ExpressionAttributeValues[':now'])).toBe(3600 * 1000);
+    expect(await dripSequenceDb.claimSenderRefusalEmail('s1')).toBeNull();
+  });
+
+  it('an email that went out pushes the next one 24 hours on and marks each step told only if it still names that sender', async () => {
+    mockUpdate.mockImplementationOnce(conditional).mockImplementationOnce(ok).mockImplementationOnce(conditional);
+    await expect(dripSequenceDb.markSenderRefusalsTold('s1', 'L', [{ key: 'k1', senderId: 'a' }, { key: 'k2', senderId: 'b' }])).resolves.toBeUndefined();
+    const calls = mockUpdate.mock.calls.map((c: any[]) => c[0]);
+    expect(calls[0].ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusalEmailAt = :lease');
+    expect(Date.parse(calls[0].ExpressionAttributeValues[':next']) - Date.now()).toBeGreaterThan(24 * 3600 * 1000 - 5000);
+    expect(calls[1].UpdateExpression).toBe('SET senderRefusals.#k.toldAt = :at');
+    expect(calls[1].ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusals.#k.senderId = :sender');
+    expect(calls[2].ExpressionAttributeNames).toEqual({ '#k': 'k2' });
+  });
+
+  it('clearing a step\'s note needs the sequence and the note; a failed condition changes nothing and does not throw', async () => {
+    mockUpdate.mockImplementation(conditional);
+    await expect(dripSequenceDb.clearSenderRefusal('gone', 'k1')).resolves.toBeUndefined();
+    expect(last().UpdateExpression).toBe('REMOVE senderRefusals.#k');
+    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k)');
   });
 });

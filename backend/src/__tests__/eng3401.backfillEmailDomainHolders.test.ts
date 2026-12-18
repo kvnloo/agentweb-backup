@@ -67,4 +67,10 @@ describe('planHolderBackfill', () => {
     expect(r.shared).toEqual([]);
     expect(r.fathomDrafts).toEqual([{ userId: 'f1', domains: 1 }]);
   });
+
+  it('a Fathom draft account once activated is decided like any account', () => {
+    const r = plan([{ userId: 'f1', fathomDraftAccount: true, isActive: true, emailDomain: 'mine.com' }]);
+    expect(r.plans).toEqual([{ domain: 'mine.com', decision: 'write', holderUserId: 'f1' }]);
+    expect(r.fathomDrafts).toEqual([]);
+  });
 });
