@@ -478,7 +478,9 @@ async function processEnrollment(
     const configured = String(step.senderId ?? '');
     for (const [key, note] of Object.entries(sequence.senderRefusals)) {
       if (note.wording !== wording) continue;
-      if (note.senderId === via || heldUnder(note, configured) || !heldStepsOf(sequence, note).length) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
+      // Cleared when it went out through the note's sender, or when every step the note is about now has this step's sender setting (none left: its sender
+      // was changed). A same-wording step still held under another setting keeps it.
+      if (note.senderId === via || !heldStepsOf(sequence, note).some((st) => String(st.senderId ?? '') !== configured)) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
     }
   }
 }
@@ -512,7 +514,7 @@ const HELD_STEP_EMAILS_PER_PASS_MS = 60 * 1000;
 
 /** ENG-3401: whether a note was held under this sender setting ('' = the default sender). */
 function heldUnder(note: HeldStepNote, configured: string): boolean {
-  return (note.configuredAll ?? [heldSenderSetting(note.configured)]).includes(heldSenderSetting(configured));
+  return [heldSenderSetting(note.configured), ...(note.configuredAll ?? [])].includes(heldSenderSetting(configured));
 }
 
 /** ENG-3401: the steps a note is about now: same wording, with a sender setting it was held under (or naming the refused sender). */
