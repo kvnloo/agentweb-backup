@@ -168,9 +168,11 @@ describe('ENG-2529 AC2: a refusal defers the enrollment, never sends/fails/advan
     expect(logs.some((l) => l.includes('Deferred enrollment enroll-1') && l.includes(gate) && l.includes('limit hit'))).toBe(true);
   });
 
-  it('daily cap defers to next UTC midnight; pacer defers briefly', () => {
+  it('daily cap defers to next UTC midnight (spread over its first half hour, ENG-3261); pacer defers briefly', () => {
     const now = new Date('2026-10-17T15:00:00Z');
-    expect(linkedInDeferRetryAt('daily_volume', now)).toBe('2026-10-18T00:00:00.000Z');
+    const daily = Date.parse(linkedInDeferRetryAt('daily_volume', now)) - Date.parse('2026-10-18T00:00:00.000Z');
+    expect(daily).toBeGreaterThanOrEqual(0);
+    expect(daily).toBeLessThan(30 * 60 * 1000);
     expect(linkedInDeferRetryAt('write_pacer', now)).toBe(new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString());
   });
 });
