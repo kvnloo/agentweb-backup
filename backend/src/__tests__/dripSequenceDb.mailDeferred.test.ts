@@ -44,3 +44,31 @@ describe('snoozeEnrollment and the unreadable-mailbox streak', () => {
     expect(last().UpdateExpression).toMatch(/REMOVE claimedAt, mailDeferredSince, mailDeferredAt/);
   });
 });
+
+describe('ENG-3401: why a step is held', () => {
+  it('a hold for a sender reason records it and since when, keeping the first time', async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', undefined, 'sender_not_allowed');
+    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+    expect(last().ExpressionAttributeValues).toMatchObject({ ':why': 'sender_not_allowed', ':next': '2026-12-17T00:00:00Z' });
+  });
+
+  it('any other snooze, a step advanced or an enrollment completed clears it', async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z');
+    expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', 'continue');
+    expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
+    await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-17T00:00:00Z', 'email', false);
+    expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
+    await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'email', true);
+    expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
+  });
+
+  it('the owner alert mark is set only once until cleared', async () => {
+    mockUpdate.mockImplementationOnce(ok).mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
+    expect(await dripSequenceDb.markSenderRefusalAlerted('s1')).toBe(true);
+    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_not_exists(senderRefusalAlertedAt)');
+    expect(await dripSequenceDb.markSenderRefusalAlerted('s1')).toBe(false);
+    await dripSequenceDb.clearSenderRefusalAlert('s1');
+    expect(last().UpdateExpression).toBe('REMOVE senderRefusalAlertedAt');
+  });
+});

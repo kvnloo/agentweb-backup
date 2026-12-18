@@ -10,14 +10,14 @@ const plan = (users: any[], { holders = [] as string[], orgs = ['org-1', 'org-2'
 const decisionFor = (r: ReturnType<typeof plan>, domain: string) => r.plans.find((p) => p.domain === domain);
 
 describe('planHolderBackfill', () => {
-  it('an account alone: held by that account, with its organization when it is in one that exists', () => {
+  it('an account alone: held by that account only, also when it is in an organization (its current teammates still may, as today)', () => {
     const r = plan([
       { userId: 'u1', emailDomain: 'Solo.com' },
       { userId: 'u2', orgId: 'org-1', emailDomains: [entry('corp.com')] },
       { userId: 'u3', orgId: 'org-gone', emailDomains: [entry('left.com')] },
     ]);
     expect(decisionFor(r, 'solo.com')).toEqual({ domain: 'solo.com', decision: 'write', holderUserId: 'u1' });
-    expect(decisionFor(r, 'corp.com')).toEqual({ domain: 'corp.com', decision: 'write', holderUserId: 'u2', orgId: 'org-1' });
+    expect(decisionFor(r, 'corp.com')).toEqual({ domain: 'corp.com', decision: 'write', holderUserId: 'u2' });
     expect(decisionFor(r, 'left.com')).toEqual({ domain: 'left.com', decision: 'write', holderUserId: 'u3' });
     expect(r.shared).toEqual([]);
   });
@@ -45,15 +45,26 @@ describe('planHolderBackfill', () => {
     expect(r.shared).toHaveLength(1);
   });
 
-  it('deleted accounts count for nothing; domains nobody may register get no holder', () => {
+  it('deleted accounts count for nothing; public mail domains get no holder; AgentWeb\'s own domain is decided like any other', () => {
     const r = plan([
       { userId: 'deleted_u9', emailDomain: 'x.com' },
       { userId: 'u1', emailDomain: 'x.com', emailDomains: [entry('agentweb.pro'), entry('gmail.com')] },
     ]);
     expect(r.plans).toEqual([
-      { domain: 'agentweb.pro', decision: 'reserved' },
+      { domain: 'agentweb.pro', decision: 'write', holderUserId: 'u1' },
       { domain: 'gmail.com', decision: 'reserved' },
       { domain: 'x.com', decision: 'write', holderUserId: 'u1' },
     ]);
+  });
+
+  it('Fathom draft accounts count for nothing, and are listed with how many domains their records name', () => {
+    const r = plan([
+      { userId: 'f1', orgId: 'org-1', fathomDraftAccount: true, emailDomain: 'corp.com' },
+      { userId: 'f2', fathomDraftAccount: true },
+      { userId: 'u1', orgId: 'org-2', emailDomain: 'corp.com' },
+    ]);
+    expect(r.plans).toEqual([{ domain: 'corp.com', decision: 'write', holderUserId: 'u1' }]);
+    expect(r.shared).toEqual([]);
+    expect(r.fathomDrafts).toEqual([{ userId: 'f1', domains: 1 }]);
   });
 });

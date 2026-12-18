@@ -33,6 +33,7 @@ jest.mock('../services/emailDomainClaimService', () => ({
   recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
   releaseEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
   emailDomainHolder: jest.fn().mockResolvedValue({ holderUserId: 'test-user-id' }), // ENG-3401: registered to this account (the rule itself: eng3401.emailDomainTakeUp.test.ts)
+  readEmailDomainHolder: jest.fn().mockResolvedValue({ holder: { holderUserId: 'test-user-id' }, version: 'w1' }),
 }));
 
 // Mock dependencies

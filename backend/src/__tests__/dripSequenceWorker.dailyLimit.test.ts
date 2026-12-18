@@ -19,8 +19,12 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    markSenderRefusalAlerted: jest.fn(),
+    clearSenderRefusalAlert: jest.fn(),
   },
 }));
+
+jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn() } }));
 
 jest.mock('../services/linkedInOutreachService', () => ({
   linkedInOutreachService: {
@@ -116,6 +120,9 @@ beforeEach(() => {
   mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
   mockDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
+  (mockDb as any).markSenderRefusalAlerted.mockResolvedValue(false);
+  (mockDb as any).clearSenderRefusalAlert.mockResolvedValue(undefined);
+  jest.requireMock('../services/emailService').emailService.sendEmail.mockResolvedValue('sent');
 });
 
 describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
@@ -203,5 +210,58 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
     expect(stats.sent).toBe(1);
     expect(stats.errors).toBe(0);
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-3401: a step whose sender may not be used', () => {
+  const mockSendEmail = jest.requireMock('../services/emailService').emailService.sendEmail as jest.Mock;
+  const run = async (error: Error) => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue({ ...emailSequence, name: 'Q4 <launch>' } as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    mockSendAsSender.mockRejectedValue(error);
+    return processDueEnrollments();
+  };
+
+  it('records why the step is held and tells the owner once, in words they can act on', async () => {
+    (mockDb as any).markSenderRefusalAlerted.mockResolvedValueOnce(true).mockResolvedValue(false);
+    await run(new SenderAddressNotAllowedError('Not sent: the sender address is not on a sending domain registered to your account. Register x.com as a sending domain in the CRM, or pick another sender.'));
+    await run(new SenderAddressNotAllowedError('Not sent: the sender address is not on a sending domain registered to your account.'));
+    expect(mockDb.snoozeEnrollment.mock.calls.map((c) => c[3])).toEqual(['sender_not_allowed', 'sender_not_allowed']);
+    expect(mockSendEmail).toHaveBeenCalledTimes(1);
+    const [to, subject, text, html] = mockSendEmail.mock.calls[0];
+    expect(to).toBe('sender@acme.io');
+    expect(subject).toBe('Your sequence "Q4 <launch>" is not sending: its sender needs your attention');
+    expect(text).toBe([
+      'Step 1 of your sequence "Q4 <launch>" was not sent because its sender cannot be used: the sender address is not on a sending domain registered to your account. Register x.com as a sending domain in the CRM, or pick another sender.',
+      'Nothing was sent. We try again every 30 minutes. To fix it, open the sequence and pick a sender on one of your registered sending domains for that step.',
+      'We email you about this once. If it happens again after the sequence has sent, we will tell you again.',
+    ].join('\n\n'));
+    expect(html).toContain('Q4 &lt;launch&gt;');
+    expect(html).not.toContain('<launch>');
+  });
+
+  it('a check that could not be made is recorded as such and emails nobody', async () => {
+    await run(new SenderAddressNotAllowedError('Not sent: could not confirm that this sender address belongs to your account. Try again.'));
+    expect(mockDb.snoozeEnrollment.mock.calls[0][3]).toBe('sender_check_unavailable');
+    expect((mockDb as any).markSenderRefusalAlerted).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('an alert email that fails is tried again at the next held step', async () => {
+    (mockDb as any).markSenderRefusalAlerted.mockResolvedValue(true);
+    mockSendEmail.mockResolvedValueOnce('failed');
+    const stats = await run(new SenderAddressNotAllowedError('Not sent: pick another sender'));
+    expect(stats.errors).toBe(0);
+    expect((mockDb as any).clearSenderRefusalAlert).toHaveBeenCalledWith('seq-1');
+  });
+
+  it('a step that goes out clears the mark, so a later refusal is told again', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue({ ...emailSequence, senderRefusalAlertedAt: '2026-12-18T00:00:00Z' } as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    mockSendAsSender.mockResolvedValue({ messageId: 'm1', senderEmail: 'me@acme.com' });
+    await processDueEnrollments();
+    expect((mockDb as any).clearSenderRefusalAlert).toHaveBeenCalledWith('seq-1');
   });
 });
