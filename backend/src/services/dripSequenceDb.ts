@@ -91,7 +91,9 @@ export type ExitReason =
   | 'bounced'
   | 'manual'
   | 'not_messageable'
-  | 'account_disconnected';
+  | 'account_disconnected'
+  /** ENG-3401: a LinkedIn step's profile could not be checked for replies to our outreach for 72 hours (see `exitNote`). */
+  | 'reply_check_unavailable';
 
 export type SequenceChannel = 'email' | 'linkedin';
 
@@ -237,6 +239,8 @@ export interface SequenceEnrollment {
   nextSendAt: string;      // ISO — when to send the next step
   status: EnrollmentStatus;
   exitReason?: ExitReason;
+  /** ENG-3401: a sentence for the customer on why the enrollment ended, when the exit reason alone does not say it. */
+  exitNote?: string;
 
   claimedAt?: string;      // ISO — set while a worker instance is sending this
                            // enrollment's step; self-heals after the stale
@@ -997,20 +1001,24 @@ async function completeEnrollment(
   channel: SequenceChannel = 'email',
   /** See advanceEnrollment: false when the final step was skipped, not sent. */
   delivered: boolean = true,
+  /** ENG-3401: written as `exitNote` only when given (every other exit writes exactly what it did before). */
+  exitNote?: string,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const note = exitNote ? ', exitNote = :note' : '';
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt, heldReason, heldAt`
-      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt, heldReason, heldAt',
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt`
+      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt`,
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
       ':reason': exitReason,
       ':ts': now(),
       ...(delivered ? { ':sent': now() } : {}),
+      ...(exitNote ? { ':note': exitNote } : {}),
     },
   }).promise();
 }
@@ -1064,6 +1072,8 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
 async function exitEnrollment(
   enrollmentId: string,
   exitReason: ExitReason,
+  /** ENG-3401: the customer-facing sentence, stored as `exitNote`. */
+  exitNote?: string,
 ): Promise<void> {
   const finalStatus: EnrollmentStatus =
     exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
@@ -1071,7 +1081,7 @@ async function exitEnrollment(
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
   // `delivered` flag was added without reaching it.
-  await completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false);
+  await completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote);
 }
 
 async function getEnrollmentStats(sequenceId: string): Promise<{

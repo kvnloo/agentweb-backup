@@ -1134,6 +1134,9 @@ export async function sendEmailFromConfiguredSender(
       };
     }
     const label = providerLabel(senderProvider);
+    // ENG-3401: which recipients are our leads (what a Gmail send records as outreach) is looked up while the checks below run, so it adds no wait of its own.
+    // It never rejects (a failure or a slow lookup records every address); a send refused below simply drops it.
+    const leadLookup = senderProvider === 'gmail' ? outreachLeadsOf(userId, to) : null;
 
     // ENG-673: this send names an address, not a lead, so a contact marked do-not-contact is looked up and refused here.
     const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
@@ -1182,7 +1185,7 @@ export async function sendEmailFromConfiguredSender(
         html: htmlBody,
         text: textBody,
         // Only a Gmail send is recorded as outreach (the reply reader reads Gmail only): no lead lookup for any other sender.
-        ...(crmSender.senderProvider === 'gmail' ? await outreachLeadsOf(userId, to) : {}),
+        ...(crmSender.senderProvider === 'gmail' ? await (leadLookup ?? outreachLeadsOf(userId, to)) : {}),
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
