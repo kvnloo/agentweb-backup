@@ -20,6 +20,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
     noteSenderRefusal: jest.fn(),
     claimSenderRefusalEmail: jest.fn(),
     markSenderRefusalsTold: jest.fn(),
@@ -122,6 +123,7 @@ beforeEach(() => {
   (settingsService.getSetting as jest.Mock).mockResolvedValue(senderConfigSetting);
   mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   (mockDb as any).noteSenderRefusal.mockResolvedValue(false);
   (mockDb as any).claimSenderRefusalEmail.mockResolvedValue(null);
@@ -200,7 +202,7 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
 
     expect(stats.errors).toBe(1);
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1');
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
   });
 
   it('does not snooze on a successful send — advances normally', async () => {

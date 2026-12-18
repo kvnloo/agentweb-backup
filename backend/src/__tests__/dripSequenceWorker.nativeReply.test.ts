@@ -54,6 +54,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -128,16 +129,18 @@ beforeEach(() => {
   };
   db.getAllDueEnrollments.mockImplementation(async () => (enrollment.status === 'active' ? [{ ...enrollment }] : []));
   db.claimEnrollment.mockResolvedValue(true);
+  db.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   db.releaseEnrollmentClaim.mockResolvedValue(undefined);
   db.snoozeEnrollment.mockResolvedValue(undefined);
-  db.completeEnrollment.mockResolvedValue(undefined);
-  db.exitEnrollment.mockImplementation(async (_id, reason) => { enrollment.status = 'exited'; enrollment.exitReason = reason; });
+  db.completeEnrollment.mockResolvedValue(true);
+  db.exitEnrollment.mockImplementation(async (_id, reason) => { enrollment.status = 'exited'; enrollment.exitReason = reason; return true; });
   // Stores what the worker records about a delivered send, as the real table would.
   db.advanceEnrollment.mockImplementation(async (...args: any[]) => {
     const [, nextStep, , channel, delivered, emailSend] = args;
     enrollment.currentStep = nextStep;
     if (delivered && channel === 'email') enrollment.lastEmailSentAt = '2026-12-01T10:00:00.500Z';
     if (emailSend) enrollment.emailSends = [...(enrollment.emailSends ?? []), emailSend];
+    return true;
   });
   db.getSequence.mockResolvedValue(sequence() as any);
   (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
@@ -539,7 +542,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 71 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString(); // unreadable every half hour since
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue');
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(db.exitEnrollment).not.toHaveBeenCalled();
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
@@ -550,7 +553,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
       const stats = await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(stats.exited).toBe(1);
     });
@@ -655,7 +658,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
       await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     });
 
     it('real retries land 30-35 minutes apart: a last unreadable check 40 minutes ago is still the same streak', async () => {
@@ -664,7 +667,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 40 * 60_000).toISOString();
       await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     });
 
     it('the 72 hours count continuous failure only: an old first failure with a gap since (checks succeeded, or it was paused) starts a new streak', async () => {
@@ -674,7 +677,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredAt = new Date(Date.now() - 20 * 3600_000).toISOString(); // the last unreadable check was 20 hours ago
       await processDueEnrollments();
       expect(db.exitEnrollment).not.toHaveBeenCalled();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
     });
 
     it('a mailbox that cannot be read at all holds the step as mailbox_unreadable (the portal says why) and looks again in about six hours', async () => {
@@ -685,6 +688,8 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
       const [id, retryAt, streak, reason] = db.snoozeEnrollment.mock.calls[0];
       expect([id, streak, reason]).toEqual(['e1', undefined, 'mailbox_unreadable']); // a hold, not a streak: it never counts towards the 72 hours
+      // ENG-3261: written only while this pass still holds the enrollment, on the mailbox's streak fields (never the LinkedIn conversation's).
+      expect(db.snoozeEnrollment.mock.calls[0].slice(4)).toEqual(['mailbox', { step: 1, claimedAt: expect.any(String) }]);
       expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000);
       expect(mockSend).not.toHaveBeenCalled();
       expect(db.exitEnrollment).not.toHaveBeenCalled();
@@ -695,7 +700,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       unreadable();
       Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() }); // the hold left no streak fields
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(db.exitEnrollment).not.toHaveBeenCalled();
     });
 
@@ -724,13 +729,15 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         fake.seed(TABLE, { ...enrollment, mailDeferredSince: iso(-70 * H), mailDeferredAt: iso(-0.5 * H) });
         db.getAllDueEnrollments.mockImplementation(async () => (stored().status === 'active' ? [{ ...stored() }] : []));
         db.snoozeEnrollment.mockImplementation((...a: any[]) => (real.snoozeEnrollment as any)(...a));
-        db.exitEnrollment.mockImplementation(async () => { fake.seed(TABLE, { ...stored(), status: 'exited' }); });
+        db.exitEnrollment.mockImplementation(async () => { fake.seed(TABLE, { ...stored(), status: 'exited' }); return true; });
+        // ENG-3261: the claim is written as the real one writes it, so the pass's guarded writes land under it.
+        db.claimEnrollment.mockImplementation(async (_id: string, _by: string, _stale?: number, _step?: number, claimAt?: string) => { fake.seed(TABLE, { ...stored(), claimedAt: claimAt }); return true; });
 
         // Pass A, 30 minutes on: the mailbox is read (nothing new in the thread), then the reply-stop check fails in passing.
         jest.setSystemTime(T + 0.5 * H);
         const stop = jest.spyOn(require('../services/outreachStop'), 'isEnrollmentStopped').mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
         await processDueEnrollments();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'keep');
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'keep', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
         expect(stored()).not.toHaveProperty('mailDeferredSince'); // the mailbox WAS read: the streak of failed reads is over
         expect(stored()).not.toHaveProperty('mailDeferredAt');
         stop.mockRestore();
@@ -739,14 +746,14 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         jest.setSystemTime(T + 1 * H);
         unreadable();
         await processDueEnrollments();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'restart');
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
         expect(stored()).toMatchObject({ mailDeferredSince: iso(1 * H), mailDeferredAt: iso(1 * H) });
 
         // Pass C, 72.5 hours after the OLD streak began: still unreadable, but only 1.5 hours of it. It waits; nothing is sent, nothing ends.
         jest.setSystemTime(T + 2.5 * H);
         await processDueEnrollments();
         expect(db.exitEnrollment).not.toHaveBeenCalled();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'continue');
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
         expect(stored()).toMatchObject({ status: 'active', mailDeferredSince: iso(1 * H), mailDeferredAt: iso(2.5 * H) });
         expect(mockSend).toHaveBeenCalledTimes(1);
       } finally {

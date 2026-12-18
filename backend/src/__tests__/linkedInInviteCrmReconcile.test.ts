@@ -238,6 +238,26 @@ describe('reconcileSentInvitationsToCrm', () => {
     expect(addLeadEngagement).not.toHaveBeenCalled();
   });
 
+  // ENG-3261: what the sync cron runs every 10 minutes (refreshFromLive false, as the cron calls it). A sequence records its own request without
+  // changing the status, so a condition on the status keeps it going; the reconciliation must not change it a few minutes later.
+  it.each([
+    ['the sequence stamped the request (linkedInInviteSentAt)', { linkedInInviteSentAt: '2026-07-01T00:00:00.000Z' }],
+    ['the invitation is already on the lead', { engagements: [{ eventType: 'linkedin.invite.sent', eventData: { accountId: ACCOUNT, linkedin: 'https://www.linkedin.com/in/existing', invitationId: 'inv_existing' } }] }],
+  ])('a lead still "new" whose invite is recorded (%s): the status is left as it is', async (_n, recorded) => {
+    getAllSentInvitationsByAccount.mockResolvedValue([invite('existing', 'Existing Lead')]);
+    findLeadByLinkedinInList.mockResolvedValue({ leadId: 'lead_existing', listId: LIST, status: 'new', ...recorded });
+    await reconcileSentInvitationsToCrm({ accountId: ACCOUNT, listId: LIST, refreshFromLive: false });
+    expect(updateLead).toHaveBeenCalledTimes(1);
+    expect(updateLead.mock.calls[0][2]).not.toHaveProperty('status');
+  });
+
+  it('a lead still "new" with no invite recorded: marked contacted, as before', async () => {
+    getAllSentInvitationsByAccount.mockResolvedValue([invite('existing', 'Existing Lead')]);
+    findLeadByLinkedinInList.mockResolvedValue({ leadId: 'lead_existing', listId: LIST, status: 'new' });
+    await reconcileSentInvitationsToCrm({ accountId: ACCOUNT, listId: LIST, refreshFromLive: false });
+    expect(updateLead.mock.calls[0][2]).toMatchObject({ status: 'contacted' });
+  });
+
   it('is re-runnable: a second pass over the same backlog logs no duplicate engagements', async () => {
     // The script is documented as a repeatable backstop, so a repeat run must not
     // re-append linkedin.invite.sent to every already-mirrored lead (ENG-787).

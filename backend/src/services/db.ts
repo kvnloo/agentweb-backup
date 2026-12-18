@@ -10467,6 +10467,33 @@ export const crmDb = {
     }
   },
 
+  /**
+   * ENG-3261: puts LinkedIn's invitation id on a connection-request engagement recorded without it (`engagements[index]`, the one with `eventId`), and on
+   * nothing else. Compare-and-swap like addLeadEngagement's `expectedUpdatedAt`: it lands only while the lead is unchanged since the caller read it and the
+   * engagement at that place is still that one; otherwise the error carries `preconditionFailed` and the caller reads the lead again.
+   */
+  async setLeadEngagementInvitationId(listId: string, leadId: string, index: number, eventId: string, invitationId: string, expectedUpdatedAt: string) {
+    if (!Number.isInteger(index) || index < 0) throw new Error(`Invalid engagement index ${index}`);
+    let stampedUpdatedAt = new Date().toISOString();
+    if (stampedUpdatedAt <= expectedUpdatedAt) {
+      const bumped = new Date(new Date(expectedUpdatedAt).getTime() + 1);
+      if (!Number.isNaN(bumped.getTime())) stampedUpdatedAt = bumped.toISOString();
+    }
+    try {
+      await dynamodb.update({
+        TableName: `${TABLE_PREFIX}AW-Leads`,
+        Key: { listId, leadId },
+        UpdateExpression: `SET engagements[${index}].eventData.invitationId = :invitationId, updatedAt = :updatedAt`,
+        ConditionExpression: `updatedAt = :expectedUpdatedAt AND engagements[${index}].eventId = :eventId`,
+        ExpressionAttributeValues: { ':invitationId': invitationId, ':updatedAt': stampedUpdatedAt, ':expectedUpdatedAt': expectedUpdatedAt, ':eventId': eventId },
+      }).promise();
+    } catch (error: any) {
+      if (error?.code === 'ConditionalCheckFailedException') throw Object.assign(new Error('Lead engagement precondition failed'), { preconditionFailed: true });
+      handleDynamoDbError(error, "setLeadEngagementInvitationId");
+      throw error;
+    }
+  },
+
   async updateLeadEngagement(listId: string, leadId: string, eventId: string, engagement: {
     eventType: string;
     eventData: any;
