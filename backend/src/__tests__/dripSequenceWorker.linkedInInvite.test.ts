@@ -82,15 +82,16 @@ beforeEach(() => {
     claimEnrollment: jest.fn(async (id: string, _i: string, _s?: number, atStep?: number) => atStep === undefined || (rows[id]?.currentStep === atStep && Date.parse(rows[id].nextSendAt) <= clock)),
     releaseEnrollmentClaim: jest.fn(async () => {}),
     exitEnrollment: jest.fn(async (id: string, why: string) => { rows[id].status = `exited:${why}`; }),
-    completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => { rows[id].status = status; if (delivered) rows[id].lastLinkedInSentAt = new Date(clock).toISOString(); }),
+    completeEnrollment: jest.fn(async (id: string, status: string, _r: any, _c: any, delivered: boolean) => { rows[id].status = status; delete rows[id].linkedInWaitReason; if (delivered) rows[id].lastLinkedInSentAt = new Date(clock).toISOString(); }),
     advanceEnrollment: jest.fn(async (id: string, step: number, next: string, channel: string, delivered: boolean) => {
       Object.assign(rows[id], { currentStep: step, nextSendAt: next });
       delete rows[id].linkedInWaitSince;
       delete rows[id].linkedInWaitStep;
+      delete rows[id].linkedInWaitReason;
       if (delivered && channel === 'linkedin') rows[id].lastLinkedInSentAt = new Date(clock).toISOString();
     }),
     snoozeEnrollment: jest.fn(async (id: string, at: string) => { rows[id].nextSendAt = at; }),
-    waitForLinkedIn: jest.fn(async (id: string, at: string, since: string, step: number, pausedMs = 0) => { Object.assign(rows[id], { nextSendAt: at, linkedInWaitSince: since, linkedInWaitStep: step, linkedInWaitPausedMs: pausedMs }); }),
+    waitForLinkedIn: jest.fn(async (id: string, at: string, since: string, step: number, pausedMs = 0, why?: string) => { Object.assign(rows[id], { nextSendAt: at, linkedInWaitSince: since, linkedInWaitStep: step, linkedInWaitPausedMs: pausedMs, linkedInWaitReason: why }); }),
     getEnrollment: jest.fn(async (id: string) => ({ ...rows[id] })),
     setEnrollmentStepNotes: jest.fn(async (id: string, stepNotes: any[]) => { rows[id].stepNotes = stepNotes; }),
     setEnrollmentLinkedInProviderId: jest.fn(async (id: string, p: string) => { rows[id].linkedInProviderId = p; }),
@@ -400,6 +401,31 @@ describe('waiting is bounded at 3 days, and nothing is asked of LinkedIn while t
     await tick();
     expect(li.sendInvitation).toHaveBeenCalledTimes(1);
     expect(rows.e1.linkedInWaitSince).toBeUndefined();
+  });
+
+  // Opslane run 3187: a step that was waiting showed only when it would be looked at again; why was in the server log alone.
+  it('a waiting step says why on the enrollment, the latest reason when it changes, and nothing once it is done with', async () => {
+    full(NOW - 20 * HOUR);
+    await tick();
+    expect(rows.e1.linkedInWaitReason).toBe('the daily limit of your LinkedIn account was used up');
+    g.resolveLinkedInAccountForWrite.mockResolvedValue(null); // the account was disconnected meanwhile
+    await tick();
+    expect(rows.e1.linkedInWaitReason).toBe('your LinkedIn account is not connected');
+    g.resolveLinkedInAccountForWrite.mockImplementation(async () => ({ ownerUserId: 'user-1', configuredDailyInviteCap: 10, dailyVolumeState: null, connectedAt: null }));
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1.linkedInWaitReason).toBeUndefined();
+  });
+
+  it('a step passed over after waiting, as the last step, keeps no reason to wait', async () => {
+    seq.steps = [invite()];
+    for (let i = 0; i < 50 && rows.e1.status === 'active'; i++) {
+      clock = Math.max(clock, Date.parse(rows.e1.nextSendAt));
+      full(clock - HOUR);
+      await tick();
+    }
+    expect(rows.e1.status).toBe('completed_no_sends');
+    expect(rows.e1.linkedInWaitReason).toBeUndefined();
   });
 
   it('tries one last time at 3 days, then passes over and goes on', async () => {
@@ -967,7 +993,7 @@ describe('the wait and the unreadable streaks', () => {
     await tick();
     waiting();
     expect(Date.parse(rows.e1.linkedInWaitSince)).toBe(NOW);
-    expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), new Date(NOW).toISOString(), 0, 0);
+    expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), new Date(NOW).toISOString(), 0, 0, 'LinkedIn is not accepting new requests from your account for now');
   });
 
   it('an unreadable LinkedIn conversation keeps its own streak, apart from the mailbox\'s', async () => {
@@ -1647,7 +1673,7 @@ describe('final review', () => {
       seq.pausedMs = 5 * HOUR;
       rows.e1 = enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1' });
       await tick();
-      expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), expect.any(String), 1, 5 * HOUR);
+      expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), expect.any(String), 1, 5 * HOUR, 'this person is not connected to you yet');
     });
   });
 
