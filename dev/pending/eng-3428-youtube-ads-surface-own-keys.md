@@ -1,0 +1,3 @@
+## ENG-3428: YouTube Ads toolkit refuses inherited entity names cleanly (2026-12-18)
+
+`assertYouTubeAdsToolkitCall` looked an `entity_type` up on a plain object, so `constructor` or `__proto__` reached `Object.prototype` and threw a `TypeError` instead of the normal refusal. The read and write surface lookups now use own keys only (`surfaceActions` in `backend/src/mcp/youtubeAdsToolkitManifest.ts`), so those names get the same "is not part of the YouTube Ads read/write surface" refusal as any unknown entity. No valid call changes. Covered by `backend/src/mcp/__tests__/eng3428.youtubeAdsManifestGatewayContract.test.ts` (47 mocked tests of the manifest and gateway).
