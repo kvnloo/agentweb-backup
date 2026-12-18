@@ -258,6 +258,12 @@ export interface SequenceEnrollment {
   mailDeferredSince?: string;
   /** When the mailbox was last found unreadable: the unreadable streak is continuous only while this keeps up (see the worker). */
   mailDeferredAt?: string;
+  /**
+   * ENG-3401: like mailDeferredSince and mailDeferredAt, for a LinkedIn step whose lead's profile could not be checked for replies to our outreach (too many
+   * rows share it, or its address is too long): a streak of its own; after 72 hours the enrollment ends (reply_check_unavailable).
+   */
+  profileCheckDeferredSince?: string;
+  profileCheckDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
   /**
@@ -811,20 +817,26 @@ async function snoozeEnrollment(
   mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
+  /**
+   * Whose streak `mailboxUnreadable` is about: the sending mailbox, or the lead's profile, for replies to our outreach (ENG-3401). Each cause has a streak of its
+   * own. The mailbox is checked first in a pass, so a profile streak ends the mailbox's (it was read); a mailbox streak leaves the profile's as it is (not reached).
+   */
+  unreadable: 'mailbox' | 'profile' = 'mailbox',
 ): Promise<void> {
   if (mailboxUnreadable === 'keep') {
     await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt', ExpressionAttributeValues: { ':next': retryAt } }).promise();
     return;
   }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
+  const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt, heldReason, heldAt`
+      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
       : heldReason
-        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt'
-        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt'
+        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
     ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
   }).promise();
 }
@@ -990,8 +1002,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
