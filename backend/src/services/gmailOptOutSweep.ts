@@ -102,13 +102,14 @@ export async function sweepGmailOptOuts(
         isRecipient = true;
         break;
       }
-      // The email answered, sent to them: it may be our outreach (looked up after the opt-out below).
+      // The email answered, sent to them: it may be our outreach (looked up after the opt-out below). Only with the stop setting at mark is it read when the
+      // loop above did not (a reply citing more than five ids): in off and detect the Gmail reads, the retry flag and what is skipped stay exactly as before.
       let answeredToThem: NonNullable<Sent> | null = null;
-      if (stopMode !== 'off' && answered) {
-        if (answeredSent === undefined) answeredSent = await provider.getSentRecipients(userId, accountId, answered);
+      if (stopMode === 'mark' && answered && answeredSent === undefined) {
+        answeredSent = await provider.getSentRecipients(userId, accountId, answered);
         if (answeredSent) foundSent = true;
-        if (answeredSent && answeredSent.recipients.includes(sender)) answeredToThem = answeredSent;
       }
+      if (stopMode !== 'off' && answeredSent && answeredSent.recipients.includes(sender)) answeredToThem = answeredSent;
       if (!isRecipient && !answeredToThem) {
         const young = !foundSent && Date.now() - (Date.parse(head.receivedAt ?? '') || 0) < YOUNG_MS;
         if (!young) opts.seen.add(keyOf(head.id));
@@ -118,7 +119,8 @@ export async function sweepGmailOptOuts(
       const reply = await provider.getInboundMessage(userId, accountId, head.id);
       if (reply.id !== head.id || senderOf(reply) !== sender || !isPersonalMail(reply)) { opts.seen.add(keyOf(head.id)); continue; }
       result.replies++;
-      const reading = opts.mode === 'off' ? 'none' : readOptOut(reply.bodyText, reply.from);
+      // The opt-out reading keeps its own proof (a recipient of an email of the conversation among the first five ids), exactly as before.
+      const reading = opts.mode === 'off' || !isRecipient ? 'none' : readOptOut(reply.bodyText, reply.from);
       if (reading === 'unclear') result.unclear++;
       if (reading === 'opt_out') {
         result.optOuts++;

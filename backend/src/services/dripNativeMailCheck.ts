@@ -42,12 +42,18 @@ class StopNotRecordedError extends Error { constructor(what: string) { super(wha
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
   readonly accountLevel: boolean;
-  constructor(reason: string, accountLevel = false) {
-    super(`Could not verify replies and bounces in the sending mailbox: ${reason}`);
+  /** ENG-3401: the mailbox was read; what failed is our own record of a reply that stops outreach (the outreach stop store). */
+  readonly stopStore: boolean;
+  constructor(reason: string, accountLevel = false, stopStore = false) {
+    super(stopStore ? `Could not record a reply that stops automated outreach (our outreach store, not the mailbox): ${reason}` : `Could not verify replies and bounces in the sending mailbox: ${reason}`);
     this.name = 'NativeMailCheckDeferredError';
     this.accountLevel = accountLevel;
+    this.stopStore = stopStore;
   }
 }
+let stopWriteFailures = 0;
+/** ENG-3401: how many mailbox checks were deferred because a stop could not be recorded, since the process started (logged each time). */
+export const nativeStopWriteFailures = (): number => stopWriteFailures;
 const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read|mail service not enabled|invalid (?:authentication )?credentials|mailbox is either inactive|soft-deleted|hosted on-premise/i;
 
 /** Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox). */
@@ -601,7 +607,11 @@ export async function checkNativeMailbox(
   }
 
   for (const key of newlyDown) accountDownUntil.set(key, Date.now() + ACCOUNT_DOWN_MS);
-  if (stopNotRecorded) throw new NativeMailCheckDeferredError(stopNotRecorded);
+  if (stopNotRecorded) {
+    stopWriteFailures++;
+    console.error(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply that stops automated outreach could not be recorded in the outreach store (the mailbox was read fine); nothing is sent, read again next pass (${stopWriteFailures} since start)`);
+    throw new NativeMailCheckDeferredError(stopNotRecorded, false, true);
+  }
 
   // `bounced_unproven`: the notice reads like a dead address only from its words. The enrollment still stops (nothing more is sent to it), but the lead is not written off.
   if (hardBounce) return provenHardBounce ? 'bounced' : 'bounced_unproven';
