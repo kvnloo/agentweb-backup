@@ -56,8 +56,12 @@ const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
  * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
  */
 const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
-/** ENG-3401: shown to the customer on an enrollment that ended because its lead's LinkedIn profile could not be checked for replies (exit reason reply_check_unavailable). */
-export const REPLY_CHECK_UNAVAILABLE_NOTE = 'Stopped without sending: for three days this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence. Check the contact, and enroll them again if you still want to reach them.';
+/**
+ * ENG-3401: shown to the customer on an enrollment that ended because its lead's LinkedIn profile could not be checked for replies (exit reason reply_check_unavailable).
+ * True whether or not earlier steps of the sequence went out (only what came after is not sent), and the portal's own sentence for this reason with the cause added.
+ * It does not offer enrolling them again: an exited enrollment keeps the lead out of this sequence (getExistingEnrollment ignores only completed_no_sends).
+ */
+export const REPLY_CHECK_UNAVAILABLE_NOTE = 'Stopped: for three days in a row this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence.';
 /** See the catch below: two unreadable checks further apart than this are not one streak. */
 const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 /** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
@@ -397,7 +401,7 @@ async function processEnrollment(
       const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
       if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
         await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
-        console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing was sent`);
+        console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
         stats.exited++;
         return;
       }
