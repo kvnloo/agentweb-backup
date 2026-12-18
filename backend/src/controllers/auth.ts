@@ -358,9 +358,6 @@ export const register = async (req: Request, res: Response) => {
         .catch((err) => console.error("Failed to send team introduction email:", err));
     }
 
-    // ENG-2687: stitch the browser's anonymous visitorId to the new account (fire-and-forget, never throws).
-    void linkVisitorToAccount(newUser, "registration_completed", req.body?.visitorId);
-
     // JWT includes roles array. sv:0 — brand-new account, no password changes yet.
     const token = jwt.sign(
       { userId, email, roles: finalRoles, isAdmin: false, sv: 0 }, // Include isAdmin=false for clarity
@@ -373,8 +370,15 @@ export const register = async (req: Request, res: Response) => {
     // must never affect the registration response the user is waiting on.
     const metaEventId = crypto.randomUUID();
     sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
-    // ENG-2738: hireemma.ai signal plan — fire-and-forget, never affects the response.
-    void emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+    // ENG-2687: stitch the browser's anonymous visitorId to the new account, then
+    // ENG-2738: the hireemma.ai registration signal. Both fire-and-forget and never affect the
+    // response. Serialized, as on login, so the registration write always lands last on the
+    // account row; concurrent writes let the link's props overwrite `method`.
+    const registrationVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount(newUser, "registration_completed", registrationVisitorId).catch(() => false);
+      await emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+    })().catch(() => undefined);
 
     res.status(201).json({
       token,
