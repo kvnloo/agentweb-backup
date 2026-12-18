@@ -1311,6 +1311,21 @@ async function claimEnrollment(
   }
 }
 
+/**
+ * ENG-3261: the last check before a send. The pass's claim is renewed (claimedAt set to `renewAt`) only while the row is still where the pass judged it:
+ * active, at its step and under its claim (the guard). One write both checks and extends: once it lands, no other server can take the claim for the next
+ * stale window, so the send that follows is this pass's alone; a pass that outlived its claim (another server took it, or sent the step and moved on) is
+ * refused and must send nothing. False when refused: nothing written.
+ */
+async function renewEnrollmentClaim(enrollmentId: string, guard: EnrollmentPassGuard, renewAt: string): Promise<boolean> {
+  return updateEnrollment({
+    TableName: ENROLLMENTS_TABLE,
+    Key: { enrollmentId },
+    UpdateExpression: 'SET claimedAt = :renewAt',
+    ExpressionAttributeValues: { ':renewAt': renewAt },
+  }, 'its claim renewal before the send', guard);
+}
+
 /** Best-effort claim release (e.g. after a generic processing error) so the
  * enrollment can be retried on the very next tick instead of waiting out the
  * stale-claim window. Never throws — the stale threshold self-heals anyway.
@@ -1679,5 +1694,6 @@ export const dripSequenceDb = {
   exitEnrollment,
   getEnrollmentStats,
   claimEnrollment,
+  renewEnrollmentClaim,
   releaseEnrollmentClaim,
 };

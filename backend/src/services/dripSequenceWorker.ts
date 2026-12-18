@@ -12,7 +12,7 @@
  */
 
 import { heldSenderSetting } from './heldStepNote';
-import { passGuard, rowHoldsPass } from './dripPassGuard';
+import { passGuard, PassNotHeldError, rowHoldsPass } from './dripPassGuard';
 import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
@@ -227,6 +227,11 @@ async function runDuePass(): Promise<DripPassStats> {
       // outlived its 10-minute claim (another server took it, sent the step and moved on, or is working it now) never pulls a moved-on step back to a
       // retry, exits it, or removes the other server's claim (a third one could then send the step again). Refused, nothing is written: whoever moved the row
       // or holds its claim owns its next write, and a claim of ours that nobody took is still ours (so a single server is never refused).
+      if (err instanceof PassNotHeldError) {
+        // ENG-3261: found right before a send: another server holds the enrollment now (or moved it on). Nothing was sent; no write is tried.
+        console.log(`[dripWorker] ${err.message}`);
+        continue;
+      }
       const guard = passGuard(enrollment);
       if (err instanceof OutreachHeldError) {
         // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
@@ -532,10 +537,11 @@ async function processEnrollment(
 
   // Advance or complete either way — a skipped step is done with, not pending.
   const nextStepIndex = enrollment.currentStep + 1;
-  // ENG-3261: after a LinkedIn step (its long reads and waits), only while the row is still where this pass judged it: never over a server that moved it on.
-  // A step that went out (or may have) is recorded at its step whoever holds the claim now (see passGuard); one passed over sent nothing from this pass,
-  // and is recorded only under this pass's own claim, so a pass that outlived it never moves on a step another server is sending.
-  const stepGuard = linkedIn ? passGuard(enrollment, !delivered) : undefined;
+  // ENG-3261: after any step (a LinkedIn step's long reads and waits, an email step's mailbox checks), only while the row is still where this pass judged
+  // it: never over a server that moved it on. A step that went out (or may have) is recorded at its step whoever holds the claim now (see passGuard); one
+  // passed over sent nothing from this pass, and is recorded only under this pass's own claim, so a pass that outlived it never moves on a step another
+  // server is sending, or has already moved past.
+  const stepGuard = passGuard(enrollment, !delivered);
   let moved: boolean;
   if (nextStepIndex >= sequence.steps.length) {
     // Did this enrollment EVER send anything? The send timestamps are stamped only on
@@ -557,14 +563,14 @@ async function processEnrollment(
       'completed',
       channel,
       delivered,
-      ...(stepGuard ? [stepGuard] : []),
+      stepGuard,
     );
   } else {
     const nextStep = sequence.steps[nextStepIndex];
     const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
     moved = await dripSequenceDb.advanceEnrollment(
       enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
-      ...(emailSend ? [emailSend] : []), ...(stepGuard ? [undefined, stepGuard] : []),
+      emailSend ?? undefined, stepGuard,
     );
   }
 
@@ -805,6 +811,7 @@ async function sendEmailStep(
 
   // Graph's sendMail returns no id, so an Outlook send carries one we choose.
   const correlationId = sender.senderProvider === 'outlook' ? uuidv4() : undefined;
+  await holdClaimForSend(enrollment, 'email'); // ENG-3261: the last thing before the send
   let sendResult;
   try {
     sendResult = await sendAsSender(enrollment.userId, sender, {
@@ -1043,6 +1050,20 @@ async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: 
   return accountId;
 }
 
+/**
+ * ENG-3261: right before an email or LinkedIn message is sent, the pass renews its own claim on the enrollment, only while the row is still active, at this
+ * step and under this pass's claim. A pass that outlived its claim (another server took it after the stale window, is sending this step now, or already sent
+ * it and moved on) is refused and sends nothing: PassNotHeldError, nothing written. Renewed, the claim cannot be taken for another stale window, so no
+ * other server can start this step while this send runs. The pass's copy keeps the renewed claim: its later writes are made under it.
+ */
+async function holdClaimForSend(enrollment: SequenceEnrollment, what: string): Promise<void> {
+  const renewAt = new Date(Date.now()).toISOString();
+  if ((await dripSequenceDb.renewEnrollmentClaim(enrollment.enrollmentId, passGuard(enrollment), renewAt)) === false) {
+    throw new PassNotHeldError(enrollment.enrollmentId, what);
+  }
+  enrollment.claimedAt = renewAt;
+}
+
 async function sendLinkedInStep(
   enrollment: SequenceEnrollment,
   step: any,
@@ -1106,6 +1127,13 @@ async function sendLinkedInStep(
       await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await accountMemberId(accountId) });
     } catch { /* non-critical */ }
   };
+
+  try {
+    await holdClaimForSend(enrollment, 'LinkedIn message'); // ENG-3261: the last thing before the send
+  } catch (err) {
+    try { await releaseSlot(); } catch { /* the slot comes back with its window */ } // nothing was sent: the daily slot is given back
+    throw err;
+  }
 
   try {
     if (!opts.invites) await linkedInOutreachService.sendMessage(accountId, linkedInUrl, true, messageText);
