@@ -1864,16 +1864,26 @@ export class LinkedInOutreachService {
         attendees_ids: [providerId],
         text: messageText
       });
+      const recordSent = (sent: any): void => {
+        recordSuccessfulSend({ channel: 'linkedin', accountId, recipients: [providerId], providerId: sent?.message_id ?? undefined, adapter: 'linkedin:message' });
+      };
       let timer: NodeJS.Timeout | undefined;
       const res = opts?.sendTimeoutMs
         ? await Promise.race([
           sending,
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(Object.assign(new Error(`LinkedIn did not answer within ${Math.round(opts.sendTimeoutMs! / 1000)} seconds`), { isTimeout: true, code: 'ETIMEDOUT' })), opts.sendTimeoutMs);
+            timer = setTimeout(() => {
+              // Given up on, not stopped: a send that still succeeds later is recorded then.
+              void Promise.resolve(sending).then((late) => {
+                recordSent(late);
+                this.log(`Message sent after the timeout`, { accountId, providerId });
+              }, () => {});
+              reject(Object.assign(new Error(`LinkedIn did not answer within ${Math.round(opts.sendTimeoutMs! / 1000)} seconds`), { isTimeout: true, code: 'ETIMEDOUT' }));
+            }, opts.sendTimeoutMs);
           }),
         ]).finally(() => clearTimeout(timer))
         : await sending;
-      recordSuccessfulSend({ channel: 'linkedin', accountId, recipients: [providerId], providerId: res?.message_id ?? undefined, adapter: 'linkedin:message' });
+      recordSent(res);
       this.log(`Message sent successfully`, { accountId, providerId });
       return res;
     } catch (error: any) {
