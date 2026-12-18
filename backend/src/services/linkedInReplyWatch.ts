@@ -7,6 +7,7 @@
  */
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { accountToRead, findLinkedInReply, type LinkedInReply } from './dripLinkedInReply';
+import { newMemberIdCache, type MemberIdCache } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { settingsService } from './settingsService';
 
@@ -47,9 +48,9 @@ export async function watchedConversations(): Promise<Map<string, WatchedConvers
 }
 
 /** `seen`: conversations read without finding a reply, by enrollment and time of the last message; they are read again only when they move. */
-export async function watchAccount(watched: WatchedConversation[], seen: Set<string>): Promise<ReplyWatchResult> {
+export async function watchAccount(watched: WatchedConversation[], seen: Set<string>, memberIds: MemberIdCache = newMemberIdCache()): Promise<ReplyWatchResult> {
   const result: ReplyWatchResult = { read: 0, replies: 0, alerts: 0, failed: 0 };
-  const accountId = await accountToRead(watched[0].enrollment, watched[0].sequence, true);
+  const accountId = await accountToRead(watched[0].enrollment, watched[0].sequence, true, memberIds);
   if (!accountId) return result; // signed out: the owner is told of that elsewhere
   for (const chat of await linkedInOutreachService.listRecentChats(accountId, Date.now() - REPLY_WATCH_WINDOW_MS)) {
     for (const { enrollment, sequence } of watched) {
@@ -57,7 +58,7 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
       if (enrollment.linkedInProviderId !== chat.attendee_provider_id || seen.has(mark)) continue;
       try {
         result.read++;
-        const reply = await findLinkedInReply(enrollment, sequence, null, { id: chat.id, type: chat.type }); // the conversation that moved, read directly
+        const reply = await findLinkedInReply(enrollment, sequence, null, { id: chat.id, type: chat.type }, memberIds); // the conversation that moved, read directly
         if (reply) {
           result.replies++;
           if (await handleReply(enrollment, sequence, reply)) result.alerts++;

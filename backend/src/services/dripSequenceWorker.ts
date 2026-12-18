@@ -35,7 +35,7 @@ import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEng
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
-import { startLinkedInPass } from './dripLinkedInReads';
+import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
 import { LIMIT_USED_UP, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInStepWaitError, NOT_CONNECTED, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
 import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
@@ -965,7 +965,7 @@ async function sendLinkedInStep(
 
   // ENG-3261: a reply is looked up on the account that wrote. Never fails the step: the message is out.
   try {
-    await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await linkedInOutreachService.getAccountMemberId(accountId) });
+    await dripSequenceDb.setEnrollmentLinkedInSender(enrollment.enrollmentId, { accountId, senderMemberId: await accountMemberId(accountId) });
   } catch { /* non-critical */ }
 
   // Cache the provider_id so reply-exit checks don't need to re-resolve the URL
