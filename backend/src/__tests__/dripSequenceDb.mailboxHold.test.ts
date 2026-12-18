@@ -105,12 +105,20 @@ describe('a step held because the sending mailbox cannot be read at all', () => 
       expect(row()).not.toHaveProperty('heldAt');
     });
 
-    it("the reply check after the read fails in passing ('keep'): the mailbox hold is gone, every streak is kept", async () => {
+    it("the reply check after the read fails in passing ('keep'): the mailbox hold and the mailbox streak are gone, the profile streak is kept", async () => {
       await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'restart', undefined, 'profile'); // a profile streak begun at T2 (the mailbox was read)
       at(T3);
       await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep');
       expect(row()).toMatchObject({ profileCheckDeferredSince: T2, profileCheckDeferredAt: T2 });
       expect(row()).not.toHaveProperty('heldReason');
+      // now from a mailbox streak (a message that could not be read) to 'keep': this pass read the mailbox, so that streak is over; the profile's stays
+      await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'restart');
+      expect(row()).toMatchObject({ mailDeferredSince: T3, mailDeferredAt: T3, profileCheckDeferredSince: T2 }); // (a mailbox streak leaves the profile's alone)
+      at(T4);
+      await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep');
+      expect(row()).not.toHaveProperty('mailDeferredSince');
+      expect(row()).not.toHaveProperty('mailDeferredAt');
+      expect(row()).toMatchObject({ profileCheckDeferredSince: T2, profileCheckDeferredAt: T2 });
       // now from a mailbox hold straight to 'keep'
       await holdMailbox();
       expect(row()).toMatchObject({ heldReason: 'mailbox_unreadable' });

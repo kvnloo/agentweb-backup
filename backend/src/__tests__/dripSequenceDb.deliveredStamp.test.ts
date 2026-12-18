@@ -102,15 +102,15 @@ describe('snoozeEnrollment (ENG-3401)', () => {
     expect(lastCall().UpdateExpression).toContain('profileCheckDeferredSince, profileCheckDeferredAt');
   });
 
-  it("'keep' moves the next attempt and leaves the waiting streak fields untouched; no mode ends the streak, as before", async () => {
-    // A step held because the mailbox could not be read is let go ('keep' comes after this pass read it); nothing else is touched.
+  it("'keep' moves the next attempt, ends the mailbox streak (this pass read the mailbox) and leaves the profile streak untouched", async () => {
+    // A step held because the mailbox could not be read is let go ('keep' comes after this pass read it); the profile streak is not touched.
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'keep');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, heldReason, heldAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt');
     expect(lastCall().ConditionExpression).toBe('heldReason = :mailbox');
-    // Any other row (no hold, or a hold for the sender): only the next attempt moves.
+    // Any other row (no hold, or a hold for the sender): the next attempt moves and the mailbox streak ends; the hold stays.
     mockUpdate.mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'keep');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
     expect(lastCall().ConditionExpression).toBeUndefined();
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z');
     expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt');

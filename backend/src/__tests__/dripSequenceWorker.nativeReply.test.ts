@@ -699,6 +699,61 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(db.exitEnrollment).not.toHaveBeenCalled();
     });
 
+    it("a pass that read the mailbox and then waited on the reply check ('keep') ends the mailbox streak: a later unreadable message starts a fresh one, not an early exit", async () => {
+      // The real snoozeEnrollment writes, against an in-memory table that evaluates them as DynamoDB does; each pass reads the row back.
+      let real!: typeof dripSequenceDb;
+      let fake: any;
+      jest.isolateModules(() => {
+        const { InMemoryDynamo } = jest.requireActual('./helpers/inMemoryDynamo');
+        fake = new InMemoryDynamo({ 'AW-SequenceEnrollments': { hash: 'enrollmentId' }, 'Dev-AW-SequenceEnrollments': { hash: 'enrollmentId' } });
+        jest.doMock('aws-sdk', () => {
+          const sdk = { DynamoDB: { DocumentClient: fake.documentClient }, config: { update: jest.fn() } };
+          return { __esModule: true, default: sdk, ...sdk };
+        });
+        real = jest.requireActual('../services/dripSequenceDb').dripSequenceDb;
+      });
+      const TABLE = process.env.NODE_ENV === 'development' ? 'Dev-AW-SequenceEnrollments' : 'AW-SequenceEnrollments';
+      const stored = () => fake.items(TABLE).find((r: any) => r.enrollmentId === 'e1');
+      const T = Date.now();
+      const iso = (ms: number) => new Date(T + ms).toISOString();
+      const H = 3600_000;
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], now: T });
+      try {
+        await sendStep1();
+        // An unreadable message for 70 hours now, last seen half an hour ago.
+        fake.seed(TABLE, { ...enrollment, mailDeferredSince: iso(-70 * H), mailDeferredAt: iso(-0.5 * H) });
+        db.getAllDueEnrollments.mockImplementation(async () => (stored().status === 'active' ? [{ ...stored() }] : []));
+        db.snoozeEnrollment.mockImplementation((...a: any[]) => (real.snoozeEnrollment as any)(...a));
+        db.exitEnrollment.mockImplementation(async () => { fake.seed(TABLE, { ...stored(), status: 'exited' }); });
+
+        // Pass A, 30 minutes on: the mailbox is read (nothing new in the thread), then the reply-stop check fails in passing.
+        jest.setSystemTime(T + 0.5 * H);
+        const stop = jest.spyOn(require('../services/outreachStop'), 'isEnrollmentStopped').mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
+        await processDueEnrollments();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'keep');
+        expect(stored()).not.toHaveProperty('mailDeferredSince'); // the mailbox WAS read: the streak of failed reads is over
+        expect(stored()).not.toHaveProperty('mailDeferredAt');
+        stop.mockRestore();
+
+        // Pass B, 30 minutes later: one message cannot be read. A new streak, from now.
+        jest.setSystemTime(T + 1 * H);
+        unreadable();
+        await processDueEnrollments();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'restart');
+        expect(stored()).toMatchObject({ mailDeferredSince: iso(1 * H), mailDeferredAt: iso(1 * H) });
+
+        // Pass C, 72.5 hours after the OLD streak began: still unreadable, but only 1.5 hours of it. It waits; nothing is sent, nothing ends.
+        jest.setSystemTime(T + 2.5 * H);
+        await processDueEnrollments();
+        expect(db.exitEnrollment).not.toHaveBeenCalled();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'continue');
+        expect(stored()).toMatchObject({ status: 'active', mailDeferredSince: iso(1 * H), mailDeferredAt: iso(2.5 * H) });
+        expect(mockSend).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('when the mailbox can be read again the held step goes out (advancing it clears the hold)', async () => {
       await sendStep1();
       Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() });
