@@ -63,9 +63,9 @@ afterEach(() => {
 const hold = (why: 'mailbox_unreadable' | 'sender_not_allowed' | 'sender_check_unavailable', guard: any = B) =>
   dripSequenceDb.snoozeEnrollment('e1', NEXT, undefined, why, 'mailbox', guard);
 const keep = (guard: any = B) => dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep', undefined, 'mailbox', guard);
-/** The first request carries the pass guard AND the reason, never one in place of the other. */
+/** The first request carries the pass guard AND the reason, never one in place of the other, each in its own parentheses. */
 const guardedOnReason = (p: any, value: string) => {
-  expect(p.ConditionExpression).toMatch(/#gPassStatus = :gPassActive AND currentStep = :gPassStep AND claimedAt = :gPassClaim AND heldReason = :(why|mailbox)/);
+  expect(p.ConditionExpression).toMatch(/^\(#gPassStatus = :gPassActive AND currentStep = :gPassStep AND claimedAt = :gPassClaim\) AND \(heldReason = :(why|mailbox)\)$/);
   expect(p.ExpressionAttributeValues).toMatchObject({ ':gPassActive': 'active', ':gPassStep': 0, ':gPassClaim': T0 });
   expect(Object.values(p.ExpressionAttributeValues)).toContain(value);
 };
