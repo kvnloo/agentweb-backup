@@ -9,6 +9,7 @@ import { crmDb } from './db';
 import { canAccessCrmList, getReadableOrgMemberIds } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
 import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
+import { canonicalLinkedInProfile } from '../utils/leadReachability';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
 import { bringBackScopes, getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
 import { getReplyStopMode } from './replyOptOutMode';
@@ -122,13 +123,16 @@ export function leftOutNote(replied: number, notInterested: number): string {
 export async function isEnrollmentStopped(enrollment: { enrollmentId?: string; userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<boolean> {
   if (!(await enforced())) return false;
   const listOwner = enrollment.listId ? ((await crmDb.getLeadListById(enrollment.listId)) as { userId?: string } | null)?.userId : undefined;
-  const leads: any[] = [{ ...lead, listOwner }];
+  // The step row's own address first: a person who replied is stopped as that, whatever can or cannot be read about their profile.
+  const own = stopAddress(lead?.email);
+  if (own && (await getActiveStops(await scopesOf([enrollment.userId, listOwner]), [own])).has(own)) return true;
   // A LinkedIn step reaches the profile, not the row: judged like an agent's LinkedIn send, by every lead of ours on that profile (this row may have no address
-  // while another row of the same person does).
-  if (step.linkedin && typeof lead?.linkedin === 'string' && lead.linkedin.trim()) leads.push(...await profileLeadsOf(enrollment, lead.linkedin));
-  const emails = leads.map((l) => stopAddress(l?.email)).filter((e): e is string => !!e);
-  if (emails.length === 0) return false; // no address anywhere: a LinkedIn-only person
-  const stops = await getActiveStops(await scopesOf([enrollment.userId, ...leads.map((l) => l.listOwner)]), [...new Set(emails)]);
+  // while another row of the same person does). A value that is not a personal profile URL ("n/a", a company page) finds nobody (linkedInLeadsByUrl).
+  if (!step.linkedin || typeof lead?.linkedin !== 'string' || !lead.linkedin.trim()) return false;
+  const others = await profileLeadsOf(enrollment, String(lead.linkedin));
+  const emails = [...new Set(others.map((l) => stopAddress(l?.email)).filter((e): e is string => !!e))];
+  if (emails.length === 0) return false; // no address on any row of the profile: a LinkedIn-only person
+  const stops = await getActiveStops(await scopesOf([enrollment.userId, listOwner, ...others.map((l) => l.listOwner)]), emails);
   return emails.some((e) => stops.has(e));
 }
 
@@ -240,6 +244,7 @@ async function namedLeadOf(userId: string, listId: string, leadId: string): Prom
  */
 async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
   const raw = profileUrl.trim();
+  if (!canonicalLinkedInProfile(raw)) return []; // not a personal profile URL ("n/a", a bare linkedin.com, a company page): it is nobody's profile
   if (raw.length > 500) throw new ProfileNotCheckable('The profile URL is too long to look up', false);
   const canonical = normalizeLinkedInUrl(raw);
   const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
