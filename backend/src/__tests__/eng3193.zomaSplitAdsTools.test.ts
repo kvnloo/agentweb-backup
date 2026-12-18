@@ -88,13 +88,13 @@ describe('ENG-3193 AC1: the external manifest advertises split read / write / de
     expect(del.inputSchema.properties.preview_token).toBeDefined();
   });
 
-  it('the Meta delete tool takes ARCHIVE and DELETE of campaigns, ad sets and ads; the Google remove tool takes KEYWORD REMOVE', () => {
+  it('the Meta delete tool takes ARCHIVE and DELETE of campaigns, ad sets and ads; the Google remove tool takes CAMPAIGN and KEYWORD REMOVE', () => {
     expect(find('meta_ads_delete')!.inputSchema.properties.action.enum).toEqual(['ARCHIVE', 'DELETE']);
     expect(find('meta_ads_delete')!.inputSchema.properties.entity_type.enum).toEqual(['CAMPAIGN', 'AD_SET', 'AD']);
     expect(find('meta_ads_delete')!.inputSchema.properties.confirm_recent_spend).toBeDefined();
     expect(find('meta_ads_write')!.inputSchema.properties.confirm_recent_spend).toBeUndefined();
     expect(find('google_ads_remove')!.inputSchema.properties.action.enum).toEqual(['REMOVE']);
-    expect(find('google_ads_remove')!.inputSchema.properties.entity_type.enum).toEqual(['KEYWORD']);
+    expect(find('google_ads_remove')!.inputSchema.properties.entity_type.enum).toEqual(['CAMPAIGN', 'KEYWORD']); // ENG-3184
   });
 
   it('together the split tools advertise exactly the surface the legacy tools did (no action gained or lost)', () => {

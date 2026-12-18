@@ -78,7 +78,7 @@ export const ZOMA_SPLIT_ADS_TOOLS: readonly SplitAdsTool[] = [
   { name: GOOGLE_ADS_WRITE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'write', actions: ['CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD'] },
   {
     name: GOOGLE_ADS_REMOVE_TOOL, legacy: GOOGLE_ADS_API_TOOL, kind: 'delete', actions: ['REMOVE'],
-    props: ['customer_id', 'entity_type', 'action', 'criterion_resource_name', 'confirm', 'preview_token'],
+    props: ['customer_id', 'entity_type', 'action', 'criterion_resource_name', 'campaign_resource_name', 'confirm', 'preview_token'],
   },
   // ENG-3218: together exactly AUDIENCE_READ_ACTIONS + AUDIENCE_WRITE_ACTIONS (zomaToolDefinitions.ts).
   { name: AUDIENCES_READ_TOOL, legacy: CUSTOM_AUDIENCES_TOOL, kind: 'read', actions: ['LIST', 'GET', 'LIST_AD_SETS'], props: ['action', 'account_id', 'audience_id'] },

@@ -23,6 +23,7 @@ import { assertGoogleToolkitCall, getGoogleToolkitManifest, isGoogleGuardedWrite
 import { executeGoogleToolkitWrite, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+import { resolveSplitAdsToolCall } from '../mcp/zomaSplitAdsTools';
 
 const NOW = Date.parse('2026-11-25T00:00:00Z');
 const CID = '1234567890';
@@ -175,7 +176,20 @@ describe('ENG-3184 surface and scope', () => {
     for (const entity of ['BUDGET', 'AD_GROUP', 'AD']) {
       expect(() => assertGoogleToolkitCall('call_google_ads_api', { entity_type: entity, action: 'REMOVE' })).toThrow(MetaToolkitRefusal);
     }
-    expect(getGoogleToolkitManifest()[0].description).toContain('REMOVE (campaign_resource_name; permanent');
+  });
+
+  // ENG-3193 split the legacy tool after this fix was written: the advertised path is google_ads_remove.
+  it('google_ads_remove advertises and accepts CAMPAIGN REMOVE; google_ads_write refuses it', () => {
+    const manifest = getGoogleToolkitManifest();
+    const removeTool = manifest.find((t: any) => t.name === 'google_ads_remove');
+    expect(removeTool.inputSchema.properties.entity_type.enum).toEqual(['CAMPAIGN', 'KEYWORD']);
+    expect(removeTool.inputSchema.properties.action.enum).toEqual(['REMOVE']);
+    expect(removeTool.inputSchema.properties.campaign_resource_name).toBeDefined();
+    expect(removeTool.inputSchema.properties.criterion_resource_name).toBeDefined();
+    expect(removeTool.description).toContain('CAMPAIGN REMOVE (campaign_resource_name from CAMPAIGN LIST) permanently removes the campaign');
+    expect(resolveSplitAdsToolCall('google_ads_remove', remove)).toBe('call_google_ads_api');
+    expect(() => resolveSplitAdsToolCall('google_ads_write', remove)).toThrow(/REMOVE is done with google_ads_remove/);
+    expect(() => resolveSplitAdsToolCall('google_ads_read', remove)).toThrow(MetaToolkitRefusal);
   });
 
   const prev = process.env.ZOMA_GOOGLE_ENABLED;
