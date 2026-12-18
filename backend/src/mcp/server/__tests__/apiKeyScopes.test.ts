@@ -9,7 +9,8 @@ const call = (name: string) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', p
 describe('ENG-1083 API key scope enforcement', () => {
   it('grandfathers legacy records without a scopes array to both scopes', () => {
     expect(effectiveApiKeyScopes(undefined)).toEqual(['tools:read', 'tools:execute']);
-    expect(effectiveApiKeyScopes(null as any)).toEqual(['tools:read', 'tools:execute']);
+    // ENG-3441: only a missing attribute is a legacy record. A stored null is a malformed grant and grants nothing.
+    expect(effectiveApiKeyScopes(null as any)).toEqual([]);
     expect(effectiveApiKeyScopes(['tools:read'])).toEqual(['tools:read']);
     expect(effectiveApiKeyScopes([])).toEqual([]);
   });
