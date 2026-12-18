@@ -1,3 +1,4 @@
+import { AGENTSUITE_CHANNEL_HEADER, readAgentSuiteChannel } from './agentSuiteOrgGuard';
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import express, { Request, Response, NextFunction } from "express";
@@ -317,6 +318,8 @@ export function setupMcpServer(
       userAgent: sessionEntry?.userAgent || req?.get('user-agent'),
       clientIp: req?.ip,
       apiKeyScopes: (req as any)?._mcpApiKeyScopes,
+      // ENG-3298: read from the request on every server build (init and rehydration), so it is never lost to the session store.
+      agentSuiteChannelId: readAgentSuiteChannel(req?.get(AGENTSUITE_CHANNEL_HEADER)),
     });
   };
 
@@ -432,6 +435,8 @@ export function setupMcpServer(
           clientType: (req as any)._mcpClientType as McpClientType | undefined,
           userAgent: req.get('user-agent'),
           apiKeyScopes: (req as any)._mcpApiKeyScopes as string[] | undefined,
+          // ENG-3298: fixed at session init; a session started for a channel stays bound to it.
+          agentSuiteChannelId: readAgentSuiteChannel(req.get(AGENTSUITE_CHANNEL_HEADER)),
           sessionId: undefined as string | undefined,
         };
 

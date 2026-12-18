@@ -8,6 +8,7 @@
  * No direct service calls. No skill-gating for external clients.
  */
 
+import { enforceAgentSuiteOrgBinding } from './agentSuiteOrgGuard';
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
@@ -66,6 +67,8 @@ export interface McpSessionContext {
   clientIp?: string;
   /** Effective scopes of the authenticating aw_ key (api_key auth only). Drives which opt-in tools tools/list shows. */
   apiKeyScopes?: string[];
+  /** ENG-3298: AgentSuite channel from the x-agentsuite-channel header. When set, every tool call must act for that channel's bound org. */
+  agentSuiteChannelId?: string;
 }
 
 /**
@@ -153,6 +156,16 @@ export function createMcpServer(serverName: string = "Emma - GTM Automation Spec
     };
 
     try {
+      // ENG-3298: refuse before the tool runs when an AgentSuite channel tries to act for another org.
+      if (sessionContext?.agentSuiteChannelId) {
+        const declared = mcpToolRegistry.getTool(name)?.definition?.inputSchema?.properties ?? {};
+        await enforceAgentSuiteOrgBinding({
+          channelId: sessionContext.agentSuiteChannelId,
+          callerUserId: effectiveUserId,
+          toolArgs,
+          toolDeclaresClientScope: 'client_id' in declared || 'clientId' in declared,
+        });
+      }
       const rawResult = await mcpToolRegistry.execute(name, toolArgs, context);
       // ENG-2335: public (external, non-admin) responses never carry internal IDs. A client_id argument only exempts a caller who really is an
       // admin (checked here, and only when the argument is present): it must not let anyone switch the sanitiser off by adding it to any tool.

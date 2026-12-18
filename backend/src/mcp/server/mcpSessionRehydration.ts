@@ -22,6 +22,7 @@
  * IncomingMessage/ServerResponse plumbing for the priming step.
  */
 
+import { AGENTSUITE_CHANNEL_HEADER, readAgentSuiteChannel } from './agentSuiteOrgGuard';
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -105,6 +106,8 @@ export async function rehydrateAndServe(
     userAgent: typeof req.get === "function" ? req.get("user-agent") : undefined,
     clientIp: req.ip,
     apiKeyScopes: (req as any)._mcpApiKeyScopes,
+    // ENG-3298: not persisted; read from THIS request so a rehydrated AgentSuite session stays org-bound.
+    agentSuiteChannelId: readAgentSuiteChannel(typeof req.get === "function" ? req.get(AGENTSUITE_CHANNEL_HEADER) : undefined),
   });
   await server.connect(transport);
 
