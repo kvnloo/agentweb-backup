@@ -110,7 +110,7 @@ describe('read and delete split tools advertise only their own inputs', () => {
 
   it('google_ads_read and google_ads_remove: no write-only properties', () => {
     expect(props('google_ads_read')).toEqual(['action', 'ad_group_resource_name', 'campaign_id', 'campaign_resource_name', 'customer_id', 'entity_type', 'query']);
-    expect(props('google_ads_remove')).toEqual(['action', 'confirm', 'criterion_resource_name', 'customer_id', 'entity_type', 'preview_token']);
+    expect(props('google_ads_remove')).toEqual(['action', 'campaign_resource_name', 'confirm', 'criterion_resource_name', 'customer_id', 'entity_type', 'preview_token']); // ENG-3184: CAMPAIGN REMOVE
     for (const p of GOOGLE_WRITE_PROPS) {
       expect([p, props('google_ads_read').includes(p)]).toEqual([p, false]);
       expect([p, props('google_ads_remove').includes(p)]).toEqual([p, false]);
@@ -141,7 +141,7 @@ describe('read and delete split tools advertise only their own inputs', () => {
       ['BUDGET', 'CAMPAIGN', 'AD_GROUP', 'KEYWORD', 'AD', 'BIDDING_STRATEGY', 'CONVERSION_ACTION', 'CAMPAIGN_CONVERSION_GOAL', 'LOCATION'],
     ]);
     expect(enums('google_ads_write')[0]).toEqual(['CREATE', 'UPDATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD']);
-    expect(enums('google_ads_remove')).toEqual([['REMOVE'], ['KEYWORD']]);
+    expect(enums('google_ads_remove')).toEqual([['REMOVE'], ['CAMPAIGN', 'KEYWORD']]); // ENG-3184: CAMPAIGN REMOVE added on purpose
     expect(enums('zoma_audiences_read')[0]).toEqual(['LIST', 'GET', 'LIST_AD_SETS']);
     expect(enums('zoma_audiences_delete')[0]).toEqual(['DELETE']);
   });
