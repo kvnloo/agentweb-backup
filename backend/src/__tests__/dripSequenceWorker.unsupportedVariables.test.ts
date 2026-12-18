@@ -7,6 +7,7 @@
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -17,6 +18,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
     setEnrollmentLinkedInProviderId: jest.fn(),
   },
 }));
@@ -90,6 +92,7 @@ beforeEach(() => {
   (crmDb.getLeadById as jest.Mock).mockResolvedValue(lead);
   mockDb.getAllDueEnrollments.mockResolvedValue([enrollment as any]);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
   mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm-1' });
   mockPace.mockResolvedValue({ refusal: null, reservedWindowStartedAt: 'w' });

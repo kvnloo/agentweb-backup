@@ -6871,6 +6871,7 @@ emmaToolRegistry.register({
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
           // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
           // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
+          // ENG-3401: nobody who replied to our outreach is written to, attended or not: a person brings them back on the contact page first.
           {
             const { outreachGateRefusal } = await import('../services/outreachReadiness');
             let sender: any;
@@ -6913,6 +6914,8 @@ emmaToolRegistry.register({
             replyToMessageId: args.reply_to_message_id,
             isHtml: args.is_html,
           });
+          const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 

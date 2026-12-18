@@ -9,6 +9,7 @@
  */
 
 const mockResendSendEmail = jest.fn();
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: async () => [] })); // has its own tests
 jest.mock('../services/resendService', () => ({
   resendService: { sendEmail: (...args: any[]) => mockResendSendEmail(...args) },
 }));

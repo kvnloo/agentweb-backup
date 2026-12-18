@@ -1345,14 +1345,15 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
   if (!Array.isArray(steps) || steps.length === 0) return { error: 'steps must be a non-empty array' };
   const mapped: any[] = [];
   for (const [i, raw] of steps.entries()) {
-    const s: any = raw ?? {};
+    // Model-built clients often send null or '' for options they do not use: not set, so left out (the route takes the default).
+    const s: any = Object.fromEntries(Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([, v]) => !(v === null || (typeof v === 'string' && v.trim() === ''))));
     const channel = s.channel ?? 'email';
     const delayDays = Number(s.delay_days ?? 0);
     if (!Number.isFinite(delayDays) || delayDays < 0) return { error: `steps[${i}].delay_days must be a non-negative number` };
     if (channel === 'email' && (!s.subject || !s.body_html)) {
       return { error: `steps[${i}] is an email step and needs both subject and body_html` };
     }
-    if (channel === 'linkedin' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
+    if (channel === 'linkedin' && s.linkedin_action !== 'invite' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
     if (channel !== 'email' && channel !== 'linkedin') return { error: `steps[${i}].channel must be "email" or "linkedin"` };
     mapped.push({
       name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : `Step ${i + 1}`,
@@ -1362,6 +1363,9 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
       ...(s.body_html !== undefined ? { bodyHtml: s.body_html } : {}),
       ...(s.message_text !== undefined ? { messageText: s.message_text } : {}),
       ...(s.sender_id !== undefined ? { senderId: s.sender_id } : {}),
+      // Judged by the route (utils/linkedInStep.ts), which refuses any value it does not know.
+      ...(s.linkedin_action !== undefined ? { linkedInAction: s.linkedin_action } : {}),
+      ...(s.on_note_refused !== undefined ? { onNoteRefused: s.on_note_refused } : {}),
     });
   }
   return { steps: mapped };
@@ -1452,7 +1456,9 @@ Use list_crm_sequences to find sequence ids.`,
               channel: { type: 'string', enum: ['email', 'linkedin'] },
               subject: { type: 'string' },
               body_html: { type: 'string' },
-              message_text: { type: 'string', description: 'LinkedIn steps only.' },
+              message_text: { type: 'string', description: 'LinkedIn steps only. For a connection request: the note, optional, at most 200 characters (300 with LinkedIn Premium).' },
+              linkedin_action: { type: 'string', enum: ['message', 'invite'], description: 'LinkedIn steps only. "message" (default) reaches existing connections only; "invite" sends a connection request.' },
+              on_note_refused: { type: 'string', enum: ['skip', 'send_without_note'], description: 'invite only: what to do when LinkedIn does not accept the note (free accounts get a few noted requests a month). Default skip: no request to that lead.' },
               sender_id: { type: 'string' },
             },
           },
@@ -1462,7 +1468,7 @@ Use list_crm_sequences to find sequence ids.`,
           description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
           properties: {
             on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
-            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies to any LinkedIn message.' },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added.' },
           },
         },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
@@ -1604,6 +1610,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'Nothing was activated. Pass `digest` unchanged with the same approver to external_activate_confirm.',
@@ -1663,7 +1671,9 @@ Use list_crm_sequences to find sequence ids.`,
 
           if (action === 'preview_activation') {
             const audience = describeSequenceAudience(sequence);
-            const question = gate.buildActivationQuestion(sequence, token, audience);
+            const { inviteBacklogWarning } = await import('../../services/dripLinkedInInvite');
+            const inviteWarning = await inviteBacklogWarning(sequence).catch(() => null);
+            const question = gate.buildActivationQuestion(sequence, token, audience, inviteWarning);
             return {
               success: true,
               awaitingUserConfirmation: true,
@@ -1684,6 +1694,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'The run halts here until the user picks an option. Do NOT call activate yourself in this turn.',

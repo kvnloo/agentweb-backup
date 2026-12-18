@@ -145,6 +145,68 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     const call = await rpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }).expect(401);
     expect(call.headers['www-authenticate']).toBe(CHALLENGE);
     expect(call.body.result).toBeUndefined();
+    expect(call.body.error.message).toContain('Zoma is not connected');
+    // initialize is the first thing a disconnected client sends, so it carries the same steps.
+    expect(init.body.error.message).toBe(call.body.error.message);
+  });
+
+  describe('the not-connected message', () => {
+    const anonymousCall = (query = '') => {
+      mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+      return request(app).post(`/api/meta-toolkit/mcp${query}`)
+        .send({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } });
+    };
+    const withBackendUrl = async (url: string | undefined, run: () => Promise<void>) => {
+      const before = process.env.BACKEND_URL;
+      if (url === undefined) delete process.env.BACKEND_URL; else process.env.BACKEND_URL = url;
+      try { await run(); } finally {
+        if (before === undefined) delete process.env.BACKEND_URL; else process.env.BACKEND_URL = before;
+      }
+    };
+
+    it('gives every step needed to finish connecting', async () => {
+      await withBackendUrl(undefined, async () => {
+        const { message } = (await anonymousCall().expect(401)).body.error;
+        expect(message).toContain('POST {"chose":"<how>"} as JSON to https://api.agentweb.pro/api/zoma/setup?ref=connect_error');
+        expect(message).toContain('user_named, searched, memory, in_project or unsure');
+        expect(message).toContain('POST {"device_code":"..."} as JSON to https://api.agentweb.pro/api/zoma/setup/poll');
+        expect(message).toContain('Relay any question or link it returns');
+        expect(message).toContain('Authorization: Bearer <access_token>');
+        expect(message).toContain('zoma_status');
+        expect(message).toContain('https://api.agentweb.pro/api/meta-toolkit/skill.md');
+      });
+    });
+
+    it('points at the server it came from, never production, when BACKEND_URL is set', async () => {
+      await withBackendUrl('https://api-stage.agentweb.pro/', async () => {
+        const res = await anonymousCall().expect(401);
+        const { message } = res.body.error;
+        expect(res.headers['www-authenticate']).toContain('https://api-stage.agentweb.pro/');
+        expect(message).toContain('https://api-stage.agentweb.pro/api/zoma/setup?ref=connect_error');
+        expect(message).toContain('https://api-stage.agentweb.pro/api/zoma/setup/poll');
+        expect(message).not.toContain('https://api.agentweb.pro');
+      });
+    });
+
+    it("keeps the caller's own ?ref= so the sign-up is credited to where it came from", async () => {
+      await withBackendUrl(undefined, async () => {
+        const { message } = (await anonymousCall('?ref=registry_x').expect(401)).body.error;
+        expect(message).toContain('/api/zoma/setup?ref=registry_x.');
+        expect(message).not.toContain('connect_error');
+      });
+    });
+
+    it('a presented but bad token keeps the old message', async () => {
+      mockHandle.mockRejectedValue(new MockAuthError('Invalid access token.', 401));
+      const res = await rpc({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }, 'Bearer expired').expect(401);
+      expect(res.body.error.message).toBe('Invalid access token.');
+    });
+
+    it('an empty bearer carries no token, so it gets the connect steps', async () => {
+      mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+      const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }, 'Bearer').expect(401);
+      expect(res.body.error.message).toContain('Zoma is not connected');
+    });
   });
 
   it('tools/list returns only the manifest for an authenticated caller', async () => {

@@ -1,4 +1,5 @@
 import { crmDb } from "./db";
+import { stoppedEmails } from "./outreachStop";
 import { canDestructiveCrmList } from "./crmAccessControl";
 import { resolveSmartlead, reportSmartleadFailure } from "./smartleadConnection";
 import { SmartleadPushRunDb } from "./smartleadPushRunDb";
@@ -44,6 +45,7 @@ export function getSmartleadPushService(): SmartleadPushService {
         return { items: page.items as Record<string, any>[], hasMore: page.hasMore };
       },
       readLeadConsistent: async (listId, leadId) => ((await crmDb.getLeadById(listId, leadId, { consistentRead: true })) as Record<string, any> | null) ?? null,
+      outreachStopped: stoppedEmails,
       writeMarker: async (listId, leadId, key, marker) => {
         await crmDb.setLeadFields(listId, leadId, { system: { [key]: marker } });
       },

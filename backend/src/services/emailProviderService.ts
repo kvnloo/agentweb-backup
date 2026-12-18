@@ -110,6 +110,11 @@ export interface SendEmailParams {
   signal?: AbortSignal;              // ENG-3236: aborts the provider HTTP request (sendAsSender's per-send timeout)
   /** ENG-3401: opaque id stamped on the sent item so it can be found again. Only Outlook needs it (Graph's sendMail returns no id). */
   correlationId?: string;
+  /**
+   * ENG-3401: this is outreach (a sequence step, an agent's send to a lead): the send is recorded by its Gmail id with the lead addresses it went to (outreachStopStore),
+   * nothing is added to the message. `true`: the `to` addresses are the leads (never Cc or Bcc); otherwise the leads named. Gmail only; Outlook records nothing yet.
+   */
+  outreach?: true | { leads: string[] };
 }
 
 export interface SentEmailResult {
@@ -164,9 +169,9 @@ export interface IEmailService {
   /** Delivery-failure notices (from mailer-daemon or postmaster) this mailbox received since a time, at most `max` (default 50). Optional. */
   findDeliveryFailures?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]>;
   /** The subject and recipients of an email this mailbox SENT, found by its Message-ID header; null when this mailbox did not send it. Optional. */
-  getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; /** The From header of that sent email: a notice about it is addressed to this address. */ from: string } | null>;
+  getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; /** The From header of that sent email: a notice about it is addressed to this address. */ from: string; /** Its Gmail id (outreachStopStore.isOutreachSent). */ id: string } | null>;
   /** The HEADERS (no body) of mail this mailbox received since a time, newest first, outside Spam and Trash: at most `max`. Optional. */
-  listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]>;
+  listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean; /** ENG-3401: set true when the listing stopped before the end of the window (a cap). */ cut?: { value: boolean } }): Promise<ThreadMessage[]>;
   /** One message in full, by the provider's own id. Optional. */
   getInboundMessage?(userId: string, accountId: string, messageId: string): Promise<ThreadMessage>;
 }

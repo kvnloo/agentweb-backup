@@ -1,4 +1,5 @@
 import { plainMailboxList } from './strictAddress';
+import { recordOutreachSent } from './outreachStopStore';
 import { getAccountById, updateAccountTokens, GmailConfig } from './connectedAccountsDb';
 import { getGmailConfig } from '../config/integrations';
 import { EmailProviderError } from './emailProviderService';
@@ -662,7 +663,7 @@ export class GmailService implements IEmailService {
   }
 
   /** The headers of mail this mailbox received since a time, newest first, without the bodies (which are read only for a reply to an email we sent). Read-only. */
-  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
+  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean; cut?: { value: boolean } }): Promise<ThreadMessage[]> {
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
     const max = Math.max(1, Math.min(query.max ?? 100, 200));
@@ -683,6 +684,8 @@ export class GmailService implements IEmailService {
       pageToken = data.nextPageToken || undefined;
       if (!pageToken) break;
     }
+    // ENG-3401: the window was not read to its end (the message cap, or the page cap with more pages left). A message at the cap counts as a cut: it cannot be told apart.
+    if (query.cut && (out.length >= max || pageToken)) query.cut.value = true;
     return out;
   }
 
@@ -694,7 +697,7 @@ export class GmailService implements IEmailService {
   }
 
   /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
-  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string } | null> {
+  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string; id: string } | null> {
     const id = String(rfc822MessageId ?? '').trim().replace(/^<|>$/g, '');
     // The id goes into a Gmail search: only a plain Message-ID is searched for, never one that could carry search operators.
     if (!id || id.length > 300 || !/^[^\s<>()"{}\\:]+$/.test(id)) return null;
@@ -717,7 +720,7 @@ export class GmailService implements IEmailService {
     const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
     // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
     const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
-    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from') };
+    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from'), id: ref.id };
   }
 
   /**
@@ -799,6 +802,14 @@ export class GmailService implements IEmailService {
         },
       }, { signal: params.signal })
     );
+
+    // ENG-3401: an outreach send is recorded by the id Gmail gave it, with the lead addresses it went to, so a reply to it can be told from a reply to any other
+    // email, and only a lead's reply counts (not a colleague on Cc who replies to all). Nothing is added to the message. Detached and bounded: the send never waits
+    // for it, and a failed record is logged and counted, never thrown (the email went out; a reply to it then stops nobody; see the dev note).
+    if (params.outreach && result.data.id) {
+      const leads = params.outreach === true ? [params.to].flat().flatMap((t) => plainMailboxList(String(t ?? ''))) : params.outreach.leads;
+      recordOutreachSent(accountId, result.data.id, userId, leads);
+    }
 
     return {
       messageId: result.data.id || '',

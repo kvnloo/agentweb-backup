@@ -21,6 +21,11 @@ jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the do-not-contact guard reads list owners in batches; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb: db } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, id === 'list-b' ? 'user-b' : ((await db.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLead: jest.fn().mockResolvedValue(undefined),
     getLeadsByListId: jest.fn(),
     findAllLeadsByEmail: jest.fn().mockResolvedValue([]),
@@ -444,7 +449,7 @@ describe('who a CRM send may reach', () => {
   });
 
   it.each([[SEND, {}], [REPLY, {}], [GROUP, {}], [GROUP_TEST, toProspect], [SEQ_TEST, toProspect]])("route %#: another customer's opt-out, or an address nobody validated, does not stop it", async (i, over) => {
-    twin({ ...OPTED_OUT, userId: 'user-b' });
+    twin({ ...OPTED_OUT, userId: 'user-b', listId: 'list-b' }); // whose a row is comes from its list
     expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
     twin({});
     expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
@@ -457,7 +462,7 @@ describe('who a CRM send may reach', () => {
       const row = { leadId: 'x', listId: 'list-9', userId: 'user-a', email };
       if (email.startsWith('gone')) return [{ ...row, ...OPTED_OUT }];
       if (email.startsWith('shared')) return Array.from({ length: 200 }, () => row);
-      if (email.startsWith('ok')) return Array.from({ length: 500 }, () => ({ ...row, ...OPTED_OUT, userId: 'user-b' })); // another customer's rows do not count
+      if (email.startsWith('ok')) return Array.from({ length: 500 }, () => ({ ...row, ...OPTED_OUT, userId: 'user-b', listId: 'list-b' })); // another customer's rows do not count
       return [email.startsWith('dead') ? { ...row, ...DEAD } : row];
     });
     const res = await send(GROUP);

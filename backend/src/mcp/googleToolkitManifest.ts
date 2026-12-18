@@ -63,15 +63,20 @@ export function isGoogleToolkitTool(name: string): name is GoogleToolkitToolName
   return (GOOGLE_TOOLKIT_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/** ENG-3464: own-key lookup, so `constructor`/`__proto__` etc. find nothing instead of a built-in. */
+function ownActions(table: Record<string, readonly string[]>, entity: string): readonly string[] {
+  return Object.prototype.hasOwnProperty.call(table, entity) ? table[entity] : [];
+}
+
 export function isGoogleGuardedWrite(name: string, args: any): boolean {
   return name === 'call_google_ads_api'
-    && (GOOGLE_GUARDED_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action));
+    && ownActions(GOOGLE_GUARDED_WRITES, String(args?.entity_type)).includes(String(args?.action));
 }
 
 /** Any write (guarded or direct): needs the write key scope, the write gate, and is metered. */
 export function isGoogleToolkitWrite(name: string, args: any): boolean {
   return isGoogleGuardedWrite(name, args) || (name === 'call_google_ads_api'
-    && (GOOGLE_DIRECT_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action)));
+    && ownActions(GOOGLE_DIRECT_WRITES, String(args?.entity_type)).includes(String(args?.action)));
 }
 
 // Arguments an external caller may send to call_google_ads_api (schema is narrowed to these).
@@ -208,7 +213,7 @@ export function assertGoogleToolkitCall(name: string, args: any): void {
   if (name === 'call_google_ads_reporting_api') return;
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if ((GOOGLE_READ_ACTIONS[entity] ?? []).includes(action)) return;
+  if (ownActions(GOOGLE_READ_ACTIONS, entity).includes(action)) return;
   if (isGoogleToolkitWrite(name, args)) return;
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Google Ads toolkit surface.`);
 }

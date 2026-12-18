@@ -37,7 +37,7 @@ jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: jest.f
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/linkedInOutreachService', () => ({ linkedInOutreachService: {} }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn(), findAllLeadsByEmail: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn(), findAllLeadsByEmail: jest.fn(), getLeadListOwners: jest.fn() },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
@@ -54,6 +54,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -108,7 +109,12 @@ const sequence = (onEmailEngagement: string[] = ['replied']) => ({
 beforeEach(() => {
   jest.resetAllMocks();
   (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([]); // ENG-3401: the address lookup before a step finds no other lead
+  // ENG-3401: the do-not-contact guard reads list owners in one batch; answered from the getLeadListById mock each test sets.
+  (crmDb.getLeadListOwners as jest.Mock).mockImplementation(async (ids: string[]) => new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const))));
   require('../services/dripNativeMailCheck').__resetNativeMailOutagesForTests();
+  // ENG-3401: an outreach send is recorded in the outreach store, and the reply-stop setting is kept a minute: an in-memory table, and a fresh read per test.
+  jest.requireActual('../services/outreachStopStore').setOutreachStoreClient(jest.requireActual('../services/__tests__/helpers/fakeOutreachStoreClient').fakeOutreachStoreClient());
+  jest.requireActual('../services/replyOptOutMode').resetReplyStopModeCache();
   const { google } = jest.requireMock('googleapis');
   google.auth.OAuth2.mockImplementation(() => ({ setCredentials: jest.fn() }));
   google.gmail.mockImplementation(() => ({
@@ -123,16 +129,18 @@ beforeEach(() => {
   };
   db.getAllDueEnrollments.mockImplementation(async () => (enrollment.status === 'active' ? [{ ...enrollment }] : []));
   db.claimEnrollment.mockResolvedValue(true);
+  db.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   db.releaseEnrollmentClaim.mockResolvedValue(undefined);
   db.snoozeEnrollment.mockResolvedValue(undefined);
-  db.completeEnrollment.mockResolvedValue(undefined);
-  db.exitEnrollment.mockImplementation(async (_id, reason) => { enrollment.status = 'exited'; enrollment.exitReason = reason; });
+  db.completeEnrollment.mockResolvedValue(true);
+  db.exitEnrollment.mockImplementation(async (_id, reason) => { enrollment.status = 'exited'; enrollment.exitReason = reason; return true; });
   // Stores what the worker records about a delivered send, as the real table would.
   db.advanceEnrollment.mockImplementation(async (...args: any[]) => {
     const [, nextStep, , channel, delivered, emailSend] = args;
     enrollment.currentStep = nextStep;
     if (delivered && channel === 'email') enrollment.lastEmailSentAt = '2026-12-01T10:00:00.500Z';
     if (emailSend) enrollment.emailSends = [...(enrollment.emailSends ?? []), emailSend];
+    return true;
   });
   db.getSequence.mockResolvedValue(sequence() as any);
   (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
@@ -163,6 +171,30 @@ async function sendStep1ThenRunStep2() {
   expect(mockSend).toHaveBeenCalledTimes(1);
   return processDueEnrollments();
 }
+
+const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
+const bounce = (status: string, diagnostic: string, forged = false, replayedTo?: string) => ({
+  ...inbound({}, ''),
+  payload: {
+    mimeType: 'multipart/report',
+    headers: header({
+      ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
+      From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      Subject: 'Delivery Status Notification (Failure)',
+      To: replayedTo ?? MAILBOX, // a genuine notice is addressed to the sender of the email it is about
+      'Content-Type': 'multipart/report; report-type=delivery-status',
+      'X-Failed-Recipients': LEAD,
+    }),
+    parts: [
+      { mimeType: 'text/plain', body: { data: b64('Your message was not delivered.') } },
+      {
+        mimeType: 'message/delivery-status',
+        parts: [{ mimeType: 'text/plain', body: { data: b64(`Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diagnostic}`) } }],
+      },
+      { mimeType: 'message/rfc822', parts: [{ mimeType: 'text/plain', body: { data: b64('user unknown spam 5.1.1') } }] },
+    ],
+  },
+});
 
 describe('native mailbox reply stops the sequence (ENG-3401)', () => {
   it('suppresses due step 2 after a direct Gmail reply when the user has no Resend domain', async () => {
@@ -245,30 +277,6 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(id).toBe('e1');
     expect(Date.parse(retryAt)).toBeGreaterThan(before);
     expect(db.releaseEnrollmentClaim).not.toHaveBeenCalled(); // would retry every tick
-  });
-
-  const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
-  const bounce = (status: string, diagnostic: string, forged = false, replayedTo?: string) => ({
-    ...inbound({}, ''),
-    payload: {
-      mimeType: 'multipart/report',
-      headers: header({
-        ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
-        From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
-        Subject: 'Delivery Status Notification (Failure)',
-        To: replayedTo ?? MAILBOX, // a genuine notice is addressed to the sender of the email it is about
-        'Content-Type': 'multipart/report; report-type=delivery-status',
-        'X-Failed-Recipients': LEAD,
-      }),
-      parts: [
-        { mimeType: 'text/plain', body: { data: b64('Your message was not delivered.') } },
-        {
-          mimeType: 'message/delivery-status',
-          parts: [{ mimeType: 'text/plain', body: { data: b64(`Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diagnostic}`) } }],
-        },
-        { mimeType: 'message/rfc822', parts: [{ mimeType: 'text/plain', body: { data: b64('user unknown spam 5.1.1') } }] },
-      ],
-    },
   });
 
   it('exits as bounced on a hard bounce, even with no reply exit configured', async () => {
@@ -534,7 +542,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 71 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString(); // unreadable every half hour since
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue');
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(db.exitEnrollment).not.toHaveBeenCalled();
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
@@ -545,7 +553,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
       const stats = await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(mockSend).toHaveBeenCalledTimes(1);
       expect(stats.exited).toBe(1);
     });
@@ -650,7 +658,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
       await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     });
 
     it('real retries land 30-35 minutes apart: a last unreadable check 40 minutes ago is still the same streak', async () => {
@@ -659,7 +667,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
       enrollment.mailDeferredAt = new Date(Date.now() - 40 * 60_000).toISOString();
       await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     });
 
     it('the 72 hours count continuous failure only: an old first failure with a gap since (checks succeeded, or it was paused) starts a new streak', async () => {
@@ -669,7 +677,98 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       enrollment.mailDeferredAt = new Date(Date.now() - 20 * 3600_000).toISOString(); // the last unreadable check was 20 hours ago
       await processDueEnrollments();
       expect(db.exitEnrollment).not.toHaveBeenCalled();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
+    });
+
+    it('a mailbox that cannot be read at all holds the step as mailbox_unreadable (the portal says why) and looks again in about six hours', async () => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(new Error('invalid_grant'));
+      mockSend.mockClear();
+      await processDueEnrollments();
+      expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+      const [id, retryAt, streak, reason] = db.snoozeEnrollment.mock.calls[0];
+      expect([id, streak, reason]).toEqual(['e1', undefined, 'mailbox_unreadable']); // a hold, not a streak: it never counts towards the 72 hours
+      // ENG-3261: written only while this pass still holds the enrollment, on the mailbox's streak fields (never the LinkedIn conversation's).
+      expect(db.snoozeEnrollment.mock.calls[0].slice(4)).toEqual(['mailbox', { step: 1, claimedAt: expect.any(String) }]);
+      expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000);
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('after such a hold, one message that cannot be read starts a streak of its own from now (the outage before is not counted)', async () => {
+      await sendStep1();
+      unreadable();
+      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() }); // the hold left no streak fields
+      await processDueEnrollments();
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it("a pass that read the mailbox and then waited on the reply check ('keep') ends the mailbox streak: a later unreadable message starts a fresh one, not an early exit", async () => {
+      // The real snoozeEnrollment writes, against an in-memory table that evaluates them as DynamoDB does; each pass reads the row back.
+      let real!: typeof dripSequenceDb;
+      let fake: any;
+      jest.isolateModules(() => {
+        const { InMemoryDynamo } = jest.requireActual('./helpers/inMemoryDynamo');
+        fake = new InMemoryDynamo({ 'AW-SequenceEnrollments': { hash: 'enrollmentId' }, 'Dev-AW-SequenceEnrollments': { hash: 'enrollmentId' } });
+        jest.doMock('aws-sdk', () => {
+          const sdk = { DynamoDB: { DocumentClient: fake.documentClient }, config: { update: jest.fn() } };
+          return { __esModule: true, default: sdk, ...sdk };
+        });
+        real = jest.requireActual('../services/dripSequenceDb').dripSequenceDb;
+      });
+      const TABLE = process.env.NODE_ENV === 'development' ? 'Dev-AW-SequenceEnrollments' : 'AW-SequenceEnrollments';
+      const stored = () => fake.items(TABLE).find((r: any) => r.enrollmentId === 'e1');
+      const T = Date.now();
+      const iso = (ms: number) => new Date(T + ms).toISOString();
+      const H = 3600_000;
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], now: T });
+      try {
+        await sendStep1();
+        // An unreadable message for 70 hours now, last seen half an hour ago.
+        fake.seed(TABLE, { ...enrollment, mailDeferredSince: iso(-70 * H), mailDeferredAt: iso(-0.5 * H) });
+        db.getAllDueEnrollments.mockImplementation(async () => (stored().status === 'active' ? [{ ...stored() }] : []));
+        db.snoozeEnrollment.mockImplementation((...a: any[]) => (real.snoozeEnrollment as any)(...a));
+        db.exitEnrollment.mockImplementation(async () => { fake.seed(TABLE, { ...stored(), status: 'exited' }); return true; });
+        // ENG-3261: the claim is written as the real one writes it, so the pass's guarded writes land under it.
+        db.claimEnrollment.mockImplementation(async (_id: string, _by: string, _stale?: number, _step?: number, claimAt?: string) => { fake.seed(TABLE, { ...stored(), claimedAt: claimAt }); return true; });
+
+        // Pass A, 30 minutes on: the mailbox is read (nothing new in the thread), then the reply-stop check fails in passing.
+        jest.setSystemTime(T + 0.5 * H);
+        const stop = jest.spyOn(require('../services/outreachStop'), 'isEnrollmentStopped').mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
+        await processDueEnrollments();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'keep', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
+        expect(stored()).not.toHaveProperty('mailDeferredSince'); // the mailbox WAS read: the streak of failed reads is over
+        expect(stored()).not.toHaveProperty('mailDeferredAt');
+        stop.mockRestore();
+
+        // Pass B, 30 minutes later: one message cannot be read. A new streak, from now.
+        jest.setSystemTime(T + 1 * H);
+        unreadable();
+        await processDueEnrollments();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
+        expect(stored()).toMatchObject({ mailDeferredSince: iso(1 * H), mailDeferredAt: iso(1 * H) });
+
+        // Pass C, 72.5 hours after the OLD streak began: still unreadable, but only 1.5 hours of it. It waits; nothing is sent, nothing ends.
+        jest.setSystemTime(T + 2.5 * H);
+        await processDueEnrollments();
+        expect(db.exitEnrollment).not.toHaveBeenCalled();
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
+        expect(stored()).toMatchObject({ status: 'active', mailDeferredSince: iso(1 * H), mailDeferredAt: iso(2.5 * H) });
+        expect(mockSend).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('when the mailbox can be read again the held step goes out (advancing it clears the hold)', async () => {
+      await sendStep1();
+      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() });
+      db.advanceEnrollment.mockClear();
+      await processDueEnrollments();
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(db.advanceEnrollment).toHaveBeenCalledTimes(1);
+      expect(db.snoozeEnrollment).not.toHaveBeenCalled();
     });
 
     it('a failed read of the lead record sends nothing and exits nothing: it is not a reason to guess which address the lead is reached at', async () => {
@@ -705,7 +804,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
   const marked = () => (crmDb.updateLead as jest.Mock).mock.calls.map((c) => [c[0], c[1], c[2].contactStatus, c[2].contactStatusReason]);
   beforeEach(() => {
     (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
-    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListById as jest.Mock).mockImplementation(async (listId: string) => ({ listId, userId: listId === 'theirs' ? 'another-customer' : 'user-1' })); // whose a row is: its list's owner
     (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
     (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([{ listId: 'list-1', leadId: 'lead-1', userId: 'user-1' }, { listId: 'list-2', leadId: 'lead-9', userId: 'user-1' }, { listId: 'theirs', leadId: 'x', userId: 'another-customer' }]);
@@ -760,11 +859,224 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 
-  it('mark: a write that keeps failing is tried three times and the enrollment still ends', async () => {
+  it('mark, replies stop outreach: a do-not-contact write that keeps failing is tried three times; the person is then kept out as "not interested" and the enrollment ends', async () => {
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+      (name === 'reply_opt_out_mode' || name === 'reply_stops_outreach_mode' ? { settingValue: 'mark' } : settingsService.getSetting(name)));
     (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
     replyWith('Unsubscribe');
     await sendStep1ThenRunStep2();
     expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
+    // ENG-3401 review: before, this ended as 'unsubscribed' with nothing recorded anywhere, so every other sequence and agent could still write to them
+    expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toMatchObject({ kind: 'not_interested', replyId: 'gm-2' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it.each(['detect', 'off'])('mark, replies stop outreach %s: a do-not-contact write that keeps failing ends the enrollment as before, and nothing else is written', async (stopMode) => {
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+      (name === 'reply_opt_out_mode' ? { settingValue: 'mark' } : name === 'reply_stops_outreach_mode' ? { settingValue: stopMode } : settingsService.getSetting(name)));
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
+    replyWith('Unsubscribe');
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
+    expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toBeNull();
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  });
+});
+
+describe('a reply to the sequence keeps the person out of all outreach (ENG-3401, setting reply_stops_outreach_mode)', () => {
+  const AUTH = 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b; spf=pass smtp.mailfrom=lead@contractor.com; dmarc=pass (p=NONE) header.from=contractor.com';
+  const replyWith = (body: string, headers: Record<string, string> = {}) => mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH, ...headers }, body)] } });
+  const REPLIED_AT = '2026-12-02T10:00:00.000Z';
+  const SCOPE = 'user:user-1'; // the owner has no organisation
+  const { setOutreachStoreClient, getStop, markStop, resumeStop } = jest.requireActual('../services/outreachStopStore');
+  const { resetReplyStopModeCache, expireReplyStopModeCache } = jest.requireActual('../services/replyOptOutMode');
+  const { fakeOutreachStoreClient } = jest.requireActual('../services/__tests__/helpers/fakeOutreachStoreClient');
+  let store: any;
+  let lead: any;
+  const setModes = (stop: string | null | Error, optOut = 'mark') => {
+    if (stop instanceof Error) expireReplyStopModeCache(); else resetReplyStopModeCache(); // an outage keeps the last good value
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) => {
+      if (name === 'reply_opt_out_mode') return { settingValue: optOut };
+      if (name !== 'reply_stops_outreach_mode') return settingsService.getSetting(name);
+      if (stop instanceof Error) throw stop;
+      return stop === null ? null : { settingValue: stop };
+    });
+  };
+  const write = () => (crmDb as any).setLeadOutreachStop as jest.Mock;
+  beforeEach(() => {
+    store = fakeOutreachStoreClient();
+    setOutreachStoreClient(store);
+    lead = { listId: 'list-1', leadId: 'lead-1', userId: 'user-1', email: LEAD };
+    (crmDb as any).setLeadOutreachStop = jest.fn().mockImplementation(async (_r: any, stop: any) => { lead.outreachStop = stop; return true; });
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async () => ({ ...lead }));
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([]);
+    (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementation(async () => [{ ...lead }]);
+    setModes('mark');
+  });
+  afterEach(() => { setOutreachStoreClient(null); resetReplyStopModeCache(); });
+
+  it.each([['with', ['replied']], ['without', [] as string[]]])('mark: a sequence %s "stop on reply" ends; the stop is the address\'s row and the contact shows a copy', async (_n, onReply) => {
+    db.getSequence.mockResolvedValue(sequence(onReply) as any);
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    expect(lead.outreachStop).toEqual({ at: REPLIED_AT, kind: 'replied' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it('mark: a bare "stop" is do-not-contact', async () => {
+    replyWith('Stop');
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatus: 'do-not-contact', contactStatusReason: 'opted-out' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  });
+
+  it('mark: a request to stop whose do-not-contact cannot be written keeps them out as "not interested"; when that fails too, nothing is sent and it is read again', async () => {
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
+    replyWith('Stop');
+    await processDueEnrollments(); // step 1
+    store.fail.put = { code: 'InternalServerError', times: 1 };
+    await processDueEnrollments(); // step 2 comes due: the reply is read
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    await processDueEnrollments(); // the next pass
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ kind: 'not_interested', replyId: 'gm-2' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  }, 15_000);
+
+  it.each([['detect', 'detect'], ['off', 'off'], ['never set', null]])('%s: exactly as before, with and without "stop on reply"', async (_n, mode) => {
+    setModes(mode);
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+    db.exitEnrollment.mockClear(); mockSend.mockClear();
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: a stop that cannot be written makes the sequence wait, and nothing is sent; the logs blame the outreach store, not the mailbox, and it is counted', async () => {
+    const { nativeStopWriteFailures } = require('../services/dripNativeMailCheck');
+    const before = nativeStopWriteFailures();
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    store.fail.put = { code: 'InternalServerError', times: 99 };
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(nativeStopWriteFailures()).toBe(before + 1);
+    const logs = (['log', 'warn', 'error'] as const).flatMap((m) => (console[m] as jest.Mock).mock.calls.flat().map(String)).join('\n');
+    expect(logs).toContain('a reply could not be recorded in the outreach store');
+    expect(logs).not.toContain('mailbox not verifiable');
+    expect(logs).not.toContain('Could not verify replies and bounces in the sending mailbox');
+  });
+
+  it('mark: a stop that cannot be written is never followed by an exit without it: a hard bounce in the next sent email of the enrollment does not end it; it waits', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    store.fail.put = { code: 'InternalServerError', times: 99 };
+    replyWith('Call me Friday');
+    await processDueEnrollments(); // step 1 goes out
+    // A second email of this enrollment, in another thread, that bounced hard: on its own it would end the enrollment as bounced.
+    enrollment.emailSends = [enrollment.emailSends[0], { ...enrollment.emailSends[0], messageId: 'gm-b', threadId: 'th-b' }];
+    const th1 = { data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH }, 'Call me Friday')] } };
+    mockThreadGet.mockImplementation(async (arg: any) => (arg.id === 'th-b' ? { data: { id: 'th-b', messages: [{ ...outbound, id: 'gm-b', threadId: 'th-b' }, bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.')] } } : th1));
+    await processDueEnrollments();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('mark: a forged sender, a colleague, an absence notice, a reply to another email, and one that only cites ours further back stop nobody', async () => {
+    for (const headers of [
+      { 'Authentication-Results': AUTH.replace('dmarc=pass', 'dmarc=fail') }, { From: 'boss@contractor.com' }, { Subject: 'Abwesenheitsnotiz: Step 1' }, { 'In-Reply-To': '<other@x>' },
+      { 'In-Reply-To': '<other@x>', References: '<out-1@mail.gmail.com> <other@x>' },
+    ] as Array<Record<string, string>>) {
+      enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+      mockSend.mockClear();
+      replyWith('ok', headers);
+      await sendStep1ThenRunStep2();
+    }
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: after a person brought them back, the old reply does not end a sequence that goes on after replies', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    await markStop(SCOPE, LEAD, { at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    await resumeStop(await getStop(SCOPE, LEAD, true), 'p');
+    replyWith('Call me Friday');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(write()).not.toHaveBeenCalled();
+  });
+
+  it('mark: a reply to other outreach ends this sequence before its first email, with no lead row marked at all; a form post afterwards does not bring them back', async () => {
+    await markStop(SCOPE, LEAD, { at: '2026-11-30T00:00:00.000Z', kind: 'replied', replyId: 'x' });
+    await processDueEnrollments();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+    enrollment = { ...enrollment, status: 'active', autoEnrolled: true, enrolledAt: '2026-12-01T00:00:00.000Z' }; // anybody can post a form with their address
+    db.exitEnrollment.mockClear();
+    await processDueEnrollments();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+  });
+
+  it('mark: when the stop cannot be read the step waits half an hour; with the setting unreadable after mark only somebody stopped is stopped', async () => {
+    store.fail.batchGet = { code: 'InternalServerError', times: 1 };
+    await processDueEnrollments();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    const wait = Date.parse(db.snoozeEnrollment.mock.calls[0][1]) - Date.now();
+    expect(wait).toBeGreaterThan(25 * 60_000);
+    expect(wait).toBeLessThan(35 * 60_000);
+
+    setModes(new Error('settings down'));
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    await markStop(SCOPE, LEAD, { at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+  });
+
+  it('with the setting unreadable and never read as mark (detect before), nobody is kept out: as before this setting', async () => {
+    setModes('detect');
+    await markStop(SCOPE, LEAD, { at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    await processDueEnrollments();
+    setModes(new Error('settings down'));
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalledWith('e1', 'replied');
+  });
+
+  it('what a sequence sends is recorded as outreach by the id Gmail gave it, and nothing is added to the message', async () => {
+    await processDueEnrollments();
+    expect(Buffer.from(mockSend.mock.calls[0][0].requestBody.raw, 'base64url').toString()).not.toMatch(/X-Send-Ref/i);
+    await new Promise((r) => setImmediate(r)); // the record is detached from the send
+    expect([...store.items.values()]).toEqual([expect.objectContaining({ pk: `outreach-sent#${encodeURIComponent(MAILBOX)}#gm-1`, userId: 'user-1', recipients: [expect.stringMatching(/^[0-9a-f]{64}$/)] })]);
+    expect(JSON.stringify([...store.items.values()])).not.toContain(LEAD); // the lead's address is kept only as a keyed digest
+  });
+
+  it('a send whose record cannot be written still counts as sent (it went out), and the failure is logged and counted', async () => {
+    const { outreachRecordFailures, resetOutreachRecordFailures } = jest.requireActual('../services/outreachStopStore');
+    resetOutreachRecordFailures();
+    store.fail.put = { code: 'InternalServerError', times: 1 };
+    await processDueEnrollments();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.advanceEnrollment).toHaveBeenCalled();
+    expect((console.warn as jest.Mock).mock.calls.map((c) => String(c[0])).join(' ')).toContain('could not record an outreach send');
+    expect(outreachRecordFailures()).toBe(1);
   });
 });
