@@ -25,7 +25,7 @@ jest.mock('../services/db', () => ({
     getLeadsByListId: jest.fn(),
     findAllLeadsByEmail: jest.fn().mockResolvedValue([]),
   },
-  orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]), getOrgById: jest.fn() },
+  orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]), getOrgById: jest.fn(async (id: string) => (['org-a', 'org-b'].includes(id) ? { orgId: id } : null)) },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
   userDb: { getUserById: jest.fn(async (id: string) => (id in mockOthers ? mockOthers[id] : mockUser.current)) },
@@ -197,7 +197,9 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     ['too long', 'x'.repeat(201)],
     ['with a line break', 'Me\nBcc: x@y.com'],
     ['with four domains written in it', 'a@one.com b@two.com c@three.com d@four.com'],
-    ['with a domain written in it that nobody may send from', 'Me at me@agentweb.pro'],
+    ['with a public mail domain written in it', 'Me at me@gmail.com'],
+    ['with an at-sign and a dot that is not ASCII', 'x@tenant-b\u3002com'],
+    ['with an at-sign and a halfwidth ideographic full stop', 'Me (sales@tenant-b\uff61com)'],
   ])('refuses a name %s without reading anything', async (_label, senderName) => {
     expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName }));
     expect(mockHolder).not.toHaveBeenCalled();
@@ -214,16 +216,52 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expect([...new Set(mockHolder.mock.calls.map((c) => c[0]))].sort()).toEqual(['one.com', 'tenant-a.com', 'two.com']);
   });
 
-  it.each([
-    ['agentweb.pro', /agentweb\.pro belongs to AgentWeb, so it cannot be used as a sending domain\. Use an address on your own domain\./],
-    ['updates.agentweb.pro', /updates\.agentweb\.pro belongs to AgentWeb/],
-    ['gmail.com', /gmail\.com is a public email service/],
-  ])('refuses %s even when the account has it on its record or holds it', async (domain, message) => {
-    mockUser.current = { ...TENANT_A, emailDomains: [{ id: 'dx', domain, status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }] };
-    mockHolders[domain] = { holderUserId: 'user-a' };
+  it('refuses gmail.com even when the account has it on its record or holds it', async () => {
+    mockUser.current = { ...TENANT_A, emailDomains: [{ id: 'dx', domain: 'gmail.com', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }] };
+    mockHolders['gmail.com'] = { holderUserId: 'user-a' };
+    const res = await send({ senderEmail: 'me@gmail.com', senderName: 'Me' });
+    expectRefused(res);
+    expect(JSON.stringify(res.body)).toMatch(/gmail\.com is a public email service/);
+  });
+
+  it.each(['agentweb.pro', 'updates.agentweb.pro'])('refuses %s to an account that has nothing to do with it, saying it belongs to AgentWeb', async (domain) => {
     const res = await send({ senderEmail: `me@${domain}`, senderName: 'Me' });
     expectRefused(res);
-    expect(JSON.stringify(res.body)).toMatch(message);
+    expect(JSON.stringify(res.body)).toMatch(new RegExp(`${domain.replace(/\./g, '\\.')} belongs to AgentWeb, so it cannot be used as a sending domain\\. Use an address on your own domain\\.`));
+    expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName: `Me (me@${domain})` }));
+  });
+
+  it.each(['agentweb.pro', 'updates.agentweb.pro'])('sends from %s for AgentWeb staff, with nothing on their record', async (domain) => {
+    mockUser.current = { ...TENANT_A, isAdmin: true };
+    const res = await send({ senderEmail: `me@${domain}`, senderName: `Me (me@${domain})` });
+    expect(res.status).toBe(200);
+    expect(mockHolder).not.toHaveBeenCalledWith(domain);
+  });
+
+  it('sends from agentweb.pro for an account that has it on its record, or whose teammate has; not once another account holds it', async () => {
+    mockUser.current = { ...TENANT_A, emailDomains: [{ id: 'dx', domain: 'agentweb.pro', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }] };
+    expect((await send({ senderEmail: 'me@agentweb.pro', senderName: 'Me' })).status).toBe(200);
+    mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com', orgId: 'org-a' };
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-s', emailDomain: 'agentweb.pro' }]);
+    expect((await send({ senderEmail: 'me@agentweb.pro', senderName: 'Me' })).status).toBe(200);
+    (resendService.sendEmail as jest.Mock).mockClear();
+    mockHolders['agentweb.pro'] = { holderUserId: 'user-x' };
+    mockOthers['user-x'] = { userId: 'user-x' };
+    expectRefused(await send({ senderEmail: 'me@agentweb.pro', senderName: 'Me' }));
+  });
+
+  it('refuses an address written in a name even with nothing before its at-sign', async () => {
+    const res = await send({ senderEmail: 'me@tenant-a.com', senderName: 'Sales @tenant-b.com' });
+    expectRefused(res);
+    expect(JSON.stringify(res.body)).toMatch(/the sender name contains an email address that is not on a sending domain registered to your account/);
+  });
+
+  it("a teammate that is a Fathom draft account lends no domain", async () => {
+    mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com', orgId: 'org-a' };
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-f', emailDomain: 'draft.com', fathomDraftAccount: true }]);
+    expectRefused(await send({ senderEmail: 'me@draft.com', senderName: 'Me' }));
+    mockUser.current = { ...TENANT_A, fathomDraftAccount: true };
+    expectRefused(await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' }));
   });
 
   it.each([
