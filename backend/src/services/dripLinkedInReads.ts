@@ -47,9 +47,29 @@ export function looksLikeLinkedInPersonId(id: unknown): id is string {
 const readsThisPass = new Map<string, number>();
 const backingOffUntil = new Map<string, number>();
 
+/** Our own LinkedIn member id per account, asked of LinkedIn at most once in one pass. A failed lookup (null) counts too: the pass does not ask again. */
+export type MemberIdCache = Map<string, Promise<string | null>>;
+let workerPassMemberIds: MemberIdCache = new Map();
+
 /** Called by the worker at the start of every pass. */
 export function startLinkedInPass(): void {
   readsThisPass.clear();
+  workerPassMemberIds = new Map();
+}
+
+/** A cache of its own for a pass that is not the worker's (the reply watch). */
+export function newMemberIdCache(): MemberIdCache {
+  return new Map();
+}
+
+/** The account's member id, looked up once per pass (the worker's, unless another cache is given). */
+export function accountMemberId(accountId: string, cache: MemberIdCache = workerPassMemberIds): Promise<string | null> {
+  let lookup = cache.get(accountId);
+  if (!lookup) {
+    lookup = Promise.resolve().then(() => linkedInOutreachService.getAccountMemberId(accountId)).then((id) => id ?? null, () => null);
+    cache.set(accountId, lookup);
+  }
+  return lookup;
 }
 
 /** Lets every account read again at once (tests, or after LinkedIn confirmed an account is fine). */

@@ -1697,7 +1697,10 @@ export class LinkedInOutreachService {
         return merged.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
       }
     }
-    const chat = opts?.oneToOne ? items.find((c) => c?.type == null) : items[0];
+    // A conversation with no type given: only when it names this person, if it names anybody (a list without the field is read as today).
+    const chat = opts?.oneToOne
+      ? items.find((c) => c?.type == null && (c.attendee_provider_id == null || c.attendee_provider_id === attendeeId))
+      : items[0];
     if (!chat) {
       this.log('getMessagesWithContact: only group conversations with this attendee', { attendeeId, account_id });
       return [];

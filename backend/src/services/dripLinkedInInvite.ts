@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'crypto';
 import { dripSequenceDb, linkedInInviteClaimKey, type LinkedInInviteClaim, type SequenceEnrollment, type SequenceStep } from './dripSequenceDb';
-import { ACCOUNT_BACKOFF_MS, backOffAccount, linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
+import { ACCOUNT_BACKOFF_MS, accountMemberId, backOffAccount, linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { leadLinkedInProfile } from '../utils/leadReachability';
 import { substituteVariables, unsupportedVariablesInStep } from '../utils/emailVariables';
@@ -71,7 +71,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     if (enrollment.linkedInAccountId) return;
     try {
       const account = accountId ?? await resolveAccount();
-      await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, { accountId: account, providerId, senderMemberId: await linkedInOutreachService.getAccountMemberId(account) });
+      await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, { accountId: account, providerId, senderMemberId: await accountMemberId(account) });
     } catch (err: any) {
       console.warn(`${label}: conversation not watched (${err?.message ?? err})`);
     }
@@ -138,7 +138,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   }
 
   // Our own LinkedIn member, for the second claim. Not known now (LinkedIn slow): the step waits rather than send with one claim fewer.
-  const senderMemberId = await linkedInOutreachService.getAccountMemberId(accountId);
+  const senderMemberId = await accountMemberId(accountId);
   if (!senderMemberId) throw new LinkedInStepWaitError('LinkedIn could not be read', LINKEDIN_STEP_RETRY_MS, 'the account\'s member id');
 
   // The one read of the profile: the connection check, the identity check and the request all use it.
