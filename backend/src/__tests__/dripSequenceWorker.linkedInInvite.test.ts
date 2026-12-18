@@ -1783,3 +1783,66 @@ describe('final review', () => {
     ]);
   });
 });
+
+describe('ENG-3261 with ENG-3401: the reply rule is read again just before the request goes out', () => {
+  const CHANGED = /changed while the request was being prepared/;
+  let stop: jest.SpyInstance;
+  let repliedNow: boolean;
+  beforeEach(() => {
+    repliedNow = false;
+    stop = jest.spyOn(require('../services/outreachStop'), 'isEnrollmentStopped').mockImplementation(async () => repliedNow);
+  });
+  afterEach(() => stop.mockRestore());
+
+  it('a reply recorded after the pass read the rule, while the request was being prepared: no request, no request claim, the slot given back; the next pass exits as replied', async () => {
+    g.paceLinkedInWrite.mockImplementation(async () => { repliedNow = true; return { refusal: null, reservedWindowStartedAt: 1 }; }); // the reply lands here
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(db.claimLinkedInInvite).not.toHaveBeenCalled();
+    expect(claims).toEqual({});
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    waiting();
+    expect(rows.e1.linkedInWaitReason).toMatch(CHANGED);
+    expect(rows.e1.lastLinkedInSentAt).toBeUndefined();
+    await tick();
+    expect(rows.e1.status).toBe('exited:replied');
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+  });
+
+  it('read again on the lead as it is now, by everyone on its profile (a LinkedIn step), after the pass\'s own read', async () => {
+    const before = lead;
+    g.paceLinkedInWrite.mockImplementation(async () => { lead = { ...lead, email: 'ada@new-address.io' }; return { refusal: null, reservedWindowStartedAt: 1 }; });
+    await tick();
+    expect(stop.mock.calls[0][1]).toBe(before);
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(2); // the pass's read, then the last check before the request
+    const [enr, readLead, scope] = stop.mock.calls[1];
+    expect(enr).toMatchObject({ enrollmentId: 'e1' });
+    expect(readLead).toBe(lead);
+    expect(scope).toEqual({ linkedin: true });
+    expect(stop.mock.invocationCallOrder[1]).toBeLessThan(li.sendInvitation.mock.invocationCallOrder[0]);
+  });
+
+  it('the rule cannot be read at the last check: not sent, nothing claimed, the slot given back; sent on a later pass that reads it', async () => {
+    let calls = 0;
+    stop.mockImplementation(async () => { calls++; if (calls === 2) throw Object.assign(new Error('throttled'), { name: 'ThrottlingException' }); return false; });
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(claims).toEqual({});
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    waiting();
+    expect(rows.e1.linkedInWaitReason).toMatch(CHANGED);
+    await tick();
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(rows.e1.currentStep).toBe(1);
+  });
+
+  it('a lead\'s profile that cannot be checked at all, found only at the last check: not sent, the step waits', async () => {
+    let calls = 0;
+    stop.mockImplementation(async () => { calls++; if (calls === 2) throw Object.assign(new Error('too many rows share this profile'), { name: 'ProfileNotCheckable' }); return false; });
+    await tick();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(claims).toEqual({});
+    waiting();
+  });
+});
