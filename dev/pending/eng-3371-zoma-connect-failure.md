@@ -1,5 +1,0 @@
-## ENG-3371: failed Zoma connects reach a waiting zoma_status (2026-12-14)
-
-- A browser connect that ends on a failure page (declined, no ad account on that login, a provider error) is stored on the AW-Users item as `zomaLastConnectFailure` (platform, page title/message, time) and cleared by the next successful connect. `zoma_status` shows it and a running `wait=true` returns on it. Harsha approved the attribute (OPS-263).
-- Only a spent authorization code goes unreported, because it is what a reloaded "connected" page sends: OAuth `invalid_grant`, or Meta OAuthException subcode 36009. `isSpentAuthorizationCode` reads `error.response.data`, so the token exchanges must keep throwing the provider's axios error (Google's `rethrowWithoutRequest` keeps `response`; Meta and LinkedIn throw it raw). Wrapping that error would make every reload look like a failure.
-- Zoma connect flows cannot be live-tested on env1: the Google OAuth client rejects env1's ngrok redirect (`redirect_uri_mismatch`), the X and LinkedIn flags are off there, and the dev Meta app disallows the domain. Test on prod with a test login.
