@@ -202,10 +202,10 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       expect(res.body.error.message).toBe('Invalid access token.');
     });
 
-    it('an empty bearer is a presented token, so it keeps the old message too', async () => {
+    it('an empty bearer carries no token, so it gets the connect steps', async () => {
       mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
       const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }, 'Bearer').expect(401);
-      expect(res.body.error.message).toBe('Missing access token.');
+      expect(res.body.error.message).toContain('Zoma is not connected');
     });
   });
 

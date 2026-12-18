@@ -8,7 +8,9 @@
   URLs in one response, and would have ended up with a production token.
 - The caller's own `?ref=` is kept on the setup URL (`validateRef`, default `connect_error`), so a client that came
   through `/mcp?ref=registry_x` is not recorded as `connect_error`.
-- A presented but bad token keeps `Invalid access token.`, and an empty `Bearer` keeps `Missing access token.`. Only
-  a request with no header at all gets the connect steps.
+- A presented but bad token keeps its own error (for example `Invalid or revoked Zoma token.`). A caller that
+  presented no token, meaning no header or `Bearer` with nothing after it, gets the connect steps.
+- The plain HTTPS routes (`/tools`, `/tools/:name/call`) keep `error: "Missing access token."` and now add the same
+  steps as `next_step`.
 - `backend/zoma-guides/` in the same PR is not imported by anything and is not run by CI. Review found problems that
   must be fixed before it is wired in (parallel requests bypass the per-IP limit; claimed tokens never expire).

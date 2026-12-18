@@ -31,7 +31,7 @@ import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '.
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
 /**
- * What an MCP caller with no Authorization header is told. The setup and poll URLs come from
+ * What a caller that presented no token is told, over MCP and over the plain HTTPS routes. The setup and poll URLs come from
  * getBackendUrl(), the same source as the WWW-Authenticate challenge, so a staging server never
  * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
  * device-flow sign-up is credited to the listing it came from.
@@ -45,9 +45,14 @@ export function zomaNotConnectedMessage(ref?: string | null): string {
     `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise.`,
     '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
     `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
-    '4. When it returns access_token, add it to this MCP server as "Authorization: Bearer <access_token>" and call zoma_status. Never show the token.',
+    '4. When it returns access_token, send it as "Authorization: Bearer <access_token>" (in an MCP client, add it to this server) and call zoma_status. Never show the token.',
     `Full steps: ${api}/api/meta-toolkit/skill.md`,
   ].join('\n');
+}
+
+/** No header at all, or "Bearer" with nothing after it (an unset token variable). */
+function isNotConnected(error: MetaToolkitAuthError, authorization: string | undefined): boolean {
+  return error.status === 401 && error.message === 'Missing access token.' && (!authorization || /^\s*Bearer\s*$/i.test(authorization));
 }
 
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
@@ -57,6 +62,9 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
   if (error instanceof MetaToolkitAuthError) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
+    if (isNotConnected(error, res.req.headers.authorization)) {
+      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref)) });
+    }
     return res.status(error.status).json({ error: error.message });
   }
   if (error instanceof MetaToolkitRefusal) {
@@ -422,7 +430,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
-      if (error.status === 401 && !req.headers.authorization && message === 'Missing access token.') {
+      if (isNotConnected(error, req.headers.authorization)) {
         return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref)), 401);
       }
       return rpcError(res, id, -32001, message, error.status);
