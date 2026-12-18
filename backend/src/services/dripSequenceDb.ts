@@ -22,6 +22,7 @@ import { v4 as uuidv4 } from 'uuid';
 import AWS from 'aws-sdk';
 import dotenv from 'dotenv';
 import path from 'path';
+import { heldSenderSetting } from './heldStepNote';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -123,7 +124,9 @@ export interface SequenceStep {
 export interface HeldStepNote {
   senderId: string;   // the sender it was to go out through
   wording: string;    // heldStepKey of the step
-  configured: string; // the step's own sender setting when it was held ('' = the default sender)
+  configured: string; // the step's own sender setting when it was first held ('' = the default sender)
+  /** Every sender setting it was held under, as heldSenderSetting tags (a step naming the refused sender and a step using it as the default share the note). */
+  configuredAll?: string[];
   stepNumber: number; // when it was held: the email shows the step's number at the time it is sent
   problem: string;    // the reason the sender was refused, as the customer reads it
   heldAt: string;
@@ -794,8 +797,9 @@ const conditionFailed = (err: any) => err?.code === 'ConditionalCheckFailedExcep
  * ENG-3401: records that this step was held because this sender may not be used (key: heldNoteKey). True when it is new: the owner is to be told. An existing
  * note keeps its state; only its reason is brought up to date when it changed (the owner is not told again for that).
  */
-async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<HeldStepNote, 'heldAt' | 'toldAt'>): Promise<boolean> {
-  const entry: HeldStepNote = { ...note, heldAt: now() };
+async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<HeldStepNote, 'heldAt' | 'toldAt' | 'configuredAll'>): Promise<boolean> {
+  const tag = heldSenderSetting(note.configured);
+  const entry: HeldStepNote = { ...note, configuredAll: [tag], heldAt: now() };
   const write = () => dynamodb.update({
     TableName: SEQUENCES_TABLE,
     Key: { sequenceId },
@@ -810,6 +814,19 @@ async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<Hel
       return true;
     } catch (err: any) {
       if (conditionFailed(err)) {
+        try {
+          // Another sender setting under which the same step wording is held with the same sender: added, so that step is listed too.
+          await dynamodb.update({
+            TableName: SEQUENCES_TABLE,
+            Key: { sequenceId },
+            UpdateExpression: 'SET senderRefusals.#k.configuredAll = list_append(if_not_exists(senderRefusals.#k.configuredAll, :none), :tag)',
+            ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND NOT contains(senderRefusals.#k.configuredAll, :setting)',
+            ExpressionAttributeNames: { '#k': key },
+            ExpressionAttributeValues: { ':none': [], ':tag': [tag], ':setting': tag },
+          }).promise();
+        } catch (e: any) {
+          if (!conditionFailed(e)) throw e;
+        }
         try {
           await dynamodb.update({
             TableName: SEQUENCES_TABLE,

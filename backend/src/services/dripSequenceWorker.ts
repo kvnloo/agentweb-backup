@@ -11,6 +11,7 @@
  *      d. Otherwise: send the email via Resend, advance to next step (or complete)
  */
 
+import { heldSenderSetting } from './heldStepNote';
 import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
@@ -212,9 +213,9 @@ async function runDuePass(): Promise<DripPassStats> {
         const where = unavailable ? undefined : refusedAt.get(err);
         if (where) {
           // Written once per pass, and not when the sequence as read already shows this note with this reason; the owner is told while it is untold.
-          const passKey = `${enrollment.sequenceId}|${where.key}`;
+          const passKey = `${enrollment.sequenceId}|${where.key}|${where.configured}`;
           const known = where.known;
-          if (!notedThisPass.has(passKey) && !(known && known.problem === err.message)) {
+          if (!notedThisPass.has(passKey) && !(known && known.problem === err.message && heldUnder(known, where.configured))) {
             await dripSequenceDb.noteSenderRefusal(enrollment.sequenceId, where.key, {
               senderId: where.senderId, wording: where.wording, configured: where.configured, stepNumber: where.stepNumber, problem: err.message,
             }).catch((e) => console.error(`[dripWorker] Could not note a held step of sequence ${enrollment.sequenceId}:`, withoutAddresses(e)));
@@ -477,7 +478,7 @@ async function processEnrollment(
     const configured = String(step.senderId ?? '');
     for (const [key, note] of Object.entries(sequence.senderRefusals)) {
       if (note.wording !== wording) continue;
-      if (note.senderId === via || note.configured === configured || !heldStepsOf(sequence, note).length) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
+      if (note.senderId === via || heldUnder(note, configured) || !heldStepsOf(sequence, note).length) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
     }
   }
 }
@@ -509,9 +510,14 @@ const HELD_STEP_EMAIL_TIMEOUT_MS = 30 * 1000;
 /** All owner emails of one pass together take at most this long; the rest wait for the next pass. Sends never wait on more than this. */
 const HELD_STEP_EMAILS_PER_PASS_MS = 60 * 1000;
 
-/** ENG-3401: the steps a note is about now: same wording, with the sender setting it was held with (or naming the refused sender). */
+/** ENG-3401: whether a note was held under this sender setting ('' = the default sender). */
+function heldUnder(note: HeldStepNote, configured: string): boolean {
+  return (note.configuredAll ?? [heldSenderSetting(note.configured)]).includes(heldSenderSetting(configured));
+}
+
+/** ENG-3401: the steps a note is about now: same wording, with a sender setting it was held under (or naming the refused sender). */
 function heldStepsOf(sequence: Pick<DripSequence, 'steps'>, note: HeldStepNote): SequenceStep[] {
-  return (sequence.steps ?? []).filter((st) => heldStepKey(st) === note.wording && (String(st.senderId ?? '') === note.configured || st.senderId === note.senderId));
+  return (sequence.steps ?? []).filter((st) => heldStepKey(st) === note.wording && (heldUnder(note, String(st.senderId ?? '')) || st.senderId === note.senderId));
 }
 
 const stepsLabel = (numbers: number[]) => (numbers.length === 1 ? `Step ${numbers[0]}` : `Steps ${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]}`);
@@ -540,20 +546,23 @@ async function tellOwnerOfHeldSteps(ownerId: string, sequenceIds: string[], time
   try {
     const parts: Array<{ sequenceId: string; name: string; lease: string; untold: Array<{ key: string; senderId: string; numbers: number[]; problem: string }> }> = [];
     for (const sequenceId of sequenceIds) {
-      const sequence = await dripSequenceDb.getSequence(sequenceId, true);
-      if (!sequence?.senderRefusals) continue;
-      const untold: (typeof parts)[number]['untold'] = [];
-      for (const [key, note] of Object.entries(sequence.senderRefusals)) {
-        // The steps this note is about now: same wording, with the sender setting it was held with (or naming the refused sender).
-        const sharing = heldStepsOf(sequence, note);
-        if (sharing.length === 0) { await dripSequenceDb.clearSenderRefusal(sequenceId, key); continue; } // edited, re-sent or deleted since
-        if (!note.toldAt) untold.push({ key, senderId: note.senderId, numbers: sharing.map((st) => Number(st.stepNumber)).sort((a, b) => a - b), problem: note.problem });
+      try { // one sequence that cannot be read or leased never stops the owner's email about the others
+        const sequence = await dripSequenceDb.getSequence(sequenceId, true);
+        if (!sequence?.senderRefusals || sequence.userId !== ownerId) continue; // only the sequence's own owner is emailed about it
+        const untold: (typeof parts)[number]['untold'] = [];
+        for (const [key, note] of Object.entries(sequence.senderRefusals)) {
+          const sharing = heldStepsOf(sequence, note);
+          if (sharing.length === 0) { await dripSequenceDb.clearSenderRefusal(sequenceId, key); continue; } // edited, re-sent or deleted since
+          if (!note.toldAt) untold.push({ key, senderId: note.senderId, numbers: sharing.map((st) => Number(st.stepNumber)).sort((a, b) => a - b), problem: note.problem });
+        }
+        if (untold.length === 0) continue;
+        const lease = await dripSequenceDb.claimSenderRefusalEmail(sequenceId);
+        if (!lease) continue; // one went out in the last 24 hours, or one was started in the last hour
+        untold.sort((a, b) => a.numbers[0] - b.numbers[0]);
+        parts.push({ sequenceId, name: alertSequenceName(sequence.name), lease, untold });
+      } catch (e) {
+        console.error(`[dripWorker] Could not read the held steps of sequence ${sequenceId}; its owner is told about the others:`, withoutAddresses(e));
       }
-      if (untold.length === 0) continue;
-      const lease = await dripSequenceDb.claimSenderRefusalEmail(sequenceId);
-      if (!lease) continue; // one went out in the last 24 hours, or one was started in the last hour
-      untold.sort((a, b) => a.numbers[0] - b.numbers[0]);
-      parts.push({ sequenceId, name: alertSequenceName(sequence.name), lease, untold });
     }
     if (parts.length === 0) return;
     const owner = await userDb.getUserById(ownerId);
@@ -573,7 +582,10 @@ async function tellOwnerOfHeldSteps(ownerId: string, sequenceIds: string[], time
       .then(() => emailService.sendEmail(owner.email, subject, lines.join('\n\n'), lines.map((l) => `<p>${escapeHtml(l)}</p>`).join('')))
       .then(async (outcome) => {
         if (outcome === 'failed') return 'failed' as const;
-        for (const p of parts) await dripSequenceDb.markSenderRefusalsTold(p.sequenceId, p.lease, p.untold.map(({ key, senderId }) => ({ key, senderId })));
+        for (const p of parts) {
+          await dripSequenceDb.markSenderRefusalsTold(p.sequenceId, p.lease, p.untold.map(({ key, senderId }) => ({ key, senderId })))
+            .catch((e) => console.error(`[dripWorker] Could not mark the held steps of sequence ${p.sequenceId} told:`, withoutAddresses(e)));
+        }
         return 'sent' as const;
       })
       .catch((e) => { console.error(`[dripWorker] Owner email about held steps (${parts.length} sequence(s)) failed:`, withoutAddresses(e)); return 'failed' as const; });
