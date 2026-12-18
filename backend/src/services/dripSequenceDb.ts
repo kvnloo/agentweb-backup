@@ -866,7 +866,7 @@ async function snoozeEnrollment(
   mailboxUnreadable?: 'continue' | 'restart' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
-  /** Whose streak `mailboxUnreadable` is about. */
+  /** ENG-3261: whose streak `mailboxUnreadable` is about. */
   unreadable: 'mailbox' | 'linkedIn' = 'mailbox',
 ): Promise<void> {
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
@@ -876,7 +876,7 @@ async function snoozeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt${over}, heldReason, heldAt`
+      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
       : heldReason
         ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'
         : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
@@ -1065,8 +1065,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
