@@ -1345,7 +1345,8 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
   if (!Array.isArray(steps) || steps.length === 0) return { error: 'steps must be a non-empty array' };
   const mapped: any[] = [];
   for (const [i, raw] of steps.entries()) {
-    const s: any = raw ?? {};
+    // Model-built clients often send null or '' for options they do not use: not set, so left out (the route takes the default).
+    const s: any = Object.fromEntries(Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([, v]) => !(v === null || (typeof v === 'string' && v.trim() === ''))));
     const channel = s.channel ?? 'email';
     const delayDays = Number(s.delay_days ?? 0);
     if (!Number.isFinite(delayDays) || delayDays < 0) return { error: `steps[${i}].delay_days must be a non-negative number` };

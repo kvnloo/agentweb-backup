@@ -85,7 +85,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   const profileKey = linkedInInviteClaimKey.byProfile(userId, url);
 
   // Passed over because you and this person are in touch on LinkedIn already: they may answer there, so that conversation is watched like one this step
-  // began. Never a profile read of its own: the person's LinkedIn id is kept when it is known, and found by the reply check otherwise.
+  // began. The person's LinkedIn id is kept when it is known (the reply watch follows only people whose id it has); else the worker's reply check finds it.
   const watch = async (accountId: string | null, providerId?: string): Promise<void> => {
     if (enrollment.linkedInAccountId) return;
     try {
@@ -153,8 +153,21 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   const { getConnectionByProfileUrlAndAccount } = await import('./unipileConnectionsDb');
   const connection = await getConnectionByProfileUrlAndAccount(url, accountId);
   if (connection) {
-    // The connection list keeps the person's LinkedIn id: kept for the reply check when it has the form a conversation shows (else found by a counted read).
-    await watch(accountId, looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined);
+    // The connection list keeps the person's LinkedIn id: kept when it has the form a conversation shows. An older row keeps another form: one counted read
+    // finds the id, so the reply watch follows them like anyone else (it would otherwise miss a reply there once the sequence has no step left to check it).
+    let providerId: string | undefined = looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined;
+    if (!providerId) {
+      try {
+        const found = (await readLinkedInProfile(url, accountId))?.provider_id;
+        if (typeof found === 'string' && found) providerId = found;
+      } catch (err: any) {
+        if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING : TOO_MANY_WAITING, err.retryMs);
+        const kind = linkedInErrorKind(err);
+        // Gone from LinkedIn: no conversation to watch, passed over as connected. Anything else: the step waits, like the request's own read.
+        if (kind !== 'recipient') throw new LinkedInStepWaitError(kind === 'account' ? NOT_ACCEPTING : 'LinkedIn could not be read', kind === 'account' ? ACCOUNT_BACKOFF_MS : LINKEDIN_STEP_RETRY_MS, err);
+      }
+    }
+    await watch(accountId, providerId);
     return passOver(ALREADY_CONNECTED);
   }
   const { getSentInvitationByProfileUrlAndAccount, profileUrlFromPublicId } = await import('./unipileSentInvitationsDb');
