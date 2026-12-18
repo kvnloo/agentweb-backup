@@ -50,7 +50,12 @@ const defaultDeps: MetaAdAccountsDeps = {
       const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
       const params = new URLSearchParams({ fields, access_token: accessToken });
       const res = await fetch(`${base}/act_${accountId}?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
-      const body: any = await res.json().catch(() => ({}));
+      // An error status may carry no JSON; a 200 must. An unparseable or non-object 200 is a
+      // failed read (the per-account catch reports UNREADABLE), never an empty account.
+      const body: any = await res.json().catch(() => (res.ok ? undefined : {}));
+      if (res.ok && (!body || typeof body !== 'object' || Array.isArray(body))) {
+        throw new Error('Meta returned an unreadable response');
+      }
       if (!res.ok || body?.error) {
         const err: any = new Error(String(body?.error?.message || `HTTP ${res.status}`));
         err.metaError = body?.error ? { code: body.error.code, message: body.error.message } : null;

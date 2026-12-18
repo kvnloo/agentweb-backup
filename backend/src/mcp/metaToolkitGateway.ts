@@ -794,16 +794,19 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // answers "pass account_id", and this is how a caller finds the ids. It takes no account
   // argument, so it cannot be pointed at an account the caller has not connected.
   if (request.toolName === AD_ACCOUNTS_TOOL_NAME) {
-    return withMetaToolkitBackoff(false, deps.sleep, async () => {
+    // Metered on what the backoff wrapper returns, not inside it: a per-account read that hit a
+    // Meta rate limit is caught by the runner, and the wrapper then swaps the whole result for
+    // the rate-limit one. That call failed and must not be charged.
+    const outcome = await withMetaToolkitBackoff(false, deps.sleep, async () => {
       const now = deps.now();
       const connected = (await deps.listAccounts(caller.userId))
         .filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now))
         .map((a) => ({ accountId: META_PROVIDER.accountIds(a)[0], name: (a as any).account_name, currency: (a.config as any)?.currency, accessToken: (a.config as any)?.access_token }))
         .filter((a) => !!a.accountId);
-      const result = await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args);
-      await meter('meta');
-      return stripCredentials(result);
+      return stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args));
     });
+    await meter('meta', outcome);
+    return outcome;
   }
   const metaWrite = audienceTool ? isAudienceWriteRequest(args)
     : isCreativeAssetRequest(request.toolName, args) || isGuardedWriteRequest(request.toolName, args)

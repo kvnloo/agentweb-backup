@@ -36,6 +36,7 @@ import {
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaToolkitManifest';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
+import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
 import { ZOMA_META_PARITY_MATRIX, summarizeParity } from '../mcp/zomaMetaParityMatrix';
@@ -151,6 +152,57 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect((deps.recordUsage as jest.Mock).mock.calls[0][0]).toMatchObject({ toolName: 'ads_get_ad_accounts', platform: 'meta', userId: 'user-1' });
       expect(deps.execute).not.toHaveBeenCalled();
       expect(JSON.stringify(out)).not.toContain('SECRET_TOKEN');
+    });
+
+    it('a 200 with malformed JSON is UNREADABLE for that account, not an account with an unknown status', async () => {
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
+        ? { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }
+        : { ok: true, status: 200, json: async () => GRAPH }) as any);
+      const out: any = await call(makeDeps());
+      expect(out.accounts[0]).toMatchObject({ account_id: '111', status: 'ACTIVE' });
+      expect(out.accounts[1]).toMatchObject({ account_id: '222', status: 'UNREADABLE', read_error: 'Meta returned an unreadable response' });
+    });
+
+    it('a 200 whose JSON is not an object (null) is UNREADABLE too', async () => {
+      fetchSpy.mockImplementation(async (url: any) => ({ ok: true, status: 200, json: async () => (String(url).includes('act_222') ? null : GRAPH) }) as any);
+      const out: any = await call(makeDeps());
+      expect(out.accounts.map((a: any) => a.status)).toEqual(['ACTIVE', 'UNREADABLE']);
+    });
+
+    it('every read a malformed 200: refused and not metered as a success', async () => {
+      fetchSpy.mockImplementation(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad'); } }) as any);
+      const deps = makeDeps();
+      await expect(call(deps)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+      expect(deps.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('an error status with no JSON body still reports the HTTP status', async () => {
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
+        ? { ok: false, status: 502, json: async () => { throw new SyntaxError('bad'); } }
+        : { ok: true, status: 200, json: async () => GRAPH }) as any);
+      const out: any = await call(makeDeps());
+      expect(out.accounts[1]).toMatchObject({ status: 'UNREADABLE', read_error: 'HTTP 502' });
+    });
+
+    it('a rate limit the runner swallowed on one account returns the rate-limit result and is not charged', async () => {
+      // Graph answers 429 on every read; the runner catches the per-account throw and returns normally.
+      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 }));
+      const recordFailure = jest.fn().mockResolvedValue(undefined);
+      const deps = makeDeps({
+        sleep: jest.fn().mockResolvedValue(undefined),
+        recordFailure: recordFailure as any,
+        runAdAccountsTool: (async () => {
+          await toolkitMetaFetch('https://graph.facebook.com/v25.0/act_222?fields=name').catch(() => undefined);
+          return { accounts: [{ account_id: '111', status: 'ACTIVE' }, { account_id: '222', status: 'UNREADABLE' }], count: 2 };
+        }) as any,
+      });
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ success: false, rate_limited: true });
+      expect(out.accounts).toBeUndefined();
+      expect(deps.recordUsage).not.toHaveBeenCalled();
+      await new Promise((r) => setImmediate(r));
+      expect(recordFailure).toHaveBeenCalledTimes(1);
+      expect(recordFailure.mock.calls[0][0]).toMatchObject({ toolName: 'ads_get_ad_accounts', platform: 'meta' });
     });
 
     it('leaves out a revoked or expired connection and anything that is not a Meta ad account', async () => {
