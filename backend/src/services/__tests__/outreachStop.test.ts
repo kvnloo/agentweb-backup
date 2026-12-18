@@ -280,6 +280,34 @@ describe('bringing back', () => {
     expect(await stoppedOf(['owner'], [PAT])).toEqual([PAT]);
   });
 
+  it('two people bring them back at the same moment: one lifts the stop, the other finds it already lifted (no failure); a stop that stays still fails', async () => {
+    await reply(1);
+    // Both read the stop before either writes: the second write loses its condition.
+    const update = store.update;
+    let gate!: () => void;
+    const bothRead = new Promise<void>((resolve) => { gate = resolve; });
+    let waiting = 0;
+    store.update = (p: any) => ({ promise: async () => { if (++waiting === 2) gate(); await bothRead; return update(p).promise(); } });
+    const [one, two] = await Promise.all([resumeOutreach(['owner'], find('a'), 'p1'), resumeOutreach(['owner'], find('a'), 'p2')]);
+    expect([one, two].sort((x, y) => y.resumed - x.resumed)).toEqual([{ resumed: 1, failed: 0 }, { resumed: 0, failed: 0 }]);
+    expect(await stoppedOf(['owner'], [PAT])).toEqual([]);
+    // A stop still active after the lost write (a new reply in the same scope): failed, as before.
+    store.update = update;
+    jest.setSystemTime(Date.parse(T(130)));
+    await reply(120);
+    store.update = (p: any) => ({ promise: async () => { await markStop('org:org', PAT, { at: T(125), kind: 'replied', replyId: 'later' }); return update(p).promise(); } });
+    expect(await resumeOutreach(['owner'], find('a'), 'p3')).toEqual({ resumed: 0, failed: 1 });
+    // The re-read fails: failed.
+    store.update = update;
+    const get = store.batchGet;
+    let written = false;
+    store.batchGet = (p: any) => ({ promise: async () => { if (written) throw new Error('down'); return get(p).promise(); } });
+    store.update = (p: any) => ({ promise: async () => { await markStop('org:org', PAT, { at: T(126), kind: 'replied', replyId: 'later2' }); written = true; return update(p).promise(); } });
+    expect((await resumeOutreach(['owner'], find('a'), 'p4')).failed).toBe(1);
+    store.batchGet = get;
+    store.update = update;
+  });
+
   it('a member\'s own older stop is lifted with the organisation\'s: both are read for them, so both must go', async () => {
     await reply(3);
     await markStop('user:mate', PAT, { at: T(1), kind: 'replied', replyId: 'solo-days' });
