@@ -60,9 +60,9 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
 
   it('matches the prices it versions — bump LLM_PRICE_BOOK_VERSION and this pin together', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
-      version: '2026-11-15',
-      // Sonnet 5.5 cache reads corrected from $0.20/M to the provider's $0.10/M.
-      fingerprint: '669a45de042e3931',
+      version: '2026-12-18',
+      // Sonnet 5 corrected from $3/$15 to its permanent $2/$10 list price.
+      fingerprint: 'f7be22e8ad83e07b',
     });
   });
 });
@@ -185,7 +185,9 @@ describe('llmPricing', () => {
      */
     it('prices the Claude 5 generation under its exact registry id', () => {
       expectRate('anthropic.claude-opus-5', 5, 25);
-      expectRate('anthropic.claude-sonnet-5', 3, 15);
+      // $2/$10 is Sonnet 5's standard price; the planned 2026-09-01 rise to $3/$15
+      // was cancelled (platform.claude.com/docs/en/about-claude/pricing, footnote 3).
+      expectRate('anthropic.claude-sonnet-5', 2, 10);
       expectRate('anthropic.claude-haiku-4-5-20251001-v1:0', 1, 5);
     });
 

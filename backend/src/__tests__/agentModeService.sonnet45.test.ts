@@ -76,9 +76,20 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
   });
 
   describe('Model registry', () => {
-    it('should include Claude Sonnet 4.5 in the supported models', async () => {
-      const models = await agentModeService.getSupportedModels();
-      expect(models).toContain('anthropic.claude-sonnet-4-5-20250929-v1:0');
+    // 2026-12-18: Sonnet 4.5 is retired (Claude API 2026-11-30; Bedrock extended
+    // access 2027-01-08). It leaves the picker, and pins on it resolve to Sonnet 5.
+    it.each([true, false])('no longer offers retired Claude Sonnet 4.5 (isAdmin=%s)', async (isAdmin) => {
+      const models = await agentModeService.getSupportedModels(isAdmin);
+      expect(models).not.toContain('anthropic.claude-sonnet-4-5-20250929-v1:0');
+      expect(models).toContain('anthropic.claude-sonnet-5');
+    });
+
+    it('resolves a session/schedule pinned to Sonnet 4.5 to Sonnet 5 without a default-model fallback', () => {
+      expect(agentModeService.resolveGenerationModel('anthropic.claude-sonnet-4-5-20250929-v1:0')).toEqual({
+        model: 'anthropic.claude-sonnet-5',
+        fellBack: false,
+        requestedModel: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+      });
     });
 
     it('should include Claude Sonnet 4.6 in the supported models', async () => {
@@ -323,7 +334,6 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
     describe('2026-08-19 — legacy flag + GPT-5.6 (Sol/Terra/Luna) addition', () => {
       const LEGACY_IDS = [
         'gpt-5.4',
-        'anthropic.claude-sonnet-4-5-20250929-v1:0',
         'anthropic.claude-sonnet-4-6',
         'anthropic.claude-opus-4-6-v1',
         'anthropic.claude-opus-4-8',
@@ -470,7 +480,6 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
         'openrouter/moonshotai/kimi-k2.7-code',
         'anthropic.claude-opus-4-6-v1',
         'gpt-5.4-nano',
-        'anthropic.claude-sonnet-4-5-20250929-v1:0',
         'gemini-3-flash-preview',
         'gemini-3.1-flash-lite',
         'openrouter/z-ai/glm-4.7-flash',
@@ -927,14 +936,9 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
       });
     });
 
-    it('should have temperature support enabled for Sonnet 4.5', async () => {
+    it('keeps no registry row for retired Sonnet 4.5 (the alias is the only path)', () => {
       const llmModels = (agentModeService as any).llmModels;
-      expect(llmModels['anthropic.claude-sonnet-4-5-20250929-v1:0'].supportsTemperature).toBe(true);
-    });
-
-    it('should have null client initially for Sonnet 4.5 (lazy-loaded)', () => {
-      const llmModels = (agentModeService as any).llmModels;
-      expect(llmModels['anthropic.claude-sonnet-4-5-20250929-v1:0'].client).toBeNull();
+      expect(Object.prototype.hasOwnProperty.call(llmModels, 'anthropic.claude-sonnet-4-5-20250929-v1:0')).toBe(false);
     });
 
     it('should have null client initially for Sonnet 4.6 (lazy-loaded)', () => {
