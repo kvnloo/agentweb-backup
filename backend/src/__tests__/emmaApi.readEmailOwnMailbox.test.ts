@@ -21,7 +21,8 @@ jest.mock('../services/tokenUsageService', () => ({
     effectiveAllowance: null, percentUsed: 0, month: '2026-10',
   }),
 }));
-jest.mock('../services/chatbotService', () => ({ chatbotDb: {} }));
+const mockGetChatSession = jest.fn();
+jest.mock('../services/chatbotService', () => ({ chatbotDb: { getChatSession: (...a: any[]) => mockGetChatSession(...a) } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
 
 const mockListEmails = jest.fn();
@@ -267,3 +268,37 @@ describe('POST /api/emma/email send and the mailbox daily limit (ENG-3401)', () 
   });
 });
 
+
+describe('acknowledge_unverified is a person\'s yes', () => {
+  const send = (claims: Record<string, unknown>, session?: string) => {
+    const signed = jwt.sign({ userId: 'caller-1', email: 'caller@example.com', isAdmin: false, ...claims }, SECRET, { expiresIn: 300 });
+    const req = request(app).post('/api/emma/email').set('Authorization', `Bearer ${signed}`);
+    if (session) req.set('X-AgentWeb-Session', session);
+    return req.send({ action: 'send', account_id: 'acct-1', to: 'lead@x.com', subject: 's', body: 'b', acknowledge_unverified: true });
+  };
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockRecipientTrust.mockResolvedValue([{ address: 'lead@x.com', trust: 'unvalidated' }]);
+    mockSendEmail.mockResolvedValue({ messageId: 'm1' });
+    mockGetChatSession.mockImplementation(async (id: string) => {
+      if (id === 'unreadable') throw new Error('throttled');
+      return ({ chat: { userId: 'caller-1', sessionType: 'regular' }, old: { userId: 'caller-1' }, run: { userId: 'caller-1', sessionType: 'scheduled' }, mail: { userId: 'caller-1', sessionType: 'emma-email' }, image: { userId: 'caller-1', sessionType: 'image-generation', pageIdentifier: 'agent-mode' }, video: { userId: 'caller-1', sessionType: 'video-generation', pageIdentifier: 'agent-mode' }, report: { userId: 'caller-1', sessionType: 'report_generation', pageIdentifier: 'agent-mode' }, reportRun: { userId: 'caller-1', sessionType: 'report_generation' }, mirror: { userId: 'caller-1', sessionType: 'image-generation', pageIdentifier: 'onboarding-ad-image' }, other: { userId: 'caller-2' } } as any)[id] ?? null;
+    });
+  });
+  afterEach(() => { mockRecipientTrust.mockResolvedValue([]); });
+
+  it.each([['no session named', undefined], ['a scheduled run', 'run'], ['a run answering an email', 'mail'], ['a report the server made by itself', 'reportRun'], ['an image session nobody opened', 'mirror'], ["another user's session", 'other'], ['an unknown session', 'nope'], ['a session that cannot be read', 'unreadable']])(
+    "is not taken from an agent's call with %s", async (_n, session) => {
+      const res = await send({ _svc: true }, session);
+      expect(res.status).toBe(428);
+      expect(res.body.message).toContain('There is no user in this run to ask');
+      expect(mockSendEmail).not.toHaveBeenCalled();
+    });
+
+  it.each([['an agent in an ordinary chat', { _svc: true }, 'chat'], ['an agent in a chat with no recorded type', { _svc: true }, 'old'], ['an agent in an image session a person opened', { _svc: true }, 'image'], ['an agent in a video session a person opened', { _svc: true }, 'video'], ['an agent in a report session a person opened', { _svc: true }, 'report'], ["the person's own login", {}, undefined], ['their own login, whatever session header it sends', {}, 'run']])(
+    'is taken from %s', async (_n, claims, session) => {
+      const res = await send(claims, session);
+      expect(res.status).toBe(200);
+      expect(mockSendEmail).toHaveBeenCalledTimes(1);
+    });
+});

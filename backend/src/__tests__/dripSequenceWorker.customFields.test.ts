@@ -36,7 +36,7 @@ jest.mock('../services/linkedInOutreachService', () => ({
 }));
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 

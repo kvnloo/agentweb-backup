@@ -18,6 +18,12 @@ jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: (...args: any[]) => mockBootstrapEmailProviders(...args),
 }));
 
+// ENG-3401: a Resend sender must be on a domain registered to the account.
+jest.mock('../services/db', () => ({
+  userDb: { getUserById: jest.fn(async () => ({ userId: 'u1', emailDomains: [{ domain: 'acme.com' }] })) },
+  orgDb: { getOrgMembers: jest.fn(async () => []) },
+}));
+
 const mockReserveSend = jest.fn();
 const mockReleaseSend = jest.fn();
 jest.mock('../services/senderUsageTrackerFactory', () => ({

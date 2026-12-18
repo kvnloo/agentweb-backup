@@ -55,10 +55,13 @@ jest.mock('../services/db', () => ({
     updateLeadEngagement: jest.fn(),
     deleteLeadEngagement: jest.fn(),
     getLeadEngagementCount: jest.fn(),
+    findAllLeadsByEmail: jest.fn().mockResolvedValue([]), // ENG-3401: every recipient is looked up across the account
   },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
-  userDb: { getUserById: jest.fn() },
+  // ENG-3401: the sender's domain is the account's own.
+  userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'test.com' }] }) },
+  orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
 
 jest.mock('../services/emailEventsDb', () => ({
