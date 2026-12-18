@@ -15,6 +15,7 @@
 import { MetaToolkitRefusal } from '../metaToolkitErrors';
 import { buildYouTubeCreateOperations, YOUTUBE_OPTED_OUT_AUTOMATIONS } from '../youtubeAdsWriteOperations';
 import { readBackCreate } from '../youtubeAdsWriteReadBack';
+import { CRITERIA_READ_LIMIT } from '../youtubeAdsWriteQueries';
 import {
   normalizeCurrency,
   validateYouTubeWriteShape,
@@ -585,5 +586,56 @@ describe('readBackCreate: the audience is claimed only when it is the one this c
     }) });
     expect(r).toMatchObject({ verification: 'MISMATCH', audienceAttached: false });
     expect(r.problems).toEqual(['locations missing: 2840', 'languages missing: 1000', 'the audience is not attached to the ad group']);
+  });
+});
+
+// ENG-3440: the read-back cases the suites above did not pin.
+describe('readBackCreate: bidding, targeting that is too wide, and a criteria list too long to trust (ENG-3440)', () => {
+  it('Maximize conversions with no target CPA reads back as MAXIMIZE_CONVERSIONS: CONFIRMED; TARGET_CPA there is MISMATCH', async () => {
+    const create = { bidding_strategy: 'MAXIMIZE_CONVERSIONS' };
+    const withBidding = (type: string) => tampered((a) => { a.campaign[0].campaign.biddingStrategyType = type; });
+    expect(await readBack({ create, account: withBidding('MAXIMIZE_CONVERSIONS') })).toMatchObject({ verification: 'CONFIRMED', problems: [], unread: [] });
+    expect(await readBack({ create, account: withBidding('TARGET_CPA') })).toMatchObject({ verification: 'MISMATCH', problems: ['bidding is TARGET_CPA'] });
+    expect(await readBack({ create, account: withBidding('TARGET_SPEND') })).toMatchObject({ verification: 'MISMATCH', problems: ['bidding is TARGET_SPEND'] });
+  });
+
+  it('a location or language that was not approved is MISMATCH and named', async () => {
+    const r = await readBack({ account: tampered((a) => {
+      a.criteria.push({ adGroupCriterion: { location: { geoTargetConstant: 'geoTargetConstants/2124' } } });
+      a.criteria.push({ adGroupCriterion: { language: { languageConstant: 'languageConstants/1003' } } });
+    }) });
+    expect(r.verification).toBe('MISMATCH');
+    expect(r.problems).toEqual(['unexpected locations: 2124', 'unexpected languages: 1003']);
+  });
+
+  it('a missing location is MISMATCH and named', async () => {
+    const r = await readBack({ account: tampered((a) => { a.criteria.shift(); }) });
+    expect(r).toMatchObject({ verification: 'MISMATCH', problems: ['locations missing: 2840'] });
+  });
+
+  it('an excluded location or language beside the approved ones adds nothing: still CONFIRMED', async () => {
+    const r = await readBack({ account: tampered((a) => {
+      a.criteria.push({ adGroupCriterion: { negative: true, location: { geoTargetConstant: 'geoTargetConstants/2124' } } });
+      a.criteria.push({ adGroupCriterion: { negative: true, language: { languageConstant: 'languageConstants/1003' } } });
+    }) });
+    expect(r).toMatchObject({ verification: 'CONFIRMED', problems: [], unread: [] });
+  });
+
+  it('a criteria read that reaches the read limit cannot be shown complete: UNCONFIRMED, and the rows are not compared', async () => {
+    const filler = (n: number) => Array.from({ length: n }, (_, i) => ({ adGroupCriterion: { location: { geoTargetConstant: `geoTargetConstants/${3000 + i}` } } }));
+    const atLimit = await readBack({ account: tampered((a) => { a.criteria = filler(CRITERIA_READ_LIMIT); }) });
+    expect(atLimit).toMatchObject({ verification: 'UNCONFIRMED', problems: [], unread: ['the targeting criteria (too many to read in full)'] });
+    // One row under the limit is read in full, so the same rows are compared and differ.
+    const underLimit = await readBack({ account: tampered((a) => { a.criteria = filler(CRITERIA_READ_LIMIT - 1); }) });
+    expect(underLimit.verification).toBe('MISMATCH');
+    expect(underLimit.unread).toEqual([]);
+  });
+
+  it('a requested audience is never claimed when the criteria list is too long to read', async () => {
+    const r = await readBack({ create: AUDIENCE, ids: { audience: AUDIENCE_NAME }, account: tampered((a) => {
+      a.criteria = Array.from({ length: CRITERIA_READ_LIMIT }, () => ({ adGroupCriterion: { audience: { audience: AUDIENCE_NAME } } }));
+    }) });
+    expect(r).toMatchObject({ verification: 'UNCONFIRMED', audienceAttached: false });
+    expect(r.unverified).toEqual(['the audience contents (ages, genders, lists, interests)', 'the logo', 'other assets']);
   });
 });
