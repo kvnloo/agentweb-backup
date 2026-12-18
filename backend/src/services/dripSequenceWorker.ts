@@ -89,7 +89,8 @@ class OutreachHeldError extends Error {
  * Not a failure of the step: the enrollment is deferred (snoozed, step NOT advanced) and retried later.
  */
 export class LinkedInWriteDeferredError extends Error {
-  constructor(public readonly gate: string, public readonly reason: string, public readonly accountId: string) {
+  /** `retryAfterMs`: when the gate said the room comes back (the daily window's real renewal), when it said so. */
+  constructor(public readonly gate: string, public readonly reason: string, public readonly accountId: string, public readonly retryAfterMs?: number) {
     super(`LinkedIn write deferred by ${gate} on account ${accountId}: ${reason}`);
     this.name = 'LinkedInWriteDeferredError';
   }
@@ -99,11 +100,15 @@ export class LinkedInWriteDeferredError extends Error {
 export const LINKEDIN_PACER_DEFER_MS = 30 * 60 * 1000;
 
 /** Retry time for a deferred LinkedIn send: next UTC midnight for the daily cap, else a short pacer backoff. */
-export function linkedInDeferRetryAt(gate: string, now: Date = new Date()): string {
+export function linkedInDeferRetryAt(gate: string, now: Date = new Date(), retryAfterMs?: number): string {
   if (gate === 'daily_volume') {
-    // Spread over the first half hour after UTC midnight (ENG-3261), so the leads held by a used-up day do not all come due in the same pass.
+    // When the account's daily window renews (a rolling 24 hours, so not UTC midnight), when the gate said; else the next UTC midnight. Spread over the half
+    // hour after it (ENG-3261), so the leads held by a used-up day do not all come due in the same pass.
     const jitter = Math.floor(Math.random() * 30 * 60 * 1000);
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) + jitter).toISOString();
+    const renews = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? now.getTime() + retryAfterMs
+      : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+    return new Date(renews + jitter).toISOString();
   }
   return new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString();
 }
@@ -282,7 +287,7 @@ async function runDuePass(): Promise<DripPassStats> {
       } else if (err instanceof LinkedInWriteDeferredError) {
         // ENG-2529: the shared LinkedIn gate refused the send. Defer — do not fail, do not advance —
         // so the step is sent once the pacer/daily cap has room.
-        const retryAt = linkedInDeferRetryAt(err.gate);
+        const retryAt = linkedInDeferRetryAt(err.gate, new Date(), err.retryAfterMs);
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
@@ -1048,7 +1053,8 @@ async function sendLinkedInStep(
   let providerId = opts.invites ? (await linkedInMessageTarget(enrollment, linkedInUrl, accountId)) ?? undefined : undefined;
   if (opts.invites) holdIfBackingOff(accountId); // checked again right before the send, and before any of the account's budget is taken
   // On the list by the address under an id of another form: one profile read for the id, counted in the account's reads for the pass.
-  if (opts.invites && !providerId) providerId = await linkedInIdFromProfile(linkedInUrl, accountId);
+  const failureKey = `${enrollment.enrollmentId}|${enrollment.currentStep}`;
+  if (opts.invites && !providerId) providerId = await linkedInIdFromProfile(linkedInUrl, accountId, failureKey);
 
   const releaseSlot = await paceDripLinkedInWrite(enrollment.userId, accountId, 'send-message');
   // ENG-3261: a reply is looked up on the account that wrote (also after a send that may have gone out). Never fails the step.
@@ -1069,7 +1075,7 @@ async function sendLinkedInStep(
       await releaseSlot();
       throw err;
     }
-    const refusal = linkedInMessageRefusal(err, accountId);
+    const refusal = linkedInMessageRefusal(err, accountId, failureKey);
     if (refusal instanceof LinkedInMessageMaybeSent) {
       // It may be out: it keeps its daily slot, and the conversation is watched as after a send.
       await recordWriter();
@@ -1108,7 +1114,7 @@ export async function paceDripLinkedInWrite(userId: string, accountId: string, a
   if (!resolved) throw new NoOwnLinkedInAccountError(userId);
   const paced = await paceLinkedInWrite(action, resolved, accountId);
   if (paced.refusal) {
-    throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId);
+    throw new LinkedInWriteDeferredError(paced.refusal.gate, paced.refusal.error.split('\n')[0], accountId, paced.refusal.retryAfterMs);
   }
   return () => releaseLinkedInDailySlot(action, resolved, accountId, paced.reservedWindowStartedAt);
 }
@@ -1142,10 +1148,15 @@ async function linkedInMessageHold(enrollment: SequenceEnrollment, sequence: Dri
     await linkedInMessageTarget(enrollment, url, accountId);
     // Room to send now, read only (nothing reserved): a lead waiting on the account's daily limit or hourly pace is not read on LinkedIn at every look.
     const { resolveLinkedInAccountForWrite, peekLinkedInWriteRoom } = await import('./agentMode/linkedInDailyVolumeGate');
-    const resolved = await resolveLinkedInAccountForWrite(enrollment.userId, accountId);
+    let resolved: Awaited<ReturnType<typeof resolveLinkedInAccountForWrite>>;
+    try {
+      resolved = await resolveLinkedInAccountForWrite(enrollment.userId, accountId);
+    } catch {
+      return null; // cannot be told now: the step decides as usual, after the reply check
+    }
     if (!resolved) return new NoOwnLinkedInAccountError(enrollment.userId);
     const full = peekLinkedInWriteRoom('send-message', resolved, accountId);
-    return full ? new LinkedInWriteDeferredError(full.gate, full.reason, accountId) : null;
+    return full ? new LinkedInWriteDeferredError(full.gate, full.reason, accountId, full.gate === 'daily_volume' ? full.retryAfterMs : undefined) : null;
   } catch (err) {
     return err;
   }

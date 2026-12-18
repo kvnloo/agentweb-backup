@@ -41,7 +41,7 @@ import {
   PACED_WRITE_ACTIONS,
   dailyInviteAbsoluteMax,
   dailyVolumeClassFor,
-  peekWriteCooldown,
+  peekHourlyCeiling,
   reserveDailyVolumeSlot,
   reserveWriteSlot,
   type DailyVolumeState,
@@ -131,6 +131,8 @@ export type PaceLinkedInWriteResult =
         message: string;
         error: string;
         gate: PaceRefusalGate;
+        /** ENG-3261: for the daily cap, when the account's daily window renews (it is a rolling 24 hours, not UTC midnight). */
+        retryAfterMs?: number;
       };
     };
 
@@ -165,6 +167,7 @@ export async function paceLinkedInWrite(
         success: false,
         message: 'LinkedIn daily volume limit reached',
         gate: 'daily_volume',
+        retryAfterMs: dailySlot.retryAfterMs,
         error: [
           dailySlot.reason,
           '',
@@ -266,25 +269,26 @@ export async function paceLinkedInWrite(
 }
 
 /**
+ * ENG-3261: whether paceLinkedInWrite would refuse this write now, and why, without reserving anything: no daily slot, no hourly slot, no queue, no write.
+ * The daily check is the same pure arithmetic the reservation runs; the hourly one reads the pacer's in-memory window, and only its ceiling: the short gap
+ * between two writes is not a refusal (reserveWriteSlot waits it out). A null is not a promise (another writer may take the room first): paceLinkedInWrite
+ * still decides at the send. `retryAfterMs`: when the room comes back.
+ */
+export function peekLinkedInWriteRoom(action: string, account: ResolvedLinkedInAccount, accountId: string): { gate: PaceRefusalGate; reason: string; retryAfterMs: number } | null {
+  if (!PACED_WRITE_ACTIONS.has(action)) return null;
+  const daily = reserveDailyVolumeSlot(action, account.configuredDailyInviteCap, account.dailyVolumeState, { connectedAt: account.connectedAt });
+  if (!daily.allowed) return { gate: 'daily_volume', reason: daily.reason, retryAfterMs: daily.retryAfterMs };
+  const ceiling = peekHourlyCeiling(account.storedAccountId || accountId);
+  if (ceiling.active) return { gate: 'write_pacer', reason: `the hourly ceiling allows the next write at ${ceiling.expiresAt}`, retryAfterMs: ceiling.retryAfterMs };
+  return null;
+}
+
+/**
  * ENG-2529: give back a daily slot reserved by `paceLinkedInWrite` when the write it
  * guarded then failed (the Unipile call threw), so failing sends do not exhaust the
  * account's daily budget. Decrements only the current window; best-effort — a refund
  * failure is logged, never thrown, because the caller is already handling a send error.
  */
-/**
- * ENG-3261: whether paceLinkedInWrite would refuse this write now, and why, without reserving anything: no daily slot, no hourly slot, no queue, no write.
- * The daily check is the same pure arithmetic the reservation runs; the hourly one reads the pacer's in-memory window. A null is not a promise (another
- * writer may take the room first): paceLinkedInWrite still decides at the send.
- */
-export function peekLinkedInWriteRoom(action: string, account: ResolvedLinkedInAccount, accountId: string): { gate: PaceRefusalGate; reason: string } | null {
-  if (!PACED_WRITE_ACTIONS.has(action)) return null;
-  const daily = reserveDailyVolumeSlot(action, account.configuredDailyInviteCap, account.dailyVolumeState, { connectedAt: account.connectedAt });
-  if (!daily.allowed) return { gate: 'daily_volume', reason: daily.reason };
-  const cooling = peekWriteCooldown(account.storedAccountId || accountId);
-  if (cooling.active) return { gate: 'write_pacer', reason: `the hourly pace allows the next write at ${cooling.expiresAt}` };
-  return null;
-}
-
 export async function releaseLinkedInDailySlot(
   action: string,
   account: ResolvedLinkedInAccount,
