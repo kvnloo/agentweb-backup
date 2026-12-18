@@ -64,7 +64,7 @@ export const INVITE_WITHDRAWN_EVENT = 'linkedin.invite.withdrawn';
  */
 function hasInviteEngagement(
   lead: any,
-  opts: { linkedin: string; accountId: string; invitationId?: string; eventType: string },
+  opts: { linkedin: string; accountId: string; invitationId?: string; eventType: string; requestKey?: string },
 ): boolean {
   const engagements = Array.isArray(lead?.engagements) ? lead.engagements : [];
   const candidates = engagements.filter(
@@ -74,14 +74,53 @@ function hasInviteEngagement(
       String(e?.eventData?.accountId ?? '') === opts.accountId,
   );
   if (candidates.length === 0) return false;
+  // ENG-3261: a sequence's request carries its claim's key, whoever records it: the server that sent it (with Unipile's id) or one that found its claim
+  // after the answer was lost (no id). The same key is the same request, whatever ids the two records carry. An id-less record with a key is a request of
+  // its own, never one recorded under another key (an earlier request, withdrawn since); a record with no key (another path) counts as before.
+  const incomingKey = (opts.requestKey ?? '').trim();
+  if (incomingKey && candidates.some((e: any) => String(e?.eventData?.requestKey ?? '') === incomingKey)) return true;
   const incomingId = (opts.invitationId ?? '').trim();
-  if (!incomingId) return true;
+  if (!incomingId) return incomingKey ? candidates.some((e: any) => !e?.eventData?.requestKey) : true;
   return candidates.some((e: any) => {
     const recordedId = String(e?.eventData?.invitationId ?? '').trim();
     return recordedId === incomingId;
   });
 }
 
+/**
+ * ENG-3261: puts LinkedIn's id on this request's engagement (the same `requestKey`) when it was recorded without it: by a server that found the request's
+ * claim while the one that sent it was still waiting for LinkedIn's answer. One entry, and its id, so a later re-mirror by id (the reconciliation, Emma's
+ * send-time check) finds it and adds nothing. Compare-and-swap on the lead, read again when it changed; never fails the mirror.
+ */
+async function fillInvitationId(
+  crmDb: any, listId: string, leadId: string, lead: any,
+  opts: { linkedin: string; accountId: string; eventType: string; requestKey: string; invitationId: string },
+): Promise<void> {
+  let snapshot = lead;
+  try {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const engagements: any[] = Array.isArray(snapshot?.engagements) ? snapshot.engagements : [];
+      const index = engagements.findIndex((e: any) =>
+        String(e?.eventType ?? '') === opts.eventType
+        && String(e?.eventData?.linkedin ?? '') === opts.linkedin
+        && String(e?.eventData?.accountId ?? '') === opts.accountId
+        && String(e?.eventData?.requestKey ?? '') === opts.requestKey
+        && !String(e?.eventData?.invitationId ?? '').trim()
+        && !!e?.eventId);
+      if (index < 0 || !snapshot?.updatedAt) return; // it has its id (or has none to find by): nothing to fill in
+      try {
+        await crmDb.setLeadEngagementInvitationId(listId, leadId, index, String(engagements[index].eventId), opts.invitationId, String(snapshot.updatedAt));
+        return;
+      } catch (err: any) {
+        if (!err?.preconditionFailed) throw err;
+        snapshot = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
+      }
+    }
+    console.warn(`[mirrorLinkedInInvite] gave up adding LinkedIn's id to the request recorded on lead ${listId}/${leadId} after ${MAX_ATTEMPTS} contended attempts`);
+  } catch (err: any) {
+    console.warn(`[mirrorLinkedInInvite] LinkedIn's id not added to the request recorded on lead ${listId}/${leadId}: ${err?.message ?? err}`);
+  }
+}
 
 export interface MirrorInviteParams {
   /** List-owner userId — stamped on newly-created leads for audit (CRM-history Tier 0). */
@@ -118,6 +157,17 @@ export interface MirrorInviteParams {
    * get their own engagement record.
    */
   eventType?: string;
+  /**
+   * ENG-3261: false from a sequence's own connection-request step. An email step never changes the contact's status, and a sequence whose condition filters
+   * on it would end right after the request. Absent or true: as before (the CRM button, Emma, the reconciliation).
+   */
+  advanceStatus?: boolean;
+  /**
+   * ENG-3261: the identity of one request across everyone who records it (a sequence's request claim). Kept on the engagement; a request already on the
+   * lead under it, or matched as before, is left as it is (read consistently first): nothing is written, except LinkedIn's id on an engagement of this key
+   * recorded without it. Absent: as before.
+   */
+  requestKey?: string;
   /**
    * Other lists belonging to the same owner to check before creating in `listId`.
    * One LinkedIn account can drive outreach for several lists, so an invitee may
@@ -232,8 +282,9 @@ export async function mirrorLinkedInInviteToCrm(
   let leadId = params.leadId;
   let listId = params.listId;
   let existing: any = null;
+  const requestKey = (params.requestKey ?? '').trim();
   if (leadId) {
-    const candidate = await crmDb.getLeadById(listId, leadId);
+    const candidate = requestKey ? await crmDb.getLeadById(listId, leadId, { consistentRead: true }) : await crmDb.getLeadById(listId, leadId);
     // A caller-supplied leadId is trusted ONLY when the lead's own LinkedIn URL
     // canonically matches the invitee. On the outreach path lead_id and profile_url
     // are two independent LLM-supplied values, so a stale or mismatched lead_id
@@ -287,6 +338,7 @@ export async function mirrorLinkedInInviteToCrm(
       accountId: params.accountId || '',
       invitationId,
       eventType,
+      requestKey,
     });
     return { leadId: leadId ?? '', listId, created: !leadId, engagementLogged: !alreadyLogged };
   }
@@ -329,6 +381,13 @@ export async function mirrorLinkedInInviteToCrm(
 
   if (!leadId) return null;
 
+  // ENG-3261: this request is on the lead already (recorded by whoever got there first): its sent date and record stay as they are; only LinkedIn's id is
+  // added when it was recorded without it.
+  if (requestKey && !created && hasInviteEngagement(existing, { linkedin: normalized, accountId: params.accountId || '', invitationId, eventType, requestKey })) {
+    if (invitationId) await fillInvitationId(crmDb, listId, leadId, existing, { linkedin: normalized, accountId: params.accountId || '', eventType, requestKey, invitationId });
+    return { leadId, listId, created, engagementLogged: false };
+  }
+
   // Advance status to 'contacted' only when the lead has no meaningful status yet.
   // Stamp the direction-appropriate timestamp so the UI reflects what actually
   // happened — an ACCEPTED inbound connection must never be recorded under
@@ -339,7 +398,12 @@ export async function mirrorLinkedInInviteToCrm(
     eventType === INVITE_ACCEPTED_EVENT
       ? { linkedInInviteAcceptedAt: sentAt }
       : { linkedInInviteSentAt: sentAt };
-  if (!created && UNCONTACTED_STATUSES.has(currentStatus)) {
+  // The duplicate check comes first (ENG-3261): an invite that is already on the lead (its sent date, or this invitation's engagement) was decided on
+  // before, by whoever recorded it. A sequence records its own request without touching the status (a condition on the status may be what keeps the
+  // sequence going), so the reconciliation a few minutes later must not mark the contact contacted either.
+  const alreadyOnLead = !!existing?.linkedInInviteSentAt
+    || hasInviteEngagement(existing, { linkedin: normalized, accountId: params.accountId || '', invitationId, eventType, requestKey });
+  if (!created && params.advanceStatus !== false && !alreadyOnLead && UNCONTACTED_STATUSES.has(currentStatus)) {
     leadUpdate.status = 'contacted';
   }
   // Keep the post-update item (updateLead returns ALL_NEW): it carries the fresh
@@ -360,6 +424,7 @@ export async function mirrorLinkedInInviteToCrm(
       accountId,
       linkedin: normalized,
       invitationId,
+      ...(requestKey ? { requestKey } : {}),
     },
     createdAt: sentAt,
   };
@@ -382,7 +447,8 @@ export async function mirrorLinkedInInviteToCrm(
   // a partial return still falls back to the loaded snapshot's fields.
   let snapshot: any = afterUpdate ? { ...existing, ...afterUpdate } : existing;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    if (hasInviteEngagement(snapshot, { linkedin: normalized, accountId, invitationId, eventType })) {
+    if (hasInviteEngagement(snapshot, { linkedin: normalized, accountId, invitationId, eventType, requestKey })) {
+      if (requestKey && invitationId) await fillInvitationId(crmDb, listId, leadId, snapshot, { linkedin: normalized, accountId, eventType, requestKey, invitationId });
       return { leadId, listId, created, engagementLogged: false };
     }
     // With updatedAt seeded from updateLead's ALL_NEW return this is effectively
