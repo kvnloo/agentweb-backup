@@ -441,14 +441,26 @@ describe('the request claim in the enrollments table', () => {
   });
 
   it('the start of a wait is kept over retries and cleared when the step is done', async () => {
-    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3, 7000);
+    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3, 7000, 'the daily limit of your LinkedIn account was used up');
     expect(mockUpdate.mock.calls[0][0]).toMatchObject({
-      UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused'
+      UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused, linkedInWaitReason = :why'
         + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt', // any other snooze ends a sender hold (ENG-3401)
-      ExpressionAttributeValues: { ':step': 3, ':paused': 7000 },
+      ExpressionAttributeValues: { ':step': 3, ':paused': 7000, ':why': 'the daily limit of your LinkedIn account was used up' },
     });
     await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', false);
-    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/REMOVE .*linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt/);
+    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/REMOVE .*linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason$/);
+  });
+
+  // Opslane run 3187: why a step waits is kept on the enrollment, and goes when the step is done with, whichever way.
+  it.each([
+    ['sent and moved on', () => dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', true)],
+    ['passed over and moved on', () => dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', false)],
+    ['sent as the last step', () => dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'linkedin', true)],
+    ['passed over as the last step', () => dripSequenceDb.completeEnrollment('e1', 'completed_no_sends', 'completed', 'linkedin', false)],
+    ['stopped (a reply, an opt-out)', () => dripSequenceDb.exitEnrollment('e1', 'engagement')],
+  ])('the reason a step waited is removed when it is %s', async (_n, done) => {
+    await done();
+    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toMatch(/ REMOVE [^=]*\blinkedInWaitReason\b/);
   });
 
   it('an unreadable LinkedIn conversation keeps its own streak; the mailbox\'s is over then', async () => {
