@@ -142,3 +142,37 @@ describe('crmDb.findLeadsByNameCompany', () => {
     expect(result).toHaveLength(1);
   });
 });
+
+describe('crmDb.findLeadsByLinkedinPaged (ENG-3401)', () => {
+  beforeEach(() => { jest.clearAllMocks(); queryPromiseMock.mockReset(); });
+  const rows = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ leadId: `l${from + i}` }));
+
+  it('empty value: nothing read, complete', async () => {
+    expect(await crmDb.findLeadsByLinkedinPaged('  ')).toEqual({ items: [], complete: true });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('pages LinkedinLookupIndex until it ends: everything returned, complete', async () => {
+    queryPromiseMock.mockResolvedValueOnce({ Items: rows(10), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(5, 10) });
+    const r = await crmDb.findLeadsByLinkedinPaged('https://www.linkedin.com/in/pat', 200);
+    expect(r.items).toHaveLength(15);
+    expect(r.complete).toBe(true);
+    expect(querySpy).toHaveBeenCalledTimes(2);
+    expect(lastQueryParams()).toMatchObject({ IndexName: 'LinkedinLookupIndex', KeyConditionExpression: 'linkedin = :linkedin', ExclusiveStartKey: { k: 1 } });
+  });
+
+  it('exactly the cap with nothing after it is complete; one row past the cap is not, and only the cap is returned', async () => {
+    queryPromiseMock.mockResolvedValueOnce({ Items: rows(200) });
+    expect(await crmDb.findLeadsByLinkedinPaged('x', 200)).toMatchObject({ complete: true });
+    queryPromiseMock.mockResolvedValueOnce({ Items: rows(150), LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Items: rows(51, 150), LastEvaluatedKey: { k: 2 } });
+    const r = await crmDb.findLeadsByLinkedinPaged('x', 200);
+    expect(r).toMatchObject({ complete: false });
+    expect(r.items).toHaveLength(200);
+    expect(querySpy).toHaveBeenCalledTimes(3); // stops reading once past the cap
+  });
+
+  it('a failed read throws', async () => {
+    queryPromiseMock.mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'ProvisionedThroughputExceededException' }));
+    await expect(crmDb.findLeadsByLinkedinPaged('x')).rejects.toThrow();
+  });
+});

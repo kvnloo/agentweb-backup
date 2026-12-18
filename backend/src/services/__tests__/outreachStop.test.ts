@@ -6,7 +6,7 @@ let rows: any[];
 const mockMode = jest.fn();
 jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
 jest.mock('../db', () => ({
-  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), findLeadsByLinkedin: jest.fn() },
+  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), findLeadsByLinkedinPaged: jest.fn() },
   userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
 }));
 jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn() }));
@@ -240,7 +240,7 @@ describe('LinkedIn sends to a lead', () => {
   beforeEach(() => {
     db.getLeadListById.mockImplementation(async (listId: string) => (listId === 'theirs' ? { listId, userId: 'another-customer' } : { listId, userId: 'owner' }));
     (canAccessCrmList as jest.Mock).mockImplementation(async (_u: string, list: any) => list.userId !== 'another-customer');
-    db.findLeadsByLinkedin.mockImplementation(async (value: string) => structuredClone(rows.filter((r) => r.linkedin && r.linkedin === value)));
+    db.findLeadsByLinkedinPaged.mockImplementation(async (value: string) => ({ items: structuredClone(rows.filter((r) => r.linkedin && r.linkedin === value)), complete: true }));
   });
   it('mark: refused for a named lead who replied, or who is do-not-contact; goes for anybody else (the named lead with its profile URL)', async () => {
     find('a').linkedin = URL;
@@ -286,29 +286,39 @@ describe('LinkedIn sends to a lead', () => {
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
     expect(refusal!.error).toBe('Not sent: without the profile URL or the CRM lead (list_id and lead_id), whether this person replied to earlier outreach cannot be checked. Send it again with the profile URL, or with list_id and lead_id.');
   });
-  it.each(['off', 'detect'])('%s: as before this setting, except a named lead that is do-not-contact; nothing is looked up by profile URL', async (mode) => {
+  it.each(['off', 'detect'])('%s: exactly as before this setting: nothing read, nothing refused, not even a do-not-contact lead or a failing read', async (mode) => {
     mockMode.mockResolvedValue(mode);
     find('a').linkedin = URL;
-    await markStop('org:org', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
-    expect(await linkedInLeadRefusal('owner', undefined, undefined, undefined)).toBeNull();
-    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull();
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a', undefined)).toBeNull();
-    expect(await linkedInLeadRefusal('owner', 'l1', 'nobody', URL)).toBeNull();
-    expect(db.findLeadsByLinkedin).not.toHaveBeenCalled();
     find('a').contactStatus = 'do-not-contact';
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a', undefined)).toMatchObject({ reason: 'do_not_contact' });
-  });
-  it('a read that fails refuses; while the setting stops nobody, the refusal speaks only of do-not-contact', async () => {
+    await markStop('org:org', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
     db.getLeadById.mockRejectedValue(new Error('down'));
-    expect(await linkedInLeadRefusal('owner', 'l1', 'a', URL)).toMatchObject({ blocked: true, reason: 'replied_unverified' });
-    mockMode.mockResolvedValue('off');
-    const refusal = await linkedInLeadRefusal('owner', 'l1', 'a');
-    expect(refusal).toMatchObject({ blocked: true, reason: 'do_not_contact_unverified' });
-    expect(refusal!.error).toBe('Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.');
+    for (const [l, id, url] of [[undefined, undefined, undefined], [undefined, undefined, URL], ['l1', 'a', undefined], ['l1', 'a', URL], ['l1', 'nobody', URL]]) {
+      expect(await linkedInLeadRefusal('owner', l, id, url)).toBeNull();
+    }
+    expect(db.findLeadsByLinkedinPaged).not.toHaveBeenCalled();
+    expect(db.getLeadById).not.toHaveBeenCalled();
+    expect(db.getLeadListById).not.toHaveBeenCalled();
   });
-  it('so many rows share the profile that ours may be missing: refused as unverified', async () => {
-    db.findLeadsByLinkedin.mockResolvedValue(Array.from({ length: 10 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })));
-    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'replied_unverified' });
+  it('mark: a read that fails refuses', async () => {
+    db.getLeadById.mockRejectedValue(new Error('down'));
+    const refusal = await linkedInLeadRefusal('owner', 'l1', 'a', URL);
+    expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    expect(refusal!.error).toBe('Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.');
+  });
+  it('mark: a profile shared by many rows (199 of other customers) is paged through and judged: ours is found among them', async () => {
+    const many = Array.from({ length: 199 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL }));
+    find('a').linkedin = URL;
+    rows.push(...many);
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toBeNull();
+    expect(db.findLeadsByLinkedinPaged).toHaveBeenCalledWith(URL, 200);
+    await reply(1);
+    expect(await linkedInLeadRefusal('owner', undefined, undefined, URL)).toMatchObject({ reason: 'replied' });
+  });
+  it('mark: more rows share the profile than are read: refused, with its own words (not "replied")', async () => {
+    db.findLeadsByLinkedinPaged.mockResolvedValue({ items: Array.from({ length: 200 }, (_, i) => row(`z${i}`, { listId: 'theirs', userId: 'another-customer', linkedin: URL })), complete: false });
+    const refusal = await linkedInLeadRefusal('owner', undefined, undefined, URL);
+    expect(refusal).toMatchObject({ blocked: true, reason: 'replied_unverified' });
+    expect(refusal!.error).toBe('Not sent: more than 200 contacts share this LinkedIn profile, so whether this person replied to earlier outreach or is marked do-not-contact cannot be checked. Tell the user that an agent cannot reach this profile until the duplicate contacts are removed; do not retry.');
   });
 });
 
@@ -322,7 +332,7 @@ describe('X messages to a lead', () => {
     await reply(1);
     const refusal = await xDmRefusal('owner', 'owner', { lead_email: 'Pat@Acme.com' });
     expect(refusal).toMatchObject({ blocked: true, reason: 'replied' });
-    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(refusal!.error).toBe('Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
     expect(await xDmRefusal('owner', 'owner', { list_id: 'l1', lead_id: 'a' })).toMatchObject({ reason: 'replied' });
     expect(await xDmRefusal('owner', 'owner', { lead_email: 'someone@else.com' })).toBeNull();
   });

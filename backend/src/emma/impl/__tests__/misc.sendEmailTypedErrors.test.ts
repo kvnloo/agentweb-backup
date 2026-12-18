@@ -44,7 +44,7 @@ const classOf = (result: any) => {
 beforeEach(() => {
   jest.clearAllMocks();
   mockOurLeadRows.mockReset().mockResolvedValue([]);
-  mockResolveSenderForSend.mockImplementation(async (_u: string, id: string, email: string) => ({ id, email }));
+  mockResolveSenderForSend.mockImplementation(async (_u: string, id: string, email: string) => ({ id, email, senderProvider: ({ s1: 'resend', s2: 'gmail', s3: 'outlook' } as Record<string, string>)[id] }));
 });
 
 describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
@@ -89,6 +89,14 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
     expect(mockSendAsSender.mock.calls[2][2]).toMatchObject({ outreach: true });
+  });
+
+  it('a sender that is not Gmail: nobody is looked up as a lead and nothing is marked as outreach (only Gmail sends are recorded) (ENG-3401)', async () => {
+    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
+    mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);
+    for (const sender of [resendSender, { ...gmailSender, id: 's3', senderProvider: 'outlook' }]) await sendEmailFromConfiguredSender('u1', valid, senders([sender]));
+    expect(mockOurLeadRows).not.toHaveBeenCalled();
+    for (const call of mockSendAsSender.mock.calls) expect(call[2]).not.toHaveProperty('outreach');
   });
 
   it('no senders -> no_sender classified not_found, nothing sent', async () => {
