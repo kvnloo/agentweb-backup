@@ -145,8 +145,14 @@ export interface DripSequence {
    * after the outreach gate began is held (not emailed) until validation finds the address deliverable.
    */
   allowUnvalidated?: boolean;
-  /** ENG-3401: when the owner was last told that a step was held because its sender may not be used; cleared once a step of the sequence goes out. */
+  /**
+   * ENG-3401: the owner was told that this step (`senderRefusalStep`, 1-based) was held because this sender (`senderRefusalSenderId`) may not be used. Cleared
+   * when that step goes out. `senderRefusalLastAlertAt` is when the owner was last told about any of it, never cleared: at most one such email a day.
+   */
   senderRefusalAlertedAt?: string;
+  senderRefusalStep?: number;
+  senderRefusalSenderId?: string;
+  senderRefusalLastAlertAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -766,26 +772,60 @@ async function snoozeEnrollment(
   }).promise();
 }
 
-/** ENG-3401: marks that the owner was told about a sender refusal in this sequence. False when that was already done (and not cleared since). */
-async function markSenderRefusalAlerted(sequenceId: string): Promise<boolean> {
+const SENDER_REFUSAL_ALERT_EVERY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * ENG-3401: marks that the owner is being told that this step was held because this sender may not be used. Returns the mark (to undo it if the email fails),
+ * or null when the owner may not be told now: the same step and sender were already told (and that step has not gone out since), or any such email went out
+ * in the last 24 hours.
+ */
+async function markSenderRefusalAlerted(sequenceId: string, stepNumber: number, senderId: string): Promise<string | null> {
+  const mark = now();
   try {
     await dynamodb.update({
       TableName: SEQUENCES_TABLE,
       Key: { sequenceId },
-      UpdateExpression: 'SET senderRefusalAlertedAt = :now',
-      ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(senderRefusalAlertedAt)',
-      ExpressionAttributeValues: { ':now': now() },
+      UpdateExpression: 'SET senderRefusalAlertedAt = :mark, senderRefusalLastAlertAt = :mark, senderRefusalStep = :step, senderRefusalSenderId = :sender',
+      ConditionExpression: 'attribute_exists(sequenceId)'
+        + ' AND (attribute_not_exists(senderRefusalLastAlertAt) OR senderRefusalLastAlertAt < :dayAgo)'
+        + ' AND (attribute_not_exists(senderRefusalAlertedAt) OR senderRefusalStep <> :step OR senderRefusalSenderId <> :sender)',
+      ExpressionAttributeValues: { ':mark': mark, ':step': stepNumber, ':sender': senderId, ':dayAgo': new Date(Date.parse(mark) - SENDER_REFUSAL_ALERT_EVERY_MS).toISOString() },
     }).promise();
-    return true;
+    return mark;
   } catch (err: any) {
-    if (err?.code === 'ConditionalCheckFailedException') return false;
+    if (err?.code === 'ConditionalCheckFailedException') return null;
     throw err;
   }
 }
 
-/** ENG-3401: a step of the sequence went out, so a later sender refusal is told again. */
-async function clearSenderRefusalAlert(sequenceId: string): Promise<void> {
-  await dynamodb.update({ TableName: SEQUENCES_TABLE, Key: { sequenceId }, UpdateExpression: 'REMOVE senderRefusalAlertedAt' }).promise();
+/** ENG-3401: the alert email failed: takes this mark back, so the next held step tries again. Nothing when the mark has changed since. */
+async function undoSenderRefusalAlert(sequenceId: string, mark: string): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'REMOVE senderRefusalAlertedAt, senderRefusalLastAlertAt, senderRefusalStep, senderRefusalSenderId',
+      ConditionExpression: 'attribute_exists(sequenceId) AND senderRefusalAlertedAt = :mark',
+      ExpressionAttributeValues: { ':mark': mark },
+    }).promise();
+  } catch (err: any) {
+    if (err?.code !== 'ConditionalCheckFailedException') throw err;
+  }
+}
+
+/** ENG-3401: the step the owner was told about went out, so a later refusal of it can be told again (still at most once a day). Nothing otherwise. */
+async function clearSenderRefusalAlert(sequenceId: string, stepNumber: number): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'REMOVE senderRefusalAlertedAt, senderRefusalStep, senderRefusalSenderId',
+      ConditionExpression: 'attribute_exists(sequenceId) AND senderRefusalStep = :step',
+      ExpressionAttributeValues: { ':step': stepNumber },
+    }).promise();
+  } catch (err: any) {
+    if (err?.code !== 'ConditionalCheckFailedException') throw err;
+  }
 }
 
 async function advanceEnrollment(
@@ -1003,6 +1043,7 @@ export const dripSequenceDb = {
   setEnrollmentLinkedInProviderId,
   snoozeEnrollment,
   markSenderRefusalAlerted,
+  undoSenderRefusalAlert,
   clearSenderRefusalAlert,
   advanceEnrollment,
   completeEnrollment,

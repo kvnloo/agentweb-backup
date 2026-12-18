@@ -9,8 +9,8 @@
 
 import { orgDb, userDb, type User } from './db';
 import {
-  claimEmailDomain, releaseEmailDomainHolder, EmailDomainAlreadyClaimedError, EmailDomainHolderChangedError, emailDomainClaimOwner, emailDomainHolder, mayUseHeldDomain,
-  moveEmailDomainClaim, putBackEmailDomainHolder, readEmailDomainHolder, recordEmailDomainHolder, refreshEmailDomainClaim, releaseEmailDomainClaim,
+  claimEmailDomain, confirmEmailDomainHolderUnchanged, mayRegisterGivenUpDomain, releaseEmailDomainHolder, EmailDomainAlreadyClaimedError, EmailDomainHolderChangedError, emailDomainClaimOwner, emailDomainHolder, mayUseHeldDomain,
+  moveEmailDomainClaim, putBackEmailDomainHolder, takeOverEmailDomainClaim, readEmailDomainHolder, recordEmailDomainHolder, refreshEmailDomainClaim, releaseEmailDomainClaim,
   type EmailDomainHolder, type EmailDomainHolderVersion, type EmailDomainHolderWrite,
 } from './emailDomainClaimService';
 import { roleOf } from './orgAuthz';
@@ -47,6 +47,8 @@ export type EmailDomainPlan = ({ kind: 'create' } | { kind: 'take' | 'replace'; 
   keepHolder?: boolean; claimKept?: boolean; written?: EmailDomainHolderWrite;
   /** The holder row the decision was made from: the row is written only if it is still that one. */
   holderVersion?: EmailDomainHolderVersion;
+  /** A domain already on the account's record taken up: its row names the account alone, as the records rule read it (its current teammates still may). */
+  holderAlone?: boolean;
 };
 
 /**
@@ -64,8 +66,9 @@ export async function planEmailDomainRegistration(domain: string, account: Accou
   const plan = (p: EmailDomainPlan): EmailDomainPlan => ({ ...p, holderVersion: version });
   const existing = domains.find((d) => d.name.toLowerCase() === domain);
   if (holder?.released) {
-    // Given up: the ones it was given up by register it again as anyone registers a domain, with a fresh row; everybody else as if nobody held it.
-    if (await mayUseHeldDomain({ holderUserId: holder.holderUserId, ...(holder.orgId ? { orgId: holder.orgId } : {}) }, account)) {
+    // Given up: the ones it was given up by (the account the row names; for an organization that exists, its members) register it again as anyone registers
+    // a domain, with a fresh row; everybody else as if nobody held it.
+    if (await mayRegisterGivenUpDomain(holder, account)) {
       return plan(existing ? { kind: 'take', resendId: existing.id } : { kind: 'create' });
     }
     if (!existing) return plan({ kind: 'create' });
@@ -73,8 +76,8 @@ export async function planEmailDomainRegistration(domain: string, account: Accou
     if (await mayUseHeldDomain(holder, account)) return plan(existing ? { kind: 'take', resendId: existing.id, keepHolder: true } : { kind: 'create', keepHolder: true });
     if (!existing) return plan({ kind: 'create' }); // gone from Resend: whoever registers it must add the DNS records
   } else {
-    if (!existing) return plan({ kind: 'create' });
-    if (alreadyHolds) return plan({ kind: 'take', resendId: existing.id });
+    if (!existing) return plan({ kind: 'create', ...(alreadyHolds ? { holderAlone: true } : {}) });
+    if (alreadyHolds) return plan({ kind: 'take', resendId: existing.id, holderAlone: true });
   }
   // Added by somebody and never verified: it proves nothing about whose it is, so it must not stand in the way. Made anew, it needs its own DNS records.
   // Not one an organization that still exists holds: it is set up for its members.
@@ -89,9 +92,10 @@ async function heldByLiveOrganization(holder: EmailDomainHolder | null): Promise
 
 /**
  * The claim for a registration. Answers true when it is the account's own finished claim, renewed in place. A claim left behind by an account that is gone
- * is replaced; anyone else's, or this account's own unfinished one, is refused.
+ * is replaced; so is another account's finished claim when the holder row lets this account register the domain. Anyone else's, or this account's own
+ * unfinished one, is refused.
  */
-export async function claimForRegistration(domain: string, userId: string): Promise<boolean> {
+export async function claimForRegistration(domain: string, userId: string, account: Account = { userId }): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await claimEmailDomain(userId, domain);
@@ -102,6 +106,10 @@ export async function claimForRegistration(domain: string, userId: string): Prom
         if (!e.confirmed) throw inProgress();
         if (await refreshEmailDomainClaim(domain, userId)) return true;
       } else {
+        if (e.confirmed && (await holderRowLetsRegister(domain, account))) {
+          if (await takeOverEmailDomainClaim(domain, userId, e.claimedByUserId)) return false;
+          throw inUse();
+        }
         if (attempt > 0 || (await userDb.getUserById(e.claimedByUserId))) throw inUse();
         await releaseEmailDomainClaim(domain, e.claimedByUserId);
       }
@@ -119,15 +127,36 @@ export async function carryOutEmailDomainPlan(plan: EmailDomainPlan, domain: str
   }
   if (!plan.keepHolder) {
     try {
-      plan.written = await recordEmailDomainHolder(domain, account, plan.holderVersion ?? null);
+      plan.written = await recordEmailDomainHolder(domain, account, plan.holderVersion ?? null, { alone: plan.holderAlone });
     } catch (e) {
       if (e instanceof EmailDomainHolderChangedError) throw changed();
       throw e;
     }
   }
-  if (plan.kind === 'take') return resendService.getDomain(plan.resendId);
-  if (plan.kind === 'replace' && !(await resendService.removeDomain(plan.resendId))) return null;
-  return resendService.createDomain(domain);
+  let details: ResendDomain | null;
+  if (plan.kind === 'take') details = await resendService.getDomain(plan.resendId);
+  else if (plan.kind === 'replace' && !(await resendService.removeDomain(plan.resendId))) return null;
+  else details = await resendService.createDomain(domain);
+  if (details && plan.keepHolder) {
+    // The row was kept as it was read: it must still be that row, and not given up meanwhile.
+    try {
+      await confirmEmailDomainHolderUnchanged(domain, plan.holderVersion ?? null);
+    } catch (e) {
+      if (e instanceof EmailDomainHolderChangedError) throw changed();
+      throw e;
+    }
+  }
+  return details;
+}
+
+/**
+ * Whether the holder row lets this account register the domain (it may use it, or it may register it again after it was given up). Then accounts that have
+ * the domain on their records do not stand in the way: the row decides. False when there is no row.
+ */
+export async function holderRowLetsRegister(domain: string, account: Account): Promise<boolean> {
+  const holder = await emailDomainHolder(domain);
+  if (!holder) return false;
+  return holder.released ? mayRegisterGivenUpDomain(holder, account) : mayUseHeldDomain(holder, account);
 }
 
 /** A registration that failed after the claim: the holder row it wrote is put back as it was, then a claim it took is freed. Never throws. */
