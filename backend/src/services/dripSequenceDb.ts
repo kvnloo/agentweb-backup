@@ -121,7 +121,9 @@ export interface SequenceStep {
 
 /** ENG-3401: a step held because its sender may not be used. */
 export interface HeldStepNote {
-  senderId: string;
+  senderId: string;   // the sender it was to go out through
+  wording: string;    // heldStepKey of the step
+  configured: string; // the step's own sender setting when it was held ('' = the default sender)
   stepNumber: number; // when it was held: the email shows the step's number at the time it is sent
   problem: string;    // the reason the sender was refused, as the customer reads it
   heldAt: string;
@@ -155,8 +157,9 @@ export interface DripSequence {
    */
   allowUnvalidated?: boolean;
   /**
-   * ENG-3401: steps held because their sender may not be used, keyed by heldStepKey (the step's wording: step ids change on every save and numbers when steps
-   * are added or removed). One entry per step, for the sender last refused; `toldAt` once the owner was emailed about it. Removed when that step goes out.
+   * ENG-3401: steps held because their sender may not be used, keyed by heldNoteKey: the step's wording (step ids change on every save and numbers when steps
+   * are added or removed) and the sender it was to go out through. `toldAt` once the owner was emailed about it. Removed when that step goes out through that
+   * sender or with that sender setting, or when no step matches it any more.
    */
   senderRefusals?: Record<string, HeldStepNote>;
   /** ENG-3401: no owner email about held steps before this time (24 hours after one went out; an hour after one was started, so a failed one is retried). */
@@ -788,25 +791,39 @@ const SENDER_REFUSAL_EMAIL_RETRY_MS = 60 * 60 * 1000;
 const conditionFailed = (err: any) => err?.code === 'ConditionalCheckFailedException';
 
 /**
- * ENG-3401: records that this step (by heldStepKey) was held because this sender may not be used. Written only when the step has no entry, or one for another
- * sender (the step's sender was changed): true then, and the owner is to be told. False when the same step and sender are already recorded.
+ * ENG-3401: records that this step was held because this sender may not be used (key: heldNoteKey). True when it is new: the owner is to be told. An existing
+ * note keeps its state; only its reason is brought up to date when it changed (the owner is not told again for that).
  */
-async function noteSenderRefusal(sequenceId: string, key: string, note: { senderId: string; stepNumber: number; problem: string }): Promise<boolean> {
+async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<HeldStepNote, 'heldAt' | 'toldAt'>): Promise<boolean> {
   const entry: HeldStepNote = { ...note, heldAt: now() };
   const write = () => dynamodb.update({
     TableName: SEQUENCES_TABLE,
     Key: { sequenceId },
     UpdateExpression: 'SET senderRefusals.#k = :entry',
-    ConditionExpression: 'attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusals.#k) OR senderRefusals.#k.senderId <> :sender)',
+    ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals.#k)',
     ExpressionAttributeNames: { '#k': key },
-    ExpressionAttributeValues: { ':entry': entry, ':sender': note.senderId },
+    ExpressionAttributeValues: { ':entry': entry },
   }).promise();
   for (let attempt = 0; ; attempt++) {
     try {
       await write();
       return true;
     } catch (err: any) {
-      if (conditionFailed(err)) return false;
+      if (conditionFailed(err)) {
+        try {
+          await dynamodb.update({
+            TableName: SEQUENCES_TABLE,
+            Key: { sequenceId },
+            UpdateExpression: 'SET senderRefusals.#k.problem = :problem',
+            ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND senderRefusals.#k.problem <> :problem',
+            ExpressionAttributeNames: { '#k': key },
+            ExpressionAttributeValues: { ':problem': note.problem },
+          }).promise();
+        } catch (e: any) {
+          if (!conditionFailed(e)) throw e;
+        }
+        return false;
+      }
       // The sequence has no entries yet: the map is made first (by whichever writer comes first), then the entry is written into it.
       if (err?.code !== 'ValidationException' || attempt > 0) throw err;
       try {
@@ -988,7 +1005,8 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // a pass that got as far as an error other than an unreadable mailbox read it: that streak is over
+      // A pass that got as far as an error other than an unreadable mailbox read it: that streak is over; the step is no longer held for its sender either.
+      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
     }).promise();
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
