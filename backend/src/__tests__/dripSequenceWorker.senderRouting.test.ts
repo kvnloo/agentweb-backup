@@ -274,7 +274,7 @@ describe('dripSequenceWorker — leads pushed to Smartlead (ENG-673)', () => {
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(stats.sent).toBe(0);
     expect(stats.skipped).toBe(1);
-    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, { step: 0, claimedAt: expect.any(String) }); // the only step, skipped, delivered nothing (ENG-3261: under this pass's claim)
+    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, undefined, { step: 0, claimedAt: expect.any(String) }); // the only step, skipped, delivered nothing (ENG-3261: under this pass's claim)
   });
 
   it('does NOT email, and does not advance, when the lead could not be read (failing open would skip every per-lead check)', async () => {
@@ -331,7 +331,7 @@ describe('dripSequenceWorker — leads pushed to Lemlist', () => {
     const stats = await processDueEnrollments();
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ sent: 0, skipped: 1 });
-    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, { step: 0, claimedAt: expect.any(String) }); // ENG-3261: under this pass's claim
+    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, undefined, { step: 0, claimedAt: expect.any(String) }); // ENG-3261: under this pass's claim
   });
 
   it('emails a lead whose marker was released', async () => {

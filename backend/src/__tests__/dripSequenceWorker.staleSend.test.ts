@@ -171,7 +171,7 @@ describe('one server: an email step goes as before', () => {
     setUp([email(1, 0)]);
     leads.lee.email = '';
     await processDueEnrollments();
-    expect(db.completeEnrollment.mock.calls[0][5]).toEqual({ step: 0, claimedAt: iso(NOW) });
+    expect(db.completeEnrollment.mock.calls[0][6]).toEqual({ step: 0, claimedAt: iso(NOW) }); // after the exit note (ENG-3401)
     expect(rows.e1).toMatchObject({ status: 'completed', exitReason: 'completed_no_sends' });
   });
 

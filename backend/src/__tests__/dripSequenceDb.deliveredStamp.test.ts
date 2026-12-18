@@ -89,7 +89,7 @@ describe('completeEnrollment — same contract on the terminal write', () => {
 describe('snoozeEnrollment (ENG-3401)', () => {
   it('a profile that cannot be checked keeps a streak of its own; the mailbox was read before it, so its streak ends; the mailbox\'s leaves it alone', async () => {
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'continue', undefined, 'profile');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, profileCheckDeferredAt = :now, profileCheckDeferredSince = if_not_exists(profileCheckDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, mailDeferredSince, mailDeferredAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, profileCheckDeferredAt = :now, profileCheckDeferredSince = if_not_exists(profileCheckDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'); // ENG-3261: the LinkedIn conversation was read before it too
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'restart', undefined, 'profile');
     expect(lastCall().UpdateExpression).toContain('profileCheckDeferredSince = :now');
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'continue');
@@ -105,15 +105,15 @@ describe('snoozeEnrollment (ENG-3401)', () => {
   it("'keep' moves the next attempt, ends the mailbox streak (this pass read the mailbox) and leaves the profile streak untouched", async () => {
     // A step held because the mailbox could not be read is let go ('keep' comes after this pass read it); the profile streak is not touched.
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'keep');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt');
     expect(lastCall().ConditionExpression).toBe('heldReason = :mailbox');
     // Any other row (no hold, or a hold for the sender): the next attempt moves and the mailbox streak ends; the hold stays.
     mockUpdate.mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'keep');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt');
     expect(lastCall().ConditionExpression).toBeUndefined();
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z');
-    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt');
   });
 });
 
@@ -138,7 +138,7 @@ describe('exitEnrollment — an exit sends nothing', () => {
   it('ENG-3401: an exit with a note for the customer stores it as exitNote, and still records no send', async () => {
     await dripSequenceDb.exitEnrollment('e1', 'reply_check_unavailable', 'Stopped without sending: ...');
     const p = lastCall();
-    expect(p.UpdateExpression).toBe('SET #s = :status, exitReason = :reason, completedAt = :ts, exitNote = :note REMOVE claimedAt, heldReason, heldAt');
+    expect(p.UpdateExpression).toBe('SET #s = :status, exitReason = :reason, completedAt = :ts, exitNote = :note REMOVE claimedAt, heldReason, heldAt, linkedInWaitReason');
     expect(p.ExpressionAttributeValues).toMatchObject({ ':status': 'exited', ':reason': 'reply_check_unavailable', ':note': 'Stopped without sending: ...' });
     expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
   });
