@@ -250,7 +250,7 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
 describe('a recipient who replied to our outreach', () => {
   const input = { userIds: ['u1'], recipients: ['a@x.com'] };
   const R = (address: string, kind: 'replied' | 'not_interested' = 'replied') => ({ address, kind });
-  const TAIL = 'so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on the contact page in the CRM.';
+  const TAIL = 'so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.';
   beforeEach(() => { mockTrust.mockReset().mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]); jest.spyOn(console, 'error').mockImplementation(() => {}); });
   afterEach(() => jest.restoreAllMocks());
 

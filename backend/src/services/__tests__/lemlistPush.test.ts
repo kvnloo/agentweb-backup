@@ -351,6 +351,16 @@ describe("LemlistPushService: somebody who replied to the customer's outreach (E
     expect(outreachStopped).toHaveBeenCalledWith(["u1"], ["p1@acme.com", "P2@Acme.com", "p3@acme.com"]);
   });
 
+  it("a teammate's push reads stops in their own scopes and the list owner's, at preview and again before each contact", async () => {
+    const outreachStopped = replied([]);
+    const { svc } = setup([lead(1)], { outreachStopped, getList: jest.fn(async () => ({ listId: "l1", name: "KeenSight targets", userId: "owner" })) as any });
+    const r = await svc.preview("mate", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r.ok) throw new Error(r.message);
+    await svc.start("mate", { token: r.preview.token, acknowledgements: ACK });
+    expect(outreachStopped.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of outreachStopped.mock.calls) expect(call[0]).toEqual(["mate", "owner"]);
+  });
+
   it("preview: when who replied cannot be checked, nothing is previewed and the customer is told why", async () => {
     const { svc } = setup([lead(1)], { outreachStopped: jest.fn(async () => { throw new Error("down"); }) });
     expect(await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id })).toEqual({ ok: false, status: 503, code: "replied_unverified", message: "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute." });
