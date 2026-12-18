@@ -183,6 +183,9 @@ export interface DripSequence {
 
   steps: SequenceStep[];
   status: SequenceStatus;
+  /** ENG-3261: when it stopped running (paused, or back to draft), while it does not run; and all the time it was stopped before, in milliseconds. */
+  pausedAt?: string;
+  pausedMs?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -256,9 +259,13 @@ export interface SequenceEnrollment {
   /** ENG-3261: the account that last wrote to the lead on LinkedIn, and the LinkedIn member it signs in as (the id of an account changes when it is connected again). */
   linkedInAccountId?: string;
   linkedInSenderMemberId?: string;
+  /** When we last came into LinkedIn contact with the lead (a request or message sent, or found already connected or invited): the reply watch counts from it. */
+  linkedInWatchFrom?: string;
   /** Since when the due LinkedIn step has been waiting, and which step that is; cleared when the step is done with. */
   linkedInWaitSince?: string;
   linkedInWaitStep?: number;
+  /** The sequence's `pausedMs` when the wait was last written: what it has grown by since is time paused, not waited. */
+  linkedInWaitPausedMs?: number;
   /** Like mailDeferredSince and mailDeferredAt, for the lead's LinkedIn conversation: a streak of its own. */
   linkedInDeferredSince?: string;
   linkedInDeferredAt?: string;
@@ -306,6 +313,8 @@ export interface LinkedInInviteClaim {
   senderMemberId: string | null;
   /** New for every attempt: a claim that carries ours was written by us, whatever answer the write got. */
   token: string;
+  /** Nothing was sent under this claim (LinkedIn refused and the claim could not be removed): it holds nobody back and is taken over by the next attempt. */
+  voided?: boolean;
 }
 
 export interface CreateEnrollmentInput {
@@ -451,6 +460,15 @@ async function updateSequence(
     }));
   }
   if (input.status !== undefined) updates.status = input.status;
+  // ENG-3261: how long it did not run, so time paused is never counted in a LinkedIn step's 3-day wait (see linkedInWaitStart in the worker).
+  if (input.status !== undefined && input.status !== existing.status) {
+    if (existing.status === 'active') (updates as any).pausedAt = new Date(Date.now()).toISOString();
+    else if (input.status === 'active' && existing.pausedAt) {
+      const stopped = Date.now() - Date.parse(existing.pausedAt);
+      (updates as any).pausedMs = (existing.pausedMs ?? 0) + (Number.isFinite(stopped) && stopped > 0 ? stopped : 0);
+      (updates as any).pausedAt = null;
+    }
+  }
 
   // Build DynamoDB update expression. Fields explicitly set to null get REMOVED.
   const setExpressions: string[] = [];
@@ -1059,12 +1077,13 @@ async function clearSenderRefusal(sequenceId: string, key: string): Promise<void
 }
 
 /** ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). */
-async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number): Promise<void> {
+async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number, pausedMs = 0): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
-    ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step },
+    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused'
+      + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
+    ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs },
   }).promise();
 }
 
@@ -1232,13 +1251,13 @@ async function setEnrollmentLinkedInSender(
   enrollmentId: string,
   sender: { accountId: string; providerId?: string; senderMemberId: string | null },
 ): Promise<void> {
-  const fields = { linkedInAccountId: sender.accountId, linkedInProviderId: sender.providerId, linkedInSenderMemberId: sender.senderMemberId };
+  // A member id that could not be looked up (null) leaves the stored one as it is: a failed lookup is not news that it changed.
+  const fields = { linkedInAccountId: sender.accountId, linkedInProviderId: sender.providerId, linkedInSenderMemberId: sender.senderMemberId, linkedInWatchFrom: now() };
   const set = Object.entries(fields).filter(([, v]) => v);
-  const gone = sender.senderMemberId ? '' : ' REMOVE linkedInSenderMemberId'; // never the member of an earlier account
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: `SET ${set.map(([k]) => `${k} = :${k}`).join(', ')}${gone}`,
+    UpdateExpression: `SET ${set.map(([k]) => `${k} = :${k}`).join(', ')}`,
     ExpressionAttributeValues: Object.fromEntries(set.map(([k, v]) => [`:${k}`, v])),
   }).promise();
 }
@@ -1263,7 +1282,8 @@ async function claimLinkedInInvite(key: string, claim: LinkedInInviteClaim): Pro
     await dynamodb.put({
       TableName: ENROLLMENTS_TABLE,
       Item: { enrollmentId: key, ...claim, createdAt: now() },
-      ConditionExpression: 'attribute_not_exists(enrollmentId)',
+      ConditionExpression: 'attribute_not_exists(enrollmentId) OR voided = :void', // a void claim held no request: taken over
+      ExpressionAttributeValues: { ':void': true },
     }).promise();
     return null;
   } catch (error: any) {
@@ -1287,6 +1307,43 @@ async function releaseLinkedInInviteClaim(key: string, token: string): Promise<v
   } catch (error: any) {
     if (error?.code !== 'ConditionalCheckFailedException') throw error; // not ours, or not there
   }
+}
+
+/** After a clear refusal, when the claim could not be removed: it held no request. Only the claim written with this token. */
+async function voidLinkedInInviteClaim(key: string, token: string): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId: key },
+      UpdateExpression: 'SET voided = :void',
+      ConditionExpression: '#t = :t',
+      ExpressionAttributeNames: { '#t': 'token' },
+      ExpressionAttributeValues: { ':t': token, ':void': true },
+    }).promise();
+  } catch (error: any) {
+    if (error?.code !== 'ConditionalCheckFailedException') throw error; // not ours, or not there
+  }
+}
+
+/** ENG-3261, the activation question: how many active enrollments the step at `step` is still ahead of. Every page. */
+async function countActiveEnrollmentsUpToStep(sequenceId: string, step: number): Promise<number> {
+  let count = 0;
+  let start: any;
+  do {
+    const page = await dynamodb.query({
+      TableName: ENROLLMENTS_TABLE,
+      IndexName: 'sequenceId-status-index',
+      KeyConditionExpression: 'sequenceId = :sid AND #s = :active',
+      FilterExpression: 'attribute_not_exists(currentStep) OR currentStep <= :step',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':sid': sequenceId, ':active': 'active', ':step': step },
+      Select: 'COUNT',
+      ExclusiveStartKey: start,
+    }).promise();
+    count += page.Count ?? 0;
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return count;
 }
 
 /**
@@ -1320,7 +1377,8 @@ async function listWatchedLinkedInEnrollments(sequenceId: string, from: string):
       IndexName: 'sequenceId-status-index',
       KeyConditionExpression: 'sequenceId = :sid',
       FilterExpression: 'attribute_exists(linkedInAccountId) AND attribute_exists(linkedInProviderId) AND attribute_not_exists(linkedInReplyAt)'
-        + ' AND (lastLinkedInSentAt >= :from OR (attribute_not_exists(lastLinkedInSentAt) AND enrolledAt >= :from))',
+        + ' AND (lastLinkedInSentAt >= :from OR linkedInWatchFrom >= :from'
+        + ' OR (attribute_not_exists(lastLinkedInSentAt) AND attribute_not_exists(linkedInWatchFrom) AND enrolledAt >= :from))',
       ExpressionAttributeValues: { ':sid': sequenceId, ':from': from },
       ExclusiveStartKey: start,
     }).promise();
@@ -1435,6 +1493,8 @@ export const dripSequenceDb = {
   getLinkedInInviteClaim,
   claimLinkedInInvite,
   releaseLinkedInInviteClaim,
+  voidLinkedInInviteClaim,
+  countActiveEnrollmentsUpToStep,
   getSequencesThatInvite,
   listWatchedLinkedInEnrollments,
   claimLinkedInReplyAlert,

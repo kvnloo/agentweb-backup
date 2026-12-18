@@ -75,7 +75,10 @@ export async function findLinkedInReply(
         ? (await readLinkedInProfile(linkedInUrl, accountId))?.provider_id || undefined
         : await linkedInOutreachService.resolveProviderId(linkedInUrl, true, accountId).catch(() => undefined);
       // Saved the first time it is resolved: a HELD email step never reaches the LinkedIn send that used to cache it, and each look would fetch the profile again.
-      if (providerId) void Promise.resolve().then(() => dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId as string)).catch(() => {});
+      if (providerId) {
+        void Promise.resolve().then(() => dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId as string)).catch(() => {});
+        if (invites) enrollment.linkedInProviderId = providerId; // the step of this pass uses it too, with no read of its own
+      }
     }
     if (!providerId) return null;
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
