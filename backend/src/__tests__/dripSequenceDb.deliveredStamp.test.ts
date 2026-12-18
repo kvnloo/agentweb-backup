@@ -100,5 +100,15 @@ describe('exitEnrollment — an exit sends nothing', () => {
     expect(p.UpdateExpression).not.toContain('SentAt = :sent');
     expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
     expect(p.ExpressionAttributeValues[':status']).toBe(expectedStatus);
+    expect(p.UpdateExpression).not.toContain('exitNote'); // an exit without a note writes exactly what it did before
+    expect(p.ExpressionAttributeValues).not.toHaveProperty(':note');
+  });
+
+  it('ENG-3401: an exit with a note for the customer stores it as exitNote, and still records no send', async () => {
+    await dripSequenceDb.exitEnrollment('e1', 'reply_check_unavailable', 'Stopped without sending: ...');
+    const p = lastCall();
+    expect(p.UpdateExpression).toBe('SET #s = :status, exitReason = :reason, completedAt = :ts, exitNote = :note REMOVE claimedAt');
+    expect(p.ExpressionAttributeValues).toMatchObject({ ':status': 'exited', ':reason': 'reply_check_unavailable', ':note': 'Stopped without sending: ...' });
+    expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
   });
 });
