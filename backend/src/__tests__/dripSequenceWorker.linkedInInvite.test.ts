@@ -592,7 +592,7 @@ describe('never two requests to one person, whatever fails', () => {
     seq.steps = [invite()];
     lead.linkedin = undefined;
     await tick();
-    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false);
+    expect(db.completeEnrollment).toHaveBeenCalledWith('e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0 });
   });
 
   it('a step put in before the request after it went out: the request is not sent again from its new place', async () => {
@@ -993,7 +993,7 @@ describe('the wait and the unreadable streaks', () => {
     await tick();
     waiting();
     expect(Date.parse(rows.e1.linkedInWaitSince)).toBe(NOW);
-    expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), new Date(NOW).toISOString(), 0, 0, 'LinkedIn is not accepting new requests from your account for now');
+    expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), new Date(NOW).toISOString(), 0, 0, 'LinkedIn is not accepting new requests from your account for now', { step: 0, claimedAt: expect.any(String) });
   });
 
   it('an unreadable LinkedIn conversation keeps its own streak, apart from the mailbox\'s', async () => {
@@ -1003,7 +1003,7 @@ describe('the wait and the unreadable streaks', () => {
     li.getMessagesWithContact.mockRejectedValue(apiError('bad request', 400));
     await tick();
     expect(rows.e1.status).toBe('active');
-    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'linkedIn');
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'linkedIn', { step: 1, claimedAt: expect.any(String) });
   });
 });
 
@@ -1673,7 +1673,7 @@ describe('final review', () => {
       seq.pausedMs = 5 * HOUR;
       rows.e1 = enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1' });
       await tick();
-      expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), expect.any(String), 1, 5 * HOUR, 'this person is not connected to you yet');
+      expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), expect.any(String), 1, 5 * HOUR, 'this person is not connected to you yet', { step: 1, claimedAt: expect.any(String) });
     });
   });
 

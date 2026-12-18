@@ -124,7 +124,7 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
     await processDueEnrollments();
 
     // ENG-3261: only while the row is still at the step this copy is at (a copy read before another server sent it is not acted on).
-    expect(mockDb.claimEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), undefined, 0);
+    expect(mockDb.claimEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), undefined, 0, expect.any(String)); // the last: the claim's time, kept by the pass
     expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
   });
 
