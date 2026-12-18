@@ -8085,6 +8085,36 @@ export const crmDb = {
   },
 
   /**
+   * ENG-3401: every lead row (all customers) whose stored linkedin is exactly this value, paged through LinkedinLookupIndex up to maxItems rows.
+   * `complete` is false when more rows exist than were returned (a matching lead of the caller may be missing).
+   */
+  async findLeadsByLinkedinPaged(linkedin: string, maxItems = 200): Promise<{ items: any[]; complete: boolean }> {
+    const value = (linkedin ?? '').trim();
+    if (!value) return { items: [], complete: true };
+    try {
+      const items: any[] = [];
+      let startKey: any = undefined;
+      do {
+        const result: any = await dynamodb.query({
+          TableName: `${TABLE_PREFIX}AW-Leads`,
+          IndexName: 'LinkedinLookupIndex',
+          KeyConditionExpression: 'linkedin = :linkedin',
+          ExpressionAttributeValues: { ':linkedin': value },
+          ScanIndexForward: false,
+          Limit: maxItems + 1 - items.length,
+          ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+        }).promise();
+        items.push(...(result.Items || []));
+        startKey = result.LastEvaluatedKey;
+      } while (startKey && items.length <= maxItems);
+      return { items: items.slice(0, maxItems), complete: items.length <= maxItems };
+    } catch (error) {
+      handleDynamoDbError(error, 'findLeadsByLinkedinPaged');
+      throw error;
+    }
+  },
+
+  /**
    * Find the lead in ONE list whose linkedin matches, via LinkedinLookupIndex.
    *
    * findLeadsByLinkedin caps at 10 items across ALL tenants, so a profile that

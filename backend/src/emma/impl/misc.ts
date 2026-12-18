@@ -1170,7 +1170,8 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
-        ...(await outreachLeadsOf(userId, to)),
+        // Only a Gmail send is recorded as outreach (the reply reader reads Gmail only): no lead lookup for any other sender.
+        ...(crmSender.senderProvider === 'gmail' ? await outreachLeadsOf(userId, to) : {}),
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
