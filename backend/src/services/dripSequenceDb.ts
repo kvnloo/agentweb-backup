@@ -266,10 +266,10 @@ export interface SequenceEnrollment {
   linkedInWaitStep?: number;
   /** The sequence's `pausedMs` when the wait was last written: what it has grown by since is time paused, not waited. */
   linkedInWaitPausedMs?: number;
-  /** ENG-3261: the last time a message step asked LinkedIn anything about this lead (a send, or a profile read), for which step, and whether the connection list had them then. */
-  linkedInMessageTry?: { step: number; at: string; onList: boolean };
-  /** ENG-3261: the message LinkedIn refused as written (its rendered text, hashed) for this step: not sent again until it reads differently. */
-  linkedInMessageFault?: { step: number; of: string };
+  /** ENG-3261: the message LinkedIn refused as written (its rendered text, hashed, and LinkedIn's code) for this step: not sent again until it reads differently. */
+  linkedInMessageFault?: { step: number; of: string; code: string };
+  /** ENG-3261: the profile address the request step found to be someone else's: no message step writes to it. */
+  linkedInNotThisPerson?: string;
   /** Like mailDeferredSince and mailDeferredAt, for the lead's LinkedIn conversation: a streak of its own. */
   linkedInDeferredSince?: string;
   linkedInDeferredAt?: string;
@@ -1190,18 +1190,27 @@ async function claimEnrollment(
   enrollmentId: string,
   instanceId: string,
   staleThresholdMs: number = 10 * 60 * 1000,
+  /**
+   * ENG-3261: the step the caller's copy of the enrollment is at. The claim is taken only while the row is still at that step and still due: a copy read
+   * before another server sent the step and let go of its claim (or moved the step on to a later time) is not acted on, so the step is never sent twice.
+   */
+  atStep?: number,
 ): Promise<boolean> {
   const staleThreshold = new Date(Date.now() - staleThresholdMs).toISOString();
+  const at = now();
   try {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
       UpdateExpression: 'SET claimedAt = :now, claimedBy = :instanceId',
-      ConditionExpression: 'attribute_not_exists(claimedAt) OR claimedAt <= :staleThreshold',
+      ConditionExpression: atStep === undefined
+        ? 'attribute_not_exists(claimedAt) OR claimedAt <= :staleThreshold'
+        : '(attribute_not_exists(claimedAt) OR claimedAt <= :staleThreshold) AND currentStep = :atStep AND nextSendAt <= :now',
       ExpressionAttributeValues: {
-        ':now': now(),
+        ':now': at,
         ':instanceId': instanceId,
         ':staleThreshold': staleThreshold,
+        ...(atStep === undefined ? {} : { ':atStep': atStep }),
       },
     }).promise();
     return true;
@@ -1271,18 +1280,18 @@ async function setEnrollmentLinkedInProviderId(enrollmentId: string, linkedInPro
   }).promise();
 }
 
-/** ENG-3261: a message step asked LinkedIn about this lead (see `linkedInMessageTry`). */
-async function setLinkedInMessageTry(enrollmentId: string, attempt: { step: number; at: string; onList: boolean }): Promise<void> {
+/** ENG-3261: the request step found the profile at `url` is someone else's (see `linkedInNotThisPerson`). */
+async function setLinkedInNotThisPerson(enrollmentId: string, url: string): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET linkedInMessageTry = :t',
-    ExpressionAttributeValues: { ':t': attempt },
+    UpdateExpression: 'SET linkedInNotThisPerson = :u',
+    ExpressionAttributeValues: { ':u': url },
   }).promise();
 }
 
 /** ENG-3261: LinkedIn refused this message as written (see `linkedInMessageFault`). */
-async function setLinkedInMessageFault(enrollmentId: string, fault: { step: number; of: string }): Promise<void> {
+async function setLinkedInMessageFault(enrollmentId: string, fault: { step: number; of: string; code: string }): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
@@ -1551,7 +1560,7 @@ export const dripSequenceDb = {
   getAllDueEnrollments,
   setEnrollmentLinkedInProviderId,
   setEnrollmentLinkedInSender,
-  setLinkedInMessageTry,
+  setLinkedInNotThisPerson,
   setLinkedInMessageFault,
   getLinkedInInviteClaim,
   claimLinkedInInvite,
