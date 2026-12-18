@@ -97,7 +97,6 @@ describe('what may be saved', () => {
   it.each([
     ['an unknown action', { ...invite, linkedInAction: 'follow' }],
     ['another spelling', { ...invite, linkedInAction: 'Invite' }],
-    ['a null action', { ...invite, linkedInAction: null }],
     ['an object as the action', { ...invite, linkedInAction: { $eq: 'invite' } }],
     ['a request on an email step', { ...email, linkedInAction: 'invite' }],
     ['an unknown setting for a refused note', { ...invite, onNoteRefused: 'drop' }],
@@ -152,6 +151,66 @@ describe('what may be saved', () => {
     ['a refused-note choice nobody knows', { ...invite, onNoteRefused: 'drop' }, 'Step 2: the choice for a refused note is not known. Choose to skip the request or to send it without the note.'],
   ])('%s: the sentence a person in the portal can act on', async (_n, step, sentence) => {
     expect((await create([email, step])).body.error).toBe(sentence);
+  });
+});
+
+describe('a LinkedIn choice sent as null or blank is not set: the default, never a 400, never stored', () => {
+  const unset = [null, '', '   '];
+  const kept = (step: any) => { expect('linkedInAction' in step).toBe(false); expect('onNoteRefused' in step).toBe(false); };
+  it.each(unset)('an email step with both choices %p: saved as an email, on create and on update', async (v) => {
+    const step = { ...email, linkedInAction: v, onNoteRefused: v };
+    const res = await create([step]);
+    expect(res.status).toBe(201);
+    const id = res.body.sequence.sequenceId;
+    kept(table[id].steps[0]);
+    expect((await update(id, { steps: [step, step] })).status).toBe(200);
+    table[id].steps.forEach(kept);
+  });
+  it.each(unset)('a LinkedIn step with the action %p: a message', async (v) => {
+    const res = await create([email, { ...dm, linkedInAction: v }]);
+    expect(res.status).toBe(201);
+    kept(table[res.body.sequence.sequenceId].steps[1]);
+    expect(table[res.body.sequence.sequenceId].exitConditions.onLinkedInReply).toBeUndefined();
+  });
+  it.each(unset)('a connection request with the refused-note choice %p: a request with the default', async (v) => {
+    const res = await create([email, { ...invite, onNoteRefused: v }]);
+    expect(res.status).toBe(201);
+    const step = table[res.body.sequence.sequenceId].steps[1];
+    expect(step.linkedInAction).toBe('invite');
+    expect('onNoteRefused' in step).toBe(false);
+  });
+  it.each(unset)('stopping at a LinkedIn reply sent as %p: the default on create, and a stored choice is kept on update', async (v) => {
+    const res = await create([email, invite], { exitConditions: { onLinkedInReply: v } });
+    expect(res.status).toBe(201);
+    const id = res.body.sequence.sequenceId;
+    expect(table[id].exitConditions.onLinkedInReply).toBe(true);
+    table[id].exitConditions.onLinkedInReply = false;
+    expect((await update(id, { steps: [email, invite], exitConditions: { onLinkedInReply: v } })).status).toBe(200);
+    expect(table[id].exitConditions.onLinkedInReply).toBe(false);
+  });
+  it('a real unknown value is still refused', async () => {
+    expect((await create([{ ...email, linkedInAction: 'follow' }])).status).toBe(400);
+    expect((await create([{ ...invite, onNoteRefused: 'maybe' }])).status).toBe(400);
+  });
+  it('through the MCP tool: nulls and blanks for unused options are left out, and the route saves the sequence (201)', async () => {
+    (mcpFetch as jest.Mock).mockReset().mockImplementation(async (o: any) => {
+      const r = await request(app).post('/').send(o.body);
+      if (r.status >= 400) throw new Error(`API error (${r.status}): ${r.body.error}`);
+      return r.body;
+    });
+    const out: any = await mcpToolRegistry.execute('manage_crm_sequence', {
+      action: 'create', name: 'S', exit_conditions: null, steps: [
+        { channel: 'email', subject: 'Hi', body_html: '<p>Hi</p>', linkedin_action: null, on_note_refused: null, message_text: null, sender_id: '' },
+        { channel: 'linkedin', linkedin_action: 'invite', on_note_refused: null, message_text: '', delay_days: 2 },
+        { channel: 'linkedin', linkedin_action: '', on_note_refused: '', message_text: 'Hello', delay_days: 1 },
+      ],
+    }, { userId: 'user-1', agentUserId: 'user-1', sessionId: 'x' } as any);
+    const result = Array.isArray(out?.content) ? JSON.parse(out.content[0].text) : out;
+    expect(result.success).not.toBe(false);
+    const [saved] = Object.values(table) as any[];
+    expect(saved.steps.map((s: any) => [s.channel, s.linkedInAction, s.onNoteRefused, s.messageText])).toEqual([['email', undefined, undefined, undefined], ['linkedin', 'invite', undefined, undefined], ['linkedin', undefined, undefined, 'Hello']]);
+    expect(saved.steps.some((s: any) => Object.values(s).some((v) => v === null || v === ''))).toBe(false);
+    expect(saved.exitConditions.onLinkedInReply).toBe(true);
   });
 });
 
