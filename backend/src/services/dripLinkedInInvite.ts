@@ -30,11 +30,26 @@ const NOTE_VALUE_MAX_CHARS = 80;
  * `why` is shown to the owner then ("it could not be sent for 3 days: ..."); `detail` is for the log.
  */
 export class LinkedInStepWaitError extends Error {
+  /** Told to the owner now, as the step's note, rather than only when the wait is over (something only they can do, in LinkedIn). */
+  tellNow?: string;
+  /** Set by the worker: when the wait began (time paused left out), and the sequence's paused total it was judged against. */
+  since?: number;
+  pausedMs?: number;
   constructor(readonly why: string, readonly retryMs: number = LINKEDIN_STEP_RETRY_MS, detail?: unknown) {
     super(detail ? `${why} (${(detail as any)?.message ?? detail})` : why);
     this.name = 'LinkedInStepWaitError';
   }
 }
+
+/** They sent the owner a connection request already: only the owner can accept it. Looked at again every 6 hours; accepted, they are connected. */
+const INVITED_YOU = 'this person has already sent you a connection request; accept it in LinkedIn';
+const INVITED_YOU_RETRY_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Claims whose release after a clear refusal failed twice (delete, then marking them void): nothing was sent under them. Kept in this process so a retry
+ * never takes one for a request that may be out; a restart forgets them (see the dev note).
+ */
+const voidClaimTokens = new Set<string>();
 
 /** `note`: what the owner should know, in plain words, when the step was passed over or did not go out as written. */
 export interface LinkedInStepOutcome { delivered: boolean; note?: string }
@@ -80,7 +95,14 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   // One request per person, across every sequence of this owner. The claim is written just before the request. One that this very step holds was left by an
   // attempt that died, or got no clear answer, after that point: the request may be out, so it is never sent again, it is recorded as sent, and the lead is
   // watched for a reply.
-  const claimed = async (claim: LinkedInInviteClaim): Promise<LinkedInStepOutcome> => {
+  const claimed = async (claim: LinkedInInviteClaim, key: string = profileKey): Promise<LinkedInStepOutcome> => {
+    if (voidClaimTokens.has(claim.token)) {
+      // Nothing was sent under it: it is not a request. Both of its claims are released when the table lets us; until then the step waits, nothing recorded.
+      const keys = new Set([key, profileKey, ...(claim.senderMemberId ? [linkedInInviteClaimKey.byMember(claim.senderMemberId, claim.providerId)] : [])]);
+      const gone = await Promise.all([...keys].map((k) => dripSequenceDb.releaseLinkedInInviteClaim(k, claim.token).then(() => true, () => false)));
+      if (gone.every(Boolean)) voidClaimTokens.delete(claim.token);
+      throw new LinkedInStepWaitError('LinkedIn could not be read', LINKEDIN_STEP_RETRY_MS, 'a claim of a refused request is still in the table');
+    }
     await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, claim);
     if (claim.claimedEnrollmentId !== enrollmentId || claim.claimedStep !== enrollment.currentStep) return passOver('this person was already invited');
     console.warn(`${label}: an earlier attempt may have sent it; not sent again`);
@@ -88,7 +110,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     return { delivered: true, note: 'LinkedIn did not confirm the connection request. It may have been sent, so it will not be sent again.' };
   };
   const existing = await dripSequenceDb.getLinkedInInviteClaim(profileKey);
-  if (existing) return claimed(existing);
+  if (existing && !existing.voided) return claimed(existing); // a void claim held nothing: it is taken over below
   if (lead.linkedInInviteSentAt) {
     await watch(null);
     return passOver('this person was already invited');
@@ -157,6 +179,12 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     await watch(accountId, providerId);
     return passOver(ALREADY_CONNECTED);
   }
+  // They invited the owner already: a request of ours would not go through, and only the owner can accept theirs. Told now; once accepted, they are connected.
+  if (profile.invitation?.type === 'RECEIVED') {
+    const wait = new LinkedInStepWaitError(INVITED_YOU, INVITED_YOU_RETRY_MS);
+    wait.tellNow = `Connection request on hold: ${INVITED_YOU}. The sequence goes on once you do, or after 3 days.`;
+    throw wait;
+  }
   // A request pending under the address the profile has now (it was renamed since the lead was saved).
   const present = profile.public_identifier ? profileUrlFromPublicId(String(profile.public_identifier)) : url;
   if (profile.invitation?.type === 'SENT' || (present !== url && await getSentInvitationByProfileUrlAndAccount(present, accountId))) {
@@ -172,13 +200,20 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   const claim: LinkedInInviteClaim = { claimedEnrollmentId: enrollmentId, claimedStep: enrollment.currentStep, ...sender, token: randomUUID() };
   // The second claim: the same person behind another address, or this LinkedIn account used by another owner.
   const memberKey = linkedInInviteClaimKey.byMember(senderMemberId, providerId);
-  // Nothing was sent: our claims go, each on its own (one that fails stays, and only holds this person back), and never throws.
+  // Nothing was sent: our claims go, each on its own, and this never throws. A claim that cannot be removed is marked void (it held no request, and the
+  // next attempt takes it over); one that cannot be marked either is remembered in this process. None is ever read as a request that may be out.
   const release = async (): Promise<void> => {
     for (const key of [profileKey, memberKey]) {
       try {
         await dripSequenceDb.releaseLinkedInInviteClaim(key, claim.token);
       } catch (err: any) {
-        console.warn(`${label}: a claim was not released (${err?.message ?? err})`);
+        console.warn(`${label}: a claim was not released (${err?.message ?? err}); marking it void`);
+        try {
+          await dripSequenceDb.voidLinkedInInviteClaim(key, claim.token);
+        } catch (err2: any) {
+          console.error(`${label}: a claim of a request that was not sent could not be removed or marked void (${err2?.message ?? err2})`);
+          voidClaimTokens.add(claim.token);
+        }
       }
     }
   };
@@ -192,10 +227,14 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   };
   const releaseSlot = await pace(accountId);
   let holder: LinkedInInviteClaim | null;
+  let holderKey = profileKey;
   try {
     if (!(await stillWanted())) throw new LinkedInStepWaitError(CHANGED, CHANGED_RETRY_MS);
     holder = await dripSequenceDb.claimLinkedInInvite(profileKey, claim);
-    if (!holder) holder = await dripSequenceDb.claimLinkedInInvite(memberKey, claim);
+    if (!holder) {
+      holderKey = memberKey;
+      holder = await dripSequenceDb.claimLinkedInInvite(memberKey, claim);
+    }
   } catch (err) {
     // Nothing was sent: a claim that was written although its answer was lost must not read as a request that may be out.
     await release();
@@ -205,7 +244,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   if (holder) {
     await release(); // ours, if any (the profile claim when the member claim was held); the holder's stays
     await giveSlotBack();
-    return claimed(holder);
+    return claimed(holder, holderKey);
   }
 
   let result: any;
@@ -253,8 +292,8 @@ export async function inviteBacklogWarning(sequence: { userId: string; sequenceI
   if (!account) return null;
   const perDay = resolveEffectiveDailyInviteCap(account.configuredDailyInviteCap, account.connectedAt);
   if (!Number.isFinite(perDay)) return null;
-  // Only people the request is still ahead of: one who is past it got theirs, or was passed over already.
-  const waiting = (await dripSequenceDb.listEnrollmentsForSequence(sequence.sequenceId, 'active')).filter((e) => (e.currentStep ?? 0) <= at).length;
+  // Only people the request is still ahead of (one who is past it got theirs, or was passed over already), counted over every page.
+  const waiting = await dripSequenceDb.countActiveEnrollmentsUpToStep(sequence.sequenceId, at);
   const canSend = perDay * (LINKEDIN_STEP_MAX_WAIT_MS / (24 * 60 * 60 * 1000));
   if (waiting <= canSend) return null;
   return `Your LinkedIn account sends at most ${perDay} connection requests a day, and a request waits at most 3 days, so about ${waiting - canSend} of the ${waiting} contacts will not get one: that step is passed over for them and the sequence goes on.`;
@@ -273,6 +312,7 @@ async function recordInvite({ enrollment, lead, url, accountId, note, invitation
     await mirrorLinkedInInviteToCrm({
       userId, listId, leadId, linkedinUrl: url, firstName: lead.firstName, lastName: lead.lastName, company: lead.company, title: lead.title,
       note, accountId, invitationId, sentAt,
+      advanceStatus: false, // like an email step: a sequence's own step never changes the contact's status (its condition may filter on it)
     });
   } catch (err: any) {
     console.warn(`[dripWorker] Connection request of enrollment ${enrollment.enrollmentId} not recorded on the contact:`, err?.message);
@@ -288,4 +328,36 @@ async function recordInvite({ enrollment, lead, url, accountId, note, invitation
   } catch (err: any) {
     console.warn(`[dripWorker] Connection request of enrollment ${enrollment.enrollmentId} not cached:`, err?.message);
   }
+}
+
+/**
+ * ENG-3261: in a sequence with a connection request, whom a LinkedIn message goes to, decided without a profile view where our records can. Connected: the
+ * connection list (synced every 10 minutes) has them, and their LinkedIn id is known (kept on the enrollment, or on the list in the form a conversation
+ * shows). Not connected yet: the list does not have them, and our request to them is pending (on the sent-request list, or sent by this enrollment from this
+ * account). Only when our records cannot tell, one profile read, counted in the account's reads for the pass.
+ * Throws "not a 1st-degree connection" when they are not connected yet, as the send itself would.
+ */
+export async function linkedInMessageTarget(enrollment: SequenceEnrollment, lead: any, url: string, accountId: string): Promise<string> {
+  const notConnectedYet = (): Error => new Error('Cannot send message: target is not a 1st-degree connection (checked on our own records). Use the send-invite action first to connect.');
+  const { getConnectionByProfileUrlAndAccount } = await import('./unipileConnectionsDb');
+  const connection = await getConnectionByProfileUrlAndAccount(url, accountId).catch(() => null);
+  const known = enrollment.linkedInProviderId ?? (connection && looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined);
+  if (connection && known) return known;
+  if (!connection) {
+    if (lead?.linkedInInviteSentAt && enrollment.linkedInAccountId === accountId) throw notConnectedYet();
+    const { getSentInvitationByProfileUrlAndAccount } = await import('./unipileSentInvitationsDb');
+    if (await getSentInvitationByProfileUrlAndAccount(url, accountId).catch(() => null)) throw notConnectedYet();
+  }
+  let profile: any;
+  try {
+    profile = await readLinkedInProfile(url, accountId);
+  } catch (err: any) {
+    if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING : TOO_MANY_WAITING, err.retryMs);
+    throw err;
+  }
+  const providerId = profile?.provider_id;
+  if (typeof providerId !== 'string' || !providerId) throw new Error('Cannot send message: the LinkedIn profile could not be resolved');
+  const connected = profile.network_distance === 'FIRST_DEGREE' || profile.network_distance === 'DISTANCE_1' || profile.is_open_profile === true;
+  if (!connected) throw notConnectedYet();
+  return providerId;
 }

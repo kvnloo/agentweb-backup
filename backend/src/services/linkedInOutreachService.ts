@@ -370,13 +370,23 @@ export class LinkedInOutreachService {
 
   /**
    * The LinkedIn member an account signs in as. It stays the same when the member connects again under a new account id. Null when it cannot be read.
+   * Kept on the account (`connection_params.im.id`); when it is not there, the account's own profile is looked up by its public identifier (the same
+   * self-lookup the session probe makes), and its LinkedIn id used.
    */
   async getAccountMemberId(accountId: string): Promise<string | null> {
     try {
-      const account: any = await LinkedInOutreachService.withTimeout(
-        this.getAccount(accountId), LinkedInOutreachService.CONNECTIVITY_CHECK_TIMEOUT_MS, `LinkedIn account lookup for ${accountId}`,
+      const timeoutMs = LinkedInOutreachService.CONNECTIVITY_CHECK_TIMEOUT_MS;
+      const account: any = await LinkedInOutreachService.withTimeout(this.getAccount(accountId), timeoutMs, `LinkedIn account lookup for ${accountId}`);
+      const im = account?.connection_params?.im;
+      if (typeof im?.id === 'string' && im.id) return im.id;
+      if (typeof im?.publicIdentifier !== 'string' || !im.publicIdentifier) return null;
+      const client = await this.getClient();
+      const own: any = await LinkedInOutreachService.withTimeout(
+        client.request.send({ method: 'GET', path: ['users', im.publicIdentifier], parameters: { account_id: accountId } }) as Promise<any>,
+        timeoutMs,
+        `LinkedIn own profile lookup for ${accountId}`,
       );
-      return account?.connection_params?.im?.id || null;
+      return typeof own?.provider_id === 'string' && own.provider_id ? own.provider_id : null;
     } catch {
       return null;
     }
@@ -1824,10 +1834,17 @@ export class LinkedInOutreachService {
    * @param isUrl          - true if profileUrlOrId is a profile URL, false if it is already a provider_id.
    * @param messageText    - The message to send.
    */
-  async sendMessage(accountId: string, profileUrlOrId: string, isUrl: boolean, messageText: string): Promise<any> {
+  async sendMessage(
+    accountId: string,
+    profileUrlOrId: string,
+    isUrl: boolean,
+    messageText: string,
+    /** ENG-3261: the caller checked on its own records that this LinkedIn id is a connection: no profile read. Ignored for an address. */
+    opts?: { targetChecked?: boolean },
+  ): Promise<any> {
     try {
       const providerId = await this.resolveProviderId(profileUrlOrId, isUrl, accountId);
-      await this.checkIsMessageable(accountId, providerId);
+      if (!(opts?.targetChecked && !isUrl)) await this.checkIsMessageable(accountId, providerId);
       this.log(`Sending message`, { accountId, providerId, messageLength: messageText.length });
       const client = await this.getClient();
       const res = await client.messaging.startNewChat({

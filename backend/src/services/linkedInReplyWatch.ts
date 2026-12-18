@@ -39,7 +39,9 @@ export async function watchedConversations(): Promise<Map<string, WatchedConvers
     if (sequence.exitConditions?.onLinkedInReply !== true) continue;
     for (const enrollment of await dripSequenceDb.listWatchedLinkedInEnrollments(sequence.sequenceId, from)) {
       if (!enrollment.linkedInAccountId || !enrollment.linkedInProviderId || enrollment.linkedInReplyAt) continue;
-      if ((enrollment.lastLinkedInSentAt ?? enrollment.enrolledAt) < from) continue;
+      // Watched for 30 days from our last LinkedIn contact with them: a send, or finding them already connected or invited (not from the enrolment).
+      const last = [enrollment.lastLinkedInSentAt, enrollment.linkedInWatchFrom].filter((t): t is string => !!t).sort().pop() ?? enrollment.enrolledAt;
+      if (last < from) continue;
       const key = `${enrollment.userId}|${enrollment.linkedInAccountId}`;
       groups.set(key, [...(groups.get(key) ?? []), { enrollment, sequence }]);
     }

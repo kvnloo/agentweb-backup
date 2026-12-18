@@ -46,6 +46,9 @@ export function looksLikeLinkedInPersonId(id: unknown): id is string {
 
 const readsThisPass = new Map<string, number>();
 const backingOffUntil = new Map<string, number>();
+/** A profile read in this pass, by account and address: the reply check and the step of one lead ask once (a few minutes at most, then read again). */
+const PROFILE_REUSE_MS = 5 * 60 * 1000;
+const profilesThisPass = new Map<string, { at: number; profile: Promise<any> }>();
 
 /** Our own LinkedIn member id per account, asked of LinkedIn at most once in one pass. A failed lookup (null) counts too: the pass does not ask again. */
 export type MemberIdCache = Map<string, Promise<string | null>>;
@@ -54,6 +57,7 @@ let workerPassMemberIds: MemberIdCache = new Map();
 /** Called by the worker at the start of every pass. */
 export function startLinkedInPass(): void {
   readsThisPass.clear();
+  profilesThisPass.clear();
   workerPassMemberIds = new Map();
 }
 
@@ -83,14 +87,20 @@ export function backOffAccount(accountId: string): void {
 
 /** The profile, read on `accountId` if the account may read now. An account-level refusal makes the account back off; the error is thrown as it came. */
 export async function readLinkedInProfile(url: string, accountId: string): Promise<any> {
+  const key = `${accountId}|${url}`;
+  const kept = profilesThisPass.get(key);
+  if (kept && Date.now() - kept.at < PROFILE_REUSE_MS) return kept.profile;
   const until = backingOffUntil.get(accountId) ?? 0;
   if (until > Date.now()) throw new ProfileReadHeldError(true, until - Date.now());
   const used = readsThisPass.get(accountId) ?? 0;
   if (used >= PROFILE_READS_PER_PASS) throw new ProfileReadHeldError(false, 5 * 60 * 1000);
   readsThisPass.set(accountId, used + 1);
+  const profile = Promise.resolve().then(() => linkedInOutreachService.getLinkedInProfile(url, accountId));
+  profilesThisPass.set(key, { at: Date.now(), profile });
   try {
-    return await linkedInOutreachService.getLinkedInProfile(url, accountId);
+    return await profile;
   } catch (err) {
+    profilesThisPass.delete(key); // a failed read is not kept
     if (linkedInErrorKind(err) === 'account') backOffAccount(accountId);
     throw err;
   }
