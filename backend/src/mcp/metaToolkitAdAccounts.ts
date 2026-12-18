@@ -120,7 +120,9 @@ export async function runMetaAdAccountsTool(
   }));
 
   if (accounts.every((a) => a.status === 'UNREADABLE')) {
-    throw new MetaToolkitRefusal(`Could not read from Meta: ${firstError}.`);
+    // Still list the connected rows (a lone connection must not vanish), but as an in-band
+    // failure: success:false keeps the call unmetered (isBillableResult) and audited as failed.
+    return { success: false, error: `Could not read from Meta: ${firstError}.`, accounts, count: accounts.length };
   }
   return {
     accounts,

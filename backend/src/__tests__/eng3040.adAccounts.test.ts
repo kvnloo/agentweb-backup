@@ -34,6 +34,7 @@ import {
   AD_ACCOUNT_LIST_FIELDS, AD_ACCOUNTS_TOOL_DEFINITION, MAX_AD_ACCOUNTS, runMetaAdAccountsTool,
 } from '../mcp/metaToolkitAdAccounts';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+import { isBillableResult } from '../mcp/zomaBilling';
 import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaToolkitManifest';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
@@ -109,9 +110,13 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts.map((x: any) => x.status)).toEqual(['ACTIVE', 'UNREADABLE']);
     });
 
-    it('every reply a blank status: refused', async () => {
+    it('every reply a blank status: unbilled failure that still lists the rows', async () => {
       const readAccount = jest.fn().mockResolvedValue({ ...GRAPH, account_status: '' });
-      await expect(runMetaAdAccountsTool('u', [{ accountId: '1' }, { accountId: '2' }], {}, { readAccount })).rejects.toThrow(/Could not read from Meta/);
+      const out: any = await runMetaAdAccountsTool('u', [{ accountId: '1' }, { accountId: '2' }], {}, { readAccount });
+      expect(out.success).toBe(false);
+      expect(out.error).toMatch(/Could not read from Meta/);
+      expect(out.accounts.map((x: any) => x.status)).toEqual(['UNREADABLE', 'UNREADABLE']);
+      expect(isBillableResult(out)).toBe(false);
     });
 
     it('a numeric status sent as text still lists', async () => {
@@ -120,9 +125,11 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts.map((x: any) => x.status)).toEqual(['DISABLED', 'UNKNOWN_999']);
     });
 
-    it('refuses when Meta refused every read (so the call is not metered as a success)', async () => {
+    it('a single connected account Meta refused still lists, unbilled', async () => {
       const readAccount = jest.fn().mockRejectedValue(new Error('Meta request failed.'));
-      await expect(runMetaAdAccountsTool('u', [{ accountId: '1' }], {}, { readAccount })).rejects.toThrow(MetaToolkitRefusal);
+      const out: any = await runMetaAdAccountsTool('u', [{ accountId: '1', name: 'Mine' }], {}, { readAccount });
+      expect(out).toMatchObject({ success: false, count: 1, accounts: [{ account_id: '1', name: 'Mine', status: 'UNREADABLE' }] });
+      expect(isBillableResult(out)).toBe(false);
     });
 
     it('returns an empty list and no Graph read when nothing is connected', async () => {
@@ -186,10 +193,12 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts.map((a: any) => a.status)).toEqual(['ACTIVE', 'UNREADABLE']);
     });
 
-    it('every read a malformed 200: refused and not metered as a success', async () => {
+    it('every read a malformed 200: listed as an in-band failure and not metered as a success', async () => {
       fetchSpy.mockImplementation(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad'); } }) as any);
       const deps = makeDeps();
-      await expect(call(deps)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ success: false, count: 2 });
+      expect(out.accounts.every((x: any) => x.status === 'UNREADABLE')).toBe(true);
       expect(deps.recordUsage).not.toHaveBeenCalled();
     });
 
@@ -253,10 +262,12 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts[1]).toMatchObject({ account_id: '222', status: 'UNREADABLE', read_error: 'Meta returned an unreadable response' });
     });
 
-    it('every read an empty object: refused and not metered as a success', async () => {
+    it('every read an empty object: listed as an in-band failure and not metered as a success', async () => {
       fetchSpy.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({}) }) as any);
       const deps = makeDeps();
-      await expect(call(deps)).rejects.toBeInstanceOf(MetaToolkitRefusal);
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ success: false, count: 2 });
+      expect(out.accounts.every((x: any) => x.status === 'UNREADABLE')).toBe(true);
       expect(deps.recordUsage).not.toHaveBeenCalled();
     });
 
