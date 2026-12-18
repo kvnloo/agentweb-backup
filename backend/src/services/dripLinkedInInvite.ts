@@ -155,16 +155,18 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   if (connection) {
     // The connection list keeps the person's LinkedIn id: kept when it has the form a conversation shows. An older row keeps another form: one counted read
     // finds the id, so the reply watch follows them like anyone else (it would otherwise miss a reply there once the sequence has no step left to check it).
+    // No read when this enrollment already watches a LinkedIn conversation (an earlier step recorded it): the result would be thrown away.
     let providerId: string | undefined = looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined;
-    if (!providerId) {
+    if (!providerId && !enrollment.linkedInAccountId) {
       try {
         const found = (await readLinkedInProfile(url, accountId))?.provider_id;
         if (typeof found === 'string' && found) providerId = found;
       } catch (err: any) {
+        // Reads used up for this pass, or the account backing off: wait, a later pass reads it (cheap, no request is ever due for this person).
         if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING : TOO_MANY_WAITING, err.retryMs);
-        const kind = linkedInErrorKind(err);
-        // Gone from LinkedIn: no conversation to watch, passed over as connected. Anything else: the step waits, like the request's own read.
-        if (kind !== 'recipient') throw new LinkedInStepWaitError(kind === 'account' ? NOT_ACCEPTING : 'LinkedIn could not be read', kind === 'account' ? ACCOUNT_BACKOFF_MS : LINKEDIN_STEP_RETRY_MS, err);
+        // Any other failure (gone, refused, unclear): passed over as connected at once, as before this read existed, with the account watched and the id
+        // left unknown (the worker's reply check can still find the conversation). Holding the person's later steps for days over an id is not worth it.
+        console.warn(`${label}: LinkedIn id of a connected person not read (${linkedInErrorKind(err)}: ${err?.message ?? err}); passed over as connected`);
       }
     }
     await watch(accountId, providerId);
