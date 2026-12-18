@@ -41,6 +41,8 @@ dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 
 // Get table prefix based on NODE_ENV (defaults to empty string for production)
 const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
+/** ENG-3401: tries for lead list keys a BatchGet leaves unprocessed (getLeadListOwners). */
+const LIST_OWNER_TRIES = 6;
 
 /**
  * ENG-2840 (W2-5a): the provider fetches of a CAPPED lead-history read (the MCP lead tools) go through ONE chain for the whole process: one at
@@ -8128,7 +8130,7 @@ export const crmDb = {
 
   /**
    * ENG-3401: the owner (`userId`) of each of these lead lists, read with BatchGetItem (at most 100 keys a call, only listId and userId), keys left unprocessed
-   * retried a few times. A list that does not exist maps to undefined. Throws when a read fails or keys stay unprocessed.
+   * retried (LIST_OWNER_TRIES tries in all, with a doubling wait). A list that does not exist maps to undefined. Throws when a read fails or keys stay unprocessed.
    */
   async getLeadListOwners(listIds: string[]): Promise<Map<string, string | undefined>> {
     const ids = [...new Set(listIds.filter((l) => typeof l === 'string' && l !== ''))];
@@ -8138,7 +8140,8 @@ export const crmDb = {
       for (let i = 0; i < ids.length; i += 100) {
         let keys: Array<{ listId: string }> = ids.slice(i, i + 100).map((listId) => ({ listId }));
         for (let attempt = 0; keys.length > 0; attempt++) {
-          if (attempt > 3) throw new Error('Some lead list owners could not be read');
+          // Six tries; waits of 50, 100, 200, 400 and 800 ms between them (about 1.55 s in all), then it throws.
+          if (attempt >= LIST_OWNER_TRIES) throw new Error('Some lead list owners could not be read');
           if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** (attempt - 1)));
           const result: any = await dynamodb.batchGet({
             RequestItems: { [table]: { Keys: keys, ProjectionExpression: 'listId, #u', ExpressionAttributeNames: { '#u': 'userId' } } },

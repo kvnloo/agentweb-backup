@@ -9,7 +9,6 @@ import { crmDb } from './db';
 import { canAccessCrmList, getReadableOrgMemberIds } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
 import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
-import { canonicalLinkedInProfile } from '../utils/leadReachability';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
 import { bringBackScopes, getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
 import { getReplyStopMode } from './replyOptOutMode';
@@ -130,8 +129,9 @@ export async function isEnrollmentStopped(enrollment: { enrollmentId?: string; u
   // while another row of the same person does). A value that is not a personal profile URL ("n/a", a company page) finds nobody (linkedInLeadsByUrl).
   if (!step.linkedin || typeof lead?.linkedin !== 'string' || !lead.linkedin.trim()) return false;
   const others = await profileLeadsOf(enrollment, String(lead.linkedin));
-  const emails = [...new Set(others.map((l) => stopAddress(l?.email)).filter((e): e is string => !!e))];
-  if (emails.length === 0) return false; // no address on any row of the profile: a LinkedIn-only person
+  // The own address again too: a stop for it may sit in the scopes of another row's list owner only.
+  const emails = [...new Set([own, ...others.map((l) => stopAddress(l?.email))].filter((e): e is string => !!e))];
+  if (emails.length === 0) return false; // no address anywhere: a LinkedIn-only person
   const stops = await getActiveStops(await scopesOf([enrollment.userId, listOwner, ...others.map((l) => l.listOwner)]), emails);
   return emails.some((e) => stops.has(e));
 }
@@ -237,17 +237,21 @@ async function namedLeadOf(userId: string, listId: string, leadId: string): Prom
 }
 
 /**
- * The CRM leads this user may read whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). Whose a row
+ * The CRM leads this user may read whose stored profile URL is this profile (as given, in its canonical form, and as the bare profile, each with and without the trailing slash). Whose a row
  * is, is always its LIST's owner, never the row's own `userId` (a client can set that): the lists of all rows are read in batches, once per list, and a row counts
  * only when its list's owner is this user or an organisation member whose CRM they may read. Throws when a read fails; throws ProfileNotCheckable when the URL is
  * too long or a form has more rows than the read budget.
  */
 async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
   const raw = profileUrl.trim();
-  if (!canonicalLinkedInProfile(raw)) return []; // not a personal profile URL ("n/a", a bare linkedin.com, a company page): it is nobody's profile
-  if (raw.length > 500) throw new ProfileNotCheckable('The profile URL is too long to look up', false);
+  // The profile id as the LinkedIn service reads it (the path segment after /in/). None ("n/a", a bare linkedin.com, a company page): nobody's profile.
   const canonical = normalizeLinkedInUrl(raw);
-  const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
+  const id = canonical.includes('/in/') ? canonical.slice(canonical.indexOf('/in/') + 4).split('/')[0] : '';
+  if (!id) return [];
+  if (raw.length > 500) throw new ProfileNotCheckable('The profile URL is too long to look up', false);
+  // As given, canonical, and the bare profile (a URL with extra path such as /overlay/contact-info/ reaches the same person), each with and without the slash.
+  const bare = `https://www.linkedin.com/in/${id}`;
+  const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, ''), bare, `${bare}/`].filter(Boolean))];
   const rows = new Map<string, any>();
   for (const form of forms) {
     const { items, complete } = await crmDb.findLeadsByLinkedinPaged(form, { pageSize: LINKEDIN_PAGE_ROWS, maxRows: LINKEDIN_MAX_ROWS, attributes: LINKEDIN_ATTRIBUTES });
