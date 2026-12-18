@@ -9,7 +9,7 @@
  * Whether it answers an email we sent to them is the caller's question (gmailOptOutSweep, dripNativeMailCheck).
  * Pure and linear-time; every input is capped before a pattern runs on it.
  */
-import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS, STRONG_OOO_PATTERNS, stripQuotedText } from './dripInboundReplyClassifier';
 import type { ThreadMessage } from './emailProviderService';
 import { plainMailbox } from './strictAddress';
 
@@ -120,6 +120,16 @@ export function isAbsenceSubject(subject: string, ourSubject: string): boolean {
   const ours = ourSubject.trim().toLowerCase().slice(0, 1000);
   const theirs = subject.toLowerCase().slice(0, 2000);
   return OUT_OF_OFFICE_PATTERNS.some((p) => p.test(ours ? theirs.split(ours).join(' ') : theirs));
+}
+
+/**
+ * An absence notice that no header gives away: by its subject (isAbsenceSubject), or by its own text (the quoted history left out), which some mail programs send
+ * under a plain "Re:" subject. Only the phrases a person rarely writes in a real reply ("automatic reply", "I am out of the office") count in the text.
+ */
+export function isAbsenceNotice(subject: string, ourSubject: string, bodyText: string): boolean {
+  if (isAbsenceSubject(subject, ourSubject)) return true;
+  const own = stripQuotedText(String(bodyText ?? '').slice(0, MAX_BODY).split('\n').slice(0, MAX_LINES).join('\n'));
+  return STRONG_OOO_PATTERNS.some((p) => p.test(own));
 }
 
 // ── What they wrote ────────────────────────────────────────────────────────

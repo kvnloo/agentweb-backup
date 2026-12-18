@@ -406,8 +406,6 @@ router.post('/email', async (req: Request, res: Response) => {
               userIds: [userId(req), ownerUserId], recipients: [req.body.to, req.body.cc, req.body.bcc],
               senderEmail: sender?.email ?? (String(req.body.account_id ?? '').includes('@') ? req.body.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-              // ENG-3401: this route is the API and MCP; it cannot tell whether a person is directing the send, so nobody who replied to our outreach is written to.
-              stopPolicy: 'never',
             });
           } catch (e) {
             console.error('[emmaApi] email validation check failed, not sending:', e);
@@ -417,7 +415,7 @@ router.post('/email', async (req: Request, res: Response) => {
             return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
           }
           if (gate.stopUnverified) return res.status(503).json({ code: 'replied_unverified', message: stopUnverifiedMessage });
-          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped, gate.stoppedNotInterested, true), stopped: gate.stopped });
+          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped, gate.stoppedNotInterested), stopped: gate.stopped });
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
           if (gate.needsConfirmation) {
             // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).

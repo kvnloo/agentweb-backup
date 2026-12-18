@@ -12,7 +12,7 @@ import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReply
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
-import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
+import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop } from './outreachStop';
 import { getReplyOptOutMode, getReplyStopMode } from './replyOptOutMode';
 export { plainMailbox } from './strictAddress';
@@ -467,7 +467,7 @@ async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmai
   const person = plainMailbox(send.to);
   const sent = messages.find((m) => m.id === send.messageId);
   if (!person || !sent) return null;
-  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceSubject(m.subject, sent.subject));
+  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject, m.bodyText));
   const mode = replies.length > 0 ? await getReplyStopMode() : 'off';
   if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
   if (mode !== 'mark') return null;
@@ -479,7 +479,7 @@ async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmai
     const marked = await markOutreachStop(enrollment.userId, person, { receivedAt: m.receivedAt, kind: answers[i] === 'other' ? 'replied' : 'not_interested', replyId: m.id }); // never throws: a failure of our database is `failed`, not an outage of the mailbox
     if (marked.failed) throw new Error('a reply could not be recorded');
     if (marked.stopped) console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply stops automated outreach to this person`);
-    if (!marked.lifted) inForce = true;
+    if (!marked.lifted && !marked.skipped) inForce = true;
   }
   return inForce ? 'engagement' : null;
 }

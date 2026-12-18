@@ -4,12 +4,14 @@
  * author is a recipient of that email. The headers are read first; the body is fetched only for a reply that passed every other check. Mode `detect` only counts.
  * With `stopMode` (setting `reply_stops_outreach_mode`) the same pass also looks at every reply that answers an email recorded as our outreach (outreachStopStore, by its Gmail id): only the
  * email actually answered (In-Reply-To, or the last References id when that is missing) counts, never an older one of the conversation. Whatever the reply says, the person is kept out of
- * automated outreach (outreachStop); a bare "stop" is a request to stop there.
+ * automated outreach (outreachStop); a bare "stop" is a request to stop there. Whether the email was outreach is looked up only after the request-to-stop marking above,
+ * in its own try: a failure there never holds up do-not-contact. This pass runs whenever either setting is detect or mark (gmailBounceMonitorCron), so with the
+ * stop setting on it reads replies even when `reply_opt_out_mode` is off.
  * Logs carry counts and Gmail message ids, never an address or text.
  */
 import { suppressAddress } from './bounceSuppression';
 import type { IEmailService, ThreadMessage } from './emailProviderService';
-import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
+import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop } from './outreachStop';
 import { isOutreachSent } from './outreachStopStore';
 import type { ReplyOptOutMode } from './replyOptOutMode';
@@ -100,13 +102,14 @@ export async function sweepGmailOptOuts(
         isRecipient = true;
         break;
       }
-      let ourOutreach: { subject: string } | null = null; // the email answered, sent to them as outreach
+      // The email answered, sent to them: it may be our outreach (looked up after the opt-out below).
+      let answeredToThem: NonNullable<Sent> | null = null;
       if (stopMode !== 'off' && answered) {
         if (answeredSent === undefined) answeredSent = await provider.getSentRecipients(userId, accountId, answered);
         if (answeredSent) foundSent = true;
-        if (answeredSent && answeredSent.recipients.includes(sender) && await isOutreachSent(accountId, answeredSent.id)) { ourOutreach = answeredSent; isRecipient = true; }
+        if (answeredSent && answeredSent.recipients.includes(sender)) answeredToThem = answeredSent;
       }
-      if (!isRecipient) {
+      if (!isRecipient && !answeredToThem) {
         const young = !foundSent && Date.now() - (Date.parse(head.receivedAt ?? '') || 0) < YOUNG_MS;
         if (!young) opts.seen.add(keyOf(head.id));
         continue;
@@ -127,7 +130,16 @@ export async function sweepGmailOptOuts(
           if (failed > 0) { result.failed++; continue; } // not remembered: the next run tries again
         }
       }
-      if (ourOutreach && stopMode !== 'off' && !isAbsenceSubject(reply.subject, ourOutreach.subject)) {
+      let ourOutreach: { subject: string } | null = null;
+      if (answeredToThem) {
+        try {
+          if (await isOutreachSent(accountId, answeredToThem.id, sender)) ourOutreach = answeredToThem;
+        } catch (error) {
+          console.error(`[gmailOptOutSweep] message ${head.id} of user ${userId}: could not tell whether it answers outreach:`, (error as Error).name);
+          if (stopMode === 'mark') { result.failed++; continue; } // not remembered: read again; in detect it was only to be counted
+        }
+      }
+      if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject, reply.bodyText)) {
         const answer = readOutreachReply(reply.bodyText, reply.from);
         outreach.replies++;
         if (answer === 'stop') outreach.stops++;

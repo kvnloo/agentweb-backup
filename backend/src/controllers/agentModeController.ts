@@ -97,7 +97,6 @@ import { restrictionRefusal, SHARE_VISITOR_SCHEDULE_PROFILE } from '../services/
 import { shareScheduleAlertThrottle } from '../utils/shareScheduleAlertThrottle';
 import { isScheduleMarked, withoutRefusedNames, minCallsWithoutRefused, MARKED_RUN_MAX_ATTEMPTS, autonomyWaiverApplies, readScheduleProvenance, trackedFieldsInBody, planProvenanceChange, applyProvenancePlan, scheduleContentVersion, SCHEDULE_PROVENANCE_FIELDS } from '../utils/scheduleProvenance';
 import { markShareVisitorTurn, clearShareVisitorTurn, isShareVisitorTurn } from '../services/shareVisitorTurnMarker';
-import { notePersonTurn } from '../services/personTurnMarker';
 import { SCHEDULED_SESSION_HEADER } from '../utils/scheduledPublishConsentGuard';
 import { isDeepStrictEqual } from 'util';
 import { meteringFeature } from '../services/llmUsageAttributionService';
@@ -12116,8 +12115,6 @@ export const agentModeController = {
           userMessageSaved: false,
         });
       }
-      // ENG-3401: whether a person in the app started this turn, or an MCP tool on someone's behalf (see personTurnMarker).
-      notePersonTurn(sessionId, (req as AuthenticatedRequest).isSelfCall !== true);
 
       // ENG-110: cross-instance guard. The in-memory lock above only sees THIS instance; during an Immutable
       // deploy overlap the old instance may still be running this very session. One conditional write claims

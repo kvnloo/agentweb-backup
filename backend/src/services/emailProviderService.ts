@@ -110,8 +110,11 @@ export interface SendEmailParams {
   signal?: AbortSignal;              // ENG-3236: aborts the provider HTTP request (sendAsSender's per-send timeout)
   /** ENG-3401: opaque id stamped on the sent item so it can be found again. Only Outlook needs it (Graph's sendMail returns no id). */
   correlationId?: string;
-  /** ENG-3401: this is outreach (a sequence step, an agent's direct send): the send is recorded by its Gmail id (outreachStopStore), nothing is added to the message. Gmail only; Outlook records nothing yet. */
-  outreach?: boolean;
+  /**
+   * ENG-3401: this is outreach (a sequence step, an agent's send to a lead): the send is recorded by its Gmail id with the lead addresses it went to (outreachStopStore),
+   * nothing is added to the message. `true`: the `to` addresses are the leads (never Cc or Bcc); otherwise the leads named. Gmail only; Outlook records nothing yet.
+   */
+  outreach?: true | { leads: string[] };
 }
 
 export interface SentEmailResult {

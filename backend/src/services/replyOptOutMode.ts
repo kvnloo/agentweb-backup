@@ -31,18 +31,46 @@ export async function getReplyOptOutMode(): Promise<ReplyOptOutMode> {
 }
 
 const STOP_MODE_CACHE_MS = 60_000;
-let stopMode: { mode: ReplyOptOutMode; until: number } | null = null;
+/** A failed read is answered from the last good value for this long before it is tried again (one shared read at a time, so an outage costs one wait). */
+const STOP_MODE_FAILED_MS = 10_000;
+const STOP_MODE_READ_TIMEOUT_MS = 1500;
+let stopMode: { mode: ReplyOptOutMode | 'unknown'; until: number } | null = null;
+let lastGoodStopMode: ReplyOptOutMode | null = null;
+let stopModeRead: Promise<ReplyOptOutMode | 'unknown'> | null = null;
+
+async function readStopModeOnce(): Promise<ReplyOptOutMode | 'unknown'> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      readMode(REPLY_STOP_SETTING),
+      new Promise<'unknown'>((resolve) => { timer = setTimeout(() => { console.warn(`[replyOptOut] The setting ${REPLY_STOP_SETTING} took too long to read`); resolve('unknown'); }, STOP_MODE_READ_TIMEOUT_MS); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
- * As above, but a failed read is `unknown`: it marks nobody, and a send to somebody who is already marked is still refused. Read before every step and every agent send,
- * so a value read is kept a minute (a change takes up to a minute to apply); a failed read is not kept.
+ * Whether replies stop automated outreach. Read before every step and every agent send, so a value read is kept a minute (a change takes up to a minute), one
+ * read at a time, at most 1.5 seconds. When it cannot be read the last good value holds: `unknown` (a send to somebody already stopped is still refused, nobody
+ * new is stopped) only when that was `mark`; otherwise that value, or `detect` when none was ever read, which stops nobody (as production did before this setting).
  */
 export async function getReplyStopMode(): Promise<ReplyOptOutMode | 'unknown'> {
   if (stopMode && stopMode.until > Date.now()) return stopMode.mode;
-  const mode = await readMode(REPLY_STOP_SETTING);
-  stopMode = mode === 'unknown' ? null : { mode, until: Date.now() + STOP_MODE_CACHE_MS };
-  return mode;
+  stopModeRead ??= readStopModeOnce().then((read) => {
+    if (read !== 'unknown') {
+      lastGoodStopMode = read;
+      stopMode = { mode: read, until: Date.now() + STOP_MODE_CACHE_MS };
+      return read;
+    }
+    const mode = lastGoodStopMode === 'mark' ? 'unknown' : (lastGoodStopMode ?? 'detect');
+    stopMode = { mode, until: Date.now() + STOP_MODE_FAILED_MS };
+    return mode;
+  }).finally(() => { stopModeRead = null; });
+  return stopModeRead;
 }
 
-/** Tests only: forget the kept value. */
-export function resetReplyStopModeCache(): void { stopMode = null; }
+/** Tests only: forget the kept value and the last good one. */
+export function resetReplyStopModeCache(): void { stopMode = null; lastGoodStopMode = null; stopModeRead = null; }
+/** Tests only: let the kept value expire (the last good one stays), as a minute passing would. */
+export function expireReplyStopModeCache(): void { stopMode = null; }

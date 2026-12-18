@@ -104,7 +104,6 @@ import { generateMarketingResponseWorkerService } from '../services/generateMark
 import { userDb, orgDb } from '../services/db';
 import { createTimeoutResumeGuard, InMemoryTimeoutResumeStore } from '../services/agentMode/timeoutResumeGuard';
 import { contentTokens, TIMEOUT_RESUME_OWNER_ALLOWLIST } from '../services/agentMode/timeoutResume';
-import { isPersonTurn, resetPersonTurns } from '../services/personTurnMarker';
 
 /** the static owner allowlist (#4516: no env gate) */
 const ownerAllowlist = TIMEOUT_RESUME_OWNER_ALLOWLIST as Set<string>;
@@ -180,19 +179,6 @@ describe('ENG-3394: portal /generate timeout resume', () => {
   });
 
   afterEach(() => { ownerAllowlist.delete(ownerId); jest.restoreAllMocks(); });
-
-  it('ENG-3401: /generate marks whether a person in the app started the turn; an MCP self-call on the same session clears it', async () => {
-    setOrgOptIn(false); ownerAllowlist.delete(ownerId);
-    resetPersonTurns();
-    mockWorker.runInWorker.mockResolvedValue(result() as any);
-    await agentModeController.generateResponse(makeReq(), makeRes());
-    expect(isPersonTurn(sessionId)).toBe(true);
-    activeSessionGenerations.clear();
-    const selfCall = Object.assign(makeReq(), { isSelfCall: true });
-    await agentModeController.generateResponse(selfCall, makeRes());
-    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(2);
-    expect(isPersonTurn(sessionId)).toBe(false);
-  });
 
 
   it.each(['recent', 'expired', 'future', 'missing', 'done'] as const)('small fix3 stored stopped user_input context has bounded lifetime: %s', async age => {

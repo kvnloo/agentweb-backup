@@ -2,16 +2,21 @@
  * ENG-3401: where "this person replied to our outreach" is kept. Two kinds of small item in the existing table AW-SmartleadPushRuns (it already has a TTL
  * attribute, point-in-time recovery, and nothing scans it; AW-SequenceEnrollments has no TTL and the drip worker scans it, so rows there would grow every pass):
  *
- *   outreach-sent#<accountId>#<gmailId>   a Gmail send that was outreach (expires after 90 days; older ones are ignored when read)
- *   outreach-stop#<sha256(scope, address)> the stop itself, one per scope (an organisation, or a user) and address: the source of truth. Keyed by a hash, so
- *                                          no address is stored in it; it has no expiry (a stop lasts until a person lifts it)
+ *   outreach-sent#<accountId>#<gmailId>   a Gmail send that was outreach, with keyed digests of the lead addresses it went to (only a reply by one of
+ *                                          them counts); expires after 90 days, older ones are ignored when read
+ *   outreach-stop#<digest(scope, address)> the stop itself, one per scope (an organisation, or a user) and address: the source of truth. Keyed by a keyed
+ *                                          digest (voice/keyedDigest, under the server secret), so no address is stored in it and a leaked table cannot be
+ *                                          reversed by hashing addresses. No expiry: a stop lasts until a person lifts it, or the scope's owner account is deleted
+ *   outreach-scope#<digest(scope)> / <stop pk>  one per stop row, so the rows of a scope can be found and deleted with its account (deleteScopeStops)
+ *
+ * If the server secret changes, the stop rows written under the old one are no longer found: the people they stopped are no longer kept out.
  *
  * None of them carries listId, ownerId, kind, createdAt, active or leaseUntil, so they stay out of that table's indexes. Every write is a single-item
  * conditional write. Nothing here decides who is stopped: see outreachStop.
  */
-import { createHash } from 'crypto';
 import AWS from 'aws-sdk';
-import { userDb } from './db';
+import { orgDb, userDb } from './db';
+import { keyedDigest } from './voice/keyedDigest';
 import { SMARTLEAD_PUSH_RUNS_TABLE } from './smartleadPushRunDb';
 
 export type OutreachStopKind = 'replied' | 'not_interested';
@@ -27,9 +32,10 @@ export const OUTREACH_SENT_DAYS = 90;
 const SCOPE_TTL_MS = 60_000;
 const BATCH = 100;
 
-type Client = Pick<AWS.DynamoDB.DocumentClient, 'get' | 'put' | 'update' | 'batchGet'>;
+type Client = Pick<AWS.DynamoDB.DocumentClient, 'get' | 'put' | 'update' | 'batchGet' | 'query' | 'delete'>;
 let client: Client | null = null;
-const db = (): Client => (client ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' }));
+/** Every read is checked before a send: about 1.5 seconds and one retry at most, then it fails (and the send waits or is refused, as for any failed read). */
+const db = (): Client => (client ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2', maxRetries: 1, httpOptions: { connectTimeout: 1000, timeout: 1500 } }));
 /** Tests only: the client of every read and write here, the detached record included. */
 export function setOutreachStoreClient(c: Client | null): void { client = c; recordClient = c; scopes.clear(); }
 
@@ -53,8 +59,12 @@ export function stopAddress(value: unknown): string | null {
 const stopKey = (scope: string, address: string) => {
   const email = stopAddress(address);
   if (!scope || !email) throw new Error('outreach store: unusable key');
-  return { pk: `outreach-stop#${createHash('sha256').update(`${scope}\n${email}`).digest('hex')}`, sk: SK };
+  return { pk: `outreach-stop#${keyedDigest('outreach-stop', scope, email)}`, sk: SK };
 };
+/** Where the stop rows of a scope are listed. */
+const scopeIndexPk = (scope: string) => `outreach-scope#${keyedDigest('outreach-scope', scope)}`;
+/** A lead address as an outreach record keeps it: a keyed digest, never the address. */
+const recipientDigest = (address: string) => keyedDigest('outreach-recipient', address);
 
 // ─── Scope ──────────────────────────────────────────────────────────────
 
@@ -73,6 +83,16 @@ async function scopeEntry(userId: string): Promise<{ scope: string; reads: strin
 /** Where a reply this user's outreach got is written: the user's organisation, or the user alone. Cached a minute; a failed read throws and is not cached. */
 export async function scopeOf(userId: string): Promise<string> {
   return (await scopeEntry(userId)).scope;
+}
+
+/**
+ * Every scope a person bringing somebody back lifts for these users: the ones read for them, and for each of their organisations the own scope of every current
+ * member (a stop written before that member joined is part of what the organisation sees through them). Throws when a member list cannot be read.
+ */
+export async function bringBackScopes(userIds: Array<string | undefined>): Promise<string[]> {
+  const reads = await scopesOf(userIds);
+  const members = await Promise.all(reads.filter((s) => s.startsWith('org:')).map((s) => orgDb.getOrgMembers(s.slice(4))));
+  return [...new Set([...reads, ...members.flat().map((m: { userId?: string }) => (m?.userId ? `user:${m.userId}` : '')).filter(Boolean)])];
 }
 
 /**
@@ -100,7 +120,9 @@ export function resetOutreachRecordFailures(): void { recordFailures = 0; }
  * ledger: the send never waits for it (at most one retry, about two seconds), at most 32 at once, and a failure is logged by name and counted, never thrown.
  * A send whose record is lost is not a send a reply can stop anybody by (see the dev note).
  */
-export function recordOutreachSent(accountId: string, gmailId: string, userId: string): void {
+export function recordOutreachSent(accountId: string, gmailId: string, userId: string, leads: string[]): void {
+  const recipients = [...new Set(leads.map(stopAddress).filter((a): a is string => !!a))].slice(0, 50).map(recipientDigest);
+  if (recipients.length === 0) return; // no lead address: a reply to it could stop nobody
   if (recordsInFlight >= RECORDS_IN_FLIGHT) {
     recordFailures++;
     console.warn('[outreachStopStore] outreach record dropped: too many in flight');
@@ -111,7 +133,7 @@ export function recordOutreachSent(accountId: string, gmailId: string, userId: s
     const c = recordClient ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2', maxRetries: 1, httpOptions: { connectTimeout: 1000, timeout: 2000 } });
     await c.put({
       TableName: SMARTLEAD_PUSH_RUNS_TABLE,
-      Item: { pk: `outreach-sent#${part(accountId)}#${part(gmailId)}`, sk: SK, userId, sentAt: new Date().toISOString(), ttl: ttlIn(OUTREACH_SENT_DAYS) },
+      Item: { pk: `outreach-sent#${part(accountId)}#${part(gmailId)}`, sk: SK, userId, recipients, sentAt: new Date().toISOString(), ttl: ttlIn(OUTREACH_SENT_DAYS) },
     }).promise();
   })().catch((error) => {
     recordFailures++;
@@ -119,10 +141,15 @@ export function recordOutreachSent(accountId: string, gmailId: string, userId: s
   }).finally(() => { recordsInFlight--; });
 }
 
-/** Whether this sent Gmail message was outreach sent in the last 90 days. Throws when it cannot be read. */
-export async function isOutreachSent(accountId: string, gmailId: string): Promise<boolean> {
+/**
+ * Whether this sent Gmail message was outreach sent in the last 90 days to this address as a lead (a colleague on Cc who replies to all is not one). Throws when
+ * it cannot be read.
+ */
+export async function isOutreachSent(accountId: string, gmailId: string, sender: string): Promise<boolean> {
+  const address = stopAddress(sender);
+  if (!address) return false;
   const { Item } = await db().get({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk: `outreach-sent#${part(accountId)}#${part(gmailId)}`, sk: SK }, ConsistentRead: true }).promise();
-  return !!Item && Date.now() - time(Item.sentAt) <= OUTREACH_SENT_DAYS * DAY_MS;
+  return !!Item && Date.now() - time(Item.sentAt) <= OUTREACH_SENT_DAYS * DAY_MS && Array.isArray(Item.recipients) && Item.recipients.includes(recipientDigest(address));
 }
 
 // ─── Stops ──────────────────────────────────────────────────────────────
@@ -229,6 +256,8 @@ export async function markStop(scope: string, address: string, reply: { at: stri
       if (next.at === row.at && next.kind === row.kind) return { changed: false };
     }
     try {
+      // A new row is listed under its scope first, so it can be found when that scope's account is deleted (a listing without a row is harmless).
+      if (!row) await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: stopKey(scope, email).pk } }).promise();
       await db().put({
         TableName: SMARTLEAD_PUSH_RUNS_TABLE,
         Item: { ...stopKey(scope, email), scope, at: next.at, stopKind: next.kind, replyId: next.replyId, rev: (row?.rev ?? 0) + 1, updatedAt: new Date().toISOString(),
@@ -262,4 +291,24 @@ export async function resumeStop(row: StopRow, by: string): Promise<boolean> {
     if (isConditional(e)) return false;
     throw e;
   }
+}
+
+/**
+ * Deletes every stop row of a scope (`user:<id>` when that account is deleted) and its listing. Returns how many rows went. Throws when a read or a delete fails:
+ * run it again (deleting twice is harmless).
+ */
+export async function deleteScopeStops(scope: string): Promise<number> {
+  const pk = scopeIndexPk(scope);
+  let deleted = 0;
+  let start: AWS.DynamoDB.DocumentClient.Key | undefined;
+  do {
+    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
+    for (const item of page.Items ?? []) {
+      const stopPk = String(item.sk ?? '');
+      if (stopPk.startsWith('outreach-stop#')) { await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk: stopPk, sk: SK } }).promise(); deleted++; }
+      await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk, sk: item.sk } }).promise();
+    }
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return deleted;
 }
