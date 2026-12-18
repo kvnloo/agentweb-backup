@@ -28,6 +28,23 @@ const some = (steps: unknown, is: (step: Step) => boolean): boolean => Array.isA
 export const hasLinkedInStep = (steps: unknown): boolean => some(steps, isLinkedInStep);
 export const hasInviteStep = (steps: unknown): boolean => some(steps, isInviteStep);
 
+/** "Not set": left out, null, or a blank string (clients built by a model often send these for options they do not use). */
+export const isUnsetChoice = (v: unknown): boolean => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+const STEP_CHOICES = ['linkedInAction', 'onNoteRefused'] as const;
+/**
+ * The steps with every LinkedIn choice that is not set left out, so it takes its default (a message; skip the request when the note is refused) and no null
+ * or blank is stored. Other values are kept as sent, for inviteStepProblem to judge. Anything that is not an array is returned as it is.
+ */
+export function withoutUnsetStepChoices<T>(steps: T): T {
+  if (!Array.isArray(steps)) return steps;
+  return steps.map((step) => {
+    if (!step || typeof step !== 'object' || !STEP_CHOICES.some((k) => k in step && isUnsetChoice(step[k]))) return step;
+    const kept = { ...step };
+    for (const k of STEP_CHOICES) if (k in kept && isUnsetChoice(kept[k])) delete kept[k];
+    return kept;
+  }) as T;
+}
+
 /** True when a person would see something in this text: spaces and invisible characters alone are nothing. */
 export const showsText = (text: unknown): boolean => typeof text === 'string' && hasVisibleText(stripUnsafeChars(text));
 
@@ -41,16 +58,17 @@ export async function inviteStepProblem(steps: unknown, noteLimit: (step: Record
     if (!step || typeof step !== 'object') continue;
     const at = `Step ${i + 1}`;
     const { linkedInAction, onNoteRefused, messageText } = step;
-    if (linkedInAction !== undefined && linkedInAction !== 'invite' && linkedInAction !== 'message') {
+    // Not set (left out, null, blank) is the default, never a refusal; the routes and the store also leave it out of what is saved.
+    if (!isUnsetChoice(linkedInAction) && linkedInAction !== 'invite' && linkedInAction !== 'message') {
       return `${at}: the LinkedIn action is not known. Choose a LinkedIn message or a connection request.`;
     }
-    if (linkedInAction !== undefined && !isLinkedInStep(step)) {
+    if (!isUnsetChoice(linkedInAction) && !isLinkedInStep(step)) {
       return `${at}: only a LinkedIn step can send a LinkedIn message or a connection request. Make it a LinkedIn step again, or set it up anew as an email.`;
     }
-    if (onNoteRefused !== undefined && onNoteRefused !== 'skip' && onNoteRefused !== 'send_without_note') {
+    if (!isUnsetChoice(onNoteRefused) && onNoteRefused !== 'skip' && onNoteRefused !== 'send_without_note') {
       return `${at}: the choice for a refused note is not known. Choose to skip the request or to send it without the note.`;
     }
-    if (onNoteRefused !== undefined && !isInviteStep(step)) {
+    if (!isUnsetChoice(onNoteRefused) && !isInviteStep(step)) {
       return `${at}: only a connection request has a choice for a refused note. Make it a connection request again, or set the step up anew.`;
     }
     // A message in a sequence with a request (ENG-3261; a sequence with messages only is saved as before).

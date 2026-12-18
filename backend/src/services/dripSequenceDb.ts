@@ -24,7 +24,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { heldSenderSetting } from './heldStepNote';
 import { createHash } from 'crypto';
-import { hasInviteStep } from '../utils/linkedInStep';
+import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -348,9 +348,20 @@ function now(): string {
 
 // ─── Sequences ────────────────────────────────────────────────────────────────
 
+/**
+ * ENG-3261: stopping at a LinkedIn reply sent as null or blank is not set: left out, so the default applies on create and a stored choice is kept on update
+ * (it is never stored as null or blank, which the reply watch would read as off).
+ */
+function withoutUnsetLinkedInReply<T extends Record<string, any> | undefined>(exitConditions: T): T {
+  if (!exitConditions || typeof exitConditions !== 'object' || !('onLinkedInReply' in exitConditions) || !isUnsetChoice(exitConditions.onLinkedInReply)) return exitConditions;
+  const { onLinkedInReply: _unset, ...rest } = exitConditions as any;
+  return rest;
+}
+
 async function createSequence(input: CreateSequenceInput): Promise<DripSequence> {
   const sequenceId = generateSequenceId();
   const ts = now();
+  input = { ...input, steps: withoutUnsetStepChoices(input.steps), exitConditions: withoutUnsetLinkedInReply(input.exitConditions) };
 
   const steps: SequenceStep[] = (input.steps ?? []).map((s, i) => ({
     ...s,
@@ -418,6 +429,7 @@ async function updateSequence(
 ): Promise<DripSequence> {
   const existing = await getSequence(sequenceId, true); // the status it decides the paused-time bookkeeping on must be the latest
   if (!existing) throw new SequenceNotFoundError(sequenceId);
+  input = { ...input, steps: withoutUnsetStepChoices(input.steps), exitConditions: withoutUnsetLinkedInReply(input.exitConditions) };
   if (existing.userId !== userId) throw new SequenceAuthError();
 
   const updates: Partial<DripSequence> = { updatedAt: now() };
