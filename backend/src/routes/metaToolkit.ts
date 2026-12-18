@@ -30,6 +30,26 @@ import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextSte
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
+/**
+ * What an MCP caller with no Authorization header is told. The setup and poll URLs come from
+ * getBackendUrl(), the same source as the WWW-Authenticate challenge, so a staging server never
+ * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
+ * device-flow sign-up is credited to the listing it came from.
+ */
+export function zomaNotConnectedMessage(ref?: string | null): string {
+  const api = getBackendUrl().replace(/\/+$/, '');
+  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}`;
+  const poll = `${api}/api/zoma/setup/poll`;
+  return [
+    'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
+    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise.`,
+    '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
+    `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
+    '4. When it returns access_token, add it to this MCP server as "Authorization: Bearer <access_token>" and call zoma_status. Never show the token.',
+    `Full steps: ${api}/api/meta-toolkit/skill.md`,
+  ].join('\n');
+}
+
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
 export const META_TOOLKIT_MAX_PER_MINUTE = 60;
 
@@ -403,7 +423,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
       if (error.status === 401 && !req.headers.authorization && message === 'Missing access token.') {
-        return rpcError(res, id, -32001, 'Zoma is not connected. Use Connect or Sign in in your MCP client. For device sign-in, POST {} to https://api.agentweb.pro/api/zoma/setup?ref=connect_error and show only verification_uri_complete and user_code. Keep device_code and access_token private. Poll https://api.agentweb.pro/api/zoma/setup/poll at the returned interval.', 401);
+        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref)), 401);
       }
       return rpcError(res, id, -32001, message, error.status);
     }
