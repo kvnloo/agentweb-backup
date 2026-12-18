@@ -157,8 +157,8 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     const mail = reply({ headers: { 'in-reply-to': '<hand@x>', references: '<out-1@mail.gmail.com> <hand@x>' }, bodyText: 'ok' });
     expect(await sweep(provider([mail], { ...OURS, 'hand@x': hand }))).toMatchObject({ replies: 1, outreachReplies: 0 });
     expect(stop).not.toHaveBeenCalled();
-    expect(mockIsOutreach).toHaveBeenCalledWith('me@gmail.com', 'g-hand');
-    expect(mockIsOutreach).not.toHaveBeenCalledWith('me@gmail.com', 'g-out-1');
+    expect(mockIsOutreach).toHaveBeenCalledWith('me@gmail.com', 'g-hand', PAT);
+    expect(mockIsOutreach).not.toHaveBeenCalledWith('me@gmail.com', 'g-out-1', PAT);
   });
 
   it('no In-Reply-To: the last id of References is the email answered', async () => {
@@ -180,6 +180,34 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false });
     expect(stop).not.toHaveBeenCalled();
     expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 0, stopped: 1 });
+  });
+
+  it('a request to stop is marked do-not-contact first, even when whether it answered outreach cannot be read; with the stop setting at mark that reply is read again', async () => {
+    const seen = new Set<string>();
+    mockIsOutreach.mockRejectedValueOnce(new Error('down'));
+    expect(await sweep(provider([reply({ bodyText: 'Unsubscribe' })], OURS), 'mark', 'mark', seen)).toMatchObject({ optOuts: 1, flagged: 2, failed: 1, complete: false });
+    expect(suppress).toHaveBeenCalledTimes(1);
+    expect(seen.size).toBe(0);
+  });
+
+  it('with the stop setting at detect, a lookup that fails only goes uncounted: the reply is not read again', async () => {
+    const seen = new Set<string>();
+    mockIsOutreach.mockRejectedValueOnce(new Error('down'));
+    expect(await sweep(provider([reply({ bodyText: 'ok' })], OURS), 'detect', 'mark', seen)).toMatchObject({ failed: 0, outreachReplies: 0 });
+    expect(seen.size).toBe(1);
+  });
+
+  it.each([
+    ['an English automatic reply', 'Automatic reply: I am out of the office until Monday.'],
+    ['a German one', 'Abwesenheitsnotiz\nIch bin bis Montag nicht im Büro.'],
+    ['"I\'m out of the office"', "Hi, I'm out of the office this week with limited access to email."],
+  ])('an absence notice known only by its text (%s, under a plain "Re:" subject, no header) stops nobody', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('absence words only in the quoted history do not make a real reply an absence notice', async () => {
+    expect(await sweep(provider([reply({ bodyText: 'Sounds good\n\nOn Dec 17, 2026 Sam <s@x.com> wrote:\n> Automatic reply: out of the office' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
   });
 
   it.each([
