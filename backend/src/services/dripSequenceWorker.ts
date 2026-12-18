@@ -263,7 +263,7 @@ async function runDuePass(): Promise<DripPassStats> {
       }
       if (err instanceof LinkedInStepWaitError) {
         const retryAt = new Date(Date.now() + err.retryMs).toISOString();
-        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0).catch(() => {});
+        await dripSequenceDb.waitForLinkedIn(enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why).catch(() => {});
         console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
         continue;
       }

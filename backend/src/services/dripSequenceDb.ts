@@ -264,6 +264,8 @@ export interface SequenceEnrollment {
   /** Since when the due LinkedIn step has been waiting, and which step that is; cleared when the step is done with. */
   linkedInWaitSince?: string;
   linkedInWaitStep?: number;
+  /** Why the due LinkedIn step last had to wait, in the words the owner is told when it is passed over (the daily limit, the account not connected, ...). */
+  linkedInWaitReason?: string;
   /** The sequence's `pausedMs` when the wait was last written: what it has grown by since is time paused, not waited. */
   linkedInWaitPausedMs?: number;
   /** ENG-3261: the message LinkedIn refused as written (its rendered text, hashed, and LinkedIn's code) for this step: not sent again until it reads differently. */
@@ -1114,13 +1116,13 @@ async function clearSenderRefusal(sequenceId: string, key: string): Promise<void
 }
 
 /** ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). */
-async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number, pausedMs = 0): Promise<void> {
+async function waitForLinkedIn(enrollmentId: string, retryAt: string, since: string, step: number, pausedMs = 0, reason = ''): Promise<void> {
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
-    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused'
+    UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused, linkedInWaitReason = :why'
       + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
-    ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs },
+    ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs, ':why': reason },
   }).promise();
 }
 
@@ -1153,8 +1155,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -1180,8 +1182,8 @@ async function completeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt`
-      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt`,
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt, linkedInWaitReason`
+      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt, linkedInWaitReason`,
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
