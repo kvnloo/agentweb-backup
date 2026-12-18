@@ -20,6 +20,11 @@ jest.mock('../services/db', () => ({
   },
 }));
 
+const mockRecordSignupLiveKey = jest.fn();
+jest.mock('../services/signupAttributionService', () => ({
+  recordSignupLiveKey: (...args: unknown[]) => mockRecordSignupLiveKey(...args),
+}));
+
 // Mock agentApiKeyService
 const mockGenerateKey = jest.fn();
 const mockGetKeysByUserId = jest.fn();
@@ -66,6 +71,8 @@ describe('Agent API Routes', () => {
       expect(res.status).toBe(201);
       expect(res.body.rawKey).toBe('aw_testapikey123');
       expect(res.body.key.keyId).toBe('key-uuid');
+      expect(mockRecordSignupLiveKey).toHaveBeenCalledTimes(1);
+      expect(mockRecordSignupLiveKey).toHaveBeenCalledWith({ accountId: 'test-user-id', keyId: 'key-uuid' });
       expect(mockGenerateKey).toHaveBeenCalledWith(
         'test-user-id',
         'My Key',
@@ -73,6 +80,16 @@ describe('Agent API Routes', () => {
         undefined,
         undefined
       );
+    });
+
+    it('does not report a failed key mint', async () => {
+      const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        mockGenerateKey.mockRejectedValueOnce(new Error('DB unavailable'));
+        const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'K' });
+        expect(res.status).toBe(500);
+        expect(mockRecordSignupLiveKey).not.toHaveBeenCalled();
+      } finally { err.mockRestore(); }
     });
 
     it('should return 400 when keyName is missing', async () => {

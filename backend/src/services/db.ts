@@ -285,6 +285,10 @@ async function ensureLeadSystemMap(listId: string, leadId: string, caller: strin
 
 // Ensure the User interface is exported
 export interface User {
+  /** Attribution receipt for a newly created Zoma account; not a tracking token. */
+  zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
+  /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
+  zomaLiveKeysReported?: number;
   userId: string;
   email: string;
   password: string;
@@ -1143,6 +1147,16 @@ export interface RegistrationStatus {
   chatSessionCount?: number;
 }
 
+/**
+ * ENG-3401: the domains written on an account's record, from the raw fields: also a Fathom draft account's (whose record grants nothing, but whose claims and
+ * holder rows must still be freed when it is deleted).
+ */
+async function sendingDomainsOfAccount(user: User): Promise<string[]> {
+  if (!user.emailDomain && !user.emailDomains?.length) return [];
+  const { ownedSendingDomains } = await import('./senderAddressPolicy');
+  return [...ownedSendingDomains({ emailDomain: user.emailDomain, emailDomains: user.emailDomains })];
+}
+
 export class UserDB {
   private docClient: AWS.DynamoDB.DocumentClient;
   private tableName: string;
@@ -1596,6 +1610,29 @@ export class UserDB {
       throw error;
     }
   }
+  /**
+   * ENG-3401: the accounts that have this domain on their record, whatever the case it was stored in ("Corp.com" is corp.com). For deciding who may register
+   * a domain; getUsersByEmailDomain matches the lowercased value only. Reads every account that has any domain.
+   */
+  async getUsersByEmailDomainAnyCase(emailDomain: string): Promise<User[]> {
+    const normalizedDomain = emailDomain.trim().toLowerCase();
+    const same = (d: unknown) => typeof d === 'string' && d.trim().toLowerCase() === normalizedDomain;
+    const results: User[] = [];
+    let lastEvaluatedKey: AWS.DynamoDB.DocumentClient.Key | undefined;
+    do {
+      const result = await this.docClient.scan({
+        TableName: this.tableName,
+        FilterExpression: '(attribute_exists(emailDomain) OR attribute_exists(emailDomainList) OR attribute_exists(emailDomains)) AND NOT begins_with(userId, :tombstone)',
+        ExpressionAttributeValues: { ':tombstone': 'deleted_' },
+        ExclusiveStartKey: lastEvaluatedKey,
+      }).promise();
+      results.push(...((result.Items || []) as User[]).filter((u: any) =>
+        same(u.emailDomain) || (Array.isArray(u.emailDomainList) && u.emailDomainList.some(same)) || (Array.isArray(u.emailDomains) && u.emailDomains.some((e: any) => same(e?.domain)))));
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+    return results;
+  }
+
 
   // Throwaway / disposable email provider domains. Bot signups use these
   // because they don't require real inbox access. List sourced from the
@@ -2476,6 +2513,8 @@ export class UserDB {
         };
       }
 
+      const domains = await sendingDomainsOfAccount(user as User);
+
       const params = {
         TableName: this.tableName,
         Key: {
@@ -2484,6 +2523,17 @@ export class UserDB {
       };
 
       await this.docClient.delete(params).promise();
+
+      // ENG-3401: once the account is gone, a sending domain it held alone is given up, one its organization holds stays with the organization, and its
+      // claims are freed. A failure here is logged and does not undo the deletion: a row naming an account that no longer exists lets nobody send, and staff
+      // can assign the domain without a transfer.
+      if (domains.length > 0) {
+        const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
+        for (const domain of domains) {
+          await letGoOfEmailDomain(domain, user as User).catch((e) =>
+            console.error(`CRITICAL: account ${userId} was deleted but its sending domain could not be given up:`, e instanceof Error ? e.message : e));
+        }
+      }
       return { success: true };
     } catch (error: any) {
       console.error(`Error deleting user ${userId}:`, error);
@@ -7985,11 +8035,13 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any) => boolean | Promise<boolean>) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
       const items: any[] = [];
+      let pages = 0;
+      const KEEP_MAX_PAGES = 50; // with `keep`, rows that are left out do not count towards maxItems, so the reading itself is bounded
       let startKey: any = undefined;
       do {
         const result: any = await dynamodb.query({
@@ -8000,8 +8052,10 @@ export const crmDb = {
           ScanIndexForward: false,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        items.push(...(result.Items || []));
+        if (keep) { for (const item of result.Items || []) if (await keep(item)) items.push(item); }
+        else items.push(...(result.Items || []));
         startKey = result.LastEvaluatedKey;
+        if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
       } while (startKey && items.length < maxItems);
       if (items.length >= maxItems) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
       return items.slice(0, maxItems);

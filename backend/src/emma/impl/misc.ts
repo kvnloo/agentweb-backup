@@ -986,7 +986,7 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
@@ -1125,7 +1125,7 @@ export async function sendEmailFromConfiguredSender(
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
         { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
-        params.acknowledgeUnverified === true, { userId },
+        params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
     }
@@ -1156,8 +1156,11 @@ export async function sendEmailFromConfiguredSender(
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
+      if (error?.name === 'SenderLimitUnverifiedError') { // ENG-3401: the limit was not reached, it could not be read: same code as a direct send
+        return { success: false, reason: 'mailbox_limit_unverified', code: 503, message: 'Could not check the daily sending limit, so nothing was sent', error: error.message };
+      }
       if (error instanceof SenderDailyLimitExceededError) {
-        return { success: false, reason: 'daily_limit', code: 429, message: 'Daily sending limit reached', error: error.message };
+        return { success: false, reason: 'daily_limit', code: 429, message: error.limit === 0 ? 'Sending from this mailbox is paused (its daily limit is 0), so nothing was sent' : 'Daily sending limit reached', error: error.message };
       }
       // Translate OAuth failures into an actionable message that names the
       // affected sender. Raw errors like "unauthorized_client" / "invalid_grant"

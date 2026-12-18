@@ -22,7 +22,7 @@ beforeEach(() => {
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   (taskDb.getTaskById as jest.Mock).mockResolvedValue({ taskId: 't1', userId: 'owner', name: 'Weekly Report' });
-  (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner' });
+  (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner', emailDomains: [{ domain: 'brand.test' }] });
   send.mockResolvedValue({ id: 'msg_1' });
 });
 afterEach(() => jest.restoreAllMocks());
@@ -118,7 +118,7 @@ describe('sendSubscriberConfirmationEmail', () => {
     await emailService.sendSubscriberConfirmationEmail('r@example.com', 't1', URL_);
     expect(send.mock.calls[1][0].from).toBe('Brand <hello@brand.test>');
 
-    (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner' });
+    (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'owner', emailDomains: [{ domain: 'brand.test' }] });
     await emailService.sendSubscriberConfirmationEmail('r@example.com', 't1', URL_);
     expect(send.mock.calls[2][0].from).not.toContain('brand.test');
     expect(send.mock.calls[2][0].replyTo).toBeTruthy();

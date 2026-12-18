@@ -105,12 +105,11 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  }
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/resendService', () => ({
   resendService: {
@@ -1703,6 +1702,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
@@ -2111,6 +2115,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/reply-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     const findHandler = () =>
       router.stack.find((r: any) =>
         r.route?.path === '/lists/:listId/leads/:leadId/reply-email' && r.route?.methods?.post

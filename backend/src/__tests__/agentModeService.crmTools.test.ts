@@ -40,6 +40,7 @@ const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 // By default every lead is deliverable (these suites are about other things); the outreach gate's own tests set what they need.
 const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }));
 const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
+jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: jest.fn().mockResolvedValue(null) })); // ENG-3401: no holder records, the accounts' own records decide
 jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -75,6 +76,9 @@ jest.mock('../services/gmailService', () => ({
 jest.mock('../services/crmSenderService', () => ({
   resolveSenderForSend: jest.fn(),
 }));
+// ENG-3401: a mailbox send re-reads its limit from the stored sender settings, which this suite does not back (see above). The limit itself is
+// covered by sendAsSender.mailboxLimit.test.ts; here no mailbox has one.
+jest.mock('../services/directSendCap', () => ({ reserveMailboxSends: jest.fn(async () => ({ ok: true, reserved: 0 })) }));
 
 import { AgentModeService } from '../services/agentModeService';
 import { crmDb, userDb, orgDb } from '../services/db';
@@ -142,7 +146,7 @@ describe('AgentModeService - CRM Tools', () => {
   const orgId = 'org-A';
   function setSameOrgUsers() {
     mockUserDb.getUserById.mockImplementation((id: string) =>
-      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId } as any) : ({ userId: id, orgId } as any))
+      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId, emailDomains: [{ domain: 'acme.com' }] } as any) : ({ userId: id, orgId } as any))
     );
   }
   function orgWithCrm(overrides: Record<string, any> = {}) {
@@ -2231,6 +2235,7 @@ describe('AgentModeService - CRM Tools', () => {
 
   describe('sendEmailToLead', () => {
     beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
       (mockCrmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
     });
 
@@ -2613,6 +2618,10 @@ describe('AgentModeService - CRM Tools', () => {
   // fix for "Configured email sender cannot send email from Emma chat".
 
   describe('sendEmailFromConfiguredSender', () => {
+    beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
+    });
+
     const resendSenders = {
       success: true,
       senders: [

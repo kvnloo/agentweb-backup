@@ -3,8 +3,11 @@
  *
  * The endpoint checks the sequence's template variables (email subject/body +
  * LinkedIn messageText) against the list's leads. If any supported variable is
- * missing for a lead, or any unsupported token is referenced, and `confirm` is
- * not set, it returns needsConfirmation WITHOUT enrolling.
+ * missing for a lead and `confirm` is not set, it returns needsConfirmation
+ * WITHOUT enrolling. An unsupported token ({{phone}}) is no longer a warning that
+ * `confirm` can override: since ENG-3401 it is refused with 422 (see
+ * sequences.unsupportedVariables.test.ts), so the fixture here holds supported
+ * variables only.
  */
 
 import request from 'supertest';
@@ -68,7 +71,7 @@ function seqWith(steps: any[]) {
 
 const emailStepWithGaps = {
   stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email',
-  subject: 'Hi {{firstName}} {{customFields.region}}', bodyHtml: '<p>{{phone}}</p>',
+  subject: 'Hi {{firstName}} {{customFields.region}}', bodyHtml: '<p>Hello</p>',
 };
 
 const threeLeads = [
@@ -104,7 +107,7 @@ describe('POST /:sequenceId/enrollments/by-list — variable-warning gating', ()
     expect(res.status).toBe(200);
     expect(res.body.needsConfirmation).toBe(true);
     expect(res.body.leadCount).toBe(3);
-    expect(res.body.warnings.unsupported).toContain('phone');
+    expect(res.body.warnings.unsupported).toEqual([]);
     expect(res.body.warnings.missing).toEqual([
       { variable: 'customFields.region', missing: 1, present: 2 },
     ]);
@@ -251,6 +254,43 @@ describe('POST /:sequenceId/enrollments/by-list — variable-warning gating', ()
       expect(res.body.enrolled).toBe(2);
       expect(res.body.held).toBe(1);
       expect(res.body.heldNote).toMatch(/Up to 1 of the 2 newly enrolled leads/);
+    });
+
+    it('counts only the leads this call really enrolled (the already-enrolled unvalidated ones are skipped, not held) and names the date boundary', async () => {
+      dripSequenceDb.getSequence.mockResolvedValue(seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }]));
+      crmDb.getAllLeadsByListId.mockResolvedValue([
+        { ...threeLeads[0], customFields: { region: 'X', email_validation: { status: 'deliverable' } } },
+        threeLeads[1], // unvalidated but already enrolled: skipped
+        threeLeads[2], // unvalidated and newly enrolled
+      ]);
+      dripSequenceDb.bulkEnroll.mockResolvedValue({ enrolled: 2, skipped: 1, enrolledLeadIds: ['l1', 'l3'] });
+      const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+      expect(res.body.held).toBe(1);
+      expect(res.body.heldNote).toMatch(/^1 of the 2 newly enrolled leads/);
+      expect(res.body.heldNote).toMatch(/enrolled before 17 Dec 2026/);
+    });
+
+    it('names a newly enrolled lead whose address validation found undeliverable (it is skipped for good, not held), with or without held leads', async () => {
+      dripSequenceDb.getSequence.mockResolvedValue(seqWith([{ stepId: 's1', stepNumber: 1, name: 'Intro', delayDays: 0, channel: 'email', subject: 'Hi', bodyHtml: '<p>hi</p>' }]));
+      crmDb.getAllLeadsByListId.mockResolvedValue([
+        { ...threeLeads[0], customFields: { email_validation: { status: 'deliverable' } } },
+        { ...threeLeads[1], customFields: { email_validation: { status: 'undeliverable' } } },
+        threeLeads[2], // unvalidated
+      ]);
+      dripSequenceDb.bulkEnroll.mockResolvedValue({ enrolled: 3, skipped: 0, enrolledLeadIds: ['l1', 'l2', 'l3'] });
+      const res = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+      expect(res.body.held).toBe(1); // only the unvalidated one is held
+      expect(res.body.heldNote).toMatch(/^1 of the 3 newly enrolled leads have no passing email validation/);
+      expect(res.body.heldNote).toMatch(/1 of the 3 newly enrolled leads have an address that email validation found undeliverable: they will not be emailed/);
+
+      crmDb.getAllLeadsByListId.mockResolvedValue([
+        { ...threeLeads[0], customFields: { email_validation: { status: 'deliverable' } } },
+        { ...threeLeads[1], customFields: { email_validation: { status: 'undeliverable' } } },
+      ]);
+      dripSequenceDb.bulkEnroll.mockResolvedValue({ enrolled: 2, skipped: 0, enrolledLeadIds: ['l1', 'l2'] });
+      const only = await request(app).post('/seq_1/enrollments/by-list').send({ listId: 'list-1' });
+      expect(only.body.held).toBeUndefined();
+      expect(only.body.heldNote).toMatch(/^1 of the 2 newly enrolled leads have an address that email validation found undeliverable/);
     });
 
     it('says nothing is held when nothing new was enrolled (everything skipped as already enrolled)', async () => {

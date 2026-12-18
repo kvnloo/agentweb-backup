@@ -8,7 +8,13 @@
  */
 import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyInboundReply } from './dripInboundReplyClassifier';
+import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
+import { suppressAddress } from './bounceSuppression';
+import { citedMessageIds } from './gmailOptOutSweep';
+import { isPersonalMail, isSenderAuthenticated, readOptOut, senderOf } from './optOutReply';
+import { getReplyOptOutMode } from './replyOptOutMode';
+export { plainMailbox } from './strictAddress';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
 
@@ -22,10 +28,12 @@ const ORIGINAL_MESSAGE = /^-{2,}\s*(?:original message|forwarded message)|^origi
 export const NATIVE_SENDS_RECORDED_FROM_MS = Date.parse('2026-12-17T00:00:00Z');
 const FINAL_RECIPIENT_FIELD = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
 const RECIPIENT_FIELD = /^(?:final|original)-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?(\S+)/gim;
+/** The whole value of a Final-Recipient field (to the end of the line): read by plainAddress, never cut at a space-like character. */
+const FINAL_RECIPIENT_LINE = /^final-recipient:[ \t]*(?:[\w-]+[ \t]*;[ \t]*)?([^\r\n]*)$/gim;
 /** A delivery report is read up to this much: the status part of a real one is a few hundred characters. */
 const MAX_STATUS_TEXT = 64 * 1024;
 /** At most MAX_STATUS_TEXT of it, with folded header lines (a continuation starts with a blank) joined, so `Final-Recipient: rfc822;\n user@x.com` reads as one line. */
-const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r?\n[ \t]+(?=\S)/g, ' ');
+const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STATUS_TEXT).replace(/\r(?!\n)|[\u2028\u2029\u0085\u000b\u000c]/g, '\uFFFD').replace(/\r?\n[ \t]+(?=\S)/g, ' ');
 
 export class NativeMailCheckDeferredError extends Error {
   /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
@@ -40,6 +48,8 @@ const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]
 
 /** Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox). */
 const accountDownUntil = new Map<string, number>();
+/** Per owner, provider and mailbox: another AgentWeb user connecting the same address must not be held up by this one's failures. */
+const downKey = (enrollment: SequenceEnrollment, send: SequenceEmailSend): string => `${enrollment.userId}|${send.provider}|${send.accountId}`;
 const ACCOUNT_DOWN_MS = 2 * 60 * 1000;
 export const __resetNativeMailOutagesForTests = (): void => accountDownUntil.clear();
 
@@ -101,7 +111,13 @@ function addressedToMailbox(recipients: string, own: string): boolean {
   });
 }
 
-const addressOf = (value: string) => (/<([^<>]+)>/.exec(value)?.[1] ?? value).trim().toLowerCase();
+const addressOf = (value: string): string => {
+  // The last `<...>` that holds an address (not a `<mailto:...>` or a name like `<Front Desk>`), else the text without a trailing comment. No leading `\s*` in the comment pattern: the header is the lead's to write, and a
+  // pattern that starts with white space is quadratic on a long run of it.
+  const withoutComment = value.replace(/\([^()]*\)\s*$/, ''); // first: `Pat <lead@x.com> (via <me@ourco.com>)` is the lead, not the address in the comment
+  const bracketed = [...withoutComment.matchAll(/<([^<>]+)>/g)].map((m) => m[1]).filter((x) => x.includes('@') && !/^\s*mailto:/i.test(x));
+  return (bracketed.pop() ?? withoutComment).trim().toLowerCase();
+};
 
 // ── Bounce classification ──────────────────────────────────────────────────
 
@@ -116,6 +132,7 @@ const HARD_TEXT = /\b(user unknown|unknown user|no such (user|recipient|mailbox)
 const SOFT_TEXT = /\b(mailbox (is )?full|over quota|quota exceeded|temporar(y|ily)|try again later|greylist(ed)?|delivery incomplete|delayed|message too large|daily (user )?sending limit|reached a limit for sending|sending limit exceeded)\b/i;
 
 function kindOfStatus(code: string, text: string): NativeBounceKind | null {
+  if (text.length > 65536) text = text.slice(0, 65536); // a notice's body is written by whoever sent it
   if (code.startsWith('4.')) return 'soft';
   if (/^5\.7\.|^5\.1\.[78]$/.test(code)) return 'policy'; // 5.1.7/5.1.8 reject the SENDER's address
   // 5.4.x is a routing or relay failure ("unable to route", "relay access denied"): it names the path to the domain, not the
@@ -124,7 +141,7 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
   // that is not in the tenant (Microsoft's documented directory-based edge blocking) is "550 5.4.1 Recipient address rejected: Access denied": 10 of the 27
   // bounces from Keensight's first send were that answer under Gmail's "Message blocked" heading. Treated as a dead address (blocks of the sender are normally
   // 5.7.x policy codes); the other reading, a recipient server refusing us, is not provable from the notice alone.
-  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address(?:es)?\s+rejected\s*:?\s*access\s+denied/i.test(text) ? 'hard' : 'soft';
+  if (/^5\.4\.(1|4)$/.test(code)) return HARD_TEXT.test(text) || /recipient\s+address(?:es)?\s+rejected\s*(?::\s*)?access\s+denied/i.test(text) ? 'hard' : 'soft';
   // Gmail answers 5.2.1 for a mailbox that is receiving too fast as well as for one that is disabled: the rate wording decides.
   if (/^5\.2\.1$/.test(code) && /rate that prevents|receiving mail at a rate|too many|rate limit/i.test(text)) return 'soft';
   if (/^5\.1\.(1|2|3|6|10)$|^5\.2\.1$|^5\.4\.310$/.test(code)) return 'hard';
@@ -142,35 +159,126 @@ function kindOfStatus(code: string, text: string): NativeBounceKind | null {
 export function reportForRecipient(report: string, to?: string): string {
   if (!to) return report;
   const blocks = report.split(/\r?\n[ \t]*\r?\n/);
-  const recipientOf = (block: string) => [...block.matchAll(RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+  const recipientOf = (block: string) => {
+    // A block's recipient is its Final-Recipient; Original-Recipient (where the message was addressed) counts only for a block with no Final-Recipient at all.
+    const finals = [...block.matchAll(FINAL_RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+    return finals.length > 0 ? finals : [...block.matchAll(RECIPIENT_FIELD)].map((m) => m[1]).filter((a) => a.includes('@')).map(addressOf);
+  };
   const mine = blocks.filter((b) => recipientOf(b).includes(to));
   if (!mine.length || blocks.every((b) => recipientOf(b).length === 0)) return report;
   // The per-message fields before the first recipient block (reporting MTA, arrival date) come along; they carry no status.
   return mine.join('\n\n');
 }
 
-export function classifyNativeBounce(
+/**
+ * The ONE block of a delivery report whose Final-Recipient (a single field, read whole and strictly) is `to`, or null. Only that block may prove the lead dead: another recipient's block
+ * (even one that LOOKS like it names the lead, such as a quoted local part holding the lead's address), a header of the notice (X-Failed-Recipients) or the body are not the server's word
+ * about this address.
+ */
+function leadBlock(report: string, to: string): string | null {
+  const mine = report.split(/\r?\n[ \t]*\r?\n/).filter((block) => {
+    const finals = [...block.matchAll(FINAL_RECIPIENT_LINE)].map((m) => plainAddress(m[1]));
+    return finals.length === 1 && finals[0] === to;
+  });
+  return mine.length === 1 ? mine[0] : null;
+}
+
+/** Whether this block (the lead's own) carries a status code that names a missing recipient, read from the block alone. */
+function provenFromBlock(block: string): boolean {
+  if (!/^action:[ \t]*failed\b/im.test(block)) return false; // a delayed or relayed block says nothing final
+  const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(block)?.[1] ?? '';
+  // The FIRST status code of the server's diagnostic (or, with none, of the block) decides: a later number in free text (a scanner's version) never does.
+  for (const source of [diagnostic, block]) {
+    const first = /(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/.exec(source)?.[0];
+    if (!first) continue;
+    return kindOfStatus(first, block) === 'hard' && explicitHardCode(first, block);
+  }
+  return false;
+}
+
+/** A hard verdict that comes from an enhanced status code that names a missing recipient (not from words in the notice): the only kind that is written down as do-not-contact. */
+function explicitHardCode(code: string, text: string): boolean {
+  if (/^5\.1\.(1|2|3|6|10)$|^5\.4\.310$/.test(code)) return true;
+  if (/^5\.2\.1$/.test(code)) return true; // kindOfStatus already routed the "receiving too fast" wording to soft
+  if (/^5\.4\.(1|4)$/.test(code)) return /recipient\s+address(?:es)?\s+rejected\s*(?::\s*)?access\s+denied/i.test(text); // Microsoft's documented wording for a recipient that is not in the tenant
+  return false;
+}
+
+const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Whether this notice is Gmail's own: sent from Google's bounce address, passed DKIM for googlemail.com according to the FIRST Authentication-Results header (the one Google's own
+ * server added; a sender can write later ones), and not in Spam or Trash. Anyone who has seen a Message-ID we sent (every recipient has) can write a mail that looks like a
+ * notice for it, so only a notice that passes this may write a lead off as do-not-contact. A notice from another system (Exchange, Yahoo ...) still ends the enrollment; it
+ * just does not write the lead off.
+ */
+export function isAuthenticGmailNotice(m: Pick<ThreadMessage, 'from' | 'labelIds' | 'authenticationResults' | 'toHeaders'>, expectedTo: readonly string[]): boolean {
+  // The raw From header, strictly: `Name <mailer-daemon@googlemail.com>` or the bare address, with no comment or second address around it (a parser that reads "the last <...>"
+  // would take it out of `(<mailer-daemon@googlemail.com>) postmaster@attacker.example`).
+  if (!/^(?:[^()<>@,;:\\"\[\]]*|\s*"[^"\\]*"\s*)<mailer-daemon@googlemail\.com>\s*$|^\s*mailer-daemon@googlemail\.com\s*$/i.test(String(m.from ?? ''))) return false;
+  if ((m.labelIds ?? []).some((l) => l === 'SPAM' || l === 'TRASH')) return false;
+  // A genuine notice is addressed to whoever sent the email it is about. A real notice that was sent on to us unchanged (a DKIM signature stays valid when a message is re-sent) is addressed to someone else.
+  // Exactly one To header holding exactly one address, and it is the mailbox or the From of the email the notice is about.
+  const toHeaders = m.toHeaders ?? [];
+  if (toHeaders.length !== 1 || expectedTo.length === 0) return false;
+  const addressed = plainMailbox(toHeaders[0]); // one plainly written mailbox (a quoted local part such as `"x<us@ourco.com>"@evil.example` is not read as `us@ourco.com`)
+  if (!addressed || !expectedTo.map((a) => plainMailbox(a)).includes(addressed)) return false;
+  // Google's own first result, DKIM first, signed for exactly googlemail.com (not a longer domain that starts with it).
+  return /^\s*mx\.google\.com\s*;\s*dkim=pass\s+header\.i=@googlemail\.com(?=[\s;])/i.test(String(m.authenticationResults ?? ''));
+}
+
+/** The verdict and whether a hard one rests on a status code (`byCode`) or only on words in the notice. */
+export function classifyNativeBounceWithBasis(
   message: Pick<ThreadMessage, 'subject' | 'bodyText' | 'deliveryStatusText'>,
   to?: string,
-): NativeBounceKind {
+  /** The subject of the email we sent (its base form): an NDR echoes it, in the Subject header AND in an "Original Message Details" block of the body. Its words say nothing about why the mail failed. */
+  sentSubject?: string,
+): { kind: NativeBounceKind; byCode: boolean } {
   // Some bounces append the original mail as text. Its words are ours, not the server's.
   const body = message.bodyText.split(ORIGINAL_MESSAGE)[0];
   const report = reportForRecipient(cap(message.deliveryStatusText), to ? addressOf(to) : undefined);
   // The subject is not read: an NDR echoes OUR subject ("Undeliverable: Your website doesn't exist on ChatGPT"), whose words say nothing about why it bounced.
-  const text = `${report}\n${body}`.replace(/\u2019/g, "'");
+  let text = `${report}\n${body}`.replace(/\u2019/g, "'");
+  // ...and neither is a labelled `Subject:` line of the body, nor our subject wherever else it is echoed.
+  text = text.replace(/^[ \t>]*(?:subject|betreff|objet|asunto|oggetto|assunto)[ \t]*:.*$/gim, ' ');
+  const echoed = String(sentSubject ?? '').replace(/\u2019/g, "'").replace(/\s+/g, ' ').trim();
+  if (echoed.length >= 10 && echoed.length <= 300 && /\s/.test(echoed)) text = text.replace(/\s+/g, ' ').replace(new RegExp(escapeForRegExp(echoed), 'gi'), ' '); // a phrase only: a one-word subject would delete words from the server's own text
+
+  // A refusal of OUR sender address (Exim's sender callout: "Verification failed for <me@ourco.com> ... 550 5.1.1 ... User unknown") quotes a status code that says
+  // nothing about the recipient: it is a policy refusal, whatever code it quotes.
+  const calloutAbout = /verification failed for\s*<([^>\s]+)>/i.exec(`${report}\n${text}`)?.[1]?.toLowerCase();
+  if (/sender verify failed|sender address rejected/i.test(`${report}\n${text}`) || (calloutAbout && calloutAbout !== (to ? addressOf(to) : undefined))) return { kind: 'policy', byCode: false };
 
   // The server's own diagnostic outranks a relay's summary Status field, which is often generic.
   const diagnostic = /^diagnostic-code:(.*(?:\r?\n[ \t].*)*)/im.exec(report)?.[1] ?? '';
   for (const source of [diagnostic, report, text]) {
-    for (const [code] of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
+    for (const match of source.matchAll(/(?<![\d.])[45]\.\d{1,3}\.\d{1,3}(?!\.?\d)/g)) {
+      const code = match[0];
       const kind = kindOfStatus(code, text);
-      if (kind) return kind;
+      if (!kind) continue;
+      // A dotted triple is the SERVER's word only when it comes from the delivery-status part of the notice, or, with no such part, right after an SMTP reply code ("550 5.1.1").
+      // A version number or a clause number in a body that quotes our own email ("WordPress 5.2.1") is not a status code.
+      const at = match.index ?? 0;
+      const serverSaid = source !== text || (!report && /(?:^|\D)5\d\d[ -]$/.test(source.slice(Math.max(0, at - 5), at)));
+      // With a lead named, the proof comes from THAT lead's own report block alone (a co-recipient's block, the body and the notice's headers never supply it); with none (a caller that only
+      // wants the verdict) the old reading applies.
+      if (!to) return { kind, byCode: kind === 'hard' && serverSaid && explicitHardCode(code, report || text) };
+      const own = leadBlock(cap(message.deliveryStatusText), addressOf(to));
+      return { kind, byCode: kind === 'hard' && !!own && provenFromBlock(own) };
     }
   }
-  if (POLICY_TEXT.test(text)) return 'policy';
-  if (HARD_TEXT.test(text)) return 'hard';
-  if (SOFT_TEXT.test(text)) return 'soft';
-  return 'unknown';
+  if (POLICY_TEXT.test(text)) return { kind: 'policy', byCode: false };
+  if (HARD_TEXT.test(text)) return { kind: 'hard', byCode: false };
+  if (SOFT_TEXT.test(text)) return { kind: 'soft', byCode: false };
+  return { kind: 'unknown', byCode: false };
+}
+
+export function classifyNativeBounce(
+  message: Pick<ThreadMessage, 'subject' | 'bodyText' | 'deliveryStatusText'>,
+  to?: string,
+  sentSubject?: string,
+): NativeBounceKind {
+  return classifyNativeBounceWithBasis(message, to, sentSubject).kind;
 }
 
 // ── Conversation evaluation ────────────────────────────────────────────────
@@ -178,15 +286,24 @@ export function classifyNativeBounce(
 const headerOf = (m: ThreadMessage, name: string) => [m.headers[name] ?? ''].flat().join(' ');
 
 /** The addresses a bounce names as failed, where it names any. */
-function failedRecipients(m: ThreadMessage): string[] {
+export function failedRecipients(m: ThreadMessage): string[] {
   // Final-Recipient only: Original-Recipient is where the message was ADDRESSED (a list or alias that expanded to several people), not who it failed for.
   const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_FIELD)].map((r) => r[1]).filter((a) => a.includes('@'));
   return [...headerOf(m, 'x-failed-recipients').split(','), ...named].map(addressOf).filter(Boolean);
 }
 
+/** The addresses a notice names as failed, read strictly (see plainMailbox): the only list that may write a lead off. */
+export function provableFailedRecipients(m: ThreadMessage): string[] {
+  const named = [...cap(m.deliveryStatusText).matchAll(FINAL_RECIPIENT_LINE)].map((r) => plainAddress(r[1]));
+  const header = headerOf(m, 'x-failed-recipients').slice(0, 8192).split(',').slice(0, 100).map((t) => plainMailbox(t));
+  return [...new Set([...named, ...header].filter((a): a is string => !!a))];
+}
+
 export interface ThreadVerdict {
   replied: boolean;
   bounce: NativeBounceKind | null;
+  /** Present (true) when a hard bounce rests on a status code that names a missing recipient, not only on words in the notice. */
+  bounceProven?: true;
   /** Why, for the log: one short entry per message that counted as a reply or a bounce (message ids only, never addresses or text). */
   why: string[];
 }
@@ -210,8 +327,10 @@ export function evaluateSentThread(
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
   const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = baseSubject(sent.subject);
+  const sentSubjectHasOooWords = !!sentSubject && OUT_OF_OFFICE_PATTERNS.some((p) => p.test(sentSubject));
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
+  let proven = false; // some hard bounce rests on a status code (see classifyNativeBounceWithBasis)
   const why: string[] = [];
   let replied = false;
 
@@ -237,7 +356,18 @@ export function evaluateSentThread(
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
     // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
-    const echoesOurSubject = !!sentSubject && baseSubject(m.subject) === sentSubject;
+    // Our own subject is not out-of-office evidence just because its WORDS are ("Never miss a call when you're out of the office"): when our subject contains out-of-office wording, what the sender
+    // put around it (`Automatic reply: `, ` [SEC=OFFICIAL]`, an unknown gateway prefix `EXTERNAL:`) is judged without our words. A subject that does not contain such wording is classified whole.
+    const subjectLower = m.subject.toLowerCase();
+    const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
+    // An echo of ours: the whole subject is ours (after reply/forward/gateway prefixes), or ours follows something the sender put in front of it. Ours at the very START with more after it
+    // (`Out of office` + ` until Jan 5`) is the sender's own sentence, classified whole.
+    // After ours there may be only tags the gateway adds (`[SEC=OFFICIAL]`, `(Automatic reply)`): `Re: Out of office` + ` until Jan 5` is the sender's own sentence, classified whole.
+    const tagsOnlyAfterOurs = at >= 0 && /^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)*$/.test(subjectLower.slice(at + sentSubject.length, at + sentSubject.length + 500));
+    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at > 0 && tagsOnlyAfterOurs));
+    const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
+      ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
+      : m.subject;
     // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
     // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
@@ -246,7 +376,7 @@ export function evaluateSentThread(
     const headers = fromLeadOrAnswer
       ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
       : m.headers;
-    const forClassifier = { ...m, headers, ...(echoesOurSubject ? { subject: '' } : {}) };
+    const forClassifier = { ...m, headers, subject: classifierSubject };
     const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
     if (kind === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
@@ -257,7 +387,7 @@ export function evaluateSentThread(
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
       const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText.split(ORIGINAL_MESSAGE)[0]}\n${cap(m.deliveryStatusText)}`, to);
-      if (ours) { bounces.push(classifyNativeBounce(m, to)); why.push(`bounce:${m.id}`); }
+      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m, [own, sent.from].filter(Boolean))) proven = true; why.push(`bounce:${m.id}`); }
       continue;
     }
     if (kind === 'auto_reply') continue;
@@ -276,7 +406,7 @@ export function evaluateSentThread(
   }
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
-  return { replied, bounce, why };
+  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -307,22 +437,62 @@ function mailboxSends(enrollment: SequenceEnrollment): SequenceEmailSend[] {
 }
 
 /**
+ * The reply in which the person this email was sent to asks to stop, with the same proofs the inbox pass needs (gmailOptOutSweep): it cites an email in the conversation that this mailbox sent to
+ * them, their provider-verified address wrote it, and their own words are as a whole a request to stop. Null for anything less; Outlook mail carries no such proof.
+ */
+export function provenOptOutReply(messages: ThreadMessage[], sentTo: string, enrolledAtMs: number): { address: string; message: ThreadMessage } | null {
+  const person = plainMailbox(sentTo);
+  if (!person) return null;
+  const sentToThem = new Set(messages
+    .filter((m) => m.labelIds?.includes('SENT') && [...(m.toHeaders ?? []), headerOf(m, 'cc'), headerOf(m, 'bcc')].some((h) => plainMailboxList(h).includes(person)))
+    .map((m) => headerOf(m, 'message-id').trim().replace(/^<|>$/g, '')).filter(Boolean));
+  const message = messages.find((m) => senderOf(m) === person
+    && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs) // a request made before this enrollment was the earlier one's
+    && isPersonalMail(m)
+    && citedMessageIds(m).some((id) => sentToThem.has(id))
+    && isSenderAuthenticated(m.authenticationResults, person)
+    && readOptOut(m.bodyText, m.from) === 'opt_out');
+  return message ? { address: person, message } : null;
+}
+
+/** Marks the person do-not-contact everywhere, trying up to three times; a failure is logged and does not keep the enrollment going. */
+async function markOptedOut(enrollment: SequenceEnrollment, address: string, message: ThreadMessage): Promise<void> {
+  const note = `Asked to unsubscribe in a reply to a sequence email sent from a connected mailbox (sequence ${enrollment.sequenceId}, enrollment ${enrollment.enrollmentId})`;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let failed = 1;
+    try {
+      const r = await suppressAddress({ userId: enrollment.userId, listId: enrollment.listId, leadId: enrollment.leadId }, address, { reason: 'opted-out', note, askedAt: message.receivedAt });
+      failed = r.failed;
+      console.log(`[dripNativeMailCheck] opt-out reply of ${enrollment.enrollmentId}: ${r.flagged} lead(s) marked do-not-contact${failed ? `, ${failed} step(s) failed (attempt ${attempt})` : ''}`);
+    } catch (error) {
+      console.error(`[dripNativeMailCheck] opt-out reply of ${enrollment.enrollmentId}: could not mark the lead do-not-contact (attempt ${attempt}):`, (error as Error).message);
+    }
+    if (failed === 0) return;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
+  }
+}
+
+/**
  * Returns the exit this enrollment has earned, or null when it is verified safe to continue.
  * A reply exits only if the sequence asks for it; a hard bounce always does. Policy and temporary
- * bounces never exit, because the address may be perfectly good.
+ * bounces never exit, because the address may be perfectly good. A reply that asks to unsubscribe (setting `reply_opt_out_mode` = mark) also exits, whatever the sequence
+ * asks for, after the person was marked do-not-contact.
  */
 export async function checkNativeMailbox(
   enrollment: SequenceEnrollment,
   sequence: DripSequence,
   /** Where the lead is reached now. An email that went to an address since corrected says nothing about the corrected one. */
   currentRecipient?: string,
-): Promise<'engagement' | 'bounced' | null> {
+): Promise<'engagement' | 'unsubscribed' | 'bounced' | 'bounced_unproven' | null> {
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
+  let provenHardBounce = false; // a status code names a missing recipient (see ThreadVerdict.bounceProven)
   let problem: string | null = null;
+  const newlyDown = new Set<string>();
   let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
 
   try {
+    const timedOut = new Set<string>(); // a hanging mailbox is not read again for this enrollment's other sends (each wait is 30 s)
     for (const [sendIndex, send] of mailboxSends(enrollment).entries()) {
       // An email that went to an address since corrected still counts for a REPLY (the lead may have answered 'use my other address'); only its bounce says
       // nothing about the address the lead is reached at now.
@@ -330,7 +500,7 @@ export async function checkNativeMailbox(
       try {
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         // A mailbox whose provider just failed or timed out is not read again by every other enrollment in this pass: one slow account would hold up every customer's drip.
-        if ((accountDownUntil.get(send.accountId) ?? 0) > Date.now()) {
+        if (timedOut.has(downKey(enrollment, send)) || (accountDownUntil.get(downKey(enrollment, send)) ?? 0) > Date.now()) {
           problem = 'the mailbox provider failed a moment ago; not read again yet';
           accountProblem = true;
           continue;
@@ -352,9 +522,18 @@ export async function checkNativeMailbox(
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
-        if (verdict.replied && exitOnReply) return 'engagement';
+        if (verdict.replied) {
+          const optOut = provenOptOutReply(messages, send.to, Date.parse(enrollment.enrolledAt));
+          const mode = optOut ? await getReplyOptOutMode() : 'off';
+          if (optOut && mode === 'mark') {
+            await markOptedOut(enrollment, optOut.address, optOut.message);
+            return 'unsubscribed';
+          }
+          if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
+          if (exitOnReply) return 'engagement';
+        }
         if (superseded) continue;
-        if (verdict.bounce === 'hard') hardBounce = true;
+        if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }
         else if (verdict.bounce === 'unknown') problem = 'a bounce could not be classified';
         else if (verdict.bounce) {
           console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${verdict.bounce} bounce, address not treated as dead`);
@@ -362,7 +541,7 @@ export async function checkNativeMailbox(
       } catch (error) {
         const failure = describeFailure(error);
         problem = failure.message; // a later thread may still hold a definite answer
-        if (failure.unreachable) { accountProblem = true; if (send.accountId) accountDownUntil.set(send.accountId, Date.now() + ACCOUNT_DOWN_MS); }
+        if (failure.unreachable) { accountProblem = true; if (send.accountId) { newlyDown.add(downKey(enrollment, send)); if (/timed out/i.test(failure.message)) timedOut.add(downKey(enrollment, send)); } } // marked after the loop: this enrollment still reads its other threads
         console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
       }
     }
@@ -372,7 +551,10 @@ export async function checkNativeMailbox(
     if (failure.unreachable) accountProblem = true;
   }
 
-  if (hardBounce) return 'bounced';
+  for (const key of newlyDown) accountDownUntil.set(key, Date.now() + ACCOUNT_DOWN_MS);
+
+  // `bounced_unproven`: the notice reads like a dead address only from its words. The enrollment still stops (nothing more is sent to it), but the lead is not written off.
+  if (hardBounce) return provenHardBounce ? 'bounced' : 'bounced_unproven';
   if (problem) throw new NativeMailCheckDeferredError(problem, accountProblem);
   return null;
 }

@@ -1,6 +1,0 @@
-## Zoma has its own OAuth authorization server (2026-12-15)
-
-- ChatGPT discovers OAuth from Zoma's MCP URL but sends no RFC 8707 `resource` to `/oauth/authorize`, so its sign-in showed Emma's consent page and Emma's permissions. Prod nginx logs of the first connect show the order: Zoma's protected-resource metadata, then the root authorization-server metadata, then `/oauth/register`, then `/oauth/authorize` with no `resource`.
-- Zoma's protected-resource metadata (`/.well-known/oauth-protected-resource/api/meta-toolkit/mcp`) now names `https://<backend>/zoma` as its authorization server. Its metadata is served at `/.well-known/oauth-authorization-server/zoma`, with issuer `https://<backend>/zoma` and authorization endpoint `/oauth/zoma/authorize`. Token and registration endpoints are the shared ones, so existing clients and tokens are unaffected.
-- `/oauth/zoma/authorize` is the shared authorize handler with Zoma's MCP resource as the default only when the client sends no `resource` at all; any `resource` it sends (even repeated) is used as before. Emma's metadata and `/oauth/authorize` are unchanged.
-- The `authorizationUrl` in the ChatGPT plugin's `mcp.json` is not used: a probe URL there never received a request. ChatGPT reuses its saved discovery on Reconnect, so a fresh discovery is what picks this up.

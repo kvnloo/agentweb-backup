@@ -58,7 +58,7 @@ export const undeliverableMessage = (addresses: string[]): string =>
 /** What the agent is told when the validation lookup itself failed (the send is refused, not attempted). */
 export const validationLookupFailedMessage = 'Not sent: could not check whether the recipient addresses have been verified, so nothing was sent. Tell the user and let them decide; do not retry in a loop.';
 
-export function confirmationMessage(check: OutreachCheck): string {
+export function confirmationMessage(check: OutreachCheck, unattended = false): string {
   const parts: string[] = [];
   if (check.unvalidated.length) parts.push(`${check.unvalidated.length} of ${check.leads} recipient(s) have no email verification at all`);
   if (check.risky.length) parts.push(`${check.risky.length} of ${check.leads} are marked risky by email validation`);
@@ -66,7 +66,9 @@ export function confirmationMessage(check: OutreachCheck): string {
   const unverified = check.unvalidated.length + check.risky.length > 0;
   return `Not sent yet: ${parts.join('; ')}. `
     + (unverified ? 'Sending to unverified addresses is how bounces and blocked sending domains happen. ' : '')
-    + 'Tell the user these exact numbers and ask whether to send anyway. Only if the user answers yes in their own message, call this tool again with acknowledge_unverified=true. '
+    + (unattended
+      ? 'There is no user in this run to ask and a yes cannot be given here: do not retry and do not call this tool again for these recipients. Report them as not sent, with these numbers. '
+      : 'Tell the user these exact numbers and ask whether to send anyway. Only if the user answers yes in their own message, call this tool again with acknowledge_unverified=true. ')
     + 'Do not call these addresses verified, and do not call a send delivered when the mail provider has only accepted it.';
 }
 
@@ -88,19 +90,23 @@ export interface GateRefusal {
  * The whole gate for one Emma tool send: null when the send may go ahead, the refusal to hand back otherwise. `acknowledged` is the model's
  * acknowledge_unverified (false for an unattended run, see the callers); a lookup that fails refuses.
  */
-export async function outreachGateRefusal(input: OutreachInput, acknowledged: boolean, who: { userId?: string }): Promise<GateRefusal | null> {
+export async function outreachGateRefusal(input: OutreachInput, acknowledged: boolean, who: { userId?: string; unattended?: boolean }): Promise<GateRefusal | null> {
   let gate: OutreachCheck;
   try {
     gate = await checkOutreach(input);
   } catch (e) {
     console.error('[outreachGate] email validation check failed, not sending:', e instanceof Error ? e.message : e);
+    const why = e instanceof Error ? e.message : '';
+    // Two refusals a retry cannot fix: say what to change instead of "could not check".
+    if (/could not be read|too long/.test(why)) return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Could not read a recipient address', error: 'Not sent: a recipient address could not be read safely (a hidden character, quotes, a comment or a very long entry). Ask the user to correct that address, then send again.' };
+    if (/Too many recipients/.test(why)) return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Too many recipients', error: 'Not sent: too many recipients in one send to check. Split it into smaller sends.' };
     return { success: false, blocked: true, reason: 'email_validation_unverified', code: 503, message: 'Could not check email validation', error: validationLookupFailedMessage };
   }
   if (gate.undeliverable.length > 0) return { success: false, blocked: true, reason: 'undeliverable', code: 409, message: 'Undeliverable address', error: undeliverableMessage(gate.undeliverable) };
   if (!gate.needsConfirmation) return null;
   if (!acknowledged) {
     return {
-      success: false, blocked: true, reason: 'needs_confirmation', code: 428, message: "Needs the user's confirmation", error: confirmationMessage(gate),
+      success: false, blocked: true, reason: 'needs_confirmation', code: 428, message: "Needs the user's confirmation", error: confirmationMessage(gate, who.unattended === true),
       requires_confirmation: true, unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings,
     };
   }

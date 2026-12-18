@@ -101,7 +101,7 @@ export interface MetaToolkitCaller {
   clientId?: string;
   /** ENG-2496 device-flow Zoma token id (never the token). */
   zomaTokenId?: string;
-  /** ENG-2747: OAuth client registered from a Databricks workspace; Zoma is read-only for it. */
+  /** ENG-2747: OAuth client registered from a Databricks workspace; only reads and stage-1 writes are open to it. */
   databricksOrigin?: boolean;
   /**
    * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
@@ -243,7 +243,7 @@ export async function authenticateMetaToolkitCaller(
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
-  // ENG-2747 (option B): a client registered from a Databricks workspace gets read-only Zoma.
+  // ENG-2747: a client registered from a Databricks workspace gets reads and stage-1 writes only (zomaDatabricksReadOnly.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
   try {
@@ -263,7 +263,7 @@ export async function authenticateMetaToolkitCaller(
 
 /** Where an OAuth client was registered from, read from its redirect URIs. */
 interface OAuthClientOrigin {
-  /** ENG-2747: a Databricks workspace (read-only Zoma). */
+  /** ENG-2747: a Databricks workspace (reads and stage-1 writes only). */
   databricks: boolean;
   /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
   directoryClient?: ZomaDirectoryClient;
@@ -510,10 +510,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
-  // ENG-2747 (option B): refused before any upstream call or metering.
+  // ENG-2747 / Databricks stage 1: anything outside reads and stage-1 writes is refused before any upstream call or metering.
   if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
-    console.warn('[meta-toolkit] databricks read-only gate refused', {
+    console.warn('[meta-toolkit] databricks gate refused', {
       tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
@@ -637,10 +637,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
-      // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).
+      // Databricks stage 1: a Databricks-origin caller gets its own setup state (changes that cannot raise spend
+      // need no payment method; no checkout link). ENG-3225 had made it read-only.
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
-        ...(caller.databricksOrigin ? { readOnly: true } : {}),
+        ...(caller.databricksOrigin ? { databricks: true } : {}),
         // ChatGPT callers get plan and usage text without prices or checkout links.
         ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
       });

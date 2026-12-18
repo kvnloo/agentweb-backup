@@ -22,6 +22,7 @@ import { v4 as uuidv4 } from 'uuid';
 import AWS from 'aws-sdk';
 import dotenv from 'dotenv';
 import path from 'path';
+import { heldSenderSetting } from './heldStepNote';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -119,6 +120,19 @@ export interface SequenceStep {
   linkedInAccountId?: string; // specific Unipile account to send from; auto-resolved if not set
 }
 
+/** ENG-3401: a step held because its sender may not be used. */
+export interface HeldStepNote {
+  senderId: string;   // the sender it was to go out through
+  wording: string;    // heldStepKey of the step
+  configured: string; // the step's own sender setting when it was first held ('' = the default sender)
+  /** Every sender setting it was held under, as heldSenderSetting tags (a step naming the refused sender and a step using it as the default share the note). */
+  configuredAll?: string[];
+  stepNumber: number; // when it was held: the email shows the step's number at the time it is sent
+  problem: string;    // the reason the sender was refused, as the customer reads it
+  heldAt: string;
+  toldAt?: string;
+}
+
 export interface DripSequence {
   sequenceId: string;
   userId: string;
@@ -145,6 +159,14 @@ export interface DripSequence {
    * after the outreach gate began is held (not emailed) until validation finds the address deliverable.
    */
   allowUnvalidated?: boolean;
+  /**
+   * ENG-3401: steps held because their sender may not be used, keyed by heldNoteKey: the step's wording (step ids change on every save and numbers when steps
+   * are added or removed) and the sender it was to go out through. `toldAt` once the owner was emailed about it. Removed when that step goes out through that
+   * sender or with that sender setting, or when no step matches it any more.
+   */
+  senderRefusals?: Record<string, HeldStepNote>;
+  /** ENG-3401: no owner email about held steps before this time (24 hours after one went out; an hour after one was started, so a failed one is retried). */
+  senderRefusalEmailAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -233,6 +255,12 @@ export interface SequenceEnrollment {
   mailDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
+  /**
+   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account) or
+   * `sender_check_unavailable` (that could not be checked). Since when: `heldAt`. Cleared by the next snooze for another reason, or when the step goes out.
+   */
+  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable';
+  heldAt?: string;
 }
 
 export interface CreateEnrollmentInput {
@@ -313,10 +341,11 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
   return sequence;
 }
 
-async function getSequence(sequenceId: string): Promise<DripSequence | null> {
+async function getSequence(sequenceId: string, consistent = false): Promise<DripSequence | null> {
   const result = await dynamodb.get({
     TableName: SEQUENCES_TABLE,
     Key: { sequenceId },
+    ...(consistent ? { ConsistentRead: true } : {}),
   }).promise();
   return (result.Item as DripSequence) ?? null;
 }
@@ -580,9 +609,10 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
  */
 async function bulkEnroll(
   inputs: CreateEnrollmentInput[],
-): Promise<{ enrolled: number; skipped: number }> {
+): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[] }> {
   let enrolled = 0;
   let skipped = 0;
+  const enrolledLeadIds: string[] = [];
 
   for (const input of inputs) {
     // Check every identity the lead could already be stored under, not just the one we
@@ -604,9 +634,10 @@ async function bulkEnroll(
       continue;
     }
     enrolled++;
+    enrolledLeadIds.push(input.leadId);
   }
 
-  return { enrolled, skipped };
+  return { enrolled, skipped, enrolledLeadIds };
 }
 
 /**
@@ -713,16 +744,25 @@ async function getDueEnrollments(userId: string): Promise<SequenceEnrollment[]> 
 async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
   // We scan with a filter. Acceptable because the table stays small and the
   // worker runs every few minutes — no hot-path concern.
-  const result = await dynamodb.scan({
-    TableName: ENROLLMENTS_TABLE,
-    FilterExpression: '#s = :active AND nextSendAt <= :now',
-    ExpressionAttributeNames: { '#s': 'status' },
-    ExpressionAttributeValues: {
-      ':active': 'active',
-      ':now': now(),
-    },
-  }).promise();
-  return (result.Items ?? []) as SequenceEnrollment[];
+  // DynamoDB applies its 1 MB page limit BEFORE the filter: follow LastEvaluatedKey, or due rows past the first page are never processed (silently).
+  const items: SequenceEnrollment[] = [];
+  let startKey: any = undefined;
+  const nowIso = now();
+  do {
+    const result: any = await dynamodb.scan({
+      TableName: ENROLLMENTS_TABLE,
+      FilterExpression: '#s = :active AND nextSendAt <= :now',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: {
+        ':active': 'active',
+        ':now': nowIso,
+      },
+      ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+    }).promise();
+    items.push(...((result.Items ?? []) as SequenceEnrollment[]));
+    startKey = result.LastEvaluatedKey;
+  } while (startKey);
+  return items;
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
@@ -731,16 +771,161 @@ async function snoozeEnrollment(
   retryAt: string,
   /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
   mailboxUnreadable?: 'continue' | 'restart' | boolean,
+  /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
+  heldReason?: SequenceEnrollment['heldReason'],
 ): Promise<void> {
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt`
-      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
-    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
+      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt, heldReason, heldAt`
+      : heldReason
+        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt'
+        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
   }).promise();
+}
+
+const SENDER_REFUSAL_EMAIL_EVERY_MS = 24 * 60 * 60 * 1000;
+/** An owner email that was started and did not finish (failed, timed out, or the process stopped) is tried again after this. */
+const SENDER_REFUSAL_EMAIL_RETRY_MS = 60 * 60 * 1000;
+
+const conditionFailed = (err: any) => err?.code === 'ConditionalCheckFailedException';
+
+/**
+ * ENG-3401: records that this step was held because this sender may not be used (key: heldNoteKey). True when it is new: the owner is to be told. An existing
+ * note keeps its state; only its reason is brought up to date when it changed (the owner is not told again for that).
+ */
+async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<HeldStepNote, 'heldAt' | 'toldAt' | 'configuredAll'>): Promise<boolean> {
+  const tag = heldSenderSetting(note.configured);
+  const entry: HeldStepNote = { ...note, configuredAll: [tag], heldAt: now() };
+  const write = () => dynamodb.update({
+    TableName: SEQUENCES_TABLE,
+    Key: { sequenceId },
+    UpdateExpression: 'SET senderRefusals.#k = :entry',
+    ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals.#k)',
+    ExpressionAttributeNames: { '#k': key },
+    ExpressionAttributeValues: { ':entry': entry },
+  }).promise();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await write();
+      return true;
+    } catch (err: any) {
+      if (conditionFailed(err)) {
+        try {
+          // Another sender setting under which the same step wording is held with the same sender: added, so that step is listed too.
+          await dynamodb.update({
+            TableName: SEQUENCES_TABLE,
+            Key: { sequenceId },
+            UpdateExpression: 'SET senderRefusals.#k.configuredAll = list_append(if_not_exists(senderRefusals.#k.configuredAll, :none), :tag)',
+            ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND NOT contains(senderRefusals.#k.configuredAll, :setting)',
+            ExpressionAttributeNames: { '#k': key },
+            ExpressionAttributeValues: { ':none': [], ':tag': [tag], ':setting': tag },
+          }).promise();
+        } catch (e: any) {
+          if (!conditionFailed(e)) throw e;
+        }
+        try {
+          await dynamodb.update({
+            TableName: SEQUENCES_TABLE,
+            Key: { sequenceId },
+            UpdateExpression: 'SET senderRefusals.#k.problem = :problem',
+            ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND senderRefusals.#k.problem <> :problem',
+            ExpressionAttributeNames: { '#k': key },
+            ExpressionAttributeValues: { ':problem': note.problem },
+          }).promise();
+        } catch (e: any) {
+          if (!conditionFailed(e)) throw e;
+        }
+        return false;
+      }
+      // The sequence has no entries yet: the map is made first (by whichever writer comes first), then the entry is written into it.
+      if (err?.code !== 'ValidationException' || attempt > 0) throw err;
+      try {
+        await dynamodb.update({
+          TableName: SEQUENCES_TABLE,
+          Key: { sequenceId },
+          UpdateExpression: 'SET senderRefusals = :empty',
+          ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals)',
+          ExpressionAttributeValues: { ':empty': {} },
+        }).promise();
+      } catch (e: any) {
+        if (!conditionFailed(e)) throw e;
+      }
+    }
+  }
+}
+
+/**
+ * ENG-3401: takes the right to email the owner about held steps now: none went out in the last 24 hours, and none was started in the last hour. Answers the
+ * lease (to pass to markSenderRefusalsTold), or null. Until the email is marked sent, the lease runs out after an hour, so an email that failed, timed out or
+ * was never attempted is tried again then.
+ */
+async function claimSenderRefusalEmail(sequenceId: string): Promise<string | null> {
+  const at = Date.now();
+  const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET senderRefusalEmailAt = :lease',
+      ConditionExpression: 'attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusalEmailAt) OR senderRefusalEmailAt <= :now)',
+      ExpressionAttributeValues: { ':lease': lease, ':now': new Date(at).toISOString() },
+    }).promise();
+    return lease;
+  } catch (err: any) {
+    if (conditionFailed(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * ENG-3401: the owner email went out: no other for 24 hours, and these steps are marked told (each only if it still names the sender the email was about).
+ */
+async function markSenderRefusalsTold(sequenceId: string, lease: string, told: Array<{ key: string; senderId: string }>): Promise<void> {
+  const sentAt = now();
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET senderRefusalEmailAt = :next',
+      ConditionExpression: 'attribute_exists(sequenceId) AND senderRefusalEmailAt = :lease',
+      ExpressionAttributeValues: { ':next': new Date(Date.parse(sentAt) + SENDER_REFUSAL_EMAIL_EVERY_MS).toISOString(), ':lease': lease },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+  }
+  for (const { key, senderId } of told) {
+    try {
+      await dynamodb.update({
+        TableName: SEQUENCES_TABLE,
+        Key: { sequenceId },
+        UpdateExpression: 'SET senderRefusals.#k.toldAt = :at',
+        ConditionExpression: 'attribute_exists(sequenceId) AND senderRefusals.#k.senderId = :sender',
+        ExpressionAttributeNames: { '#k': key },
+        ExpressionAttributeValues: { ':at': sentAt, ':sender': senderId },
+      }).promise();
+    } catch (err: any) {
+      if (!conditionFailed(err)) throw err;
+    }
+  }
+}
+
+/** ENG-3401: the step went out (or no longer exists): its entry is removed, so a later refusal of it is told again. Nothing when it has none. */
+async function clearSenderRefusal(sequenceId: string, key: string): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'REMOVE senderRefusals.#k',
+      ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k)',
+      ExpressionAttributeNames: { '#k': key },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+  }
 }
 
 async function advanceEnrollment(
@@ -763,8 +948,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -787,8 +972,8 @@ async function completeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt`
-      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt',
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt, heldReason, heldAt`
+      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt, heldReason, heldAt',
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
@@ -837,7 +1022,8 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
     await dynamodb.update({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // a pass that got as far as an error other than an unreadable mailbox read it: that streak is over
+      // A pass that got as far as an error other than an unreadable mailbox read it: that streak is over; the step is no longer held for its sender either.
+      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
     }).promise();
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
@@ -957,6 +1143,10 @@ export const dripSequenceDb = {
   getAllDueEnrollments,
   setEnrollmentLinkedInProviderId,
   snoozeEnrollment,
+  noteSenderRefusal,
+  claimSenderRefusalEmail,
+  markSenderRefusalsTold,
+  clearSenderRefusal,
   advanceEnrollment,
   completeEnrollment,
   exitEnrollment,
