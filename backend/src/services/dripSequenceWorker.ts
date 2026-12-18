@@ -272,9 +272,10 @@ async function runDuePass(): Promise<DripPassStats> {
         const since = continuous ? Date.parse(enrollment.mailDeferredSince ?? '') : NaN;
         if (err.accountLevel) {
           // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
-          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds.
+          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds. Held as
+          // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable').catch(() => {});
           console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its sending mailbox (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
