@@ -143,6 +143,36 @@ describe('LinkedInOutreachService', () => {
     await expect(linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true })).rejects.toThrow('not a 1st-degree connection');
   });
 
+  it('sendMessage marks an error raised once the send itself was called, and times only the send (ENG-3261)', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    const startNewChat = jest.fn();
+    (mockUnipileClient.messaging as any).startNewChat = startNewChat;
+    // Before the send (the profile read that resolves the address fails with a server error): not marked, the send was never called.
+    send.mockRejectedValueOnce(Object.assign(new Error('Bad gateway'), { response: { status: 502, data: {} } }));
+    const before = await linkedInOutreachService.sendMessage('a1', 'https://www.linkedin.com/in/lead/', true, 'Hi', { sendTimeoutMs: 1000 }).catch((e: any) => e);
+    expect(before).toBeInstanceOf(Error);
+    expect(before.sendAttempted).toBeUndefined();
+    expect(startNewChat).not.toHaveBeenCalled();
+    // The send answers with a server error: marked.
+    startNewChat.mockRejectedValueOnce(Object.assign(new Error('Bad gateway'), { body: { type: 'errors/unexpected_error', status: 502 } }));
+    const after = await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 1000 }).catch((e: any) => e);
+    expect(after.sendAttempted).toBe(true);
+    expect(after.structuredError.status).toBe(502);
+    // The send hangs: given up after the timeout, marked, and read as a timeout.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      startNewChat.mockImplementationOnce(() => new Promise(() => {}));
+      const hung = linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 30_000 }).catch((e: any) => e);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const err = await hung;
+      expect(err.sendAttempted).toBe(true);
+      expect(err.structuredError.isTimeout).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('listRecentChats: stops at the first page that is older, and after five pages (ENG-3261)', async () => {
     const getAllChats = jest.fn();
     (mockUnipileClient.messaging as any).getAllChats = getAllChats;
