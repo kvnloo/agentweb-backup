@@ -804,11 +804,18 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
 async function snoozeEnrollment(
   enrollmentId: string,
   retryAt: string,
-  /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
-  mailboxUnreadable?: 'continue' | 'restart' | boolean,
+  /**
+   * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
+   * streak now; 'keep' leaves the streak fields exactly as they are (a passing error in between).
+   */
+  mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
 ): Promise<void> {
+  if (mailboxUnreadable === 'keep') {
+    await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt', ExpressionAttributeValues: { ':next': retryAt } }).promise();
+    return;
+  }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
