@@ -12,7 +12,8 @@ import { emailTrustReading, addressTrust, type EmailTrust } from "./emailTrust";
  * might be missing) refuses the send, because an unverified send to a possibly blocked contact must not go out.
  */
 
-const EMAIL_ROW_CAP = 200; // findAllLeadsByEmail's default maxItems
+/** More rows of OURS than this for one address: cannot be sure, so refuse. Other customers' rows for the same address do not count. */
+const EMAIL_ROW_CAP = 200;
 
 /** The user ids whose leads count as "ours": the given ids plus every member of the first id's org. */
 async function ownerSet(userIds: Array<string | undefined>): Promise<Set<string>> {
@@ -35,9 +36,13 @@ async function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, st
   return !!owner && owners.has(owner);
 }
 
-/** Is this lead one of ours and marked do-not-contact? */
-async function isOursAndBlocked(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<boolean> {
-  return isDoNotContact(lead) && isOurs(lead, owners, listOwners);
+/** The rows of ours for one address (lowercased). Throws when there are too many to see them all. No address in the message: it is logged. */
+async function ourRows(address: string, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<any[]> {
+  const ours = (lead: any) => isOurs(lead, owners, listOwners);
+  const mine: any[] = [];
+  for (const lead of (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP, ours)) as any[]) if (await ours(lead)) mine.push(lead);
+  if (mine.length >= EMAIL_ROW_CAP) throw new Error('Could not check a recipient: too many contacts share this address');
+  return mine;
 }
 
 
@@ -242,19 +247,12 @@ function parseAddresses(value: unknown): { addresses: string[]; strictAddresses:
 
 /**
  * The lead rows of ours (the caller's or the mailbox owner's, or their org's) that carry exactly this address (ENG-3401: the unsubscribe link of a
- * direct send names one of them). Same ownership rule as blockedRecipients; lower-cased exact match; at most `cap` rows read.
+ * direct send names one of them). Same ownership rule as blockedRecipients; lower-cased exact match.
  */
 export async function ourLeadRowsFor(userIds: Array<string | undefined>, address: string): Promise<any[]> {
   const email = String(address ?? '').trim().toLowerCase();
   if (!email) return [];
-  const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | undefined>();
-  const leads = (await crmDb.findAllLeadsByEmail(email, EMAIL_ROW_CAP)) as any[];
-  // At the cap the newest rows (possibly other customers') may have pushed ours out: cannot be sure, so refuse (same rule as blockedRecipients).
-  if (leads.length >= EMAIL_ROW_CAP) throw new Error('Too many contacts share this address to find ours');
-  const mine: any[] = [];
-  for (const lead of leads) if (await isOurs(lead, owners, listOwners)) mine.push(lead);
-  return mine;
+  return ourRows(email, await ownerSet(userIds), new Map());
 }
 
 /** Plain addresses from a to/cc/bcc value: a string (comma or semicolon separated, "Name <a@b>" allowed) or an array of them. */
@@ -275,12 +273,7 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   const listOwners = new Map<string, string | undefined>();
   const blocked: string[] = [];
   for (const address of addresses) {
-    const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
-    // At the cap the newest rows (possibly other customers') may have pushed the caller's own out: cannot be sure, so refuse.
-    if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not verify do-not-contact for ${address}: too many contacts share this address`);
-    for (const l of leads) {
-      if (await isOursAndBlocked(l, owners, listOwners)) { blocked.push(address); break; }
-    }
+    if ((await ourRows(address, owners, listOwners)).some((l) => isDoNotContact(l))) blocked.push(address);
   }
   return blocked;
 }
@@ -302,11 +295,36 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   const listOwners = new Map<string, string | undefined>();
   const out: Array<{ address: string; trust: EmailTrust }> = [];
   for (const address of addresses) {
-    const leads = (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP)) as any[];
-    if (leads.length >= EMAIL_ROW_CAP) throw new Error(`Could not check email validation for ${address}: too many contacts share this address`);
-    const mine: any[] = [];
-    for (const l of leads) if (await isOurs(l, owners, listOwners)) mine.push(l);
+    const mine = await ourRows(address, owners, listOwners);
     if (mine.length > 0) out.push({ address, trust: addressTrust(mine.map(emailTrustReading)) });
+  }
+  return out;
+}
+
+/**
+ * The same two questions for leads' own addresses, one or many (a group email, a sequence step, the form auto-reply): is the address do-not-contact anywhere in our CRM, and what does validation
+ * say about it. One lookup per address, a few at a time. `unsure`: too many contacts share the address to see all of ours, so it must not be sent to.
+ * A lookup that fails throws. Addresses are taken as the plain address a lead holds, not parsed as a recipient header.
+ */
+export async function leadAddressVerdicts(userIds: Array<string | undefined>, leadAddresses: string[]): Promise<Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>> {
+  const addresses = [...new Set(leadAddresses.map((a) => a.trim().toLowerCase()))];
+  const out = new Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>();
+  if (addresses.length === 0) return out;
+  const owners = await ownerSet(userIds);
+  const listOwners = new Map<string, string | undefined>();
+  const CONCURRENT_LOOKUPS = 16;
+  for (let i = 0; i < addresses.length; i += CONCURRENT_LOOKUPS) {
+    await Promise.all(addresses.slice(i, i + CONCURRENT_LOOKUPS).map(async (address) => {
+      let mine: any[] = [];
+      let unsure = false;
+      try {
+        mine = await ourRows(address, owners, listOwners);
+      } catch (e) {
+        if (!(e instanceof Error && /too many contacts share this address/.test(e.message))) throw e;
+        unsure = true;
+      }
+      out.set(address, { blocked: mine.some((l) => isDoNotContact(l)), unsure, trust: addressTrust(mine.map(emailTrustReading)) });
+    }));
   }
   return out;
 }

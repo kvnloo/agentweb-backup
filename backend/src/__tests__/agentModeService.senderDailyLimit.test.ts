@@ -80,6 +80,7 @@ jest.mock('../services/db', () => ({
     releaseLeadEmailDraftClaim: jest.fn(async () => undefined),
     completeLeadEmailDraftSend: jest.fn(async () => true),
   },
+  userDb: { getUserById: jest.fn(async () => ({ userId: OWNER, emailDomains: [{ domain: 'acme.com' }] })) }, // ENG-3401: the sender's domain is the account's own
 }));
 
 import { agentModeService } from '../services/agentModeService';

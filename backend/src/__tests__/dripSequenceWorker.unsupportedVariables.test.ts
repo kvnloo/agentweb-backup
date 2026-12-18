@@ -44,7 +44,7 @@ jest.mock('../services/settingsService', () => ({
 }));
 
 jest.mock('../services/contactGuard', () => ({
-  recipientTrust: jest.fn().mockResolvedValue([]),
+  leadAddressVerdicts: async (_u: unknown, addresses: string[]) => new Map(addresses.map((a) => [a, { blocked: false, unsure: false, trust: 'unvalidated' }])),
 }));
 
 const mockPace = jest.fn();

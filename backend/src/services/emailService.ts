@@ -7,6 +7,7 @@ import { deriveBlockedByCost } from './tokenUsageService';
 import { RESEND_SYSTEM_EMAIL, RESEND_SYSTEM_NAME } from '../config';
 import { chatbotDb } from './chatbotService';
 import { userDb } from './db';
+import { taskCustomFromLine } from './senderAddressPolicy';
 import { reportContainsCrossAccountData, messagesReferenceCrossAccountTool, resolveAuthorizedReportRecipients, recordReportDeliveryState, deliveryEnforcementEnabled, logShadowDecision, recipientScopingEnabled } from './scheduledReportAccess';
 import { evaluateRunForRecipient, extractRunScope } from './scheduledReportScope';
 
@@ -676,20 +677,11 @@ Unsubscribe from future updates: ${customerFrontendUrl}/unsubscribe?taskId=${tas
 
       const subject = `Welcome! You've subscribed to ${taskName}`;
 
-      // Determine email sender configuration: task-level -> account-level -> system default
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-
-      // If task doesn't have custom email sender, use account-level configuration
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       const resendResult = await resendService.sendEmail({
         from,
         to: email,
@@ -721,16 +713,11 @@ Unsubscribe from future updates: ${customerFrontendUrl}/unsubscribe?taskId=${tas
       // The task name is chosen by the task's owner and this goes to an address the owner does not control: keep the subject short and on one line.
       const subjectName = String(taskName).replace(/[\r\n]+/g, ' ').trim().slice(0, 80) || 'this task';
 
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       // The owner's task name is shown only when the mail goes out from the owner's own sender. From the system address it would be text written
       // by an account owner, sent to strangers under AgentWeb's name.
       const forTask = hasCustomSender;
@@ -950,20 +937,11 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
           const subject = `${task.name} - ${currentDate}`;
           const text = `Task Report: ${task.name}\n\nView the HTML report in the email body.${!task.sendHtmlReportOnly ? `\n\nManage task and history at: ${customerFrontendUrl}/tasks/${task.taskId}` : ''}`;
 
-          // Determine email sender configuration: task-level -> account-level -> system default
-          let emailSender = task.emailSender;
-          let fromName = task.fromName;
-
-          // If task doesn't have custom email sender, use account-level configuration
-          if (!emailSender || !fromName) {
-            if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-              emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-              fromName = user.fromName;
-            }
-          }
-
-          const hasCustomSender = Boolean(emailSender && fromName);
-          const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+          // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+          // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+          const customFrom = await taskCustomFromLine(task, user);
+          const hasCustomSender = customFrom !== null;
+          const from = customFrom ?? SYSTEM_FROM;
           const resendResult = await resendService.sendEmail({
             from,
             to: toEmail,
@@ -1132,20 +1110,11 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
       const subject = `AgentWeb - Task Run Results: ${task.name}`;
       const text = `Task: ${task.name}\nStatus: ${execution.status.toUpperCase()}${!task.sendHtmlReportOnly ? `\nManage task and history at: ${customerFrontendUrl}/tasks/${task.taskId}` : ''}`;
 
-      // Determine email sender configuration: task-level -> account-level -> system default
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-
-      // If task doesn't have custom email sender, use account-level configuration
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       const resendResult = await resendService.sendEmail({
         from,
         to: toEmail,

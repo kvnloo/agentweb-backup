@@ -26,6 +26,7 @@ jest.mock('../services/resendService', () => ({
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
+    findAllLeadsByEmail: async () => [],
   },
   userDb: {
     getUserById: jest.fn(),

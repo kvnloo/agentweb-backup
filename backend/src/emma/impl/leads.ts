@@ -2733,6 +2733,19 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         };
       }
 
+      // ENG-3401: nor to an address that is do-not-contact on another lead of ours (another list, a teammate's). A check that fails sends nothing.
+      {
+        const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
+        let blocked: string[];
+        try {
+          blocked = await blockedRecipients([userId, senderOwnerUserId], lead.email);
+        } catch (e) {
+          console.error('AgentMode: do-not-contact check failed, not sending:', e instanceof Error ? e.message : e);
+          return { success: false, reason: 'do_not_contact_unverified', code: 503, message: 'Could not check do-not-contact', error: contactCheckFailureMessage(e) };
+        }
+        if (blocked.length > 0) return { success: false, reason: 'do_not_contact', code: 409, message: 'Do not contact', error: blockedMessage(blocked) };
+      }
+
       // ENG-3401: an email to a lead whose address nobody checked needs the user's yes, and an address validation found undeliverable is never sent to.
       {
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');

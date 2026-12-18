@@ -25,13 +25,13 @@ describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
     ownersOf({ mine: "u1", mates: "mate", theirs: "stranger" });
     db.findAllLeadsByEmail.mockResolvedValue([row("a", "mine"), row("b", "mates"), row("c", "theirs"), row("d", "gone")]);
     expect((await ourLeadRowsFor(["u1"], " Pat@X.com ")).map((r) => r.leadId)).toEqual(["a", "b"]);
-    expect(db.findAllLeadsByEmail).toHaveBeenCalledWith("pat@x.com", expect.any(Number));
+    expect(db.findAllLeadsByEmail).toHaveBeenCalledWith("pat@x.com", expect.any(Number), expect.any(Function));
   });
 
   it("refuses when the read may be cut short, and reads nothing for an empty address", async () => {
     ownersOf({ mine: "u1" });
     db.findAllLeadsByEmail.mockImplementation(async (_e: string, cap: number) => Array.from({ length: cap }, (_, i) => row(`l${i}`, "mine")));
-    await expect(ourLeadRowsFor(["u1"], "pat@x.com")).rejects.toThrow(/Too many/);
+    await expect(ourLeadRowsFor(["u1"], "pat@x.com")).rejects.toThrow(/too many/);
     db.findAllLeadsByEmail.mockClear();
     expect(await ourLeadRowsFor(["u1"], "  ")).toEqual([]);
     expect(db.findAllLeadsByEmail).not.toHaveBeenCalled();
@@ -188,8 +188,11 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {
     db.findAllLeadsByEmail.mockRejectedValue(new Error("dynamo down"));
     await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("dynamo down");
-    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "other", contactStatus: "active" })));
+    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "u1", contactStatus: "active" })));
     await expect(blockedRecipients(["u1"], "info@x.com")).rejects.toThrow("too many contacts share this address");
+    // ENG-3401: another customer's rows do not count towards the cap.
+    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "other", contactStatus: "active" })));
+    await expect(blockedRecipients(["u1"], "info@x.com")).resolves.toEqual([]);
   });
 
   it("long hostile input is bounded: a piece over the length limit is skipped, and 100,000 characters take well under a second", () => {

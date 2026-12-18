@@ -7,7 +7,7 @@ jest.mock('../services/db', () => ({
   orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
 
-import { recipientTrust } from '../services/contactGuard';
+import { blockedRecipients, recipientTrust } from '../services/contactGuard';
 
 const lead = (over: Record<string, unknown>) => ({ leadId: 'l', listId: 'list-1', userId: 'u1', ...over });
 const valid = (status: string) => ({ customFields: { email_validation: { status } } });
@@ -44,6 +44,19 @@ describe('recipientTrust', () => {
   it('does not guess: an address shared by so many contacts that ours may be missing throws', async () => {
     mockFind.mockResolvedValue(new Array(200).fill(lead({})));
     await expect(recipientTrust(['u1'], 'a@x.com')).rejects.toThrow('too many contacts share this address');
+  });
+
+  it("counts only our own contacts: any number of another customer's does not stop us", async () => {
+    mockFind.mockResolvedValue([...new Array(500).fill(lead({ userId: 'someone-else', contactStatus: 'unsubscribed' })), lead(valid('deliverable'))]);
+    expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([{ address: 'a@x.com', trust: 'deliverable' }]);
+    expect(await blockedRecipients(['u1'], 'a@x.com')).toEqual([]);
+    const keep = mockFind.mock.calls[0][2]; // the table read leaves them out before its own row limit applies
+    expect([await keep(lead({})), await keep(lead({ userId: 'someone-else' }))]).toEqual([true, false]);
+  });
+
+  it('names no address in what it throws (it is logged)', async () => {
+    mockFind.mockResolvedValue(new Array(200).fill(lead({})));
+    await expect(blockedRecipients(['u1'], 'pat@x.com')).rejects.toThrow(/^(?!.*pat@).*too many contacts/);
   });
 
   it('does not guess: a recipient too long to read throws', async () => {

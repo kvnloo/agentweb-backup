@@ -1702,6 +1702,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
@@ -2110,6 +2115,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/reply-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     const findHandler = () =>
       router.stack.find((r: any) =>
         r.route?.path === '/lists/:listId/leads/:leadId/reply-email' && r.route?.methods?.post

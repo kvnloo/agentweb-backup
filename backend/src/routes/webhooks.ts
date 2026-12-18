@@ -45,6 +45,10 @@ import { fillBlankCustomFields, phoneDedupeKey, phoneNamesConflict, phoneNameSee
 import { findPhoneMatch } from '../services/phoneLeadMatch';
 import { upsertSessionLead } from '../services/sessionUpsertService';
 import { claimLeadSubmission, completeLeadSubmission, releaseLeadSubmission, resolveSubmissionKey } from '../services/leadSubmissionIdempotency';
+import { senderAddressProblem, formatFromLine, isSenderCheckFailure } from '../services/senderAddressPolicy';
+import { leadAddressVerdicts } from '../services/contactGuard';
+import { emailTrust } from '../services/emailTrust';
+import { getGroupEmailRecipientIssue } from '../utils/groupEmailRecipientValidation';
 
 // ─── HubSpot signature helpers ────────────────────────────────────────────────
 
@@ -1556,11 +1560,22 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       autoSendStatus = 'skipped_lemlist';
                     }
 
+                    // ENG-3401: nor when the address opted out on another lead of this account, or validation found it undeliverable. A check that fails sends nothing.
+                    if (!autoSendStatus) {
+                      const address = String(leadEmail).trim().toLowerCase();
+                      const verdict = getGroupEmailRecipientIssue(address) !== 'malformed' ? await leadAddressVerdicts([leadList.userId], [address]).then((m) => m.get(address)).catch(() => undefined) : undefined;
+                      if (verdict?.blocked) autoSendStatus = 'skipped_do_not_contact';
+                      else if (!verdict || verdict.unsure) autoSendStatus = 'skipped_contact_check_failed';
+                      else if ((verdict.trust === 'unvalidated' ? emailTrust(freshLead ?? lead) : verdict.trust) === 'undeliverable') autoSendStatus = 'skipped_undeliverable';
+                      if (autoSendStatus) console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${autoSendStatus}`);
+                    }
+
                     if (!autoSendStatus) {
                       // Resolve sender
                       const sendersResult = await agentModeService.getCrmSenders(leadList.userId);
                       let senderEmail: string | undefined;
                       let senderFromName: string | undefined;
+                      let senderProblem: string | null = null;
 
                       if (sendersResult?.success && sendersResult.senders.length > 0) {
                         const sender = (leadList.listSenderId
@@ -1594,9 +1609,13 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       } else if (!senderEmail || !senderFromName) {
                         console.error('Auto send skipped: no sender configured for user', leadList.userId);
                         autoSendStatus = 'skipped_no_sender';
+                      } else if ((senderProblem = await senderAddressProblem(leadList.userId, senderEmail, senderFromName))) {
+                        // ENG-3401: the sender address must be on one of the list owner's own sending domains; a rule that could not be read is not a refusal.
+                        autoSendStatus = isSenderCheckFailure(senderProblem) ? 'skipped_sender_check_failed' : 'skipped_sender_not_allowed';
+                        console.error(`Auto send skipped (${autoSendStatus}) for account`, leadList.userId);
                       } else {
                         try {
-                          const from = `${senderFromName} <${senderEmail}>`;
+                          const from = formatFromLine(senderEmail, senderFromName);
                           await resendService.sendEmail({
                             from,
                             to: leadEmail,
