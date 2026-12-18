@@ -677,6 +677,38 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
     });
 
+    it('a mailbox that cannot be read at all holds the step as mailbox_unreadable (the portal says why) and looks again in about six hours', async () => {
+      await sendStep1();
+      mockThreadGet.mockRejectedValue(new Error('invalid_grant'));
+      mockSend.mockClear();
+      await processDueEnrollments();
+      expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+      const [id, retryAt, streak, reason] = db.snoozeEnrollment.mock.calls[0];
+      expect([id, streak, reason]).toEqual(['e1', undefined, 'mailbox_unreadable']); // a hold, not a streak: it never counts towards the 72 hours
+      expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000);
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('after such a hold, one message that cannot be read starts a streak of its own from now (the outage before is not counted)', async () => {
+      await sendStep1();
+      unreadable();
+      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() }); // the hold left no streak fields
+      await processDueEnrollments();
+      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart');
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('when the mailbox can be read again the held step goes out (advancing it clears the hold)', async () => {
+      await sendStep1();
+      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() });
+      db.advanceEnrollment.mockClear();
+      await processDueEnrollments();
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(db.advanceEnrollment).toHaveBeenCalledTimes(1);
+      expect(db.snoozeEnrollment).not.toHaveBeenCalled();
+    });
+
     it('a failed read of the lead record sends nothing and exits nothing: it is not a reason to guess which address the lead is reached at', async () => {
       await sendStep1();
       (crmDb.getLeadById as jest.Mock).mockRejectedValue(new Error('dynamo'));
