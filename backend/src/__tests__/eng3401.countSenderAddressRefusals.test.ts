@@ -60,6 +60,17 @@ describe('countRefusals', () => {
     ]));
   });
 
+  it('a Fathom draft account once activated sends from the domains on its record and lends them to its teammates', () => {
+    const r = countRefusals([
+      { userId: 'draft', orgId: 'org-3', fathomDraftAccount: true, isActive: true, emailDomain: 'corp.com' },
+      { userId: 'drafted', orgId: 'org-3' },
+    ], [
+      setting('draft', [{ id: '1', email: 'a@corp.com', fromName: 'A' }]),
+      setting('drafted', [{ id: '1', email: 'a@corp.com', fromName: 'A' }]),
+    ], []);
+    expect(r.refused).toEqual({ accounts: 0, crmSenders: 0, taskSenders: 0 });
+  });
+
   it('prints no address, domain or name', () => {
     expect(JSON.stringify(report)).not.toMatch(/@|\.com|Team/);
   });

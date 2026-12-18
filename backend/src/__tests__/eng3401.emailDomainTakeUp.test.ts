@@ -315,7 +315,7 @@ describe.each([
     expect(res.body.code).toBe('domain_changed');
     expect(mockUsers['user-b'].emailDomain).toBeFalsy();
     expect(mockUsers['user-b'].emailDomains ?? []).toEqual([]);
-    expect(claimRow('corp.com')).toBeUndefined();
+    expect(claimRow('corp.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true }); // the former member's claim, taken over, is given back
   });
 
   it('a removed domain is registered by a member of the same organization', async () => {
@@ -726,6 +726,27 @@ describe.each([
     mockUsers['user-a'].fathomDraftAccount = true;
     expect(await sends('user-a', 'draft.com')).toBe(false);
     expect(await sends('user-b', 'draft.com')).toBe(false);
+    mockUsers['user-a'].isActive = true; // activated: a customer's account like any other
+    expect(await sends('user-a', 'draft.com')).toBe(true);
+    expect(await sends('user-b', 'draft.com')).toBe(true);
+  });
+
+  it('a stale index entry naming this account does not make a domain it no longer has its own to take up', async () => {
+    verifiedInResend('old.com');
+    jest.spyOn(userDb, 'getUsersByEmailDomainAnyCase').mockResolvedValueOnce([{ userId: 'user-a', emailDomain: 'old.com' } as any]);
+    expectNotYours(await register('old.com'), 'user-a');
+    expect(await emailDomainHolder('old.com')).toBeNull();
+  });
+
+  it('a registration that took over a former member\'s claim and then fails gives that claim back, finished', async () => {
+    inOrg('org-1', 'user-a', 'user-b');
+    await register('corp.com');
+    verify('corp.com');
+    delete mockUsers['user-a'].orgId;
+    as('user-b');
+    mockResend.failGet = true;
+    expect((await register('corp.com')).status).toBe(500);
+    expect(claimRow('corp.com')).toMatchObject({ ownerUserId: 'user-a', confirmed: true });
   });
 
   it('an account without an organization is deleted: its verified domain goes through support', async () => {

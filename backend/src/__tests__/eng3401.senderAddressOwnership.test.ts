@@ -262,6 +262,13 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expect(JSON.stringify((await send({ senderEmail: 'me@gone.com', senderName: 'Me' })).body)).toContain('gone.com was removed as a sending domain in AgentWeb. If it is yours, register it again in the CRM; otherwise pick a sender on one of your own sending domains.');
   });
 
+  it('a domain another account gave up is, to everybody else, registered to another account (only the one the row names is told to register it again)', async () => {
+    mockHolders['gone.com'] = { holderUserId: 'user-b', released: true };
+    const body = JSON.stringify((await send({ senderEmail: 'me@gone.com', senderName: 'Me' })).body);
+    expect(body).toContain('gone.com is registered to another account or organization in AgentWeb.');
+    expect(body).not.toContain('register it again');
+  });
+
   it('a holder row naming a Fathom draft account grants nothing, to it or its teammates', async () => {
     mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com', orgId: 'org-a' };
     mockHolders['draft.com'] = { holderUserId: 'user-d' };
@@ -269,6 +276,18 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expectRefused(await send({ senderEmail: 'me@draft.com', senderName: 'Me' }));
     mockOthers['user-d'] = { userId: 'user-d', orgId: 'org-a' };
     expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me' })).status).toBe(200);
+  });
+
+  it('a Fathom draft account once activated counts like any account: its row, its record and as a teammate', async () => {
+    mockUser.current = { userId: 'user-a', email: 'owner@tenant-a.com', orgId: 'org-a' };
+    mockHolders['draft.com'] = { holderUserId: 'user-d' };
+    mockOthers['user-d'] = { userId: 'user-d', orgId: 'org-a', fathomDraftAccount: true, isActive: true };
+    expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me' })).status).toBe(200);
+    delete mockHolders['draft.com'];
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-f', emailDomain: 'draft.com', fathomDraftAccount: true, isActive: true }]);
+    expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me' })).status).toBe(200);
+    mockUser.current = { ...TENANT_A, fathomDraftAccount: true, isActive: true };
+    expect((await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' })).status).toBe(200);
   });
 
   it('refuses an address written in a name even with nothing before its at-sign', async () => {
