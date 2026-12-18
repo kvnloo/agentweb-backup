@@ -267,10 +267,12 @@ export interface SequenceEnrollment {
   lastLinkedInSentAt?: string;
   completedAt?: string;
   /**
-   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account) or
-   * `sender_check_unavailable` (that could not be checked). Since when: `heldAt`. Cleared by the next snooze for another reason, or when the step goes out.
+   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account),
+   * `sender_check_unavailable` (that could not be checked) or `mailbox_unreadable` (the sending mailbox cannot be read at all, so whether the lead replied is
+   * unknown; retried every few hours and never a reason to stop the enrollment). Since when: `heldAt`, the time the CURRENT reason began (a hold for another
+   * reason starts it again). Cleared by the next snooze for another reason, or when the step goes out.
    */
-  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable';
+  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable' | 'mailbox_unreadable';
   heldAt?: string;
 }
 
@@ -812,7 +814,7 @@ async function snoozeEnrollment(
   retryAt: string,
   /**
    * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
-   * streak now; 'keep' leaves the streak fields exactly as they are (a passing error in between).
+   * streak now; 'keep' leaves the streak fields exactly as they are (a passing error in between), and every hold but `mailbox_unreadable` (see below).
    */
   mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
@@ -824,20 +826,51 @@ async function snoozeEnrollment(
   unreadable: 'mailbox' | 'profile' = 'mailbox',
 ): Promise<void> {
   if (mailboxUnreadable === 'keep') {
-    await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt', ExpressionAttributeValues: { ':next': retryAt } }).promise();
+    // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over; any other hold (and every streak) stays.
+    try {
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt, heldReason, heldAt',
+        ConditionExpression: 'heldReason = :mailbox',
+        ExpressionAttributeValues: { ':next': retryAt, ':mailbox': 'mailbox_unreadable' },
+      }).promise();
+    } catch (err: any) {
+      if (err?.code !== 'ConditionalCheckFailedException') throw err;
+      await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt', ExpressionAttributeValues: { ':next': retryAt } }).promise();
+    }
     return;
   }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
+  if (heldReason && !streak) {
+    // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable
+    // streaks: they count only a continuous run of unreadable checks, and this wait is not one (a mailbox that cannot be read at all never stops the enrollment).
+    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
+    const values = { ':next': retryAt, ':now': now(), ':why': heldReason };
+    try {
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) ${ended}`,
+        ConditionExpression: 'heldReason = :why',
+        ExpressionAttributeValues: values,
+      }).promise();
+    } catch (err: any) {
+      if (err?.code !== 'ConditionalCheckFailedException') throw err;
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now ${ended}`,
+        ExpressionAttributeValues: values,
+      }).promise();
+    }
+    return;
+  }
   const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
       ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
-      : heldReason
-        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt'
-        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
-    ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
+      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }).promise();
 }
 
