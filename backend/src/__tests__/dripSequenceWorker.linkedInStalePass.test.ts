@@ -54,7 +54,7 @@ import AWS from 'aws-sdk';
 import type { FakeEnrollmentTable } from './helpers/fakeEnrollmentTable';
 
 /** The enrollment writes and reads that run as they are, against the table. */
-const REAL = ['claimEnrollment', 'renewEnrollmentClaim', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes'] as const;
+const REAL = ['claimEnrollment', 'renewEnrollmentClaim', 'releaseEnrollmentClaim', 'exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'snoozeEnrollment', 'waitForLinkedIn', 'getEnrollment', 'setEnrollmentStepNotes', 'recordStepSent'] as const;
 const real = jest.requireActual('../services/dripSequenceDb').dripSequenceDb;
 const table = new AWS.DynamoDB.DocumentClient() as unknown as FakeEnrollmentTable;
 
@@ -511,5 +511,105 @@ describe('the review of ENG-3261: notes of two servers at one step (m2)', () => 
     });
     await processDueEnrollments();
     expect(rows.e1.stepNotes.map((n: any) => n.note)).toEqual(['an earlier hold', expect.stringContaining('Connection request not sent')]);
+  });
+});
+
+describe('the review of ENG-3261 (n1): the connection request renews the claim right before it is sent, as an email or a message does', () => {
+  /** Runs `then` in B's pass after the LinkedIn slot was taken: the last thing before the step checks it is still wanted and sends. */
+  const afterTheSlot = (then: () => Promise<void>) => g.paceLinkedInWrite.mockImplementationOnce(async () => {
+    await then();
+    return { refusal: null, reservedWindowStartedAt: 1 };
+  });
+
+  it('one server: the claim is renewed after the last checks and before the request, which is sent once and recorded at its step', async () => {
+    setUp([request, email(2, 1)]);
+    afterTheSlot(async () => { clock += 5 * MIN; });
+    const client = await li.getClient();
+    await processDueEnrollments();
+    expect(db.renewEnrollmentClaim).toHaveBeenCalledTimes(1);
+    expect(db.renewEnrollmentClaim).toHaveBeenCalledWith('e1', { step: 0, claimedAt: iso(NOW) }, iso(NOW + 5 * MIN));
+    expect(db.renewEnrollmentClaim.mock.invocationCallOrder[0]).toBeLessThan(db.claimLinkedInInvite.mock.invocationCallOrder[0]);
+    expect(db.renewEnrollmentClaim.mock.invocationCallOrder[0]).toBeLessThan(client.users.sendInvitation.mock.invocationCallOrder[0]);
+    expect(posts).toHaveLength(1);
+    expect(rows.e1).toMatchObject({ currentStep: 1, lastLinkedInSentAt: expect.any(String) });
+    expect(rows.e1).not.toHaveProperty('claimedAt');
+  });
+
+  it('a renewed claim holds through the request: a server that comes when the old claim would have gone stale cannot take the step and decide it', async () => {
+    setUp([request, email(2, 1)]);
+    afterTheSlot(async () => { clock += 9.5 * MIN; }); // B reaches the request 9.5 minutes after it claimed
+    const client = await li.getClient();
+    let aClaimed: boolean | undefined;
+    client.users.sendInvitation.mockImplementationOnce(async (body: any) => {
+      clock += MIN; // the request takes a minute: B's first claim is now more than 10 minutes old
+      aClaimed = await db.claimEnrollment('e1', 'server-A', undefined, 0, iso(clock));
+      posts.push(body);
+      return { object: 'UserInvitationSent', invitation_id: 'inv-b' };
+    });
+    await processDueEnrollments();
+    expect(aClaimed).toBe(false);
+    expect(posts).toHaveLength(1);
+    expect(mirrorLinkedInInviteToCrm).toHaveBeenCalledTimes(1);
+    expect(rows.e1).toMatchObject({ currentStep: 1, lastLinkedInSentAt: expect.any(String) });
+    expect(rows.e1).not.toHaveProperty('claimedBy', 'server-A');
+  });
+
+  it('A took the claim after B read the row and before B renewed it: B sends no request, writes no request claim, gives its slot back and writes nothing', async () => {
+    setUp([request, email(2, 1)]);
+    db.renewEnrollmentClaim.mockImplementationOnce(async (...args: any[]) => { await aTakesTheClaim(); return real.renewEnrollmentClaim(...args); });
+    const stats = await processDueEnrollments();
+    expect(posts).toEqual([]);
+    expect(claims).toEqual({});
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    expect(stats).toMatchObject({ sent: 0, skipped: 0 });
+    expect(rows.e1).toMatchObject({ currentStep: 0, nextSendAt: iso(NOW), claimedAt: iso(NOW + 11 * MIN), claimedBy: 'server-A' });
+    expect(rows.e1).not.toHaveProperty('linkedInWaitReason');
+    expect(rows.e1.stepNotes ?? []).toEqual([]);
+  });
+
+  it('the pass\'s later writes are made under the renewed claim: a request LinkedIn refuses is passed over and the row moves on', async () => {
+    setUp([request, email(2, 1)]);
+    afterTheSlot(async () => { clock += 5 * MIN; });
+    const client = await li.getClient();
+    client.users.sendInvitation.mockImplementationOnce(async () => { throw Object.assign(new Error('Cannot send invite: already invited'), { status: 422 }); });
+    await processDueEnrollments();
+    expect(db.advanceEnrollment.mock.calls[0][6]).toEqual({ step: 0, claimedAt: iso(NOW + 5 * MIN) });
+    expect(rows.e1).toMatchObject({ currentStep: 1 });
+    expect(rows.e1).not.toHaveProperty('lastLinkedInSentAt');
+    expect(rows.e1).not.toHaveProperty('claimedAt');
+  });
+
+  it('the renewal fails (a database error): nothing is sent, the request claims and the slot are given back, and the step waits to be tried again', async () => {
+    setUp([request, email(2, 1)]);
+    db.renewEnrollmentClaim.mockRejectedValueOnce(new Error('ProvisionedThroughputExceededException'));
+    await processDueEnrollments();
+    expect(posts).toEqual([]);
+    expect(claims).toEqual({});
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1);
+    expect(rows.e1).toMatchObject({ status: 'active', currentStep: 0 });
+    expect(Date.parse(rows.e1.nextSendAt)).toBeGreaterThan(NOW);
+    expect(rows.e1).not.toHaveProperty('claimedAt');
+  });
+});
+
+describe('the review of ENG-3261 (n2): a connection request sent on an enrollment that ended during the send', () => {
+  it('the exit is kept, the request is recorded at its step on the enrollment (and on the contact, once)', async () => {
+    setUp([request, email(2, 1)]);
+    const client = await li.getClient();
+    let exit: any;
+    client.users.sendInvitation.mockImplementationOnce(async (body: any) => {
+      expect(await db.exitEnrollment('e1', 'manual')).toBe(true);
+      exit = { status: rows.e1.status, exitReason: rows.e1.exitReason, completedAt: rows.e1.completedAt };
+      posts.push(body);
+      return { object: 'UserInvitationSent', invitation_id: 'inv-b' };
+    });
+    const stats = await processDueEnrollments();
+    expect(posts).toHaveLength(1);
+    expect(rows.e1).toMatchObject({ ...exit, status: 'exited', exitReason: 'manual', currentStep: 0, lastLinkedInSentAt: expect.any(String) });
+    expect(mirrorLinkedInInviteToCrm).toHaveBeenCalledTimes(1); // the contact's record of the request
+    expect(stats).toMatchObject({ sent: 1, errors: 0 });
+    clock += 2 * DAY;
+    await processDueEnrollments();
+    expect(posts).toHaveLength(1);
   });
 });
