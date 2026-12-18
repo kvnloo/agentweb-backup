@@ -707,7 +707,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
   const marked = () => (crmDb.updateLead as jest.Mock).mock.calls.map((c) => [c[0], c[1], c[2].contactStatus, c[2].contactStatusReason]);
   beforeEach(() => {
     (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
-    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+    (crmDb.getLeadListById as jest.Mock).mockImplementation(async (listId: string) => ({ listId, userId: listId === 'theirs' ? 'another-customer' : 'user-1' })); // whose a row is: its list's owner
     (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
     (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([{ listId: 'list-1', leadId: 'lead-1', userId: 'user-1' }, { listId: 'list-2', leadId: 'lead-9', userId: 'user-1' }, { listId: 'theirs', leadId: 'x', userId: 'another-customer' }]);

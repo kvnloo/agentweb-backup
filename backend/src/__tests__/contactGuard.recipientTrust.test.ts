@@ -12,7 +12,11 @@ import { recipientTrust } from '../services/contactGuard';
 const lead = (over: Record<string, unknown>) => ({ leadId: 'l', listId: 'list-1', userId: 'u1', ...over });
 const valid = (status: string) => ({ customFields: { email_validation: { status } } });
 
-beforeEach(() => { mockFind.mockReset(); mockListById.mockReset(); });
+beforeEach(() => {
+  mockFind.mockReset();
+  // Whose a lead is comes from its list (ENG-3401: never the row's own userId).
+  mockListById.mockReset().mockImplementation(async (listId: string) => ({ listId, userId: listId === 'theirs' ? 'someone-else' : 'u1' }));
+});
 
 describe('recipientTrust', () => {
   it('reports each address that is a lead of ours, by what validation found', async () => {
@@ -26,7 +30,9 @@ describe('recipientTrust', () => {
   });
 
   it('leaves out an address that is only another customer\'s lead', async () => {
-    mockFind.mockResolvedValue([lead({ userId: 'someone-else', ...valid('undeliverable') })]);
+    mockFind.mockResolvedValue([lead({ listId: 'theirs', userId: 'someone-else', ...valid('undeliverable') })]);
+    expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([]);
+    mockFind.mockResolvedValue([lead({ listId: 'theirs', userId: 'u1', ...valid('undeliverable') })]); // a row claiming to be ours on another customer's list
     expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([]);
   });
 
