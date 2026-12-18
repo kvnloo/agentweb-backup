@@ -3,7 +3,7 @@ import { runZomaTool } from '../mcp/zomaOnboarding';
 import { fileProductFeedback } from '../services/productFeedbackFiling';
 jest.mock('../services/productFeedbackFiling', () => ({ fileProductFeedback: jest.fn() }));
 const name = 'zoma_support_ticket';
-const call = (description: string, readOnly = false) => runZomaTool(name as any, { description }, { userId: 'u', readOnly }, { getUser: async () => ({ email: 'u@example.org' }) } as any);
+const call = (description: string, databricks = false) => runZomaTool(name as any, { description }, { userId: 'u', databricks }, { getUser: async () => ({ email: 'u@example.org' }) } as any);
 it('advertises support and files under the authenticated account', async () => {
   expect(zomaToolDefinitions().some(t => t.name === name)).toBe(true);
   (fileProductFeedback as jest.Mock).mockResolvedValueOnce({ issueId: 'AGW-1' });

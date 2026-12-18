@@ -14,7 +14,8 @@ export const lastId = (resourceName: string) => String(resourceName).split('/').
 const CAMPAIGN_FIELDS = 'campaign.resource_name, campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.campaign_budget, campaign.bidding_strategy_type, campaign.contains_eu_political_advertising';
 /** Only the create read-back asks for the target CPA, so an unsupported field cannot break status or budget changes. */
 const CREATE_READ_BACK_CAMPAIGN_FIELDS = `${CAMPAIGN_FIELDS}, campaign.target_cpa.target_cpa_micros`;
-const AD_TEXT_FIELDS = ['headlines', 'long_headlines', 'descriptions', 'business_name'].map((f) => `ad_group_ad.ad.demand_gen_video_responsive_ad.${f}`).join(', ');
+const AD_TEXT_FIELDS = ['headlines', 'long_headlines', 'descriptions', 'business_name'].map((f) => `ad_group_ad.ad.demand_gen_video_responsive_ad.${f}`)
+  .concat('ad_group_ad.ad_group_ad_asset_automation_settings').join(', ');
 
 /** The enable and budget checks read every ad group of a campaign; more than this and the YouTube-only rule cannot be shown to hold, so they refuse. */
 export const MAX_AD_GROUPS_CHECKED = 50;

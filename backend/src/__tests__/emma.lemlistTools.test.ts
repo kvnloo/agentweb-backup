@@ -84,7 +84,26 @@ describe("Emma's Lemlist tools", () => {
     expect(r).toMatchObject({ awaitingUserConfirmation: true, type: 'ask_user_question' });
     expect(r.questionDeckPayload[0].kind.startsWith(LEMLIST_APPROVAL_KIND_PREFIX)).toBe(true);
     expect(r.questionDeckPayload[0].question).toMatch(/Add 8 contacts from "KeenSight targets"/);
-    expect(r.questionDeckPayload[0].question).toMatch(/already in another Lemlist campaign are skipped/);
+    expect(r.questionDeckPayload[0].question).toMatch(/already in another Lemlist campaign are skipped, and AgentWeb then stops emailing them from this list/);
+    expect(push.start).not.toHaveBeenCalled();
+  });
+
+  it('contacts that will wait for a launch: the card, the preview and the start result all say so', async () => {
+    push.preview.mockResolvedValue(preview({ requiresActiveConfirmation: true, launchWait: 'all', campaign: { id: C, name: 'Q1', status: 'running' } }));
+    const seen = await run('preview_lemlist_push', { listId: 'l1', campaignId: C });
+    expect(seen.preview.launchNote).toMatch(/NOT emailed until someone launches them/);
+    const card = await run('start_lemlist_push', { listId: 'l1', campaignId: C });
+    expect(card.questionDeckPayload[0].question).toMatch(/auto-launch is off: the contacts you add wait in Lemlist, unsent/);
+    approve(card);
+    expect((await run('start_lemlist_push', { listId: 'l1', campaignId: C })).launchNote).toMatch(/NOT emailed until someone launches them/);
+  });
+
+  it('an approval given while contacts would wait does not start a push once they would be sent at once', async () => {
+    const running = { requiresActiveConfirmation: true, campaign: { id: C, name: 'Q1', status: 'running' } };
+    push.preview.mockResolvedValue(preview({ ...running, launchWait: 'all' }));
+    approve(await run('start_lemlist_push', { listId: 'l1', campaignId: C }));
+    push.preview.mockResolvedValue(preview(running));
+    expect((await run('start_lemlist_push', { listId: 'l1', campaignId: C })).awaitingUserConfirmation).toBe(true);
     expect(push.start).not.toHaveBeenCalled();
   });
 

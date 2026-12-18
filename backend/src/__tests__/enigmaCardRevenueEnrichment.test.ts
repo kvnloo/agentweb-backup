@@ -20,6 +20,7 @@ import {
   classifyCardAdoption,
   createEnigmaCardRevenueFetcher,
   isEnigmaEnrichmentEnabledForUser,
+  ENIGMA_TEAM_ACCOUNT_IDS,
 } from '../services/enigmaCardRevenueEnrichment';
 import {
   EnigmaApiError,
@@ -118,8 +119,32 @@ describe('isEnigmaEnrichmentEnabledForUser', () => {
     ['missing allowlist means nobody', { ENIGMA_ENRICHMENT_ENABLED: 'true' }, false],
     ['user not listed', { ENIGMA_ENRICHMENT_ENABLED: 'true', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u2, u3' }, false],
     ['user listed', { ENIGMA_ENRICHMENT_ENABLED: 'true', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u2, u1' }, true],
+    ['production, list not in the environment: an account outside the team is refused', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production' }, false],
+    ['production, an empty list still means nobody', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production', ENIGMA_ENRICHMENT_USER_ALLOWLIST: '' }, false],
+    ['production, a list in the environment wins over the built-in one', { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'production', ENIGMA_ENRICHMENT_USER_ALLOWLIST: 'u1' }, true],
   ])('%s', (_label, env, expected) => {
     expect(isEnigmaEnrichmentEnabledForUser('u1', env)).toBe(expected);
+  });
+  it('with no list in the environment, production and development allow exactly the eight team accounts', () => {
+    expect([...ENIGMA_TEAM_ACCOUNT_IDS]).toEqual([
+      'b7c829c6-3df7-4c1e-b37a-78d811d92294',
+      '58ad8518-d33f-4347-a024-59a3f0ab216b',
+      '1743956381327',
+      '9316560e-15ff-45c5-b0fd-04f5fac212ee',
+      '1746747115266',
+      '1737989496248',
+      '1740518469115',
+      '1d2547e7-b5b8-4f89-8dd1-740e0a07b8f5',
+    ]);
+    for (const NODE_ENV of ['production', 'development']) {
+      const env = { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV };
+      for (const id of ENIGMA_TEAM_ACCOUNT_IDS) expect(isEnigmaEnrichmentEnabledForUser(id, env)).toBe(true);
+      expect(isEnigmaEnrichmentEnabledForUser('someone-else', env)).toBe(false);
+    }
+    const [first] = ENIGMA_TEAM_ACCOUNT_IDS;
+    expect(isEnigmaEnrichmentEnabledForUser(first, { ENIGMA_ENRICHMENT_ENABLED: 'true' })).toBe(false); // no NODE_ENV
+    expect(isEnigmaEnrichmentEnabledForUser(first, { ENIGMA_ENRICHMENT_ENABLED: 'true', NODE_ENV: 'test' })).toBe(false);
+    expect(isEnigmaEnrichmentEnabledForUser(first, { NODE_ENV: 'production' })).toBe(false); // switched off
   });
 });
 

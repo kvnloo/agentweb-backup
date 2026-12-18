@@ -99,7 +99,7 @@ describe('AgentModeController - Error Handling', () => {
     (mockChatbotDb as any).getMessagesFromMessagesTable.mockResolvedValue([]);
     mockChatbotDb.addMessageToSession.mockResolvedValue(mockSession as any);
     mockChatbotDb.createOrReuseInteractiveShare.mockResolvedValue('http://ishare.test/session');
-    mockEmailService.sendOncallAlert.mockResolvedValue(undefined);
+    mockEmailService.sendOncallAlert.mockResolvedValue('filed');
     // Default successful response
     mockGenerateMarketingResponseWorkerService.runInWorker.mockResolvedValue({
       content: 'Test response',
