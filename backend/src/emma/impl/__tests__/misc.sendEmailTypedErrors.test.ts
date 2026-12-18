@@ -122,6 +122,21 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     } finally { jest.useRealTimers(); }
   });
 
+  it('slow checks before the send never use up the lead lookup\'s time: a non-lead is not recorded as outreach (ENG-3401)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+      const later = <T,>(ms: number, v: T) => new Promise<T>((resolve) => setTimeout(() => resolve(v), ms));
+      mockOurLeadRows.mockImplementation(() => later(1800, [])); // not a lead; the answer comes after 1.8 s
+      const resolveSender = mockResolveSenderForSend.getMockImplementation()!;
+      mockResolveSenderForSend.mockImplementation(async (...a: any[]) => later(2000, await resolveSender(...a))); // the checks take 2 s
+      const sending = sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+      await jest.advanceTimersByTimeAsync(2100);
+      await sending;
+      expect(mockSendAsSender.mock.calls[0][2]).not.toHaveProperty('outreach');
+    } finally { jest.useRealTimers(); }
+  });
+
   it('a sender that is not Gmail: nobody is looked up as a lead and nothing is marked as outreach (only Gmail sends are recorded) (ENG-3401)', async () => {
     mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
     mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);

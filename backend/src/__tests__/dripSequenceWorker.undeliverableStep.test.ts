@@ -189,7 +189,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     mockIsStopped.mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
     mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(73), mailDeferredAt: hoursAgo(0.5) } as any]);
     await processDueEnrollments();
-    expect(mockDb.snoozeEnrollment.mock.calls[0]).toHaveLength(2);
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('keep'); // the streak is left as it is: the next profile failure still counts from its start
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     mockIsStopped.mockReset().mockResolvedValue(false);
   });

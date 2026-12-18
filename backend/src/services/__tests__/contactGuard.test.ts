@@ -1,18 +1,20 @@
 jest.mock("../db", () => ({
-  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadListById: jest.fn() },
+  crmDb: { findAllLeadsByEmail: jest.fn(), getLeadListById: jest.fn(), getLeadListOwners: jest.fn() },
   userDb: { getUserById: jest.fn() },
   orgDb: { getOrgMembers: jest.fn() },
 }));
 import { addressesOf, blockedMessage, blockedRecipients, ourLeadRowsFor, unverifiedContactError } from "../contactGuard";
 import { crmDb, orgDb, userDb } from "../db";
 
-const db = crmDb as unknown as { findAllLeadsByEmail: jest.Mock; getLeadListById: jest.Mock };
+const db = crmDb as unknown as { findAllLeadsByEmail: jest.Mock; getLeadListById: jest.Mock; getLeadListOwners: jest.Mock };
 const users = userDb as unknown as { getUserById: jest.Mock };
 const orgs = orgDb as unknown as { getOrgMembers: jest.Mock };
 beforeEach(() => {
   jest.resetAllMocks();
   users.getUserById.mockResolvedValue({ userId: "u1" }); // no org by default
   orgs.getOrgMembers.mockResolvedValue([]);
+  // The guard reads list owners in one batch; the fixtures below say who owns each list through getLeadListById, which the guard itself never calls.
+  db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(await Promise.all(ids.map(async (id) => [id, ((await db.getLeadListById(id)) as any)?.userId || undefined] as const))));
 });
 
 describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
@@ -36,7 +38,8 @@ describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
       row("plain", "mine", { userId: "u1" }),
     ]);
     expect((await ourLeadRowsFor(["u1"], "pat@x.com")).map((r) => r.leadId)).toEqual(["forged-out", "plain"]);
-    expect(db.getLeadListById).toHaveBeenCalledTimes(2);
+    expect(db.getLeadListOwners).toHaveBeenCalledTimes(1);
+    expect([...db.getLeadListOwners.mock.calls[0][0]].sort()).toEqual(["mine", "theirs"]);
     expect(await blockedRecipients(["u1"], "pat@x.com")).toEqual([]); // the other customer's do-not-contact row blocks nothing of ours
   });
 
@@ -195,6 +198,36 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
     expect(await blockedRecipients(["u1"], "a@x.com")).toEqual([]);
     db.getLeadListById.mockResolvedValue(null);
     expect(await blockedRecipients(["u1"], "a@x.com")).toEqual([]);
+  });
+
+  it("ENG-3401: the lists are read in ONE batch per call (50 lists, several addresses); a list that is gone or names no owner falls back to the row's own userId for blocking only", async () => {
+    const lists = Array.from({ length: 50 }, (_, i) => `L${i}`);
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => lists.map((listId) => ({ listId, email: a, contactStatus: "do-not-contact", userId: "someone-else" })));
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, "someone-else"])));
+    expect(await blockedRecipients(["u1"], "a@x.com", "b@x.com")).toEqual([]);
+    expect(db.getLeadListOwners).toHaveBeenCalledTimes(1);
+    expect(db.getLeadListOwners.mock.calls[0][0]).toHaveLength(50);
+    expect(db.getLeadListById).not.toHaveBeenCalled();
+    db.getLeadListOwners.mockClear();
+    expect(await ourLeadRowsFor(["u1"], "a@x.com")).toEqual([]);
+    expect(db.getLeadListOwners).toHaveBeenCalledTimes(1);
+    // The list is gone (or names no owner): the row's own userId blocks, as on main; it never makes the row "ours" for marking.
+    db.findAllLeadsByEmail.mockResolvedValue([{ listId: "gone", email: "a@x.com", userId: "u1", contactStatus: "do-not-contact" }]);
+    db.getLeadListOwners.mockResolvedValue(new Map([["gone", undefined]]));
+    expect(await blockedRecipients(["u1"], "a@x.com")).toEqual(["a@x.com"]);
+    expect(await ourLeadRowsFor(["u1"], "a@x.com")).toEqual([]);
+    // Only do-not-contact rows have their lists read for blocking.
+    db.getLeadListOwners.mockClear();
+    db.findAllLeadsByEmail.mockResolvedValue([{ listId: "L1", email: "a@x.com", contactStatus: "active" }]);
+    expect(await blockedRecipients(["u1"], "a@x.com")).toEqual([]);
+    expect(db.getLeadListOwners).not.toHaveBeenCalled();
+  });
+
+  it("ENG-3401: a list read that fails refuses (throws), as a failed lookup always did: the send is refused or held, never sent unverified", async () => {
+    db.findAllLeadsByEmail.mockResolvedValue([{ listId: "L1", email: "a@x.com", userId: "u1", contactStatus: "do-not-contact" }]);
+    db.getLeadListOwners.mockRejectedValue(new Error("lists unreadable"));
+    await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("lists unreadable");
+    await expect(ourLeadRowsFor(["u1"], "a@x.com")).rejects.toThrow("lists unreadable");
   });
 
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {

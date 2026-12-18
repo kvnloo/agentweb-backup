@@ -55,6 +55,11 @@ jest.mock('../services/db', () => ({
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the email checks read list owners in one batch; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLeadList: jest.fn(),
     deleteLeadList: jest.fn(),
     getLeadsByListId: jest.fn(),

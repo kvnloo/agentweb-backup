@@ -18,6 +18,7 @@ jest.mock('../services/db', () => ({
     addLeadEngagement: jest.fn(),
     batchCreateLeads: jest.fn(),
     findAllLeadsByEmail: jest.fn(),
+    getLeadListOwners: jest.fn(),
   },
   userDb: { getUserById: jest.fn() },
   orgDb: { getOrgMembers: jest.fn() },
@@ -52,6 +53,8 @@ beforeEach(() => {
   db.updateLead.mockResolvedValue(undefined as any);
   db.addLeadEngagement.mockResolvedValue(undefined as any);
   db.findAllLeadsByEmail.mockResolvedValue([] as any);
+  // The do-not-contact guard reads list owners in one batch; same owners as getLeadListById above.
+  (db as any).getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, id === 'other-list' ? 'someone-else' : OWNER])));
   (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: OWNER });
 });
 
