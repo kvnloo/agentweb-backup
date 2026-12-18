@@ -25,6 +25,7 @@ const TOO_MANY_WAITING = 'more requests were waiting than your LinkedIn account 
 /** The same two holds, for a message step: it is not a request. */
 const NOT_ACCEPTING_MESSAGES = 'LinkedIn is not accepting new messages from your account for now';
 const NOT_THIS_PERSON = 'the LinkedIn profile does not appear to belong to this contact';
+const PROFILES_WAITING = 'more contacts were waiting than your LinkedIn account can check at once';
 /** A standard merge value in a note (name, company, title): one line, at most this long. A name or company longer than that is not one. */
 const NOTE_VALUE_MAX_CHARS = 80;
 
@@ -349,12 +350,29 @@ export class LinkedInMessagePassOver extends Error {
   }
 }
 
+/**
+ * ENG-3261: the send itself was called and did not answer clearly (a timeout, a reset connection, a 500, 502 or 504): the message may have gone out. It is
+ * never sent again; the step counts as sent (the reply watch counts from it) and `note` tells the owner it was not confirmed.
+ */
+export class LinkedInMessageMaybeSent extends Error {
+  constructor(readonly note: string, detail?: unknown) {
+    super(`${note} (${(detail as any)?.message ?? detail})`);
+    this.name = 'LinkedInMessageMaybeSent';
+  }
+}
+/** What the send gives up on after LINKEDIN_SEND_TIMEOUT_MS, or answers unclearly once called, and is read as "it may have gone out". */
+const MAYBE_SENT_STATUS = new Set([500, 502, 504]);
+const MAYBE_SENT_NETWORK = new Set(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+export const MAYBE_SENT_NOTE = 'LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.';
+/** After an unclear answer that did not reach the send (or a 503, a refused connection), looked at again after this long, within the 3 days. */
+export const LINKEDIN_UNCLEAR_RETRY_MS = 30 * 60 * 1000;
+
 /** Not connected yet: the worker's own words for it (in a sequence with a request it waits 6 hours, for at most 3 days, then is passed over). */
 const NOT_CONNECTED_YET = 'Cannot send message: target is not a 1st-degree connection. Use the send-invite action first to connect.';
 const TECHNICAL = 'it could not be checked or sent because of a technical problem';
 /** A message LinkedIn refused as written is looked at again this often, with no LinkedIn call, until it reads differently (or the 3 days are over). */
 export const LINKEDIN_MESSAGE_FAULT_RETRY_MS = 30 * 60 * 1000;
-/** Longest a message send may take: a send that has not answered by then may still arrive, so it is never sent again. */
+/** Longest the send itself (startNewChat) may take: one that has not answered by then may still arrive, so it is never sent again. */
 export const LINKEDIN_SEND_TIMEOUT_MS = 30 * 1000;
 
 /** Nothing goes to LinkedIn on an account it refused a moment ago, for anybody, until the back-off is over. */
@@ -392,6 +410,27 @@ export async function linkedInMessageTarget(enrollment: SequenceEnrollment, url:
   throw new Error(NOT_CONNECTED_YET);
 }
 
+/**
+ * ENG-3261: the LinkedIn id of a person on the connection list by the address under an id of another form: one profile read, counted in the account's
+ * reads for the pass and held while the account backs off. Gone: passed over. An unclear failure makes the account back off and waits 30 minutes.
+ */
+export async function linkedInIdFromProfile(url: string, accountId: string): Promise<string> {
+  let profile: any;
+  try {
+    profile = await readLinkedInProfile(url, accountId);
+  } catch (err: any) {
+    if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING_MESSAGES : PROFILES_WAITING, err.retryMs);
+    const kind = linkedInErrorKind(err); // the read made the account back off already, when it was the account
+    if (kind === 'account') throw new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, ACCOUNT_BACKOFF_MS, err);
+    if (kind === 'recipient') throw new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`, err);
+    backOffAccount(accountId);
+    throw new LinkedInStepWaitError(TECHNICAL, LINKEDIN_UNCLEAR_RETRY_MS, err);
+  }
+  const id = profile?.provider_id;
+  if (typeof id !== 'string' || !id) throw new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`);
+  return id;
+}
+
 // What a refused message means, by the type Unipile gives it (`structuredError.code`, filled from the body's `type` by linkedInOutreachService.handleError).
 // The names are those of Unipile's reference for sending a message (developer.unipile.com, "Start a new chat", read 2026-12-18); which one LinkedIn
 // gives in each case is not documented.
@@ -413,10 +452,12 @@ export function refusedAsWritten(err: any): string | null {
  * ENG-3261: what a refused message means for the step, the person's own refusals first (a blocked person must never read as an account problem). Gone,
  * cannot get messages, or any other refusal about this person: passed over now, never tried again. Not connected yet (`no_connection_with_recipient`):
  * waits. The account (a refusal of it, no credits, a payment problem, a rate limit): the account backs off for an hour. The message as written: held (see
- * heldAsWritten). No clear answer (a timeout, a server error, no answer at all): the message may have gone out, so it is never sent again; passed over.
+ * heldAsWritten). No clear answer: the account backs off for an hour (an outage costs at most one person per account an hour on a server), and then only
+ * an error raised once the send itself was called (`sendAttempted`) that is a timeout, a reset connection, a 500, 502 or 504 counts as "may have gone out"
+ * (never sent again); anything else (before the send, a 503, a refused or unknown host) was not sent and waits 30 minutes, within the 3 days.
  */
 export function linkedInMessageRefusal(err: any, accountId: string): unknown {
-  if (err instanceof LinkedInStepWaitError || err instanceof LinkedInMessagePassOver) return err;
+  if (err instanceof LinkedInStepWaitError || err instanceof LinkedInMessagePassOver || err instanceof LinkedInMessageMaybeSent) return err;
   const code = String(err?.structuredError?.code ?? err?.body?.type ?? '');
   const status = Number(err?.structuredError?.status ?? err?.status);
   const name = code.replace(/^errors\//, '');
@@ -432,5 +473,10 @@ export function linkedInMessageRefusal(err: any, accountId: string): unknown {
   if (status >= 400 && status < 500 && status !== 408) {
     return new LinkedInMessagePassOver(`LinkedIn message not sent: LinkedIn refused the message for this person (${name || status}).`, err);
   }
-  return new LinkedInMessagePassOver('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.', err);
+  backOffAccount(accountId);
+  const network = String(err?.structuredError?.code ?? err?.cause?.code ?? err?.code ?? '');
+  const unclear = err?.isTimeout === true || err?.structuredError?.isTimeout === true || MAYBE_SENT_STATUS.has(status) || MAYBE_SENT_NETWORK.has(network)
+    || /socket hang up/i.test(String(err?.message ?? ''));
+  if (err?.sendAttempted === true && unclear) return new LinkedInMessageMaybeSent(MAYBE_SENT_NOTE, err);
+  return new LinkedInStepWaitError(TECHNICAL, LINKEDIN_UNCLEAR_RETRY_MS, err);
 }
