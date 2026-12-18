@@ -261,6 +261,10 @@ export interface SequenceEnrollment {
   linkedInWaitStep?: number;
   /** The sequence's `pausedMs` when the wait was last written: what it has grown by since is time paused, not waited. */
   linkedInWaitPausedMs?: number;
+  /** ENG-3261: the last time a message step asked LinkedIn anything about this lead (a send, or a profile read), for which step, and whether the connection list had them then. */
+  linkedInMessageTry?: { step: number; at: string; onList: boolean };
+  /** ENG-3261: the message LinkedIn refused as written (its rendered text, hashed) for this step: not sent again until it reads differently. */
+  linkedInMessageFault?: { step: number; of: string };
   /** Like mailDeferredSince and mailDeferredAt, for the lead's LinkedIn conversation: a streak of its own. */
   linkedInDeferredSince?: string;
   linkedInDeferredAt?: string;
@@ -412,7 +416,7 @@ async function updateSequence(
   /** ENG-3261: set on the one retry after the status this save read changed under it (see the paused-time bookkeeping below). */
   retried = false,
 ): Promise<DripSequence> {
-  const existing = await getSequence(sequenceId);
+  const existing = await getSequence(sequenceId, true); // the status it decides the paused-time bookkeeping on must be the latest
   if (!existing) throw new SequenceNotFoundError(sequenceId);
   if (existing.userId !== userId) throw new SequenceAuthError();
 
@@ -1173,6 +1177,26 @@ async function setEnrollmentLinkedInProviderId(enrollmentId: string, linkedInPro
   }).promise();
 }
 
+/** ENG-3261: a message step asked LinkedIn about this lead (see `linkedInMessageTry`). */
+async function setLinkedInMessageTry(enrollmentId: string, attempt: { step: number; at: string; onList: boolean }): Promise<void> {
+  await dynamodb.update({
+    TableName: ENROLLMENTS_TABLE,
+    Key: { enrollmentId },
+    UpdateExpression: 'SET linkedInMessageTry = :t',
+    ExpressionAttributeValues: { ':t': attempt },
+  }).promise();
+}
+
+/** ENG-3261: LinkedIn refused this message as written (see `linkedInMessageFault`). */
+async function setLinkedInMessageFault(enrollmentId: string, fault: { step: number; of: string }): Promise<void> {
+  await dynamodb.update({
+    TableName: ENROLLMENTS_TABLE,
+    Key: { enrollmentId },
+    UpdateExpression: 'SET linkedInMessageFault = :f',
+    ExpressionAttributeValues: { ':f': fault },
+  }).promise();
+}
+
 /** ENG-3261: remember who wrote to the lead on LinkedIn, so a reply is looked up there. */
 async function setEnrollmentLinkedInSender(
   enrollmentId: string,
@@ -1433,6 +1457,8 @@ export const dripSequenceDb = {
   getAllDueEnrollments,
   setEnrollmentLinkedInProviderId,
   setEnrollmentLinkedInSender,
+  setLinkedInMessageTry,
+  setLinkedInMessageFault,
   getLinkedInInviteClaim,
   claimLinkedInInvite,
   releaseLinkedInInviteClaim,
