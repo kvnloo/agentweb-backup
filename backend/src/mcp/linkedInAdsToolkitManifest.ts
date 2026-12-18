@@ -86,7 +86,7 @@ const TARGETING_CLAUSE = {
 const READ_PROPERTIES: Record<string, any> = {
   action: { type: 'string', enum: [...LINKEDIN_ADS_READ_ACTIONS], description: 'What to read. The tool description lists the inputs each action takes.' },
   account_id: ACCOUNT_ID,
-  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
+  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). COMPLETED applies to campaigns only. Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
   campaign_group_id: { type: 'string', description: 'LIST_CAMPAIGNS: only the campaigns of this campaign group (numeric id or urn:li:sponsoredCampaignGroup:...).' },
   campaign_id: { type: 'string', description: 'LIST_CREATIVES (required): the campaign whose creatives to list (numeric id or urn:li:sponsoredCampaign:...).' },
   facet_urn: { type: 'string', description: 'SEARCH_TARGETING_ENTITIES (required): a facet from LIST_TARGETING_FACETS, e.g. urn:li:adTargetingFacet:locations.' },
@@ -321,7 +321,10 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       return { success: true, count: data.length, data };
     }
     case 'LIST_CAMPAIGN_GROUPS': {
-      const status = statuses();
+      // COMPLETED is a campaign status only: LinkedIn rejects the whole group search when it is sent, and no group can match it.
+      const asked = statuses();
+      const status = asked?.split(',').filter((s) => s !== 'COMPLETED').join(',');
+      if (asked !== undefined && !status) return { ...account, count: 0, data: [], note: 'Campaign groups are never COMPLETED (that status applies to campaigns only).' };
       const r = await step('list campaign groups', 'campaign groups', (t) => api.listCampaignGroups(t, session.accountId, status ? { status } : {}));
       if (!r.ok) return r.body;
       const data = r.result.data?.elements ?? [];

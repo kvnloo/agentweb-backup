@@ -20,6 +20,7 @@ import { Storage } from '@google-cloud/storage';
 // export to exist) — dropped rather than carried into the lazy form.
 import type { protos } from '@google-cloud/discoveryengine';
 import { taskDb, userDb } from '../services/db';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import { isEvaluationUser } from './evaluationPolicy';
 import { getGCSPPrivateKey, getSecret } from '../utils/secretsManager';
 import { MAX_MESSAGE_SIZE_PER_SESSION } from '../config';
@@ -5696,6 +5697,16 @@ export async function generateChatResponse(
     // initialize() is idempotent for the expensive registration pass and still
     // re-reads foundation tools on every call — see agentModeService.ts.
     const agentModeService = agentModeServiceSingleton;
+    // Admin tools here only for support access or a real admin. The installed admin skill stays on the chat support
+    // used, and that chat is the customer's too. A failed lookup means no admin tools.
+    let sidebarAdminAccess = !!isDelegatedAdmin;
+    if (!sidebarAdminAccess && userId) {
+      try {
+        sidebarAdminAccess = (await userDb.getUserById(userId))?.isAdmin === true;
+      } catch (adminLookupError) {
+        console.error('[generateChatResponse] Could not check admin status; admin tools stay off:', adminLookupError instanceof Error ? adminLookupError.message : adminLookupError);
+      }
+    }
     let skillContext: { allowedToolNames: Set<string>; installedSkillContextMsg: string } = { allowedToolNames: new Set<string>(), installedSkillContextMsg: '' };
     // Exposed for the ENG-1222 hard gate below, so it can tell "subscription
     // correctly doesn't include this skill" apart from "tool resolution failed".
@@ -5740,10 +5751,10 @@ export async function generateChatResponse(
           // catch block below must still see skillAllowlistResolved === false, or
           // the hard gate would misreport a context-construction bug as "your
           // subscription doesn't include this skill".
-          skillContext = agentModeService.buildSkillContext(associatedSkills, userAllowedSkillIds, publishedSkills, sessionSkillIds, !!isDelegatedAdmin);
+          skillContext = agentModeService.buildSkillContext(associatedSkills, userAllowedSkillIds, publishedSkills, sessionSkillIds, sidebarAdminAccess);
           skillAllowlistResolved = true;
         } else {
-          skillContext = agentModeService.buildSkillContext([], [], [], [], !!isDelegatedAdmin);
+          skillContext = agentModeService.buildSkillContext([], [], [], [], sidebarAdminAccess);
         }
       } catch (skillContextErr) {
         console.error('[generateChatResponse] Error resolving skill/tool context:', skillContextErr);
@@ -5755,7 +5766,7 @@ export async function generateChatResponse(
     // so that DynamoDB overrides and prompt updates take effect immediately for all sessions.
     const freshSystemPrompt = portalType === "customer" ? getEmmaSystemContext(session.sessionType, orgRole) : null;
     const combinedSystemPrompt = [freshSystemPrompt, skillContext.installedSkillContextMsg || null].filter(Boolean).join('\n\n') || null;
-    const messages = [...session.messages];
+    const messages = sidebarAdminAccess ? [...session.messages] : omitAdminTurns(session.messages, agentModeService.getAdminToolNames());
     if (combinedSystemPrompt) {
       const firstSystemIdx = messages.findIndex((m) => m.role === "system");
       if (firstSystemIdx >= 0) {
@@ -6187,6 +6198,9 @@ export async function generateChatResponse(
           // fall back to session.sessionType==='scheduled' and force hands-off
           // work-plan autocomplete on an attended turn.
           extraContext.isUnattendedRun = false;
+          if (!sidebarAdminAccess && agentModeService.getAdminToolNames().includes(toolCall.function.name)) {
+            throw new Error(`Tool "${toolCall.function.name}" requires admin access.`);
+          }
           const result = await agentModeService.executeTool(activeModel, toolCall.function.name, functionArgs, userId!, sessionId, false, Object.keys(extraContext).length ? extraContext : undefined);
           console.log(`[generateChatResponse] Tool ${toolCall.function.name} executed successfully`);
           // ENG-351: harvest web-search sources into the citation registry.

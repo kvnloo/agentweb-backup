@@ -30,7 +30,7 @@ describe('call_hubspot_api observed shapes (ENG-2792)', () => {
     expect(result.args).toEqual(expected);
   });
   it('leaves unknown endpoints and non-GET raw calls for the actionable error', () => {
-    expect(run({endpoint:'/crm/v3/objects/deals'}, 'call_hubspot_api', enumSchema).status).toBe('invalid');
+    expect(run({endpoint:'/crm/v3/objects/tickets'}, 'call_hubspot_api', enumSchema).status).toBe('invalid');
     expect(run({method:'POST',endpoint:'/crm/v3/objects/contacts'}, 'call_hubspot_api', enumSchema).status).toBe('invalid');
     expect(run({}, 'call_hubspot_api', enumSchema).status).toBe('invalid');
   });

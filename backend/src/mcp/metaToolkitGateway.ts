@@ -25,7 +25,7 @@ import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } 
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
-import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
+import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsOfferedTo, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
@@ -47,6 +47,7 @@ import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
 import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
@@ -101,8 +102,14 @@ export interface MetaToolkitCaller {
   clientId?: string;
   /** ENG-2496 device-flow Zoma token id (never the token). */
   zomaTokenId?: string;
-  /** ENG-2747: OAuth client registered from a Databricks workspace; Zoma is read-only for it. */
+  /** ENG-2747: OAuth client registered from a Databricks workspace; only reads and stage-1 writes are open to it. */
   databricksOrigin?: boolean;
+  /**
+   * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
+   * (zomaDirectoryClients.ts). Billing text for it carries no price, trial, checkout link or upgrade
+   * prompt. Undefined for every other caller, which keeps today's text.
+   */
+  directoryClient?: ZomaDirectoryClient;
 }
 
 export interface MetaToolkitGatewayDeps {
@@ -162,7 +169,7 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3130: one Stripe meter event per successful call; defaults to reportZomaBillableCall (no-op while billing is off). */
   reportBillableCall?: (userId: string, identifier: string) => Promise<unknown>;
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
-  assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string }) => Promise<void>;
+  assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string; directoryClient?: ZomaDirectoryClient }) => Promise<void>;
   /** ENG-3127: last-30-day spend of a connected Meta ad account; defaults to a Graph insights read. */
   accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
@@ -239,35 +246,54 @@ export async function authenticateMetaToolkitCaller(
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
-  // ENG-2747 (option B): a client registered from a Databricks workspace gets read-only Zoma.
+  // ENG-2747: a client registered from a Databricks workspace gets reads and stage-1 writes only (zomaDatabricksReadOnly.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
-  let databricksOrigin: boolean;
+  let origin: OAuthClientOrigin;
   try {
-    databricksOrigin = await isDatabricksOAuthClient(oauth.clientId, deps);
+    origin = await oauthClientOrigin(oauth.clientId, deps);
   } catch (error) {
     console.error('[meta-toolkit] OAuth client lookup failed:', error instanceof Error ? error.message : error);
     throw new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
   }
-  return { userId: oauth.userId, authMethod: 'oauth', clientId: oauth.clientId, databricksOrigin };
+  return {
+    userId: oauth.userId,
+    authMethod: 'oauth',
+    clientId: oauth.clientId,
+    databricksOrigin: origin.databricks,
+    ...(origin.directoryClient ? { directoryClient: origin.directoryClient } : {}),
+  };
+}
+
+/** Where an OAuth client was registered from, read from its redirect URIs. */
+interface OAuthClientOrigin {
+  /** ENG-2747: a Databricks workspace (reads and stage-1 writes only). */
+  databricks: boolean;
+  /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
+  directoryClient?: ZomaDirectoryClient;
+}
+
+function classifyOAuthClient(redirectUris: string[] | null): OAuthClientOrigin {
+  const directoryClient = directoryClientOf(redirectUris);
+  return { databricks: isDatabricksClient(redirectUris), ...(directoryClient ? { directoryClient } : {}) };
 }
 
 /**
- * ENG-2747: whether an OAuth client was registered from a Databricks workspace. Redirect URIs are
- * only ever appended, so a positive answer is cached for the process lifetime; a negative one for
- * a few minutes. Not cached when a test injects its own lookup.
+ * ENG-2747: an OAuth client's origin. Redirect URIs are only ever appended, so a Databricks answer
+ * is cached for the process lifetime; any other answer for a few minutes. Not cached when a test
+ * injects its own lookup.
  */
 const DATABRICKS_NEGATIVE_TTL_MS = 5 * 60 * 1000;
-const databricksClientCache = new Map<string, { databricks: boolean; until: number }>();
+const oauthClientOriginCache = new Map<string, { origin: OAuthClientOrigin; until: number }>();
 
-async function isDatabricksOAuthClient(clientId: string, deps: MetaToolkitGatewayDeps): Promise<boolean> {
-  if (deps.getOAuthClientRedirectUris) return isDatabricksClient(await deps.getOAuthClientRedirectUris(clientId));
+async function oauthClientOrigin(clientId: string, deps: MetaToolkitGatewayDeps): Promise<OAuthClientOrigin> {
+  if (deps.getOAuthClientRedirectUris) return classifyOAuthClient(await deps.getOAuthClientRedirectUris(clientId));
   const now = Date.now();
-  const hit = databricksClientCache.get(clientId);
-  if (hit && hit.until > now) return hit.databricks;
-  const databricks = isDatabricksClient((await mcpOAuthService.getClient(clientId))?.redirectUris ?? null);
-  if (databricksClientCache.size > 10_000) databricksClientCache.clear();
-  databricksClientCache.set(clientId, { databricks, until: databricks ? Number.POSITIVE_INFINITY : now + DATABRICKS_NEGATIVE_TTL_MS });
-  return databricks;
+  const hit = oauthClientOriginCache.get(clientId);
+  if (hit && hit.until > now) return hit.origin;
+  const origin = classifyOAuthClient((await mcpOAuthService.getClient(clientId))?.redirectUris ?? null);
+  if (oauthClientOriginCache.size > 10_000) oauthClientOriginCache.clear();
+  oauthClientOriginCache.set(clientId, { origin, until: origin.databricks ? Number.POSITIVE_INFINITY : now + DATABRICKS_NEGATIVE_TTL_MS });
+  return origin;
 }
 
 /**
@@ -301,6 +327,14 @@ export async function resolveMetaToolkitAdAccount(
   requestedAccountId: unknown,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ): Promise<string> {
+  // ENG-3336: a supplied id must be a string/number of digits (act_ optional). String() would turn ['111'] into a
+  // connected id, and an empty string would silently fall back to auto-selection.
+  if (requestedAccountId !== undefined && requestedAccountId !== null) {
+    const shaped = typeof requestedAccountId === 'string' || typeof requestedAccountId === 'number';
+    if (!shaped || !/^\d{1,32}$/.test(META_PROVIDER.normalizeId(requestedAccountId))) {
+      throw new MetaToolkitRefusal('account_id must be a Meta ad account id (digits, optionally prefixed act_); omit it to use the connected account.');
+    }
+  }
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
   const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now);
@@ -479,10 +513,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
-  // ENG-2747 (option B): refused before any upstream call or metering.
+  // ENG-2747 / Databricks stage 1: anything outside reads and stage-1 writes is refused before any upstream call or metering.
   if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
-    console.warn('[meta-toolkit] databricks read-only gate refused', {
+    console.warn('[meta-toolkit] databricks gate refused', {
       tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
@@ -537,7 +571,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // user never approves a launch that cannot run). Reads, drafts and paused creates never reach it.
   const assertPublishAllowed = async (platform: 'meta' | 'google_ads' | 'x_ads' | 'linkedin_ads') => {
     try {
-      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, { platform, toolName });
+      await (deps.assertPublishAllowed ?? assertZomaPublishAllowed)(caller.userId, {
+        platform,
+        toolName,
+        // ChatGPT callers get the refusal without a price or checkout link.
+        ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
+      });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
@@ -598,19 +637,30 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // ENG-2303: onboarding tools must work before Meta is connected, so they skip account resolution.
   if (isZomaTool(request.toolName) && !audienceTool) {
-    assertMetaToolkitScope(caller, request.toolName, false);
+    assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
-      // ENG-3225: a Databricks-origin caller gets read-only setup state (no change wording, writes_enabled false).
+      // Databricks stage 1: a Databricks-origin caller gets its own setup state (changes that cannot raise spend
+      // need no payment method; no checkout link). ENG-3225 had made it read-only.
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
-        ...(caller.databricksOrigin ? { readOnly: true } : {}),
+        ...(caller.databricksOrigin ? { databricks: true } : {}),
+        // ChatGPT callers get plan and usage text without prices or checkout links.
+        ...(caller.directoryClient ? { directoryClient: caller.directoryClient } : {}),
       });
     } catch (error) {
       if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
       throw error;
     }
-    await meter(undefined, result);
+    // zoma_status wait=true that ended with no change is the agent waiting on the user in the browser: it is
+    // repeated every ~45 seconds, so it is neither billed nor counted in the user's usage (a log line keeps the
+    // trace). The call that sees the change is metered as usual.
+    const idleWait = request.toolName === 'zoma_status' && (result as any)?.waited?.changed === false;
+    if (idleWait) {
+      console.info('[zoma] idle setup wait', { userId: caller.userId, seconds: (result as any)?.waited?.seconds, clientId: caller.clientId });
+    } else {
+      await meter(undefined, result);
+    }
     return result;
   }
 
@@ -639,6 +689,34 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     }
   }
 
+  // YouTube Ads (dark until ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true" and Google is on), loaded lazily like Google.
+  // youtube_ads_read is a read: read scope, never the paywall. youtube_ads_write is offered only in full mode: in read mode it
+  // reaches this branch only to be refused (before the scope check and the paywall). A write needs the write scope, and
+  // enabling anything is a go-live (status ENABLED) that passes the paywall like every Google write.
+  if (youtubeAdsToolkitEnabled()) {
+    const youtube = await import('./youtubeAdsToolkitGateway');
+    if (youtube.isYouTubeAdsToolkitTool(request.toolName)) {
+      const ytWrite = youtube.isYouTubeAdsToolkitWrite(request.toolName);
+      youtube.refuseYouTubeWriteWhenNotOffered(request.toolName);
+      assertMetaToolkitScope(caller, toolName, ytWrite);
+      if (ytWrite && isZomaPublishWrite('google_ads', request.args)) await assertPublishAllowed('google_ads');
+      const recordWrite = deps.recordWrite ?? recordMcpWriteExecuted;
+      const youtubeResult = await youtube.handleYouTubeAdsToolkitCall(caller, request, {
+        listAccounts: deps.listAccounts,
+        now: deps.now,
+        meter: (result) => meter('google_ads', result),
+        recordWrite: async (input) => {
+          const recorded = await recordWrite({ ...input, product: TOOLKIT_PRODUCT, toolName });
+          journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
+          return recorded;
+        },
+        accessError: (message) => new MetaToolkitAuthError(message, 403),
+      });
+      if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
+      return stripCredentials(youtubeResult);
+    }
+  }
+
   // ENG-3142: X Ads provider (dark until ZOMA_X_ADS_ENABLED=true), loaded lazily like Google.
   if (xAdsToolkitEnabled()) {
     const x = await import('./xAdsToolkitGateway');
@@ -657,6 +735,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           return recorded;
         },
         accessError: (message) => new MetaToolkitAuthError(message, 403),
+        assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
       return stripCredentials(xResult);
@@ -665,7 +744,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // LinkedIn Ads provider (dark until ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true"), loaded lazily like Google and X.
   // In read mode the write tool reaches this branch only to be refused (before any lookup); it is not advertised.
-  if (linkedInAdsToolkitEnabled()) {
+  // A caller from a directory still reviewing Zoma is not routed here: its LinkedIn call is refused like any unknown tool.
+  if (linkedInAdsOfferedTo(caller)) {
     const li = await import('./linkedInAdsToolkitGateway');
     if (li.isLinkedInAdsToolkitTool(request.toolName)) {
       const liWrite = li.isLinkedInAdsToolkitWrite(request.toolName);

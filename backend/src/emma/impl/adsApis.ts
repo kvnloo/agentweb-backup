@@ -857,6 +857,8 @@ async function normalizeMetaAdsReadError(
   // connection that actually has ads access (Greptile P1-2).
   if (!isMetaAdsScopeRefusal(error)) return;
 
+  // ENG-3246: the tier decides which remedy the error tells the owner.
+  let refusalTier: unknown = connection?.config?.ads_scope_tier;
   if (connection?.account_id && connection?.platform) {
     try {
       // Which of the two independent grants is actually missing (ENG-1158
@@ -865,6 +867,7 @@ async function normalizeMetaAdsReadError(
       // permission they already have — for a gap that lives on the ad
       // account, not the OAuth connection, which reconnecting cannot touch.
       const tier = await metaService.classifyAdsRefusalTier(connection.config?.access_token);
+      if (tier !== 'unknown') refusalTier = tier;
       const revokedAt = new Date().toISOString();
 
       // Function form (Greptile P1 on the sibling call in metaAdsCapabilitySync):
@@ -920,6 +923,7 @@ async function normalizeMetaAdsReadError(
   throw buildMetaAdsScopeError({
     accountLabel: connection?.account_id ? `act_${String(connection.account_id).replace('act_', '')}` : undefined,
     cause: error,
+    tier: refusalTier,
   });
 }
 
@@ -2231,7 +2235,7 @@ export async function callMetaMarketingApi(
       summary += ` Budget review (${budgetAnomaly.severity}): ` + budgetAnomaly.changes.map(change =>
         `${change.field}: ${change.prior} -> ${change.proposed} minor currency units` +
         (change.ratio === null ? ' (zero prior)' : ` (${change.ratio}x)`),
-      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the increase.';
+      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the change.';
     }
     // `awaitingUserConfirmation` + `confirmationPrompt` are consumed by the agent loop
     // (collectConfirmationPrompt) to HALT the turn and surface the prompt to the user.

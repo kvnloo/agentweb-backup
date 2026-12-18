@@ -190,7 +190,18 @@ export async function requireEmmaTokenBudget(
     next();
     return;
   }
+  await requireUsageAdmission(req, res, next);
+}
 
+/**
+ * The monthly usage admission itself, for any authenticated route that starts work AgentWeb pays for: 429 with the
+ * usage-block copy for an account over its limit, and an error (never an open door) when the meter cannot be read.
+ */
+export async function requireUsageAdmission(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const user = (req as AuthenticatedRequest).user;
   if (!user?.userId) {
     // authenticateToken runs first and always populates this. If it is missing
@@ -220,6 +231,8 @@ export async function requireEmmaTokenBudget(
       const blockCopy = buildUsageBlockCopy({ month: usageStatus.month, paygBlock: usageStatus.paygBlock });
       res.status(429).json({
         error: blockCopy.message,
+        // The portal's task pages show `message`; without it a refusal read as a generic failure.
+        message: blockCopy.message,
         usageBlock: blockCopy,
         tokenUsage: toCustomerTokenUsage(usageStatus),
       });

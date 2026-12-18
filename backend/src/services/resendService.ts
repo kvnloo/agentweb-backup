@@ -871,32 +871,60 @@ class ResendService {
   }
 
   /**
-   * List all domains in Resend to check for duplicates
+   * Remove a domain from Resend. False when Resend did not confirm it.
    */
-  async listDomains(): Promise<Array<{ id: string; name: string; status: string }>> {
+  async removeDomain(domainId: string): Promise<boolean> {
     await this.initializeResend();
     if (!this.resend) {
       console.error('Resend service not initialized');
-      return [];
+      return false;
     }
 
     const result = await this.retryWithBackoffOrNull(
       async () => {
-        const { data, error } = await this.resend!.domains.list();
+        const { data, error } = await this.resend!.domains.remove(domainId);
         if (error) {
           const resendError: any = this.toErrorWithMetadata(error);
-          resendError.message = `Resend domain list error: ${JSON.stringify(error)}`;
+          resendError.message = `Resend domain remove error: ${JSON.stringify(error)}`;
           throw resendError;
         }
         return data;
       },
-      'List domains'
+      `Remove domain ${domainId}`
     );
 
-    if (result?.data) {
-      return result.data.map(d => ({ id: d.id, name: d.name, status: d.status }));
+    return result?.deleted === true;
+  }
+
+  /**
+   * List all domains in Resend to check for duplicates. ENG-3401: throws when the whole list could not be read. An empty or partial answer would say
+   * "not there" about a domain that is, and who may register a domain depends on that.
+   */
+  async listDomains(): Promise<Array<{ id: string; name: string; status: string }>> {
+    await this.initializeResend();
+    if (!this.resend) throw new Error('Could not read the domain list: Resend service not initialized');
+
+    const domains: Array<{ id: string; name: string; status: string }> = [];
+    const MAX_PAGES = 50;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const after = domains.length > 0 ? `&after=${encodeURIComponent(domains[domains.length - 1].id)}` : '';
+      const result = await this.retryWithBackoff(
+        async () => {
+          const { data, error } = await this.resend!.get<{ data: Array<{ id: string; name: string; status: string }>; has_more?: boolean }>(`/domains?limit=100${after}`);
+          if (error) {
+            const resendError: any = this.toErrorWithMetadata(error);
+            resendError.message = `Resend domain list error: ${JSON.stringify(error)}`;
+            throw resendError;
+          }
+          return data;
+        },
+        'List domains'
+      );
+      if (!Array.isArray(result?.data)) throw new Error('Could not read the domain list');
+      domains.push(...result.data.map(d => ({ id: d.id, name: d.name, status: d.status })));
+      if (!result.has_more || result.data.length === 0) return domains;
     }
-    return [];
+    throw new Error('Could not read the whole domain list');
   }
 }
 

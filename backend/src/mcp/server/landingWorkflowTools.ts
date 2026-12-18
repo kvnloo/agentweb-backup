@@ -13,8 +13,8 @@
  *   - `requiresUserAccount: true` on both — these generate/deploy/publish
  *     billable, customer-visible pages.
  *   - generation cost: `generate_landing_page` is the single most expensive
- *     tool on the surface (v0 generation + Vercel deploy). The quota check
- *     fires inside the REST layer before generation starts, so an over-quota
+ *     tool on the surface (v0 generation + Vercel deploy). The usage check
+ *     (`requireUsageAdmission`) is on the generate route, so an over-limit
  *     caller is refused before we pay v0 — this layer adds no bypass.
  *
  * Additive only: this file registers new tools and removes nothing. Unlisting
@@ -39,7 +39,7 @@ mcpToolRegistry.register({
     description:
       'Generate and deploy a live landing page from a description, using this account\'s brand guidelines. Returns the live URL. ' +
       'One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. ' +
-      'Do NOT use this to tweak an existing page — use emma_edit_landing_page for revisions. ' +
+      'Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. ' +
       'A failed deploy is reported as failed with the reason, not as a URL.',
     inputSchema: {
       type: 'object',
@@ -91,7 +91,16 @@ mcpToolRegistry.register({
   },
 });
 
-// ─── 2. Revise a live page: preview in one call, publish only when asked ────
+// ─── 2. A page's staged draft: preview it, publish it, or undo a publish ────
+
+/** How a change gets written: emma_edit_landing_page never writes one. */
+// List and read default to the live branch, and the update writes whole files: without the branch, an agent
+// would overwrite what is already staged with the live copy plus its own change.
+const HOW_TO_EDIT =
+  `Write the change with list_landing_page_files and read_landing_page_file (pass branch "${PREVIEW_BRANCH}" to both, ` +
+  'so you start from what is already staged), then update_landing_page_files, then call emma_edit_landing_page with the ' +
+  'page_id and the commit_sha it returned to preview it. If your client does not list those tools, find them ' +
+  '(and list_landing_pages for the page_id) with emma_search_tools.';
 
 mcpToolRegistry.register({
   name: 'emma_edit_landing_page',
@@ -99,8 +108,10 @@ mcpToolRegistry.register({
   definition: {
     name: 'emma_edit_landing_page',
     description:
-      'Revise a live landing page with plain-language instructions, preview the change, then publish or roll back. ' +
-      'One call revises and returns the preview URL; nothing goes live unless publish is explicitly true. ' +
+      'Preview a landing page\'s staged changes, publish them, or undo the last publish. It does not write edits and takes no instructions. ' +
+      `${HOW_TO_EDIT} ` +
+      'Nothing goes live unless publish is explicitly true, and publishing puts live everything staged on the branch. ' +
+      'build_status "building" means call again shortly; "not_found" usually means nothing is staged. ' +
       'Do NOT use this to create a new page — use emma_create_landing_page for that. ' +
       'Pass revert_last_publish true (and nothing else) to undo the most recent publish. ' +
       'An outside agent needs an API key with the content:publish scope to publish or to undo a publish.',
@@ -108,10 +119,13 @@ mcpToolRegistry.register({
       type: 'object',
       properties: {
         page_id: { type: 'string', description: 'The landing page id.' },
-        instructions: { type: 'string', description: 'What to change, in plain language.' },
         branch: {
           type: 'string',
-          description: 'Draft branch to revise on. Defaults to the shared preview branch.',
+          description: 'Draft branch to preview or publish. Defaults to the shared preview branch.',
+        },
+        commit_sha: {
+          type: 'string',
+          description: 'The commit_sha returned by update_landing_page_files, so the preview is of that change and not an older build.',
         },
         publish: {
           type: 'boolean',
@@ -119,7 +133,7 @@ mcpToolRegistry.register({
         },
         revert_last_publish: {
           type: 'boolean',
-          description: 'Undo the most recent publish instead of revising. Ignores instructions/publish.',
+          description: 'Undo the most recent publish. Ignores the other options.',
         },
       },
       required: ['page_id'],
@@ -128,6 +142,17 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const pageId = args?.page_id;
     const encodedPageId = encodeURIComponent(pageId);
+    // Passing the text to the page generator's revise route is not a fix: that route does not write to the
+    // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
+    // Checked before the revert too: a call carrying both says two things, and one of them changes the live page.
+    if (String(args?.instructions ?? '').trim() !== '') {
+      return jsonResult({
+        status: 'failed',
+        published: false,
+        page_id: pageId ?? null,
+        error: `This tool cannot write edits, so nothing was changed or published. To undo a publish, send revert_last_publish without instructions. ${HOW_TO_EDIT}`,
+      });
+    }
     if (args?.revert_last_publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
       if (withdrawn) return jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error });
@@ -138,25 +163,11 @@ mcpToolRegistry.register({
       });
       return jsonResult({ reverted: true, page_id: pageId, message: reverted?.message ?? null });
     }
-    if (typeof args?.instructions !== 'string' || args.instructions.trim() === '') {
-      return jsonResult({
-        status: 'failed',
-        published: false,
-        url: null,
-        page_id: pageId ?? null,
-        error: 'instructions is required unless revert_last_publish is true — nothing was revised.',
-      });
-    }
-    await mcpFetch({
-      method: 'POST',
-      path: `/api/landing-pages/v0/generated/${encodedPageId}/iterate`,
-      context: ctx(context),
-      body: { instructions: args?.instructions, branch: args?.branch ?? PREVIEW_BRANCH },
-    });
     const branch = args?.branch ?? PREVIEW_BRANCH;
     const preview: any = await mcpFetch({
       method: 'GET',
-      path: `/api/landing-pages/v0/generated/${encodedPageId}/preview-url?branch=${encodeURIComponent(branch)}`,
+      path: `/api/landing-pages/v0/generated/${encodedPageId}/preview-url?branch=${encodeURIComponent(branch)}` +
+        (args?.commit_sha ? `&commitSha=${encodeURIComponent(args.commit_sha)}` : ''),
       context: ctx(context),
     });
     const previewUrl = preview?.previewUrl ?? preview?.preview_url ?? null;
@@ -173,10 +184,17 @@ mcpToolRegistry.register({
         published: true,
         page_id: pageId,
         preview_url: previewUrl,
+        build_status: preview?.buildStatus ?? null,
         url: published?.deployed_url ?? published?.deployedUrl ?? null,
       });
     }
-    return jsonResult({ published: false, page_id: pageId, preview_url: previewUrl });
+    return jsonResult({
+      published: false,
+      page_id: pageId,
+      preview_url: previewUrl,
+      build_status: preview?.buildStatus ?? null,
+      ...(preview?.buildError ? { build_error: preview.buildError } : {}),
+    });
   },
 });
 

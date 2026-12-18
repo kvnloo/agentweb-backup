@@ -49,6 +49,8 @@ const upload = multer({
 
 // Initialize GCS with service account credentials
 import { getGCSPPrivateKey } from '../utils/secretsManager';
+import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
+import { senderAddressProblem, sendSenderRefusal } from '../services/senderAddressPolicy';
 
 // For Elastic Beanstalk deployment:
 // 1. Replace all newlines in the private key with [NEWLINE]
@@ -573,6 +575,12 @@ router.put('/:id/email-sender', authenticateToken, async (req: AuthRequest, res:
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    // ENG-3401: a sender address must be on one of this account's own sending domains (clearing it is always allowed).
+    if (emailSender) {
+      const problem = await senderAddressProblem(userId, emailSender, fromName);
+      if (problem) return sendSenderRefusal(res, problem.replace(/^Not sent: /, 'Not saved: '));
+    }
+
     // Update the task's email sender and from name
     await taskDb.updateTask(taskId, { emailSender, fromName });
     
@@ -622,14 +630,16 @@ router.get('/:id/email-domain-status', authenticateToken, async (req: AuthReques
 });
 
 router.delete('/:id', deleteTask);
-router.post('/:id/execute', executeTask);
+// Starting a browser run spends on AgentWeb's account (a scheduled run does not come through here).
+router.post('/:id/execute', requireUsageAdmission, executeTask);
 router.put('/:id/executions/:executionId', updateTaskExecution);
 router.put('/:id/executions/:executionId/interactions/:interactionId', respondToInteraction);
 
 // Upload file directly to latest execution
 router.post('/:id/upload-file', upload.single('file'), uploadFileToExecution);
 
-// Create revision execution
+// Create revision execution. Not usage-gated: the agent engine posts here after a run to reformat its report for email, with a
+// token the backend cannot tell from the owner's own, and refusing it would mail subscribers the unformatted report.
 router.post('/:id/executions/revision', authenticateToken, createRevisionExecution);
 
 // Update existing report

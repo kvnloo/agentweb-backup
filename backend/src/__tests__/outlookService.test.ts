@@ -177,6 +177,18 @@ describe('OutlookService — sendEmail', () => {
     expect((opts as any).headers.Authorization).toBe('Bearer access-current');
   });
 
+  it('ENG-3236: forwards the caller\'s AbortSignal to the Graph sendMail request', async () => {
+    mockGetAccount.mockResolvedValue(account());
+    mockAxios.post.mockResolvedValueOnce({ status: 202, data: {} });
+    const controller = new AbortController();
+
+    await service.sendEmail('u1', 'habeb@baldwin.com', { to: 'a@b.com', subject: 's', body: 'b', signal: controller.signal });
+
+    const [, , opts] = mockAxios.post.mock.calls[0];
+    expect((opts as any).signal).toBe(controller.signal);
+    expect((opts as any).headers.Authorization).toBe('Bearer access-current');
+  });
+
   it('sends text/plain when isHtml is not set', async () => {
     mockGetAccount.mockResolvedValue(account());
     mockAxios.post.mockResolvedValueOnce({ status: 202, data: {} });

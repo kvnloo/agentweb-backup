@@ -25,7 +25,8 @@ import {
 } from '@google/genai';
 import { chatbotDb, ChatMessage } from './chatbotService';
 import { getSecret } from '../utils/secretsManager';
-import { agentModeService } from './agentModeService';
+import { agentModeService, ADMIN_SKILL_TOOL_NAMES } from './agentModeService';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import type { RestrictionProfileId } from './toolRestrictionProfiles';
 import { meterUserUsage } from './usageRecorderService';
 import { computeLiveModalityCostUsd, LLM_PRICE_BOOK_PROVENANCE } from '../utils/llmPricing';
@@ -315,6 +316,23 @@ function sanitizeSchema(schema: any): any {
   return cleaned;
 }
 
+const isAdminToolName = (toolName: string): boolean => (ADMIN_SKILL_TOOL_NAMES ?? []).includes(toolName);
+
+/**
+ * Voice has no support access: admin tools are for a real admin speaking for themselves. A failed lookup means none.
+ * Returns whether this tool is closed to the caller.
+ */
+async function isClosedAdminTool(toolName: string, userId: string, restrictionProfile?: unknown): Promise<boolean> {
+  if (!isAdminToolName(toolName)) return false;
+  if (restrictionProfile) return true;
+  try {
+    const { userDb } = await import('./db');
+    return (await userDb.getUserById(userId))?.isAdmin !== true;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Load and convert agent mode tools for this user into Gemini Live format.
  * Returns an empty array on error (voice still works without tools).
@@ -330,7 +348,11 @@ async function loadGeminiFunctionDeclarations(
     const profileTools = toolProfile === 'onboarding'
       ? rawTools.filter((tool) => ONBOARDING_LIVE_TOOLS.has(tool?.function?.name))
       : rawTools;
+    // One lookup answers for every admin tool in the list.
+    const adminTool = profileTools.find((tool) => isAdminToolName(tool?.function?.name));
+    const adminClosed = adminTool ? await isClosedAdminTool(adminTool.function.name, userId) : false;
     const declarations = profileTools
+      .filter((tool) => !(adminClosed && isAdminToolName(tool?.function?.name)))
       .map(toGeminiFunctionDeclaration)
       .filter((d): d is any => d !== null);
     console.log(
@@ -486,8 +508,10 @@ async function openGeminiSession(
  */
 async function loadHistoryForSystemPrompt(sessionId: string): Promise<string> {
   try {
-    const allMessages = await chatbotDb.getMessagesFromMessagesTable(sessionId);
-    if (!allMessages || allMessages.length === 0) return '';
+    const storedMessages = await chatbotDb.getMessagesFromMessagesTable(sessionId);
+    if (!storedMessages || storedMessages.length === 0) return '';
+    // Voice has no support access, so it never reads back a turn in which an admin tool ran.
+    const allMessages = omitAdminTurns(storedMessages, ADMIN_SKILL_TOOL_NAMES);
 
     // Slice to the 10th-most-recent user message (same window as agentModeService:2280-2292)
     let userCount = 0;
@@ -1231,6 +1255,14 @@ async function handleIncomingMessage(sessionId: string, message: LiveServerMessa
           if (!entry.pendingToolCalls) entry.pendingToolCalls = [];
           entry.pendingToolCalls.push({ id: fc.id || toolName, name: toolName, arguments: toolArgs, error: blockedMsg });
           return { id: fc.id, name: toolName, response: { error: blockedMsg } } as any;
+        }
+
+        // The name test first, so an ordinary tool call starts without waiting on anything.
+        if (isAdminToolName(toolName) && await isClosedAdminTool(toolName, entry.userId, (entry.toolContext as { restrictionProfile?: unknown }).restrictionProfile)) {
+          const refusedMsg = `${toolName} requires admin access.`;
+          if (!entry.pendingToolCalls) entry.pendingToolCalls = [];
+          entry.pendingToolCalls.push({ id: fc.id || toolName, name: toolName, arguments: toolArgs, error: refusedMsg });
+          return { id: fc.id, name: toolName, response: { error: refusedMsg } } as any;
         }
 
         try {

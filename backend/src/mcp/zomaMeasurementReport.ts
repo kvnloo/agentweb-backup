@@ -21,7 +21,7 @@
 import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_MARK_SVG } from '../services/zomaBrandKit';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { kpiOfConversionEvent, runZomaAdsReport, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
+import { kpiOfConversionEvent, optionalString, runZomaAdsReport, validDate, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
 import { BENCHMARK_NA, type BenchmarkFigure, compareCpa } from './zomaIndustryBenchmark';
 import {
   BENCHMARK_INDUSTRIES,
@@ -142,7 +142,7 @@ export const ZOMA_MEASUREMENT_REPORT_DEFINITION = {
       since: { type: 'string', description: 'Start date YYYY-MM-DD (inclusive). Needs until.' },
       until: { type: 'string', description: 'End date YYYY-MM-DD (inclusive). Needs since.' },
       account_id: { type: 'string', description: 'Meta ad account id; needed only when more than one is connected.' },
-      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
+      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule_write SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
     },
     additionalProperties: false,
   },
@@ -276,22 +276,20 @@ export const defaultMeasurementReportDeps = (): MeasurementReportDeps => ({
 // Args
 // ---------------------------------------------------------------------------------------------
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const validDate = (v: string) => DATE.test(v) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 const isoDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function measurementRange(args: any, nowMs: number): { since: string; until: string } {
   const a = args && typeof args === 'object' ? args : {};
   if (a.since !== undefined || a.until !== undefined) {
-    const since = String(a.since ?? '');
-    const until = String(a.until ?? '');
+    const since = optionalString(a, 'since') ?? '';
+    const until = optionalString(a, 'until') ?? '';
     if (!validDate(since) || !validDate(until)) throw new MetaToolkitRefusal('since and until must both be dates in YYYY-MM-DD form (or use date_preset).');
     if (since > until) throw new MetaToolkitRefusal('since must be on or before until.');
     const span = (Date.parse(`${until}T00:00:00Z`) - Date.parse(`${since}T00:00:00Z`)) / DAY_MS + 1;
     if (span > MAX_SPAN_DAYS) throw new MetaToolkitRefusal(`A measurement report covers at most ${MAX_SPAN_DAYS} days.`);
     return { since, until };
   }
-  const preset = a.date_preset === undefined ? 'last_30d' : String(a.date_preset);
+  const preset = optionalString(a, 'date_preset') ?? 'last_30d';
   if (!(preset in PRESET_DAYS)) throw new MetaToolkitRefusal(`date_preset must be one of: ${Object.keys(PRESET_DAYS).join(', ')}.`);
   const until = Date.parse(`${isoDate(nowMs)}T00:00:00Z`) - DAY_MS;
   return { since: isoDate(until - (PRESET_DAYS[preset as Preset] - 1) * DAY_MS), until: isoDate(until) };
