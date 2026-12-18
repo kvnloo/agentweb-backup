@@ -173,7 +173,9 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
 }
 
 type ChannelRefusal = { success: false; blocked: true; reason: string; error: string };
-const LINKEDIN_PROFILE_ROWS = 10; // what crmDb.findLeadsByLinkedin returns at most, across every customer
+const LINKEDIN_PROFILE_ROWS = 200; // rows read per profile URL form, across every customer; more than that is not judged
+/** More rows share a profile than are read: whether one of them is ours (and stopped, or do-not-contact) cannot be told. */
+class TooManyProfileRows extends Error { constructor() { super('Too many contacts share this profile to find ours'); this.name = 'TooManyProfileRows'; } }
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
 /** The CRM lead named by list_id and lead_id, with its list's owner; null when there is none or this user may not use its list. */
@@ -186,7 +188,7 @@ async function namedLeadOf(userId: string, listId: string, leadId: string): Prom
 
 /**
  * The CRM leads of this user whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). Throws when that
- * cannot be sure (a read failed, or so many rows share the profile that ours may be missing).
+ * cannot be sure: a read failed, or more than 200 rows share one form of the profile (TooManyProfileRows), so ours may be missing.
  */
 async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
   const raw = profileUrl.trim();
@@ -196,8 +198,8 @@ async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<a
   const ours: any[] = [];
   const lists = new Map<string, any>();
   for (const form of forms) {
-    const rows = ((await crmDb.findLeadsByLinkedin(form)) || []) as any[];
-    if (rows.length >= LINKEDIN_PROFILE_ROWS) throw new Error('Too many contacts share this profile to find ours');
+    const { items: rows, complete } = await crmDb.findLeadsByLinkedinPaged(form, LINKEDIN_PROFILE_ROWS);
+    if (!complete) throw new TooManyProfileRows();
     for (const row of rows) {
       if (!row?.listId) continue;
       if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
@@ -214,26 +216,22 @@ const LINKEDIN_TEXT = {
   providerIdOnly: 'Not sent: a provider id cannot be matched to the CRM lead, so whether this person replied to earlier outreach cannot be checked. Send it again with the lead\'s profile URL as well.',
   replied: 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on LinkedIn too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.',
   unverified: 'Not sent: could not check whether this person has replied to earlier outreach or is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.',
-  dncUnverified: 'Not sent: could not check whether this person is marked do-not-contact, so nothing was sent. Tell the user and let them decide; do not retry in a loop.',
+  tooManyRows: 'Not sent: more than 200 contacts share this LinkedIn profile, so whether this person replied to earlier outreach or is marked do-not-contact cannot be checked. Tell the user that an agent cannot reach this profile until the duplicate contacts are removed; do not retry.',
 };
 
 /**
  * A LinkedIn send an agent makes (invite, message, InMail). Judged by who it reaches: every CRM lead of the caller it can be tied to (the one named by list_id and
  * lead_id, and every one whose stored profile URL is the profile_url), refused when one of them is do-not-contact or, while the setting stops anybody, replied to
  * our outreach. While it stops anybody it is also refused when that cannot be told: the named lead is missing or not the caller's, or the send goes by provider
- * id (which no lead stores) or by nothing at all. In off and detect only the named lead's do-not-contact is checked, as before. Refused when a read fails.
+ * id (which no lead stores) or by nothing at all. Refused when a read fails, or when more than 200 rows share the profile. In off and detect nothing is read and
+ * nothing refused: exactly as before this setting.
  */
 export async function linkedInLeadRefusal(userId: string, listId: unknown, leadId: unknown, profileUrl?: unknown): Promise<ChannelRefusal | null> {
   const named = nonEmpty(listId) && nonEmpty(leadId);
   const url = nonEmpty(profileUrl) ? profileUrl.trim() : '';
   const refuse = (reason: string, error: string): ChannelRefusal => ({ success: false, blocked: true, reason, error });
-  let stopsOn = true; // until the setting is read: a failure to read it is answered as one that may involve the stop
+  if (!(await enforced())) return null; // off and detect: exactly as before this setting (getReplyStopMode never throws)
   try {
-    stopsOn = await enforced();
-    if (!stopsOn) { // off and detect: as before this setting, except a named lead that is do-not-contact
-      const lead = named ? await namedLeadOf(userId, listId, leadId) : null;
-      return lead && isDoNotContact(lead) ? refuse('do_not_contact', dncText(lead)) : null;
-    }
     if (!named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.noTarget);
     if (named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.providerIdOnly); // the send goes to the provider id, which nothing ties to this lead
     const leads: any[] = [];
@@ -250,7 +248,7 @@ export async function linkedInLeadRefusal(userId: string, listId: unknown, leadI
     return leads.some((l) => isStoppedLead(stops, l)) ? refuse('replied', LINKEDIN_TEXT.replied) : null;
   } catch (err) {
     console.error('[outreachStop] could not check a LinkedIn send:', (err as Error).name);
-    return stopsOn ? refuse('replied_unverified', LINKEDIN_TEXT.unverified) : refuse('do_not_contact_unverified', LINKEDIN_TEXT.dncUnverified);
+    return refuse('replied_unverified', err instanceof TooManyProfileRows ? LINKEDIN_TEXT.tooManyRows : LINKEDIN_TEXT.unverified);
   }
 }
 
@@ -278,7 +276,7 @@ export async function xDmRefusal(userId: string, ownerUserId: string, args: { li
     if (emails.length === 0) return null;
     const stops = await activeStopsOf(owners, emails);
     return emails.some((e) => isStoppedLead(stops, { email: e }))
-      ? refuse('replied', 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on the contact page in the CRM.')
+      ? refuse('replied', 'Not sent: this person replied to one of your outreach emails, so automated outreach to them is stopped, on X too. Do not try to reach them another way. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.')
       : null;
   } catch (err) {
     console.error('[outreachStop] could not check an X message:', (err as Error).name);

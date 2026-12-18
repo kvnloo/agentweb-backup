@@ -234,6 +234,9 @@ function launchWaitOf(settings: LemlistReplySettings | undefined): LaunchWait | 
 }
 const CLOSED = new Set(["archived", "ended"]);
 
+/** ENG-3401: whose stops a push reads: the pusher's and the list owner's. */
+const stopReaders = (userId: string, list: Lead): string[] => [...new Set([userId, ...(typeof list.userId === "string" && list.userId ? [list.userId] : [])])];
+
 export class LemlistPushService {
   constructor(private readonly deps: LemlistPushDeps) {}
 
@@ -328,7 +331,8 @@ export class LemlistPushService {
     for (const l of leads) if (isDoNotContact(l) && typeof l.email === "string" && l.email.trim()) suppressed.add(l.email.trim().toLowerCase());
     let stopped: Set<string>;
     try {
-      stopped = (await this.deps.outreachStopped?.([userId], leads.map(l => l.email).filter((e): e is string => typeof e === "string" && !!e.trim()))) ?? new Set();
+      // ENG-3401: the pusher's scopes and the list owner's (as group email and the Smartlead run read them).
+      stopped = (await this.deps.outreachStopped?.(stopReaders(userId, listCheck.list), leads.map(l => l.email).filter((e): e is string => typeof e === "string" && !!e.trim()))) ?? new Set();
     } catch (error) {
       logFailure("could not check who replied to earlier outreach", error);
       return fail(503, "replied_unverified", "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute.");
@@ -470,7 +474,7 @@ export class LemlistPushService {
       // Re-checked on the fresh record: an opt-out, a reply to earlier outreach, a new marker or an edit made since the preview wins.
       let stoppedNow: Set<string>;
       try {
-        stoppedNow = (typeof lead.email === "string" && lead.email.trim() && (await this.deps.outreachStopped?.([userId], [lead.email]))) || new Set();
+        stoppedNow = (typeof lead.email === "string" && lead.email.trim() && (await this.deps.outreachStopped?.(stopReaders(userId, listCheck.list), [lead.email]))) || new Set();
       } catch (error) {
         logFailure(`could not check whether lead ${logSafe(p.listId)}/${logSafe(leadId)} replied to earlier outreach, push stopped`, error);
         return { ok: true, ...out, stopped: "read_failed", warning: READ_FAILED_WARNING };

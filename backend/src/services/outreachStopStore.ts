@@ -2,21 +2,21 @@
  * ENG-3401: where "this person replied to our outreach" is kept. Two kinds of small item in the existing table AW-SmartleadPushRuns (it already has a TTL
  * attribute, point-in-time recovery, and nothing scans it; AW-SequenceEnrollments has no TTL and the drip worker scans it, so rows there would grow every pass):
  *
- *   outreach-sent#<accountId>#<gmailId>   a Gmail send that was outreach, with keyed digests of the lead addresses it went to (only a reply by one of
- *                                          them counts); expires after 90 days, older ones are ignored when read
- *   outreach-stop#<digest(scope, address)> the stop itself, one per scope (an organisation, or a user) and address: the source of truth. Keyed by a keyed
- *                                          digest (voice/keyedDigest, under the server secret), so no address is stored in it and a leaked table cannot be
- *                                          reversed by hashing addresses. No expiry: a stop lasts until a person lifts it, or the scope's owner account is deleted
- *   outreach-scope#<digest(scope)> / <stop pk>  one per stop row, so the rows of a scope can be found and deleted with its account (deleteScopeStops)
+ *   outreach-sent#<accountId>#<gmailId>   a Gmail send that was outreach, with digests of the lead addresses it went to (only a reply by one of them
+ *                                          counts); expires after 90 days, older ones are ignored when read
+ *   outreach-stop#<digest(scope, address)> the stop itself, one per scope (an organisation, or a user) and address: the source of truth. No address is
+ *                                          stored. No expiry: a stop lasts until a person lifts it, or its account or organisation is deleted
+ *   outreach-scope#<digest(scope)> / <stop pk>  one per stop row, so the rows of a scope can be found and deleted with it (deleteScopeStops)
  *
- * If the server secret changes, the stop rows written under the old one are no longer found: the people they stopped are no longer kept out.
+ * The digests are plain versioned SHA-256 (a distinct prefix per kind), deliberately not keyed by a server secret: a rotated secret would make every stop
+ * unfindable and silently let the people they stopped be written to again. The table holds nothing AW-Leads does not already hold in clear (the addresses).
  *
  * None of them carries listId, ownerId, kind, createdAt, active or leaseUntil, so they stay out of that table's indexes. Every write is a single-item
  * conditional write. Nothing here decides who is stopped: see outreachStop.
  */
 import AWS from 'aws-sdk';
 import { orgDb, userDb } from './db';
-import { keyedDigest } from './voice/keyedDigest';
+import crypto from 'crypto';
 import { SMARTLEAD_PUSH_RUNS_TABLE } from './smartleadPushRunDb';
 
 export type OutreachStopKind = 'replied' | 'not_interested';
@@ -56,15 +56,17 @@ export function stopAddress(value: unknown): string | null {
   return /^[^\s@<>",;()]+@[^\s@<>",;()]+$/.test(inner) ? inner.toLowerCase() : null;
 }
 
+/** A versioned, unkeyed SHA-256 over the parts (NUL-separated, so no two part lists give the same input). Never change a prefix: stored keys use it. */
+const digest = (kind: 'stop' | 'scope' | 'recipient', ...parts: string[]) => crypto.createHash('sha256').update(`aw-outreach-${kind}:v1\0${parts.join('\0')}`).digest('hex');
 const stopKey = (scope: string, address: string) => {
   const email = stopAddress(address);
   if (!scope || !email) throw new Error('outreach store: unusable key');
-  return { pk: `outreach-stop#${keyedDigest('outreach-stop', scope, email)}`, sk: SK };
+  return { pk: `outreach-stop#${digest('stop', scope, email)}`, sk: SK };
 };
 /** Where the stop rows of a scope are listed. */
-const scopeIndexPk = (scope: string) => `outreach-scope#${keyedDigest('outreach-scope', scope)}`;
-/** A lead address as an outreach record keeps it: a keyed digest, never the address. */
-const recipientDigest = (address: string) => keyedDigest('outreach-recipient', address);
+const scopeIndexPk = (scope: string) => `outreach-scope#${digest('scope', scope)}`;
+/** A lead address as an outreach record keeps it: a digest, never the address. */
+const recipientDigest = (address: string) => digest('recipient', address);
 
 // ─── Scope ──────────────────────────────────────────────────────────────
 

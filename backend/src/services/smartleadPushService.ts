@@ -258,7 +258,8 @@ export class SmartleadPushService {
         getCampaign: () => this.smartleadCall(key.key, () => this.deps.smartlead.getCampaign(apiKey, campaignId)),
         getSequences: () => this.smartleadCall(key.key, () => this.deps.smartlead.getSequences(apiKey, campaignId)),
         getCampaignMailboxes: () => this.deps.smartlead.getMailboxes(apiKey, campaignId),
-        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([userId], emails) } : {}),
+        // ENG-3401: the pusher's scopes and the list owner's, as the run reads them (and as group email does).
+        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([userId, String(list.list.userId ?? userId)], emails) } : {}),
         now: () => this.deps.now(),
         secret: this.deps.secret,
       };
