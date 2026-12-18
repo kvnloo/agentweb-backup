@@ -72,17 +72,22 @@ describe('ENG-3401: why a step is held', () => {
       .mockImplementationOnce(ok)
       .mockImplementationOnce(ok)
       .mockImplementationOnce(conditional)
+      .mockImplementationOnce(ok)
       .mockImplementationOnce(ok);
     expect(await dripSequenceDb.noteSenderRefusal('s1', 'k1', note)).toBe(true);
     const calls = mockUpdate.mock.calls.map((c: any[]) => c[0]);
     expect(calls[0].UpdateExpression).toBe('SET senderRefusals.#k = :entry');
     expect(calls[0].ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals.#k)');
     expect(calls[0].ExpressionAttributeNames).toEqual({ '#k': 'k1' });
-    expect(calls[0].ExpressionAttributeValues[':entry']).toMatchObject(note);
+    expect(calls[0].ExpressionAttributeValues[':entry']).toMatchObject({ ...note, configuredAll: ['sender:'] });
     expect(calls[1].UpdateExpression).toBe('SET senderRefusals = :empty');
     expect(calls[1].ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_not_exists(senderRefusals)');
     expect(calls[2].UpdateExpression).toBe('SET senderRefusals.#k = :entry');
-    expect(await dripSequenceDb.noteSenderRefusal('s1', 'k1', { ...note, problem: 'Not sent: y' })).toBe(false);
+    expect(await dripSequenceDb.noteSenderRefusal('s1', 'k1', { ...note, configured: 's-9', problem: 'Not sent: y' })).toBe(false);
+    const added = mockUpdate.mock.calls[mockUpdate.mock.calls.length - 2][0];
+    expect(added.UpdateExpression).toBe('SET senderRefusals.#k.configuredAll = list_append(if_not_exists(senderRefusals.#k.configuredAll, :none), :tag)');
+    expect(added.ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND NOT contains(senderRefusals.#k.configuredAll, :setting)');
+    expect(added.ExpressionAttributeValues).toEqual({ ':none': [], ':tag': ['sender:s-9'], ':setting': 'sender:s-9' });
     expect(last().UpdateExpression).toBe('SET senderRefusals.#k.problem = :problem');
     expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_exists(senderRefusals.#k) AND senderRefusals.#k.problem <> :problem');
     expect(last().ExpressionAttributeValues).toEqual({ ':problem': 'Not sent: y' });
