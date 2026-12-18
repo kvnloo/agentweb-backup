@@ -1,7 +1,7 @@
 /**
  * ENG-3261: what sequences ask of LinkedIn about a person. Every profile read costs the owner's account a profile view, which LinkedIn counts, so they are few:
- * at most PROFILE_READS_PER_PASS per account in one worker pass, none while an account is backing off after LinkedIn refused it as a whole, and none at all
- * when our own records already answer (see the connection-request step).
+ * at most PROFILE_READS_PER_PASS per account in one worker pass, none while an account is backing off after LinkedIn refused it as a whole, and none when our
+ * own records already answer (see the connection-request step; an older connection row whose id has another form costs one read to find the id).
  */
 import { linkedInOutreachService } from './linkedInOutreachService';
 
