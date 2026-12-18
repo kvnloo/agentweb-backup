@@ -28,7 +28,7 @@ import { GEMINI_OMNI_VIDEO_MODEL, omniClipDurations } from '../services/videoMod
  * pins a fingerprint of the tables to this version, so a price change that
  * forgets the bump fails the build instead of silently sharing a version.
  */
-export const LLM_PRICE_BOOK_VERSION = "2026-11-15";
+export const LLM_PRICE_BOOK_VERSION = "2026-12-18";
 
 /** The rate provenance a spend event carries when this book priced it. */
 export const LLM_PRICE_BOOK_PROVENANCE = `llm-price-book:${LLM_PRICE_BOOK_VERSION}`;
@@ -184,10 +184,12 @@ export const MODEL_PRICING: Record<string, ModelPrice> = {
   // Rates are Anthropic's published list prices, the same convention every
   // Bedrock Anthropic row above already uses (Opus 4.8 = $5/$25 here too).
   'anthropic.claude-opus-5': withDerivedCache(5, 25),
-  // Sonnet 5 standard rate. Anthropic also runs a $2/$10 introductory rate
-  // through 2026-08-31, but that is first-party-API only and temporary —
-  // metering at the standard rate cannot under-bill when it lapses.
-  'anthropic.claude-sonnet-5': withDerivedCache(3, 15),
+  // Sonnet 5 list price is $2/$10. Anthropic made the launch "introductory"
+  // rate permanent and cancelled the scheduled 2026-09-01 rise to $3/$15
+  // (platform.claude.com/docs/en/about-claude/pricing, footnote 3). All five
+  // OpenRouter endpoints quote $2/$10 too. The old $3/$15 row over-booked
+  // every Sonnet 5 token by 50%.
+  'anthropic.claude-sonnet-5': withDerivedCache(2, 10),
   // The bare 'anthropic.claude-haiku-4-5' key above does NOT cover this id:
   // canonicalModelId strips only a trailing bare -YYYY-MM-DD, and this one ends
   // in '-20251001-v1:0'. Without its own key the lookup misses and records $0.

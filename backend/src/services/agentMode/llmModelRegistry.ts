@@ -399,7 +399,11 @@ export const LLM_MODEL_REGISTRY: Readonly<Record<string, Readonly<LLMModelConfig
   // have active schedules touching them the same day this was written), so
   // NOT deleted and NOT adminOnly — customers can still select them via
   // "Show more", they're just no longer the default row per tier.
-  'anthropic.claude-sonnet-4-5-20250929-v1:0': { name: 'Claude Sonnet 4.5', family: 'claude-sonnet', provider: 'anthropic', tier: 'medium', description: 'Previous-generation Sonnet', client: null, supportsTemperature: true, supportsVision: true, legacy: true , qualityScore: 19, qualityScoreSource: 'Artificial Analysis Intelligence Index v4.3.2, snapshot 2026-09-22, Claude Sonnet 4.5, Non-reasoning' },
+  // Claude Sonnet 4.5 REMOVED 2026-12-18 (frontier scout): Anthropic retired it on
+  // the Claude API 2026-11-30, and Bedrock moves it to extended access 2027-01-08
+  // (EOL 2027-04-08; idle accounts can lose access after 15 days). OpenRouter
+  // serves it from a single Bedrock endpoint. Existing pins resolve forward
+  // through LEGACY_MODEL_ALIASES to Sonnet 5, which costs less ($2/$10 vs $3/$15).
   'anthropic.claude-sonnet-4-6': {"name":"Claude Sonnet 4.6","family":"claude-sonnet","provider":"anthropic","tier":"medium","description":"Previous-generation Sonnet","client":null,"supportsTemperature":true,"supportsVision":true,"legacy":true,"qualityScore":24.7,"qualityScoreSource":"Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, claude-sonnet-4-6 (https://artificialanalysis.ai/)"},
   'anthropic.claude-opus-4-6-v1': {"name":"Claude Opus 4.6","family":"claude-opus","provider":"anthropic","tier":"pro","description":"Previous-generation Opus","client":null,"supportsTemperature":true,"supportsVision":true,"legacy":true,"qualityScore":26.4,"qualityScoreSource":"Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, claude-opus-4-6 (https://artificialanalysis.ai/)"},
   // Claude Opus 4.8 via AWS Bedrock (cross-account, bearer-token auth) — available to all users
@@ -438,6 +442,10 @@ export const LEGACY_MODEL_ALIASES: Record<string, string> = {
   // check rightly refuses the snapshot slug for the bare id, so pins move forward.
   // Mirrored in the portal's LEGACY_MODEL_ALIAS_IDS (src/lib/modelUnavailable.ts).
   'openrouter/qwen/qwen3.8-max': 'openrouter/qwen/qwen3.8-max-0902',
+  // Sonnet 4.5 retired (see the registry note above the Sonnet 4.6 row). Its
+  // customer-visible successor in the same family is Sonnet 5; Anthropic's own
+  // migration target is Sonnet 5.5, which is still adminOnly here.
+  'anthropic.claude-sonnet-4-5-20250929-v1:0': 'anthropic.claude-sonnet-5',
 };
 
 /**
