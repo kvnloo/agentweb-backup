@@ -1273,6 +1273,11 @@ describe('final review', () => {
       ['a 408 once the send was called', () => attempted(refused('errors/request_timeout', 408)), 'maybe'],
       ['a failed name lookup from the send', () => attempted(Object.assign(new Error('getaddrinfo EAI_AGAIN'), { structuredError: { code: 'EAI_AGAIN' } })), 'wait'],
       ['a connect timeout from the send', () => attempted(Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' }, structuredError: { message: 'fetch failed' } })), 'wait'],
+      ['a connection never made (dual-stack connect: ETIMEDOUT, every attempt failed at connect)', () => attempted(Object.assign(new Error('fetch failed'), {
+        cause: Object.assign(new AggregateError([Object.assign(new Error('connect ETIMEDOUT 10.0.0.1:443'), { syscall: 'connect', code: 'ETIMEDOUT' }), Object.assign(new Error('connect ENETUNREACH ::1:443'), { syscall: 'connect', code: 'ENETUNREACH' })]), { code: 'ETIMEDOUT' }),
+        structuredError: { message: 'fetch failed' },
+      })), 'wait'],
+      ['a timeout on a made connection (ETIMEDOUT, no failed connect attempts)', () => attempted(Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' }, structuredError: { message: 'fetch failed' } })), 'maybe'],
     ])('%s', async (_n, error, outcome) => {
       waitingLeads(1);
       rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
@@ -1298,6 +1303,29 @@ describe('final review', () => {
       await processDueEnrollments(); // e0 fails again (no new back-off); e1 goes in the same pass
       expect(rows.e0.currentStep).toBe(1);
       expect(rows.e1.currentStep).toBe(2);
+    });
+
+    it('a person whose read failed unclearly (the account backed off) and whose send then goes unanswered: the account backs off again, nobody else is sent in that hour', async () => {
+      waitingLeads(2);
+      rows.e0.linkedInProviderId = undefined;
+      seq.exitConditions.onLinkedInReply = false;
+      (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'ada-lovelace' });
+      onList(new Set([idOf(1)]));
+      li.getLinkedInProfile.mockRejectedValueOnce(apiError('Server error', 500)).mockResolvedValue(profile({ provider_id: idOf(0) }));
+      let e1SentAt = 0;
+      li.sendMessage.mockImplementation(async (_a: string, id: string) => {
+        if (id === idOf(1)) e1SentAt = clock;
+        if (id === idOf(0)) throw attempted(Object.assign(new Error('LinkedIn did not answer within 30 seconds'), { isTimeout: true, structuredError: { message: 'timed out', isTimeout: true } }));
+      });
+      await passAll(); // e0's read fails: the account backs off for the hour; e1 waits
+      expect(li.sendMessage).not.toHaveBeenCalled();
+      clock = NOW + HOUR + 1000;
+      await processDueEnrollments(); // e0 is read and sent, unanswered: may have gone out, the account backs off again; e1 waits
+      expect(rows.e0.currentStep).toBe(2);
+      expect(rows.e1.currentStep).toBe(1);
+      await halfHourly(() => rows.e1.currentStep === 2); // e1 goes once that hour is over, not within it
+      expect(rows.e1.currentStep).toBe(2);
+      expect(e1SentAt).toBeGreaterThanOrEqual(NOW + 2 * HOUR + 1000);
     });
 
     describe('the one profile read for a person on the list by the address under an id of another form', () => {
