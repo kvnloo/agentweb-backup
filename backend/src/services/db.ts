@@ -8035,29 +8035,40 @@ export const crmDb = {
   },
 
   /**
-   * ENG-3401: every lead row (all customers) whose stored linkedin is exactly this value, paged through LinkedinLookupIndex up to maxItems rows.
-   * `complete` is false when more rows exist than were returned (a matching lead of the caller may be missing).
+   * ENG-3401: lead rows whose stored linkedin is exactly this value, walked through LinkedinLookupIndex at most `maxPages` pages of `pageSize` rows
+   * (a read budget), reading only `attributes` when given. Only the rows `keep` accepts are returned (the rest are dropped as they are read). `complete`
+   * is false when the budget ran out before the end of the index for this value.
    */
-  async findLeadsByLinkedinPaged(linkedin: string, maxItems = 200): Promise<{ items: any[]; complete: boolean }> {
+  async findLeadsByLinkedinPaged(
+    linkedin: string,
+    opts: { pageSize?: number; maxPages?: number; attributes?: string[]; keep?: (row: any) => boolean } = {},
+  ): Promise<{ items: any[]; complete: boolean }> {
     const value = (linkedin ?? '').trim();
     if (!value) return { items: [], complete: true };
+    const pageSize = opts.pageSize ?? 100;
+    const maxPages = opts.maxPages ?? 20;
+    const names = opts.attributes?.length ? Object.fromEntries(opts.attributes.map((a, i) => [`#p${i}`, a])) : undefined;
     try {
       const items: any[] = [];
       let startKey: any = undefined;
+      let pages = 0;
       do {
         const result: any = await dynamodb.query({
           TableName: `${TABLE_PREFIX}AW-Leads`,
           IndexName: 'LinkedinLookupIndex',
-          KeyConditionExpression: 'linkedin = :linkedin',
+          KeyConditionExpression: '#lk = :linkedin',
           ExpressionAttributeValues: { ':linkedin': value },
+          ExpressionAttributeNames: { '#lk': 'linkedin', ...(names ?? {}) },
+          ...(names ? { ProjectionExpression: Object.keys(names).join(', ') } : {}),
           ScanIndexForward: false,
-          Limit: maxItems + 1 - items.length,
+          Limit: pageSize,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        items.push(...(result.Items || []));
+        for (const row of result.Items || []) if (!opts.keep || opts.keep(row)) items.push(row);
         startKey = result.LastEvaluatedKey;
-      } while (startKey && items.length <= maxItems);
-      return { items: items.slice(0, maxItems), complete: items.length <= maxItems };
+        pages++;
+      } while (startKey && pages < maxPages);
+      return { items, complete: !startKey };
     } catch (error) {
       handleDynamoDbError(error, 'findLeadsByLinkedinPaged');
       throw error;

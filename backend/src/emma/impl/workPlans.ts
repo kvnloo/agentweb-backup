@@ -1616,20 +1616,6 @@ export async function sendForReview(
 
     // --- skipReview mode: auto-send to lead, CC reviewer ---
     if (metadata.skipReview && metadata.leadEmail && isValidRecipientEmail(metadata.leadEmail)) {
-      // ENG-3401: nobody who replied to this customer's outreach gets an automatic email (setting mark; off and detect read nothing). Not sent when that cannot be read.
-      try {
-        const { stoppedAmong } = await import('../../services/outreachStop');
-        const { stopAddress } = await import('../../services/outreachStopStore');
-        const stop = (await stoppedAmong([userId, (session as { userId?: string }).userId], [metadata.leadEmail])).get(stopAddress(metadata.leadEmail) ?? ''); // the caller and the session's owner
-        if (stop) {
-          const { stoppedMessage } = await import('../../services/outreachReadiness');
-          const address = String(metadata.leadEmail);
-          return { success: false, message: stoppedMessage([address], stop.kind === 'not_interested' ? [address] : []) };
-        }
-      } catch (err) {
-        console.error('AgentMode: could not check whether the lead replied to earlier outreach, not sent:', (err as Error)?.name);
-        return { success: false, message: 'Not sent: could not check whether this person has replied to earlier outreach, so nothing was sent. Tell the user and let them decide; do not retry in a loop.' };
-      }
       const { resendService: resendSvc } = await import('../../services/resendService');
       const { RESEND_SYSTEM_EMAIL, RESEND_SYSTEM_NAME } = await import('../../config');
 

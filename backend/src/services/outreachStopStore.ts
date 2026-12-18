@@ -82,6 +82,11 @@ async function scopeEntry(userId: string): Promise<{ scope: string; reads: strin
   return entry;
 }
 
+/** Drops every cached scope that writes to or reads this scope (an organisation being deleted): nothing on this instance writes there from a stale entry. */
+export function forgetScope(scope: string): void {
+  for (const [userId, entry] of scopes) if (entry.scope === scope || entry.reads.includes(scope)) scopes.delete(userId);
+}
+
 /** Where a reply this user's outreach got is written: the user's organisation, or the user alone. Cached a minute; a failed read throws and is not cached. */
 export async function scopeOf(userId: string): Promise<string> {
   return (await scopeEntry(userId)).scope;
@@ -300,6 +305,7 @@ export async function resumeStop(row: StopRow, by: string): Promise<boolean> {
  * run it again (deleting twice is harmless).
  */
 export async function deleteScopeStops(scope: string): Promise<number> {
+  forgetScope(scope); // first, whatever the reads below do: a member's cached entry must not write to the scope going away
   const pk = scopeIndexPk(scope);
   let deleted = 0;
   let start: AWS.DynamoDB.DocumentClient.Key | undefined;

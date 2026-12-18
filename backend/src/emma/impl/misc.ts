@@ -964,17 +964,28 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  * outreach to them; a reply by anybody else does not). When that cannot be read every `to` address counts as a lead: recording more only lets a reply stop
  * someone, never lets anything through.
  */
+const OUTREACH_LEAD_LOOKUP_MS = 1500;
 async function outreachLeadsOf(userId: string, to: string): Promise<{ outreach?: true | { leads: string[] } }> {
+  let timer: NodeJS.Timeout | undefined;
   try {
     const { addressesOf, ourLeadRowsFor } = await import('../../services/contactGuard');
-    const leads: string[] = [];
-    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) leads.push(address);
+    const lookup = (async () => {
+      const leads: string[] = [];
+      for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) leads.push(address);
+      return leads;
+    })();
+    lookup.catch(() => undefined); // a lookup that fails after the time is up is not an unhandled rejection
+    // Never holds the send up for longer than this: past it, the email is recorded as outreach (that only lets a reply stop someone).
+    const leads = await Promise.race([lookup, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('lead lookup took too long'), { name: 'TimeoutError' })), OUTREACH_LEAD_LOOKUP_MS); })]);
     return leads.length > 0 ? { outreach: { leads } } : {};
   } catch (err) {
     console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', (err as Error)?.name);
     return { outreach: true };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
+
 
 /**
  * Send a one-off / ad-hoc email using the user's configured CRM sender(s).
