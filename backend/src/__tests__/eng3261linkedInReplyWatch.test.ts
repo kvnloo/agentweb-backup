@@ -213,3 +213,11 @@ describe('the words the owner reads', () => {
     expect(mail.text).toContain('Lemlist keeps the full thread. Open your Lemlist inbox to answer.');
   });
 });
+
+it('one member-id lookup per account in one run, however many people it reads', async () => {
+  rows.e2 = row({ enrollmentId: 'e2', leadId: 'lead-2', linkedInProviderId: 'a-friend' });
+  li.getAccountMemberId.mockResolvedValue('ACoAAMe00000000000000000000000000000001');
+  await runLinkedInReplyWatch();
+  expect(li.getMessagesInChat).toHaveBeenCalledTimes(2);
+  expect(li.getAccountMemberId.mock.calls.filter((c: any[]) => c[0] === 'own-1')).toHaveLength(1);
+});
