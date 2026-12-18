@@ -18,16 +18,18 @@ Rules:
 3. The proofs of the opt-out reader apply unchanged: verified sender, a recipient of the email it answers, a personal mail.
 4. The stop is found by address, for the whole organisation, so deleting and importing the person again does not lose it.
 5. It covers: other running sequences, later enrolments (a form post too), bulk enrolments, agents' sends, scheduled runs. It does not cover: a person writing to them from the CRM. An agent never writes to them, whoever is in the conversation (fourth round: whether a person is directing cannot be known where tools run).
+
+**Stated plainly (decision open with the owner before mark):** with the setting at mark, the generic `email` tool and the email API (MCP `send_email`) refuse somebody who replied even when the user is in the chat and asks for it in so many words. The agent tells the user that a person must bring them back on the contact page first. Nothing in the code tells a person's own turn from an unattended one where tools run, so there is no exception for it.
 6. If the stop cannot be read, the send waits or is refused; it does not go out on a guess.
 7. An off / detect / mark setting like `reply_opt_out_mode`, shipped as detect: it counts what it would do and changes nothing.
 
 Data: additive only (new kinds of item in an existing table, nothing changed or removed).
 
-### As built (fourth round, after review)
+### As built (fifth round, after review)
 
 **Nothing new goes to recipients.** After a Gmail send that is outreach, the id Gmail returned for it is recorded with keyed digests of the LEAD addresses it went to (`outreachStopStore.recordOutreachSent`, attribute `recipients`, at most 50): the step's recipient, `send_email_to_lead`'s lead, `send_email_from_sender`'s recipients that are our leads. Cc and Bcc are never leads, so a colleague on Cc who replies to all stops nobody. A reply counts only when the email it answers is one of those AND its sender is one of the recorded leads: the reader finds the mailbox's own Sent copy of the Message-ID the reply cites, and looks its Gmail id up. Outlook and Resend sends record nothing (see the open list). The record is written detached and bounded like the sent-message ledger: the send never waits for it, its own client has at most one retry and about two seconds, at most 32 are in flight (one more is dropped), and a failure is logged by error name and counted (`outreachRecordFailures()`), never thrown.
 
-**What is outreach** (a reply to it can stop someone): a sequence step; `send_email_to_lead`; `send_email_from_sender` when a recipient is a CRM lead of this owner, recorded for those recipients only (when that lookup fails every `to` address is recorded: that only lets a reply stop someone). The generic `email` tool and `POST /api/emma/email` (MCP `send_email`) are never recorded. There is no `purpose` argument any more.
+**What is outreach** (a reply to it can stop someone): a sequence step; `send_email_to_lead`; `send_email_from_sender` from a Gmail sender when a recipient is a CRM lead of this owner, recorded for those recipients only (other senders: no lead lookup at all, since only Gmail sends are recorded) (when that lookup fails every `to` address is recorded: that only lets a reply stop someone). The generic `email` tool and `POST /api/emma/email` (MCP `send_email`) are never recorded. There is no `purpose` argument any more.
 
 **Only the email actually answered counts.** That is the reply's `In-Reply-To` id, or, when it has none, the last id of `References` (`gmailOptOutSweep.answeredMessageId`, also used by `dripNativeMailCheck`).
 
@@ -35,11 +37,11 @@ Data: additive only (new kinds of item in an existing table, nothing changed or 
 
 | Partition key | What | Kept |
 |---|---|---|
-| `outreach-sent#<mailbox>#<gmail id>` (parts percent-encoded) | an outreach send (`sentAt`, `userId`, `recipients`: keyed digests of the lead addresses) | TTL 90 days; older ones ignored when read |
-| `outreach-stop#<keyedDigest(scope, address)>` | the stop: `scope`, `at`, `stopKind` (replied / not_interested), `replyId`, `rev`, and `resumedAt` / `resumedBy` / `seenAt` once a person brought them back. No address is stored | no TTL |
-| `outreach-scope#<keyedDigest(scope)>`, sort key the stop's partition key | lists a scope's stop rows, written before a new stop row, so they can be deleted with the account | no TTL |
+| `outreach-sent#<mailbox>#<gmail id>` (parts percent-encoded) | an outreach send (`sentAt`, `userId`, `recipients`: digests of the lead addresses) | TTL 90 days; older ones ignored when read |
+| `outreach-stop#<sha256("aw-outreach-stop:v1\0" scope "\0" address)>` | the stop: `scope`, `at`, `stopKind` (replied / not_interested), `replyId`, `rev`, and `resumedAt` / `resumedBy` / `seenAt` once a person brought them back. No address is stored | no TTL |
+| `outreach-scope#<sha256("aw-outreach-scope:v1\0" scope)>`, sort key the stop's partition key | lists a scope's stop rows, written before a new stop row, so they can be deleted with the account or organisation | no TTL |
 
-The digests are `voice/keyedDigest` (HMAC under the server's JWT secret): an address cannot be found by hashing guesses without the secret. Changing that secret loses every stop and every recorded send (they can no longer be found): rotate it only knowing that. Stops never expire. Deleting an account (admin `DELETE /api/admin/users/:userId`) deletes its own scope's stop rows, best effort with an error log; an organisation's rows stay with the organisation.
+The digests are plain versioned SHA-256 with a distinct prefix per kind (`aw-outreach-stop:v1`, `aw-outreach-scope:v1`, `aw-outreach-recipient:v1`, parts NUL-separated). They are deliberately NOT keyed by a server secret (the fourth round used `voice/keyedDigest` under the JWT secret): rotating that secret would make every stop unfindable and silently let the people it kept out be written to again. A keyed digest would protect nothing worth that: the table holds nothing `AW-Leads` does not already hold in clear (the addresses themselves). Stops never expire. Deleting an account (admin `DELETE /api/admin/users/:userId`) deletes its own scope's stop rows; deleting an organisation (`DELETE /api/org/:orgId`) deletes the organisation's. Both best effort, with an error log.
 
 `<scope>` is `org:<orgId>`, or `user:<userId>` when the account has no organisation. The address is trimmed and lower-cased in full (`stopAddress`, not only A-Z) on every write and every read.
 
@@ -59,17 +61,17 @@ The digests are `voice/keyedDigest` (HMAC under the server's JWT secret): an add
 | X direct message (`twitter_outreach` send_dm) | | refused when named by `lead_email` or list_id + lead_id; by handle alone not checked | refused |
 | Automatic hot-lead phone call after a form post | | not rung (timeline `call.skipped`, reason `replied`; `replied_unverified` when it cannot be read) | not rung |
 
-The refusal tells the agent to tell the user that only a person can bring them back, on the contact page. It names no other tool or way to reach them. (The third round let a person in the app direct the generic tool; that marker was set in the HTTP process while tools run in a forked worker, so it never held. It is gone.)
+The refusal tells the agent to tell the user that only a person can bring them back, on their contact page; somebody not in the CRM yet is first added as a lead, then brought back on their contact page. It names no other tool or way to reach them. (The third round let a person in the app direct the generic tool; that marker was set in the HTTP process while tools run in a forked worker, so it never held. It is gone.)
 
-**LinkedIn, setting mark: judged by who it reaches.** The named lead (list_id + lead_id) AND every lead of ours found by the profile URL are checked for do-not-contact and for a stop. Refused: no lead and no URL; a named lead without a URL (a provider id cannot be tied to that lead); a named lead that is missing or on a list the caller cannot use; ten or more rows on one profile; any read error. Off and detect: only the named lead's do-not-contact, as in production today; nothing is looked up by URL.
+**LinkedIn, setting mark: judged by who it reaches.** The named lead (list_id + lead_id) AND every lead of ours found by the profile URL are checked for do-not-contact and for a stop. Refused: no lead and no URL; a named lead without a URL (a provider id cannot be tied to that lead); a named lead that is missing or on a list the caller cannot use; any read error. The profile index is paged up to 200 rows per URL form (across every customer); more than that is refused with its own words, not as "replied". Off and detect: exactly as main before this work: nothing read, nothing refused, no new failure.
 
-**Enforced in** (setting `mark`): the sequence worker before every step (exit reason `replied`), whatever started the enrolment; enrolment, bulk too (`skippedReplied`, `skippedNotInterested`, `skippedNote`); the agent sends above (409 `replied`, 503 `replied_unverified`); Smartlead and Lemlist pushes (skip reason `replied`); the portal's group email (preview `repliedCount`, send `skippedReplied`; preview, prepare and send answer 503 `replied_unverified` when it cannot check); the Smartlead preview (503 `replied_unverified`); the forwarding webhook's auto-send of an AI draft (`skipped_replied`, `skipped_replied_unverified`); `completionRouting` (no caller yet). Not enforced: the one-off send a person makes from the CRM.
+**Enforced in** (setting `mark`): the sequence worker before every step (exit reason `replied`), whatever started the enrolment; enrolment, bulk too (`skippedReplied`, `skippedNotInterested`, `skippedNote`); the agent sends above (409 `replied`, 503 `replied_unverified`); Smartlead and Lemlist pushes (skip reason `replied`; stops read in the pusher's scopes and the list owner's, at preview and at the run, like group email); the portal's group email (preview `repliedCount`, send `skippedReplied`; preview, prepare and send answer 503 `replied_unverified` when it cannot check); the Smartlead preview (503 `replied_unverified`); the forwarding webhook's auto-send of an AI draft (`skipped_replied`, `skipped_replied_unverified`); a work plan's automatic result delivery to the lead (`skipReview`: not sent, the agent gets the same refusal as the email tools; not sent when it cannot be read); `completionRouting` (no caller yet). Not enforced: the one-off send a person makes from the CRM.
 
 **Forms do not bring anybody back.** A post to the forwarding webhook (landers and emma-forms post there too) proves nothing about who sent it, so it neither exempts an enrolment nor the auto-send from a stop.
 
 **A request to stop whose do-not-contact cannot be written** (after three tries): with `reply_stops_outreach_mode` at mark, a "not interested" stop is recorded instead (if that fails too the step waits and the reply is read again); otherwise the enrollment exits `unsubscribed` exactly as before.
 
-**Setting:** `reply_stops_outreach_mode` = off | detect | mark (PUT /api/settings/reply_stops_outreach_mode, admin). Not set = detect. A typo = off. Read once a minute per process, one shared read at a time, given up after 1.5 seconds. A failed or slow read keeps the last good value: off stays off, detect stays detect; after mark it is unknown (nobody new is stopped, somebody already stopped is still kept out); never read yet = detect. The failure answer is kept 10 seconds.
+**Setting:** `reply_stops_outreach_mode` = off | detect | mark (PUT /api/settings/reply_stops_outreach_mode, admin). Not set = detect. A typo = off. Read once a minute per process, one shared read at a time, given up after 1.5 seconds. A failed or slow read keeps the last good value: off stays off, detect stays detect; after mark it is unknown (nobody new is stopped, somebody already stopped is still kept out); never read yet = detect. The failure answer is kept 10 seconds. So a process that starts (a deploy, a restart) while the settings table cannot be read treats the setting as detect until it can: nobody is kept out by it in that window, even if the stored value is mark (failing closed there would hold every send of every customer on a settings outage).
 
 **Reply reader order** (`gmailOptOutSweep`): the opt-out reading (do-not-contact) runs first and does not depend on the outreach lookup. The lookup runs after it in its own try; when it fails, with the stop setting at mark the reply is read again next run; otherwise it counts as not outreach. An absence notice known only by its text (body, quoted history left out) stops nobody, as one known by its subject. A reply with no readable time is skipped and logged, never stamped "now".
 
@@ -91,18 +93,20 @@ The refusal tells the agent to tell the user that only a person can bring them b
 | Reply from an address the email was not sent to | Ends | Ends; nobody is stopped |
 | `send_email_to_lead`, `send_email_from_sender` to a stopped person | Sent | Refused |
 | Generic `email` tool to somebody who replied, any run; `POST /api/emma/email` | Sent | Refused |
-| LinkedIn agent send to a CRM lead named by list_id + lead_id | Sent, also to do-not-contact | Off / detect: refused to a named do-not-contact lead only. Mark: refused when the named lead or any lead with that profile URL is do-not-contact or stopped; refused when the named lead is missing, or has no URL |
+| LinkedIn agent send to a CRM lead named by list_id + lead_id | Sent, also to do-not-contact | Off / detect: as before (sent). Mark: refused when the named lead or any lead with that profile URL is do-not-contact or stopped; refused when the named lead is missing, or has no URL |
 | LinkedIn agent send by profile URL only | Sent | off / detect: as before, nothing read. Mark: the leads are looked up; refused if do-not-contact or stopped |
 | LinkedIn agent send by provider id only | Sent | off / detect: as before. Mark: refused (cannot be checked) |
 | X direct message to a lead named by email or list_id + lead_id | Sent | off / detect: as before. Mark: refused to a stopped person, or when the named lead is missing |
 | Hot-lead phone call after a form post | Rung | off / detect: as before. Mark: not rung to a stopped person |
 | Reply from a colleague on Cc of an outreach email | Ends | Ends; nobody is stopped |
 | Forwarding webhook auto-send of an AI draft | Sent | Not sent to a stopped person (`skipped_replied`) |
-| Smartlead / Lemlist push | Pushed | Left out, reason `replied` |
+| Smartlead / Lemlist push | Pushed | Left out, reason `replied` (the pusher's and the list owner's stops) |
+| Work plan result auto-delivered to the lead (`skipReview`) | Sent | Not sent to a stopped person |
+| `send_email_from_sender` from a Resend or Outlook sender | Sent | Sent; not recorded as outreach and no lead lookup (only Gmail sends are recorded) |
 | Group email | Sent | Left out, counted; 503 if it cannot check |
 | A form post for somebody stopped | Enrolled | Not enrolled; a person brings them back |
 
-In off and detect, what is new: Gmail outreach sends are recorded (one detached write each), the generic email tool and the email API add an `AW-SentMessages` ledger record, the LinkedIn tool refuses do-not-contact leads named by list_id + lead_id, and the reply reader marks a window cut by the listing cap as not complete. The reply reader's outreach pass runs whenever the stop setting is detect or mark, even with `reply_opt_out_mode` off (it then only counts in detect; do-not-contact is still written only when `reply_opt_out_mode` is mark). Nobody is kept out, and the stop store is not read.
+In off and detect, what is new: Gmail outreach sends are recorded (one detached write each, also in off: a reply only counts when the email it answers was recorded at send time, so recording only from the switch to mark would leave every email sent before it unable to stop anybody), the generic email tool and the email API add an `AW-SentMessages` ledger record, and the reply reader marks a window cut by the listing cap as not complete. The LinkedIn and X tools behave exactly as before. The reply reader's outreach pass runs whenever the stop setting is detect or mark, even with `reply_opt_out_mode` off (it then only counts in detect; do-not-contact is still written only when `reply_opt_out_mode` is mark). In production `reply_opt_out_mode` is already mark (since 2026-12-18 02:02 IST), so the reply reader runs today either way. Nobody is kept out, and the stop store is not read.
 
 ### Edge cases
 
@@ -146,7 +150,7 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | **Our side** | | |
 | Deleted and imported again, or never in the CRM | Still stopped | A "deleted and imported again, or never a lead row at all" |
 | Display copy cannot be written | The stop holds; the copy is best effort | A "a display copy that cannot be written" |
-| Stop cannot be written | Reported failed; the reply is read again | A "the stop itself cannot be written"; D "a stop that cannot be written" |
+| Stop cannot be written | Reported failed; the reply is read again. The enrollment waits: no later sent email of it may end it (engagement or bounce) without the stop | A "the stop itself cannot be written"; D "a stop that cannot be written", "is never followed by an exit without it" |
 | Two instances record the same reply | One change | S "the same reply again changes nothing", "two instances recording at once" |
 | Stop cannot be read before a step | The step waits 30 minutes | D "when the stop cannot be read" |
 | Stop cannot be read on a direct send | 503 `replied_unverified` | J "refuses with its own code"; O "a check that fails refuses too" |
@@ -184,13 +188,17 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 | LinkedIn, named lead with a provider id only | Mark: refused, asks for the profile URL | A "mark: a named lead with a provider id only" |
 | LinkedIn send by profile URL only | Leads looked up by the URL as given and in its canonical form; another customer's lead says nothing | A "mark: no lead named: the lead is found by profile URL"; N "the profile URL is handed over" |
 | LinkedIn send by provider id only | Mark: refused, asks for the profile URL or the lead | A "mark: without a lead or a profile URL" |
-| LinkedIn in off / detect | As before, except a named do-not-contact lead; nothing looked up by URL | A "%s: as before this setting" |
+| LinkedIn in off / detect | Exactly as before: nothing read, nothing refused, a failing read changes nothing | A "%s: exactly as before this setting" |
 | X message to a stopped lead (by email or list_id + lead_id) | Mark: refused; named lead missing: refused; read error: refused; by handle alone: not checked | A "X messages to a lead"; twitterOutreach "send_dm to a lead who replied" |
 | Hot-lead call after a form post, stopped person | Not rung, `replied`; cannot read: `replied_unverified` | hotLeadCallService "somebody who replied to our outreach" |
-| Ten or more rows share the profile | Refused as unverified (ours may be missing) | A "so many rows share the profile" |
+| Many rows share the profile (up to 200 per URL form) | Paged through and judged | A "a profile shared by many rows"; crmDb.findLeadsBy "findLeadsByLinkedinPaged" |
+| More than 200 rows share the profile | Mark: refused, "more than 200 contacts share this LinkedIn profile" (reason `replied_unverified`, not "replied") | A "more rows share the profile than are read" |
 | **Pushes and group email** | | |
 | Smartlead push | Left out, `replied`, read again before each batch | M "somebody who replied"; engine "leaves out somebody who replied"; preview "leaves out and counts" |
 | Lemlist push | Left out, `replied`; read again before each contact | L |
+| A teammate pushes the owner's list | Stops of the pusher's and the list owner's scopes | W "a teammate's preview"; L "a teammate's push" |
+| Work plan result auto-delivered to a stopped lead | Mark: not sent, same refusal family | sendForReview.eng2650 "skipReview" |
+| Organisation deleted | Its stop rows go | org "deletes the organisation's reply-stop rows" |
 | Group email preview, prepare, send | Left out and counted the same in all three | K "people who replied to the customer's outreach" |
 | Newsletter segment after a sequence | Not added | U |
 | **Coming back** | | |
@@ -228,6 +236,7 @@ Test files: A `services/__tests__/outreachStop.test.ts`, S `services/__tests__/o
 16. **Clearing do-not-contact does not lift a stop,** and the other way round.
 17. **Two replies in the same second as the one a person saw** count as seen.
 18. **call_hubspot_api and call_attio_api are not checked:** an agent can still write to a stopped person through the customer's HubSpot or Attio (sequences, emails) with these raw API tools.
-19. **Changing the server secret (JWT secret) loses every stop and recorded send**; stops never expire otherwise.
-20. **A user's own stops go with the account only through the admin delete route**; an organisation's stops stay with the organisation when a member is deleted.
+19. **Hot-lead do-not-call keys depend on JWT_SECRET** (`voice/hotLeadCallDnc.ts`, untouched here): rotating it loses those. The reply stops no longer do.
+20. **Stops go with an account only through the admin delete route, and with an organisation through its delete route**; an organisation's stops stay when a member is deleted. Stops never expire otherwise.
+22. **More than 200 rows on one LinkedIn profile** (across every customer) refuse every agent LinkedIn send to it in mark until duplicates are removed.
 21. **Hot-lead call skip reasons** `replied` and `replied_unverified` have no label map in the backend; the portal may show them raw.
