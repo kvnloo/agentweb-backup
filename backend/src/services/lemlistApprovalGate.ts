@@ -42,6 +42,7 @@ const SKIP_WORDS: Record<string, string> = {
   no_email: 'with no email address',
   invalid_email: 'with an email address that is not valid',
   do_not_contact: 'marked do-not-contact or opted out',
+  replied: 'who replied to one of your outreach emails, so they get no more automated outreach',
   undeliverable: 'with an undeliverable email address',
   unverified: 'with an email address that is not verified',
   already_pushed: 'already added to this campaign',

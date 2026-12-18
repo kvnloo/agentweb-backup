@@ -35,6 +35,7 @@ import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEng
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { suppressBouncedAddress } from './bounceSuppression';
+import { isEnrollmentStopped } from './outreachStop';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
@@ -55,6 +56,12 @@ const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
  * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
  */
 const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
+/**
+ * ENG-3401: shown to the customer on an enrollment that ended because its lead's LinkedIn profile could not be checked for replies (exit reason reply_check_unavailable).
+ * True whether or not earlier steps of the sequence went out (only what came after is not sent), and the portal's own sentence for this reason with the cause added.
+ * It does not offer enrolling them again: an exited enrollment keeps the lead out of this sequence (getExistingEnrollment ignores only completed_no_sends).
+ */
+export const REPLY_CHECK_UNAVAILABLE_NOTE = 'Stopped: for three days in a row this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence.';
 /** See the catch below: two unreadable checks further apart than this are not one streak. */
 const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
 /** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
@@ -265,18 +272,19 @@ async function runDuePass(): Promise<DripPassStats> {
         const since = continuous ? Date.parse(enrollment.mailDeferredSince ?? '') : NaN;
         if (err.accountLevel) {
           // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
-          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds.
+          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds. Held as
+          // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS).toISOString();
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable').catch(() => {});
           console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its sending mailbox (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
           await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
-          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its sending mailbox could not be verified since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
+          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : 'its sending mailbox could not be verified'} since ${enrollment.mailDeferredSince} (${err.message}); no further email is sent to this lead from this sequence`);
           stats.exited++;
         } else {
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
           await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart').catch(() => {});
-          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (mailbox not verifiable)`);
+          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : 'mailbox not verifiable'})`);
         }
       } else if (err instanceof SenderLimitUnverifiedError) {
         // ENG-3401: the mailbox's limit could not be checked (settings unreadable, a limit that is not a whole number, the sender gone from the
@@ -375,6 +383,42 @@ async function processEnrollment(
   if (!lead || isDoNotContact(lead)) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${lead ? 'lead is marked do-not-contact' : 'lead no longer exists'}`);
     await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, lead ? ((lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed') : 'manual'); // a lead the bounce monitor wrote off exits as bounced
+    stats.exited++;
+    return;
+  }
+
+  // ENG-3401: nor one who replied to any outreach of ours (setting reply_stops_outreach_mode). When that cannot be read the step waits.
+  let stopped: boolean;
+  try {
+    stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }); // a LinkedIn step: by everyone on the lead's profile
+  } catch (err) {
+    const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
+    if ((err as Error)?.name === 'ProfileNotCheckable') {
+      // The lead's LinkedIn profile cannot be checked at all (more rows than one check reads, or a URL too long to look up): retrying does not change that, so the
+      // step waits up to 72 hours, on a streak of its own (profileCheckDeferredSince; same continuity rule as the mailbox's), then the enrollment ends with its
+      // own reason and a note.
+      const last = Date.parse(enrollment.profileCheckDeferredAt ?? '');
+      const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
+      const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
+      if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
+        await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+        console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
+        stats.exited++;
+        return;
+      }
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, continuous ? 'continue' : 'restart', undefined, 'profile');
+      console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
+      return;
+    }
+    // 'keep': a passing read error leaves the profile streak as it is (a profile that could not be checked before keeps counting towards its 72 hours); the
+    // mailbox was read this pass, so its streak of failed reads ends.
+    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep');
+    console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
+    return;
+  }
+  if (stopped) {
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead replied to an outreach email`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'replied');
     stats.exited++;
     return;
   }
@@ -708,6 +752,7 @@ async function sendEmailStep(
       subject,
       html: bodyHtml,
       headers: unsubscribeHeaders,
+      outreach: true,
       ...(correlationId ? { correlationId } : {}),
     });
   } catch (error) {

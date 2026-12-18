@@ -41,6 +41,8 @@ dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 
 // Get table prefix based on NODE_ENV (defaults to empty string for production)
 const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
+/** ENG-3401: tries for lead list keys a BatchGet leaves unprocessed (getLeadListOwners). */
+const LIST_OWNER_TRIES = 6;
 
 /**
  * ENG-2840 (W2-5a): the provider fetches of a CAPPED lead-history read (the MCP lead tools) go through ONE chain for the whole process: one at
@@ -8035,7 +8037,7 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any) => boolean | Promise<boolean>) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
@@ -8052,7 +8054,7 @@ export const crmDb = {
           ScanIndexForward: false,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        if (keep) { for (const item of result.Items || []) if (await keep(item)) items.push(item); }
+        if (keep) { const page = result.Items || []; for (const item of page) if (await keep(item, page)) items.push(item); }
         else items.push(...(result.Items || []));
         startKey = result.LastEvaluatedKey;
         if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
@@ -8080,6 +8082,77 @@ export const crmDb = {
       return result.Items || [];
     } catch (error) {
       handleDynamoDbError(error, 'findLeadsByLinkedin');
+      throw error;
+    }
+  },
+
+  /**
+   * ENG-3401: lead rows whose stored linkedin is exactly this value, walked through LinkedinLookupIndex in pages of `pageSize` rows with a read budget of
+   * `maxRows` rows. `attributes`, when given, trims what each row returns (it does not lower the read cost: a query is charged by the index items it reads).
+   * `complete` is false only when more rows exist past the budget: after `maxRows` rows one probe of a single row tells "exactly the budget" from "more".
+   */
+  async findLeadsByLinkedinPaged(
+    linkedin: string,
+    opts: { pageSize?: number; maxRows?: number; attributes?: string[] } = {},
+  ): Promise<{ items: any[]; complete: boolean }> {
+    const value = (linkedin ?? '').trim();
+    if (!value) return { items: [], complete: true };
+    const pageSize = opts.pageSize ?? 100;
+    const maxRows = opts.maxRows ?? 2000;
+    const names = opts.attributes?.length ? Object.fromEntries(opts.attributes.map((a, i) => [`#p${i}`, a])) : undefined;
+    try {
+      const items: any[] = [];
+      let startKey: any = undefined;
+      do {
+        const probe = items.length >= maxRows;
+        const result: any = await dynamodb.query({
+          TableName: `${TABLE_PREFIX}AW-Leads`,
+          IndexName: 'LinkedinLookupIndex',
+          KeyConditionExpression: '#lk = :linkedin',
+          ExpressionAttributeValues: { ':linkedin': value },
+          ExpressionAttributeNames: { '#lk': 'linkedin', ...(names ?? {}) },
+          ...(names ? { ProjectionExpression: Object.keys(names).join(', ') } : {}),
+          ScanIndexForward: false,
+          Limit: probe ? 1 : Math.min(pageSize, maxRows - items.length),
+          ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+        }).promise();
+        const rows: any[] = result.Items || [];
+        if (probe) return rows.length > 0 || result.LastEvaluatedKey ? { items, complete: false } : { items, complete: true };
+        items.push(...rows);
+        startKey = result.LastEvaluatedKey;
+      } while (startKey);
+      return { items, complete: true };
+    } catch (error) {
+      handleDynamoDbError(error, 'findLeadsByLinkedinPaged');
+      throw error;
+    }
+  },
+
+  /**
+   * ENG-3401: the owner (`userId`) of each of these lead lists, read with BatchGetItem (at most 100 keys a call, only listId and userId), keys left unprocessed
+   * retried (LIST_OWNER_TRIES tries in all, with a doubling wait). A list that does not exist maps to undefined. Throws when a read fails or keys stay unprocessed.
+   */
+  async getLeadListOwners(listIds: string[]): Promise<Map<string, string | undefined>> {
+    const ids = [...new Set(listIds.filter((l) => typeof l === 'string' && l !== ''))];
+    const owners = new Map<string, string | undefined>(ids.map((l) => [l, undefined]));
+    const table = `${TABLE_PREFIX}AW-LeadLists`;
+    try {
+      for (let i = 0; i < ids.length; i += 100) {
+        let keys: Array<{ listId: string }> = ids.slice(i, i + 100).map((listId) => ({ listId }));
+        for (let attempt = 0; keys.length > 0; attempt++) {
+          // Six tries; waits of 50, 100, 200, 400 and 800 ms between them (about 1.55 s in all), then it throws.
+          if (attempt >= LIST_OWNER_TRIES) throw new Error('Some lead list owners could not be read');
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** (attempt - 1)));
+          const result: any = await dynamodb.batchGet({
+            RequestItems: { [table]: { Keys: keys, ProjectionExpression: 'listId, #u', ExpressionAttributeNames: { '#u': 'userId' } } },
+          }).promise();
+          for (const item of result.Responses?.[table] ?? []) owners.set(item.listId, typeof item.userId === 'string' && item.userId ? item.userId : undefined);
+          keys = result.UnprocessedKeys?.[table]?.Keys ?? [];
+        }
+      }
+      return owners;
+    } catch (error) {
+      handleDynamoDbError(error, 'getLeadListOwners');
       throw error;
     }
   },
@@ -11694,6 +11767,28 @@ export const crmDb = {
     } catch (err) {
       if (isConditionalFailure(err)) return null;
       handleDynamoDbError(err, 'claimLeadEmailDraft');
+      throw err;
+    }
+  },
+
+  /**
+   * ENG-3401: the display copy of a reply stop on a lead (the stop itself is a row of its own, services/outreachStopStore). Written only while the row exists and still
+   * has the address that was read, so a copy never lands on a contact whose address changed; null removes it. False when the row changed. Touches only `outreachStop`
+   * (no updatedAt, like claimLeadEmailDraft).
+   */
+  async setLeadOutreachStop(read: { listId: string; leadId: string; email?: string }, stop: { at: string; kind: string } | null): Promise<boolean> {
+    try {
+      await dynamodb.update({
+        TableName: `${TABLE_PREFIX}AW-Leads`,
+        Key: { listId: read.listId, leadId: read.leadId },
+        UpdateExpression: stop ? 'SET outreachStop = :stop' : 'REMOVE outreachStop',
+        ConditionExpression: `attribute_exists(leadId) AND ${read.email !== undefined ? 'email = :email' : 'attribute_not_exists(email)'}`,
+        ...(stop || read.email !== undefined ? { ExpressionAttributeValues: { ...(stop ? { ':stop': stop } : {}), ...(read.email !== undefined ? { ':email': read.email } : {}) } } : {}),
+      }).promise();
+      return true;
+    } catch (err) {
+      if (isConditionalFailure(err)) return false;
+      handleDynamoDbError(err, 'setLeadOutreachStop');
       throw err;
     }
   },

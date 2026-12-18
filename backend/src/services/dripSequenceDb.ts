@@ -86,11 +86,14 @@ export type ExitReason =
   | 'completed_no_sends'
   | 'converted'
   | 'engagement'
+  | 'replied' // to another outreach email of ours (services/outreachStop)
   | 'unsubscribed'
   | 'bounced'
   | 'manual'
   | 'not_messageable'
-  | 'account_disconnected';
+  | 'account_disconnected'
+  /** ENG-3401: a LinkedIn step's profile could not be checked for replies to our outreach for 72 hours (see `exitNote`). */
+  | 'reply_check_unavailable';
 
 export type SequenceChannel = 'email' | 'linkedin';
 
@@ -236,6 +239,8 @@ export interface SequenceEnrollment {
   nextSendAt: string;      // ISO — when to send the next step
   status: EnrollmentStatus;
   exitReason?: ExitReason;
+  /** ENG-3401: a sentence for the customer on why the enrollment ended, when the exit reason alone does not say it. */
+  exitNote?: string;
 
   claimedAt?: string;      // ISO — set while a worker instance is sending this
                            // enrollment's step; self-heals after the stale
@@ -253,13 +258,21 @@ export interface SequenceEnrollment {
   mailDeferredSince?: string;
   /** When the mailbox was last found unreadable: the unreadable streak is continuous only while this keeps up (see the worker). */
   mailDeferredAt?: string;
+  /**
+   * ENG-3401: like mailDeferredSince and mailDeferredAt, for a LinkedIn step whose lead's profile could not be checked for replies to our outreach (too many
+   * rows share it, or its address is too long): a streak of its own; after 72 hours the enrollment ends (reply_check_unavailable).
+   */
+  profileCheckDeferredSince?: string;
+  profileCheckDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
   /**
-   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account) or
-   * `sender_check_unavailable` (that could not be checked). Since when: `heldAt`. Cleared by the next snooze for another reason, or when the step goes out.
+   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account),
+   * `sender_check_unavailable` (that could not be checked) or `mailbox_unreadable` (the sending mailbox cannot be read at all, so whether the lead replied is
+   * unknown; retried every few hours and never a reason to stop the enrollment). Since when: `heldAt`, the time the CURRENT reason began (a hold for another
+   * reason starts it again). Cleared by the next snooze for another reason, or when the step goes out.
    */
-  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable';
+  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable' | 'mailbox_unreadable';
   heldAt?: string;
 }
 
@@ -609,9 +622,11 @@ async function enrollLead(input: CreateEnrollmentInput): Promise<SequenceEnrollm
  */
 async function bulkEnroll(
   inputs: CreateEnrollmentInput[],
-): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[] }> {
+): Promise<{ enrolled: number; skipped: number; enrolledLeadIds: string[]; skippedReplied?: number; skippedNotInterested?: number; skippedNote?: string }> {
   let enrolled = 0;
   let skipped = 0;
+  const leftOut = { replied: 0, not_interested: 0 };
+  const stopOf = await stopCheck(inputs);
   const enrolledLeadIds: string[] = [];
 
   for (const input of inputs) {
@@ -628,6 +643,12 @@ async function bulkEnroll(
       skipped++;
       continue;
     }
+    const stop = stopOf?.(input);
+    if (stop) {
+      skipped++;
+      leftOut[stop]++;
+      continue;
+    }
     const result = await enrollLead(input);
     if (!result) {
       skipped++;
@@ -637,7 +658,29 @@ async function bulkEnroll(
     enrolledLeadIds.push(input.leadId);
   }
 
-  return { enrolled, skipped, enrolledLeadIds };
+  if (leftOut.replied + leftOut.not_interested === 0) return { enrolled, skipped, enrolledLeadIds };
+  const { leftOutNote } = await import('./outreachStop');
+  return {
+    enrolled, skipped, enrolledLeadIds,
+    ...(leftOut.replied ? { skippedReplied: leftOut.replied } : {}),
+    ...(leftOut.not_interested ? { skippedNotInterested: leftOut.not_interested } : {}),
+    skippedNote: leftOutNote(leftOut.replied, leftOut.not_interested),
+  };
+}
+
+/**
+ * ENG-3401: who replied to our outreach is not enrolled, however the enrolment came (a form post too: anybody can post one with anybody's address), until a person
+ * brings them back (services/outreachStop, imported here because that module reads the CRM). One batch read for all of them. Null when nobody is stopped.
+ */
+async function stopCheck(inputs: CreateEnrollmentInput[]) {
+  if (inputs.length === 0) return null;
+  return (await import('./outreachStop')).enrollmentStops(inputs[0].userId, inputs);
+}
+
+/** enrollLead for a caller with one lead: null also when the person replied to our outreach. */
+async function enrollOneLead(input: CreateEnrollmentInput): Promise<SequenceEnrollment | null> {
+  if ((await stopCheck([input]))?.(input)) return null;
+  return enrollLead(input);
 }
 
 /**
@@ -769,21 +812,68 @@ async function getAllDueEnrollments(): Promise<SequenceEnrollment[]> {
 async function snoozeEnrollment(
   enrollmentId: string,
   retryAt: string,
-  /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
-  mailboxUnreadable?: 'continue' | 'restart' | boolean,
+  /**
+   * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
+   * streak now; 'keep' (a passing error after this pass read the sending mailbox) ends the mailbox streak and a `mailbox_unreadable` hold, and leaves the
+   * profile streak and every other hold as they are (see below).
+   */
+  mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
+  /**
+   * Whose streak `mailboxUnreadable` is about: the sending mailbox, or the lead's profile, for replies to our outreach (ENG-3401). Each cause has a streak of its
+   * own. The mailbox is checked first in a pass, so a profile streak ends the mailbox's (it was read); a mailbox streak leaves the profile's as it is (not reached).
+   */
+  unreadable: 'mailbox' | 'profile' = 'mailbox',
 ): Promise<void> {
+  if (mailboxUnreadable === 'keep') {
+    // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over, and so is the streak of failed reads: a later
+    // unreadable message starts a streak of its own, never one that began before this read. The profile streak (this pass could not tell either way) and any other hold stay.
+    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt';
+    try {
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: `SET nextSendAt = :next ${ended}, heldReason, heldAt`,
+        ConditionExpression: 'heldReason = :mailbox',
+        ExpressionAttributeValues: { ':next': retryAt, ':mailbox': 'mailbox_unreadable' },
+      }).promise();
+    } catch (err: any) {
+      if (err?.code !== 'ConditionalCheckFailedException') throw err;
+      await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: `SET nextSendAt = :next ${ended}`, ExpressionAttributeValues: { ':next': retryAt } }).promise();
+    }
+    return;
+  }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
+  if (heldReason && !streak) {
+    // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable
+    // streaks: they count only a continuous run of unreadable checks, and this wait is not one (a mailbox that cannot be read at all never stops the enrollment).
+    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
+    const values = { ':next': retryAt, ':now': now(), ':why': heldReason };
+    try {
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) ${ended}`,
+        ConditionExpression: 'heldReason = :why',
+        ExpressionAttributeValues: values,
+      }).promise();
+    } catch (err: any) {
+      if (err?.code !== 'ConditionalCheckFailedException') throw err;
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
+        UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now ${ended}`,
+        ExpressionAttributeValues: values,
+      }).promise();
+    }
+    return;
+  }
+  const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt, heldReason, heldAt`
-      : heldReason
-        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt'
-        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
-    ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
+      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
+      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }).promise();
 }
 
@@ -948,8 +1038,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -966,20 +1056,24 @@ async function completeEnrollment(
   channel: SequenceChannel = 'email',
   /** See advanceEnrollment: false when the final step was skipped, not sent. */
   delivered: boolean = true,
+  /** ENG-3401: written as `exitNote` only when given (every other exit writes exactly what it did before). */
+  exitNote?: string,
 ): Promise<void> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const note = exitNote ? ', exitNote = :note' : '';
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt, heldReason, heldAt`
-      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt, heldReason, heldAt',
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt`
+      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt`,
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
       ':reason': exitReason,
       ':ts': now(),
       ...(delivered ? { ':sent': now() } : {}),
+      ...(exitNote ? { ':note': exitNote } : {}),
     },
   }).promise();
 }
@@ -1033,6 +1127,8 @@ async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
 async function exitEnrollment(
   enrollmentId: string,
   exitReason: ExitReason,
+  /** ENG-3401: the customer-facing sentence, stored as `exitNote`. */
+  exitNote?: string,
 ): Promise<void> {
   const finalStatus: EnrollmentStatus =
     exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
@@ -1040,7 +1136,7 @@ async function exitEnrollment(
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
   // `delivered` flag was added without reaching it.
-  await completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false);
+  await completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote);
 }
 
 async function getEnrollmentStats(sequenceId: string): Promise<{
@@ -1133,7 +1229,7 @@ export const dripSequenceDb = {
   getAllSequencesByTriggerType,
 
   // Enrollments
-  enrollLead,
+  enrollLead: enrollOneLead,
   bulkEnroll,
   getEnrollment,
   getActiveEnrollment,
