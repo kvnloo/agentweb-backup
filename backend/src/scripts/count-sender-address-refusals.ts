@@ -40,7 +40,9 @@ export function countRefusals(users: User[], settings: Array<{ settingName: stri
     if (!plainAddressDomain(address)) return 'address_not_plain';
     const user = byId.get(userId);
     if (!user) return 'account_not_found';
-    const owned = new Set([...ownedSendingDomains(user), ...((user.orgId && orgDomains.get(user.orgId)) || [])]);
+    // AgentWeb's own domains count only from the account's own record (or for staff), never from a teammate's.
+    const teamDomains = [...((user.orgId && orgDomains.get(user.orgId)) || [])].filter((d) => !isAgentWebDomain(d));
+    const owned = new Set([...ownedSendingDomains(user), ...teamDomains]);
     const domain = plainAddressDomain(address)!;
     if (user.isAdmin === true && isAgentWebDomain(domain)) owned.add(domain); // AgentWeb staff send from AgentWeb's own domains
     if (!senderAddressProblemFor(owned, address, name)) return null;

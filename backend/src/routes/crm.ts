@@ -280,7 +280,7 @@ import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
-import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, holderRowLetsRegister, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6158,21 +6158,28 @@ router.post('/email-domain', async (req: Request, res: Response) => {
 
     assertRegistrableDomain(normalizedDomain);
 
+    const user = await userDb.getUserById(userId);
+    const account = { userId, orgId: user?.orgId };
+    // ENG-3401: the same "already registered" answer as POST /email-domains, whatever the case it was stored in.
+    const alreadyOwned = getEffectiveDomains(user).find((d: SenderDomainEntry) => d.domain?.trim().toLowerCase() === normalizedDomain);
+    if (alreadyOwned) {
+      return res.status(409).json({ message: 'You have already registered this domain', domain: alreadyOwned });
+    }
+
     // Check if another user already has this domain — fast-fail UX check only (eventually
     // consistent scan, TOCTOU-prone on its own); claimForRegistration() below is the actual
     // cross-user correctness guarantee (ENG-265: this legacy singular route previously bypassed
     // that protocol entirely, letting it race the plural route's own protection).
+    // ENG-3401: when the holder row lets this account register it, the row decides, not other records.
     const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
-    if (otherUserWithDomain) {
+    if (otherUserWithDomain && !(await holderRowLetsRegister(normalizedDomain, account))) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
-    const user = await userDb.getUserById(userId);
-    const account = { userId, orgId: user?.orgId };
     // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
     const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
-    plan.claimKept = await claimForRegistration(normalizedDomain, userId);
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account);
 
     try {
       const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
@@ -6440,7 +6447,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     // counts toward the cap and can't be "re-registered" as a spurious duplicate.
     const effectiveDomains: SenderDomainEntry[] = getEffectiveDomains(user);
 
-    const alreadyOwned = effectiveDomains.find((d: SenderDomainEntry) => d.domain === normalizedDomain);
+    const alreadyOwned = effectiveDomains.find((d: SenderDomainEntry) => d.domain?.trim().toLowerCase() === normalizedDomain);
     if (alreadyOwned) {
       return res.status(409).json({ message: 'You have already registered this domain', domain: alreadyOwned });
     }
@@ -6458,19 +6465,20 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     // Check if another user already has this domain (legacy scalar or emailDomains[]).
     // This is a fast-fail UX check only (eventually-consistent scan, TOCTOU-prone on its
     // own) — claimForRegistration() below is the actual cross-user correctness guarantee.
+    // ENG-3401: when the holder row lets this account register it, the row decides, not other records.
+    const account = { userId, orgId: user?.orgId };
     const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
-    if (otherUserWithDomain) {
+    if (otherUserWithDomain && !(await holderRowLetsRegister(normalizedDomain, account))) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
     // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
-    const account = { userId, orgId: user?.orgId };
     const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
 
     // ENG-265: atomic global claim — makes cross-user "first writer wins" actually hold even
     // when two different users' requests race past the scan check above at the same time.
-    plan.claimKept = await claimForRegistration(normalizedDomain, userId);
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account);
 
     try {
       const alreadyExists = plan.kind === 'take';

@@ -8,11 +8,11 @@
  * - Its domain is one the account may use: decided by the domain's holder row when it has one (emailDomainClaimService.mayUseHeldDomain), else
  *   by the domain being registered to the account (emailDomains[], or the legacy emailDomain) or to a member of its organization. Records of
  *   Fathom draft accounts count for nothing. Public mail domains are never accepted; AgentWeb's own domains only for AgentWeb staff (isAdmin) and
- *   for accounts the same rule lets use them. A subdomain, parent domain or look-alike of a registered domain is a different domain and is refused:
+ *   for an account whose own record has them (not a teammate's record, not a holder row). A subdomain, parent domain or look-alike of a registered domain is a different domain and is refused:
  *   Resend verifies each on its own.
  * - The display name, if any, has no line break, control character, angle bracket, encoded word (`=?`) or text-direction override, and any
  *   email address written in it (an at-sign followed by a domain, after Unicode normalization) is on one of those same domains; an at-sign with a
- *   non-ASCII dot anywhere in the name is refused. Every other name keeps working; formatFromLine quotes the ones that need it.
+ *   non-ASCII dot anywhere in the name, or with a non-ASCII character in the text that follows it, is refused. Every other name keeps working; formatFromLine quotes the ones that need it.
  *
  * Anything that cannot be confirmed (the account cannot be read) is refused. Connected mailboxes (Gmail, Outlook) are not judged here: their
  * provider sends as the signed-in mailbox whatever From is asked for.
@@ -104,6 +104,9 @@ function addressDomainsInName(name: string): string[] {
   return [...new Set([...normalizedName(name).matchAll(/@([^\s@"'(),;:[\]\\]+\.[^\s@"'(),;:[\]\\]+)/g)].map((m) => m[1].replace(/\.+$/, '')))];
 }
 const normalizedName = (name: string) => name.replace(INVISIBLE, '').normalize('NFKC').toLowerCase();
+/** What follows an at-sign (or a look-alike of one) in a name, up to a space or punctuation. */
+const AT_TOKEN = /[@\uFF20\uFE6B]([^\s@\uFF20\uFE6B"'(),;:[\]\\<>]*)/g;
+const nonAsciiAfterAt = (s: string) => [...s.matchAll(AT_TOKEN)].some((m) => /[^\x00-\x7F]/.test(m[1]));
 
 const NAME_HAS_ADDRESS = 'Not sent: the sender name contains an email address that is not on a sending domain registered to your account. Use a plain name.';
 
@@ -117,21 +120,27 @@ function formProblem(address: unknown, name: unknown): string | null {
   }
   if (isPublicMailDomain(domain)) return `Not sent: ${publicMailDomainAdvice(domain)}`; // the domain and not the address: refusals are logged on some paths
   if (typeof name === 'string' && normalizedName(name).includes('@')) {
-    if (DOT_LIKE.test(normalizedName(name))) return NAME_HAS_ADDRESS;
+    const norm = normalizedName(name);
+    if (DOT_LIKE.test(norm) || nonAsciiAfterAt(name.replace(INVISIBLE, '')) || nonAsciiAfterAt(norm)) return NAME_HAS_ADDRESS;
     const inName = addressDomainsInName(name);
     if (inName.length > MAX_NAME_DOMAINS || inName.some((d) => !DOMAIN.test(d) || isPublicMailDomain(d))) return NAME_HAS_ADDRESS;
   }
   return null;
 }
 
-/** The rule itself, for a known set of domains: why this address and name may not be used, or null. */
-export function senderAddressProblemFor(owned: Set<string>, address: unknown, name: unknown): string | null {
+/** Why a domain with a holder row may not be used by this account: given up, or kept by another account or organization. */
+export type HeldDomainRefusal = 'released' | 'held_elsewhere';
+
+/** The rule itself, for a known set of domains: why this address and name may not be used, or null. `held`: why the address's domain, if it has a holder row, was refused. */
+export function senderAddressProblemFor(owned: Set<string>, address: unknown, name: unknown, held?: HeldDomainRefusal): string | null {
   const early = formProblem(address, name);
   if (early) return early;
   const domain = plainAddressDomain(address)!;
   if (!owned.has(domain)) {
     const reserved = reservedDomainProblem(domain);
     if (reserved) return `Not sent: ${reserved.message}`;
+    if (held === 'released') return `Not sent: ${domain} was removed as a sending domain in AgentWeb. If it is yours, register it again in the CRM; otherwise pick a sender on one of your own sending domains.`;
+    if (held === 'held_elsewhere') return `Not sent: ${domain} is registered to another account or organization in AgentWeb. Pick a sender on one of your own sending domains, or contact support@agentweb.pro if the domain is yours.`;
     return `Not sent: the sender address is not on a sending domain registered to your account. Register ${domain} as a sending domain in the CRM, or pick another sender.`;
   }
   if (typeof name === 'string' && addressDomainsInName(name).some((d) => !owned.has(d))) return NAME_HAS_ADDRESS;
@@ -149,8 +158,9 @@ export async function sendingDomainsOf(user: Account | null | undefined): Promis
  * Why this account may not send from this address and name through AgentWeb's Resend account, or null when it may. A failed read refuses (see
  * isSenderCheckFailure). `loaded`: the account's record when the caller already has it, so that it is not read again.
  *
- * Per domain (the address's, and any written in the name): a domain with a holder row is decided by that row alone (mayUseHeldDomain); a domain without one
- * (registered before holder rows existed) by the account's own record and its current teammates' records.
+ * Per domain (the address's, and any written in the name): AgentWeb's own domains only for AgentWeb staff and for an account whose own record has them (never a
+ * teammate's record or a holder row); any other domain with a holder row is decided by that row alone (mayUseHeldDomain); a domain without one (registered
+ * before holder rows existed) by the account's own record and its current teammates' records.
  */
 export async function senderAddressProblem(userId: string | undefined, address: unknown, name?: unknown, loaded?: Account | null): Promise<string | null> {
   const early = formProblem(address, name);
@@ -163,13 +173,16 @@ export async function senderAddressProblem(userId: string | undefined, address: 
     const allowed = new Set<string>();
     const own = ownedSendingDomains(user);
     let records: Set<string> | null = null; // the teammates' too, read only when needed
-    for (const d of new Set([plainAddressDomain(address)!, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
-      if (user.isAdmin === true && isAgentWebDomain(d)) { allowed.add(d); continue; } // AgentWeb staff send from AgentWeb's own domains
+    let held: HeldDomainRefusal | undefined;
+    const addressDomain = plainAddressDomain(address)!;
+    for (const d of new Set([addressDomain, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
+      if (isAgentWebDomain(d)) { if (user.isAdmin === true || own.has(d)) allowed.add(d); continue; } // staff, or the account's own record: nothing else
       const holder = await emailDomainHolder(d);
       const ok = holder ? await mayUseHeldDomain(holder, account) : own.has(d) || (records ??= await sendingDomainsOf(user)).has(d);
       if (ok) allowed.add(d);
+      else if (holder && d === addressDomain) held = holder.released ? 'released' : 'held_elsewhere';
     }
-    return senderAddressProblemFor(allowed, address, name);
+    return senderAddressProblemFor(allowed, address, name, held);
   } catch (e) {
     console.error('[senderAddressPolicy] could not read the account, refusing the sender:', e instanceof Error ? e.message : e);
     return UNCONFIRMED;

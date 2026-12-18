@@ -1147,11 +1147,14 @@ export interface RegistrationStatus {
   chatSessionCount?: number;
 }
 
-/** ENG-3401: the sending domains on an account's record (loaded on use: the policy module imports this one). */
+/**
+ * ENG-3401: the domains written on an account's record, from the raw fields: also a Fathom draft account's (whose record grants nothing, but whose claims and
+ * holder rows must still be freed when it is deleted).
+ */
 async function sendingDomainsOfAccount(user: User): Promise<string[]> {
   if (!user.emailDomain && !user.emailDomains?.length) return [];
   const { ownedSendingDomains } = await import('./senderAddressPolicy');
-  return [...ownedSendingDomains(user)];
+  return [...ownedSendingDomains({ emailDomain: user.emailDomain, emailDomains: user.emailDomains })];
 }
 
 export class UserDB {

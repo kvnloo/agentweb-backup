@@ -4,7 +4,7 @@
  * - on one account's record: a row for that account alone (it and, while it is in an organization, that organization's current members may use it);
  * - on two or more accounts' records, all members of one organization that exists: a row for that organization;
  * - anything else is listed for a person to decide, and nothing is written for it.
- * Public mail domains get no row. Fathom draft accounts (system-created) count for nothing; they are listed with how many domains their records name.
+ * Public mail domains and AgentWeb's own domains get no row. Fathom draft accounts (system-created) count for nothing; they are listed with how many domains their records name.
  *
  * It also lists every domain that two or more accounts have on their records, or that accounts in two organizations have.
  *
@@ -16,7 +16,7 @@
 import AWS from 'aws-sdk';
 import { createHash, randomUUID } from 'crypto';
 import { ownedSendingDomains } from '../services/senderAddressPolicy';
-import { isPublicMailDomain } from '../services/publicMailDomains';
+import { isAgentWebDomain, isPublicMailDomain } from '../services/publicMailDomains';
 import { paginatedQuery, paginatedScan } from '../utils/dynamoPagination';
 
 const PARTITION = '__system__:emailDomainClaims';
@@ -52,7 +52,8 @@ export function planHolderBackfill(users: User[], existingHolders: Set<string>, 
   for (const [domain, accounts] of [...byDomain.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (accounts.length > 1) shared.push({ domain, accounts });
     if (existingHolders.has(domain)) { plans.push({ domain, decision: 'exists' }); continue; }
-    if (isPublicMailDomain(domain)) { plans.push({ domain, decision: 'reserved' }); continue; } // nobody sends from it through Resend: no holder
+    // Public mail domains: nobody sends from them through Resend. AgentWeb's own: decided by staff and the account's own record only, never a row.
+    if (isPublicMailDomain(domain) || isAgentWebDomain(domain)) { plans.push({ domain, decision: 'reserved' }); continue; }
     const orgIds = new Set(accounts.map((a) => a.orgId));
     if (accounts.length === 1) {
       plans.push({ domain, decision: 'write', holderUserId: accounts[0].userId }); // the account alone: its current teammates still may, as today

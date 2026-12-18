@@ -170,6 +170,27 @@ export async function moveEmailDomainClaim(normalizedDomain: string, userId: str
     .promise();
 }
 
+/**
+ * ENG-3401: a registration the holder row allows takes over a finished claim another account holds (a former member's, say): an unfinished claim of this
+ * account, written only if the claim is still that account's and finished. False when it is not.
+ */
+export async function takeOverEmailDomainClaim(normalizedDomain: string, userId: string, previousOwner: string): Promise<boolean> {
+  try {
+    await client()
+      .put({
+        TableName: CONFIGS_TABLE,
+        Item: { userId: CLAIM_PARTITION, configId: claimConfigId(normalizedDomain), ownerUserId: userId, claimedAt: new Date().toISOString() },
+        ConditionExpression: 'ownerUserId = :previousOwner AND confirmed = :confirmed',
+        ExpressionAttributeValues: { ':previousOwner': previousOwner, ':confirmed': true },
+      })
+      .promise();
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
 /** ENG-3401: an account re-registering a domain whose finished claim it already holds keeps that claim; only its time is renewed. False when it is not theirs. */
 export async function refreshEmailDomainClaim(normalizedDomain: string, userId: string): Promise<boolean> {
   try {
@@ -235,10 +256,13 @@ export class EmailDomainHolderChangedError extends Error {
 /**
  * May this account send from (and take up) a domain with this holder row? An organization's domain: its current members. One account's: that account, and
  * the current members of the organization that account is in now (looked up, so leaving ends it without a write). An organization that no longer exists:
- * read as the account's alone. A domain given up: nobody. A failed read throws.
+ * read as the account's alone. A domain given up: nobody. A row naming a Fathom draft account (created by the onboarding automation): nobody. A failed read
+ * throws.
  */
 export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { userId?: string; orgId?: string | null }): Promise<boolean> {
   if (holder.released) return false;
+  const holderAccount = await userDb.getUserById(holder.holderUserId);
+  if ((holderAccount as { fathomDraftAccount?: unknown } | undefined)?.fathomDraftAccount) return false;
   if (holder.orgId) {
     if (account.orgId === holder.orgId) return true;
     if (await orgDb.getOrgById(holder.orgId)) return false;
@@ -246,18 +270,47 @@ export async function mayUseHeldDomain(holder: EmailDomainHolder, account: { use
   }
   if (account.userId && holder.holderUserId === account.userId) return true;
   if (!account.orgId) return false;
-  const holderAccount = await userDb.getUserById(holder.holderUserId);
   return !!holderAccount?.orgId && holderAccount.orgId === account.orgId;
+}
+
+/**
+ * May this account register again a domain that was given up? A row naming an organization that still exists: its current members. Otherwise (no
+ * organization, or one that no longer exists) only the account the row names, not its teammates.
+ */
+export async function mayRegisterGivenUpDomain(holder: EmailDomainHolder, account: { userId?: string; orgId?: string | null }): Promise<boolean> {
+  if (holder.orgId && (await orgDb.getOrgById(holder.orgId))) return account.orgId === holder.orgId;
+  return !!account.userId && holder.holderUserId === account.userId;
+}
+
+/**
+ * Before a registration that keeps the holder row finishes: the row is still the one the decision was read from and was not given up meanwhile. Checked with a
+ * conditional write that changes nothing the rules read (a release does not change writeId, so the release itself is checked). Throws
+ * EmailDomainHolderChangedError when it changed.
+ */
+export async function confirmEmailDomainHolderUnchanged(normalizedDomain: string, expected: EmailDomainHolderVersion): Promise<void> {
+  if (expected === null) return; // no row was kept
+  const condition = expected === ''
+    ? { ConditionExpression: 'attribute_exists(configId) AND attribute_not_exists(writeId) AND attribute_not_exists(released)' }
+    : { ConditionExpression: 'writeId = :writeId AND attribute_not_exists(released)', ExpressionAttributeValues: { ':writeId': expected } };
+  try {
+    await client()
+      .update({ TableName: CONFIGS_TABLE, Key: holderKey(normalizedDomain), UpdateExpression: 'SET checkedAt = :now', ...condition, ExpressionAttributeValues: { ...(condition.ExpressionAttributeValues ?? {}), ':now': new Date().toISOString() } })
+      .promise();
+  } catch (err: any) {
+    if (err?.code === 'ConditionalCheckFailedException') throw new EmailDomainHolderChangedError(normalizedDomain);
+    throw err;
+  }
 }
 
 /** What recordEmailDomainHolder replaced, so that a registration that fails afterwards can put it back. */
 export interface EmailDomainHolderWrite { previous: AWS.DynamoDB.DocumentClient.AttributeMap | null; writeId: string }
 
 /**
- * Writes the holder row for this account: its organization if it is in one, else the account alone. Only over the row the decision was made from (`expected`,
- * from readEmailDomainHolder); when it has changed since, nothing is written and EmailDomainHolderChangedError is thrown. A failed read or write throws.
+ * Writes the holder row for this account: its organization if it is in one (unless `alone`), else the account alone. Only over the row the decision was made
+ * from (`expected`, from readEmailDomainHolder); when it has changed since, nothing is written and EmailDomainHolderChangedError is thrown. A failed read or
+ * write throws.
  */
-export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, expected: EmailDomainHolderVersion): Promise<EmailDomainHolderWrite> {
+export async function recordEmailDomainHolder(normalizedDomain: string, account: Account, expected: EmailDomainHolderVersion, opts: { alone?: boolean } = {}): Promise<EmailDomainHolderWrite> {
   const previous = await holderRow(normalizedDomain);
   if (versionOf(previous) !== expected) throw new EmailDomainHolderChangedError(normalizedDomain);
   const writeId = randomUUID();
@@ -268,7 +321,7 @@ export async function recordEmailDomainHolder(normalizedDomain: string, account:
       : { ConditionExpression: 'writeId = :writeId', ExpressionAttributeValues: { ':writeId': expected } };
   try {
     await client()
-      .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(account.orgId ? { orgId: account.orgId } : {}), recordedAt: new Date().toISOString(), writeId }, ...unchanged })
+      .put({ TableName: CONFIGS_TABLE, Item: { ...holderKey(normalizedDomain), holderUserId: account.userId, ...(account.orgId && !opts.alone ? { orgId: account.orgId } : {}), recordedAt: new Date().toISOString(), writeId }, ...unchanged })
       .promise();
   } catch (err: any) {
     if (err?.code === 'ConditionalCheckFailedException') throw new EmailDomainHolderChangedError(normalizedDomain);
