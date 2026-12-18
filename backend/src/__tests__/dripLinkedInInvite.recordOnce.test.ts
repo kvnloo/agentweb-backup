@@ -4,11 +4,17 @@
  * earlier attempt) and recorded the request again from its stale copy of the lead, as an id-less record. A record with LinkedIn's id after an id-less one
  * was a second "request sent" entry on the timeline; an id-less one after A's rewrote the contact's sent date and the cached request's id.
  *
+ * The review of ENG-3261 (M2): a pass records a request claim of its own step only while it still holds the enrollment's claim. B, having outlived its
+ * claim, records nothing: the server holding the enrollment's claim (A sending it, or C after A's claim went stale) is the one that records. When C recorded
+ * it without LinkedIn's id while A was still waiting for LinkedIn's answer, A's record puts the id on C's entry (m1), so a later re-mirror by id (the
+ * reconciliation, Emma's send-time check) adds nothing.
+ *
  * The real connection-request step and the real CRM mirror; LinkedIn is faked, and the contact store is in memory with the table's compare-and-swap append
- * (crmDb.addLeadEngagement's expectedUpdatedAt). The request claims keep the table's promises, as in dripSequenceWorker.linkedInInvite.test.ts.
+ * (crmDb.addLeadEngagement's expectedUpdatedAt, crmDb.setLeadEngagementInvitationId). The request claims keep the table's promises, as in
+ * dripSequenceWorker.linkedInInvite.test.ts; the enrollment's claim is the row the step reads consistently.
  */
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn(), findLeadByLinkedinInList: jest.fn(), createLead: jest.fn(), updateLead: jest.fn(), addLeadEngagement: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findLeadByLinkedinInList: jest.fn(), createLead: jest.fn(), updateLead: jest.fn(), addLeadEngagement: jest.fn(), setLeadEngagementInvitationId: jest.fn() },
 }));
 jest.mock('../services/unipileSentInvitationsDb', () => ({
   getSentInvitationByProfileUrlAndAccount: jest.fn(),
@@ -30,7 +36,8 @@ jest.mock('../services/dripSequenceDb', () => ({
   linkedInInviteClaimKey: { byProfile: (u: string, url: string) => `p#${u}#${url.toLowerCase()}`, byMember: (m: string, p: string) => `m#${m}#${p}` },
 }));
 
-import { sendLinkedInInviteStep, forgetUnclearBackoffs } from '../services/dripLinkedInInvite';
+import { sendLinkedInInviteStep, forgetUnclearBackoffs, LinkedInStepWaitError } from '../services/dripLinkedInInvite';
+import { mirrorLinkedInInviteToCrm } from '../services/linkedInInviteCrmMirror';
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { crmDb } from '../services/db';
@@ -54,7 +61,9 @@ const enrollment = (over: any = {}) => ({
   enrolledAt: '2026-12-10T00:00:00Z', nextSendAt: iso(NOW), ...over,
 });
 
-let clock: number; let claims: Record<string, any>; let leads: Record<string, any>; let cache: Record<string, any>; let version: number;
+let clock: number; let claims: Record<string, any>; let leads: Record<string, any>; let cache: Record<string, any>; let version: number; let events: number;
+/** The enrollment as the table has it: whose claim it is under now. */
+let row: { status: string; currentStep: number; claimedAt?: string };
 /** Set by a test: the next reads of the contact are held until this many have been made (two recorders that both read before either writes). */
 let readers: { want: number; waiting: Array<() => void>; order?: number[] } | null;
 
@@ -70,7 +79,8 @@ beforeEach(() => {
   jest.useFakeTimers({ now: NOW, doNotFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask'] });
   clock = NOW;
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
-  claims = {}; cache = {}; version = 0; readers = null;
+  claims = {}; cache = {}; version = 0; events = 0; readers = null;
+  row = { status: 'active', currentStep: 0, claimedAt: CLAIM_A };
   leads = { [key('list-1', 'lead-1')]: { ...ada(), updatedAt: `v${version}` } };
 
   Object.assign(db, {
@@ -81,6 +91,7 @@ beforeEach(() => {
     setEnrollmentLinkedInSender: jest.fn(async () => {}),
     setEnrollmentLinkedInProviderId: jest.fn(async () => {}),
     setLinkedInNotThisPerson: jest.fn(async () => {}),
+    getEnrollment: jest.fn(async () => ({ enrollmentId: 'e1', ...row })),
   });
 
   // The contact store: every write moves updatedAt, and a guarded append lands only while updatedAt is still the one the caller read.
@@ -100,7 +111,13 @@ beforeEach(() => {
   crm.addLeadEngagement.mockImplementation(async (listId: string, leadId: string, e: any, opts: any = {}) => {
     const lead = leads[key(listId, leadId)];
     if (opts.expectedUpdatedAt !== undefined && lead.updatedAt !== opts.expectedUpdatedAt) throw Object.assign(new Error('changed'), { preconditionFailed: true });
-    lead.engagements = [...(lead.engagements ?? []), e];
+    lead.engagements = [...(lead.engagements ?? []), { ...e, eventId: `ev-${++events}` }];
+    lead.updatedAt = `v${++version}`;
+  });
+  crm.setLeadEngagementInvitationId.mockImplementation(async (listId: string, leadId: string, index: number, eventId: string, invitationId: string, expected: string) => {
+    const lead = leads[key(listId, leadId)];
+    if (lead.updatedAt !== expected || lead.engagements?.[index]?.eventId !== eventId) throw Object.assign(new Error('changed'), { preconditionFailed: true });
+    lead.engagements[index].eventData.invitationId = invitationId;
     lead.updatedAt = `v${++version}`;
   });
   (upsertSentInvitation as jest.Mock).mockImplementation(async (inv: any) => { cache[`${inv.accountId}|${inv.invitedUserPublicId}`] = inv; });
@@ -121,6 +138,10 @@ beforeEach(() => {
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
 
 const later = (ms: number) => { clock += ms; jest.setSystemTime(clock); };
+/** The claims of the enrollment: A's pass, then (A's claim gone stale) C's, then B's. */
+const CLAIM_A = iso(NOW); const CLAIM_C = iso(NOW + 11 * MIN); const CLAIM_B = iso(NOW + 22 * MIN);
+/** Another server's pass takes the enrollment's claim (the one before it outlived its own). */
+const takes = (claim: string) => { row.claimedAt = claim; };
 
 /** Lets the held reads go, in the order a test asked for (each one's recording runs to its end before the next read returns). */
 function release(r: { waiting: Array<() => void>; order?: number[] }): void {
@@ -130,17 +151,18 @@ function release(r: { waiting: Array<() => void>; order?: number[] }): void {
 
 /** One pass's connection-request step, as the worker runs it, from that pass's own copy of the enrollment and of the lead. */
 const pass = (lead: any = copy(leads[key('list-1', 'lead-1')]), over: any = {}) => sendLinkedInInviteStep({
-  enrollment: enrollment(over) as any, step: invite as any, lead, msgVars: { firstName: lead.firstName },
+  enrollment: enrollment({ claimedAt: row.claimedAt, ...over }) as any, step: invite as any, lead, msgVars: { firstName: lead.firstName },
   resolveAccount: async () => 'own-1', pace: async () => async () => {}, stillWanted: async () => true,
 });
 const cached = () => cache['own-1|ada-lovelace'];
 
 describe('a request is recorded on the contact once, whoever records it', () => {
-  it('A recorded it first: B, finding A\'s claim from its stale copy, adds nothing and leaves the sent date and the cached request as A wrote them', async () => {
-    const stale = copy(leads[key('list-1', 'lead-1')]); // B read the lead before A sent
+  it('A recorded it first (and died before moving on): C, holding the enrollment now and finding A\'s claim from its stale copy, adds nothing and leaves the sent date and the cached request as A wrote them', async () => {
+    const stale = copy(leads[key('list-1', 'lead-1')]); // C read the lead before A sent
     expect(await pass()).toEqual({ delivered: true });
     const aSentAt = leads[key('list-1', 'lead-1')].linkedInInviteSentAt;
     later(11 * MIN);
+    takes(CLAIM_C);
     expect(await pass(stale)).toEqual(expect.objectContaining({ delivered: true }));
 
     expect(li.sendInvitation).toHaveBeenCalledTimes(1);
@@ -149,29 +171,91 @@ describe('a request is recorded on the contact once, whoever records it', () => 
     expect(cached()).toMatchObject({ invitationId: 'inv-1', sentAt: aSentAt });
   });
 
-  it('B recorded it first (A was still waiting for LinkedIn\'s answer): A\'s record with LinkedIn\'s id is not a second entry, and its id is cached', async () => {
+  it('C recorded it first (A had outlived its claim and was still waiting for LinkedIn\'s answer): A\'s record is not a second entry, and puts LinkedIn\'s id on C\'s (m1)', async () => {
     const stale = copy(leads[key('list-1', 'lead-1')]);
     li.sendInvitation.mockImplementationOnce(async () => {
       later(11 * MIN);
-      await pass(stale); // B finds A's claim and records the request, without LinkedIn's id
+      takes(CLAIM_C);
+      await pass(stale); // C holds the enrollment, finds A's claim and records the request, without LinkedIn's id
       return { invitation_id: 'inv-1' };
     });
     expect(await pass()).toEqual({ delivered: true });
 
     expect(li.sendInvitation).toHaveBeenCalledTimes(1);
     expect(sentOn()).toHaveLength(1);
-    expect(sentOn()[0].eventData.requestKey).toBe(Object.values(claims)[0].token);
+    expect(sentOn()[0].eventData).toMatchObject({ requestKey: Object.values(claims)[0].token, invitationId: 'inv-1' });
     expect(cached()).toMatchObject({ invitationId: 'inv-1' });
   });
 
+  it('m1: after that, the reconciliation and Emma\'s send-time check re-mirror the request by its id: nothing is added', async () => {
+    const stale = copy(leads[key('list-1', 'lead-1')]);
+    li.sendInvitation.mockImplementationOnce(async () => {
+      later(11 * MIN);
+      takes(CLAIM_C);
+      await pass(stale);
+      return { invitation_id: 'inv-1' };
+    });
+    await pass();
+    crm.findLeadByLinkedinInList.mockImplementation(async (listId: string) => (listId === 'list-1' ? copy(leads[key('list-1', 'lead-1')]) : null));
+    const { sentAt } = cached();
+    // The reconciliation (linkedInConnectionSyncCron): the cached request, by the account's list, with no lead and no key.
+    expect(await mirrorLinkedInInviteToCrm({ userId: 'user-1', listId: 'list-1', linkedinUrl: 'https://www.linkedin.com/in/ada-lovelace/', firstName: 'Ada', lastName: 'Lovelace', accountId: 'own-1', invitationId: 'inv-1', sentAt }))
+      .toMatchObject({ created: false, engagementLogged: false });
+    // Emma's send-time check: the same request, with the lead it was asked about.
+    expect(await mirrorLinkedInInviteToCrm({ userId: 'user-1', listId: 'list-1', linkedinUrl: URL, leadId: 'lead-1', accountId: 'own-1', invitationId: 'inv-1', sentAt }))
+      .toMatchObject({ created: false, engagementLogged: false });
+    expect(sentOn()).toHaveLength(1);
+    expect(sentOn()[0].eventData.invitationId).toBe('inv-1');
+  });
+
+  it('m1: the id is put on C\'s entry also when the contact changed under the first try (read again), and never on another request\'s entry', async () => {
+    const stale = copy(leads[key('list-1', 'lead-1')]);
+    // An earlier request of another key, withdrawn since and recorded without an id: never given this request's id.
+    leads[key('list-1', 'lead-1')].engagements = [{ eventType: SENT, eventId: 'ev-old', eventData: { note: '', accountId: 'own-1', linkedin: 'https://www.linkedin.com/in/ada-lovelace', invitationId: '', requestKey: 'old-claim' }, createdAt: iso(NOW - 5 * 24 * 60 * MIN) }];
+    li.sendInvitation.mockImplementationOnce(async () => {
+      later(11 * MIN);
+      takes(CLAIM_C);
+      await pass(stale);
+      return { invitation_id: 'inv-1' };
+    });
+    crm.setLeadEngagementInvitationId.mockImplementationOnce(async () => {
+      leads[key('list-1', 'lead-1')].updatedAt = `v${++version}`; // someone wrote to the contact meanwhile
+      throw Object.assign(new Error('changed'), { preconditionFailed: true });
+    });
+    await pass();
+    expect(crm.setLeadEngagementInvitationId).toHaveBeenCalledTimes(2);
+    expect(sentOn().map((e: any) => [e.eventData.requestKey, e.eventData.invitationId])).toEqual([['old-claim', ''], [Object.values(claims)[0].token, 'inv-1']]);
+  });
+
+  it('M2: B, which outlived its claim, finds the request claim of C (holding the enrollment, waiting for LinkedIn): B records nothing; C\'s request is refused, and the contact shows no request', async () => {
+    const stale = copy(leads[key('list-1', 'lead-1')]);
+    let b: Promise<unknown> = Promise.resolve();
+    takes(CLAIM_C);
+    li.sendInvitation.mockImplementationOnce(async () => {
+      b = pass(stale, { claimedAt: CLAIM_A }).catch((e) => e); // B's pass, under the claim it no longer holds
+      await b;
+      throw Object.assign(new Error('LinkedIn refused the note'), { noteQuotaExceeded: true }); // C's request is clearly refused
+    });
+    expect(await pass()).toEqual({ delivered: false, note: expect.stringContaining('Connection request not sent') });
+    expect(await b).toBeInstanceOf(LinkedInStepWaitError);
+
+    expect(li.sendInvitation).toHaveBeenCalledTimes(1);
+    expect(sentOn()).toEqual([]);
+    expect(leads[key('list-1', 'lead-1')]).not.toHaveProperty('linkedInInviteSentAt');
+    expect(cached()).toBeUndefined();
+    expect(db.setEnrollmentLinkedInSender).not.toHaveBeenCalled();
+    expect(claims).toEqual({}); // C let its claims go: a later request may be sent
+  });
+
   it.each([
-    ['B writes first', [0, 1]],
+    ['C writes first', [0, 1]],
     ['A writes first', [1, 0]],
-  ])('both read the contact before either wrote (%s): one entry, and the cached request keeps LinkedIn\'s id', async (_name, order) => {
+  ])('both read the contact before either wrote (%s): one entry, with LinkedIn\'s id, and the cached request keeps it', async (_name, order) => {
     const stale = copy(leads[key('list-1', 'lead-1')]);
     let b: Promise<unknown> = Promise.resolve();
     li.sendInvitation.mockImplementationOnce(async () => {
-      readers = { want: 2, waiting: [], order }; // B's read of the contact comes first (it is under way already), then A's
+      readers = { want: 2, waiting: [], order }; // C's read of the contact comes first (it is under way already), then A's
+      takes(CLAIM_C); // A outlived its claim: C holds the enrollment and records what it finds
       b = pass(stale);
       later(MIN);
       return { invitation_id: 'inv-1' };
@@ -181,7 +265,7 @@ describe('a request is recorded on the contact once, whoever records it', () => 
 
     expect(li.sendInvitation).toHaveBeenCalledTimes(1);
     expect(sentOn()).toHaveLength(1);
-    expect(sentOn()[0].eventData.invitationId).toBe(order[0] === 0 ? '' : 'inv-1'); // the first writer's record is the one kept
+    expect(sentOn()[0].eventData.invitationId).toBe('inv-1'); // the first writer's record is the one kept, with LinkedIn's id (m1)
     expect(cached()).toMatchObject({ invitationId: 'inv-1' });
     expect(leads[key('list-1', 'lead-1')].linkedInInviteSentAt).toBeDefined();
   });
@@ -192,6 +276,7 @@ describe('a request is recorded on the contact once, whoever records it', () => 
     expect(sentOn()).toHaveLength(0);
 
     later(11 * MIN);
+    takes(CLAIM_C); // the next pass holds the enrollment: it records the request
     const stale = copy(leads[key('list-1', 'lead-1')]);
     expect(await pass(stale)).toEqual(expect.objectContaining({ delivered: true }));
     expect(sentOn()).toEqual([expect.objectContaining({ eventData: expect.objectContaining({ invitationId: '', requestKey: Object.values(claims)[0].token }) })]);
@@ -200,6 +285,7 @@ describe('a request is recorded on the contact once, whoever records it', () => 
     expect(cached()).toMatchObject({ invitationId: '', sentAt });
 
     later(11 * MIN);
+    takes(CLAIM_B);
     await pass(stale); // one more pass from a copy read before that record
     expect(li.sendInvitation).toHaveBeenCalledTimes(1);
     expect(sentOn()).toHaveLength(1);

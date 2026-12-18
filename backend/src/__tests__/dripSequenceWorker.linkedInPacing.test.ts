@@ -163,7 +163,7 @@ describe('ENG-2529 AC2: a refusal defers the enrollment, never sends/fails/advan
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     expect(mockDb.releaseEnrollmentClaim).not.toHaveBeenCalled();
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String));
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), undefined, undefined, 'mailbox', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     // the reason is recorded
     expect(logs.some((l) => l.includes('Deferred enrollment enroll-1') && l.includes(gate) && l.includes('limit hit'))).toBe(true);
   });
