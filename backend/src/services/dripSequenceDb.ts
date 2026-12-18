@@ -832,10 +832,12 @@ async function getActiveEnrollment(
   return items[0] ?? null;
 }
 
-async function getEnrollment(enrollmentId: string): Promise<SequenceEnrollment | null> {
+/** `consistentRead` (ENG-3261): the row as it is now, e.g. whether a pass still holds its claim; without it, as before. */
+async function getEnrollment(enrollmentId: string, opts: { consistentRead?: boolean } = {}): Promise<SequenceEnrollment | null> {
   const result = await dynamodb.get({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
+    ...(opts.consistentRead ? { ConsistentRead: true } : {}),
   }).promise();
   return (result.Item as SequenceEnrollment) ?? null;
 }
@@ -913,7 +915,7 @@ export interface EnrollmentPassGuard {
   claimedAt?: string;
 }
 
-/** The condition and values a guarded write adds. */
+/** The condition and values a guarded write adds (judged on a copy of a row by dripPassGuard's `rowHoldsPass`: keep the two the same). */
 function passCondition(guard: EnrollmentPassGuard): { ConditionExpression: string; names: Record<string, string>; values: Record<string, unknown> } {
   return {
     ConditionExpression: `#gPassStatus = :gPassActive AND currentStep = :gPassStep${guard.claimedAt ? ' AND claimedAt = :gPassClaim' : ''}`,
@@ -924,25 +926,34 @@ function passCondition(guard: EnrollmentPassGuard): { ConditionExpression: strin
 
 /**
  * Runs an enrollment update, guarded when a guard is given. False (and one log line) when the row moved on since the pass took it: nothing is written then.
- * Any other failure is thrown, as before.
+ * Any other failure is thrown, as before. `extra`: one more condition of the write itself (see setEnrollmentStepNotes); its failure is also a false.
  */
-async function updateEnrollment(params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard?: EnrollmentPassGuard): Promise<boolean> {
-  if (!guard) {
+async function updateEnrollment(
+  params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard?: EnrollmentPassGuard,
+  extra?: { condition: string; values: Record<string, unknown> },
+): Promise<boolean> {
+  if (!guard && !extra) {
     await dynamodb.update(params).promise(); // exactly the write it always was
     return true;
   }
-  const { ConditionExpression, names, values } = passCondition(guard);
+  const pass = guard ? passCondition(guard) : { ConditionExpression: '', names: {}, values: {} };
+  const ConditionExpression = [pass.ConditionExpression, extra ? `(${extra.condition})` : ''].filter(Boolean).join(' AND ');
+  // DynamoDB refuses an empty map of names (and any name or value no expression uses): only what the expressions use is sent.
+  const names = { ...(params.ExpressionAttributeNames ?? {}), ...pass.names };
+  const values = { ...(params.ExpressionAttributeValues ?? {}), ...pass.values, ...(extra?.values ?? {}) };
   try {
     await dynamodb.update({
       ...params,
       ConditionExpression,
-      ExpressionAttributeNames: { ...(params.ExpressionAttributeNames ?? {}), ...names },
-      ExpressionAttributeValues: { ...(params.ExpressionAttributeValues ?? {}), ...values },
+      ...(Object.keys(names).length ? { ExpressionAttributeNames: names } : {}),
+      ExpressionAttributeValues: values,
     }).promise();
     return true;
   } catch (err: any) {
     if (!conditionFailed(err)) throw err;
-    console.log(`[dripSequenceDb] Enrollment ${params.Key.enrollmentId} moved on since this pass took it at step ${guard.step}: ${what} not written`);
+    console.log(guard
+      ? `[dripSequenceDb] Enrollment ${params.Key.enrollmentId} moved on since this pass took it at step ${guard.step}: ${what} not written`
+      : `[dripSequenceDb] Enrollment ${params.Key.enrollmentId} changed since it was read: ${what} not written`);
     return false;
   }
 }
@@ -1178,14 +1189,21 @@ async function waitForLinkedIn(
   }, 'its LinkedIn wait', guard);
 }
 
-/** The whole list is written from the pass's copy: with a guard, never over notes another server wrote since. False when the row moved on. */
-async function setEnrollmentStepNotes(enrollmentId: string, stepNotes: SequenceStepNote[], guard?: EnrollmentPassGuard): Promise<boolean> {
+/**
+ * The whole list is written from the pass's copy. With a guard, only while the row is where the pass judged it. `basedOn` (ENG-3261): how many notes the
+ * list was built on; the write lands only while the row still has exactly that many, so it never drops a note another server added since (notes are only
+ * ever added). False when either does not hold: nothing written (the caller reads the row again and decides anew).
+ */
+async function setEnrollmentStepNotes(enrollmentId: string, stepNotes: SequenceStepNote[], guard?: EnrollmentPassGuard, basedOn?: number): Promise<boolean> {
   return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: 'SET stepNotes = :notes',
     ExpressionAttributeValues: { ':notes': stepNotes },
-  }, 'its step note', guard);
+  }, 'its step note', guard, basedOn === undefined ? undefined : {
+    condition: basedOn === 0 ? 'attribute_not_exists(stepNotes) OR size(stepNotes) = :gNotesBase' : 'size(stepNotes) = :gNotesBase',
+    values: { ':gNotesBase': basedOn },
+  });
 }
 
 async function advanceEnrollment(
@@ -1203,10 +1221,10 @@ async function advanceEnrollment(
   emailSend?: SequenceEmailSend,
   /** ENG-3261: only while the row is still where the pass judged it (see EnrollmentPassGuard). When it moved on, nothing is written. */
   guard?: EnrollmentPassGuard,
-): Promise<void> {
+): Promise<boolean> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
   const recordSend = delivered && emailSend;
-  await updateEnrollment({
+  return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
@@ -1232,10 +1250,10 @@ async function completeEnrollment(
   exitNote?: string,
   /** ENG-3261: see advanceEnrollment. */
   guard?: EnrollmentPassGuard,
-): Promise<void> {
+): Promise<boolean> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
   const note = exitNote ? ', exitNote = :note' : '';
-  await updateEnrollment({
+  return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
@@ -1295,15 +1313,17 @@ async function claimEnrollment(
 
 /** Best-effort claim release (e.g. after a generic processing error) so the
  * enrollment can be retried on the very next tick instead of waiting out the
- * stale-claim window. Never throws — the stale threshold self-heals anyway. */
-async function releaseEnrollmentClaim(enrollmentId: string): Promise<void> {
+ * stale-claim window. Never throws — the stale threshold self-heals anyway.
+ * ENG-3261: with a guard, only the pass's own claim is released: a pass that outlived its claim never removes the claim of the server working the step
+ * now (a third one could then take the step and send it again). Refused, nothing is written: the claim there is someone else's, or none is left. */
+async function releaseEnrollmentClaim(enrollmentId: string, guard?: EnrollmentPassGuard): Promise<void> {
   try {
-    await dynamodb.update({
+    await updateEnrollment({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
       // A pass that got as far as an error other than an unreadable mailbox read it: that streak is over; the step is no longer held for its sender either.
       UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
-    }).promise();
+    }, 'its claim release', guard);
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
   }
@@ -1314,14 +1334,16 @@ async function exitEnrollment(
   exitReason: ExitReason,
   /** ENG-3401: the customer-facing sentence, stored as `exitNote`. */
   exitNote?: string,
-): Promise<void> {
+  /** ENG-3261: see advanceEnrollment. False when the row moved on: nothing written. */
+  guard?: EnrollmentPassGuard,
+): Promise<boolean> {
   const finalStatus: EnrollmentStatus =
     exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
   // delivered=false. An exit sends NOTHING — unsubscribe, conversion, engagement exit,
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
   // `delivered` flag was added without reaching it.
-  await completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote);
+  return completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote, guard);
 }
 
 async function getEnrollmentStats(sequenceId: string): Promise<{

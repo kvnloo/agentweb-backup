@@ -9,6 +9,7 @@ import { linkedInOutreachService } from './linkedInOutreachService';
 import { leadLinkedInProfile } from '../utils/leadReachability';
 import { substituteVariables, unsupportedVariablesInStep } from '../utils/emailVariables';
 import { isInviteStep, showsText } from '../utils/linkedInStep';
+import { passGuard, rowHoldsPass } from './dripPassGuard';
 
 /** How long a LinkedIn step may wait (daily limit, account not connected, LinkedIn failing), counted from its first attempt. */
 export const LINKEDIN_STEP_MAX_WAIT_MS = 3 * 24 * 60 * 60 * 1000;
@@ -107,8 +108,17 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
       if (gone.every(Boolean)) voidClaimTokens.delete(claim.token);
       throw new LinkedInStepWaitError('LinkedIn could not be read', LINKEDIN_STEP_RETRY_MS, 'a claim of a refused request is still in the table');
     }
+    const ours = claim.claimedEnrollmentId === enrollmentId && claim.claimedStep === enrollment.currentStep;
+    // ENG-3261: a request claim of this very step is ours only while this pass still holds the enrollment's claim (read consistently). A pass that outlived
+    // its claim may be looking at the claim of the server that took it over and is waiting for LinkedIn's answer right now: that request may yet be
+    // refused, so it records, notes and moves on nothing (its wait is refused too). The server holding the enrollment's claim decides: the one sending it,
+    // or the next pass after one that died once LinkedIn took the request (it holds the claim then, and records it once).
+    if (ours && !rowHoldsPass(await dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true }), passGuard(enrollment))) {
+      console.log(`${label}: its request claim is held while this pass no longer holds the enrollment; left to the pass that does`);
+      throw new LinkedInStepWaitError(CHANGED, CHANGED_RETRY_MS, 'this pass no longer holds the enrollment');
+    }
     await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, claim);
-    if (claim.claimedEnrollmentId !== enrollmentId || claim.claimedStep !== enrollment.currentStep) return passOver('this person was already invited');
+    if (!ours) return passOver('this person was already invited');
     console.warn(`${label}: an earlier attempt may have sent it; not sent again`);
     if (!lead.linkedInInviteSentAt) await recordInvite({ enrollment, lead, url, accountId: claim.accountId, invitationId: '', requestKey: claim.token });
     return { delivered: true, note: 'LinkedIn did not confirm the connection request. It may have been sent, so it will not be sent again.' };
