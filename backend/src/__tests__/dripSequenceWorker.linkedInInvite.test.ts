@@ -846,23 +846,28 @@ describe('a LinkedIn reply stops the sequence', () => {
   });
 
   it.each([
-    ['gone from LinkedIn (404): passed over as connected, nothing more to watch', () => li.getLinkedInProfile.mockRejectedValue(apiError('Not found', 404)), 'over'],
-    ['the account refused (401): the step waits', () => li.getLinkedInProfile.mockRejectedValue(apiError('disconnected', 401)), 'wait'],
-    ['an unclear failure (500): the step waits', () => li.getLinkedInProfile.mockRejectedValue(apiError('Server error', 500)), 'wait'],
-  ])('on the connection list under an id of another form, the read fails, %s', async (_n, arrange, outcome) => {
+    ['gone from LinkedIn (404)', () => li.getLinkedInProfile.mockRejectedValue(apiError('Not found', 404))],
+    ['the account refused (401)', () => li.getLinkedInProfile.mockRejectedValue(apiError('disconnected', 401))],
+    ['an unclear failure (500)', () => li.getLinkedInProfile.mockRejectedValue(apiError('Server error', 500))],
+  ])('on the connection list under an id of another form, the read fails (%s): passed over as connected at once, account watched, id unknown', async (_n, arrange) => {
     rows.e1 = enrollment();
     (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'x' });
     arrange();
     await tick();
     expect(li.sendInvitation).not.toHaveBeenCalled();
-    if (outcome === 'over') {
-      told('Connection request not sent: you are already connected to this person.');
-      expect(rows.e1).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1' });
-      expect(rows.e1.linkedInProviderId).toBeUndefined();
-    } else {
-      expect(rows.e1.currentStep).toBe(0);
-      expect(rows.e1.linkedInAccountId).toBeUndefined();
-    }
+    told('Connection request not sent: you are already connected to this person.');
+    expect(rows.e1).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1' });
+    expect(rows.e1.linkedInProviderId).toBeUndefined();
+  });
+
+  it('on the connection list under an id of another form while this enrollment already watches a LinkedIn conversation: no read (nothing to gain)', async () => {
+    rows.e1 = { ...enrollment(), linkedInAccountId: 'own-1', linkedInProviderId: 'prov-earlier' };
+    (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'x' });
+    await tick();
+    expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    told('Connection request not sent: you are already connected to this person.');
+    expect(rows.e1).toMatchObject({ currentStep: 1, linkedInAccountId: 'own-1', linkedInProviderId: 'prov-earlier' });
   });
 
   it('a person passed over as already connected is still watched', async () => {
