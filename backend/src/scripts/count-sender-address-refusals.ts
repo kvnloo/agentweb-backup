@@ -15,7 +15,7 @@ import { paginatedScan } from '../utils/dynamoPagination';
 
 export type Reason = 'address_not_plain' | 'domain_not_registered' | 'agentweb_domain' | 'public_mail_domain' | 'name_not_allowed' | 'account_not_found';
 type User = {
-  userId?: string; orgId?: string; isAdmin?: boolean; fathomDraftAccount?: boolean; emailDomain?: string; emailDomains?: unknown;
+  userId?: string; orgId?: string; isAdmin?: boolean; fathomDraftAccount?: boolean; isActive?: boolean; emailDomain?: string; emailDomains?: unknown;
   defaultSenderUsername?: string; fromName?: string; displayName?: string; name?: string;
 };
 type Row = { account: string; crmSenders: number; crmDefaultSender: boolean; taskSenders: number; accountDefaultSender: boolean; reasons: Partial<Record<Reason, number>> };
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
   const client = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' });
   const users = await paginatedScan<User>(client, {
     TableName: `${prefix}AW-Users`,
-    ProjectionExpression: 'userId, orgId, isAdmin, fathomDraftAccount, emailDomain, emailDomains, defaultSenderUsername, fromName, displayName, #n',
+    ProjectionExpression: 'userId, orgId, isAdmin, fathomDraftAccount, isActive, emailDomain, emailDomains, defaultSenderUsername, fromName, displayName, #n',
     ExpressionAttributeNames: { '#n': 'name' },
   });
   const settings = await paginatedScan<{ settingName: string; settingValue?: string }>(client, {

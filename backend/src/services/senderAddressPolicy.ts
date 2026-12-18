@@ -19,7 +19,9 @@
  */
 
 import { orgDb, userDb } from './db';
-import { emailDomainHolder, mayUseHeldDomain } from './emailDomainClaimService';
+import { emailDomainHolder, isInactiveFathomDraft, mayUseHeldDomain } from './emailDomainClaimService';
+
+export { isInactiveFathomDraft };
 import { isAgentWebDomain, isPublicMailDomain, publicMailDomainAdvice, reservedDomainProblem } from './publicMailDomains';
 
 export const SENDER_NOT_ALLOWED_CODE = 'sender_not_allowed';
@@ -71,7 +73,7 @@ const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu; // zero-width characters
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
 /** More distinct domains than this written in one sender name: refused without looking any of them up. */
 const MAX_NAME_DOMAINS = 3;
-type DomainHolder = { emailDomain?: unknown; emailDomains?: unknown; fathomDraftAccount?: unknown };
+type DomainHolder = { emailDomain?: unknown; emailDomains?: unknown; fathomDraftAccount?: unknown; isActive?: unknown };
 type Account = DomainHolder & { userId?: string; orgId?: string | null; isAdmin?: unknown };
 // Dots other than "." that Unicode normalization leaves as they are (ideographic full stop, Armenian, Syriac, Arabic full stops, middle dots and the like).
 const DOT_LIKE = /[\u00b7\u0387\u0589\u06d4\u0701\u0702\u1362\u166e\u1803\u1809\u2022\u2024-\u2027\u2219\u22c5\u2e33\u2e34\u2e3c\u3002\u30fb\ua4f8\ua60e\ua6f3\ufe12\ufe52\uff0e\uff61\uff65]/u;
@@ -89,10 +91,10 @@ export function plainAddressDomain(address: unknown): string | null {
   return domain;
 }
 
-/** The sending domains registered to this account (lowercased). A Fathom draft account's record names none: it is system-created, not a customer's. */
+/** The sending domains registered to this account (lowercased). A Fathom draft account's record names none until it is activated: it is system-created, not a customer's. */
 export function ownedSendingDomains(user: DomainHolder | null | undefined): Set<string> {
   const out = new Set<string>();
-  if (user?.fathomDraftAccount) return out;
+  if (isInactiveFathomDraft(user)) return out;
   const add = (d: unknown) => { if (typeof d === 'string' && d.trim()) out.add(d.trim().toLowerCase()); };
   if (Array.isArray(user?.emailDomains)) for (const entry of user!.emailDomains as any[]) add(entry?.domain);
   add(user?.emailDomain);
@@ -180,7 +182,7 @@ export async function senderAddressProblem(userId: string | undefined, address: 
       const holder = await emailDomainHolder(d);
       const ok = holder ? await mayUseHeldDomain(holder, account) : own.has(d) || (records ??= await sendingDomainsOf(user)).has(d);
       if (ok) allowed.add(d);
-      else if (holder && d === addressDomain) held = holder.released ? 'released' : 'held_elsewhere';
+      else if (holder && d === addressDomain) held = holder.released && holder.holderUserId === account.userId ? 'released' : 'held_elsewhere'; // "register it again" only to the account the row names
     }
     return senderAddressProblemFor(allowed, address, name, held);
   } catch (e) {

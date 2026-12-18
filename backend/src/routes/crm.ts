@@ -275,7 +275,7 @@ import {
   resolveSenderForRouteSend,
   normalizeSender,
 } from '../services/crmSenderService';
-import { sendSenderRefusal } from '../services/senderAddressPolicy';
+import { ownedSendingDomains, sendSenderRefusal } from '../services/senderAddressPolicy';
 import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
@@ -6178,8 +6178,8 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     }
 
     // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
-    const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
-    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account);
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, ownedSendingDomains(user).has(normalizedDomain));
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account, plan);
 
     try {
       const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
@@ -6474,11 +6474,11 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     }
 
     // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
-    const plan = await planEmailDomainRegistration(normalizedDomain, account, usersWithDomain.length > 0);
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, ownedSendingDomains(user).has(normalizedDomain));
 
     // ENG-265: atomic global claim — makes cross-user "first writer wins" actually hold even
     // when two different users' requests race past the scan check above at the same time.
-    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account);
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account, plan);
 
     try {
       const alreadyExists = plan.kind === 'take';

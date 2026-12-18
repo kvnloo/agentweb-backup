@@ -15,7 +15,7 @@
 /* eslint-disable no-console */
 import AWS from 'aws-sdk';
 import { createHash, randomUUID } from 'crypto';
-import { ownedSendingDomains } from '../services/senderAddressPolicy';
+import { isInactiveFathomDraft, ownedSendingDomains } from '../services/senderAddressPolicy';
 import { isAgentWebDomain, isPublicMailDomain } from '../services/publicMailDomains';
 import { paginatedQuery, paginatedScan } from '../utils/dynamoPagination';
 
@@ -23,7 +23,7 @@ const PARTITION = '__system__:emailDomainClaims';
 const HOLDER_PREFIX = 'emailDomainHolder:';
 const CLAIM_PREFIX = 'emailDomainClaim:';
 
-type User = { userId?: string; orgId?: string; emailDomain?: string; emailDomains?: unknown; fathomDraftAccount?: boolean };
+type User = { userId?: string; orgId?: string; emailDomain?: string; emailDomains?: unknown; fathomDraftAccount?: boolean; isActive?: boolean };
 export type Decision =
   | { decision: 'exists' }
   | { decision: 'reserved' }
@@ -39,7 +39,7 @@ export function planHolderBackfill(users: User[], existingHolders: Set<string>, 
   const fathomDrafts: Array<{ userId: string; domains: number }> = [];
   for (const u of users) {
     if (!u.userId || u.userId.startsWith('deleted_')) continue;
-    if (u.fathomDraftAccount) {
+    if (isInactiveFathomDraft(u)) {
       const domains = ownedSendingDomains({ emailDomain: u.emailDomain, emailDomains: u.emailDomains }).size;
       if (domains > 0) fathomDrafts.push({ userId: u.userId, domains });
       continue;
@@ -79,7 +79,7 @@ async function main(): Promise<void> {
   const show = process.argv.includes('--show-domains');
   const prefix = tables === 'prod' ? '' : 'Dev-';
   const client = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' });
-  const users = await paginatedScan<User>(client, { TableName: `${prefix}AW-Users`, ProjectionExpression: 'userId, orgId, emailDomain, emailDomains, fathomDraftAccount' });
+  const users = await paginatedScan<User>(client, { TableName: `${prefix}AW-Users`, ProjectionExpression: 'userId, orgId, emailDomain, emailDomains, fathomDraftAccount, isActive' });
   const orgs = new Set((await paginatedScan<{ orgId?: string }>(client, { TableName: `${prefix}AW-Organizations`, ProjectionExpression: 'orgId' })).map((o) => o.orgId!).filter(Boolean));
   const rows = await paginatedQuery<{ configId: string; ownerUserId?: string }>(client, {
     TableName: `${prefix}AW-Configs`,

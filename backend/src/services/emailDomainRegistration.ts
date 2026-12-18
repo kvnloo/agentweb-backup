@@ -49,6 +49,8 @@ export type EmailDomainPlan = ({ kind: 'create' } | { kind: 'take' | 'replace'; 
   holderVersion?: EmailDomainHolderVersion;
   /** A domain already on the account's record taken up: its row names the account alone, as the records rule read it (its current teammates still may). */
   holderAlone?: boolean;
+  /** Another account's finished claim was taken over (the holder row allowed it): a failure gives it back to that account. */
+  claimTakenFrom?: string;
 };
 
 /**
@@ -95,7 +97,7 @@ async function heldByLiveOrganization(holder: EmailDomainHolder | null): Promise
  * is replaced; so is another account's finished claim when the holder row lets this account register the domain. Anyone else's, or this account's own
  * unfinished one, is refused.
  */
-export async function claimForRegistration(domain: string, userId: string, account: Account = { userId }): Promise<boolean> {
+export async function claimForRegistration(domain: string, userId: string, account: Account = { userId }, plan?: EmailDomainPlan): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await claimEmailDomain(userId, domain);
@@ -107,7 +109,10 @@ export async function claimForRegistration(domain: string, userId: string, accou
         if (await refreshEmailDomainClaim(domain, userId)) return true;
       } else {
         if (e.confirmed && (await holderRowLetsRegister(domain, account))) {
-          if (await takeOverEmailDomainClaim(domain, userId, e.claimedByUserId)) return false;
+          if (await takeOverEmailDomainClaim(domain, userId, e.claimedByUserId)) {
+            if (plan) plan.claimTakenFrom = e.claimedByUserId;
+            return false;
+          }
           throw inUse();
         }
         if (attempt > 0 || (await userDb.getUserById(e.claimedByUserId))) throw inUse();
@@ -159,7 +164,7 @@ export async function holderRowLetsRegister(domain: string, account: Account): P
   return holder.released ? mayRegisterGivenUpDomain(holder, account) : mayUseHeldDomain(holder, account);
 }
 
-/** A registration that failed after the claim: the holder row it wrote is put back as it was, then a claim it took is freed. Never throws. */
+/** A registration that failed after the claim: the holder row it wrote is put back as it was, then a claim it took is freed (or given back to the account it was taken over from). Never throws. */
 export async function abandonEmailDomainRegistration(plan: EmailDomainPlan, domain: string, userId: string): Promise<void> {
   if (plan.written) {
     await putBackEmailDomainHolder(domain, plan.written).catch((e) =>
@@ -167,6 +172,12 @@ export async function abandonEmailDomainRegistration(plan: EmailDomainPlan, doma
     plan.written = undefined;
   }
   if (plan.claimKept) return;
+  if (plan.claimTakenFrom) {
+    // A claim taken over from another account goes back to it (finished, as it was), unless somebody else has taken it since.
+    await moveEmailDomainClaim(domain, plan.claimTakenFrom, userId).catch((e) =>
+      console.error(`Failed to give back the email domain claim for "${domain}" after a failed registration:`, e instanceof Error ? e.message : e));
+    return;
+  }
   await releaseEmailDomainClaim(domain, userId).catch((e) =>
     console.error(`Failed to release email domain claim for "${domain}" after a failed registration:`, e instanceof Error ? e.message : e));
 }
