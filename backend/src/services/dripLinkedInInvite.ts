@@ -22,6 +22,9 @@ const NOT_ACCEPTING = 'LinkedIn is not accepting new requests from your account 
 const ALREADY_CONNECTED = 'you are already connected to this person';
 const CHANGED = 'the contact or the sequence was changed while the request was being prepared';
 const TOO_MANY_WAITING = 'more requests were waiting than your LinkedIn account can prepare at once';
+/** The same two holds, for a message step: it is not a request. */
+const PROFILES_WAITING = 'more contacts were waiting than your LinkedIn account can look up at once';
+const NOT_ACCEPTING_MESSAGES = 'LinkedIn is not accepting new messages from your account for now';
 /** A standard merge value in a note (name, company, title): one line, at most this long. A name or company longer than that is not one. */
 const NOTE_VALUE_MAX_CHARS = 80;
 
@@ -331,33 +334,46 @@ async function recordInvite({ enrollment, lead, url, accountId, note, invitation
 }
 
 /**
- * ENG-3261: in a sequence with a connection request, whom a LinkedIn message goes to, decided without a profile view where our records can. Connected: the
- * connection list (synced every 10 minutes) has them, and their LinkedIn id is known (kept on the enrollment, or on the list in the form a conversation
- * shows). Not connected yet: the list does not have them, and our request to them is pending (on the sent-request list, or sent by this enrollment from this
- * account). Only when our records cannot tell, one profile read, counted in the account's reads for the pass.
- * Throws "not a 1st-degree connection" when they are not connected yet, as the send itself would.
+ * ENG-3261: in a sequence with a connection request, the LinkedIn id a message goes to, with no profile view when it can be had without one. Known (the
+ * request step, or an earlier step, kept it on the enrollment; or the connection list has it in the form a conversation shows): the message is simply tried,
+ * and LinkedIn's own answer decides whether they are connected yet (not connected: "not a 1st-degree connection", and the step waits as before). Our own
+ * records never decide "not connected yet": an address saved in another form, or changed since, would never match them. Not known: one profile read,
+ * counted in the account's reads for the pass, which also says whether they are connected.
  */
-export async function linkedInMessageTarget(enrollment: SequenceEnrollment, lead: any, url: string, accountId: string): Promise<string> {
-  const notConnectedYet = (): Error => new Error('Cannot send message: target is not a 1st-degree connection (checked on our own records). Use the send-invite action first to connect.');
+export async function linkedInMessageTarget(enrollment: SequenceEnrollment, url: string, accountId: string): Promise<string> {
+  if (enrollment.linkedInProviderId) return enrollment.linkedInProviderId;
   const { getConnectionByProfileUrlAndAccount } = await import('./unipileConnectionsDb');
   const connection = await getConnectionByProfileUrlAndAccount(url, accountId).catch(() => null);
-  const known = enrollment.linkedInProviderId ?? (connection && looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined);
-  if (connection && known) return known;
-  if (!connection) {
-    if (lead?.linkedInInviteSentAt && enrollment.linkedInAccountId === accountId) throw notConnectedYet();
-    const { getSentInvitationByProfileUrlAndAccount } = await import('./unipileSentInvitationsDb');
-    if (await getSentInvitationByProfileUrlAndAccount(url, accountId).catch(() => null)) throw notConnectedYet();
-  }
+  if (connection && looksLikeLinkedInPersonId(connection.memberId)) return connection.memberId;
   let profile: any;
   try {
     profile = await readLinkedInProfile(url, accountId);
   } catch (err: any) {
-    if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING : TOO_MANY_WAITING, err.retryMs);
+    if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING_MESSAGES : PROFILES_WAITING, err.retryMs);
+    const kind = linkedInErrorKind(err); // the read made the account back off already, when it was the account
+    if (kind === 'account') throw new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, ACCOUNT_BACKOFF_MS, err);
+    if (kind === 'recipient') throw new LinkedInStepWaitError(PROFILE_GONE, LINKEDIN_STEP_RETRY_MS, err);
     throw err;
   }
   const providerId = profile?.provider_id;
-  if (typeof providerId !== 'string' || !providerId) throw new Error('Cannot send message: the LinkedIn profile could not be resolved');
+  if (typeof providerId !== 'string' || !providerId) throw new LinkedInStepWaitError(PROFILE_GONE, LINKEDIN_STEP_RETRY_MS);
   const connected = profile.network_distance === 'FIRST_DEGREE' || profile.network_distance === 'DISTANCE_1' || profile.is_open_profile === true;
-  if (!connected) throw notConnectedYet();
+  if (!connected) throw new Error('Cannot send message: target is not a 1st-degree connection. Use the send-invite action first to connect.');
   return providerId;
+}
+
+/**
+ * ENG-3261: what a refused message sent to a LinkedIn id means for the step. LinkedIn's "not connected" (and any other refusal about this person) is
+ * "not a 1st-degree connection": the step waits 6 hours, for at most 3 days. A refusal of the account makes it back off, like a refused read. Anything else
+ * (no clear answer) is passed on as it came.
+ */
+export function linkedInMessageRefusal(err: any, accountId: string): unknown {
+  if (String(err?.message ?? '').includes('not a 1st-degree connection')) return err;
+  const kind = linkedInErrorKind(err);
+  if (kind === 'recipient') return new Error(`Cannot send message: target is not a 1st-degree connection (LinkedIn answered: ${err?.message ?? err})`);
+  if (kind === 'account') {
+    backOffAccount(accountId);
+    return new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, ACCOUNT_BACKOFF_MS, err);
+  }
+  return err;
 }

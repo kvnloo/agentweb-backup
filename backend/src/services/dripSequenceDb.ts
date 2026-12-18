@@ -289,7 +289,8 @@ export interface SequenceEnrollment {
   heldAt?: string;
 }
 
-export interface SequenceStepNote { stepNumber: number; stepName: string; note: string; at: string }
+/** `hold`: told while the step waits (ENG-3261); the step's final note may still follow it. */
+export interface SequenceStepNote { stepNumber: number; stepName: string; note: string; at: string; hold?: boolean }
 
 /** ENG-3261: which enrollment sent (or was about to send) a connection request to a person, and from where. */
 export interface LinkedInInviteClaim {
@@ -408,6 +409,8 @@ async function updateSequence(
   userId: string,
   input: UpdateSequenceInput,
   guard: SequenceWriteGuard = {},
+  /** ENG-3261: set on the one retry after the status this save read changed under it (see the paused-time bookkeeping below). */
+  retried = false,
 ): Promise<DripSequence> {
   const existing = await getSequence(sequenceId);
   if (!existing) throw new SequenceNotFoundError(sequenceId);
@@ -448,13 +451,14 @@ async function updateSequence(
   }
   if (input.status !== undefined) updates.status = input.status;
   // ENG-3261: how long it did not run, so time paused is never counted in a LinkedIn step's 3-day wait (see linkedInWaitStart in the worker).
-  if (input.status !== undefined && input.status !== existing.status) {
-    if (existing.status === 'active') (updates as any).pausedAt = new Date(Date.now()).toISOString();
-    else if (input.status === 'active' && existing.pausedAt) {
-      const stopped = Date.now() - Date.parse(existing.pausedAt);
-      (updates as any).pausedMs = (existing.pausedMs ?? 0) + (Number.isFinite(stopped) && stopped > 0 ? stopped : 0);
-      (updates as any).pausedAt = null;
-    }
+  // Saved as not running: when it stopped is kept, or set now if missing (also when a resume that read the same status cleared it a moment ago).
+  // Saved as running after a stop: the stop is added up and cleared, only if the status and the stop are still what this save read; else read again, once.
+  const stopsNow = input.status !== undefined && input.status !== 'active';
+  const pauseGuard = input.status === 'active' && existing.status !== 'active' && !!existing.pausedAt;
+  if (pauseGuard) {
+    const stopped = Date.now() - Date.parse(existing.pausedAt as string);
+    (updates as any).pausedMs = (existing.pausedMs ?? 0) + (Number.isFinite(stopped) && stopped > 0 ? stopped : 0);
+    (updates as any).pausedAt = null;
   }
 
   // Build DynamoDB update expression. Fields explicitly set to null get REMOVED.
@@ -477,6 +481,12 @@ async function updateSequence(
     idx++;
   }
 
+  if (stopsNow) {
+    names['#pausedAt'] = 'pausedAt';
+    values[':pausedAtNow'] = new Date(Date.now()).toISOString();
+    setExpressions.push('#pausedAt = if_not_exists(#pausedAt, :pausedAtNow)');
+  }
+
   let updateExpression = '';
   if (setExpressions.length > 0) updateExpression += `SET ${setExpressions.join(', ')}`;
   if (removeExpressions.length > 0) updateExpression += ` REMOVE ${removeExpressions.join(', ')}`;
@@ -494,6 +504,13 @@ async function updateSequence(
     values[':gStatusNot'] = guard.requireStatusNot;
     conditions.push('#gStatus <> :gStatusNot');
   }
+  if (pauseGuard) {
+    names['#gPrevStatus'] = 'status';
+    names['#gPausedAt'] = 'pausedAt';
+    values[':gPrevStatus'] = existing.status;
+    values[':gPausedAt'] = existing.pausedAt;
+    conditions.push('#gPrevStatus = :gPrevStatus AND #gPausedAt = :gPausedAt');
+  }
 
   let result;
   try {
@@ -507,6 +524,10 @@ async function updateSequence(
       ReturnValues: 'ALL_NEW',
     }).promise();
   } catch (err: any) {
+    const callerGuarded = guard.expectedUpdatedAt !== undefined || guard.requireStatusNot !== undefined;
+    if (err?.code === 'ConditionalCheckFailedException' && pauseGuard && !callerGuarded && !retried) {
+      return updateSequence(sequenceId, userId, input, guard, true); // the status changed under this save: decided again on what is there now
+    }
     if (err?.code === 'ConditionalCheckFailedException' && conditions.length > 1) {
       throw new SequenceConflictError(sequenceId);
     }
@@ -1157,15 +1178,26 @@ async function setEnrollmentLinkedInSender(
   enrollmentId: string,
   sender: { accountId: string; providerId?: string; senderMemberId: string | null },
 ): Promise<void> {
-  // A member id that could not be looked up (null) leaves the stored one as it is: a failed lookup is not news that it changed.
+  // A member id that could not be looked up (null) leaves the stored one as it is when the account is the same (a failed lookup is not news that it
+  // changed), and removes it when the account is another one (never the member of an earlier account).
   const fields = { linkedInAccountId: sender.accountId, linkedInProviderId: sender.providerId, linkedInSenderMemberId: sender.senderMemberId, linkedInWatchFrom: now() };
   const set = Object.entries(fields).filter(([, v]) => v);
-  await dynamodb.update({
+  const params = {
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: `SET ${set.map(([k]) => `${k} = :${k}`).join(', ')}`,
     ExpressionAttributeValues: Object.fromEntries(set.map(([k, v]) => [`:${k}`, v])),
-  }).promise();
+  };
+  if (sender.senderMemberId) {
+    await dynamodb.update(params).promise();
+    return;
+  }
+  try {
+    await dynamodb.update({ ...params, ConditionExpression: 'linkedInAccountId = :linkedInAccountId' }).promise();
+  } catch (error: any) {
+    if (error?.code !== 'ConditionalCheckFailedException') throw error;
+    await dynamodb.update({ ...params, UpdateExpression: `${params.UpdateExpression} REMOVE linkedInSenderMemberId` }).promise();
+  }
 }
 
 // ENG-3261: one row per person invited from a sequence, kept for good: by the owner and the address of the person's profile, and by the LinkedIn member who
@@ -1184,20 +1216,25 @@ async function getLinkedInInviteClaim(key: string): Promise<LinkedInInviteClaim 
 
 /** Null when the claim is ours (also when our write went through but its answer was lost); otherwise the claim that was there first. */
 async function claimLinkedInInvite(key: string, claim: LinkedInInviteClaim): Promise<LinkedInInviteClaim | null> {
-  try {
-    await dynamodb.put({
-      TableName: ENROLLMENTS_TABLE,
-      Item: { enrollmentId: key, ...claim, createdAt: now() },
-      ConditionExpression: 'attribute_not_exists(enrollmentId) OR voided = :void', // a void claim held no request: taken over
-      ExpressionAttributeValues: { ':void': true },
-    }).promise();
-    return null;
-  } catch (error: any) {
-    if (error?.code !== 'ConditionalCheckFailedException') throw error;
-    const holder = await getLinkedInInviteClaim(key);
-    if (!holder) throw new Error('the connection request claim changed while it was read');
-    return holder.token === claim.token ? null : holder;
+  // A claim read back as void (marked so between our write and the read) held no request: the write is tried once more, never taken for a request.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await dynamodb.put({
+        TableName: ENROLLMENTS_TABLE,
+        Item: { enrollmentId: key, ...claim, createdAt: now() },
+        ConditionExpression: 'attribute_not_exists(enrollmentId) OR voided = :void', // a void claim held no request: taken over
+        ExpressionAttributeValues: { ':void': true },
+      }).promise();
+      return null;
+    } catch (error: any) {
+      if (error?.code !== 'ConditionalCheckFailedException') throw error;
+      const holder = await getLinkedInInviteClaim(key);
+      if (!holder) throw new Error('the connection request claim changed while it was read');
+      if (holder.token === claim.token) return null;
+      if (!holder.voided) return holder;
+    }
   }
+  throw new Error('the connection request claim changed while it was read');
 }
 
 /** Only for a request that was not sent. Removes nothing but the claim written with this token. */

@@ -36,7 +36,7 @@ import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
 import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
-import { LIMIT_USED_UP, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInStepWaitError, linkedInMessageTarget, NOT_CONNECTED, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
+import { LIMIT_USED_UP, LINKEDIN_STEP_MAX_WAIT_MS, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
 import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
 import { emailTrust, type EmailTrust } from './emailTrust';
@@ -831,7 +831,9 @@ async function runLinkedInStep(
       stillWanted: () => stillWanted(enrollment, step),
     });
   } catch (err: any) {
-    if (err instanceof LinkedInStepWaitError && err.tellNow) await recordStepNote(enrollment, step, err.tellNow);
+    if (err instanceof LinkedInStepWaitError && err.tellNow) await recordStepNote(enrollment, step, err.tellNow, true);
+    // Every wait carries the sequence's paused total it was judged against, also one that is not bounded and goes out as it came.
+    if (err instanceof LinkedInStepWaitError && err.pausedMs === undefined) err.pausedMs = sequence.pausedMs ?? 0;
     const notAccepted = !!err?.message?.includes('not a 1st-degree connection');
     const noAccount = err instanceof NoOwnLinkedInAccountError || err instanceof PinnedLinkedInAccountNotConnectedError;
     // A message with no account of the owner's own to send it from waits the same 3 days in any sequence, then is passed over with a note.
@@ -885,12 +887,16 @@ export function sameStepToSend(a: SequenceStep | undefined, b: SequenceStep | un
 }
 
 /** Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step. */
-async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string): Promise<void> {
+async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string, hold = false): Promise<void> {
   const stepNumber = enrollment.currentStep + 1;
-  if (enrollment.stepNotes?.some((n) => n.stepNumber === stepNumber)) return; // told already, by a pass that died before it could go on
+  const told = enrollment.stepNotes?.filter((n) => n.stepNumber === stepNumber) ?? [];
+  // One final note per step (told already, by a pass that died before it could go on); a note told while the step waits does not stop the final one.
+  if (told.some((n) => !n.hold) || (hold && told.length > 0)) return;
   const at = new Date().toISOString();
   try {
-    await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, [...(enrollment.stepNotes ?? []), { stepNumber, stepName: step.name, note, at }]);
+    const stepNotes = [...(enrollment.stepNotes ?? []), { stepNumber, stepName: step.name, note, at, ...(hold ? { hold: true } : {}) }];
+    await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes);
+    enrollment.stepNotes = stepNotes; // a final note in this same pass keeps this one
     await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
       eventType: 'linkedin.sequence.note',
       eventData: { message: `${note} (Sequence step ${stepNumber})`, sequenceId: enrollment.sequenceId }, // no sequence name: db.ts scans this text for words like "reply" and marks the contact engaged
@@ -970,9 +976,9 @@ async function sendLinkedInStep(
     throw new Error(`LinkedIn step ${step.stepNumber} has empty message text`);
   }
 
-  // ENG-3261: in a sequence with a request, retried every 6 hours for 3 days until they accept: no profile view per try. Our records decide; a read that
-  // remains is counted in the account's reads for the pass. The message then goes to their LinkedIn id, with no read of its own.
-  const providerId = opts.invites ? await linkedInMessageTarget(enrollment, lead, linkedInUrl, accountId) : undefined;
+  // ENG-3261: in a sequence with a request, retried every 6 hours for 3 days until they accept: no profile view per try. With their LinkedIn id known the
+  // message is tried, and LinkedIn's answer says whether they are connected; a read that remains is counted in the account's reads for the pass.
+  const providerId = opts.invites ? await linkedInMessageTarget(enrollment, linkedInUrl, accountId) : undefined;
 
   const releaseSlot = await paceDripLinkedInWrite(enrollment.userId, accountId, 'send-message');
 
@@ -983,7 +989,7 @@ async function sendLinkedInStep(
     // ENG-2529: a send that failed must not keep its daily slot, or a repeatedly failing
     // enrollment drains the account's daily budget with nothing sent.
     await releaseSlot();
-    throw err;
+    throw providerId ? linkedInMessageRefusal(err, accountId) : err;
   }
   console.log(`[dripWorker] Sent LinkedIn step ${step.stepNumber} to ${linkedInUrl} (account: ${accountId})`);
 
