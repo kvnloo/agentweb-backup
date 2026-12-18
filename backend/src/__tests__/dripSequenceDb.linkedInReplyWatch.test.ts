@@ -47,4 +47,7 @@ it('the watched enrollments of a sequence: every page, narrowed in the query to 
     FilterExpression: expect.stringContaining('attribute_not_exists(linkedInReplyAt)'),
     ExpressionAttributeValues: { ':sid': 's1', ':from': '2026-11-20T00:00:00Z' },
   });
+  // Counted from our last contact: a send, or the step that found them already connected or invited (not from the enrolment, when there is either).
+  expect(mockQuery.mock.calls[0][0].FilterExpression).toContain('linkedInWatchFrom >= :from');
+  expect(mockQuery.mock.calls[0][0].FilterExpression).toContain('attribute_not_exists(lastLinkedInSentAt) AND attribute_not_exists(linkedInWatchFrom) AND enrolledAt >= :from');
 });

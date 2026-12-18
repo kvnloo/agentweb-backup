@@ -188,6 +188,17 @@ describe('mirrorLinkedInInviteToCrm', () => {
     }), expect.objectContaining({ expectedUpdatedAt: expect.any(String) }));
   });
 
+  it('ENG-3261: from a sequence\'s own step (advanceStatus false) the status stays as it is; the invite is still stamped and logged', async () => {
+    findLeadByLinkedinInList.mockResolvedValue({
+      leadId: 'lead_existing', listId: LIST, status: 'new', updatedAt: '2026-07-31T10:00:00.000Z',
+    });
+    await mirrorLinkedInInviteToCrm({ listId: LIST, linkedinUrl: 'https://www.linkedin.com/in/david-yao', advanceStatus: false });
+    const call = updateLead.mock.calls[0];
+    expect(call[2]).not.toHaveProperty('status');
+    expect(call[2]).toHaveProperty('linkedInInviteSentAt');
+    expect(addLeadEngagement).toHaveBeenCalled();
+  });
+
   it('never regresses a lead already further along the funnel', async () => {
     findLeadByLinkedinInList.mockResolvedValue({ leadId: 'lead_hot', listId: LIST, status: 'meeting_booked' });
     await mirrorLinkedInInviteToCrm({
