@@ -145,6 +145,8 @@ export interface DripSequence {
    * after the outreach gate began is held (not emailed) until validation finds the address deliverable.
    */
   allowUnvalidated?: boolean;
+  /** ENG-3401: when the owner was last told that a step was held because its sender may not be used; cleared once a step of the sequence goes out. */
+  senderRefusalAlertedAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -233,6 +235,12 @@ export interface SequenceEnrollment {
   mailDeferredAt?: string;
   lastLinkedInSentAt?: string;
   completedAt?: string;
+  /**
+   * ENG-3401: why the due step is held and nothing was sent, while it is: `sender_not_allowed` (the step's sender may not be used by this account) or
+   * `sender_check_unavailable` (that could not be checked). Since when: `heldAt`. Cleared by the next snooze for another reason, or when the step goes out.
+   */
+  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable';
+  heldAt?: string;
 }
 
 export interface CreateEnrollmentInput {
@@ -742,16 +750,42 @@ async function snoozeEnrollment(
   retryAt: string,
   /** ENG-3401: the retry is because the sending mailbox could not be read: 'continue' keeps the streak's start, 'restart' begins a new streak now. */
   mailboxUnreadable?: 'continue' | 'restart' | boolean,
+  /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
+  heldReason?: SequenceEnrollment['heldReason'],
 ): Promise<void> {
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   await dynamodb.update({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt`
-      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
-    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
+      ? `SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = ${streak === 'restart' ? ':now' : 'if_not_exists(mailDeferredSince, :now)'} REMOVE claimedAt, heldReason, heldAt`
+      : heldReason
+        ? 'SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt'
+        : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt', // any other snooze comes after a mailbox check that completed: the unreadable streak is over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak || heldReason ? { ':now': now() } : {}), ...(heldReason && !streak ? { ':why': heldReason } : {}) },
   }).promise();
+}
+
+/** ENG-3401: marks that the owner was told about a sender refusal in this sequence. False when that was already done (and not cleared since). */
+async function markSenderRefusalAlerted(sequenceId: string): Promise<boolean> {
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET senderRefusalAlertedAt = :now',
+      ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(senderRefusalAlertedAt)',
+      ExpressionAttributeValues: { ':now': now() },
+    }).promise();
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/** ENG-3401: a step of the sequence went out, so a later sender refusal is told again. */
+async function clearSenderRefusalAlert(sequenceId: string): Promise<void> {
+  await dynamodb.update({ TableName: SEQUENCES_TABLE, Key: { sequenceId }, UpdateExpression: 'REMOVE senderRefusalAlertedAt' }).promise();
 }
 
 async function advanceEnrollment(
@@ -774,8 +808,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt`
+      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -798,8 +832,8 @@ async function completeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt`
-      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt',
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent REMOVE claimedAt, heldReason, heldAt`
+      : 'SET #s = :status, exitReason = :reason, completedAt = :ts REMOVE claimedAt, heldReason, heldAt',
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
@@ -968,6 +1002,8 @@ export const dripSequenceDb = {
   getAllDueEnrollments,
   setEnrollmentLinkedInProviderId,
   snoozeEnrollment,
+  markSenderRefusalAlerted,
+  clearSenderRefusalAlert,
   advanceEnrollment,
   completeEnrollment,
   exitEnrollment,

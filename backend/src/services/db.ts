@@ -2510,13 +2510,7 @@ export class UserDB {
         };
       }
 
-      // ENG-3401: a sending domain it holds alone is given up, one its organization holds stays with the organization; its claims are freed. If that
-      // fails the account is not deleted.
       const domains = await sendingDomainsOfAccount(user as User);
-      if (domains.length > 0) {
-        const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
-        for (const domain of domains) await letGoOfEmailDomain(domain, user as User);
-      }
 
       const params = {
         TableName: this.tableName,
@@ -2526,6 +2520,17 @@ export class UserDB {
       };
 
       await this.docClient.delete(params).promise();
+
+      // ENG-3401: once the account is gone, a sending domain it held alone is given up, one its organization holds stays with the organization, and its
+      // claims are freed. A failure here is logged and does not undo the deletion: a row naming an account that no longer exists lets nobody send, and staff
+      // can assign the domain without a transfer.
+      if (domains.length > 0) {
+        const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
+        for (const domain of domains) {
+          await letGoOfEmailDomain(domain, user as User).catch((e) =>
+            console.error(`CRITICAL: account ${userId} was deleted but its sending domain could not be given up:`, e instanceof Error ? e.message : e));
+        }
+      }
       return { success: true };
     } catch (error: any) {
       console.error(`Error deleting user ${userId}:`, error);

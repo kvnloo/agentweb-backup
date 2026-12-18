@@ -1410,21 +1410,33 @@ router.put("/users/:userId/email-sender", async (req, res) => {
 
     // ENG-3401: staff assigning a domain makes this account the one it is registered to. Taking it from another account or organization needs transfer: true.
     let sender: { emailDomain?: string; resendDomainId?: string } = {};
+    let giveUpReplaced: (() => Promise<void>) | null = null;
     if (emailDomain !== undefined) {
       const domain = typeof emailDomain === 'string' ? emailDomain.trim().toLowerCase() : emailDomain === null ? '' : null;
       if (domain === null || (domain && !plainAddressDomain(`x@${domain}`))) return res.status(400).json({ message: "Invalid domain format" });
       const { assignEmailDomain, letGoOfReplacedDomain } = await import("../services/emailDomainRegistration");
+      sender = { emailDomain: domain };
+      // The stored Resend id belongs to the domain it was stored with. Looked up first: when Resend cannot be read, nothing is changed.
+      if (domain !== (user.emailDomain ?? '').trim().toLowerCase()) {
+        if (domain) {
+          const { resendService } = await import("../services/resendService");
+          let listed;
+          try {
+            listed = await resendService.listDomains();
+          } catch (e) {
+            console.error('[admin] could not read the Resend domain list for a staff assignment:', e instanceof Error ? e.message : e);
+            return res.status(503).json({ code: 'resend_unavailable', message: 'Could not read the domain list from the email provider, so nothing was changed. Try again.' });
+          }
+          sender.resendDomainId = listed.find((d) => d.name.toLowerCase() === domain)?.id ?? '';
+        } else {
+          sender.resendDomainId = '';
+        }
+      }
       if (domain) {
         const takenFrom = await assignEmailDomain(domain, user as User, req.body.transfer === true);
         if (takenFrom.length > 0) console.warn('[admin] sending domain moved to another account', { domain, from: takenFrom, to: userId, by: (req as any).user?.userId });
       }
-      await letGoOfReplacedDomain(user as User, domain);
-      sender = { emailDomain: domain };
-      // The stored Resend id belongs to the domain it was stored with.
-      if (domain !== (user.emailDomain ?? '').trim().toLowerCase()) {
-        const { resendService } = await import("../services/resendService");
-        sender.resendDomainId = domain ? (await resendService.listDomains().catch(() => [])).find((d) => d.name.toLowerCase() === domain)?.id ?? '' : '';
-      }
+      giveUpReplaced = () => letGoOfReplacedDomain(user as User, domain);
     }
 
     // Update the user's email sender configuration
@@ -1433,6 +1445,8 @@ router.put("/users/:userId/email-sender", async (req, res) => {
       defaultSenderUsername,
       fromName
     });
+    // ENG-3401: the domain it replaces is given up only once the account no longer names it.
+    if (giveUpReplaced) await giveUpReplaced();
     res.json(sanitizeUserForResponse(updatedUser));
   } catch (error: any) {
     if (error?.name === 'EmailDomainRefusedError') return res.status(error.status).json({ code: error.code, message: error.message });

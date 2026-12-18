@@ -280,7 +280,7 @@ import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
-import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -6182,11 +6182,12 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       }
 
       // Save the resend domain ID and domain to the user record
-      if (user) await letGoOfReplacedDomain(user as User, normalizedDomain);
       await userDb.updateUser(userId, {
         emailDomain: normalizedDomain,
         resendDomainId: domainDetails.id,
       });
+      // ENG-3401: the domain it replaces is given up only once the account no longer names it.
+      if (user) await letGoOfReplacedDomain(user as User, normalizedDomain);
       await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) =>
         console.error(`CRITICAL: failed to confirm email domain claim for "${normalizedDomain}" (user ${userId}) after retries — claim may expire and be taken over:`, e));
 
@@ -6201,8 +6202,8 @@ router.post('/email-domain', async (req: Request, res: Response) => {
     }
   } catch (error: any) {
     if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
-    console.error('Error creating email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to create email domain' });
+    console.error('Error creating email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to create email domain' }); // ENG-3401: a fixed message, never the error's own text
   }
 });
 
@@ -6231,8 +6232,9 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
     // permanently claimed, unregistrable through either endpoint, by no one. Idempotent (a
     // no-op if this domain predates the claim protocol and was never actually claimed) via the
     // conditional delete already inside releaseEmailDomainClaim.
-    if (user.emailDomain) {
-      await letGoOfEmailDomain(user.emailDomain, user as User, { byPerson: true }); // ENG-3401: gives up the holder record when this account may
+    // ENG-3401: gives up the holder record when this account may, unless the domain stays on the account (also in emailDomains[]).
+    if (user.emailDomain && !domainStaysOnAccount(user as User, user.emailDomain, { scalar: true })) {
+      await letGoOfEmailDomain(user.emailDomain, user as User, { byPerson: true });
     }
 
     // Clear domain fields from user record (don't delete from Resend — may be shared or reused)
@@ -6243,8 +6245,8 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
 
     res.json({ message: 'Email domain reset. You can now register a different domain.' });
   } catch (error: any) {
-    console.error('Error resetting email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to reset email domain' });
+    console.error('Error resetting email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to reset email domain' });
   }
 });
 
@@ -6565,8 +6567,8 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     }
   } catch (error: any) {
     if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
-    console.error('Error creating email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to create email domain' });
+    console.error('Error creating email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to create email domain' }); // ENG-3401: a fixed message, never the error's own text
   }
 });
 
@@ -6638,7 +6640,11 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
     // ConditionalCheckFailedException is already treated as a no-op inside the service), so a
     // retry after a real failure here is always safe, whereas the reverse order risks a
     // permanent lockout with nothing to retry against.
-    await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId, orgRole: user?.orgRole }, { byPerson: true }); // ENG-3401: gives up the holder record when this account may
+    // ENG-3401: gives up the holder record when this account may, unless the domain stays on the account under another entry.
+    const removesScalar = !existingDomains.some((d: SenderDomainEntry) => d.id === domainId);
+    if (!domainStaysOnAccount(user as User, removedEntry.domain, removesScalar ? { scalar: true } : { entryId: domainId })) {
+      await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId, orgRole: user?.orgRole }, { byPerson: true });
+    }
 
     // The removed entry can be a legacy scalar-field domain that was never actually persisted
     // in emailDomains[] — there's no array element to filter out. Clear the scalar fields
@@ -6682,8 +6688,8 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
 
     res.json({ message: 'Domain removed.' });
   } catch (error: any) {
-    console.error('Error removing email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to remove email domain' });
+    console.error('Error removing email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to remove email domain' });
   }
 });
 

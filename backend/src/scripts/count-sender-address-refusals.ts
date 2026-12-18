@@ -10,10 +10,14 @@
 import AWS from 'aws-sdk';
 import { normalizeSenderConfig, isMailboxSender, senderSettingName } from '../services/crmSenderService';
 import { ownedSendingDomains, plainAddressDomain, senderAddressProblemFor } from '../services/senderAddressPolicy';
+import { isAgentWebDomain, isPublicMailDomain } from '../services/publicMailDomains';
 import { paginatedScan } from '../utils/dynamoPagination';
 
-export type Reason = 'address_not_plain' | 'domain_not_registered' | 'name_not_allowed' | 'account_not_found';
-type User = { userId?: string; orgId?: string; emailDomain?: string; emailDomains?: unknown; defaultSenderUsername?: string; fromName?: string; displayName?: string; name?: string };
+export type Reason = 'address_not_plain' | 'domain_not_registered' | 'agentweb_domain' | 'public_mail_domain' | 'name_not_allowed' | 'account_not_found';
+type User = {
+  userId?: string; orgId?: string; isAdmin?: boolean; fathomDraftAccount?: boolean; emailDomain?: string; emailDomains?: unknown;
+  defaultSenderUsername?: string; fromName?: string; displayName?: string; name?: string;
+};
 type Row = { account: string; crmSenders: number; crmDefaultSender: boolean; taskSenders: number; accountDefaultSender: boolean; reasons: Partial<Record<Reason, number>> };
 export type Report = { checked: { users: number; resendSenders: number; mailboxSendersNotChecked: number; taskSenders: number; unreadableSettings: number }; refused: { accounts: number; crmSenders: number; taskSenders: number }; accounts: Row[] };
 
@@ -37,8 +41,12 @@ export function countRefusals(users: User[], settings: Array<{ settingName: stri
     const user = byId.get(userId);
     if (!user) return 'account_not_found';
     const owned = new Set([...ownedSendingDomains(user), ...((user.orgId && orgDomains.get(user.orgId)) || [])]);
+    const domain = plainAddressDomain(address)!;
+    if (user.isAdmin === true && isAgentWebDomain(domain)) owned.add(domain); // AgentWeb staff send from AgentWeb's own domains
     if (!senderAddressProblemFor(owned, address, name)) return null;
-    return owned.has(plainAddressDomain(address)!) ? 'name_not_allowed' : 'domain_not_registered';
+    if (isPublicMailDomain(domain)) return 'public_mail_domain';
+    if (!owned.has(domain)) return isAgentWebDomain(domain) ? 'agentweb_domain' : 'domain_not_registered';
+    return 'name_not_allowed';
   };
 
   const rows = new Map<string, Row>();
@@ -97,7 +105,7 @@ async function main(): Promise<void> {
   const client = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' });
   const users = await paginatedScan<User>(client, {
     TableName: `${prefix}AW-Users`,
-    ProjectionExpression: 'userId, orgId, emailDomain, emailDomains, defaultSenderUsername, fromName, displayName, #n',
+    ProjectionExpression: 'userId, orgId, isAdmin, fathomDraftAccount, emailDomain, emailDomains, defaultSenderUsername, fromName, displayName, #n',
     ExpressionAttributeNames: { '#n': 'name' },
   });
   const settings = await paginatedScan<{ settingName: string; settingValue?: string }>(client, {

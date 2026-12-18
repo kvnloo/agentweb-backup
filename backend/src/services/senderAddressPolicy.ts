@@ -5,12 +5,14 @@
  * sequence, drip and Emma send goes through; the inbound auto-reply; the task notification sender):
  *
  * - The address is written plainly: ASCII `local@domain`, nothing else (no display name, brackets, quotes, white space or line breaks).
- * - Its domain is exactly one registered to the account (emailDomains[], or the legacy emailDomain), or to a member of the same organization, or
- *   one the organization keeps (its holder row names the organization): a domain can be registered by one login only, so a teammate sending from
- *   the company domain depends on the colleague who registered it, and must not lose it when that colleague leaves.
- *   A subdomain, parent domain or look-alike of a registered domain is a different domain and is refused: Resend verifies each on its own.
+ * - Its domain is one the account may use: decided by the domain's holder row when it has one (emailDomainClaimService.mayUseHeldDomain), else
+ *   by the domain being registered to the account (emailDomains[], or the legacy emailDomain) or to a member of its organization. Records of
+ *   Fathom draft accounts count for nothing. Public mail domains are never accepted; AgentWeb's own domains only for AgentWeb staff (isAdmin) and
+ *   for accounts the same rule lets use them. A subdomain, parent domain or look-alike of a registered domain is a different domain and is refused:
+ *   Resend verifies each on its own.
  * - The display name, if any, has no line break, control character, angle bracket, encoded word (`=?`) or text-direction override, and any
- *   email address written in it is on one of those same domains. Every other name keeps working; formatFromLine quotes the ones that need it.
+ *   email address written in it (an at-sign followed by a domain, after Unicode normalization) is on one of those same domains; an at-sign with a
+ *   non-ASCII dot anywhere in the name is refused. Every other name keeps working; formatFromLine quotes the ones that need it.
  *
  * Anything that cannot be confirmed (the account cannot be read) is refused. Connected mailboxes (Gmail, Outlook) are not judged here: their
  * provider sends as the signed-in mailbox whatever From is asked for.
@@ -18,7 +20,7 @@
 
 import { orgDb, userDb } from './db';
 import { emailDomainHolder, mayUseHeldDomain } from './emailDomainClaimService';
-import { reservedDomainProblem } from './publicMailDomains';
+import { isAgentWebDomain, isPublicMailDomain, publicMailDomainAdvice, reservedDomainProblem } from './publicMailDomains';
 
 export const SENDER_NOT_ALLOWED_CODE = 'sender_not_allowed';
 /** The rule could not be read (the account, its organization or a holder record): a temporary failure, not a refusal. */
@@ -69,8 +71,10 @@ const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu; // zero-width characters
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
 /** More distinct domains than this written in one sender name: refused without looking any of them up. */
 const MAX_NAME_DOMAINS = 3;
-type DomainHolder = { emailDomain?: unknown; emailDomains?: unknown };
-type Account = DomainHolder & { userId?: string; orgId?: string | null };
+type DomainHolder = { emailDomain?: unknown; emailDomains?: unknown; fathomDraftAccount?: unknown };
+type Account = DomainHolder & { userId?: string; orgId?: string | null; isAdmin?: unknown };
+// Dots other than "." that Unicode normalization leaves as they are (ideographic full stop, Armenian, Syriac, Arabic full stops, middle dots and the like).
+const DOT_LIKE = /[\u00b7\u0387\u0589\u06d4\u0701\u0702\u1362\u166e\u1803\u1809\u2022\u2024-\u2027\u2219\u22c5\u2e33\u2e34\u2e3c\u3002\u30fb\ua4f8\ua60e\ua6f3\ufe12\ufe52\uff0e\uff61\uff65]/u;
 
 /** The domain of a plainly written address, lowercased, or null when the address is not written plainly. */
 export function plainAddressDomain(address: unknown): string | null {
@@ -85,9 +89,10 @@ export function plainAddressDomain(address: unknown): string | null {
   return domain;
 }
 
-/** The sending domains registered to this account (lowercased). */
+/** The sending domains registered to this account (lowercased). A Fathom draft account's record names none: it is system-created, not a customer's. */
 export function ownedSendingDomains(user: DomainHolder | null | undefined): Set<string> {
   const out = new Set<string>();
+  if (user?.fathomDraftAccount) return out;
   const add = (d: unknown) => { if (typeof d === 'string' && d.trim()) out.add(d.trim().toLowerCase()); };
   if (Array.isArray(user?.emailDomains)) for (const entry of user!.emailDomains as any[]) add(entry?.domain);
   add(user?.emailDomain);
@@ -96,8 +101,9 @@ export function ownedSendingDomains(user: DomainHolder | null | undefined): Set<
 
 /** The domains of anything in a display name that reads as an email address (the at-sign may be a look-alike, the text any script, characters nobody sees removed). */
 function addressDomainsInName(name: string): string[] {
-  return [...new Set([...name.replace(INVISIBLE, '').normalize('NFKC').toLowerCase().matchAll(/[^\s@]@([^\s@"'(),;:[\]\\]+\.[^\s@"'(),;:[\]\\]+)/g)].map((m) => m[1].replace(/\.+$/, '')))];
+  return [...new Set([...normalizedName(name).matchAll(/@([^\s@"'(),;:[\]\\]+\.[^\s@"'(),;:[\]\\]+)/g)].map((m) => m[1].replace(/\.+$/, '')))];
 }
+const normalizedName = (name: string) => name.replace(INVISIBLE, '').normalize('NFKC').toLowerCase();
 
 const NAME_HAS_ADDRESS = 'Not sent: the sender name contains an email address that is not on a sending domain registered to your account. Use a plain name.';
 
@@ -109,11 +115,11 @@ function formProblem(address: unknown, name: unknown): string | null {
     if (typeof name !== 'string' || name.length > MAX_NAME_LENGTH) return `Not sent: the sender name must be text of at most ${MAX_NAME_LENGTH} characters.`;
     if (CONTROL.test(name) || DIRECTION.test(name) || /[<>]/.test(name) || name.replace(INVISIBLE, '').includes('=?')) return 'Not sent: the sender name cannot contain line breaks, control characters, <, > or =?.';
   }
-  const reserved = reservedDomainProblem(domain);
-  if (reserved) return `Not sent: ${reserved.message}`; // the domain and not the address: refusals are logged on some paths
-  if (typeof name === 'string') {
+  if (isPublicMailDomain(domain)) return `Not sent: ${publicMailDomainAdvice(domain)}`; // the domain and not the address: refusals are logged on some paths
+  if (typeof name === 'string' && normalizedName(name).includes('@')) {
+    if (DOT_LIKE.test(normalizedName(name))) return NAME_HAS_ADDRESS;
     const inName = addressDomainsInName(name);
-    if (inName.length > MAX_NAME_DOMAINS || inName.some((d) => !DOMAIN.test(d) || reservedDomainProblem(d))) return NAME_HAS_ADDRESS;
+    if (inName.length > MAX_NAME_DOMAINS || inName.some((d) => !DOMAIN.test(d) || isPublicMailDomain(d))) return NAME_HAS_ADDRESS;
   }
   return null;
 }
@@ -124,6 +130,8 @@ export function senderAddressProblemFor(owned: Set<string>, address: unknown, na
   if (early) return early;
   const domain = plainAddressDomain(address)!;
   if (!owned.has(domain)) {
+    const reserved = reservedDomainProblem(domain);
+    if (reserved) return `Not sent: ${reserved.message}`;
     return `Not sent: the sender address is not on a sending domain registered to your account. Register ${domain} as a sending domain in the CRM, or pick another sender.`;
   }
   if (typeof name === 'string' && addressDomainsInName(name).some((d) => !owned.has(d))) return NAME_HAS_ADDRESS;
@@ -133,7 +141,7 @@ export function senderAddressProblemFor(owned: Set<string>, address: unknown, na
 /** The sending domains registered to an account and to the members of its organization. */
 export async function sendingDomainsOf(user: Account | null | undefined): Promise<Set<string>> {
   const out = ownedSendingDomains(user);
-  if (user?.orgId) for (const member of await orgDb.getOrgMembers(user.orgId)) for (const d of ownedSendingDomains(member)) out.add(d);
+  if (user?.orgId) for (const member of await orgDb.getOrgMembers(user.orgId)) for (const d of ownedSendingDomains(member)) out.add(d); // Fathom drafts name none
   return out;
 }
 
@@ -156,6 +164,7 @@ export async function senderAddressProblem(userId: string | undefined, address: 
     const own = ownedSendingDomains(user);
     let records: Set<string> | null = null; // the teammates' too, read only when needed
     for (const d of new Set([plainAddressDomain(address)!, ...(typeof name === 'string' ? addressDomainsInName(name) : [])])) {
+      if (user.isAdmin === true && isAgentWebDomain(d)) { allowed.add(d); continue; } // AgentWeb staff send from AgentWeb's own domains
       const holder = await emailDomainHolder(d);
       const ok = holder ? await mayUseHeldDomain(holder, account) : own.has(d) || (records ??= await sendingDomainsOf(user)).has(d);
       if (ok) allowed.add(d);
