@@ -19,3 +19,15 @@ export function passGuard(enrollment: Pick<SequenceEnrollment, 'currentStep' | '
 export function rowHoldsPass(row: Pick<SequenceEnrollment, 'status' | 'currentStep' | 'claimedAt'> | null | undefined, guard: EnrollmentPassGuard): boolean {
   return !!row && row.status === 'active' && row.currentStep === guard.step && (!guard.claimedAt || row.claimedAt === guard.claimedAt);
 }
+
+/**
+ * ENG-3261: right before a send, this pass no longer holds the enrollment (its claim was taken over after the stale window, or the row moved on or ended):
+ * nothing is sent and nothing is written. The server that holds the claim, or moved the row, decides the step; a refused guarded write would land nowhere
+ * either (the condition is the same), so none is tried.
+ */
+export class PassNotHeldError extends Error {
+  constructor(readonly enrollmentId: string, readonly what: string) {
+    super(`Enrollment ${enrollmentId}: this pass no longer holds it; its ${what} is not sent, and nothing is written`);
+    this.name = 'PassNotHeldError';
+  }
+}
