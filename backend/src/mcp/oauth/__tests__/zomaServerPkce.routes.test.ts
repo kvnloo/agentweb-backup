@@ -51,6 +51,8 @@ jest.mock('../../../services/journeyTracking', () => ({ trackJourney: jest.fn().
 
 jest.mock('aws-sdk', () => ({
   __esModule: true,
+  // services/db constructs an S3 client at load; oauthRoutes reaches it through zomaBilling.
+  S3: jest.fn(() => ({})),
   default: {
     config: { update: jest.fn() },
     DynamoDB: {
