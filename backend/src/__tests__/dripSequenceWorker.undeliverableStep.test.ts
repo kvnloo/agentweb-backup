@@ -433,7 +433,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed_no_sends', 'completed', 'linkedin', false,
+      'e1', 'completed_no_sends', 'completed', 'linkedin', false, { step: 0 },
     );
   });
 
@@ -448,7 +448,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed', 'completed', 'linkedin', false,
+      'e1', 'completed', 'completed', 'linkedin', false, { step: 0 },
     );
   });
 });
