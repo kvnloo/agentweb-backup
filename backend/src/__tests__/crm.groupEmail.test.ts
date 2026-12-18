@@ -55,10 +55,13 @@ jest.mock('../services/db', () => ({
     updateLeadEngagement: jest.fn(),
     deleteLeadEngagement: jest.fn(),
     getLeadEngagementCount: jest.fn(),
+    findAllLeadsByEmail: jest.fn().mockResolvedValue([]), // ENG-3401: every recipient is looked up across the account
   },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
-  userDb: { getUserById: jest.fn() },
+  // ENG-3401: the sender's domain is the account's own.
+  userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'test.com' }] }) },
+  orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
 
 jest.mock('../services/emailEventsDb', () => ({
@@ -76,12 +79,11 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  },
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/senderUsageTrackerFactory', () => ({
   senderUsageTracker: {
@@ -1158,6 +1160,28 @@ describe('CRM Group Email Endpoints', () => {
         await runMailboxGroupEmailBackground(runInput3236(2), 'run-a');
         expect(stopLogs(logSpy)).toEqual([expect.objectContaining({ reason: 'daily_limit' })]);
         providerSend.mockRestore(); logSpy.mockRestore();
+        resetStore();
+      });
+
+      it.each([
+        ['paused (limit 0)', 0, /paused/],
+        ['saved with a limit that cannot be read (text "0")', '0', /could not check/],
+      ])('ENG-3401: a mailbox %s while a background run is sending stops the run at the next lead, which stays owed', async (_name, limitNow, why) => {
+        const stored = (dailyLimit: any) => ({ settingValue: JSON.stringify({ senders: [{ id: 'gm-1', email: 'hunter@baldwin.com', senderType: 'gmail', connectedAccountId: 'hunter@baldwin.com', dailyLimit }] }) });
+        (settingsService.getSetting as jest.Mock).mockResolvedValue(stored(30));
+        const sendEmail = jest.fn(async () => {
+          (settingsService.getSetting as jest.Mock).mockResolvedValue(stored(limitNow)); // the customer changes it after the first email
+          return { messageId: 'm-1' };
+        });
+        mockGetEmailProvider.mockReturnValue({ sendEmail });
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        const st = casStore(ownedRecord(3));
+        const sender = { ...sender3236, connectedAccountId: 'hunter@baldwin.com', dailyLimit: 30 }; // the copy the run started with
+        const result = await runMailboxGroupEmailBackground({ ...runInput3236(3), sender }, 'run-a');
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(expect.objectContaining({ sent: 1, failed: 0, stoppedEarlyReason: expect.stringMatching(why) }));
+        expect(st.record.skippedLeadIds).toEqual(manyLeads(3).slice(1).map((l: any) => l.leadId));
+        logSpy.mockRestore();
         resetStore();
       });
 

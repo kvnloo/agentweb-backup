@@ -33,7 +33,7 @@ jest.mock('../services/linkedInOutreachService', () => ({
 }));
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 
@@ -50,6 +50,8 @@ jest.mock('../utils/emailVariables', () => ({
   injectUnsubscribeUrl: jest.fn((s: string) => s),
   rewriteS3ImageUrls: jest.fn((s: string) => s),
   normalizeYoutubeUrls: jest.fn((s: string) => s),
+  // ENG-3401: the worker's unrenderable-step check runs for real (fixtures must be renderable).
+  unsupportedVariablesInStep: jest.requireActual('../utils/emailVariables').unsupportedVariablesInStep,
 }));
 
 import { dripSequenceDb } from '../services/dripSequenceDb';

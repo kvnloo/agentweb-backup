@@ -98,3 +98,17 @@ describe('UserDB.getUsersByEmailDomain — multi-domain (ENG-265)', () => {
     expect(params.ExpressionAttributeValues![':emailDomain']).toBe('okareo.com');
   });
 });
+
+describe('UserDB.getUsersByEmailDomainAnyCase (ENG-3401)', () => {
+  it('finds a domain stored in any case, on any field, across pages, and skips deleted accounts and other domains', async () => {
+    mockScanPromise
+      .mockResolvedValueOnce({ Items: [{ userId: 'u1', emailDomain: 'Corp.com' }, { userId: 'u2', emailDomain: 'other.com' }], LastEvaluatedKey: { userId: 'u2' } })
+      .mockResolvedValueOnce({ Items: [{ userId: 'u3', emailDomainList: ['CORP.COM'] }, { userId: 'u4', emailDomains: [{ domain: ' corp.com ' }] }, { userId: 'u5', emailDomains: [{ domain: 'corp.co' }] }] });
+    const found = await userDb.getUsersByEmailDomainAnyCase(' corp.COM ');
+    expect(found.map((u) => u.userId)).toEqual(['u1', 'u3', 'u4']);
+    const params = lastScanParams()!;
+    expect(params.ExclusiveStartKey).toEqual({ userId: 'u2' });
+    expect(params.FilterExpression).toMatch(/NOT begins_with\(userId, :tombstone\)/);
+    expect(params.ExpressionAttributeValues).toEqual({ ':tombstone': 'deleted_' });
+  });
+});

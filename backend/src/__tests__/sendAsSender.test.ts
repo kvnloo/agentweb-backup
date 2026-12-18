@@ -18,6 +18,12 @@ jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: (...args: any[]) => mockBootstrapEmailProviders(...args),
 }));
 
+// ENG-3401: a Resend sender must be on a domain registered to the account.
+jest.mock('../services/db', () => ({
+  userDb: { getUserById: jest.fn(async () => ({ userId: 'u1', emailDomains: [{ domain: 'acme.com' }] })) },
+  orgDb: { getOrgMembers: jest.fn(async () => []) },
+}));
+
 const mockReserveSend = jest.fn();
 const mockReleaseSend = jest.fn();
 jest.mock('../services/senderUsageTrackerFactory', () => ({
@@ -25,6 +31,18 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
     reserveSend: (...args: any[]) => mockReserveSend(...args),
     releaseSend: (...args: any[]) => mockReleaseSend(...args),
     getUsage: jest.fn(),
+  },
+}));
+
+// ENG-3401: a mailbox (Gmail/Outlook) send reads its limit fresh from the owner's sender settings. These suites hand in the
+// entries below with their limits set on the handed copy, so the stored entries carry no limit and the handed limit governs
+// (it is the floor). The fresh-settings rules have their own suite: sendAsSender.mailboxLimit.test.ts.
+jest.mock('../services/settingsService', () => ({
+  settingsService: {
+    getSettingConsistent: jest.fn(async () => ({ settingValue: JSON.stringify({ senders: [
+      { id: 's2', email: 'me@gmail.com', senderType: 'gmail', connectedAccountId: 'gm-acct-1' },
+      { id: 's3', email: 'hunter.alsaeed@baldwin.com', senderType: 'outlook', connectedAccountId: 'ol-acct-1' },
+    ] }) })),
   },
 }));
 
@@ -183,6 +201,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     mockGetEmailProvider.mockReturnValue({ sendEmail: mockSendEmail });
 
     const result = await sendAsSender('u1', outlookSender, {
+      correlationId: 'corr-1',
       to: 'lead@example.com',
       subject: 'Hi',
       html: '<p>hi</p>',
@@ -193,7 +212,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     expect(mockSendEmail).toHaveBeenCalledWith(
       'u1',
       'ol-acct-1',
-      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id' }),
+      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id', correlationId: 'corr-1' }),
     );
     expect(result).toEqual({ provider: 'outlook', messageId: 'ol-1', threadId: '' });
   });
