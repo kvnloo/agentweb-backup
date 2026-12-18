@@ -103,6 +103,23 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts[1]).toEqual({ account_id: '2', name: 'Stored', status: 'UNREADABLE', currency: 'EUR', read_error: 'Permissions error' });
     });
 
+    it.each([[''], ['  '], [true], [false], [[]], [{}], ['abc'], [NaN]])('a status of %p is UNREADABLE, not a status code', async (bad) => {
+      const readAccount = jest.fn().mockResolvedValueOnce(GRAPH).mockResolvedValueOnce({ ...GRAPH, account_status: bad });
+      const out: any = await runMetaAdAccountsTool('u', [{ accountId: '1' }, { accountId: '2' }], {}, { readAccount });
+      expect(out.accounts.map((x: any) => x.status)).toEqual(['ACTIVE', 'UNREADABLE']);
+    });
+
+    it('every reply a blank status: refused', async () => {
+      const readAccount = jest.fn().mockResolvedValue({ ...GRAPH, account_status: '' });
+      await expect(runMetaAdAccountsTool('u', [{ accountId: '1' }, { accountId: '2' }], {}, { readAccount })).rejects.toThrow(/Could not read from Meta/);
+    });
+
+    it('a numeric status sent as text still lists', async () => {
+      const readAccount = jest.fn().mockResolvedValueOnce({ ...GRAPH, account_status: '2' }).mockResolvedValueOnce({ ...GRAPH, account_status: '999' });
+      const out: any = await runMetaAdAccountsTool('u', [{ accountId: '1' }, { accountId: '2' }], {}, { readAccount });
+      expect(out.accounts.map((x: any) => x.status)).toEqual(['DISABLED', 'UNKNOWN_999']);
+    });
+
     it('refuses when Meta refused every read (so the call is not metered as a success)', async () => {
       const readAccount = jest.fn().mockRejectedValue(new Error('Meta request failed.'));
       await expect(runMetaAdAccountsTool('u', [{ accountId: '1' }], {}, { readAccount })).rejects.toThrow(MetaToolkitRefusal);

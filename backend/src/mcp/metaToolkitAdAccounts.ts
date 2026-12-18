@@ -97,14 +97,17 @@ export async function runMetaAdAccountsTool(
         : await deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS);
       // A reply with no account status (for example `{}`) is a failed read, not an account
       // with an unknown status. A status code Zoma has no name for still lists as UNKNOWN_<code>.
-      if (raw?.account_status == null || !Number.isFinite(Number(raw.account_status))) {
+      // Number('') and Number(true) are finite, so the type is checked before converting.
+      const status = raw?.account_status;
+      const code = typeof status === 'number' ? status
+        : typeof status === 'string' && /^\d+$/.test(status.trim()) ? Number(status) : NaN;
+      if (!Number.isFinite(code)) {
         throw new Error('Meta returned an unreadable response');
       }
-      const code = Number(raw.account_status);
       return {
         account_id: a.accountId,
         name: text(raw?.name) ?? a.name,
-        status: ACCOUNT_STATUS[code] ?? `UNKNOWN_${raw.account_status}`,
+        status: ACCOUNT_STATUS[code] ?? `UNKNOWN_${code}`,
         currency: text(raw?.currency) ?? a.currency,
         timezone: text(raw?.timezone_name),
       };
