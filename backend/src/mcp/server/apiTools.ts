@@ -22,6 +22,9 @@ import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
 import './smartleadTools';
+import './stackadaptReportingTool';
+// Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
+import './lemlistTools';
 import './conversionSummaryTool';
 import './memoryTools';
 import './gtmTools';
@@ -1873,8 +1876,9 @@ mcpToolRegistry.register({
 
 /**
  * ENG-3250: an aw_ key that reaches list_knowledge_bases without tools:execute holds only a knowledge scope (registry narrowScope). It
- * finds the kb_id it may write, nothing more: its own user's private platform knowledge bases. Not what the org shares, public ones, or
- * connected Google Drive, ClickUp or Foreplay sources. Scopes missing on an api_key context fail closed (narrow); a key stored without
+ * lists only its own user's private platform knowledge bases, nothing more: not what the org shares, public ones, or connected Google
+ * Drive, ClickUp or Foreplay sources. Writes are checked by owner, not type, so the key may also write its own public knowledge bases
+ * by kb_id; they just aren't listed here. Scopes missing on an api_key context fail closed (narrow); a key stored without
  * scopes already carries the defaults (tools:execute) from mcpServer.ts.
  */
 function isNarrowKnowledgeKey(context: any): boolean {
@@ -1902,7 +1906,7 @@ async function listOwnPrivateKnowledgeBases(userId: unknown) {
   return {
     success: true,
     scope: 'own_private',
-    message: 'This key lists only your own private knowledge bases (the ones it may write).',
+    message: 'This key lists only your own private knowledge bases.',
     knowledge_bases: knowledgeBases,
     totalKnowledgeBases: knowledgeBases.length,
     totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
@@ -3341,7 +3345,8 @@ mcpToolRegistry.register({
         cc: { type: ['string', 'array'], description: 'CC recipients (send action)' },
         bcc: { type: ['string', 'array'], description: 'BCC recipients (send action)' },
         reply_to_message_id: { type: 'string', description: 'Message ID to reply to (send action)' },
-        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false }
+        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false },
+        acknowledge_unverified: { type: 'boolean', description: 'send action only: set true ONLY after the user has said, in their own message, that they want to send to recipients whose email addresses are not verified (or from a young sending domain with no warm-up). A send that needs this is refused with the numbers to show the user (HTTP 428); an address email validation found undeliverable is refused outright (409) and this does not override it.' }
       },
       required: ['account_id', 'action']
     }

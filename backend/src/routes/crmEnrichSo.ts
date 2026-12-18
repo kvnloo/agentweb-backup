@@ -106,6 +106,7 @@ router.post('/lists/:listId/leads/:leadId/validate-email', async (req: Request, 
     // customFields entries against concurrent user edits.
     const now = new Date().toISOString();
     const validation = {
+      email: String(lead.email).trim().toLowerCase(), // the address this result is for (ENG-3401)
       status: result.status,
       confidence: result.confidence,
       isCatchAll: result.isCatchAll,

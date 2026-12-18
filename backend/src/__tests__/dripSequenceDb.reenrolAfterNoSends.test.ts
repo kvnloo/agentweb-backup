@@ -201,3 +201,17 @@ describe('dedup survives the identity moving under an enrolled lead', () => {
     expect(mockQuery.mock.calls[0][0].ExpressionAttributeValues[':email']).toBe('ada@acme.io');
   });
 });
+
+describe('enrollLead records HOW the enrollment was made (ENG-3401)', () => {
+  const input = { sequenceId: 'seq-1', userId: 'user-1', listId: 'list-1', leadId: 'lead-1', leadEmail: 'ada@acme.io' };
+  beforeEach(() => { mockQuery.mockReturnValue(rows([])); });
+
+  it('stores autoEnrolled only when the list\'s auto-enrolment made it', async () => {
+    await dripSequenceDb.enrollLead({ ...input, autoEnrolled: true });
+    await dripSequenceDb.enrollLead({ ...input, leadId: 'lead-2', leadEmail: 'bob@acme.io' });
+    const [auto, picked] = enrollmentPuts();
+    expect(auto.autoEnrolled).toBe(true);
+    expect(picked).not.toHaveProperty('autoEnrolled');
+  });
+});
+

@@ -37,9 +37,17 @@ jest.mock('../services/db', () => ({
 }));
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
+// By default every lead is deliverable (these suites are about other things); the outreach gate's own tests set what they need.
+const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }));
+const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
+jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: jest.fn().mockResolvedValue(null) })); // ENG-3401: no holder records, the accounts' own records decide
+jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
+  recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
+  unverifiedContactError: 'Not sent: could not check do-not-contact',
+  contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
 }));
 
 jest.mock('../services/resendService', () => ({
@@ -68,6 +76,9 @@ jest.mock('../services/gmailService', () => ({
 jest.mock('../services/crmSenderService', () => ({
   resolveSenderForSend: jest.fn(),
 }));
+// ENG-3401: a mailbox send re-reads its limit from the stored sender settings, which this suite does not back (see above). The limit itself is
+// covered by sendAsSender.mailboxLimit.test.ts; here no mailbox has one.
+jest.mock('../services/directSendCap', () => ({ reserveMailboxSends: jest.fn(async () => ({ ok: true, reserved: 0 })) }));
 
 import { AgentModeService } from '../services/agentModeService';
 import { crmDb, userDb, orgDb } from '../services/db';
@@ -82,6 +93,7 @@ import { LEAD_IMPORT_WRITE_BUDGET_MS } from '../utils/leadImportLedger';
 // sources getCrmSenders from this shared module directly (not `this.`), so
 // its own tests below mock it here instead of on `service`.
 import * as sharedCrmSenders from '../emma/impl/shared/crmSenders';
+import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 const mockCrmDb = crmDb as jest.Mocked<typeof crmDb>;
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
@@ -134,7 +146,7 @@ describe('AgentModeService - CRM Tools', () => {
   const orgId = 'org-A';
   function setSameOrgUsers() {
     mockUserDb.getUserById.mockImplementation((id: string) =>
-      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId } as any) : ({ userId: id, orgId } as any))
+      Promise.resolve(id === listOwnerId ? ({ userId: listOwnerId, orgId, emailDomains: [{ domain: 'acme.com' }] } as any) : ({ userId: id, orgId } as any))
     );
   }
   function orgWithCrm(overrides: Record<string, any> = {}) {
@@ -1289,6 +1301,17 @@ describe('AgentModeService - CRM Tools', () => {
       });
     });
 
+    it('ENG-3401: an agent cannot write the email validation result (it is the validator\'s alone)', async () => {
+      mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+      mockCrmDb.getLeadById.mockResolvedValue({ ...mockLead, customFields: { email_validation: { status: 'undeliverable' } } } as any);
+      mockCrmDb.updateLead.mockResolvedValue({} as any);
+
+      await service.updateLead(listId, leadId, { email_validation: { status: 'deliverable' }, dinnerSeat: 'confirmed' }, userId);
+
+      const sent = (mockCrmDb.updateLead as jest.Mock).mock.calls[0][2];
+      expect(sent.customFields).toEqual({ email_validation: { status: 'undeliverable' }, dinnerSeat: 'confirmed' }); // the stored result stands
+    });
+
     it('should merge custom fields with existing ones', async () => {
       mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
       mockCrmDb.getLeadById.mockResolvedValue(mockLead as any);
@@ -1390,6 +1413,13 @@ describe('AgentModeService - CRM Tools', () => {
         errorCount: 0,
         errors: [],
       } as any);
+    });
+
+    it('ENG-3401: a lead added by an agent carries no validation result it wrote itself', async () => {
+      mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+      await service.addLeadsToList(listId, [{ ...newLead, email_validation: { status: 'deliverable' } } as any], userId);
+      const sent = (mockCrmDb.batchCreateLeads as jest.Mock).mock.calls[0][1][0];
+      expect(JSON.stringify(sent)).not.toContain('email_validation');
     });
 
     it('allows the list owner to add leads through the shared access helper', async () => {
@@ -2205,6 +2235,7 @@ describe('AgentModeService - CRM Tools', () => {
 
   describe('sendEmailToLead', () => {
     beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
       (mockCrmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
     });
 
@@ -2249,6 +2280,50 @@ describe('AgentModeService - CRM Tools', () => {
       expect(mockCrmDb.completeLeadEmailDraftSend).toHaveBeenCalledWith(listId, leadId, expect.any(String), expect.any(Object));
     });
 
+    describe('outreach gate (ENG-3401)', () => {
+      beforeEach(() => {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue(leadWithDraft as any);
+        mockCrmDb.updateLead.mockResolvedValue({} as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
+        mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
+        mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('refuses an address validation found undeliverable, even with the acknowledgement, and sends nothing', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'undeliverable' }]);
+        const result: any = await service.sendEmailToLead(listId, leadId, userId, { acknowledgeUnverified: true });
+        expect(result).toMatchObject({ success: false, reason: 'undeliverable', code: 409 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        expect(mockCrmDb.claimLeadEmailDraft).not.toHaveBeenCalled(); // the draft was not even claimed
+      });
+
+      it('asks for the user\'s yes with the numbers before sending to an unverified lead, and sends once it has it', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'unvalidated' }]);
+        const asked: any = await service.sendEmailToLead(listId, leadId, userId);
+        expect(asked).toMatchObject({ success: false, reason: 'needs_confirmation', code: 428, requires_confirmation: true, unvalidated: 1 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const sent: any = await service.sendEmailToLead(listId, leadId, userId, { acknowledgeUnverified: true });
+        expect(sent.success).toBe(true);
+        expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
+        expect(mockRecipientTrust).toHaveBeenCalledWith(expect.arrayContaining([userId]), 'john@acme.com'); // the caller (and the list owner) and the lead's own address
+      });
+
+      it('does not send when the validation lookup fails', async () => {
+        mockRecipientTrust.mockRejectedValue(new Error('lookup down'));
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        const result: any = await service.sendEmailToLead(listId, leadId, userId, { acknowledgeUnverified: true });
+        expect(result).toMatchObject({ success: false, reason: 'email_validation_unverified', code: 503 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends at once to a lead whose address validation found deliverable', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'deliverable' }]);
+        expect(((await service.sendEmailToLead(listId, leadId, userId)) as any).success).toBe(true);
+      });
+    });
+
     it('ENG-673: refuses to email a lead pushed to Smartlead, and says why; a released marker is fine', async () => {
       mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
       const marker = { state: 'pushed', pushedAt: 'x', runId: 'r', payloadHash: 'h' };
@@ -2263,6 +2338,45 @@ describe('AgentModeService - CRM Tools', () => {
       jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales' }], defaultSenderId: 'sender-1' });
       mockResend.sendEmail.mockResolvedValue({ id: 'email-9' } as any);
       expect((await service.sendEmailToLead(listId, leadId, userId)).success).toBe(true);
+    });
+
+    describe('a lead in a Lemlist campaign', () => {
+      const CAMPAIGN = 'cam_abcd1234';
+      const signed = (email: string, state: 'pushed' | 'released' = 'pushed') => buildLemlistMarker({ campaignId: CAMPAIGN, accountId: 'lemlist-u1', email, state });
+      // What a list editor can write into `system` without the server secret, or by copying a real marker somewhere it was not written for.
+      const forged = (email: string): Array<[string, Record<string, unknown>]> => [
+        ['unsigned', { [`lemlist_${CAMPAIGN}`]: { state: 'pushed', accountId: 'lemlist-u1', email, pushedAt: '2026-12-09T00:00:00.000Z' } }],
+        ['wrongly signed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email), sig: 'a'.repeat(64) } }],
+        ['copied from another contact', { [`lemlist_${CAMPAIGN}`]: signed('someone.else@acme.io') }],
+        ['moved to another campaign', { lemlist_cam_zzzz9999: signed(email) }],
+        ['edited from released to pushed', { [`lemlist_${CAMPAIGN}`]: { ...signed(email, 'released'), state: 'pushed' } }],
+      ];
+      const savedMarkerSecret = process.env.LEMLIST_MARKER_SECRET;
+      beforeAll(() => { process.env.LEMLIST_MARKER_SECRET = 'own-sender-test-secret'; });
+      afterAll(() => { if (savedMarkerSecret === undefined) delete process.env.LEMLIST_MARKER_SECRET; else process.env.LEMLIST_MARKER_SECRET = savedMarkerSecret; });
+
+      const emmaSends = async (system: Record<string, unknown>) => {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue({ ...leadWithDraft, system } as any);
+        mockCrmDb.updateLead.mockResolvedValue({} as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales' }], defaultSenderId: 'sender-1' });
+        mockResend.sendEmail.mockReset().mockResolvedValue({ id: 'email-9' } as any);
+        return service.sendEmailToLead(listId, leadId, userId);
+      };
+
+      it('is refused, with the reason, when its marker is signed', async () => {
+        const result = await emmaSends({ [`lemlist_${CAMPAIGN}`]: signed(leadWithDraft.email!) });
+        expect(result).toMatchObject({ success: false, message: 'Lead is in a Lemlist campaign', error: expect.stringContaining("the customer's Lemlist campaign") });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('is emailed when the marker is released or forged', async () => {
+        const email = leadWithDraft.email!;
+        for (const [what, system] of [['released', { [`lemlist_${CAMPAIGN}`]: signed(email, 'released') }], ...forged(email)] as Array<[string, Record<string, unknown>]>) {
+          expect([what, (await emmaSends(system)).success]).toEqual([what, true]);
+          expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
+        }
+      });
     });
 
     it('should fall back to list sender when lead has no selected sender', async () => {
@@ -2504,6 +2618,10 @@ describe('AgentModeService - CRM Tools', () => {
   // fix for "Configured email sender cannot send email from Emma chat".
 
   describe('sendEmailFromConfiguredSender', () => {
+    beforeEach(() => {
+      mockUserDb.getUserById.mockImplementation(async (id: string) => ({ userId: id, emailDomains: [{ domain: 'acme.com' }] }) as any); // ENG-3401: the sender's domain is the account's own
+    });
+
     const resendSenders = {
       success: true,
       senders: [
@@ -2532,6 +2650,48 @@ describe('AgentModeService - CRM Tools', () => {
         subject: 'Hello',
         html: '<p>Hi there</p>',
         text: undefined,
+      });
+    });
+
+    describe('outreach gate (ENG-3401)', () => {
+      const send = (extra: Record<string, unknown> = {}) => service.sendEmailFromConfiguredSender(userId, { to: 'lead@practice.com', subject: 'Hello', html: '<p>Hi</p>', ...extra } as any);
+      beforeEach(() => {
+        jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue(resendSenders);
+        mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
+        mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('refuses an address validation found undeliverable, even when the user said yes', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'undeliverable' }]);
+        const result: any = await send({ acknowledgeUnverified: true });
+        expect(result).toMatchObject({ success: false, reason: 'undeliverable', code: 409 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('asks for the user\'s yes before sending to an unverified lead, with the numbers', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+        const result: any = await send();
+        expect(result).toMatchObject({ success: false, reason: 'needs_confirmation', code: 428, requires_confirmation: true, unvalidated: 1 });
+        expect(result.error).toContain('1 of 1 recipient(s) have no email verification');
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends once the user has said yes', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'unvalidated' }]);
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        expect(((await send({ acknowledgeUnverified: true })) as any).success).toBe(true);
+      });
+
+      it('does not send when the validation lookup fails', async () => {
+        mockRecipientTrust.mockRejectedValue(new Error('lookup down'));
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        const result: any = await send();
+        expect(result).toMatchObject({ success: false, reason: 'email_validation_unverified', code: 503 });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends at once to an address that is not a lead', async () => {
+        expect(((await send()) as any).success).toBe(true);
       });
     });
 

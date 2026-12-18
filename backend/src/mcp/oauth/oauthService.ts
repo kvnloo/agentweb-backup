@@ -57,6 +57,13 @@ export interface OAuthAuthorizationCode {
   product?: JourneyProduct;
   attributionConfidence?: AttributionConfidence;
   ref?: string;
+  /**
+   * Server-held PKCE verifier for a confidential client that sent no code_challenge on Zoma's own
+   * authorization endpoint (Microsoft Copilot's MCP client does not send PKCE). The challenge on
+   * this code is S256(serverVerifier). Redeemable without a client verifier only by a client that
+   * authenticated with its secret.
+   */
+  serverVerifier?: string;
 }
 
 /**
@@ -67,6 +74,8 @@ export interface PendingAuthorizationAttribution {
   product: JourneyProduct;
   confidence: AttributionConfidence;
   ref?: string;
+  /** See OAuthAuthorizationCode.serverVerifier. Carried from /authorize to the consent decision. */
+  serverVerifier?: string;
 }
 
 export interface OAuthTokenRecord {
@@ -125,6 +134,7 @@ export interface CreateAuthCodeParams {
   product?: JourneyProduct;
   attributionConfidence?: AttributionConfidence;
   ref?: string;
+  serverVerifier?: string;
 }
 
 export interface CreateTokenPairParams {
@@ -140,6 +150,15 @@ const SUPPORTED_AUTH_METHODS = ['none', 'client_secret_basic', 'client_secret_po
 const AUTH_CODE_TTL_SEC = 600; // 10 minutes
 // A pending attribution row lives as long as a consent page plausibly stays open (sign-up included).
 const PENDING_AUTHORIZATION_TTL_SEC = 3600;
+/** A server-held PKCE verifier (43 base64url chars from 32 random bytes) and its S256 challenge. */
+export function mintServerPkce(): { verifier: string; challenge: string } {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  return { verifier, challenge: crypto.createHash('sha256').update(verifier).digest('base64url') };
+}
+function isServerVerifierFor(verifier: unknown, challenge: unknown): verifier is string {
+  return typeof verifier === 'string' && /^[A-Za-z0-9_-]{43}$/.test(verifier) && typeof challenge === 'string'
+    && crypto.createHash('sha256').update(verifier).digest('base64url') === challenge;
+}
 const pendingAuthorizationKey = (clientId: string, codeChallenge: string) =>
   `pending#${crypto.createHash('sha256').update(`${clientId}\n${codeChallenge}`).digest('hex')}`;
 const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
@@ -318,6 +337,7 @@ export class McpOAuthService {
       ...(isJourneyProduct(params.product) && { product: params.product }),
       ...(params.attributionConfidence && { attributionConfidence: params.attributionConfidence }),
       ...(validateRef(params.ref) ? { ref: params.ref } : {}),
+      ...(isServerVerifierFor(params.serverVerifier, params.codeChallenge) ? { serverVerifier: params.serverVerifier } : {}),
     };
 
     await writeWithEvaluationGuard(dynamodb, params.userId, TABLE_PREFIX, { Put: {
@@ -343,6 +363,7 @@ export class McpOAuthService {
         product: attribution.product,
         attributionConfidence: attribution.confidence,
         ...(ref ? { ref } : {}),
+        ...(isServerVerifierFor(attribution.serverVerifier, codeChallenge) ? { serverVerifier: attribution.serverVerifier } : {}),
         expiresAt: Math.floor(Date.now() / 1000) + PENDING_AUTHORIZATION_TTL_SEC,
         createdAt: new Date().toISOString(),
       },
@@ -361,10 +382,16 @@ export class McpOAuthService {
     const confidence: AttributionConfidence =
       item.attributionConfidence === 'explicit' || item.attributionConfidence === 'inferred' ? item.attributionConfidence : 'unknown';
     const ref = validateRef(item.ref);
-    return { product: item.product, confidence, ...(ref ? { ref } : {}) };
+    const serverVerifier = isServerVerifierFor(item.serverVerifier, codeChallenge) ? item.serverVerifier as string : undefined;
+    return { product: item.product, confidence, ...(ref ? { ref } : {}), ...(serverVerifier ? { serverVerifier } : {}) };
   }
 
-  async consumeAuthorizationCode(code: string, clientId?: string, redirectUri?: string, codeVerifier?: string): Promise<OAuthAuthorizationCode | null> {
+  /**
+   * `clientAuthenticated` is true only when the token endpoint verified this client's secret. It is
+   * what lets a code minted with a server-held verifier be redeemed without a client verifier.
+   */
+  async consumeAuthorizationCode(code: string, clientId?: string, redirectUri?: string, codeVerifier?: string,
+    clientAuthenticated = false): Promise<OAuthAuthorizationCode | null> {
     const result = await dynamodb.get({
       TableName: this.codesTable,
       Key: { code },
@@ -381,8 +408,15 @@ export class McpOAuthService {
     if (clientId !== undefined && record.clientId !== clientId) return null;
     if (redirectUri !== undefined && record.redirectUri !== redirectUri) return null;
 
-    if (!codeVerifier || typeof record.codeChallenge !== 'string' || record.codeChallengeMethod !== 'S256' ||
-        !this.validatePkce(codeVerifier, record.codeChallenge, record.codeChallengeMethod)) return null;
+    // A client verifier always wins, even an empty one (which then fails). Only when the client sent
+    // none at all may a secret-authenticated client redeem a code whose challenge the server minted
+    // itself (and the server's verifier must still match).
+    const verifier = codeVerifier !== undefined
+      ? codeVerifier
+      : (clientAuthenticated && clientId !== undefined && isServerVerifierFor(record.serverVerifier, record.codeChallenge)
+        ? record.serverVerifier : undefined);
+    if (!verifier || typeof record.codeChallenge !== 'string' || record.codeChallengeMethod !== 'S256' ||
+        !this.validatePkce(verifier, record.codeChallenge, record.codeChallengeMethod)) return null;
 
     const conditions = ['used = :unused', 'expiresAt > :now',
       'codeChallenge = :challenge', 'codeChallengeMethod = :method'];

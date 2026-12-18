@@ -72,7 +72,7 @@ export const slackChannelAdapter: ConversationChannelAdapter = {
     const contextElements: any[] = [
       {
         type: 'mrkdwn',
-        text: `:speech_balloon: Continue chat by simply reply or <${links.ishareLink}|click to chat in AgentWeb portal>`,
+        text: `:speech_balloon: Reply in this thread to keep chatting, or <${links.ishareLink}|continue in the AgentWeb portal>.`,
       },
     ];
     if (links.gtmTrackerLink) {
@@ -85,7 +85,7 @@ export const slackChannelAdapter: ConversationChannelAdapter = {
     await slackClient.chat.postMessage({
       channel: ref.conversationId,
       thread_ts: ref.threadId,
-      text: `Continue chat by simply reply or click to chat in AgentWeb portal: ${links.ishareLink}`,
+      text: `Reply in this thread to keep chatting, or continue in the AgentWeb portal: ${links.ishareLink}`,
       blocks: [
         {
           type: 'context',

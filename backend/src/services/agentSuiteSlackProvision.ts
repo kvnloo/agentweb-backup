@@ -17,11 +17,19 @@ import {
   type SlackConnectClient,
   type SlackConnectResult,
 } from "./slackConnectService";
+import {
+  hardenSlackConnectClient,
+  mapSlackError,
+  sendAgentSuiteProvisionFailureAlert,
+  type AgentSuiteProvisionFailure,
+  type HardeningOptions,
+  type SlackErrorKind,
+} from "./agentSuiteSlackHardening";
 
 export type AgentSuiteProvisionErrorCode = "disabled" | "not_allowlisted" | "token_missing";
 
 export type AgentSuiteProvisionOutcome =
-  | { ok: true; result: SlackConnectResult }
+  | { ok: true; result: SlackConnectResult; errorKind?: SlackErrorKind }
   | { ok: false; error: AgentSuiteProvisionErrorCode };
 
 export interface AgentSuiteProvisionInput {
@@ -44,6 +52,10 @@ export interface AgentSuiteProvisionDeps {
   teamUserIds?: string[];
   persist?: ProvisionDeps["persist"];
   now?: ProvisionDeps["now"];
+  /** ENG-3294: retry/backoff + name_taken suffix options (tests inject a no-op sleep). */
+  hardening?: HardeningOptions;
+  /** ENG-3294: internal ops alert sink. Defaults to the ops alert email list. */
+  alert?: (failure: AgentSuiteProvisionFailure) => Promise<unknown>;
 }
 
 function envAllowlist(): string[] {
@@ -95,7 +107,7 @@ export async function provisionAgentSuiteSlackConnect(
 
   let client: SlackConnectClient;
   try {
-    client = (deps.clientFactory ?? defaultClientFactory)(token);
+    client = hardenSlackConnectClient((deps.clientFactory ?? defaultClientFactory)(token), deps.hardening);
   } catch {
     return { ok: false, error: "token_missing" };
   }
@@ -115,5 +127,21 @@ export async function provisionAgentSuiteSlackConnect(
       now: deps.now,
     },
   );
+  if (result.status === "failed") {
+    const errorKind = mapSlackError(result.reason);
+    const alert = deps.alert ?? sendAgentSuiteProvisionFailureAlert;
+    try {
+      await alert({
+        userId: input.userId,
+        orgId: input.orgId,
+        step: (result.reason ?? "").startsWith("inviteShared") ? "invite_shared" : "create_channel",
+        kind: errorKind,
+        detail: result.reason,
+      });
+    } catch {
+      /* alerting must never break provisioning */
+    }
+    return { ok: true, result, errorKind };
+  }
   return { ok: true, result };
 }
