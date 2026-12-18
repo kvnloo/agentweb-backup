@@ -110,7 +110,7 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
     await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, claim);
     if (claim.claimedEnrollmentId !== enrollmentId || claim.claimedStep !== enrollment.currentStep) return passOver('this person was already invited');
     console.warn(`${label}: an earlier attempt may have sent it; not sent again`);
-    if (!lead.linkedInInviteSentAt) await recordInvite({ enrollment, lead, url, accountId: claim.accountId, invitationId: '' });
+    if (!lead.linkedInInviteSentAt) await recordInvite({ enrollment, lead, url, accountId: claim.accountId, invitationId: '', requestKey: claim.token });
     return { delivered: true, note: 'LinkedIn did not confirm the connection request. It may have been sent, so it will not be sent again.' };
   };
   const existing = await dripSequenceDb.getLinkedInInviteClaim(profileKey);
@@ -299,7 +299,9 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
   // If this write fails the step is tried again, finds its own claim, and is recorded then (see `claimed`): the conversation is watched either way.
   await dripSequenceDb.setEnrollmentLinkedInSender(enrollmentId, sender);
   if (result?.note_dropped) noteLeftOut = NOTE_REFUSED;
-  await recordInvite({ enrollment, lead, url, accountId, note: result?.note_dropped ? undefined : note, invitationId: result?.invitation_id || result?.id || '' });
+  await recordInvite({
+    enrollment, lead, url, accountId, note: result?.note_dropped ? undefined : note, invitationId: result?.invitation_id || result?.id || '', requestKey: claim.token,
+  });
   return { delivered: true, ...(noteLeftOut ? { note: `Connection request sent without the note: ${noteLeftOut}.` } : {}) };
 }
 
@@ -326,26 +328,34 @@ export async function inviteBacklogWarning(sequence: { userId: string; sequenceI
   return `Your LinkedIn account sends at most ${perDay} connection requests a day, and a request waits at most 3 days, so about ${waiting - canSend} of the ${waiting} contacts will not get one: that step is passed over for them and the sequence goes on.`;
 }
 
-/** The same records the CRM button leaves: the contact's timeline and status, and the pending-request cache. Never fails a request that is already out. */
-async function recordInvite({ enrollment, lead, url, accountId, note, invitationId }: {
-  enrollment: SequenceEnrollment; lead: any; url: string; accountId: string; note?: string; invitationId: string;
+/**
+ * The same records the CRM button leaves: the contact's timeline and status, and the pending-request cache. Never fails a request that is already out.
+ * `requestKey` (the request claim's token) makes it one record per request, whoever records it: the server that sent it, or a pass that found its claim
+ * (a stale one, or the retry after a lost answer) records it only when it is not on the contact yet, read consistently, never from its own copy of the lead.
+ */
+async function recordInvite({ enrollment, lead, url, accountId, note, invitationId, requestKey }: {
+  enrollment: SequenceEnrollment; lead: any; url: string; accountId: string; note?: string; invitationId: string; requestKey: string;
 }): Promise<void> {
   const { userId, listId, leadId } = enrollment;
   const sentAt = new Date().toISOString();
+  let onContactAlready = false;
   try {
     // The mirror, the inbox and the timeline find the person by this field: filled in when the address came from a custom field.
     if (!lead.linkedin) await (await import('./db')).crmDb.updateLead(listId, leadId, { linkedin: url });
     const { mirrorLinkedInInviteToCrm } = await import('./linkedInInviteCrmMirror');
-    await mirrorLinkedInInviteToCrm({
+    const mirrored = await mirrorLinkedInInviteToCrm({
       userId, listId, leadId, linkedinUrl: url, firstName: lead.firstName, lastName: lead.lastName, company: lead.company, title: lead.title,
-      note, accountId, invitationId, sentAt,
+      note, accountId, invitationId, sentAt, requestKey,
       advanceStatus: false, // like an email step: a sequence's own step never changes the contact's status (its condition may filter on it)
     });
+    onContactAlready = mirrored?.engagementLogged === false;
   } catch (err: any) {
     console.warn(`[dripWorker] Connection request of enrollment ${enrollment.enrollmentId} not recorded on the contact:`, err?.message);
     const { crmDb } = await import('./db');
     await crmDb.updateLead(listId, leadId, { linkedInInviteSentAt: sentAt }).catch(() => {});
   }
+  // Recorded already (by the server that sent it, with LinkedIn's id): a record without the id never writes over its cached request.
+  if (onContactAlready && !invitationId) return;
   try {
     const { upsertSentInvitation } = await import('./unipileSentInvitationsDb');
     await upsertSentInvitation({
