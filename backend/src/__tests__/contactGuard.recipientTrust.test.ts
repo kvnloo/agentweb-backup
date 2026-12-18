@@ -25,11 +25,21 @@ beforeEach(() => {
 });
 
 describe('recipientTrust', () => {
-  it('ENG-3401: reads the lists of all addresses in one batch per call', async () => {
-    mockFind.mockImplementation(async (a: string) => [lead({ listId: `list-${a}` })]);
+  it('ENG-3401: the lists are read in batches, and a list read once in a call is not read again', async () => {
+    mockFind.mockImplementation(async (a: string) => [lead({ listId: `list-${a}` }), lead({ listId: 'shared' })]);
     await recipientTrust(['u1'], 'a@x.com, b@x.com, c@x.com');
+    expect(mockOwners.mock.calls.map((c) => [...c[0]].sort())).toEqual([['list-a@x.com', 'shared'], ['list-b@x.com'], ['list-c@x.com']]); // one batch per address
+    // The index read hands each page to the filter: one batch per page, whatever the number of rows.
+    mockOwners.mockClear();
+    mockFind.mockImplementation(async (_a: string, _cap: number, keep: (l: any, page: any[]) => Promise<boolean>) => {
+      const page = Array.from({ length: 60 }, (_, i) => lead({ listId: `p${i % 30}` }));
+      const kept: any[] = [];
+      for (const l of page) if (await keep(l, page)) kept.push(l);
+      return kept;
+    });
+    expect(await recipientTrust(['u1'], 'd@x.com')).toHaveLength(1);
     expect(mockOwners).toHaveBeenCalledTimes(1);
-    expect(mockOwners.mock.calls[0][0]).toHaveLength(3);
+    expect(mockOwners.mock.calls[0][0]).toHaveLength(30);
   });
 
   it('reports each address that is a lead of ours, by what validation found', async () => {
@@ -66,16 +76,16 @@ describe('recipientTrust', () => {
   });
 
   it("counts only our own contacts: any number of another customer's does not stop us", async () => {
-    mockFind.mockResolvedValue([...new Array(500).fill(lead({ userId: 'someone-else', contactStatus: 'unsubscribed' })), lead(valid('deliverable'))]);
+    mockFind.mockResolvedValue([...new Array(500).fill(lead({ listId: 'theirs', userId: 'someone-else', contactStatus: 'unsubscribed' })), lead(valid('deliverable'))]);
     expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([{ address: 'a@x.com', trust: 'deliverable' }]);
     expect(await blockedRecipients(['u1'], 'a@x.com')).toEqual([]);
     const keep = mockFind.mock.calls[0][2]; // the table read leaves them out before its own row limit applies
-    expect([await keep(lead({})), await keep(lead({ userId: 'someone-else' }))]).toEqual([true, false]);
+    expect([await keep(lead({})), await keep(lead({ listId: 'theirs' }))]).toEqual([true, false]); // whose a row is comes from its list
   });
 
   it('names no address in what it throws (it is logged)', async () => {
     mockFind.mockResolvedValue(new Array(200).fill(lead({})));
-    await expect(blockedRecipients(['u1'], 'pat@x.com')).rejects.toThrow(/^(?!.*pat@).*too many contacts/);
+    await expect(recipientTrust(['u1'], 'pat@x.com')).rejects.toThrow(/^(?!.*pat@).*too many contacts/);
   });
 
   it('does not guess: a recipient too long to read throws', async () => {

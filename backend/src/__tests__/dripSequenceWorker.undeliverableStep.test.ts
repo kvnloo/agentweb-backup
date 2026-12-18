@@ -169,15 +169,22 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(1, lead.linkedin) as any]);
     await processDueEnrollments();
     expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
+    expect(mockDb.snoozeEnrollment.mock.calls[0][4]).toBe('profile'); // a streak of its own (profileCheckDeferredSince), not the mailbox's
+    expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
+    // The mailbox's streak, however old, does not count for it.
+    mockDb.snoozeEnrollment.mockClear();
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(73), mailDeferredAt: hoursAgo(0.5) } as any]);
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     // Within the window: the streak goes on.
     mockDb.snoozeEnrollment.mockClear();
-    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(10), mailDeferredAt: hoursAgo(0.5) } as any]);
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(10), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     await processDueEnrollments();
     expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('continue');
     // Past 72 hours of it: ended, with the reason and the note; nothing sent.
     mockDb.snoozeEnrollment.mockClear();
-    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(73), mailDeferredAt: hoursAgo(0.5) } as any]);
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     const stats = await processDueEnrollments();
     expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
     expect(REPLY_CHECK_UNAVAILABLE_NOTE).toBe('Stopped without sending: for three days this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence. Check the contact, and enroll them again if you still want to reach them.');
@@ -187,7 +194,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     // Any other failed read: waits as before, no streak.
     mockDb.exitEnrollment.mockClear();
     mockIsStopped.mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
-    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(73), mailDeferredAt: hoursAgo(0.5) } as any]);
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     await processDueEnrollments();
     expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('keep'); // the streak is left as it is: the next profile failure still counts from its start
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();

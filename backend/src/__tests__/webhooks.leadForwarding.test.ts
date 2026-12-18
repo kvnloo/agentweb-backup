@@ -24,6 +24,11 @@ jest.mock('../services/orgLeadNotificationService', () => ({
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadListById: jest.fn(),
+    // ENG-3401: the do-not-contact guard reads list owners in batches; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb: db } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await db.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     getLeadByEmail: jest.fn(),
     createLead: jest.fn(),
     updateLead: jest.fn(),
@@ -1115,9 +1120,9 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
         ['opted out on another lead of the account', async () => [{ leadId: 'x', listId: 'other', userId: 'user_123', contactStatus: 'unsubscribed' }], 'skipped_do_not_contact'],
         ['was found undeliverable by validation', async () => [{ leadId: 'x', listId: 'other', userId: 'user_123', customFields: { email_validation: { status: 'undeliverable' } } }], 'skipped_undeliverable'],
         ['cannot be looked up', async () => { throw new Error('throttled'); }, 'skipped_contact_check_failed'],
-        ['only opted out with another customer', async () => [{ leadId: 'x', listId: 'other', userId: 'someone-else', contactStatus: 'unsubscribed' }], 'sent'],
+        ['only opted out with another customer', async () => [{ leadId: 'x', listId: 'theirs', userId: 'someone-else', contactStatus: 'unsubscribed' }], 'sent'], // whose a row is comes from its list
       ])('ENG-3401: auto-send to an address that %s', async (_name, rows, autoSendStatus) => {
-        (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+        (crmDb.getLeadListById as jest.Mock).mockImplementation(async (id: string) => (id === 'theirs' ? { listId: 'theirs', userId: 'someone-else' } : autoSendLeadList));
         (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
         (agentModeService.getCrmSenders as jest.Mock).mockResolvedValue(mockSenders);
         (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementationOnce(rows);
