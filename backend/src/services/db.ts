@@ -8035,24 +8035,24 @@ export const crmDb = {
   },
 
   /**
-   * ENG-3401: lead rows whose stored linkedin is exactly this value, walked through LinkedinLookupIndex at most `maxPages` pages of `pageSize` rows
-   * (a read budget), reading only `attributes` when given. Only the rows `keep` accepts are returned (the rest are dropped as they are read). `complete`
-   * is false when the budget ran out before the end of the index for this value.
+   * ENG-3401: lead rows whose stored linkedin is exactly this value, walked through LinkedinLookupIndex in pages of `pageSize` rows with a read budget of
+   * `maxRows` rows. `attributes`, when given, trims what each row returns (it does not lower the read cost: a query is charged by the index items it reads).
+   * `complete` is false only when more rows exist past the budget: after `maxRows` rows one probe of a single row tells "exactly the budget" from "more".
    */
   async findLeadsByLinkedinPaged(
     linkedin: string,
-    opts: { pageSize?: number; maxPages?: number; attributes?: string[]; keep?: (row: any) => boolean } = {},
+    opts: { pageSize?: number; maxRows?: number; attributes?: string[] } = {},
   ): Promise<{ items: any[]; complete: boolean }> {
     const value = (linkedin ?? '').trim();
     if (!value) return { items: [], complete: true };
     const pageSize = opts.pageSize ?? 100;
-    const maxPages = opts.maxPages ?? 20;
+    const maxRows = opts.maxRows ?? 2000;
     const names = opts.attributes?.length ? Object.fromEntries(opts.attributes.map((a, i) => [`#p${i}`, a])) : undefined;
     try {
       const items: any[] = [];
       let startKey: any = undefined;
-      let pages = 0;
       do {
+        const probe = items.length >= maxRows;
         const result: any = await dynamodb.query({
           TableName: `${TABLE_PREFIX}AW-Leads`,
           IndexName: 'LinkedinLookupIndex',
@@ -8061,16 +8061,45 @@ export const crmDb = {
           ExpressionAttributeNames: { '#lk': 'linkedin', ...(names ?? {}) },
           ...(names ? { ProjectionExpression: Object.keys(names).join(', ') } : {}),
           ScanIndexForward: false,
-          Limit: pageSize,
+          Limit: probe ? 1 : Math.min(pageSize, maxRows - items.length),
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        for (const row of result.Items || []) if (!opts.keep || opts.keep(row)) items.push(row);
+        const rows: any[] = result.Items || [];
+        if (probe) return rows.length > 0 || result.LastEvaluatedKey ? { items, complete: false } : { items, complete: true };
+        items.push(...rows);
         startKey = result.LastEvaluatedKey;
-        pages++;
-      } while (startKey && pages < maxPages);
-      return { items, complete: !startKey };
+      } while (startKey);
+      return { items, complete: true };
     } catch (error) {
       handleDynamoDbError(error, 'findLeadsByLinkedinPaged');
+      throw error;
+    }
+  },
+
+  /**
+   * ENG-3401: the owner (`userId`) of each of these lead lists, read with BatchGetItem (at most 100 keys a call, only listId and userId), keys left unprocessed
+   * retried a few times. A list that does not exist maps to undefined. Throws when a read fails or keys stay unprocessed.
+   */
+  async getLeadListOwners(listIds: string[]): Promise<Map<string, string | undefined>> {
+    const ids = [...new Set(listIds.filter((l) => typeof l === 'string' && l !== ''))];
+    const owners = new Map<string, string | undefined>(ids.map((l) => [l, undefined]));
+    const table = `${TABLE_PREFIX}AW-LeadLists`;
+    try {
+      for (let i = 0; i < ids.length; i += 100) {
+        let keys: Array<{ listId: string }> = ids.slice(i, i + 100).map((listId) => ({ listId }));
+        for (let attempt = 0; keys.length > 0; attempt++) {
+          if (attempt > 3) throw new Error('Some lead list owners could not be read');
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** (attempt - 1)));
+          const result: any = await dynamodb.batchGet({
+            RequestItems: { [table]: { Keys: keys, ProjectionExpression: 'listId, #u', ExpressionAttributeNames: { '#u': 'userId' } } },
+          }).promise();
+          for (const item of result.Responses?.[table] ?? []) owners.set(item.listId, typeof item.userId === 'string' && item.userId ? item.userId : undefined);
+          keys = result.UnprocessedKeys?.[table]?.Keys ?? [];
+        }
+      }
+      return owners;
+    } catch (error) {
+      handleDynamoDbError(error, 'getLeadListOwners');
       throw error;
     }
   },

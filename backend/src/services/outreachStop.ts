@@ -77,22 +77,30 @@ export async function stoppedEmails(userIds: Array<string | undefined>, emails: 
 }
 
 /**
- * For enrolling many: the stop of each lead, read in one batch, in the scopes of the sequence owner and of each lead's list owner (a stop written in the list owner's
- * own scope, before they joined an organisation, is part of what that list sees). Null when the setting does not stop anybody. A failed lookup enrolls: the worker
- * checks again before every send, and holds the step when it cannot.
+ * For enrolling many: the stop of each lead, read in batches. Each lead is judged in the scopes of the sequence owner and of ITS OWN list's owner (a stop written in
+ * the list owner's own scope, before they joined an organisation, is part of what that list sees), as the worker judges it before every step. The list owners come
+ * from the lists. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before every send, and holds the step when it cannot.
  */
-export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; listId?: string }>): Promise<((input: { leadEmail: string }) => OutreachStopKind | null) | null> {
+export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; listId?: string }>): Promise<((input: { leadEmail: string; listId?: string }) => OutreachStopKind | null) | null> {
   if ((await getReplyStopMode()) !== 'mark') return null;
-  let stops: Map<string, StopRow>;
+  const byList = new Map<string, Map<string, StopRow>>();
   try {
-    const listIds = [...new Set(inputs.map((i) => i.listId).filter((l): l is string => !!l))];
-    const owners = await Promise.all(listIds.map(async (l) => ((await crmDb.getLeadListById(l)) as { userId?: string } | null)?.userId));
-    stops = await getActiveStops(await scopesOf([userId, ...owners]), inputs.map((i) => i.leadEmail));
+    const groups = new Map<string, string[]>();
+    for (const input of inputs) {
+      const listId = typeof input.listId === 'string' ? input.listId : '';
+      if (!groups.has(listId)) groups.set(listId, []);
+      groups.get(listId)!.push(input.leadEmail);
+    }
+    const owners = await crmDb.getLeadListOwners([...groups.keys()].filter(Boolean));
+    for (const [listId, emails] of groups) byList.set(listId, await getActiveStops(await scopesOf([userId, listId ? owners.get(listId) : undefined]), emails));
   } catch (err) {
     console.error('[outreachStop] could not check the leads at enrolment:', (err as Error).name);
     return null;
   }
-  return (input) => { const email = stopAddress(input.leadEmail); return (email && stops.get(email)?.kind) || null; }; // enrolled under a LinkedIn profile: no address
+  return (input) => { // enrolled under a LinkedIn profile: no address
+    const email = stopAddress(input.leadEmail);
+    return (email && byList.get(typeof input.listId === 'string' ? input.listId : '')?.get(email)?.kind) || null;
+  };
 }
 
 /** What enrolling tells the customer about the people left out. */
@@ -107,20 +115,39 @@ export function leftOutNote(replied: number, notInterested: number): string {
 
 /**
  * Whether the person of this enrollment is stopped: checked before every step, one read. However the enrollment came (a form post proves nothing about who sent it),
- * only a person bringing them back lets it go on. Throws when it cannot be read.
+ * only a person bringing them back lets it go on. Read in the scopes of the sequence owner and of the enrollment's list owner, taken from the list (never from the
+ * lead row's own `userId`, which a client can set). Throws when it cannot be read; throws ProfileNotCheckable (by name) for a LinkedIn step whose profile cannot be
+ * checked at all.
  */
-export async function isEnrollmentStopped(enrollment: { userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<boolean> {
+export async function isEnrollmentStopped(enrollment: { enrollmentId?: string; userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<boolean> {
   if (!(await enforced())) return false;
-  // The sequence owner's scopes and the list owner's (the lead row carries its list owner; an old row without it: its list says).
-  const listOwner: string | undefined = lead?.userId ?? (enrollment.listId ? ((await crmDb.getLeadListById(enrollment.listId)) as { userId?: string } | null)?.userId : undefined);
+  const listOwner = enrollment.listId ? ((await crmDb.getLeadListById(enrollment.listId)) as { userId?: string } | null)?.userId : undefined;
   const leads: any[] = [{ ...lead, listOwner }];
   // A LinkedIn step reaches the profile, not the row: judged like an agent's LinkedIn send, by every lead of ours on that profile (this row may have no address
-  // while another row of the same person does). Throws when that cannot be read in full: the step waits.
-  if (step.linkedin && typeof lead?.linkedin === 'string' && lead.linkedin.trim()) leads.push(...await linkedInLeadsByUrl(enrollment.userId, lead.linkedin));
+  // while another row of the same person does).
+  if (step.linkedin && typeof lead?.linkedin === 'string' && lead.linkedin.trim()) leads.push(...await profileLeadsOf(enrollment, lead.linkedin));
   const emails = leads.map((l) => stopAddress(l?.email)).filter((e): e is string => !!e);
   if (emails.length === 0) return false; // no address anywhere: a LinkedIn-only person
   const stops = await getActiveStops(await scopesOf([enrollment.userId, ...leads.map((l) => l.listOwner)]), [...new Set(emails)]);
   return emails.some((e) => stops.has(e));
+}
+
+/** A profile found not checkable for an enrollment is remembered this long, so the step's retries do not each pay the whole read budget again. */
+const NOT_CHECKABLE_MEMORY_MS = 6 * 60 * 60 * 1000;
+const notCheckable = new Map<string, { until: number; err: ProfileNotCheckable }>();
+async function profileLeadsOf(enrollment: { enrollmentId?: string; userId: string }, profileUrl: string): Promise<any[]> {
+  const key = enrollment.enrollmentId ? `${enrollment.enrollmentId}\0${profileUrl.trim().slice(0, 600)}` : '';
+  const known = key ? notCheckable.get(key) : undefined;
+  if (known && known.until > Date.now()) throw known.err;
+  try {
+    return await linkedInLeadsByUrl(enrollment.userId, profileUrl);
+  } catch (err) {
+    if (key && err instanceof ProfileNotCheckable) {
+      if (notCheckable.size > 5000) notCheckable.clear();
+      notCheckable.set(key, { until: Date.now() + NOT_CHECKABLE_MEMORY_MS, err });
+    }
+    throw err;
+  }
 }
 
 /** The recipients of an agent's direct send who are stopped, with why. Nothing is read when the setting stops nobody. Throws when it cannot be sure. */
@@ -183,12 +210,15 @@ export async function resumeOutreach(userIds: Array<string | undefined>, lead: a
 }
 
 type ChannelRefusal = { success: false; blocked: true; reason: string; error: string };
-/** The read budget for one profile URL form: at most this many pages of this many index rows (only the few attributes judged here are read). */
+/** The read budget for one profile URL form: this many index rows, in pages of LINKEDIN_PAGE_ROWS, returning only the attributes judged here. */
 const LINKEDIN_PAGE_ROWS = 100;
-const LINKEDIN_MAX_PAGES = 20;
-const LINKEDIN_ATTRIBUTES = ['listId', 'leadId', 'userId', 'email', 'contactStatus', 'contactStatusReason', 'contactStatusNote', 'unsubscribedFromGroupEmail'];
-/** The budget ran out before the profile's rows were all read: whether one of ours is among the rest cannot be told. */
-class ProfileReadBudgetSpent extends Error { constructor() { super('The profile has more rows than one check reads'); this.name = 'ProfileReadBudgetSpent'; } }
+const LINKEDIN_MAX_ROWS = 2000;
+const LINKEDIN_ATTRIBUTES = ['listId', 'leadId', 'email', 'contactStatus', 'contactStatusReason', 'contactStatusNote', 'unsubscribedFromGroupEmail'];
+/**
+ * The profile cannot be checked at all, whatever is retried: its rows do not fit the read budget, or its URL is too long to look up. Matched by `name` (the worker
+ * does, without importing this module's classes).
+ */
+class ProfileNotCheckable extends Error { constructor(why: string, readonly budget: boolean) { super(why); this.name = 'ProfileNotCheckable'; } }
 let linkedInBudgetSpent = 0;
 /** How many LinkedIn checks ran out of their read budget since the process started (logged each time). */
 export const linkedInReadBudgetSpent = (): number => linkedInBudgetSpent;
@@ -203,40 +233,37 @@ async function namedLeadOf(userId: string, listId: string, leadId: string): Prom
 }
 
 /**
- * The CRM leads this user may read whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). A row
- * counts only when its owner (`userId`, the list owner, written on every lead) is this user or an organisation member whose CRM they may read, computed once:
- * other customers' rows never matter, and no list is read per row (an old row without an owner falls back to its list, read once per list). Throws when a read
- * fails, or when the read budget runs out before every row of a form was seen (ProfileReadBudgetSpent).
+ * The CRM leads this user may read whose stored profile URL is this profile (as given, and in its canonical form with and without the trailing slash). Whose a row
+ * is, is always its LIST's owner, never the row's own `userId` (a client can set that): the lists of all rows are read in batches, once per list, and a row counts
+ * only when its list's owner is this user or an organisation member whose CRM they may read. Throws when a read fails; throws ProfileNotCheckable when the URL is
+ * too long or a form has more rows than the read budget.
  */
 async function linkedInLeadsByUrl(userId: string, profileUrl: string): Promise<any[]> {
   const raw = profileUrl.trim();
-  if (raw.length > 500) throw new Error('The profile URL is too long to look up');
+  if (raw.length > 500) throw new ProfileNotCheckable('The profile URL is too long to look up', false);
   const canonical = normalizeLinkedInUrl(raw);
   const forms = [...new Set([raw, canonical, canonical.replace(/\/+$/, '')].filter(Boolean))];
-  const readable = new Set([userId, ...(await getReadableOrgMemberIds(userId))]);
-  const ours = new Map<string, any>();
-  const lists = new Map<string, any>();
+  const rows = new Map<string, any>();
   for (const form of forms) {
-    const { items, complete } = await crmDb.findLeadsByLinkedinPaged(form, {
-      pageSize: LINKEDIN_PAGE_ROWS, maxPages: LINKEDIN_MAX_PAGES, attributes: LINKEDIN_ATTRIBUTES, keep: (row) => !row?.userId || readable.has(row.userId),
-    });
+    const { items, complete } = await crmDb.findLeadsByLinkedinPaged(form, { pageSize: LINKEDIN_PAGE_ROWS, maxRows: LINKEDIN_MAX_ROWS, attributes: LINKEDIN_ATTRIBUTES });
     if (!complete) {
       linkedInBudgetSpent++;
       console.warn(`[outreachStop] a LinkedIn check ran out of its read budget (${linkedInBudgetSpent} since start)`);
-      throw new ProfileReadBudgetSpent();
+      throw new ProfileNotCheckable('The profile has more rows than one check reads', true);
     }
-    for (const row of items) {
-      if (!row?.listId || !row?.leadId) continue;
-      let owner: string | undefined = row.userId;
-      if (!owner) { // an old row without its owner: its list says
-        if (!lists.has(row.listId)) lists.set(row.listId, await crmDb.getLeadListById(row.listId));
-        owner = lists.get(row.listId)?.userId;
-        if (!owner || !readable.has(owner)) continue;
-      }
-      ours.set(`${row.listId}|${row.leadId}`, { ...row, listOwner: owner });
-    }
+    for (const row of items) if (typeof row?.listId === 'string' && row.listId && row?.leadId) rows.set(`${row.listId}|${row.leadId}`, row);
   }
-  return [...ours.values()];
+  if (rows.size === 0) return [];
+  const [readable, owners] = await Promise.all([
+    getReadableOrgMemberIds(userId).then((ids) => new Set([userId, ...ids])),
+    crmDb.getLeadListOwners([...new Set([...rows.values()].map((r) => r.listId as string))]),
+  ]);
+  const ours: any[] = [];
+  for (const row of rows.values()) {
+    const owner = owners.get(row.listId);
+    if (owner && readable.has(owner)) ours.push({ ...row, listOwner: owner });
+  }
+  return ours;
 }
 
 const LINKEDIN_TEXT = {
@@ -277,7 +304,7 @@ export async function linkedInLeadRefusal(userId: string, listId: unknown, leadI
     return leads.some((l) => isStoppedLead(stops, l)) ? refuse('replied', LINKEDIN_TEXT.replied) : null;
   } catch (err) {
     console.error('[outreachStop] could not check a LinkedIn send:', (err as Error).name);
-    return refuse('replied_unverified', err instanceof ProfileReadBudgetSpent ? LINKEDIN_TEXT.budgetSpent : LINKEDIN_TEXT.unverified);
+    return refuse('replied_unverified', err instanceof ProfileNotCheckable && err.budget ? LINKEDIN_TEXT.budgetSpent : LINKEDIN_TEXT.unverified);
   }
 }
 
