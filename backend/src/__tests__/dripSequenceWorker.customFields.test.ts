@@ -8,6 +8,7 @@
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),

@@ -15,6 +15,8 @@
  */
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+const mockIsStopped = jest.fn(async (..._a: any[]) => false);
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: (...a: any[]) => mockIsStopped(...a) })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -96,6 +98,7 @@ const enrollmentAt = (currentStep: number, leadEmail: string) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockIsStopped.mockReset().mockResolvedValue(false); // a test that changed it cannot leak into the next
   mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1', email: 'me@x.com' } as any);
   mockEmailEventsDb.getEventsByEmailDomainAndLeadEmail.mockResolvedValue([]);
   (require('../services/settingsService').settingsService.getSetting as jest.Mock).mockResolvedValue(null);
@@ -139,6 +142,95 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     // Advanced to the LinkedIn step rather than completing or jamming.
     expect(mockDb.advanceEnrollment).toHaveBeenCalledTimes(1);
     expect(mockDb.advanceEnrollment.mock.calls[0][1]).toBe(1);
+  });
+
+  it('ENG-3401: a LinkedIn step on a lead row with no address is checked by its profile (everyone of ours on it), and a stop there exits it unsent', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(1, 'https://www.linkedin.com/in/li-only') as any]);
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/li-only' } as any);
+    mockIsStopped.mockImplementation(async (_e: any, _l: any, step: any) => !!step?.linkedin);
+    await processDueEnrollments();
+    expect(mockIsStopped.mock.calls[0][2]).toEqual({ linkedin: true });
+    expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith(expect.anything(), 'replied');
+    mockIsStopped.mockReset().mockResolvedValue(false);
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(0, 'mail@x.com') as any]);
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', email: 'mail@x.com' } as any);
+    await processDueEnrollments();
+    expect(mockIsStopped.mock.calls[0][2]).toEqual({ linkedin: false }); // an email step: by the row's address alone
+  });
+
+  it('ENG-3401: a LinkedIn step whose profile cannot be checked at all waits in the 72-hour window, then ends with its own reason and note; never snoozes forever', async () => {
+    const { REPLY_CHECK_UNAVAILABLE_NOTE } = jest.requireActual('../services/dripSequenceWorker');
+    const lead = { leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/crowded' };
+    mockCrmDb.getLeadById.mockResolvedValue(lead as any);
+    mockIsStopped.mockRejectedValue(Object.assign(new Error('The profile has more rows than one check reads'), { name: 'ProfileNotCheckable' }));
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+    // First time: a new streak starts.
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollmentAt(1, lead.linkedin) as any]);
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
+    expect(mockDb.snoozeEnrollment.mock.calls[0][4]).toBe('profile'); // a streak of its own (profileCheckDeferredSince), not the mailbox's
+    expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
+    // The mailbox's streak, however old, does not count for it.
+    mockDb.snoozeEnrollment.mockClear();
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), mailDeferredSince: hoursAgo(73), mailDeferredAt: hoursAgo(0.5) } as any]);
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
+    expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
+    // Within the window: the streak goes on.
+    mockDb.snoozeEnrollment.mockClear();
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(10), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('continue');
+    // Past 72 hours of it: ended, with the reason and the note; nothing sent.
+    mockDb.snoozeEnrollment.mockClear();
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
+    const stats = await processDueEnrollments();
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+    expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
+    expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    expect(stats.exited).toBe(1);
+    // Any other failed read: waits as before, no streak.
+    mockDb.exitEnrollment.mockClear();
+    mockIsStopped.mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
+    mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('keep'); // the streak is left as it is: the next profile failure still counts from its start
+    expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
+    mockIsStopped.mockReset().mockResolvedValue(false);
+  });
+
+  it('ENG-3401: the end note for a profile that could not be checked is true whether or not earlier steps went out, in plain words', async () => {
+    const { REPLY_CHECK_UNAVAILABLE_NOTE } = jest.requireActual('../services/dripSequenceWorker');
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
+    const lead = { leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/crowded' };
+    mockCrmDb.getLeadById.mockResolvedValue(lead as any);
+    mockIsStopped.mockRejectedValue(Object.assign(new Error('The profile has more rows than one check reads'), { name: 'ProfileNotCheckable' }));
+    const overdue = { profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) };
+    const cases: Array<[string, any, any]> = [
+      // The first step is the LinkedIn one: nothing of this sequence ever went out.
+      ['nothing sent yet', { ...mixedSequence, steps: [mixedSequence.steps[1]] }, { ...enrollmentAt(0, lead.linkedin), ...overdue }],
+      // The email step went out, the LinkedIn step after it is the one that stops: the note must not say nothing was ever sent.
+      ['an earlier step sent', mixedSequence, { ...enrollmentAt(1, lead.linkedin), ...overdue, lastEmailSentAt: hoursAgo(80) }],
+    ];
+    for (const [, sequence, enrollment] of cases) {
+      mockDb.exitEnrollment.mockClear();
+      mockDb.getSequence.mockResolvedValue(sequence as any);
+      mockDb.getAllDueEnrollments.mockResolvedValue([enrollment]);
+      await processDueEnrollments();
+      expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+      expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    }
+    // Every case gets this one sentence, so it has to be true in each: it says what was not sent after the stop, never that nothing was sent at all.
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE).not.toMatch(/without sending|nothing was sent|no steps? (?:was|were) sent|never sent/i);
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE).toContain('so nothing more was sent from this sequence.');
+    // The portal's own sentence for this reason (customer portal enrollmentNotes.ts endLine), with the cause added.
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE.startsWith("Stopped: for three days in a row this person's LinkedIn profile could not be checked for replies to your earlier outreach")).toBe(true);
+    // Not offered: enrolling them again (an exited enrollment keeps the lead out of this sequence), nor internal words.
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE).not.toMatch(/enrol/i);
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE).not.toMatch(/ENG-|reply_check_unavailable|exit reason|72|streak|budget|\bURL\b/i);
+    expect(REPLY_CHECK_UNAVAILABLE_NOTE).toBe("Stopped: for three days in a row this person's LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence.");
+    mockIsStopped.mockReset().mockResolvedValue(false);
   });
 
   it('a reachable step still SENDS — skipping is not the default', async () => {

@@ -9,6 +9,7 @@
 import { processDueEnrollments, heldNoteKey } from '../services/dripSequenceWorker';
 import { SenderDailyLimitExceededError, SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),

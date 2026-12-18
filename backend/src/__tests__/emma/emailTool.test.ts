@@ -17,6 +17,10 @@ const mockSendEmail = jest.fn();
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+const mockStopped = jest.fn().mockResolvedValue([]);
+jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+const mockRecord = jest.fn();
+jest.mock('../../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
 jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -332,3 +336,40 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
   });
 });
 
+describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+    tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'someone@example.com', subject: 'Hi', body: 'Hello', ...extra }, { ...context, ...over });
+  beforeEach(() => {
+    mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm', threadId: 't' });
+    mockResolveEmailAccount.mockReset().mockResolvedValue({ ...ORG_SHARED_ACCOUNT, ownerUserId: OWNER_USER_ID });
+    mockStopped.mockReset().mockResolvedValue([]);
+    mockBlockedRecipients.mockReset().mockResolvedValue([]);
+    mockRecord.mockReset();
+  });
+
+  it.each([
+    ['a turn in the app', { isUnattendedRun: false }],
+    ['a scheduled run', { isUnattendedRun: true }],
+    ['a run of unknown attendance (Slack, a chatbot reply, MCP)', {}],
+  ])('refused in %s, acknowledged or not, answering their own message or not; the text sends the user to the contact page', async (_n, over) => {
+    mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }]);
+    const refusal = await send({ acknowledge_unverified: true, reply_to_message_id: 'm7' }, over);
+    expect(refusal).toMatchObject({ success: false, blocked: true, reason: 'replied' });
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('names both kinds when both are among the recipients', async () => {
+    mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }, { address: 'no@example.com', kind: 'not_interested' }]);
+    const refusal = await send({ cc: 'no@example.com' }, { isUnattendedRun: false });
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails; no@example.com said they are not interested, or asked you to stop, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('never recorded as outreach (a reply to it stops nobody), whatever a purpose argument says; checked with the caller and the mailbox owner', async () => {
+    expect(await send({ purpose: 'outreach' })).toEqual({ success: true, messageId: 'm', threadId: 't' });
+    expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
+    expect(mockStopped.mock.calls[0][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emma:email', userId: OWNER_USER_ID }));
+  });
+});

@@ -4,6 +4,9 @@ import { domainAgeDays, youngSenderWarning, __resetSenderDomainAgeForTests } fro
 
 const mockTrust = jest.fn();
 jest.mock('../contactGuard', () => ({ recipientTrust: (...a: any[]) => mockTrust(...a) }));
+const mockStopped = jest.fn();
+jest.mock('../outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+beforeEach(() => mockStopped.mockReset().mockResolvedValue([]));
 const mockGet = jest.fn();
 jest.mock('axios', () => ({ __esModule: true, default: { get: (...a: any[]) => mockGet(...a) } }));
 
@@ -244,3 +247,48 @@ describe('outreachGateRefusal (what an Emma tool hands back)', () => {
   });
 });
 
+describe('a recipient who replied to our outreach', () => {
+  const input = { userIds: ['u1'], recipients: ['a@x.com'] };
+  const R = (address: string, kind: 'replied' | 'not_interested' = 'replied') => ({ address, kind });
+  const TAIL = 'so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.';
+  beforeEach(() => { mockTrust.mockReset().mockResolvedValue([{ address: 'a@x.com', trust: 'deliverable' }]); jest.spyOn(console, 'error').mockImplementation(() => {}); });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('is refused, attended or not, with or without the acknowledgement; the refusal names no other way to reach them', async () => {
+    mockStopped.mockResolvedValue([R('a@x.com')]);
+    for (const ack of [true, false]) for (const unattended of [true, false]) {
+      const refusal = await outreachGateRefusal(input, ack, { userId: 'u1', unattended });
+      expect(refusal).toMatchObject({ success: false, blocked: true, reason: 'replied', code: 409 });
+      expect(refusal!.error).toBe(`Not sent: a@x.com replied to one of your outreach emails, ${TAIL}`);
+      expect(refusal!.error).not.toMatch(/email tool|reply_to_message_id|send_email|linkedin/i);
+    }
+    expect(mockStopped).toHaveBeenLastCalledWith(['u1'], ['a@x.com']);
+  });
+
+  it('somebody not interested is refused the same way, named as such', async () => {
+    mockStopped.mockResolvedValue([R('b@x.com', 'not_interested')]);
+    expect((await outreachGateRefusal({ userIds: ['u1'], recipients: ['b@x.com'] }, false, {}))!.error).toBe(`Not sent: b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
+  });
+
+  it('a check that fails refuses too', async () => {
+    mockStopped.mockRejectedValue(new Error('down'));
+    expect(await outreachGateRefusal(input, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });
+  });
+
+  it('a send to one lead asks only about its own address (o\'brien@ also reads as brien@, which may be somebody else who replied)', async () => {
+    mockStopped.mockImplementation(async (_u: any, recipients: string[]) => recipients.filter((r) => ["o'brien@x.com", 'brien@x.com'].includes(r)).map((r) => R(r)));
+    expect((await checkOutreach({ userIds: ['u1'], recipients: ["o'brien@x.com"], exactAddress: "O'Brien@x.com" })).stopped).toEqual(["o'brien@x.com"]);
+    expect(mockStopped).toHaveBeenLastCalledWith(['u1'], ["o'brien@x.com"]);
+    mockStopped.mockResolvedValue([]);
+    expect((await checkOutreach({ userIds: ['u1'], recipients: ["o'brien@x.com"], exactAddress: "o'brien@x.com" })).stopped).toBeUndefined();
+  });
+
+  it('reads right for one person, for several, and for both kinds', async () => {
+    mockStopped.mockResolvedValue([R('a@x.com'), R('b@x.com')]);
+    const two = (await outreachGateRefusal({ ...input, recipients: ['a@x.com', 'b@x.com'] }, false, {}))!.error;
+    expect(two).toBe(`Not sent: a@x.com, b@x.com replied to one of your outreach emails, ${TAIL}`);
+    mockStopped.mockResolvedValue([R('a@x.com'), R('b@x.com', 'not_interested')]);
+    expect((await outreachGateRefusal({ ...input, recipients: ['a@x.com', 'b@x.com'] }, false, {}))!.error)
+      .toBe(`Not sent: a@x.com replied to one of your outreach emails; b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
+  });
+});
