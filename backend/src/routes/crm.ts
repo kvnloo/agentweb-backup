@@ -6185,7 +6185,7 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
       if (!domainDetails) {
         await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
-        return res.status(500).json({ message: plan.kind === 'take' ? 'Failed to retrieve existing domain details' : 'Failed to create domain in Resend' });
+        return res.status(500).json({ message: 'Failed to create domain in Resend' }); // ENG-3401: a write to the provider failed (a failed read answers 503 resend_unavailable)
       }
 
       // Save the resend domain ID and domain to the user record

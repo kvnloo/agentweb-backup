@@ -1420,12 +1420,13 @@ router.put("/users/:userId/email-sender", async (req, res) => {
       if (domain !== (user.emailDomain ?? '').trim().toLowerCase()) {
         if (domain) {
           const { resendService } = await import("../services/resendService");
+          const { readEmailProvider, EmailDomainRefusedError } = await import("../services/emailDomainRegistration");
           let listed;
           try {
-            listed = await resendService.listDomains();
+            listed = await readEmailProvider('the domain list', () => resendService.listDomains());
           } catch (e) {
-            console.error('[admin] could not read the Resend domain list for a staff assignment:', e instanceof Error ? e.message : e);
-            return res.status(503).json({ code: 'resend_unavailable', message: 'Could not read the domain list from the email provider, so nothing was changed. Try again.' });
+            if (e instanceof EmailDomainRefusedError) return res.status(e.status).json({ code: e.code, message: e.message }); // the same answer as the customer routes
+            throw e;
           }
           sender.resendDomainId = listed.find((d) => d.name.toLowerCase() === domain)?.id ?? '';
         } else {
