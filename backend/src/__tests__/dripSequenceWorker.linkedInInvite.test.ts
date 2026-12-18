@@ -39,6 +39,8 @@ import { getSentInvitationByProfileUrlAndAccount, upsertSentInvitation } from '.
 import * as gate from '../services/agentMode/linkedInDailyVolumeGate';
 import { getConnectionByMemberAndAccount, getConnectionByProfileUrlAndAccount } from '../services/unipileConnectionsDb';
 import { forgetLinkedInBackoffs, forgetLinkedInMemberIds, PROFILE_READS_PER_PASS } from '../services/dripLinkedInReads';
+import { forgetUnclearBackoffs } from '../services/dripLinkedInInvite';
+import { __resetWritePacerForTests, reserveWriteSlot } from '../services/linkedInWritePacer';
 
 const li = linkedInOutreachService as any;
 const db = dripSequenceDb as any;
@@ -62,6 +64,7 @@ beforeEach(() => {
   jest.resetAllMocks();
   forgetLinkedInBackoffs();
   forgetLinkedInMemberIds();
+  forgetUnclearBackoffs();
   process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
   clock = NOW;
   jest.spyOn(Date, 'now').mockImplementation(() => clock);
@@ -1252,6 +1255,92 @@ describe('final review', () => {
       expect(rows.e1.currentStep).toBe(2);
     });
 
+    it('an unclear answer once the send was called, with no status (a gateway page): counted as maybe sent, never sent again', async () => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
+      onList(new Set([idOf(1)]));
+      li.sendMessage.mockRejectedValue(attempted(Object.assign(new Error('<html><body>Bad Gateway</body></html>'), { structuredError: { message: '<html>' } })));
+      await tick();
+      expect(rows.e1.currentStep).toBe(2);
+      told('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.');
+      expect(g.releaseLinkedInDailySlot).not.toHaveBeenCalled();
+      await tick();
+      expect(li.sendMessage.mock.calls.filter((c: any[]) => c[1] === idOf(1) && c[3] !== 'And a third step')).toHaveLength(1);
+    });
+
+    it.each([
+      ['a 408 before the send', () => refused('errors/request_timeout', 408), 'wait'],
+      ['a 408 once the send was called', () => attempted(refused('errors/request_timeout', 408)), 'maybe'],
+      ['a failed name lookup from the send', () => attempted(Object.assign(new Error('getaddrinfo EAI_AGAIN'), { structuredError: { code: 'EAI_AGAIN' } })), 'wait'],
+      ['a connect timeout from the send', () => attempted(Object.assign(new Error('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' }, structuredError: { message: 'fetch failed' } })), 'wait'],
+    ])('%s', async (_n, error, outcome) => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
+      onList(new Set([idOf(1)]));
+      li.sendMessage.mockRejectedValueOnce(error());
+      await tick();
+      if (outcome === 'maybe') {
+        expect(rows.e1.currentStep).toBe(2);
+        told('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.');
+      } else {
+        expect(rows.e1.currentStep).toBe(1);
+        expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(30 * 60 * 1000);
+      }
+    });
+
+    it('one person whose send keeps failing unclearly makes the account back off once, not every hour: the others go after the first hour', async () => {
+      waitingLeads(2);
+      onList(new Set([idOf(0), idOf(1)]));
+      li.sendMessage.mockImplementation(async (_a: string, id: string) => { if (id === idOf(0)) throw refused('errors/unexpected_error', 500); });
+      await passAll(); // e0 fails before the send was called: the account backs off; e1 waits
+      expect(rows.e1.currentStep).toBe(1);
+      clock = NOW + HOUR + 1000;
+      await processDueEnrollments(); // e0 fails again (no new back-off); e1 goes in the same pass
+      expect(rows.e0.currentStep).toBe(1);
+      expect(rows.e1.currentStep).toBe(2);
+    });
+
+    describe('the one profile read for a person on the list by the address under an id of another form', () => {
+      beforeEach(() => {
+        waitingLeads(1);
+        rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: undefined } };
+        seq.exitConditions.onLinkedInReply = false;
+        (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'ada-lovelace' });
+        li.sendMessage.mockResolvedValue(undefined);
+      });
+      it('the account is refused (401): waits for the hour, nothing sent', async () => {
+        li.getLinkedInProfile.mockRejectedValue(apiError('disconnected', 401));
+        await tick();
+        expect(rows.e1.currentStep).toBe(1);
+        expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(HOUR);
+        expect(li.sendMessage).not.toHaveBeenCalled();
+      });
+      it('the profile is gone (404): passed over at once', async () => {
+        li.getLinkedInProfile.mockRejectedValue(apiError('Not found', 404));
+        await tick();
+        expect(rows.e1.currentStep).toBe(2);
+        told('LinkedIn message not sent: LinkedIn does not show this profile. It may have been removed or renamed.');
+        expect(li.sendMessage).not.toHaveBeenCalled();
+      });
+      it('an unclear failure (500): waits 30 minutes, the account backs off, nothing sent', async () => {
+        li.getLinkedInProfile.mockRejectedValue(apiError('Server error', 500));
+        await tick();
+        expect(rows.e1.currentStep).toBe(1);
+        expect(Date.parse(rows.e1.nextSendAt) - clock).toBe(30 * 60 * 1000);
+        expect(li.sendMessage).not.toHaveBeenCalled();
+      });
+      it('the pass has used its reads: waits 5 minutes, no read, nothing sent', async () => {
+        const reads = await import('../services/dripLinkedInReads');
+        reads.startLinkedInPass();
+        li.getLinkedInProfile.mockResolvedValue(profile());
+        for (let i = 0; i < PROFILE_READS_PER_PASS; i++) await reads.readLinkedInProfile(`https://www.linkedin.com/in/other-${i}/`, 'own-1');
+        li.getLinkedInProfile.mockClear();
+        const { linkedInIdFromProfile } = await import('../services/dripLinkedInInvite');
+        await expect(linkedInIdFromProfile('https://www.linkedin.com/in/person-lead-1/', 'own-1')).rejects.toMatchObject({ retryMs: 5 * 60 * 1000, why: 'more contacts were waiting than your LinkedIn account can check at once' });
+        expect(li.getLinkedInProfile).not.toHaveBeenCalled();
+      });
+    });
+
     it('an outage (502 from the send for everybody): one person counted as maybe sent, the rest wait for the hour; then they are sent', async () => {
       waitingLeads(10);
       onList(new Set(Array.from({ length: 10 }, (_v, i) => idOf(i))));
@@ -1286,6 +1375,79 @@ describe('final review', () => {
       li.sendMessage.mockResolvedValue(undefined);
       await halfHourly(() => second() === 3);
       expect(li.getMessagesWithContact).toHaveBeenCalled();
+    });
+
+    it('waiting on the daily limit, with the window\'s real renewal known: due then, spread over the half hour after it', async () => {
+      waitingLeads(20);
+      onList(new Set(Array.from({ length: 20 }, (_v, i) => idOf(i))));
+      g.peekLinkedInWriteRoom.mockReturnValue({ gate: 'daily_volume', reason: 'used up', retryAfterMs: 3 * HOUR });
+      const real = new Date().getTime(); // the worker's snooze reads the real clock (only Date.now is mocked here)
+      await passAll();
+      const at = (Object.values(rows) as any[]).map((r) => Date.parse(r.nextSendAt) - real);
+      expect(Math.min(...at)).toBeGreaterThanOrEqual(3 * HOUR - 5000);
+      expect(Math.max(...at)).toBeLessThan(3.5 * HOUR + 5000);
+      expect(new Set(at).size).toBeGreaterThan(1);
+    });
+
+    it('the hourly pace\'s short gap between two writes is not a refusal (the real pacer, the gap on): 20 accepted people all go in one pass, paced', async () => {
+      const env = { gap: process.env.LINKEDIN_WRITE_MIN_GAP_MS, hour: process.env.LINKEDIN_WRITE_MAX_PER_HOUR };
+      process.env.LINKEDIN_WRITE_MIN_GAP_MS = '5000';
+      process.env.LINKEDIN_WRITE_MAX_PER_HOUR = '120';
+      __resetWritePacerForTests();
+      try {
+        const real = jest.requireActual('../services/agentMode/linkedInDailyVolumeGate');
+        g.peekLinkedInWriteRoom.mockImplementation(real.peekLinkedInWriteRoom);
+        // The send's own pacing, through the real pacer, with its waits taken on the test clock.
+        g.paceLinkedInWrite.mockImplementation(async (_a: string, _acc: any, id: string) => {
+          const slot = await reserveWriteSlot(id, { now: () => clock, sleep: async (ms: number) => { clock += ms; }, random: () => 0 });
+          return slot.allowed ? { refusal: null, reservedWindowStartedAt: 1 } : { refusal: { gate: 'write_pacer', error: slot.reason } };
+        });
+        waitingLeads(20);
+        onList(new Set(Array.from({ length: 20 }, (_v, i) => idOf(i))));
+        li.sendMessage.mockResolvedValue(undefined);
+        await passAll();
+        expect(second()).toBe(20);
+        expect((Object.values(rows) as any[]).every((r) => r.currentStep >= 2)).toBe(true);
+      } finally {
+        process.env.LINKEDIN_WRITE_MIN_GAP_MS = env.gap;
+        process.env.LINKEDIN_WRITE_MAX_PER_HOUR = env.hour;
+        if (env.gap === undefined) delete process.env.LINKEDIN_WRITE_MIN_GAP_MS;
+        if (env.hour === undefined) delete process.env.LINKEDIN_WRITE_MAX_PER_HOUR;
+        __resetWritePacerForTests();
+      }
+    });
+
+    it('the room check cannot read the account (a table error): it does not hold the step; the reply check runs and the step decides', async () => {
+      waitingLeads(1);
+      rows = { e1: { ...rows.e0, enrollmentId: 'e1', leadId: 'lead-1', linkedInProviderId: idOf(1) } };
+      onList(new Set([idOf(1)]));
+      li.sendMessage.mockResolvedValue(undefined);
+      let calls = 0;
+      g.resolveLinkedInAccountForWrite.mockImplementation(async () => { calls += 1; if (calls === 2) throw new Error('table unavailable'); return { ownerUserId: 'user-1' }; });
+      await tick();
+      expect(li.getMessagesWithContact).toHaveBeenCalled();
+      expect(li.sendMessage).toHaveBeenCalledTimes(1);
+      expect(rows.e1.currentStep).toBe(2);
+    });
+
+    it('at the account\'s hourly ceiling (the real pacer): deferred with no reply check', async () => {
+      const env = { hour: process.env.LINKEDIN_WRITE_MAX_PER_HOUR };
+      process.env.LINKEDIN_WRITE_MAX_PER_HOUR = '2';
+      __resetWritePacerForTests();
+      try {
+        await reserveWriteSlot('own-1', { now: () => clock, sleep: async () => {}, random: () => 0 });
+        await reserveWriteSlot('own-1', { now: () => clock, sleep: async () => {}, random: () => 0 });
+        g.peekLinkedInWriteRoom.mockImplementation(jest.requireActual('../services/agentMode/linkedInDailyVolumeGate').peekLinkedInWriteRoom);
+        waitingLeads(3);
+        onList(new Set([idOf(0), idOf(1), idOf(2)]));
+        await passAll();
+        expect(li.getMessagesWithContact).not.toHaveBeenCalled();
+        expect(li.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        process.env.LINKEDIN_WRITE_MAX_PER_HOUR = env.hour;
+        if (env.hour === undefined) delete process.env.LINKEDIN_WRITE_MAX_PER_HOUR;
+        __resetWritePacerForTests();
+      }
     });
 
     it('waiting on the daily limit: the leads come due spread over the half hour after midnight UTC', async () => {

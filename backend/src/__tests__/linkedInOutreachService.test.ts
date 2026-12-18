@@ -159,17 +159,24 @@ describe('LinkedInOutreachService', () => {
     const after = await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 1000 }).catch((e: any) => e);
     expect(after.sendAttempted).toBe(true);
     expect(after.structuredError.status).toBe(502);
-    // The send hangs: given up after the timeout, marked, and read as a timeout.
+    // The send hangs: given up after the timeout, marked, and read as a timeout; a success that comes later is still recorded.
+    const shadow = jest.spyOn(require('../services/sentMessageShadow'), 'recordSuccessfulSend').mockImplementation(() => undefined as any);
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     try {
-      startNewChat.mockImplementationOnce(() => new Promise(() => {}));
+      let late: (v: any) => void = () => {};
+      startNewChat.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
       const hung = linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 30_000 }).catch((e: any) => e);
       await jest.advanceTimersByTimeAsync(30_000);
       const err = await hung;
       expect(err.sendAttempted).toBe(true);
       expect(err.structuredError.isTimeout).toBe(true);
+      expect(shadow).not.toHaveBeenCalled();
+      late({ message_id: 'm-late' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(shadow).toHaveBeenCalledWith(expect.objectContaining({ channel: 'linkedin', accountId: 'a1', providerId: 'm-late' }));
     } finally {
       jest.useRealTimers();
+      shadow.mockRestore();
     }
   });
 
