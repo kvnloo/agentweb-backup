@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'crypto';
 import { dripSequenceDb, linkedInInviteClaimKey, type LinkedInInviteClaim, type SequenceEnrollment, type SequenceStep } from './dripSequenceDb';
-import { ACCOUNT_BACKOFF_MS, accountMemberId, backingOffMs, backOffAccount, linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile, takeLinkedInCall } from './dripLinkedInReads';
+import { ACCOUNT_BACKOFF_MS, accountMemberId, backingOffMs, backOffAccount, linkedInErrorKind, looksLikeLinkedInPersonId, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { leadLinkedInProfile } from '../utils/leadReachability';
 import { substituteVariables, unsupportedVariablesInStep } from '../utils/emailVariables';
@@ -23,8 +23,8 @@ const ALREADY_CONNECTED = 'you are already connected to this person';
 const CHANGED = 'the contact or the sequence was changed while the request was being prepared';
 const TOO_MANY_WAITING = 'more requests were waiting than your LinkedIn account can prepare at once';
 /** The same two holds, for a message step: it is not a request. */
-const PROFILES_WAITING = 'more contacts were waiting than your LinkedIn account can check at once';
 const NOT_ACCEPTING_MESSAGES = 'LinkedIn is not accepting new messages from your account for now';
+const NOT_THIS_PERSON = 'the LinkedIn profile does not appear to belong to this contact';
 /** A standard merge value in a note (name, company, title): one line, at most this long. A name or company longer than that is not one. */
 const NOTE_VALUE_MAX_CHARS = 80;
 
@@ -197,7 +197,15 @@ export async function sendLinkedInInviteStep({ enrollment, step, lead, msgVars, 
 
   const { verifyLinkedInIdentityForSend } = await import('./linkedInIdentityCheck');
   const identity = await verifyLinkedInIdentityForSend({ lead, listId: enrollment.listId, leadId: enrollment.leadId, profileUrl: url, accountId, profile });
-  if (!identity.allowed) return passOver('the LinkedIn profile does not appear to belong to this contact');
+  if (!identity.allowed) {
+    // Kept, so a message step after this one never writes to that profile, also when it is on the connection list (ENG-3261).
+    try {
+      await dripSequenceDb.setLinkedInNotThisPerson(enrollmentId, url);
+    } catch (err) {
+      throw new LinkedInStepWaitError('LinkedIn could not be read', LINKEDIN_STEP_RETRY_MS, err);
+    }
+    return passOver(NOT_THIS_PERSON);
+  }
 
   const sender = { accountId, providerId, senderMemberId };
   const claim: LinkedInInviteClaim = { claimedEnrollmentId: enrollmentId, claimedStep: enrollment.currentStep, ...sender, token: randomUUID() };
@@ -341,19 +349,13 @@ export class LinkedInMessagePassOver extends Error {
   }
 }
 
-/** ENG-3261: LinkedIn refused the message as written (`code`). The step is held, like a step with a merge field that cannot be filled, until it reads differently. */
-export class LinkedInMessageStepFault extends Error {
-  constructor(readonly code: string) {
-    super(`LinkedIn refused the message as written (${code})`);
-    this.name = 'LinkedInMessageStepFault';
-  }
-}
-
-/** Not connected yet: the worker's own words for it (it waits 6 hours, for at most 3 days, in a sequence with a request). */
+/** Not connected yet: the worker's own words for it (in a sequence with a request it waits 6 hours, for at most 3 days, then is passed over). */
 const NOT_CONNECTED_YET = 'Cannot send message: target is not a 1st-degree connection. Use the send-invite action first to connect.';
-/** While it is not known whether they accepted, LinkedIn is asked about a lead at most this often (a send, or a profile read). */
-export const LINKEDIN_MESSAGE_TRY_EVERY_MS = 24 * 60 * 60 * 1000;
 const TECHNICAL = 'it could not be checked or sent because of a technical problem';
+/** A message LinkedIn refused as written is looked at again this often, with no LinkedIn call, until it reads differently (or the 3 days are over). */
+export const LINKEDIN_MESSAGE_FAULT_RETRY_MS = 30 * 60 * 1000;
+/** Longest a message send may take: a send that has not answered by then may still arrive, so it is never sent again. */
+export const LINKEDIN_SEND_TIMEOUT_MS = 30 * 1000;
 
 /** Nothing goes to LinkedIn on an account it refused a moment ago, for anybody, until the back-off is over. */
 export function holdIfBackingOff(accountId: string): void {
@@ -361,52 +363,33 @@ export function holdIfBackingOff(accountId: string): void {
   if (off > 0) throw new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, off);
 }
 
-/** The person a message goes to, and whether the connection list said they accepted (`onList`) or the message is a try while that is not known. */
-export interface LinkedInMessageTarget { providerId: string; onList: boolean }
+/** The words the owner is told while a message LinkedIn refused as written is held. */
+export function heldAsWritten(code: string): LinkedInStepWaitError {
+  const wait = new LinkedInStepWaitError(`LinkedIn refused the message as written (${code})`, LINKEDIN_MESSAGE_FAULT_RETRY_MS);
+  wait.tellNow = `LinkedIn message on hold: LinkedIn refused the message as written for this contact (${code}). It is sent once the step is edited, or passed over after 3 days.`;
+  return wait;
+}
 
 /**
- * ENG-3261: in a sequence with a connection request, whether a message may go now, and to whom. The account's back-off comes first.
- * Accepted: the synced connection list (every 10 minutes) has the person, by their LinkedIn id kept by the request step or by the address; the message is
- * sent. Not on the list: nothing is asked of LinkedIn, the step waits (looked at again from the list every 6 hours), except one real try in 24 hours, for
- * a list that is behind or was walked only in part: the message itself when their LinkedIn id is known, else one profile read. That try is one of the
- * account's calls for the pass. A send on the list's word that LinkedIn refused is not repeated within 24 hours either.
+ * ENG-3261: in a sequence with a request, whom a message step may write to now, decided on our own records only: no LinkedIn call is made for anybody who
+ * is not on the synced connection list (every 10 minutes). In order: the account's back-off; the request step found the profile is someone else's (passed
+ * over); on the list by the LinkedIn id the request kept (the table's own key, so a changed address still matches), else by the address. Returns the id to
+ * write to, or null to write to the address (on the list, but under an id of another form). Not on the list: "not a 1st-degree connection", and the step
+ * waits 6 hours, for at most 3 days.
  */
-export async function linkedInMessageTarget(enrollment: SequenceEnrollment, url: string, accountId: string): Promise<LinkedInMessageTarget> {
+export async function linkedInMessageTarget(enrollment: SequenceEnrollment, url: string, accountId: string): Promise<string | null> {
   holdIfBackingOff(accountId);
+  if (enrollment.linkedInNotThisPerson && enrollment.linkedInNotThisPerson === url) throw new LinkedInMessagePassOver(`LinkedIn message not sent: ${NOT_THIS_PERSON}.`);
   const known = enrollment.linkedInProviderId;
   const { getConnectionByMemberAndAccount, getConnectionByProfileUrlAndAccount } = await import('./unipileConnectionsDb');
-  const byMember = known && looksLikeLinkedInPersonId(known) ? await getConnectionByMemberAndAccount(accountId, known).catch(() => null) : null;
-  const connection = byMember ?? await getConnectionByProfileUrlAndAccount(url, accountId).catch(() => null);
-  const listed = connection ? known ?? (looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : undefined) : undefined;
-  const last = enrollment.linkedInMessageTry?.step === enrollment.currentStep ? enrollment.linkedInMessageTry : undefined;
-  const recent = !!last && Date.now() - Date.parse(last.at) < LINKEDIN_MESSAGE_TRY_EVERY_MS;
-  if (listed && !(recent && last?.onList)) return { providerId: listed, onList: true };
-  if (recent) throw new Error(`${NOT_CONNECTED_YET} (not on the connection list; LinkedIn was asked in the last 24 hours)`);
-  if (!takeLinkedInCall(accountId)) throw new LinkedInStepWaitError(PROFILES_WAITING, 5 * 60 * 1000);
-  if (known) return { providerId: known, onList: false }; // the try is the message itself, recorded right before it goes
-  // Their LinkedIn id is not known: the profile is read, once, and that is this lead's try.
   try {
-    await dripSequenceDb.setLinkedInMessageTry(enrollment.enrollmentId, { step: enrollment.currentStep, at: new Date(Date.now()).toISOString(), onList: false });
+    if (known && looksLikeLinkedInPersonId(known) && await getConnectionByMemberAndAccount(accountId, known)) return known;
+    const connection = await getConnectionByProfileUrlAndAccount(url, accountId);
+    if (connection) return known ?? (looksLikeLinkedInPersonId(connection.memberId) ? connection.memberId : null);
   } catch (err) {
-    throw new LinkedInStepWaitError(TECHNICAL, 30 * 60 * 1000, err); // never a call that is not written down
+    throw new LinkedInStepWaitError(TECHNICAL, LINKEDIN_MESSAGE_FAULT_RETRY_MS, err);
   }
-  let profile: any;
-  try {
-    profile = await readLinkedInProfile(url, accountId, { callTaken: true });
-  } catch (err: any) {
-    if (err instanceof ProfileReadHeldError) throw new LinkedInStepWaitError(err.accountLevel ? NOT_ACCEPTING_MESSAGES : PROFILES_WAITING, err.retryMs);
-    const kind = linkedInErrorKind(err); // the read made the account back off already, when it was the account
-    if (kind === 'account') throw new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, ACCOUNT_BACKOFF_MS, err);
-    if (kind === 'recipient') throw new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`, err);
-    throw new LinkedInStepWaitError(TECHNICAL, 6 * 60 * 60 * 1000, err);
-  }
-  const providerId = profile?.provider_id;
-  if (typeof providerId !== 'string' || !providerId) throw new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`);
-  // Kept, so the list is matched by it from now on, and a later try is the message itself.
-  await dripSequenceDb.setEnrollmentLinkedInProviderId(enrollment.enrollmentId, providerId).catch(() => {});
-  const connected = profile.network_distance === 'FIRST_DEGREE' || profile.network_distance === 'DISTANCE_1' || profile.is_open_profile === true;
-  if (!connected) throw new Error(NOT_CONNECTED_YET);
-  return { providerId, onList: true }; // the read said they are connected: the message is no longer a try
+  throw new Error(NOT_CONNECTED_YET);
 }
 
 // What a refused message means, by the type Unipile gives it (`structuredError.code`, filled from the body's `type` by linkedInOutreachService.handleError).
@@ -419,28 +402,35 @@ const UNREACHABLE: Record<string, string> = {
   'errors/user_unreachable': 'LinkedIn says this person cannot be reached',
   'errors/cant_send_message': 'LinkedIn does not let your account send this person a message',
 };
-const AS_WRITTEN = new Set(['errors/invalid_parameters', 'errors/content_too_large', 'errors/too_many_characters', 'errors/invalid_message', 'errors/unescaped_characters']);
+const AS_WRITTEN = new Set(['errors/content_too_large', 'errors/too_many_characters', 'errors/invalid_message', 'errors/unescaped_characters']);
+/** A refusal LinkedIn gives for the message as written: the code the owner is told (without "errors/"), or null. */
+export function refusedAsWritten(err: any): string | null {
+  const code = String(err?.structuredError?.code ?? err?.body?.type ?? '');
+  return AS_WRITTEN.has(code) ? code.replace(/^errors\//, '') : null;
+}
 
 /**
- * ENG-3261: what a refused message means for the step. Not connected yet (`no_connection_with_recipient`): it waits. The account (a refusal of it, no
- * credits, a payment problem, a rate limit): the account backs off for an hour. The profile is gone, or the person cannot get messages: passed over now,
- * never tried again. The message as written: the step is held until it reads differently. Any other refusal about this person: passed over now. No clear
- * answer: it waits.
+ * ENG-3261: what a refused message means for the step, the person's own refusals first (a blocked person must never read as an account problem). Gone,
+ * cannot get messages, or any other refusal about this person: passed over now, never tried again. Not connected yet (`no_connection_with_recipient`):
+ * waits. The account (a refusal of it, no credits, a payment problem, a rate limit): the account backs off for an hour. The message as written: held (see
+ * heldAsWritten). No clear answer (a timeout, a server error, no answer at all): the message may have gone out, so it is never sent again; passed over.
  */
 export function linkedInMessageRefusal(err: any, accountId: string): unknown {
-  if (err instanceof LinkedInStepWaitError || err instanceof LinkedInMessagePassOver || err instanceof LinkedInMessageStepFault) return err;
+  if (err instanceof LinkedInStepWaitError || err instanceof LinkedInMessagePassOver) return err;
   const code = String(err?.structuredError?.code ?? err?.body?.type ?? '');
   const status = Number(err?.structuredError?.status ?? err?.status);
+  const name = code.replace(/^errors\//, '');
   if (code === 'errors/no_connection_with_recipient' || String(err?.message ?? '').includes('not a 1st-degree connection')) return new Error(NOT_CONNECTED_YET);
+  if (GONE.has(code) || status === 404) return new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`, err);
+  if (UNREACHABLE[code]) return new LinkedInMessagePassOver(`LinkedIn message not sent: ${UNREACHABLE[code]}.`, err);
+  const asWritten = refusedAsWritten(err);
+  if (asWritten) return heldAsWritten(asWritten);
   if (ACCOUNT_REFUSALS.has(code) || linkedInErrorKind(err) === 'account') {
     backOffAccount(accountId);
     return new LinkedInStepWaitError(NOT_ACCEPTING_MESSAGES, ACCOUNT_BACKOFF_MS, err);
   }
-  if (GONE.has(code) || status === 404) return new LinkedInMessagePassOver(`LinkedIn message not sent: ${PROFILE_GONE}.`, err);
-  if (UNREACHABLE[code]) return new LinkedInMessagePassOver(`LinkedIn message not sent: ${UNREACHABLE[code]}.`, err);
-  if (AS_WRITTEN.has(code)) return new LinkedInMessageStepFault(code.replace(/^errors\//, ''));
   if (status >= 400 && status < 500 && status !== 408) {
-    return new LinkedInMessagePassOver(`LinkedIn message not sent: LinkedIn refused the message for this person (${code.replace(/^errors\//, '') || status}).`, err);
+    return new LinkedInMessagePassOver(`LinkedIn message not sent: LinkedIn refused the message for this person (${name || status}).`, err);
   }
-  return new LinkedInStepWaitError(TECHNICAL, 6 * 60 * 60 * 1000, err);
+  return new LinkedInMessagePassOver('LinkedIn message may not have been sent: LinkedIn did not confirm it. It is not sent again, so this person never gets it twice.', err);
 }
