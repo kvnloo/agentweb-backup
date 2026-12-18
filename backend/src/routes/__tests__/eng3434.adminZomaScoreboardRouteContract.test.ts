@@ -10,7 +10,7 @@
  * The route runs with the real `isAdmin` middleware and the real `buildZomaScoreboard` over in-memory data.
  * Offline: sign-in is a stub that reads test headers; nothing reaches DynamoDB, Meta or Google Ads.
  */
-import express from 'express';
+import express, { type NextFunction, type Response } from 'express';
 import request from 'supertest';
 
 jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
@@ -21,11 +21,11 @@ jest.mock('../../services/db', () => ({ userDb: { getUserById: jest.fn(), getUse
 // Sign-in stub: `x-test-user` is the user id, `x-test-admin: 1` makes them an admin, `x-test-delegated: 1` marks an
 // admin acting as another user. No header means the real middleware's answer for a missing token: 401.
 jest.mock('../../middleware/auth', () => ({
-  authenticateToken: (req: any, res: any, next: any) => {
+  authenticateToken: (req: { headers: Record<string, unknown>; user?: unknown; delegateInfo?: unknown }, res: Response, next: NextFunction) => {
     const userId = req.headers['x-test-user'];
     if (req.headers['x-test-anonymous-passthrough']) return next(); // signed-in check skipped: isAdmin must still refuse
     if (!userId) return res.status(401).json({ message: 'Access token required' });
-    req.user = { userId, isAdmin: req.headers['x-test-admin'] === '1' };
+    req.user = { userId: String(userId), isAdmin: req.headers['x-test-admin'] === '1' };
     if (req.headers['x-test-delegated'] === '1') req.delegateInfo = { isDelegated: true };
     next();
   },
