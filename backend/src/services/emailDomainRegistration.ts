@@ -37,6 +37,41 @@ const inUse = () => new EmailDomainRefusedError(409, 'domain_in_use', 'This doma
 const changed = () => new EmailDomainRefusedError(409, 'domain_changed', 'This domain was changed by another request just now. Try again.');
 const inProgress = () => new EmailDomainRefusedError(409, 'domain_registration_in_progress', 'This domain is already being set up on your account. Wait ten minutes, then try again.');
 
+/** The answer when the email provider could not be read (its key could not be fetched, the read failed or took too long): nothing was changed. */
+export const emailProviderUnavailable = () => new EmailDomainRefusedError(503, 'resend_unavailable', 'Could not read the domain list from the email provider, so nothing was changed. Try again.');
+
+/** A read from the email provider longer than this counts as failed. */
+const EMAIL_PROVIDER_READ_TIMEOUT_MS = 20 * 1000;
+
+/**
+ * A read from the email provider (the domain list, or one domain). Throws emailProviderUnavailable when it fails, takes too long, or (`required`) answers
+ * nothing; the read itself only reads, so one that answers late changes nothing.
+ */
+export async function readEmailProvider<T>(what: string, read: () => Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${EMAIL_PROVIDER_READ_TIMEOUT_MS / 1000} s`)), EMAIL_PROVIDER_READ_TIMEOUT_MS); }),
+    ]);
+  } catch (e) {
+    console.error(`[emailDomains] could not read ${what} from the email provider:`, e instanceof Error ? e.message : e);
+    throw emailProviderUnavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One domain from the email provider; it answers nothing when it could not be read (or the domain is gone), and that counts as a failed read. */
+async function readProviderDomain(resendId: string): Promise<ResendDomain> {
+  const found = await readEmailProvider('a domain', () => resendService.getDomain(resendId));
+  if (!found) {
+    console.error('[emailDomains] the email provider returned no domain for an id it had just listed');
+    throw emailProviderUnavailable();
+  }
+  return found;
+}
+
 type Account = Pick<User, 'userId'> & { orgId?: string | null; orgRole?: string };
 type ResendDomain = NonNullable<Awaited<ReturnType<typeof resendService.getDomain>>>;
 /**
@@ -64,7 +99,7 @@ const neverVerified = (d: { status: string; records?: Array<{ status: string }> 
  * its record. `alreadyHolds`: it is on this account's own record (only counts for a domain with no holder row yet).
  */
 export async function planEmailDomainRegistration(domain: string, account: Account, alreadyHolds: boolean): Promise<EmailDomainPlan> {
-  const [domains, { holder, version }] = await Promise.all([resendService.listDomains(), readEmailDomainHolder(domain)]);
+  const [domains, { holder, version }] = await Promise.all([readEmailProvider('the domain list', () => resendService.listDomains()), readEmailDomainHolder(domain)]);
   const plan = (p: EmailDomainPlan): EmailDomainPlan => ({ ...p, holderVersion: version });
   const existing = domains.find((d) => d.name.toLowerCase() === domain);
   if (holder?.released) {
@@ -123,11 +158,14 @@ export async function claimForRegistration(domain: string, userId: string, accou
   throw inUse();
 }
 
-/** Does it. The caller holds the claim; when this throws or answers null (Resend did not create or return the domain), or a later step fails, it calls abandonEmailDomainRegistration. */
+/**
+ * Does it. The caller holds the claim; when this throws or answers null, or a later step fails, it calls abandonEmailDomainRegistration (the holder row is put
+ * back and the claim freed or given back). A read from the provider that fails throws emailProviderUnavailable (503: nothing changed). Null: a write to the
+ * provider failed (the domain was not created, or the unverified one could not be removed), answered 500 as before.
+ */
 export async function carryOutEmailDomainPlan(plan: EmailDomainPlan, domain: string, account: Account): Promise<ResendDomain | null> {
   if (plan.kind === 'replace') {
-    const now = await resendService.getDomain(plan.resendId); // looked at again right before deleting it, while we hold the claim
-    if (!now) return null;
+    const now = await readProviderDomain(plan.resendId); // looked at again right before deleting it, while we hold the claim
     if (!neverVerified(now)) throw notYours();
   }
   if (!plan.keepHolder) {
@@ -139,7 +177,7 @@ export async function carryOutEmailDomainPlan(plan: EmailDomainPlan, domain: str
     }
   }
   let details: ResendDomain | null;
-  if (plan.kind === 'take') details = await resendService.getDomain(plan.resendId);
+  if (plan.kind === 'take') details = await readProviderDomain(plan.resendId);
   else if (plan.kind === 'replace' && !(await resendService.removeDomain(plan.resendId))) return null;
   else details = await resendService.createDomain(domain);
   if (details && plan.keepHolder) {
