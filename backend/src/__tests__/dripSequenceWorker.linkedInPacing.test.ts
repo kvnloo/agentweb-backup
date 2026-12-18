@@ -18,6 +18,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
     setEnrollmentLinkedInProviderId: jest.fn(),
   },
 }));
@@ -96,6 +97,7 @@ beforeEach(() => {
   mockDb.getAllDueEnrollments.mockResolvedValue([enrollment as any]);
   mockDb.getSequence.mockResolvedValue(sequence as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockLi.resolveAccountId.mockResolvedValue('acct-1' as any);
   mockLi.resolveProviderId.mockResolvedValue('prov-1' as any);
   mockLi.sendMessage.mockResolvedValue(undefined as any);
