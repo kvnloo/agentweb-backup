@@ -15,6 +15,7 @@ import { buildLeadCrmFields, buildLeadAttributionFields, computeNameCompanyKey, 
 import type { TrackingConfig } from "../utils/trackingConfig";
 import { ingestListCache } from "../utils/ingestListCache";
 import { mergeCustomFields, sanitizeCustomFields } from "../utils/customFieldsGuard";
+import { withStoredEmailValidation, validationBoundToOldAddress } from "./emailTrust";
 import { encryptPassword, decryptPassword } from "../utils/crypto";
 import { randomUUID } from "crypto";
 import type { AttributionTouch } from "../types/attribution";
@@ -284,6 +285,10 @@ async function ensureLeadSystemMap(listId: string, leadId: string, caller: strin
 
 // Ensure the User interface is exported
 export interface User {
+  /** Attribution receipt for a newly created Zoma account; not a tracking token. */
+  zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
+  /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
+  zomaLiveKeysReported?: number;
   userId: string;
   email: string;
   password: string;
@@ -1142,6 +1147,16 @@ export interface RegistrationStatus {
   chatSessionCount?: number;
 }
 
+/**
+ * ENG-3401: the domains written on an account's record, from the raw fields: also a Fathom draft account's (whose record grants nothing, but whose claims and
+ * holder rows must still be freed when it is deleted).
+ */
+async function sendingDomainsOfAccount(user: User): Promise<string[]> {
+  if (!user.emailDomain && !user.emailDomains?.length) return [];
+  const { ownedSendingDomains } = await import('./senderAddressPolicy');
+  return [...ownedSendingDomains({ emailDomain: user.emailDomain, emailDomains: user.emailDomains })];
+}
+
 export class UserDB {
   private docClient: AWS.DynamoDB.DocumentClient;
   private tableName: string;
@@ -1595,6 +1610,29 @@ export class UserDB {
       throw error;
     }
   }
+  /**
+   * ENG-3401: the accounts that have this domain on their record, whatever the case it was stored in ("Corp.com" is corp.com). For deciding who may register
+   * a domain; getUsersByEmailDomain matches the lowercased value only. Reads every account that has any domain.
+   */
+  async getUsersByEmailDomainAnyCase(emailDomain: string): Promise<User[]> {
+    const normalizedDomain = emailDomain.trim().toLowerCase();
+    const same = (d: unknown) => typeof d === 'string' && d.trim().toLowerCase() === normalizedDomain;
+    const results: User[] = [];
+    let lastEvaluatedKey: AWS.DynamoDB.DocumentClient.Key | undefined;
+    do {
+      const result = await this.docClient.scan({
+        TableName: this.tableName,
+        FilterExpression: '(attribute_exists(emailDomain) OR attribute_exists(emailDomainList) OR attribute_exists(emailDomains)) AND NOT begins_with(userId, :tombstone)',
+        ExpressionAttributeValues: { ':tombstone': 'deleted_' },
+        ExclusiveStartKey: lastEvaluatedKey,
+      }).promise();
+      results.push(...((result.Items || []) as User[]).filter((u: any) =>
+        same(u.emailDomain) || (Array.isArray(u.emailDomainList) && u.emailDomainList.some(same)) || (Array.isArray(u.emailDomains) && u.emailDomains.some((e: any) => same(e?.domain)))));
+      lastEvaluatedKey = result.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+    return results;
+  }
+
 
   // Throwaway / disposable email provider domains. Bot signups use these
   // because they don't require real inbox access. List sourced from the
@@ -2475,6 +2513,8 @@ export class UserDB {
         };
       }
 
+      const domains = await sendingDomainsOfAccount(user as User);
+
       const params = {
         TableName: this.tableName,
         Key: {
@@ -2483,6 +2523,17 @@ export class UserDB {
       };
 
       await this.docClient.delete(params).promise();
+
+      // ENG-3401: once the account is gone, a sending domain it held alone is given up, one its organization holds stays with the organization, and its
+      // claims are freed. A failure here is logged and does not undo the deletion: a row naming an account that no longer exists lets nobody send, and staff
+      // can assign the domain without a transfer.
+      if (domains.length > 0) {
+        const { letGoOfEmailDomain } = await import('./emailDomainRegistration');
+        for (const domain of domains) {
+          await letGoOfEmailDomain(domain, user as User).catch((e) =>
+            console.error(`CRITICAL: account ${userId} was deleted but its sending domain could not be given up:`, e instanceof Error ? e.message : e));
+        }
+      }
       return { success: true };
     } catch (error: any) {
       console.error(`Error deleting user ${userId}:`, error);
@@ -7148,7 +7199,8 @@ export const crmDb = {
         title: leadData.title || '',
         notes: leadData.notes || '',
         companyLinkedin: leadData.companyLinkedin?.trim() || '',
-        customFields: sanitizeCustomFields(leadData.customFields, { source: 'db.createLead', listId }),
+        // ENG-3401: the email validation result is the validator's alone (setLeadEmailValidation): a lead created through any route (public form, webhook, import) carries none it wrote itself.
+        customFields: withStoredEmailValidation(sanitizeCustomFields(leadData.customFields, { source: 'db.createLead', listId }), undefined) as Record<string, any>,
         engagements: [],
         isICP: 0,
         isEngaged: 0,
@@ -7983,11 +8035,13 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any) => boolean | Promise<boolean>) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
       const items: any[] = [];
+      let pages = 0;
+      const KEEP_MAX_PAGES = 50; // with `keep`, rows that are left out do not count towards maxItems, so the reading itself is bounded
       let startKey: any = undefined;
       do {
         const result: any = await dynamodb.query({
@@ -7998,8 +8052,10 @@ export const crmDb = {
           ScanIndexForward: false,
           ...(startKey ? { ExclusiveStartKey: startKey } : {}),
         }).promise();
-        items.push(...(result.Items || []));
+        if (keep) { for (const item of result.Items || []) if (await keep(item)) items.push(item); }
+        else items.push(...(result.Items || []));
         startKey = result.LastEvaluatedKey;
+        if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
       } while (startKey && items.length < maxItems);
       if (items.length >= maxItems) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
       return items.slice(0, maxItems);
@@ -8415,6 +8471,29 @@ export const crmDb = {
       // ValidationException. Queue a REMOVE for each offending attribute
       // here so the same UpdateExpression cleans the row in-place.
       const existingLeadForGuard: any = await this.getLeadById(listId, leadId);
+
+      // ENG-3401: the email validation result is the validator's alone (setLeadEmailValidation), so no caller of updateLead can write it (a public form, a
+      // webhook, an import merge, the API), erase it (a full customFields map that leaves it out), or let it outlive the address it checked.
+      if (existingLeadForGuard) {
+        const storedCf = existingLeadForGuard.customFields;
+        const stored = storedCf && typeof storedCf === 'object' ? storedCf.email_validation : undefined;
+        if (updates.customFields !== undefined) {
+          // A null or non-object map is coerced the way every other write coerces it, so it cannot erase the result either.
+          let cf = withStoredEmailValidation(sanitizeCustomFields(updates.customFields, { source: 'db.updateLead', listId, leadId }), storedCf) as Record<string, any>;
+          if (stored !== undefined && !updates.customFieldsKeyMerge && !('email_validation' in cf)) cf = { ...cf, email_validation: stored };
+          updates = { ...updates, customFields: cf };
+        }
+        const bound = updates.email !== undefined ? validationBoundToOldAddress(existingLeadForGuard, updates.email) : undefined;
+        if (bound) {
+          // The address is being changed: the result was for the old one. Say so in the result itself (a result that names an address is not read for another).
+          updates = updates.customFields
+            ? { ...updates, customFields: { ...updates.customFields, email_validation: bound } }
+            : { ...updates, customFields: { email_validation: bound }, customFieldsKeyMerge: true };
+        }
+      } else if (updates.customFields !== undefined) {
+        // updateLead is also an upsert: a row that does not exist yet can not be given a result either.
+        updates = { ...updates, customFields: withStoredEmailValidation(sanitizeCustomFields(updates.customFields, { source: 'db.updateLead', listId, leadId }), undefined) as Record<string, any> };
+      }
 
       // CRM extension: accountOwnerUserId. Supports null => REMOVE.
       if (updates.accountOwnerUserId !== undefined) {
@@ -9033,7 +9112,7 @@ export const crmDb = {
           ...updates.customFields,
         };
         Object.keys(nameSource).forEach(key => {
-          if (nameSource[key] && String(nameSource[key]).trim()) {
+          if (key !== 'email_validation' && nameSource[key] && String(nameSource[key]).trim()) { // the validation result is not a column to display
             fieldNames.push(key);
           }
         });
@@ -9527,7 +9606,7 @@ export const crmDb = {
             title: lead.title || '',
             notes: lead.notes || '',
             companyLinkedin: lead.companyLinkedin?.trim() || '',
-            customFields: sanitizeCustomFields(lead.customFields, { source: 'db.batchCreateLeads.newLead', listId, leadId }),
+            customFields: withStoredEmailValidation(sanitizeCustomFields(lead.customFields, { source: 'db.batchCreateLeads.newLead', listId, leadId }), undefined) as Record<string, any>, // ENG-3401: see createLead
             syncMetadata: lead.syncMetadata || {},
             engagements: [], // Initialize with empty array
             isICP: 0,
@@ -11036,8 +11115,9 @@ export const crmDb = {
     const CHUNK_SIZE = 100;
     const MAX_KEYS = 300;
     // undefined cannot be marshalled; an empty key cannot be an attribute-name placeholder value.
+    // `email_validation` is the validator's alone (ENG-3401): this public endpoint can not write it, in a custom field or a cumulative group.
     const clean = (o?: Record<string, any>): Array<[string, any]> =>
-      Object.entries(o ?? {}).filter(([k, v]) => k !== '' && v !== undefined);
+      Object.entries(o ?? {}).filter(([k, v]) => k !== '' && k !== 'email_validation' && v !== undefined);
 
     const topLevel = clean(plan.topLevel);
     const topLevelIfNotExists = clean(plan.topLevelIfNotExists);
@@ -11230,9 +11310,21 @@ export const crmDb = {
   ): Promise<void> {
     const tableName = `${TABLE_PREFIX}AW-Leads`;
     const key = { listId, leadId };
-    const safeCustomFields = options.customFields === undefined
+    let safeCustomFields: Record<string, any> | undefined = options.customFields === undefined
       ? undefined
       : sanitizeCustomFields(options.customFields, { source: 'db.setLeadFields', listId, leadId });
+    // ENG-3401: the email validation result is the validator's alone: an enrichment field of that name can neither replace nor clear it, and changing the
+    // address binds a result that names none to the old address (the same rule as updateLead).
+    if (safeCustomFields && 'email_validation' in safeCustomFields) {
+      const { email_validation: _dropped, ...rest } = safeCustomFields;
+      safeCustomFields = rest;
+    }
+    if (options.removeCustomFieldKeys) options = { ...options, removeCustomFieldKeys: options.removeCustomFieldKeys.filter((k) => k !== 'email_validation') };
+    if (options.topLevel && options.topLevel.email !== undefined) {
+      const existingForBinding = await this.getLeadById(listId, leadId).catch(() => null);
+      const bound = validationBoundToOldAddress(existingForBinding, options.topLevel.email);
+      if (bound) safeCustomFields = { ...(safeCustomFields ?? {}), email_validation: bound };
+    }
     const hasMetaKeys = Object.keys(options.enrichmentMetadata ?? {}).length > 0;
     const hasCustomKeys = Object.keys(safeCustomFields ?? {}).length > 0;
     const hasSystemKeys = Object.keys(options.system ?? {}).length > 0;
@@ -11451,7 +11543,7 @@ export const crmDb = {
     // but getLeadListById dedupes on read so the UI never shows the dup.
     if (hasCustomKeys) {
       try {
-        const newKeys = Object.keys(options.customFields!);
+        const newKeys = Object.keys(safeCustomFields ?? {}).filter((k) => k !== 'email_validation'); // a bound result is not a column to display
         const list = await this.getLeadListById(listId);
         const existing = new Set((list?.fieldNames as string[] | undefined) ?? []);
         const trulyNew = newKeys.filter(k => !existing.has(k));

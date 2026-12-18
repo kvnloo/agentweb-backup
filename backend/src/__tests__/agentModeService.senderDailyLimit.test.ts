@@ -41,13 +41,15 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
 }));
 
 jest.mock('../services/settingsService', () => ({
-  settingsService: { getSetting: jest.fn(), setSetting: jest.fn() },
+  settingsService: { getSetting: jest.fn(), getSettingConsistent: jest.fn(), setSetting: jest.fn() },
 }));
 
 // ENG-673: the do-not-contact address guard has its own tests (contactGuard.test.ts); here it is controlled and defaults to "nobody blocked".
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 jest.mock('../services/contactGuard', () => ({
+  addressesOf: jest.requireActual('../services/contactGuard').addressesOf,
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
+  recipientTrust: async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' })),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
 }));
 
@@ -78,6 +80,7 @@ jest.mock('../services/db', () => ({
     releaseLeadEmailDraftClaim: jest.fn(async () => undefined),
     completeLeadEmailDraftSend: jest.fn(async () => true),
   },
+  userDb: { getUserById: jest.fn(async () => ({ userId: OWNER, emailDomains: [{ domain: 'acme.com' }] })) }, // ENG-3401: the sender's domain is the account's own
 }));
 
 import { agentModeService } from '../services/agentModeService';
@@ -174,5 +177,36 @@ describe('sendEmailFromConfiguredSender — daily-cap enforcement (ENG-265)', ()
     expect(mockResendSendEmail).toHaveBeenCalledTimes(1);
     expect(mockReserveSend).toHaveBeenCalledWith(OWNER, CAPPED_SENDER_ID, 5);
     expect(mockReleaseSend).not.toHaveBeenCalled();
+  });
+});
+
+describe('a mailbox whose limit cannot be read (ENG-3401)', () => {
+  const mailboxWithLimit = (dailyLimit: unknown) => {
+    const read = async (name: string) => name === `crm_sender_emails_${OWNER}`
+      ? { settingValue: JSON.stringify({ senders: [{ id: 'box', email: 'me@gmail.com', senderType: 'gmail', connectedAccountId: 'me@gmail.com', dailyLimit }], defaultSenderId: 'box' }) }
+      : null;
+    (settingsService.getSetting as jest.Mock).mockImplementation(read);
+    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(read);
+  };
+
+  it('both tools send nothing and say it could not be checked, not that a limit was reached', async () => {
+    mailboxWithLimit('0');
+    const direct = await (agentModeService as any).sendEmailFromConfiguredSender(OWNER, { to: 'someone@external.com', subject: 'Hello', html: '<p>Hi</p>' });
+    expect(direct).toEqual(expect.objectContaining({ success: false, reason: 'mailbox_limit_unverified', code: 503 }));
+    const lead = await (agentModeService as any).sendEmailToLead('list-1', 'lead-1', OWNER);
+    expect(lead.success).toBe(false);
+    expect(lead.message).toContain('Could not check the daily sending limit');
+    expect(mockProviderSendEmail).not.toHaveBeenCalled();
+    expect(mockReserveSend).not.toHaveBeenCalled();
+    expect(direct.error).toMatch(/not a whole number/); // the stored text "0" was found, not a failed read
+  });
+
+  it('a paused mailbox (limit 0) is reported as paused, not as a limit that was reached', async () => {
+    mailboxWithLimit(0);
+    const direct = await (agentModeService as any).sendEmailFromConfiguredSender(OWNER, { to: 'someone@external.com', subject: 'Hello', html: '<p>Hi</p>' });
+    expect(direct).toEqual(expect.objectContaining({ success: false, reason: 'daily_limit', message: expect.stringContaining('paused') }));
+    const lead = await (agentModeService as any).sendEmailToLead('list-1', 'lead-1', OWNER);
+    expect(lead).toEqual(expect.objectContaining({ success: false, message: expect.stringContaining('paused') }));
+    expect(mockProviderSendEmail).not.toHaveBeenCalled();
   });
 });

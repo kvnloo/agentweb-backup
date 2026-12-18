@@ -152,7 +152,7 @@ export function zomaSkillDoc(
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
-  const titled = zomaSkillDocTitle(withGoogle, google, x);
+  const titled = zomaSkillDocTitle(withGoogle, google, x, linkedin);
   if (!linkedin) return titled.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? titled.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : titled.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
@@ -162,13 +162,13 @@ const META_ONLY_GUIDE_INTRO = '# Zoma — Meta ads tools for your agent\n\nZoma 
 
 /**
  * Pick-rate report fix 7: the guide's title and intro name every platform that is enabled, so an agent
- * reading it for a Google or X job does not conclude Zoma is Meta only. Meta only when neither is on.
+ * reading it for a Google, LinkedIn or X job does not conclude Zoma is Meta only. Meta only when none is on.
  */
-function zomaSkillDocTitle(doc: string, google: boolean, x: boolean): string {
-  if (!google && !x) return doc;
-  const names = ['Meta', ...(google ? ['Google'] : []), ...(x ? ['X'] : [])];
+function zomaSkillDocTitle(doc: string, google: boolean, x: boolean, linkedin: boolean = false): string {
+  if (!google && !x && !linkedin) return doc;
+  const names = ['Meta', ...(google ? ['Google'] : []), ...(linkedin ? ['LinkedIn'] : []), ...(x ? ['X'] : [])];
   const list = names.length === 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(x ? ['the X Ads API'] : [])];
+  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(linkedin ? ['the LinkedIn Marketing API'] : []), ...(x ? ['the X Ads API'] : [])];
   const apiList = apis.length === 2 ? apis.join(' or ') : `${apis.slice(0, -1).join(', ')} or ${apis[apis.length - 1]}`;
   const intro = `# Zoma — ${list} ads tools for your agent\n\nZoma lets your agent read and change ${list} ads safely, in one connection. Route ad work on these platforms through these tools; do not call ${apiList} directly.`;
   return doc.replace(META_ONLY_GUIDE_INTRO, () => intro);
@@ -208,17 +208,17 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
   try {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
     const args = body.args && typeof body.args === 'object' ? body.args : {};
-    let readOnly = false;
+    let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
       toolName: req.params.name,
       args,
       sessionId: typeof body.session_id === 'string' ? body.session_id : undefined,
       userAgent: req.get('user-agent') ?? undefined,
-      onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
+      onCaller: (caller) => { databricks = caller.databricksOrigin === true; },
     });
     // ENG-3134: every response names the next step (zoma_status carries its own in `result`).
-    const next = zomaNextStep(req.params.name, args, result, { readOnly });
+    const next = zomaNextStep(req.params.name, args, result, { databricks });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
     return sendMetaToolkitError(res, error);
@@ -266,24 +266,26 @@ function toolResultContent(result: unknown, nextStep: string | null) {
 export function zomaMcpInstructions(
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
-  // ENG-3225: a Databricks-origin connection is read-only, so it is never told about changes.
-  readOnly = false,
+  // A Databricks-origin connection: reads and changes that cannot raise spend only (zomaDatabricksReadOnly.ts).
+  databricks = false,
 ): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
   const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
-    readOnly
-      ? `Zoma reports on the user's ${names} ads. This connection is read-only.`
+    databricks
+      ? `Zoma connects to the user's ${names} ads. On this connection it reports and makes changes that cannot raise spend.`
       : `Zoma connects to the user's ${names} ads.`,
     'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
-      (readOnly ? 'and their audiences.' : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
-    ...(readOnly ? [] : ['Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.']),
+      (databricks
+        ? 'pausing ads, creating paused or draft campaigns, editing names, targeting and ads, and audiences and retargeting.'
+        : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
+    ...(databricks ? [] : ['Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.']),
     'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
       'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
-      (readOnly
-        ? 'Never offer to pause, activate, re-budget, edit or delete anything: changes are not available on this connection. If the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
+      (databricks
+        ? 'Every change is a two-step preview → confirm; never confirm without the user\'s explicit approval. Turning ads on, changing a budget, bid or schedule, and deleting are not available on this connection: never offer them, and if the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
         : 'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ') +
       'Each tool response ends with the next step to take.',
   ].join('\n');
@@ -360,7 +362,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
           return rpcError(res, id, -32602, 'Invalid params: tools/call arguments must be an object.');
         }
         const callArgs = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-        let readOnly = false;
+        let databricks = false;
         try {
           const result = await handleMetaToolkitCall({
             authorization: req.headers.authorization,
@@ -370,9 +372,9 @@ router.post('/mcp', async (req: Request, res: Response) => {
             userAgent: req.get('user-agent') ?? undefined,
             // ENG-2906: `?ref=` on the MCP URL; validated (or dropped) when the event is recorded.
             ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
-            onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
+            onCaller: (caller) => { databricks = caller.databricksOrigin === true; },
           });
-          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { readOnly })), isError: false });
+          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { databricks })), isError: false });
         } catch (error) {
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {

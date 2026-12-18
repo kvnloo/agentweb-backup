@@ -1,3 +1,4 @@
+import { emailTrust } from "./emailTrust";
 import { isDoNotContact } from "../utils/leadContactStatus";
 import { isMarkedForCampaign } from "./smartleadMarkers";
 import { buildLeadPayload, type TagMapping } from "./smartleadPayload";
@@ -122,7 +123,7 @@ export function selectSmartleadLeads(leads: Lead[], ctx: EligibilityContext): El
       if (created !== undefined && created > startedMs) { skip(lead, "created_after_start"); continue; }
     }
 
-    const status = lead.customFields?.email_validation?.status;
+    const status = emailTrust(lead); // the result for THIS address (a lead edited since it was validated is unvalidated again)
     if (status === "undeliverable") { skip(lead, "undeliverable"); continue; }
     if (status !== "deliverable" && !ctx.includeUnverified) { skip(lead, email ? "unverified" : "no_email"); continue; }
 
