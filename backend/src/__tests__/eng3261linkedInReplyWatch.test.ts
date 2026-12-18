@@ -174,6 +174,18 @@ it.each([
   expect(alert).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['a day ago: watched', 1, true],
+  ['31 days ago: no longer watched', 31, false],
+])('passed over as already connected long after the enrolment, the step ran %s (counted from then, not from the enrolment)', async (_n, days, read) => {
+  delete rows.e1.lastLinkedInSentAt;
+  rows.e1.enrolledAt = ago(40);
+  rows.e1.linkedInWatchFrom = ago(days as number);
+  if (!read) li.listUserOwnedUnipileAccountIds.mockResolvedValue([]);
+  await runLinkedInReplyWatch();
+  if (read) expect(li.listRecentChats).toHaveBeenCalled(); else expect(li.listRecentChats).not.toHaveBeenCalled();
+});
+
 it('one account that fails does not stop the next one', async () => {
   sequences.push(sequence({ sequenceId: 's2', userId: 'user-2' }));
   rows.e2 = row({ enrollmentId: 'e2', sequenceId: 's2', userId: 'user-2', linkedInAccountId: 'own-2' });
