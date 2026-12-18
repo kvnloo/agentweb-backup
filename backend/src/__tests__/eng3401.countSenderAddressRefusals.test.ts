@@ -37,7 +37,7 @@ describe('countRefusals', () => {
     ]));
   });
 
-  it("AgentWeb's own domain: staff and accounts with it on their records send, others are counted under its own reason; Fathom drafts lend nothing", () => {
+  it("AgentWeb's own domain: staff and accounts with it on their own records send, teammates and others are counted under its own reason; Fathom drafts lend nothing", () => {
     const r = countRefusals([
       { userId: 'staff', isAdmin: true },
       { userId: 'holder', orgId: 'org-2', emailDomains: [{ domain: 'agentweb.pro' }] },
@@ -52,8 +52,9 @@ describe('countRefusals', () => {
       setting('other', [{ id: '1', email: 'a@agentweb.pro', fromName: 'A' }, { id: '2', email: 'a@gmail.com', fromName: 'A' }]),
       setting('drafted', [{ id: '1', email: 'a@corp.com', fromName: 'A' }]),
     ], []);
-    expect(r.refused).toEqual({ accounts: 2, crmSenders: 3, taskSenders: 0 });
+    expect(r.refused).toEqual({ accounts: 3, crmSenders: 4, taskSenders: 0 });
     expect(r.accounts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ account: 'mate', reasons: { agentweb_domain: 1 } }),
       expect.objectContaining({ account: 'other', reasons: { agentweb_domain: 1, public_mail_domain: 1 } }),
       expect.objectContaining({ account: 'drafted', reasons: { domain_not_registered: 1 } }),
     ]));

@@ -63,12 +63,24 @@ describe('ENG-3401: why a step is held', () => {
     expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
   });
 
-  it('the owner alert mark is set only once until cleared', async () => {
+  it('the owner alert mark names the step and sender, and is refused for the same ones or within 24 hours of the last email', async () => {
     mockUpdate.mockImplementationOnce(ok).mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
-    expect(await dripSequenceDb.markSenderRefusalAlerted('s1')).toBe(true);
-    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND attribute_not_exists(senderRefusalAlertedAt)');
-    expect(await dripSequenceDb.markSenderRefusalAlerted('s1')).toBe(false);
-    await dripSequenceDb.clearSenderRefusalAlert('s1');
-    expect(last().UpdateExpression).toBe('REMOVE senderRefusalAlertedAt');
+    const mark = await dripSequenceDb.markSenderRefusalAlerted('s1', 2, 'snd');
+    expect(typeof mark).toBe('string');
+    const p = last();
+    expect(p.UpdateExpression).toBe('SET senderRefusalAlertedAt = :mark, senderRefusalLastAlertAt = :mark, senderRefusalStep = :step, senderRefusalSenderId = :sender');
+    expect(p.ConditionExpression).toBe('attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusalLastAlertAt) OR senderRefusalLastAlertAt < :dayAgo) AND (attribute_not_exists(senderRefusalAlertedAt) OR senderRefusalStep <> :step OR senderRefusalSenderId <> :sender)');
+    expect(Date.parse(mark!) - Date.parse(p.ExpressionAttributeValues[':dayAgo'])).toBe(24 * 3600 * 1000);
+    expect(p.ExpressionAttributeValues).toMatchObject({ ':step': 2, ':sender': 'snd' });
+    expect(await dripSequenceDb.markSenderRefusalAlerted('s1', 2, 'snd')).toBeNull();
+  });
+
+  it('clearing needs the sequence and the same step; a failed condition changes nothing and does not throw', async () => {
+    mockUpdate.mockImplementation(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
+    await expect(dripSequenceDb.clearSenderRefusalAlert('gone', 2)).resolves.toBeUndefined();
+    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusalStep = :step');
+    expect(last().UpdateExpression).toBe('REMOVE senderRefusalAlertedAt, senderRefusalStep, senderRefusalSenderId');
+    await expect(dripSequenceDb.undoSenderRefusalAlert('gone', 'm')).resolves.toBeUndefined();
+    expect(last().ConditionExpression).toBe('attribute_exists(sequenceId) AND senderRefusalAlertedAt = :mark');
   });
 });

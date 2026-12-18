@@ -45,13 +45,13 @@ describe('planHolderBackfill', () => {
     expect(r.shared).toHaveLength(1);
   });
 
-  it('deleted accounts count for nothing; public mail domains get no holder; AgentWeb\'s own domain is decided like any other', () => {
+  it('deleted accounts count for nothing; public mail domains and AgentWeb\'s own domain get no holder', () => {
     const r = plan([
       { userId: 'deleted_u9', emailDomain: 'x.com' },
       { userId: 'u1', emailDomain: 'x.com', emailDomains: [entry('agentweb.pro'), entry('gmail.com')] },
     ]);
     expect(r.plans).toEqual([
-      { domain: 'agentweb.pro', decision: 'write', holderUserId: 'u1' },
+      { domain: 'agentweb.pro', decision: 'reserved' },
       { domain: 'gmail.com', decision: 'reserved' },
       { domain: 'x.com', decision: 'write', holderUserId: 'u1' },
     ]);
