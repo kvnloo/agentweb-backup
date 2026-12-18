@@ -3,7 +3,7 @@ jest.mock("../db", () => ({
   userDb: { getUserById: jest.fn() },
   orgDb: { getOrgMembers: jest.fn() },
 }));
-import { addressesOf, blockedMessage, blockedRecipients, ourLeadRowsFor, unverifiedContactError } from "../contactGuard";
+import { addressesOf, blockedMessage, blockedRecipients, leadAddressVerdicts, ourLeadRowsFor, unverifiedContactError } from "../contactGuard";
 import { crmDb, orgDb, userDb } from "../db";
 
 const db = crmDb as unknown as { findAllLeadsByEmail: jest.Mock; getLeadListById: jest.Mock; getLeadListOwners: jest.Mock };
@@ -230,10 +230,35 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
     await expect(ourLeadRowsFor(["u1"], "a@x.com")).rejects.toThrow("lists unreadable");
   });
 
+  it("ENG-3401 with #4563: leadAddressVerdicts blocks by the blocking rule, takes validation only from rows whose list is ours, and shares list reads between lookups", async () => {
+    const undeliverable = { customFields: { email_validation: { status: "undeliverable" } } };
+    const deliverable = { customFields: { email_validation: { status: "deliverable" } } };
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, id === "theirs" ? "someone-else" : id === "gone" ? undefined : "u1"])));
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => ({
+      "orphan@x.com": [{ listId: "gone", userId: "u1", email: a, contactStatus: "do-not-contact" }],
+      "orphanvalid@x.com": [{ listId: "gone", userId: "u1", email: a, ...undeliverable }, { listId: "L1", email: a, ...deliverable }],
+      "theirs@x.com": [{ listId: "theirs", userId: "u1", email: a, contactStatus: "do-not-contact", ...undeliverable }],
+    } as Record<string, any[]>)[a] ?? []);
+    const v = await leadAddressVerdicts(["u1"], ["orphan@x.com", "orphanvalid@x.com", "theirs@x.com"]);
+    expect(v.get("orphan@x.com")).toMatchObject({ blocked: true, unsure: false });
+    expect(v.get("orphanvalid@x.com")).toMatchObject({ blocked: false, trust: "deliverable" }); // the orphan row's result is not taken for validation
+    expect(v.get("theirs@x.com")).toMatchObject({ blocked: false, trust: "unvalidated" }); // another customer's list: nothing of it counts
+    // Lookups running side by side read a shared list once.
+    db.getLeadListOwners.mockClear();
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => [{ listId: "L1", email: a }]);
+    await leadAddressVerdicts(["u1"], ["a@x.com", "b@x.com", "c@x.com"]);
+    expect(db.getLeadListOwners).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {
     db.findAllLeadsByEmail.mockRejectedValue(new Error("dynamo down"));
     await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("dynamo down");
+    // Blocking looks only at marked rows: 200 unmarked rows of ours do not fill the cap (the index read goes on past them), and 200 marked ones block.
     db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "u1", contactStatus: "active" })));
+    await expect(blockedRecipients(["u1"], "info@x.com")).resolves.toEqual([]);
+    db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "u1", contactStatus: "do-not-contact" })));
+    await expect(blockedRecipients(["u1"], "info@x.com")).resolves.toEqual(["info@x.com"]);
+    db.findAllLeadsByEmail.mockRejectedValue(new Error("too many contacts share this address")); // the index read could not finish
     await expect(blockedRecipients(["u1"], "info@x.com")).rejects.toThrow("too many contacts share this address");
     // ENG-3401: another customer's rows do not count towards the cap.
     db.findAllLeadsByEmail.mockResolvedValue(Array.from({ length: 200 }, () => ({ userId: "other", contactStatus: "active" })));
