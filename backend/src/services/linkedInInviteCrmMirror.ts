@@ -344,7 +344,12 @@ export async function mirrorLinkedInInviteToCrm(
     eventType === INVITE_ACCEPTED_EVENT
       ? { linkedInInviteAcceptedAt: sentAt }
       : { linkedInInviteSentAt: sentAt };
-  if (!created && params.advanceStatus !== false && UNCONTACTED_STATUSES.has(currentStatus)) {
+  // The duplicate check comes first (ENG-3261): an invite that is already on the lead (its sent date, or this invitation's engagement) was decided on
+  // before, by whoever recorded it. A sequence records its own request without touching the status (a condition on the status may be what keeps the
+  // sequence going), so the reconciliation a few minutes later must not mark the contact contacted either.
+  const alreadyOnLead = !!existing?.linkedInInviteSentAt
+    || hasInviteEngagement(existing, { linkedin: normalized, accountId: params.accountId || '', invitationId, eventType });
+  if (!created && params.advanceStatus !== false && !alreadyOnLead && UNCONTACTED_STATUSES.has(currentStatus)) {
     leadUpdate.status = 'contacted';
   }
   // Keep the post-update item (updateLead returns ALL_NEW): it carries the fresh
