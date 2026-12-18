@@ -7,7 +7,7 @@
  */
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { accountToRead, findLinkedInReply, type LinkedInReply } from './dripLinkedInReply';
-import { newMemberIdCache, type MemberIdCache } from './dripLinkedInReads';
+import { backingOffMs, newMemberIdCache, type MemberIdCache } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { settingsService } from './settingsService';
 
@@ -54,6 +54,8 @@ export async function watchAccount(watched: WatchedConversation[], seen: Set<str
   const result: ReplyWatchResult = { read: 0, replies: 0, alerts: 0, failed: 0 };
   const accountId = await accountToRead(watched[0].enrollment, watched[0].sequence, true, memberIds);
   if (!accountId) return result; // signed out: the owner is told of that elsewhere
+  // LinkedIn refused the account a moment ago: nothing is read on it for the hour. The worker holds every send on it meanwhile, so no reply is missed for good.
+  if (backingOffMs(accountId) > 0) return result;
   for (const chat of await linkedInOutreachService.listRecentChats(accountId, Date.now() - REPLY_WATCH_WINDOW_MS)) {
     for (const { enrollment, sequence } of watched) {
       const mark = `${enrollment.enrollmentId}|${chat.timestamp}`;

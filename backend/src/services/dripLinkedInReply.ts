@@ -4,12 +4,13 @@
 import { dripSequenceDb, type DripSequence, type SequenceEnrollment } from './dripSequenceDb';
 import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
-import { accountMemberId, linkedInErrorKind, looksLikeLinkedInPersonId, type MemberIdCache, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
+import { accountMemberId, backingOffMs, linkedInErrorKind, looksLikeLinkedInPersonId, type MemberIdCache, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
 export class LinkedInReplyUnreadableError extends NativeMailCheckDeferredError {
-  constructor(reason: string, accountLevel: boolean) {
+  /** `retryMs`: when to look again, when that is known (the account's back-off ends then); otherwise the worker's own wait for an unreadable account. */
+  constructor(reason: string, accountLevel: boolean, readonly retryMs?: number) {
     super(reason, accountLevel);
     this.name = 'LinkedInReplyUnreadableError';
     this.message = `Could not verify replies on LinkedIn: ${reason}`;
@@ -68,6 +69,9 @@ export async function findLinkedInReply(
       if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true);
       return null;
     }
+    // In a sequence with a request, nothing is read on an account LinkedIn refused a moment ago, for anybody, until the back-off is over; nothing is sent meanwhile.
+    const off = strict ? backingOffMs(accountId) : 0;
+    if (off > 0) throw new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, off);
     let providerId = enrollment.linkedInProviderId;
     if (!providerId && linkedInUrl) {
       // Counted against the account's reads in a sequence with a request; read as before in one with messages only.

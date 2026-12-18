@@ -85,16 +85,30 @@ export function backOffAccount(accountId: string): void {
   backingOffUntil.set(accountId, Date.now() + ACCOUNT_BACKOFF_MS);
 }
 
+/** How long the account is still left alone after LinkedIn refused it (0: it may be used). Nothing is read or sent on it for anybody until then. */
+export function backingOffMs(accountId: string): number {
+  return Math.max(0, (backingOffUntil.get(accountId) ?? 0) - Date.now());
+}
+
+/**
+ * One of the account's LinkedIn calls for this pass (a profile read, or a message tried while it is not known whether they accepted): false when the
+ * pass has used them all. Shared by both, so a pass never makes more than PROFILE_READS_PER_PASS such calls on one account.
+ */
+export function takeLinkedInCall(accountId: string): boolean {
+  const used = readsThisPass.get(accountId) ?? 0;
+  if (used >= PROFILE_READS_PER_PASS) return false;
+  readsThisPass.set(accountId, used + 1);
+  return true;
+}
+
 /** The profile, read on `accountId` if the account may read now. An account-level refusal makes the account back off; the error is thrown as it came. */
-export async function readLinkedInProfile(url: string, accountId: string): Promise<any> {
+export async function readLinkedInProfile(url: string, accountId: string, opts: { callTaken?: boolean } = {}): Promise<any> {
   const key = `${accountId}|${url}`;
   const kept = profilesThisPass.get(key);
   if (kept && Date.now() - kept.at < PROFILE_REUSE_MS) return kept.profile;
-  const until = backingOffUntil.get(accountId) ?? 0;
-  if (until > Date.now()) throw new ProfileReadHeldError(true, until - Date.now());
-  const used = readsThisPass.get(accountId) ?? 0;
-  if (used >= PROFILE_READS_PER_PASS) throw new ProfileReadHeldError(false, 5 * 60 * 1000);
-  readsThisPass.set(accountId, used + 1);
+  const off = backingOffMs(accountId);
+  if (off > 0) throw new ProfileReadHeldError(true, off);
+  if (!opts.callTaken && !takeLinkedInCall(accountId)) throw new ProfileReadHeldError(false, 5 * 60 * 1000); // `callTaken`: the caller took it already
   const profile = Promise.resolve().then(() => linkedInOutreachService.getLinkedInProfile(url, accountId));
   profilesThisPass.set(key, { at: Date.now(), profile });
   try {
