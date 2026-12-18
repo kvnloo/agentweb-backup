@@ -2,7 +2,9 @@
 jest.mock('../db', () => ({ userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() } }));
 import { orgDb, userDb } from '../db';
 import { bringBackScopes, deleteScopeStops, getActiveStops, getStop, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
-import { keyedDigest } from '../voice/keyedDigest';
+import crypto from 'crypto';
+/** The stored digest, computed independently of the code under test: a versioned, unkeyed SHA-256. */
+const sha = (kind: string, ...parts: string[]) => crypto.createHash('sha256').update(`aw-outreach-${kind}:v1\0${parts.join('\0')}`).digest('hex');
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
 
 const T = (h: number) => new Date(Date.parse('2026-12-18T00:00:00Z') + h * 3600_000).toISOString();
@@ -60,7 +62,7 @@ describe('outreach sends', () => {
     expect(await isOutreachSent('me@ours.com', 'g2', PAT)).toBe(false);
     expect(await isOutreachSent('other@ours.com', 'g1', PAT)).toBe(false);
     const row = [...db.items.values()][0];
-    expect(row).toMatchObject({ userId: 'owner', recipients: [keyedDigest('outreach-recipient', PAT)] });
+    expect(row).toMatchObject({ userId: 'owner', recipients: [sha('recipient', PAT)] });
     expect(JSON.stringify(row)).not.toContain('acme'); // the lead's address only as a keyed digest
     expect(row.ttl).toBe(Math.floor((Date.now() + 90 * 86_400_000) / 1000));
     jest.setSystemTime(Date.now() + 91 * 86_400_000); // DynamoDB's TTL sweep can lag by days
@@ -114,10 +116,11 @@ describe('outreach sends', () => {
     await resumeStop((await getStop('org:org1', PAT))!, 'u');
     for (const item of db.items.values()) for (const k of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(item).not.toHaveProperty(k);
   });
-  it('a stop row holds no address (its key is a keyed digest of scope and address, under the server secret), and it does not expire', async () => {
+  it('a stop row holds no address (its key is a versioned SHA-256 of scope and address), and it does not expire', async () => {
     await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
     const [[key, item]] = stopRows();
-    expect(key).toBe(`outreach-stop#${keyedDigest('outreach-stop', 'org:org1', PAT)}|OUTREACH`);
+    expect(key).toBe(`outreach-stop#${sha('stop', 'org:org1', PAT)}|OUTREACH`);
+    expect([...db.items.keys()]).toContain(`outreach-scope#${sha('scope', 'org:org1')}|${key.split('|')[0]}`);
     expect(JSON.stringify([...db.items.values()])).not.toContain('acme');
     expect(item).not.toHaveProperty('address');
     expect(item).not.toHaveProperty('ttl');
@@ -137,6 +140,22 @@ describe('outreach sends', () => {
     expect(await deleteScopeStops('user:solo')).toBe(0);
     db.fail.query = { code: 'InternalServerError', times: 1 };
     await expect(deleteScopeStops('org:org1')).rejects.toThrow();
+  });
+});
+
+describe('the keys do not depend on the server secret', () => {
+  it('a stop written under one JWT secret is still found, and still keeps the person out, after the secret changes', async () => {
+    const before = process.env.JWT_SECRET;
+    try {
+      process.env.JWT_SECRET = 'secret-one';
+      await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'r1' });
+      recordOutreachSent('me@ours.com', 'g1', 'owner', [PAT]);
+      await settle();
+      process.env.JWT_SECRET = 'secret-two-after-rotation';
+      expect(await getStop('org:org1', PAT)).toMatchObject({ kind: 'replied' });
+      expect(await isOutreachSent('me@ours.com', 'g1', PAT)).toBe(true);
+      expect(await deleteScopeStops('org:org1')).toBe(1);
+    } finally { process.env.JWT_SECRET = before; }
   });
 });
 

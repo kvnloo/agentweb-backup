@@ -287,7 +287,7 @@ describe('POST /api/emma/email send to somebody who replied to our outreach (ENG
     mockStopped.mockResolvedValueOnce([{ address: 'lead@practice.com', kind: 'replied' }]);
     const refused = await send({ acknowledge_unverified: true });
     expect(refused).toMatchObject({ status: 409, body: { code: 'replied', stopped: ['lead@practice.com'] } });
-    expect(refused.body.message).toBe('Not sent: lead@practice.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(refused.body.message).toBe('Not sent: lead@practice.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
     mockStopped.mockRejectedValueOnce(new Error('down'));
     expect(await send()).toMatchObject({ status: 503, body: { code: 'replied_unverified' } });
     expect(mockSendEmail).not.toHaveBeenCalled();

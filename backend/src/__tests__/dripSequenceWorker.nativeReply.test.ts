@@ -166,6 +166,30 @@ async function sendStep1ThenRunStep2() {
   return processDueEnrollments();
 }
 
+const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
+const bounce = (status: string, diagnostic: string, forged = false, replayedTo?: string) => ({
+  ...inbound({}, ''),
+  payload: {
+    mimeType: 'multipart/report',
+    headers: header({
+      ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
+      From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      Subject: 'Delivery Status Notification (Failure)',
+      To: replayedTo ?? MAILBOX, // a genuine notice is addressed to the sender of the email it is about
+      'Content-Type': 'multipart/report; report-type=delivery-status',
+      'X-Failed-Recipients': LEAD,
+    }),
+    parts: [
+      { mimeType: 'text/plain', body: { data: b64('Your message was not delivered.') } },
+      {
+        mimeType: 'message/delivery-status',
+        parts: [{ mimeType: 'text/plain', body: { data: b64(`Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diagnostic}`) } }],
+      },
+      { mimeType: 'message/rfc822', parts: [{ mimeType: 'text/plain', body: { data: b64('user unknown spam 5.1.1') } }] },
+    ],
+  },
+});
+
 describe('native mailbox reply stops the sequence (ENG-3401)', () => {
   it('suppresses due step 2 after a direct Gmail reply when the user has no Resend domain', async () => {
     mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({}, 'Yes, call me Friday.')] } });
@@ -247,30 +271,6 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     expect(id).toBe('e1');
     expect(Date.parse(retryAt)).toBeGreaterThan(before);
     expect(db.releaseEnrollmentClaim).not.toHaveBeenCalled(); // would retry every tick
-  });
-
-  const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
-  const bounce = (status: string, diagnostic: string, forged = false, replayedTo?: string) => ({
-    ...inbound({}, ''),
-    payload: {
-      mimeType: 'multipart/report',
-      headers: header({
-        ...(forged ? {} : { 'Authentication-Results': GOOGLE_AUTH }), // the first header: the one Google's own server added
-        From: forged ? 'Mail Delivery Subsystem <postmaster@attacker.example>' : 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
-        Subject: 'Delivery Status Notification (Failure)',
-        To: replayedTo ?? MAILBOX, // a genuine notice is addressed to the sender of the email it is about
-        'Content-Type': 'multipart/report; report-type=delivery-status',
-        'X-Failed-Recipients': LEAD,
-      }),
-      parts: [
-        { mimeType: 'text/plain', body: { data: b64('Your message was not delivered.') } },
-        {
-          mimeType: 'message/delivery-status',
-          parts: [{ mimeType: 'text/plain', body: { data: b64(`Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diagnostic}`) } }],
-        },
-        { mimeType: 'message/rfc822', parts: [{ mimeType: 'text/plain', body: { data: b64('user unknown spam 5.1.1') } }] },
-      ],
-    },
   });
 
   it('exits as bounced on a hard bounce, even with no reply exit configured', async () => {
@@ -875,6 +875,21 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(db.exitEnrollment).not.toHaveBeenCalled();
     expect(db.snoozeEnrollment).toHaveBeenCalled();
+  });
+
+  it('mark: a stop that cannot be written is never followed by an exit without it: a hard bounce in the next sent email of the enrollment does not end it; it waits', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    store.fail.put = { code: 'InternalServerError', times: 99 };
+    replyWith('Call me Friday');
+    await processDueEnrollments(); // step 1 goes out
+    // A second email of this enrollment, in another thread, that bounced hard: on its own it would end the enrollment as bounced.
+    enrollment.emailSends = [enrollment.emailSends[0], { ...enrollment.emailSends[0], messageId: 'gm-b', threadId: 'th-b' }];
+    const th1 = { data: { id: 'th-1', messages: [outbound, inbound({ 'Authentication-Results': AUTH }, 'Call me Friday')] } };
+    mockThreadGet.mockImplementation(async (arg: any) => (arg.id === 'th-b' ? { data: { id: 'th-b', messages: [{ ...outbound, id: 'gm-b', threadId: 'th-b' }, bounce('5.1.1', '550-5.1.1 The email account that you tried to reach does not exist.')] } } : th1));
+    await processDueEnrollments();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
   });
 
   it('mark: a forged sender, a colleague, an absence notice, a reply to another email, and one that only cites ours further back stop nobody', async () => {

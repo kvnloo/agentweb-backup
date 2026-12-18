@@ -355,14 +355,14 @@ describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
     mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }]);
     const refusal = await send({ acknowledge_unverified: true, reply_to_message_id: 'm7' }, over);
     expect(refusal).toMatchObject({ success: false, blocked: true, reason: 'replied' });
-    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
   it('names both kinds when both are among the recipients', async () => {
     mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }, { address: 'no@example.com', kind: 'not_interested' }]);
     const refusal = await send({ cc: 'no@example.com' }, { isUnattendedRun: false });
-    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails; no@example.com said they are not interested, or asked you to stop, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on the contact page in the CRM.');
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails; no@example.com said they are not interested, or asked you to stop, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
     expect(mockSendEmail).not.toHaveBeenCalled();
   });
 
