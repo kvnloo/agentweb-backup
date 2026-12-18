@@ -507,6 +507,40 @@ describe('ENG-3401: steps held because their sender may not be used', () => {
     expect(mockSendEmail.mock.calls[0][2]).toMatch(/^Steps 2 and 3 of your sequence "Q4 <launch>" were not sent because their sender cannot be used: /);
   });
 
+  it('a step using the default sender goes out after the default changes: the note it shares with a step naming the refused sender is kept', async () => {
+    const settings = (defaultSenderId: string) => (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({
+      senders: ['s-1', 's-2'].map((id) => ({ id, email: `me@${id}.com`, fromName: 'Me', senderProvider: 'resend' })),
+      defaultSenderId,
+    }) });
+    settings('s-2');
+    seq1().steps = [step(1, 's-1', 'Opener'), step(2, 's-2', 'Same'), { ...step(3, '', 'Same'), senderId: undefined }];
+    await pass(at(1, 1), at(2, 2));
+    expect(emails()).toBe(1);
+    settings('s-1');
+    later(HOUR);
+    await pass(at(3, 2)); // step 3 goes out through the new default
+    expect(noteOf(1, 's-2').toldAt).toBeDefined();
+    later(25 * HOUR);
+    await pass(at(1, 1)); // step 2 is still held with s-2: the owner was already told
+    expect(emails()).toBe(1);
+  });
+
+  it('a note whose list of sender settings lacks the one it was first held under still matches that one', async () => {
+    (settingsService.getSetting as jest.Mock).mockResolvedValue({ settingValue: JSON.stringify({
+      senders: ['s-1', 's-2'].map((id) => ({ id, email: `me@${id}.com`, fromName: 'Me', senderProvider: 'resend' })),
+      defaultSenderId: 's-2',
+    }) });
+    seq1().steps = [step(1, 's-1', 'Opener'), { ...step(2, '', 'Follow up'), senderId: undefined }, step(3, 's-2', 'Last call')];
+    await pass(at(1, 1)); // step 2, through the default sender
+    expect(emails()).toBe(1);
+    noteOf(1, 's-2').configuredAll = []; // written without its first setting (an older note, or one edited by hand)
+    later(25 * HOUR);
+    await pass(at(2, 2)); // step 3 is noted and told; step 2's note still matches step 2, so it is kept (not dropped and told again later)
+    expect(emails()).toBe(2);
+    expect(mockSendEmail.mock.calls[1][2]).toMatch(/^Step 3 of your sequence/);
+    expect(noteOf(1, 's-2')?.toldAt).toBeDefined();
+  });
+
   it('one sequence that cannot be read does not stop the owner\'s email about the others', async () => {
     db['seq-2'] = { name: 'Winter', steps: [step(1, 's-2', 'Hello')] };
     db['seq-3'] = { name: 'Broken', steps: [step(1, 's-2', 'Hello')] };
