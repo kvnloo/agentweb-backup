@@ -111,6 +111,35 @@ describe('LinkedInOutreachService', () => {
     expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
   });
 
+  it('getAccountMemberId: not kept on the account: the account\'s own profile is looked up by its public identifier (ENG-3261)', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockResolvedValueOnce({ provider_id: 'ACoAAourown' });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBe('ACoAAourown');
+    expect(send).toHaveBeenCalledWith({ method: 'GET', path: ['users', 'our-own'], parameters: { account_id: 'a1' } });
+    // That lookup fails, or answers without an id: null (the step then waits, as for any unread member id).
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockRejectedValueOnce(new Error('timeout'));
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockResolvedValueOnce({});
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+  });
+
+  it('sendMessage to a LinkedIn id the caller checked: no profile read (ENG-3261); an address, or an unchecked id, is still checked', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    const startNewChat = jest.fn().mockResolvedValue({ chat_id: 'c1' });
+    (mockUnipileClient.messaging as any).startNewChat = startNewChat;
+    await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(startNewChat).toHaveBeenCalledTimes(1);
+    send.mockResolvedValueOnce({ provider_id: 'ACoAAlead', network_distance: 'FIRST_DEGREE' });
+    await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('listRecentChats: stops at the first page that is older, and after five pages (ENG-3261)', async () => {
     const getAllChats = jest.fn();
     (mockUnipileClient.messaging as any).getAllChats = getAllChats;

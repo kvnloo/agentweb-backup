@@ -4,6 +4,7 @@
  */
 const table: Record<string, any> = {};
 const mockUpdate = jest.fn();
+const mockQuery = jest.fn();
 jest.mock('aws-sdk', () => {
   const done = (v: any) => ({ promise: async () => v });
   const client = () => ({
@@ -14,6 +15,7 @@ jest.mock('aws-sdk', () => {
       return done({});
     },
     get: (p: any) => done({ Item: table[p.Key.sequenceId ?? p.Key.enrollmentId] }),
+    query: (p: any) => ({ promise: async () => mockQuery(p) }),
     update: (p: any) => {
       mockUpdate(p);
       const row = table[p.Key.sequenceId];
@@ -199,15 +201,11 @@ describe('the activation approvals cover what the step does', () => {
     (gate.resolveLinkedInAccountForWrite as jest.Mock).mockResolvedValue({ ownerUserId: 'user-1', configuredDailyInviteCap: 10, connectedAt: null });
     process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX = '30';
     try {
-      const waiting = (n: number) => jest.spyOn(dripSequenceDb, 'listEnrollmentsForSequence').mockResolvedValue(Array.from({ length: n }, () => ({})) as any);
+      const waiting = (n: number) => jest.spyOn(dripSequenceDb, 'countActiveEnrollmentsUpToStep').mockResolvedValue(n);
       const sequence = { sequenceId: 's', userId: 'user-1', steps: [email, invite] } as any;
       waiting(30);
       expect(await inviteBacklogWarning(sequence)).toBeNull();
-      // Only people the request is still ahead of: 200 past it and 20 before it is no warning.
-      jest.spyOn(dripSequenceDb, 'listEnrollmentsForSequence').mockResolvedValue([
-        ...Array.from({ length: 200 }, () => ({ currentStep: 2 })), ...Array.from({ length: 20 }, () => ({ currentStep: 1 })),
-      ] as any);
-      expect(await inviteBacklogWarning(sequence)).toBeNull();
+      expect(dripSequenceDb.countActiveEnrollmentsUpToStep).toHaveBeenCalledWith('s', 1); // only people the request (the second step) is still ahead of
       waiting(120);
       const warning = await inviteBacklogWarning(sequence);
       expect(warning).toBe('Your LinkedIn account sends at most 10 connection requests a day, and a request waits at most 3 days, so about 90 of the 120 contacts will not get one: that step is passed over for them and the sequence goes on.');
@@ -215,6 +213,52 @@ describe('the activation approvals cover what the step does', () => {
       expect(await inviteBacklogWarning({ ...sequence, steps: [email, dm] })).toBeNull();
     } finally {
       delete process.env.LINKEDIN_DAILY_INVITE_ABSOLUTE_MAX;
+    }
+  });
+});
+
+describe('final review: the store', () => {
+  beforeEach(() => jest.restoreAllMocks());
+
+  it('the people a request is still ahead of are counted over every page', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce({ Count: 700, LastEvaluatedKey: { k: 1 } }).mockResolvedValueOnce({ Count: 450, LastEvaluatedKey: { k: 2 } }).mockResolvedValueOnce({ Count: 3 });
+    expect(await dripSequenceDb.countActiveEnrollmentsUpToStep('s', 1)).toBe(1153);
+    expect(mockQuery).toHaveBeenCalledTimes(3);
+    expect(mockQuery.mock.calls[1][0]).toMatchObject({ ExclusiveStartKey: { k: 1 }, ExpressionAttributeValues: { ':sid': 's', ':active': 'active', ':step': 1 }, Select: 'COUNT' });
+  });
+
+  it('who wrote to the lead: a member id that could not be looked up leaves the stored one; the watch counts from now', async () => {
+    mockUpdate.mockClear();
+    await dripSequenceDb.setEnrollmentLinkedInSender('e1', { accountId: 'own-1', providerId: 'prov-ada', senderMemberId: null });
+    const call = mockUpdate.mock.calls[0][0];
+    expect(call.UpdateExpression).not.toMatch(/linkedInSenderMemberId|REMOVE/);
+    expect(call.UpdateExpression).toContain('linkedInWatchFrom = :linkedInWatchFrom');
+    await dripSequenceDb.setEnrollmentLinkedInSender('e1', { accountId: 'own-1', senderMemberId: 'ACoAAme' });
+    expect(mockUpdate.mock.calls[1][0].ExpressionAttributeValues).toMatchObject({ ':linkedInSenderMemberId': 'ACoAAme', ':linkedInAccountId': 'own-1' });
+  });
+
+  it('the time a sequence did not run is added up, for every pause', async () => {
+    table.p = { sequenceId: 'p', userId: 'user-1', name: 'S', status: 'active', exitConditions: { onUnsubscribe: true }, steps: [invite] };
+    let clock = Date.parse('2026-12-20T10:00:00Z');
+    const spy = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const set = (status: string) => dripSequenceDb.updateSequence('p', 'user-1', { status } as any);
+      await set('paused');
+      expect(table.p.pausedAt).toBe(new Date(clock).toISOString());
+      clock += 2 * 3600 * 1000;
+      await set('active');
+      expect(table.p.pausedMs).toBe(2 * 3600 * 1000);
+      expect(mockUpdate.mock.calls.at(-1)[0].UpdateExpression).toMatch(/REMOVE/); // pausedAt goes
+      delete table.p.pausedAt; // what REMOVE does in the table
+      await set('active'); // saved again, still running: nothing added
+      expect(table.p.pausedMs).toBe(2 * 3600 * 1000);
+      await set('draft');
+      clock += 30 * 60 * 1000;
+      await set('active');
+      expect(table.p.pausedMs).toBe(2.5 * 3600 * 1000);
+    } finally {
+      spy.mockRestore();
     }
   });
 });
@@ -268,10 +312,11 @@ describe('the request claim in the enrollments table', () => {
   });
 
   it('the start of a wait is kept over retries and cleared when the step is done', async () => {
-    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3);
+    await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3, 7000);
     expect(mockUpdate.mock.calls[0][0]).toMatchObject({
-      UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt',
-      ExpressionAttributeValues: { ':step': 3 },
+      UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused'
+        + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt',
+      ExpressionAttributeValues: { ':step': 3, ':paused': 7000 },
     });
     await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', false);
     expect(mockUpdate.mock.calls[1][0].UpdateExpression).toMatch(/REMOVE .*linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt/);
