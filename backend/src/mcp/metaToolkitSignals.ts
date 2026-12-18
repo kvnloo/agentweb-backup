@@ -162,7 +162,9 @@ async function runSignalsRead(
   for (let pages = 0; ; pages += 1) {
     if (pages >= 50) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     const owned = await get(`${account}/adspixels`, { fields: 'id', limit: 100, ...(after ? { after } : {}) });
-    if (owned?.data?.some((p: any) => String(p.id) === args.pixel_id)) break;
+    // Graph's body is not trusted to be well formed: a `data` that is not a list, or an entry that is
+    // not an object, means "not found here", never a TypeError (which would surface as a 500).
+    if (Array.isArray(owned?.data) && owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
     const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
     if (typeof next !== 'string' || !next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     seen.add(next); after = next;
