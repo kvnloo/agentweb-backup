@@ -28,6 +28,18 @@ describe("ourLeadRowsFor (ENG-3401: which rows one opt-out may mark)", () => {
     expect(db.findAllLeadsByEmail).toHaveBeenCalledWith("pat@x.com", expect.any(Number), expect.any(Function));
   });
 
+  it("ENG-3401: whose a row is comes from its list, never from the row's own userId (a client can set it); each list read once", async () => {
+    ownersOf({ mine: "u1", theirs: "stranger" });
+    db.findAllLeadsByEmail.mockResolvedValue([
+      row("forged-in", "theirs", { userId: "u1", contactStatus: "do-not-contact" }), // another customer's row claiming to be ours
+      row("forged-out", "mine", { userId: "stranger" }), // our row claiming to be theirs
+      row("plain", "mine", { userId: "u1" }),
+    ]);
+    expect((await ourLeadRowsFor(["u1"], "pat@x.com")).map((r) => r.leadId)).toEqual(["forged-out", "plain"]);
+    expect(db.getLeadListById).toHaveBeenCalledTimes(2);
+    expect(await blockedRecipients(["u1"], "pat@x.com")).toEqual([]); // the other customer's do-not-contact row blocks nothing of ours
+  });
+
   it("refuses when the read may be cut short, and reads nothing for an empty address", async () => {
     ownersOf({ mine: "u1" });
     db.findAllLeadsByEmail.mockImplementation(async (_e: string, cap: number) => Array.from({ length: cap }, (_, i) => row(`l${i}`, "mine")));
