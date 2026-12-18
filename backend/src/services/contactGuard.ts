@@ -26,13 +26,21 @@ async function ownerSet(userIds: Array<string | undefined>): Promise<Set<string>
   return owners;
 }
 
-/** Is this lead one of ours? A lead with no owner recorded is resolved through its list. */
-async function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | undefined>): Promise<boolean> {
-  let owner: string | undefined = lead.userId;
-  if (!owner && lead.listId) {
-    if (!listOwners.has(lead.listId)) listOwners.set(lead.listId, ((await crmDb.getLeadListById(lead.listId)) as any)?.userId);
+/**
+ * Is this lead one of ours? Whose a lead is comes from its list (read once per list per call), never from the row's own `userId` while the list exists: a client
+ * could set that on a row of their own list, and so make another customer's checks count it, or mark it (ENG-3401). `orphans`: for a row whose list is gone,
+ * the row's own `userId` decides (used only for blocking, where counting a row wrongly can only refuse a send, never allow one).
+ */
+async function isOurs(lead: any, owners: Set<string>, listOwners: Map<string, string | null>, orphans = false): Promise<boolean> {
+  let owner: string | null | undefined = null;
+  if (lead?.listId) {
+    if (!listOwners.has(lead.listId)) {
+      const list = (await crmDb.getLeadListById(lead.listId)) as any;
+      listOwners.set(lead.listId, list ? String(list.userId ?? '') : null); // null: the list is gone
+    }
     owner = listOwners.get(lead.listId);
   }
+  if (owner === null || owner === undefined) owner = orphans ? lead?.userId : undefined;
   return !!owner && owners.has(owner);
 }
 
@@ -43,6 +51,11 @@ async function ourRows(address: string, owners: Set<string>, listOwners: Map<str
   for (const lead of (await crmDb.findAllLeadsByEmail(address, EMAIL_ROW_CAP, ours)) as any[]) if (await ours(lead)) mine.push(lead);
   if (mine.length >= EMAIL_ROW_CAP) throw new Error('Could not check a recipient: too many contacts share this address');
   return mine;
+}
+
+/** Is this lead one of ours and marked do-not-contact? */
+async function isOursAndBlocked(lead: any, owners: Set<string>, listOwners: Map<string, string | null>): Promise<boolean> {
+  return isDoNotContact(lead) && isOurs(lead, owners, listOwners, true);
 }
 
 
@@ -253,7 +266,7 @@ export async function ourLeadRowsFor(userIds: Array<string | undefined>, address
   const email = String(address ?? '').trim().toLowerCase();
   if (!email) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | undefined>();
+  const listOwners = new Map<string, string | null>();
   const leads = (await crmDb.findAllLeadsByEmail(email, EMAIL_ROW_CAP)) as any[];
   // At the cap the newest rows (possibly other customers') may have pushed ours out: cannot be sure, so refuse (same rule as blockedRecipients).
   if (leads.length >= EMAIL_ROW_CAP) throw new Error('Too many contacts share this address to find ours');
@@ -277,7 +290,7 @@ export async function blockedRecipients(userIds: Array<string | undefined>, ...r
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against do-not-contact");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | undefined>();
+  const listOwners = new Map<string, string | null>();
   const blocked: string[] = [];
   for (const address of addresses) {
     if ((await ourRows(address, owners, listOwners)).some((l) => isDoNotContact(l))) blocked.push(address);
@@ -299,7 +312,7 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
   if (addresses.length > MAX_RECIPIENT_ADDRESSES) throw new Error("Too many recipients to check against email validation");
   if (addresses.length === 0) return [];
   const owners = await ownerSet(userIds);
-  const listOwners = new Map<string, string | undefined>();
+  const listOwners = new Map<string, string | null>();
   const out: Array<{ address: string; trust: EmailTrust }> = [];
   for (const address of addresses) {
     const mine = await ourRows(address, owners, listOwners);

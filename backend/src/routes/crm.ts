@@ -40,7 +40,7 @@ import { io } from '../server';
 import { isDoNotContact, getDoNotContactReason } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
 import { isPushedToLemlist } from '../services/lemlistMarkers';
-import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, touchesContactSuppression } from '../utils/leadWriteGuard';
+import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, stripServerOwnedCreateKeys, touchesContactSuppression } from '../utils/leadWriteGuard';
 import { suppressLeadSideEffects } from '../utils/sessionList';
 import { isLinkedInInfraError, LINKEDIN_UNAVAILABLE_MESSAGE } from '../utils/linkedInInfraError';
 import { isValidLeadLifecycle, LEAD_LIFECYCLES, isLeadListType, type LeadListType } from '../utils/leadSchema';
@@ -2245,7 +2245,8 @@ router.post('/lists/:listId/leads', async (req: Request, res: Response) => {
     const authReq = req as AuthenticatedRequest;
     const userId = authReq.user?.userId;
     const { listId } = req.params;
-    const leadData = req.body;
+    // ENG-3401: whose lead it is, its key and createLead's internal flags are the server's (utils/leadWriteGuard SERVER_OWNED_CREATE_KEYS).
+    const leadData = stripServerOwnedCreateKeys(req.body);
 
     // ENG-2966: a lead cannot be created straight into review without a draft (also MCP add).
     const createDraftError = missingReviewDraftError(leadData?.status, leadData);
@@ -2376,7 +2377,7 @@ router.post('/lists/:listId/leads/bulk-import', async (req: Request, res: Respon
 
     // Normalize Unipile search result shape → CRM lead shape
     const normalizedLeads = leads.map((lead: any) => {
-      const { name, linkedin_url, public_profile_url, profile_url, public_identifier, current_role, headline, ...rest } = lead;
+      const { name, linkedin_url, public_profile_url, profile_url, public_identifier, current_role, headline, ...rest } = stripServerOwnedCreateKeys(lead, 'lead bulk import'); // ENG-3401
       const normalized: any = { ...rest };
 
       // Split Unipile full `name` field into firstName/lastName if not already split
