@@ -29,13 +29,16 @@ async function retryAllowed(headers: any, data: any, status?: number, method = '
   const nonGet = method.toUpperCase() !== 'GET';
   const write = state.write || nonGet;
   // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing.
-  state.limited = state.writeSent || nonGet
+  const mine = state.writeSent || nonGet
     ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
     : limited;
+  state.limited = mine;
   if (write || state.retried) throw new Error(limited.message);
   state.retried = true;
   await state.sleep(Math.min(META_TOOLKIT_MAX_BACKOFF_MS, limited.retryAfterSeconds * 1000));
-  state.limited = undefined;
+  // Clear only the limit this request set. A concurrent request limited during the sleep has spent
+  // no retry; its limit stands, the retry below is refused, and the call ends rate limited.
+  if (state.limited === mine) state.limited = undefined;
   return true;
 }
 function graph(url?: string) { try { return new URL(url ?? '').hostname === 'graph.facebook.com'; } catch { return false; } }
