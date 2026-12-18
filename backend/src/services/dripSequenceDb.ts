@@ -1271,6 +1271,22 @@ async function completeEnrollment(
 }
 
 /**
+ * ENG-3261: the send record of a step that went out (or may have) on an enrollment that ended while it was sent (a reply, an unsubscribe, a manual exit), so
+ * its move on or completion was refused: the sent time of its channel and, for an email, its send ids, as the move would have written them. Only while the
+ * row is still at that step; the status, exit reason, step and claim stay as the exit wrote them. False when the row is at another step (another server sent
+ * and recorded the step there) or is gone: nothing written.
+ */
+async function recordStepSent(enrollmentId: string, step: number, channel: SequenceChannel = 'email', emailSend?: SequenceEmailSend): Promise<boolean> {
+  const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  return updateEnrollment({
+    TableName: ENROLLMENTS_TABLE,
+    Key: { enrollmentId },
+    UpdateExpression: `SET ${sentField} = :sent${emailSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''}`,
+    ExpressionAttributeValues: { ':sent': now(), ...(emailSend ? { ':none': [], ':send': [emailSend] } : {}) },
+  }, 'the record of its step that was sent', undefined, { condition: 'currentStep = :gSentStep', values: { ':gSentStep': step } });
+}
+
+/**
  * Conditionally claim an enrollment before sending its step. Self-heals like
  * db.ts's claimAction: a claim older than staleThresholdMs is reclaimable, so
  * a worker that crashed mid-send doesn't strand the enrollment forever.
@@ -1695,5 +1711,6 @@ export const dripSequenceDb = {
   getEnrollmentStats,
   claimEnrollment,
   renewEnrollmentClaim,
+  recordStepSent,
   releaseEnrollmentClaim,
 };

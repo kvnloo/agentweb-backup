@@ -574,6 +574,9 @@ async function processEnrollment(
     );
   }
 
+  // ENG-3261: a step this pass sent (or may have) on an enrollment that ended meanwhile (a reply, an unsubscribe, a manual exit): its move was refused, the
+  // exit stays as written, and the send is recorded at its step all the same. Never on a row another server moved on: that server recorded the step there.
+  if (moved === false && delivered) moved = await recordSendOnEndedEnrollment(enrollment, channel, emailSend ?? undefined);
   // ENG-3261: a move another server's write made needless (refused, nothing written) is that server's to count.
   if (moved !== false) {
     if (delivered) stats.sent++;
@@ -592,6 +595,21 @@ async function processEnrollment(
       // was changed). A same-wording step still held under another setting keeps it.
       if (note.senderId === via || !heldStepsOf(sequence, note).some((st) => String(st.senderId ?? '') !== configured)) await dripSequenceDb.clearSenderRefusal(sequence.sequenceId, key).catch(() => {});
     }
+  }
+}
+
+/**
+ * ENG-3261: the send record of a step that went out (or may have) on an enrollment whose move on was refused: written only while the row is still at that
+ * step (it ended there), and never fails the pass, which sent the step. False when nothing was written: the row is at another step, or the write failed.
+ */
+async function recordSendOnEndedEnrollment(enrollment: SequenceEnrollment, channel: SequenceChannel, emailSend?: SequenceEmailSend): Promise<boolean> {
+  try {
+    const recorded = await dripSequenceDb.recordStepSent(enrollment.enrollmentId, enrollment.currentStep, channel, emailSend);
+    if (recorded) console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} ended while its step ${enrollment.currentStep + 1} was sent: the send is recorded, the exit kept`);
+    return recorded;
+  } catch (err: any) {
+    console.error(`[dripWorker] Enrollment ${enrollment.enrollmentId}: the send of its step ${enrollment.currentStep + 1} was not recorded (${err?.message ?? err})`);
+    return false;
   }
 }
 
@@ -973,7 +991,10 @@ async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): 
   if (!lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
   if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
   if (!sameStepToSend(sequence.steps[enrollment.currentStep], step)) return false;
-  return !(await checkExitConditions(enrollment, sequence));
+  if (await checkExitConditions(enrollment, sequence)) return false;
+  // ENG-3261: last, the pass renews its claim, as before an email or a message (holdClaimForSend): the request that follows cannot be started by another
+  // server for a stale window. Refused (the claim was taken over since the read above), it is not wanted from this pass: the CHANGED wait, refused in turn.
+  return renewClaimForSend(enrollment);
 }
 
 /**
@@ -1057,11 +1078,15 @@ async function resolveStepLinkedInAccount(enrollment: SequenceEnrollment, step: 
  * other server can start this step while this send runs. The pass's copy keeps the renewed claim: its later writes are made under it.
  */
 async function holdClaimForSend(enrollment: SequenceEnrollment, what: string): Promise<void> {
+  if (!(await renewClaimForSend(enrollment))) throw new PassNotHeldError(enrollment.enrollmentId, what);
+}
+
+/** The renewal itself: true and the pass's copy keeps the renewed claim, or false when refused (nothing written). */
+async function renewClaimForSend(enrollment: SequenceEnrollment): Promise<boolean> {
   const renewAt = new Date(Date.now()).toISOString();
-  if ((await dripSequenceDb.renewEnrollmentClaim(enrollment.enrollmentId, passGuard(enrollment), renewAt)) === false) {
-    throw new PassNotHeldError(enrollment.enrollmentId, what);
-  }
+  if ((await dripSequenceDb.renewEnrollmentClaim(enrollment.enrollmentId, passGuard(enrollment), renewAt)) === false) return false;
   enrollment.claimedAt = renewAt;
+  return true;
 }
 
 async function sendLinkedInStep(
