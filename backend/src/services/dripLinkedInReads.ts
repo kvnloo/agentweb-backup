@@ -53,6 +53,13 @@ const profilesThisPass = new Map<string, { at: number; profile: Promise<any> }>(
 /** Our own LinkedIn member id per account, asked of LinkedIn at most once in one pass. A failed lookup (null) counts too: the pass does not ask again. */
 export type MemberIdCache = Map<string, Promise<string | null>>;
 let workerPassMemberIds: MemberIdCache = new Map();
+/** The member ids found, kept for the life of the process: an account's LinkedIn member does not change (a reconnection makes a new account). */
+const memberIdsFound = new Map<string, string>();
+
+/** Forgets the member ids found (tests). */
+export function forgetLinkedInMemberIds(): void {
+  memberIdsFound.clear();
+}
 
 /** Called by the worker at the start of every pass. */
 export function startLinkedInPass(): void {
@@ -68,9 +75,14 @@ export function newMemberIdCache(): MemberIdCache {
 
 /** The account's member id, looked up once per pass (the worker's, unless another cache is given). */
 export function accountMemberId(accountId: string, cache: MemberIdCache = workerPassMemberIds): Promise<string | null> {
+  const found = memberIdsFound.get(accountId);
+  if (found) return Promise.resolve(found);
   let lookup = cache.get(accountId);
   if (!lookup) {
-    lookup = Promise.resolve().then(() => linkedInOutreachService.getAccountMemberId(accountId)).then((id) => id ?? null, () => null);
+    lookup = Promise.resolve().then(() => linkedInOutreachService.getAccountMemberId(accountId)).then((id) => {
+      if (id) memberIdsFound.set(accountId, id);
+      return id ?? null;
+    }, () => null);
     cache.set(accountId, lookup);
   }
   return lookup;
@@ -90,11 +102,8 @@ export function backingOffMs(accountId: string): number {
   return Math.max(0, (backingOffUntil.get(accountId) ?? 0) - Date.now());
 }
 
-/**
- * One of the account's LinkedIn calls for this pass (a profile read, or a message tried while it is not known whether they accepted): false when the
- * pass has used them all. Shared by both, so a pass never makes more than PROFILE_READS_PER_PASS such calls on one account.
- */
-export function takeLinkedInCall(accountId: string): boolean {
+/** One of the account's profile reads for this pass: false when the pass has used them all. */
+function takeLinkedInCall(accountId: string): boolean {
   const used = readsThisPass.get(accountId) ?? 0;
   if (used >= PROFILE_READS_PER_PASS) return false;
   readsThisPass.set(accountId, used + 1);
@@ -102,13 +111,13 @@ export function takeLinkedInCall(accountId: string): boolean {
 }
 
 /** The profile, read on `accountId` if the account may read now. An account-level refusal makes the account back off; the error is thrown as it came. */
-export async function readLinkedInProfile(url: string, accountId: string, opts: { callTaken?: boolean } = {}): Promise<any> {
+export async function readLinkedInProfile(url: string, accountId: string): Promise<any> {
   const key = `${accountId}|${url}`;
   const kept = profilesThisPass.get(key);
   if (kept && Date.now() - kept.at < PROFILE_REUSE_MS) return kept.profile;
   const off = backingOffMs(accountId);
   if (off > 0) throw new ProfileReadHeldError(true, off);
-  if (!opts.callTaken && !takeLinkedInCall(accountId)) throw new ProfileReadHeldError(false, 5 * 60 * 1000); // `callTaken`: the caller took it already
+  if (!takeLinkedInCall(accountId)) throw new ProfileReadHeldError(false, 5 * 60 * 1000);
   const profile = Promise.resolve().then(() => linkedInOutreachService.getLinkedInProfile(url, accountId));
   profilesThisPass.set(key, { at: Date.now(), profile });
   try {
