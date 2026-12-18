@@ -23,6 +23,7 @@ import AWS from 'aws-sdk';
 import dotenv from 'dotenv';
 import path from 'path';
 import { heldSenderSetting } from './heldStepNote';
+import { rowHoldsPass } from './dripPassGuard'; // type-only imports there: no import cycle at run time
 import { createHash } from 'crypto';
 import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
 
@@ -926,18 +927,45 @@ function passCondition(guard: EnrollmentPassGuard): { ConditionExpression: strin
 
 /**
  * Runs an enrollment update, guarded when a guard is given. False (and one log line) when the row moved on since the pass took it: nothing is written then.
- * Any other failure is thrown, as before. `extra`: one more condition of the write itself (see setEnrollmentStepNotes); its failure is also a false.
+ * Any other failure is thrown, as before. `extra`: one more condition of the write itself (see setEnrollmentStepNotes), ANDed with the guard, never in
+ * place of it; its failure is also a false.
  */
 async function updateEnrollment(
   params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard?: EnrollmentPassGuard,
   extra?: { condition: string; values: Record<string, unknown> },
 ): Promise<boolean> {
+  return (await guardedUpdate(params, what, guard, extra, false)) === 'written';
+}
+
+/**
+ * What a guarded write with a condition of its own came to (ENG-3261 with ENG-3401): written; refused because the row is no longer where the pass judged it
+ * ('moved_on': nothing may be written for this pass, a fallback neither); or refused by `extra` alone while the pass still holds the row ('condition').
+ */
+type GuardedWriteResult = 'written' | 'moved_on' | 'condition';
+
+/**
+ * updateEnrollment that says which condition refused the write. A refused write with both a guard and `extra` is told apart by reading the row again,
+ * consistently, and judging the guard on it (dripPassGuard's `rowHoldsPass`, the same condition): one more read, and only on a refusal. Used where a
+ * refusal by `extra` alone is answered with another write (snoozeEnrollment); that write carries the guard too.
+ */
+async function guardedUpdateFor(
+  params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard: EnrollmentPassGuard | undefined,
+  extra: { condition: string; values: Record<string, unknown> },
+): Promise<GuardedWriteResult> {
+  return guardedUpdate(params, what, guard, extra, true);
+}
+
+async function guardedUpdate(
+  params: AWS.DynamoDB.DocumentClient.UpdateItemInput, what: string, guard: EnrollmentPassGuard | undefined,
+  extra: { condition: string; values: Record<string, unknown> } | undefined, tellApart: boolean,
+): Promise<GuardedWriteResult> {
   if (!guard && !extra) {
     await dynamodb.update(params).promise(); // exactly the write it always was
-    return true;
+    return 'written';
   }
   const pass = guard ? passCondition(guard) : { ConditionExpression: '', names: {}, values: {} };
-  const ConditionExpression = [pass.ConditionExpression, extra ? `(${extra.condition})` : ''].filter(Boolean).join(' AND ');
+  // `extra` is ANDed with the guard; in parentheses when it holds an OR (AND binds tighter), so the guard is never one side of it.
+  const ConditionExpression = [pass.ConditionExpression, extra ? (guard && /\bOR\b/.test(extra.condition) ? `(${extra.condition})` : extra.condition) : ''].filter(Boolean).join(' AND ');
   // DynamoDB refuses an empty map of names (and any name or value no expression uses): only what the expressions use is sent.
   const names = { ...(params.ExpressionAttributeNames ?? {}), ...pass.names };
   const values = { ...(params.ExpressionAttributeValues ?? {}), ...pass.values, ...(extra?.values ?? {}) };
@@ -948,14 +976,42 @@ async function updateEnrollment(
       ...(Object.keys(names).length ? { ExpressionAttributeNames: names } : {}),
       ExpressionAttributeValues: values,
     }).promise();
-    return true;
+    return 'written';
   } catch (err: any) {
     if (!conditionFailed(err)) throw err;
+    const id = params.Key.enrollmentId;
+    if (tellApart && extra) {
+      // Only `extra` can have refused a write with no guard. With one, the row as it is now says whether the pass still holds it: the caller decides what follows.
+      if (!guard || rowHoldsPass(await getEnrollment(id, { consistentRead: true }), guard)) return 'condition';
+      console.log(`[dripSequenceDb] Enrollment ${id} moved on since this pass took it at step ${guard.step}: ${what} not written`);
+      return 'moved_on';
+    }
     console.log(guard
-      ? `[dripSequenceDb] Enrollment ${params.Key.enrollmentId} moved on since this pass took it at step ${guard.step}: ${what} not written`
-      : `[dripSequenceDb] Enrollment ${params.Key.enrollmentId} changed since it was read: ${what} not written`);
-    return false;
+      ? `[dripSequenceDb] Enrollment ${id} moved on since this pass took it at step ${guard.step}: ${what} not written`
+      : `[dripSequenceDb] Enrollment ${id} changed since it was read: ${what} not written`);
+    return guard ? 'moved_on' : 'condition';
   }
+}
+
+/**
+ * ENG-3401 with ENG-3261: a snooze written only while `first.only` holds, else as `fallback`. Both carry the pass guard when one is given (ANDed with
+ * `first.only`, never in place of it). When the guard refused the first write, nothing at all is written: the row is another server's now, or moved on, and
+ * a fallback would undo what that server wrote. Only when the pass still holds the row and `first.only` alone failed is the fallback written.
+ */
+async function conditionalSnooze(
+  enrollmentId: string, guard: EnrollmentPassGuard | undefined, what: string,
+  first: { UpdateExpression: string; values: Record<string, unknown>; only: { condition: string; values: Record<string, unknown> } },
+  fallback: { UpdateExpression: string; values: Record<string, unknown> },
+): Promise<void> {
+  const firstResult = await guardedUpdateFor(
+    { TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: first.UpdateExpression, ExpressionAttributeValues: first.values },
+    what, guard, first.only,
+  );
+  if (firstResult !== 'condition') return;
+  await updateEnrollment(
+    { TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: fallback.UpdateExpression, ExpressionAttributeValues: fallback.values },
+    what, guard,
+  );
 }
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
@@ -964,8 +1020,9 @@ async function snoozeEnrollment(
   retryAt: string,
   /**
    * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
-   * streak now; 'keep' (a passing error after this pass read the sending mailbox) ends the mailbox streak and a `mailbox_unreadable` hold, and leaves the
-   * profile streak and every other hold as they are (see below).
+   * streak now; 'keep' (a passing error after this pass read the sending mailbox and the LinkedIn conversation) ends their streaks and a `mailbox_unreadable`
+   * hold, and leaves the profile streak and every other hold as they are (see below). With a guard, the hold and 'keep' writes are conditional twice over: on
+   * the guard and on the hold's reason; when the guard refuses, nothing is written (see conditionalSnooze).
    */
   mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
@@ -980,20 +1037,14 @@ async function snoozeEnrollment(
   guard?: EnrollmentPassGuard,
 ): Promise<void> {
   if (mailboxUnreadable === 'keep') {
-    // 'keep' comes only after this pass read the sending mailbox, so a hold because it could not be read is over, and so is the streak of failed reads: a later
-    // unreadable message starts a streak of its own, never one that began before this read. The profile streak (this pass could not tell either way) and any other hold stay.
-    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt';
-    try {
-      await dynamodb.update({
-        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
-        UpdateExpression: `SET nextSendAt = :next ${ended}, heldReason, heldAt`,
-        ConditionExpression: 'heldReason = :mailbox',
-        ExpressionAttributeValues: { ':next': retryAt, ':mailbox': 'mailbox_unreadable' },
-      }).promise();
-    } catch (err: any) {
-      if (err?.code !== 'ConditionalCheckFailedException') throw err;
-      await dynamodb.update({ TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: `SET nextSendAt = :next ${ended}`, ExpressionAttributeValues: { ':next': retryAt } }).promise();
-    }
+    // 'keep' comes only after this pass read the sending mailbox and (ENG-3261) the lead's LinkedIn conversation, so a hold because the mailbox could not be
+    // read is over, and so are their streaks of failed reads: a later unreadable message starts a streak of its own, never one that began before this read.
+    // The profile streak (this pass could not tell either way) and any other hold stay.
+    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt';
+    await conditionalSnooze(enrollmentId, guard, 'its snooze', {
+      UpdateExpression: `SET nextSendAt = :next ${ended}, heldReason, heldAt`, values: { ':next': retryAt },
+      only: { condition: 'heldReason = :mailbox', values: { ':mailbox': 'mailbox_unreadable' } },
+    }, { UpdateExpression: `SET nextSendAt = :next ${ended}`, values: { ':next': retryAt } });
     return;
   }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
@@ -1001,22 +1052,11 @@ async function snoozeEnrollment(
     // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable
     // streaks: they count only a continuous run of unreadable checks, and this wait is not one (a mailbox that cannot be read at all never stops the enrollment).
     const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
-    const values = { ':next': retryAt, ':now': now(), ':why': heldReason };
-    try {
-      await dynamodb.update({
-        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
-        UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) ${ended}`,
-        ConditionExpression: 'heldReason = :why',
-        ExpressionAttributeValues: values,
-      }).promise();
-    } catch (err: any) {
-      if (err?.code !== 'ConditionalCheckFailedException') throw err;
-      await dynamodb.update({
-        TableName: ENROLLMENTS_TABLE, Key: { enrollmentId },
-        UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now ${ended}`,
-        ExpressionAttributeValues: values,
-      }).promise();
-    }
+    const values = { ':next': retryAt, ':now': now() };
+    await conditionalSnooze(enrollmentId, guard, 'its hold', {
+      UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) ${ended}`, values,
+      only: { condition: 'heldReason = :why', values: { ':why': heldReason } },
+    }, { UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now ${ended}`, values: { ...values, ':why': heldReason } });
     return;
   }
   const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt']
@@ -1184,7 +1224,10 @@ async function waitForLinkedIn(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused, linkedInWaitReason = :why'
-      + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldReason, heldAt',
+      // A wait is not a failed check: every streak of failed reads ends, the profile's (ENG-3401) too. Either this pass checked the profile and it could be
+      // read, or (a message held on this pass) nothing could be sent, so no check was made: the 72-hour stop counts only an unbroken run of failed checks, and
+      // ending it here only ever puts that stop later (a send still needs a check that passes on its own pass).
+      + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt',
     ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs, ':why': reason },
   }, 'its LinkedIn wait', guard);
 }
