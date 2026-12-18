@@ -87,6 +87,40 @@ function hasInviteEngagement(
   });
 }
 
+/**
+ * ENG-3261: puts LinkedIn's id on this request's engagement (the same `requestKey`) when it was recorded without it: by a server that found the request's
+ * claim while the one that sent it was still waiting for LinkedIn's answer. One entry, and its id, so a later re-mirror by id (the reconciliation, Emma's
+ * send-time check) finds it and adds nothing. Compare-and-swap on the lead, read again when it changed; never fails the mirror.
+ */
+async function fillInvitationId(
+  crmDb: any, listId: string, leadId: string, lead: any,
+  opts: { linkedin: string; accountId: string; eventType: string; requestKey: string; invitationId: string },
+): Promise<void> {
+  let snapshot = lead;
+  try {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const engagements: any[] = Array.isArray(snapshot?.engagements) ? snapshot.engagements : [];
+      const index = engagements.findIndex((e: any) =>
+        String(e?.eventType ?? '') === opts.eventType
+        && String(e?.eventData?.linkedin ?? '') === opts.linkedin
+        && String(e?.eventData?.accountId ?? '') === opts.accountId
+        && String(e?.eventData?.requestKey ?? '') === opts.requestKey
+        && !String(e?.eventData?.invitationId ?? '').trim()
+        && !!e?.eventId);
+      if (index < 0 || !snapshot?.updatedAt) return; // it has its id (or has none to find by): nothing to fill in
+      try {
+        await crmDb.setLeadEngagementInvitationId(listId, leadId, index, String(engagements[index].eventId), opts.invitationId, String(snapshot.updatedAt));
+        return;
+      } catch (err: any) {
+        if (!err?.preconditionFailed) throw err;
+        snapshot = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
+      }
+    }
+    console.warn(`[mirrorLinkedInInvite] gave up adding LinkedIn's id to the request recorded on lead ${listId}/${leadId} after ${MAX_ATTEMPTS} contended attempts`);
+  } catch (err: any) {
+    console.warn(`[mirrorLinkedInInvite] LinkedIn's id not added to the request recorded on lead ${listId}/${leadId}: ${err?.message ?? err}`);
+  }
+}
 
 export interface MirrorInviteParams {
   /** List-owner userId — stamped on newly-created leads for audit (CRM-history Tier 0). */
@@ -130,7 +164,8 @@ export interface MirrorInviteParams {
   advanceStatus?: boolean;
   /**
    * ENG-3261: the identity of one request across everyone who records it (a sequence's request claim). Kept on the engagement; a request already on the
-   * lead under it, or matched as before, is left exactly as it is: nothing is written (read consistently first). Absent: as before.
+   * lead under it, or matched as before, is left as it is (read consistently first): nothing is written, except LinkedIn's id on an engagement of this key
+   * recorded without it. Absent: as before.
    */
   requestKey?: string;
   /**
@@ -346,8 +381,10 @@ export async function mirrorLinkedInInviteToCrm(
 
   if (!leadId) return null;
 
-  // ENG-3261: this request is on the lead already (recorded by whoever got there first): its sent date and record stay as they are.
+  // ENG-3261: this request is on the lead already (recorded by whoever got there first): its sent date and record stay as they are; only LinkedIn's id is
+  // added when it was recorded without it.
   if (requestKey && !created && hasInviteEngagement(existing, { linkedin: normalized, accountId: params.accountId || '', invitationId, eventType, requestKey })) {
+    if (invitationId) await fillInvitationId(crmDb, listId, leadId, existing, { linkedin: normalized, accountId: params.accountId || '', eventType, requestKey, invitationId });
     return { leadId, listId, created, engagementLogged: false };
   }
 
@@ -411,6 +448,7 @@ export async function mirrorLinkedInInviteToCrm(
   let snapshot: any = afterUpdate ? { ...existing, ...afterUpdate } : existing;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (hasInviteEngagement(snapshot, { linkedin: normalized, accountId, invitationId, eventType, requestKey })) {
+      if (requestKey && invitationId) await fillInvitationId(crmDb, listId, leadId, snapshot, { linkedin: normalized, accountId, eventType, requestKey, invitationId });
       return { leadId, listId, created, engagementLogged: false };
     }
     // With updatedAt seeded from updateLead's ALL_NEW return this is effectively

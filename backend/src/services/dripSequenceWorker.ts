@@ -12,7 +12,8 @@
  */
 
 import { heldSenderSetting } from './heldStepNote';
-import { dripSequenceDb, DripSequence, EnrollmentPassGuard, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
+import { passGuard, rowHoldsPass } from './dripPassGuard';
+import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
@@ -222,6 +223,11 @@ async function runDuePass(): Promise<DripPassStats> {
     try {
       await processEnrollment(enrollment, stats);
     } catch (err: any) {
+      // ENG-3261: every write below is made only while the row is still where this pass judged it: active, at its step and under its claim. A pass that
+      // outlived its 10-minute claim (another server took it, sent the step and moved on, or is working it now) never pulls a moved-on step back to a
+      // retry, exits it, or removes the other server's claim (a third one could then send the step again). Refused, nothing is written: whoever moved the row
+      // or holds its claim owns its next write, and a claim of ours that nobody took is still ours (so a single server is never refused).
+      const guard = passGuard(enrollment);
       if (err instanceof OutreachHeldError) {
         // ENG-3401: not an error: the lead's address has no validation result, so the step is held (and nothing sent) until it is validated, or the sequence is
         // set to allowUnvalidated. The hold is never ended by time: an enrollment that exits cannot be enrolled again (the claim on the lead stays), so it would
@@ -229,7 +235,7 @@ async function runDuePass(): Promise<DripPassStats> {
         const age = Date.now() - (Date.parse(enrollment.enrolledAt) || 0);
         const jitter = Math.floor(Math.random() * OUTREACH_HOLD_JITTER_MS); // so a bulk enrol does not wake all its held leads in the same tick, four times a day
         const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS) + jitter).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
         continue;
       }
@@ -238,7 +244,7 @@ async function runDuePass(): Promise<DripPassStats> {
         // the enrollment. A refusal is noted on the sequence by step and sender; the owner is emailed after the pass (tellOwnersOfHeldSteps).
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS + Math.floor(Math.random() * HELD_SENDER_JITTER_MS)).toISOString();
         const unavailable = err.code === SENDER_CHECK_UNAVAILABLE_CODE;
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, unavailable ? 'sender_check_unavailable' : 'sender_not_allowed').catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, unavailable ? 'sender_check_unavailable' : 'sender_not_allowed', 'mailbox', guard).catch(() => {});
         console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message}`);
         const where = unavailable ? undefined : refusedAt.get(err);
         if (where) {
@@ -259,15 +265,14 @@ async function runDuePass(): Promise<DripPassStats> {
         // ENG-3401: a step the owner has to fix. Nothing was sent. Retrying every tick cannot succeed, so back off; kept SHORT for the same reason as
         // the pinned account below (an edit does not reset nextSendAt). One line, not an error with a stack: a large sequence holds many leads at once.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId} until ${retryAt}, nothing sent: ${err.message} (edit the step to fix it)`);
         continue;
       }
       if (err instanceof LinkedInStepWaitError) {
         const retryAt = new Date(Date.now() + err.retryMs).toISOString();
-        // ENG-3261: only while the row is still where this pass judged it: a pass that outlived its claim never pulls back a step another server moved on.
         const written = await dripSequenceDb.waitForLinkedIn(
-          enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why, passGuard(enrollment),
+          enrollment.enrollmentId, retryAt, new Date(err.since ?? Date.now()).toISOString(), enrollment.currentStep, err.pausedMs ?? 0, err.why, guard,
         ).catch(() => true);
         if (written !== false) console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits for LinkedIn until ${retryAt}, nothing sent: ${err.message}`);
         continue;
@@ -279,7 +284,7 @@ async function runDuePass(): Promise<DripPassStats> {
       // connection is accepted, but for manually enrolled leads we use backoff.
       if (err?.message?.includes('not a 1st-degree connection')) {
         const retryAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (not yet connected)`);
       } else if (err instanceof PinnedLinkedInAccountNotConnectedError || err instanceof NoOwnLinkedInAccountError) {
         // A config problem the owner has to fix (re-pick or reconnect the account). Retrying every 5-minute
@@ -287,13 +292,13 @@ async function runDuePass(): Promise<DripPassStats> {
         // not the 6h used for 'not yet connected'): editing a sequence does not reset an enrollment's
         // nextSendAt, so a long snooze would delay sending long after the user has fixed the step.
         const retryAt = new Date(Date.now() + PINNED_ACCOUNT_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.name})`);
       } else if (err instanceof LinkedInWriteDeferredError) {
         // ENG-2529: the shared LinkedIn gate refused the send. Defer — do not fail, do not advance —
         // so the step is sent once the pacer/daily cap has room.
         const retryAt = linkedInDeferRetryAt(err.gate, new Date(), err.retryAfterMs);
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
         // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
@@ -313,17 +318,18 @@ async function runDuePass(): Promise<DripPassStats> {
           const retryAt = new Date(Date.now() + ((linkedIn && (err as LinkedInReplyUnreadableError).retryMs) || NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS)).toISOString();
           // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
           await (linkedIn
-            ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', passGuard(enrollment)) // ENG-3261: see waitForLinkedIn above
+            ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard)
             : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable')).catch(() => {});
           console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
         } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
-          await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual').catch(() => {});
-          console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : `its ${what} could not be verified`} since ${startedAt} (${err.message}); no further email is sent to this lead from this sequence`);
-          stats.exited++;
+          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual', undefined, guard).catch(() => true)) !== false) {
+            console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : `its ${what} could not be verified`} since ${startedAt} (${err.message}); no further email is sent to this lead from this sequence`);
+            stats.exited++;
+          }
         } else {
           const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
           const streak = continuous ? 'continue' : 'restart';
-          await (linkedIn ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, 'linkedIn', passGuard(enrollment)) : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak)).catch(() => {});
+          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, linkedIn ? 'linkedIn' : 'mailbox', guard).catch(() => {});
           console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : `${what} not verifiable`})`);
         }
       } else if (err instanceof SenderLimitUnverifiedError) {
@@ -331,7 +337,7 @@ async function runDuePass(): Promise<DripPassStats> {
         // settings, the counter failing). Nothing was sent. Not a midnight snooze (it may clear in minutes, or once the settings are fixed), and
         // not a released claim (that retries every 5-minute tick): a short back-off.
         const retryAt = new Date(Date.now() + SENDER_LIMIT_UNVERIFIED_SNOOZE_MS).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: ${err.message}`);
       } else if (err instanceof SenderDailyLimitExceededError) {
         // ENG-265: the sender's daily counter resets at UTC midnight — releasing
@@ -339,13 +345,13 @@ async function runDuePass(): Promise<DripPassStats> {
         // then. Snooze straight to the reset instead of hammering.
         const now = new Date();
         const nextUtcMidnight = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, nextUtcMidnight).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, nextUtcMidnight, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Snoozed enrollment ${enrollment.enrollmentId} until ${nextUtcMidnight} (sender ${err.senderId} hit its daily limit)`);
       } else {
         // Generic/transient error: release the claim so this enrollment is
         // retried on the very next tick, same as today's behavior, instead
         // of waiting out the stale-claim window.
-        await dripSequenceDb.releaseEnrollmentClaim(enrollment.enrollmentId).catch(() => {});
+        await dripSequenceDb.releaseEnrollmentClaim(enrollment.enrollmentId, guard).catch(() => {});
       }
     }
   }
@@ -522,10 +528,15 @@ async function processEnrollment(
   }
   const linkedIn = channel === 'linkedin' ? await runLinkedInStep(enrollment, sequence, step, lead, msgVars, linkedInHold) : null;
   const delivered = linkedIn ? linkedIn.delivered : emailSend !== null;
-  if (linkedIn?.note) await recordStepNote(enrollment, step, linkedIn.note);
+  if (linkedIn?.note) await recordStepNote(enrollment, step, linkedIn.note, false, delivered);
 
   // Advance or complete either way — a skipped step is done with, not pending.
   const nextStepIndex = enrollment.currentStep + 1;
+  // ENG-3261: after a LinkedIn step (its long reads and waits), only while the row is still where this pass judged it: never over a server that moved it on.
+  // A step that went out (or may have) is recorded at its step whoever holds the claim now (see passGuard); one passed over sent nothing from this pass,
+  // and is recorded only under this pass's own claim, so a pass that outlived it never moves on a step another server is sending.
+  const stepGuard = linkedIn ? passGuard(enrollment, !delivered) : undefined;
+  let moved: boolean;
   if (nextStepIndex >= sequence.steps.length) {
     // Did this enrollment EVER send anything? The send timestamps are stamped only on
     // delivery, so their absence — plus this final step also being skipped — means the
@@ -540,26 +551,28 @@ async function processEnrollment(
     const everDelivered = delivered
       || !!(enrollment as any).lastEmailSentAt
       || !!(enrollment as any).lastLinkedInSentAt;
-    // ENG-3261: after a LinkedIn step (its long reads and waits), only while the row is still where this pass judged it: never over a server that moved it on.
-    await dripSequenceDb.completeEnrollment(
+    moved = await dripSequenceDb.completeEnrollment(
       enrollment.enrollmentId,
       everDelivered ? 'completed' : 'completed_no_sends',
       'completed',
       channel,
       delivered,
-      ...(linkedIn ? [passGuard(enrollment, false)] : []),
+      ...(stepGuard ? [stepGuard] : []),
     );
   } else {
     const nextStep = sequence.steps[nextStepIndex];
     const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
-    await dripSequenceDb.advanceEnrollment(
+    moved = await dripSequenceDb.advanceEnrollment(
       enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
-      ...(emailSend ? [emailSend] : []), ...(linkedIn ? [undefined, passGuard(enrollment, false)] : []),
+      ...(emailSend ? [emailSend] : []), ...(stepGuard ? [undefined, stepGuard] : []),
     );
   }
 
-  if (delivered) stats.sent++;
-  else stats.skipped++;
+  // ENG-3261: a move another server's write made needless (refused, nothing written) is that server's to count.
+  if (moved !== false) {
+    if (delivered) stats.sent++;
+    else stats.skipped++;
+  }
   // ENG-3401: a held step went out: its notes are removed (those for the sender it went out through, for the sender setting it has now, and those of its wording
   // that no step matches any more: its sender was changed), so a later refusal is told again. Another step going out changes nothing, even one with the same
   // wording and another sender.
@@ -943,11 +956,13 @@ async function runLinkedInStep(
  */
 async function stillWanted(enrollment: SequenceEnrollment, step: SequenceStep): Promise<boolean> {
   const [current, sequence, lead] = await Promise.all([
-    dripSequenceDb.getEnrollment(enrollment.enrollmentId),
+    dripSequenceDb.getEnrollment(enrollment.enrollmentId, { consistentRead: true }),
     dripSequenceDb.getSequence(enrollment.sequenceId),
     crmDb.getLeadById(enrollment.listId, enrollment.leadId, { consistentRead: true }) as Promise<any>,
   ]);
-  if (current?.status !== 'active' || current.currentStep !== enrollment.currentStep || sequence?.status !== 'active') return false;
+  // ENG-3261: and this pass still holds its claim. One that outlived it (another server took it over and may be sending this very step) sends nothing: its
+  // wait is then refused too, and the server holding the claim decides the step.
+  if (!rowHoldsPass(current, passGuard(enrollment)) || sequence?.status !== 'active') return false;
   if (!lead || isDoNotContact(lead) || lead.linkedInInviteSentAt) return false;
   if (sequence.enrollmentCondition && !evaluateCondition(sequence.enrollmentCondition, lead)) return false;
   if (!sameStepToSend(sequence.steps[enrollment.currentStep], step)) return false;
@@ -964,34 +979,40 @@ export function sameStepToSend(a: SequenceStep | undefined, b: SequenceStep | un
   return SENT_FIELDS.every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
 
-/**
- * ENG-3261: where this pass judged the enrollment: the step it works and the claim it took (stamped on its copy when claimed). A LinkedIn step's writes land
- * only while the row is still active at that step, so a pass that outlived its claim never pulls back a step another server moved on.
- * A wait, snooze or hold note also needs the claim to be still this pass's: another server that took it over decides that step now. The record of what the
- * step came to (moved on or completed, and its final note) does not: it may follow a request or message that went out, and is never lost to a later claim
- * (a step whose send was not recorded would be sent again).
- */
-function passGuard(enrollment: SequenceEnrollment, withClaim = true): EnrollmentPassGuard {
-  return { step: enrollment.currentStep, ...(withClaim && enrollment.claimedAt ? { claimedAt: enrollment.claimedAt } : {}) };
-}
+/** Attempts at adding a step note when other servers keep adding theirs to the same list meanwhile. */
+const STEP_NOTE_ATTEMPTS = 3;
 
-/** Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step. */
-async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string, hold = false): Promise<void> {
+/**
+ * Tells the owner, on the enrollment and on the contact's timeline, why a step was passed over or did not go out as written. Never fails the step.
+ * `delivered`: the step went out, or may have (see passGuard); a hold note, or the note of a step passed over, needs this pass's claim.
+ */
+async function recordStepNote(enrollment: SequenceEnrollment, step: SequenceStep, note: string, hold = false, delivered = false): Promise<void> {
   const stepNumber = enrollment.currentStep + 1;
-  const told = enrollment.stepNotes?.filter((n) => n.stepNumber === stepNumber) ?? [];
-  // One final note per step (told already, by a pass that died before it could go on); a note told while the step waits does not stop the final one.
-  if (told.some((n) => !n.hold) || (hold && told.length > 0)) return;
+  const guard = passGuard(enrollment, hold || !delivered);
   const at = new Date().toISOString();
   try {
-    const stepNotes = [...(enrollment.stepNotes ?? []), { stepNumber, stepName: step.name, note, at, ...(hold ? { hold: true } : {}) }];
-    // The whole list is written from this pass's copy: only while the row is still at this step (a hold note: and under this pass's claim; see passGuard).
-    if ((await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes, passGuard(enrollment, hold))) === false) return;
-    enrollment.stepNotes = stepNotes; // a final note in this same pass keeps this one
-    await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
-      eventType: 'linkedin.sequence.note',
-      eventData: { message: `${note} (Sequence step ${stepNumber})`, sequenceId: enrollment.sequenceId }, // no sequence name: db.ts scans this text for words like "reply" and marks the contact engaged
-      createdAt: at,
-    });
+    // Added to the list as it is on the row (ENG-3261): the write lands only while the row still has the notes it was built on, so a note another server
+    // added at the same time is never dropped. When it changed, the row is read again: moved on, nothing is written; told already, nothing is added.
+    let notes = enrollment.stepNotes ?? [];
+    for (let attempt = 0; attempt < STEP_NOTE_ATTEMPTS; attempt++) {
+      const told = notes.filter((n) => n.stepNumber === stepNumber);
+      // One final note per step (told already, by a pass that died before it could go on); a note told while the step waits does not stop the final one.
+      if (told.some((n) => !n.hold) || (hold && told.length > 0)) return;
+      const stepNotes = [...notes, { stepNumber, stepName: step.name, note, at, ...(hold ? { hold: true } : {}) }];
+      if ((await dripSequenceDb.setEnrollmentStepNotes(enrollment.enrollmentId, stepNotes, guard, notes.length)) !== false) {
+        enrollment.stepNotes = stepNotes; // a final note in this same pass keeps this one
+        await crmDb.addLeadEngagement(enrollment.listId, enrollment.leadId, {
+          eventType: 'linkedin.sequence.note',
+          eventData: { message: `${note} (Sequence step ${stepNumber})`, sequenceId: enrollment.sequenceId }, // no sequence name: db.ts scans this text for words like "reply" and marks the contact engaged
+          createdAt: at,
+        });
+        return;
+      }
+      const row = await dripSequenceDb.getEnrollment(enrollment.enrollmentId, { consistentRead: true });
+      if (!rowHoldsPass(row, guard)) return; // moved on (or the claim is another server's now): that server tells the owner
+      notes = row?.stepNotes ?? [];
+    }
+    console.warn(`[dripWorker] Step note of enrollment ${enrollment.enrollmentId} not recorded: its notes kept changing`);
   } catch (err: any) {
     console.warn(`[dripWorker] Step note of enrollment ${enrollment.enrollmentId} not recorded: ${err?.message}`);
   }
