@@ -12,11 +12,9 @@ jest.mock('../services/journeyMilestones', () => ({ zomaMilestone: jest.fn().moc
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn(), getUserByIdConsistent: jest.fn(), updateUser: jest.fn() } }));
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
 const mockRequest = jest.fn();
-const mockListAll = jest.fn();
 jest.mock('../services/xAdsClient', () => ({
   ...jest.requireActual('../services/xAdsClient'),
   xAdsRequest: (...a: any[]) => mockRequest(...a),
-  xAdsListAll: (...a: any[]) => mockListAll(...a),
 }));
 const mockAppCredentials = jest.fn();
 jest.mock('../utils/secretsManager', () => ({
@@ -47,21 +45,26 @@ const xAccount = (id: string, extra: any = {}) => ({
 /** One entity's stats row, as X returns it. */
 const entity = (id: string, metrics: any) => ({ id, id_data: [{ segment: null, metrics }] });
 const days = (n: number, value: number | null) => Array.from({ length: n }, () => value);
-/** An account answer for a window of `n` days: `spendMicro` per day, 100 impressions, 2 clicks, 1 purchase. */
-const accountBody = (id: string, n: number, spendMicro: number) => ({
-  data: [entity(id, {
-    billed_charge_local_micro: days(n, spendMicro), impressions: days(n, 100), clicks: days(n, 2),
-    conversion_purchases: { metric: days(n, 1), order_quantity: days(n, 9) },
-    conversion_site_visits: { metric: days(n, 50) },
-  })],
+const windowDays = (o: any) => (Date.parse(o.query.end_time) - Date.parse(o.query.start_time)) / 86_400_000;
+/** One campaign's answer for a window of `n` days: `spendMicro` per day, 100 impressions, 2 clicks, 1 purchase. */
+const campaignDays = (id: string, n: number, spendMicro: number) => entity(id, {
+  billed_charge_local_micro: days(n, spendMicro), impressions: days(n, 100), clicks: days(n, 2),
+  conversion_purchases: { metric: days(n, 1), order_quantity: days(n, 9) },
+  conversion_site_visits: { metric: days(n, 50) },
 });
+const isCampaignList = (o: any) => String(o.path).endsWith('/campaigns');
+/** X answering for an account with these campaigns (id -> spend micros per day); every stats call returns the ids it was asked for. */
+const xAnswers = (campaigns: Array<{ id: string; name?: string; micro: number }>) => async (o: any) => {
+  if (isCampaignList(o)) return { data: campaigns.map(({ id, name }) => ({ id, name })), next_cursor: null };
+  return { data: (o.query.entity_ids as string[]).map((id) => campaignDays(id, windowDays(o), campaigns.find((c) => c.id === id)!.micro)) };
+};
 const read = (opts: { final?: boolean } = {}) => defaultZomaWeeklyReportDeps.getAdsWeeks('u1', WIN, { final: false, ...opts });
-const statsCalls = (entityName: string) => mockRequest.mock.calls.map((c) => c[0]).filter((o) => o.query?.entity === entityName);
+const requests = () => mockRequest.mock.calls.map((c) => c[0]);
+const statsCalls = () => requests().filter((o) => !isCampaignList(o));
 
 beforeEach(() => {
   accounts.getAccountsByUserIdIncludingOrgShared.mockReset();
   mockRequest.mockReset();
-  mockListAll.mockReset().mockResolvedValue([]);
   mockAppCredentials.mockReset().mockResolvedValue({ consumerKey: 'ck', consumerSecret: 'cs' });
   mockDecrypt.mockReset().mockImplementation((v: string) => ({ password: `plain:${v}`, userId: 'u1' }));
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -89,12 +92,16 @@ describe('xAdsDailyRows', () => {
 });
 
 describe('xAdsTopCampaigns', () => {
-  const camp = (id: string, micro: number | null, purchases = 0) => entity(id, { billed_charge_local_micro: [micro], conversion_purchases: { metric: [purchases] } });
-
-  it('adds the windows per campaign, ranks by spend, top three, with resolved names', () => {
+  it('adds the report week per campaign across windows, ranks by spend, top three, with resolved names', () => {
+    const camp = (id: string, micro: Array<number | null>, purchases: number[] = []) => entity(id, { billed_charge_local_micro: micro, conversion_purchases: { metric: purchases } });
     const top = xAdsTopCampaigns(
-      [{ data: [camp('c1', 5_000_000, 1), camp('c2', 20_000_000), camp('c3', null), camp('c4', 9_000_000)] }, { data: [camp('c2', 5_000_000, 2), camp('c5', 1_000_000)] }],
+      [
+        // 2026-11-15 is the week before: its 99 must not count.
+        { start: '2026-11-15', end: '2026-11-17', body: { data: [camp('c1', [99_000_000, 5_000_000], [9, 1]), camp('c2', [null, 20_000_000]), camp('c3', [null, null]), camp('c4', [0, 9_000_000])] } },
+        { start: '2026-11-17', end: '2026-11-18', body: { data: [camp('c2', [5_000_000], [2]), camp('c5', [1_000_000])] } },
+      ],
       [{ id: 'c1', name: 'Retarget' }, { id: 'c2', name: ' Launch ' }, { id: 'c5', name: 'Brand' }],
+      '2026-11-16', '2026-11-22',
     );
     expect(top).toEqual([
       { name: 'Launch', spend: 25, conversions: 2 },
@@ -105,61 +112,77 @@ describe('xAdsTopCampaigns', () => {
 });
 
 describe('getAdsWeeks: X Ads', () => {
-  it('reads both weeks in windows X accepts, with the decrypted token pair, and totals the report week', async () => {
+  it('reads every campaign per day over both weeks, in windows X accepts, and adds them into the account numbers', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
-    // 14 days in 6-day windows: 6 + 6 + 2.
-    mockRequest.mockImplementation(async (o: any) => {
-      const n = (Date.parse(o.query.end_time) - Date.parse(o.query.start_time)) / 86_400_000;
-      return accountBody('abc', n, 2_000_000);
-    });
+    mockRequest.mockImplementation(xAnswers([{ id: 'c1', name: 'Launch', micro: 1_500_000 }, { id: 'c2', name: 'Retarget', micro: 500_000 }]));
     const [week] = await read();
-    const account = statsCalls('ACCOUNT');
-    expect(account.map((o) => [o.query.start_time, o.query.end_time])).toEqual([['2026-11-09', '2026-11-15'], ['2026-11-15', '2026-11-21'], ['2026-11-21', '2026-11-23']]);
-    expect(account[0]).toMatchObject({
-      path: '/stats/accounts/abc',
+    expect(requests()[0]).toMatchObject({
+      path: '/accounts/abc/campaigns', query: { with_deleted: true },
       credentials: { consumerKey: 'ck', consumerSecret: 'cs', token: 'plain:enc-token-abc', tokenSecret: 'plain:enc-secret-abc' },
-      query: { entity_ids: ['abc'], granularity: 'DAY', placement: 'ALL_ON_TWITTER', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'] },
     });
+    // 14 days in 6-day windows: 6 + 6 + 2.
+    expect(statsCalls().map((o) => [o.query.start_time, o.query.end_time])).toEqual([['2026-11-09', '2026-11-15'], ['2026-11-15', '2026-11-21'], ['2026-11-21', '2026-11-23']]);
+    // Spend, clicks and web conversions exist on CAMPAIGN, not on ACCOUNT: the account is never the stats entity.
+    for (const o of statsCalls()) {
+      expect(o).toMatchObject({
+        path: '/stats/accounts/abc',
+        query: { entity: 'CAMPAIGN', entity_ids: ['c1', 'c2'], granularity: 'DAY', placement: 'ALL_ON_TWITTER', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'] },
+      });
+    }
     expect(week).toMatchObject({
       platform: 'x_ads', status: 'delivered',
-      ads: { currency: 'USD', spend: 14, impressions: 700, clicks: 14, conversions: 7, conversionEvent: null, roas: null, previous: { spend: 14, impressions: 700, clicks: 14, conversions: 7 } },
+      ads: { currency: 'USD', spend: 14, impressions: 1400, clicks: 28, conversions: 14, conversionEvent: null, roas: null, previous: { spend: 14, impressions: 1400, clicks: 28, conversions: 14 } },
     });
     expect((week as any).ads.daily).toHaveLength(7);
-    expect((week as any).ads.daily[0]).toEqual({ date: '2026-11-16', spend: 2, conversions: 1 });
+    expect((week as any).ads.daily[0]).toEqual({ date: '2026-11-16', spend: 2, conversions: 2 });
+    expect((week as any).ads.topCampaigns).toEqual([{ name: 'Launch', spend: 10.5, conversions: 7 }, { name: 'Retarget', spend: 3.5, conversions: 7 }]);
   });
 
-  it('no spend and no impressions in the report week is "no delivery", and the campaign read is skipped', async () => {
+  it('an account with more than 20 campaigns is read in batches of 20, and every batch counts in the totals', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
-    mockRequest.mockResolvedValue({ data: [entity('abc', { billed_charge_local_micro: null, impressions: null, clicks: null })] });
-    expect(await read()).toEqual([{ platform: 'x_ads', status: 'no_delivery' }]);
-    expect(mockListAll).not.toHaveBeenCalled();
-  });
-
-  it('adds the top campaigns over the report week only', async () => {
-    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
-    mockListAll.mockResolvedValue([{ id: 'c1', name: 'Launch' }, { id: 'c2', name: 'Retarget' }]);
-    mockRequest.mockImplementation(async (o: any) => {
-      if (o.query.entity === 'CAMPAIGN') return { data: [entity('c1', { billed_charge_local_micro: [3_000_000], conversion_sign_ups: { metric: [1] } }), entity('c2', { billed_charge_local_micro: [1_000_000] })] };
-      return accountBody('abc', (Date.parse(o.query.end_time) - Date.parse(o.query.start_time)) / 86_400_000, 2_000_000);
-    });
+    const campaigns = Array.from({ length: 45 }, (_, i) => ({ id: `c${i}`, name: `C ${i}`, micro: 1_000_000 }));
+    mockRequest.mockImplementation(xAnswers(campaigns));
     const [week] = await read();
-    const campaign = statsCalls('CAMPAIGN');
-    expect(campaign.map((o) => [o.query.start_time, o.query.end_time, o.query.granularity, o.query.entity_ids])).toEqual([
-      ['2026-11-16', '2026-11-22', 'TOTAL', ['c1', 'c2']], ['2026-11-22', '2026-11-23', 'TOTAL', ['c1', 'c2']],
-    ]);
-    expect((week as any).ads.topCampaigns).toEqual([{ name: 'Launch', spend: 6, conversions: 2 }, { name: 'Retarget', spend: 2, conversions: 0 }]);
+    expect(statsCalls().map((o) => o.query.entity_ids.length)).toEqual([20, 20, 20, 20, 20, 20, 5, 5, 5]);
+    expect(new Set(statsCalls().flatMap((o) => o.query.entity_ids)).size).toBe(45);
+    expect(week).toMatchObject({ status: 'delivered', ads: { spend: 45 * 7, previous: { spend: 45 * 7 } } });
   });
 
-  it('a failed campaign breakdown, or too many campaigns to rank fully, still sends the X numbers', async () => {
+  it('follows the campaign list cursor; a list that does not end fails the read instead of totalling part of the account', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
-    mockRequest.mockImplementation(async (o: any) => accountBody('abc', (Date.parse(o.query.end_time) - Date.parse(o.query.start_time)) / 86_400_000, 2_000_000));
-    mockListAll.mockRejectedValue(new XAdsApiError('X Ads API 503: down', 503));
-    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14, topCampaigns: [] } });
+    mockRequest.mockImplementation(async (o: any) => {
+      if (isCampaignList(o)) return o.query.cursor ? { data: [{ id: 'c2', name: 'B' }] } : { data: [{ id: 'c1', name: 'A' }], next_cursor: 'p2' };
+      return { data: (o.query.entity_ids as string[]).map((id) => campaignDays(id, windowDays(o), 1_000_000)) };
+    });
+    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14 } });
+    expect(requests().filter(isCampaignList).map((o) => o.query.cursor)).toEqual([undefined, 'p2']);
 
-    mockListAll.mockResolvedValue(Array.from({ length: 41 }, (_, i) => ({ id: `c${i}`, name: `C ${i}` })));
-    mockRequest.mockClear();
-    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14, topCampaigns: [] } });
-    expect(statsCalls('CAMPAIGN')).toHaveLength(0);
+    mockRequest.mockReset().mockImplementation(async (o: any) => (isCampaignList(o) ? { data: [{ id: `c${mockRequest.mock.calls.length}`, name: 'N' }], next_cursor: 'more' } : { data: [] }));
+    await expect(read()).rejects.toThrow(/too many to total/);
+    expect(statsCalls()).toHaveLength(0);
+    expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
+  });
+
+  it('no campaigns, or no spend and no impressions in the report week, is "no delivery"', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    mockRequest.mockResolvedValue({ data: [] });
+    expect(await read()).toEqual([{ platform: 'x_ads', status: 'no_delivery' }]);
+    expect(statsCalls()).toHaveLength(0);
+
+    mockRequest.mockReset().mockImplementation(async (o: any) =>
+      isCampaignList(o) ? { data: [{ id: 'c1', name: 'Launch' }] } : { data: [entity('c1', { billed_charge_local_micro: null, impressions: null, clicks: null })] });
+    expect(await read()).toEqual([{ platform: 'x_ads', status: 'no_delivery' }]);
+  });
+
+  it('a failed stats read after the campaign list never sends partial numbers', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    mockRequest.mockImplementation(async (o: any) => {
+      if (isCampaignList(o)) return { data: [{ id: 'c1', name: 'Launch' }] };
+      if (o.query.start_time === '2026-11-15') throw new XAdsApiError('X Ads API 503: down', 503);
+      return { data: [campaignDays('c1', windowDays(o), 2_000_000)] };
+    });
+    await expect(read()).rejects.toThrow(/X Ads stats failed: HTTP 503$/);
+    expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
   });
 
   it('a 401/403 is "could not read" (permanent); a 5xx or no response is retried next tick until the final one', async () => {
@@ -172,7 +195,7 @@ describe('getAdsWeeks: X Ads', () => {
     for (const status of [500, 503, 429, 0]) {
       // ...and this one mentions permission, but the status is transient.
       mockRequest.mockRejectedValue(new XAdsApiError(`X Ads API ${status}: permission service unavailable, reconnect later`, status));
-      await expect(read()).rejects.toThrow(new RegExp(`X Ads stats failed: HTTP ${status}$`));
+      await expect(read()).rejects.toThrow(new RegExp(`X Ads campaigns failed: HTTP ${status}$`));
     }
     expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
   });

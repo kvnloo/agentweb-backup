@@ -988,9 +988,9 @@ export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCamp
 // ---- X Ads -------------------------------------------------------------------------------------
 
 const X_MICRO = 1_000_000;
-/** More campaigns than this and the ranking is skipped: a top three from a partial read would be wrong. */
-const X_MAX_RANKED_CAMPAIGNS = 40;
 const X_STATS_IDS_PER_CALL = 20;
+/** Campaigns are listed 200 a page. Past this many pages the list is incomplete, and the read fails rather than total a part of the account. */
+const X_CAMPAIGN_PAGES = 5;
 /**
  * The X web conversions this email counts: purchases, sign-ups, downloads and custom events.
  * Site visits are left out (a page view is not a conversion on the other platforms either).
@@ -998,7 +998,7 @@ const X_STATS_IDS_PER_CALL = 20;
 const X_CONVERSION_METRICS = ['conversion_purchases', 'conversion_sign_ups', 'conversion_downloads', 'conversion_custom'];
 
 const xSeriesAt = (series: unknown, i: number): number => (Array.isArray(series) ? num(series[i]) : 0);
-/** One day's (or the one total's) conversions from X's WEB_CONVERSION metrics; each is `{ metric: [...] }`. */
+/** One day's conversions from X's WEB_CONVERSION metrics; each is `{ metric: [...] }`. */
 const xConversionsAt = (metrics: any, i: number): number =>
   X_CONVERSION_METRICS.reduce((sum, key) => sum + xSeriesAt(metrics?.[key]?.metric, i), 0);
 const addDays = (iso: string, days: number) => isoDate(Date.parse(`${iso}T00:00:00Z`) + days * DAY_MS);
@@ -1008,24 +1008,29 @@ export interface XStatsWindow {
   start: string;
   /** The day after the window's last day. */
   end: string;
-  /** X's synchronous stats response for that window (granularity DAY, entity ACCOUNT). */
+  /** X's synchronous stats response for that window and one batch of campaigns (granularity DAY, entity CAMPAIGN). */
   body: any;
 }
 
 /**
- * X Ads synchronous stats (granularity DAY, entity ACCOUNT) as the report's daily series. Each metric is one
- * array with an entry per day of its window, oldest first; a null entry is a day with nothing. Spend arrives in
- * micros of the account currency.
+ * X Ads synchronous stats (granularity DAY, entity CAMPAIGN) as one row per campaign per day. Each metric is
+ * one array with an entry per day of its window, oldest first; a null entry is a day with nothing. Spend
+ * arrives in micros of the account currency.
+ *
+ * The account's numbers are the sum of its campaigns: X does not report spend, clicks or web conversions for
+ * entity ACCOUNT (only some ENGAGEMENT metrics), so an account-level read would show zeros for all three.
  */
-export function xAdsDailyRows(windows: XStatsWindow[]): DailyInputRow[] {
-  const rows: DailyInputRow[] = [];
+function xAdsCampaignDays(windows: XStatsWindow[]): Array<DailyInputRow & { campaignId?: string }> {
+  const rows: Array<DailyInputRow & { campaignId?: string }> = [];
   for (const w of windows ?? []) {
     const days = eachDate(w.start, addDays(w.end, -1));
     for (const entity of Array.isArray(w.body?.data) ? w.body.data : []) {
       const metrics = entity?.id_data?.[0]?.metrics;
       if (!metrics || typeof metrics !== 'object') continue;
+      const campaignId = typeof entity.id === 'string' ? entity.id : undefined;
       days.forEach((date, i) => {
         rows.push({
+          campaignId,
           date,
           spend: xSeriesAt(metrics.billed_charge_local_micro, i) / X_MICRO,
           impressions: xSeriesAt(metrics.impressions, i),
@@ -1038,32 +1043,33 @@ export function xAdsDailyRows(windows: XStatsWindow[]): DailyInputRow[] {
   return rows;
 }
 
+/** The report's daily series: every campaign's day, to be added together by date. */
+export function xAdsDailyRows(windows: XStatsWindow[]): DailyInputRow[] {
+  return xAdsCampaignDays(windows).map(({ date, spend, impressions, clicks, conversions }) => ({ date, spend, impressions, clicks, conversions }));
+}
+
 /**
- * X Ads campaign stats (granularity TOTAL, entity CAMPAIGN; one response per window or id batch) as the
- * report's top three campaigns by spend. A campaign whose name cannot be resolved is shown by its id.
+ * The report's top three campaigns by spend over [since, until], from the same per-day campaign stats the
+ * totals come from. A campaign whose name cannot be resolved is shown by its id.
  */
-export function xAdsTopCampaigns(bodies: any[], campaigns: any[]): TopCampaign[] {
+export function xAdsTopCampaigns(windows: XStatsWindow[], campaigns: any[], since: string, until: string): TopCampaign[] {
   const nameById = new Map<string, string>();
   for (const c of campaigns ?? []) {
     if (typeof c?.id === 'string' && typeof c?.name === 'string' && c.name.trim()) nameById.set(c.id, c.name.trim());
   }
   const byId = new Map<string, TopCampaign>();
-  for (const body of bodies ?? []) {
-    for (const entity of Array.isArray(body?.data) ? body.data : []) {
-      const id = typeof entity?.id === 'string' ? entity.id : undefined;
-      const metrics = entity?.id_data?.[0]?.metrics;
-      if (!id || !metrics || typeof metrics !== 'object') continue;
-      const row = byId.get(id) ?? { name: nameById.get(id) ?? `Campaign ${id}`, spend: 0, conversions: 0 };
-      row.spend += xSeriesAt(metrics.billed_charge_local_micro, 0) / X_MICRO;
-      row.conversions += xConversionsAt(metrics, 0);
-      byId.set(id, row);
-    }
+  for (const r of xAdsCampaignDays(windows)) {
+    if (!r.campaignId || r.date < since || r.date > until) continue;
+    const row = byId.get(r.campaignId) ?? { name: nameById.get(r.campaignId) ?? `Campaign ${r.campaignId}`, spend: 0, conversions: 0 };
+    row.spend += r.spend;
+    row.conversions += r.conversions;
+    byId.set(r.campaignId, row);
   }
   return topThree([...byId.values()]);
 }
 
 async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
-  const [{ xAdsRequest, xAdsListAll, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
+  const [{ xAdsRequest, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
     import('../services/xAdsClient'), import('./xAdsToolkitManifest'), import('../utils/secretsManager'), import('../utils/crypto'),
   ]);
   const cfg: any = account?.config;
@@ -1088,36 +1094,38 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promi
       throw error;
     }
   };
-  const stats = (entity: string, ids: string[], granularity: 'DAY' | 'TOTAL', w: { start: string; end: string }) =>
-    xAdsRequest({
-      credentials,
-      path: `/stats/accounts/${acct}`,
-      query: { entity, entity_ids: ids, granularity, metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement: 'ALL_ON_TWITTER', start_time: w.start, end_time: w.end },
-    });
 
-  // Both weeks, in the windows X's synchronous stats endpoint accepts. Sequential: X rate-limits stats per account.
+  // Every campaign, deleted ones too: a campaign removed during the week still spent in it. An incomplete
+  // list fails the read, because totals from a part of the account would be wrong.
+  const campaigns: any[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; ; page += 1) {
+    if (page >= X_CAMPAIGN_PAGES) throw new Error(`X Ads campaigns: more than ${campaigns.length} campaigns, too many to total for this email`);
+    const body: any = await call('campaigns', () =>
+      xAdsRequest({ credentials, path: `/accounts/${acct}/campaigns`, query: { count: 200, with_deleted: true, ...(cursor ? { cursor } : {}) } }));
+    if (Array.isArray(body?.data)) campaigns.push(...body.data);
+    cursor = typeof body?.next_cursor === 'string' && body.next_cursor ? body.next_cursor : undefined;
+    if (!cursor) break;
+  }
+  const ids = campaigns.map((c) => c?.id).filter((id): id is string => typeof id === 'string' && !!id);
+  if (!ids.length) return { platform: 'x_ads', status: 'no_delivery' };
+
+  // Both weeks, per campaign batch, in the windows X's synchronous stats endpoint accepts. Sequential: X rate-limits stats per account.
   const windows: XStatsWindow[] = [];
-  for (const w of chunkDateRange(win.prevSince, addDays(win.until, 1))) {
-    windows.push({ ...w, body: await call('stats', () => stats('ACCOUNT', [accountId], 'DAY', w)) });
+  for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
+    for (const w of chunkDateRange(win.prevSince, addDays(win.until, 1))) {
+      const body = await call('stats', () =>
+        xAdsRequest({
+          credentials,
+          path: `/stats/accounts/${acct}`,
+          query: { entity: 'CAMPAIGN', entity_ids: ids.slice(i, i + X_STATS_IDS_PER_CALL), granularity: 'DAY', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement: 'ALL_ON_TWITTER', start_time: w.start, end_time: w.end },
+        }));
+      windows.push({ ...w, body });
+    }
   }
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
-  const week = weekFromDaily(xAdsDailyRows(windows), win, { currency, conversionEvent: null, topCampaigns: [] });
+  const week = weekFromDaily(xAdsDailyRows(windows), win, { currency, conversionEvent: null, topCampaigns: xAdsTopCampaigns(windows, campaigns, win.since, win.until) });
   if (!week) return { platform: 'x_ads', status: 'no_delivery' };
-  // Campaign ranking is a bonus, as for the other platforms: if it cannot be read the rest of the report still goes out.
-  try {
-    const campaigns = await xAdsListAll({ credentials, path: `/accounts/${acct}/campaigns` });
-    const ids = campaigns.map((c) => c?.id).filter((id): id is string => typeof id === 'string' && !!id);
-    if (ids.length > X_MAX_RANKED_CAMPAIGNS) throw new Error(`${ids.length} campaigns, more than the ${X_MAX_RANKED_CAMPAIGNS} this email ranks`);
-    const bodies: any[] = [];
-    for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
-      for (const w of chunkDateRange(win.since, addDays(win.until, 1))) {
-        bodies.push(await stats('CAMPAIGN', ids.slice(i, i + X_STATS_IDS_PER_CALL), 'TOTAL', w));
-      }
-    }
-    week.topCampaigns = xAdsTopCampaigns(bodies, campaigns);
-  } catch (error) {
-    console.error('[zoma-weekly-report] x ads campaign breakdown skipped:', error instanceof Error ? error.message : error);
-  }
   return { platform: 'x_ads', status: 'delivered', ads: week };
 }
 
