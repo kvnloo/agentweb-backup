@@ -17,6 +17,13 @@ import { processDueEnrollments } from '../services/dripSequenceWorker';
 
 const mockIsStopped = jest.fn(async (..._a: any[]) => false);
 jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: (...a: any[]) => mockIsStopped(...a) })); // has its own tests
+// The LinkedIn account is the owner's own and the write gate has room.
+jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
+  resolveLinkedInAccountForWrite: jest.fn(async (ownerUserId: string) => ({ ownerUserId })),
+  paceLinkedInWrite: jest.fn(async () => ({ refusal: null })),
+  releaseLinkedInDailySlot: jest.fn(async () => {}),
+}));
+
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -27,6 +34,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
     setEnrollmentLinkedInProviderId: jest.fn(),
   },
 }));
@@ -103,6 +111,7 @@ beforeEach(() => {
   mockEmailEventsDb.getEventsByEmailDomainAndLeadEmail.mockResolvedValue([]);
   (require('../services/settingsService').settingsService.getSetting as jest.Mock).mockResolvedValue(null);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   mockDb.getSequence.mockResolvedValue(mixedSequence as any);
   mockLinkedIn.resolveAccountId.mockResolvedValue('acct-1');
@@ -170,6 +179,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     await processDueEnrollments();
     expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('restart');
     expect(mockDb.snoozeEnrollment.mock.calls[0][4]).toBe('profile'); // a streak of its own (profileCheckDeferredSince), not the mailbox's
+    expect(mockDb.snoozeEnrollment.mock.calls[0][5]).toEqual({ step: 1, claimedAt: expect.any(String) }); // ENG-3261: only while this pass holds the enrollment
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     // The mailbox's streak, however old, does not count for it.
     mockDb.snoozeEnrollment.mockClear();
@@ -186,7 +196,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     mockDb.snoozeEnrollment.mockClear();
     mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     const stats = await processDueEnrollments();
-    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
     expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
     expect(stats.exited).toBe(1);
@@ -218,7 +228,7 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
       mockDb.getSequence.mockResolvedValue(sequence as any);
       mockDb.getAllDueEnrollments.mockResolvedValue([enrollment]);
       await processDueEnrollments();
-      expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE);
+      expect(mockDb.exitEnrollment).toHaveBeenCalledWith('e1', 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
       expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
     }
     // Every case gets this one sentence, so it has to be true in each: it says what was not sent after the stop, never that nothing was sent at all.
@@ -380,11 +390,15 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
       leadId: 'lead-1', email: 'mail@x.com', linkedin: 'https://linkedin.com/in/x',
     } as any);
     mockLinkedIn.resolveAccountId.mockResolvedValue(null as any);
+    (mockDb as any).waitForLinkedIn = jest.fn().mockResolvedValue(undefined);
 
     const stats = await processDueEnrollments();
 
-    expect(stats.errors).toBe(1);
     expect(stats.skipped).toBe(0);
+    expect(mockLinkedIn.sendMessage).not.toHaveBeenCalled();
+    // ENG-3261: tried again in 30 minutes, not on every tick; after 3 days the step is passed over with a note to the owner.
+    expect((mockDb as any).waitForLinkedIn).toHaveBeenCalledTimes(1);
+    expect(Date.parse((mockDb as any).waitForLinkedIn.mock.calls[0][1]) - Date.now()).toBeGreaterThan(25 * 60 * 1000);
     // Must NOT advance past a step that could succeed once the account is connected.
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
@@ -422,7 +436,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed_no_sends', 'completed', 'linkedin', false,
+      'e1', 'completed_no_sends', 'completed', 'linkedin', false, undefined, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
     );
   });
 
@@ -437,7 +451,7 @@ describe('an enrollment that delivered nothing', () => {
     await processDueEnrollments();
 
     expect(mockDb.completeEnrollment).toHaveBeenCalledWith(
-      'e1', 'completed', 'completed', 'linkedin', false,
+      'e1', 'completed', 'completed', 'linkedin', false, undefined, { step: 0, claimedAt: expect.any(String) }, // ENG-3261: passed over, nothing sent: under this pass's claim
     );
   });
 });
