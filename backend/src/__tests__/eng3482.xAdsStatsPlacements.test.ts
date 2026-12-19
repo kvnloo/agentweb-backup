@@ -74,6 +74,22 @@ describe('ENG-3482 GET_STATS covers all three placements', () => {
     expect(result.data).toEqual([{ id: 'c1', metrics: { impressions: [1, 1, 1, 1, 1, 1, 2, 2, 2, 2] } }]);
   });
 
+  it('adds a conversion metric (an object of series) across placements and keeps it through the window merge (ENG-3483)', async () => {
+    const fetchImpl = xByPlacement({
+      ALL_ON_TWITTER: (url) => ({ data: [row('c1', { conversion_purchases: url.searchParams.get('start_time') === '2026-11-01'
+        ? { metric: [1, 0, 2, 0, 0, 0], sale_amount: [100, null, 50, null, null, null] }
+        : { metric: [3], sale_amount: null } })] }),
+      SPOTLIGHT: (url) => ({ data: [row('c1', { conversion_purchases: url.searchParams.get('start_time') === '2026-11-01'
+        ? { metric: [0, 4, 0, 0, 0, 1], sale_amount: null }
+        : { metric: [1], sale_amount: [20] } })] }),
+    });
+    const args = { metric_groups: ['WEB_CONVERSION'], end_date: '2026-11-11' };
+    expect((await stats(fetchImpl, args)).data).toEqual([{ id: 'c1', metrics: { conversion_purchases: {
+      metric: [1, 4, 2, 0, 0, 1, 4], sale_amount: [100, null, 50, null, null, null, 20],
+    } } }]);
+    expect((await stats(fetchImpl, { ...args, granularity: 'TOTAL' })).data).toEqual([{ id: 'c1', metrics: { conversion_purchases: { metric: 12, sale_amount: 170 } } }]);
+  });
+
   it('says in the result which placements the numbers cover', async () => {
     const result = await stats(xByPlacement({}));
     expect(result.placements).toEqual(['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND']);
