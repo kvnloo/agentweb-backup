@@ -18,7 +18,6 @@ import {
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
 import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
-import { zomaDiscoveryDescriptions } from '../mcp/zomaDiscoveryDescriptions';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
@@ -133,10 +132,7 @@ export function toolkitManifest(
   }
   // ENG-3226: tools that cannot work for any customer today are listed to no client; the catalog tools
   // only where catalogs are on (zomaCatalogAccess.ts).
-  return annotateToolkitTools(withoutUnavailableTools(tools, metaCatalogs).map((tool) => {
-    const description = zomaDiscoveryDescriptions[tool.name];
-    return description ? { ...tool, description } : tool;
-  }));
+  return annotateToolkitTools(withoutUnavailableTools(tools, metaCatalogs));
 }
 
 /**

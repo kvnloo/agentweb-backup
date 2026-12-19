@@ -149,9 +149,7 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     const advertised = toolkitManifest(false);
     // ENG-3226: every list leaves out the tools no customer can use today.
     const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
-    // External discovery descriptions may differ; flags must not change names, schemas or annotations.
-    const contract = (tools: typeof advertised) => tools.map(({ description: _description, ...tool }: any) => tool);
-    expect(contract(advertised)).toEqual(contract(expected));
+    expect(JSON.stringify(advertised)).toBe(JSON.stringify(expected));
     expect(JSON.stringify(advertised)).not.toMatch(LINKEDIN);
     expect(advertised.map((t: any) => t.name)).not.toEqual(expect.arrayContaining(['linkedin_ads_read']));
     expect(JSON.stringify(zomaToolDefinitions())).not.toMatch(LINKEDIN);
