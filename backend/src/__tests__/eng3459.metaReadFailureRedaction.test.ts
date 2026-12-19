@@ -1,0 +1,66 @@
+/**
+ * ENG-3459: a failed Meta read never hands the stored access token back to the caller.
+ *
+ * Graph echoes the token it was sent in some error messages ("Malformed access token EAAB...").
+ * Both failure builders put Graph's message into the tool result, and the gateway's
+ * stripCredentials only scrubs tokens in URL query form, so the echoed token reached the caller.
+ * No network: every error here is a hand-built object.
+ */
+import { metaReadFailureResult } from '../mcp/metaToolkitDiagnostics';
+import { signalsReadFailure } from '../mcp/metaToolkitSignals';
+import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+
+const TOKEN = 'EAABsbCS1iHgBO7ZCqkZBtokenZAbody0123456789abcdefZD';
+const graphFailure = (status: number, error: Record<string, unknown>) => Object.assign(new Error(`Request failed with status code ${status}`), {
+  response: { status, data: { error } },
+});
+const echoed = () => graphFailure(400, { message: `Malformed access token ${TOKEN}`, type: 'OAuthException', code: 190 });
+
+describe('ENG-3459 a token Graph echoes back is redacted from read-failure results', () => {
+  it('the activity-log failure result does not contain the echoed token', () => {
+    const result = metaReadFailureResult(echoed());
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(result.message).toContain('Malformed access token [redacted]');
+    expect(result.message).toContain(META_RECONNECT_MESSAGE);
+  });
+
+  it('the signals failure result does not contain the echoed token in message or error', () => {
+    const result = signalsReadFailure(echoed());
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(result.error).toBe('Malformed access token [redacted]');
+    expect(result.metaErrorCode).toBe(190);
+  });
+
+  it('a token echoed in the error\'s own message (no Graph body) is redacted too', () => {
+    const result = metaReadFailureResult(new Error(`Malformed access token ${TOKEN}`));
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+  });
+
+  it('a Graph message that is not a string never renders as [object Object]', () => {
+    const result = metaReadFailureResult(graphFailure(400, { message: { nested: TOKEN }, code: 100 }));
+    expect(result.message).not.toContain('[object Object]');
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(result.message).toBe('Request failed with status code 400');
+  });
+
+  it('redaction does not change how the failure is classified', () => {
+    expect(classifyMetaReadFailure(echoed())).toEqual({ kind: 'credential', errorClass: 'auth', tokenInvalid: true });
+    expect(metaReadFailureResult(echoed())).toMatchObject({ success: false, errorClass: 'auth', errorType: 'configuration' });
+  });
+});
+
+describe('ENG-3459 redactMetaToken', () => {
+  it('replaces a Meta token and leaves the words around it', () => {
+    expect(redactMetaToken(`Error validating access token ${TOKEN}: expired.`)).toBe('Error validating access token [redacted]: expired.');
+  });
+
+  it('redacts whatever follows "Malformed access token", whatever it looks like', () => {
+    expect(redactMetaToken('Malformed access token 123|abcDEF_secret')).toBe('Malformed access token [redacted]');
+  });
+
+  it('leaves an ordinary Meta message untouched', () => {
+    for (const message of ['(#100) Invalid parameter', 'Error validating access token: Session has expired on Monday.', 'Unsupported get request. Object with ID 123 does not exist.', 'EAA', '']) {
+      expect(redactMetaToken(message)).toBe(message);
+    }
+  });
+});
