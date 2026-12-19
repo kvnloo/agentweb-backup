@@ -53,10 +53,21 @@ const campaignDays = (id: string, n: number, spendMicro: number) => entity(id, {
   conversion_site_visits: { metric: days(n, 50) },
 });
 const isCampaignList = (o: any) => String(o.path).endsWith('/campaigns');
-/** X answering for an account with these campaigns (id -> spend micros per day); every stats call returns the ids it was asked for. */
-const xAnswers = (campaigns: Array<{ id: string; name?: string; micro: number }>) => async (o: any) => {
+/** A campaign with nothing in the asked placement: X answers null for every metric. */
+const nothing = (id: string) => entity(id, { billed_charge_local_micro: null, impressions: null, clicks: null, conversion_purchases: null });
+const PLACEMENTS = ['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND'];
+/**
+ * X answering for an account with these campaigns (id -> spend micros per day). Every stats call returns the ids
+ * it was asked for; a campaign has numbers only in the placement it served in (ALL_ON_TWITTER unless said).
+ */
+const xAnswers = (campaigns: Array<{ id: string; name?: string; micro: number; placement?: string }>) => async (o: any) => {
   if (isCampaignList(o)) return { data: campaigns.map(({ id, name }) => ({ id, name })), next_cursor: null };
-  return { data: (o.query.entity_ids as string[]).map((id) => campaignDays(id, windowDays(o), campaigns.find((c) => c.id === id)!.micro)) };
+  return {
+    data: (o.query.entity_ids as string[]).map((id) => {
+      const c = campaigns.find((x) => x.id === id)!;
+      return (c.placement ?? 'ALL_ON_TWITTER') === o.query.placement ? campaignDays(id, windowDays(o), c.micro) : nothing(id);
+    }),
+  };
 };
 const read = (opts: { final?: boolean } = {}) => defaultZomaWeeklyReportDeps.getAdsWeeks('u1', WIN, { final: false, ...opts });
 const requests = () => mockRequest.mock.calls.map((c) => c[0]);
@@ -120,13 +131,15 @@ describe('getAdsWeeks: X Ads', () => {
       path: '/accounts/abc/campaigns', query: { with_deleted: true },
       credentials: { consumerKey: 'ck', consumerSecret: 'cs', token: 'plain:enc-token-abc', tokenSecret: 'plain:enc-secret-abc' },
     });
-    // 14 days in 6-day windows: 6 + 6 + 2.
-    expect(statsCalls().map((o) => [o.query.start_time, o.query.end_time])).toEqual([['2026-11-09', '2026-11-15'], ['2026-11-15', '2026-11-21'], ['2026-11-21', '2026-11-23']]);
+    // 14 days in 6-day windows: 6 + 6 + 2. X takes one placement a request, so each window is asked three times.
+    const asked = [['2026-11-09', '2026-11-15'], ['2026-11-15', '2026-11-21'], ['2026-11-21', '2026-11-23']];
+    expect(statsCalls().map((o) => [o.query.start_time, o.query.end_time, o.query.placement]))
+      .toEqual(asked.flatMap(([start, end]) => PLACEMENTS.map((placement) => [start, end, placement])));
     // Spend, clicks and web conversions exist on CAMPAIGN, not on ACCOUNT: the account is never the stats entity.
     for (const o of statsCalls()) {
       expect(o).toMatchObject({
         path: '/stats/accounts/abc',
-        query: { entity: 'CAMPAIGN', entity_ids: ['c1', 'c2'], granularity: 'DAY', placement: 'ALL_ON_TWITTER', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'] },
+        query: { entity: 'CAMPAIGN', entity_ids: ['c1', 'c2'], granularity: 'DAY', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'] },
       });
     }
     expect(week).toMatchObject({
@@ -143,16 +156,27 @@ describe('getAdsWeeks: X Ads', () => {
     const campaigns = Array.from({ length: 45 }, (_, i) => ({ id: `c${i}`, name: `C ${i}`, micro: 1_000_000 }));
     mockRequest.mockImplementation(xAnswers(campaigns));
     const [week] = await read();
-    expect(statsCalls().map((o) => o.query.entity_ids.length)).toEqual([20, 20, 20, 20, 20, 20, 5, 5, 5]);
+    expect(statsCalls().map((o) => o.query.entity_ids.length)).toEqual([...Array(18).fill(20), ...Array(9).fill(5)]);
     expect(new Set(statsCalls().flatMap((o) => o.query.entity_ids)).size).toBe(45);
     expect(week).toMatchObject({ status: 'delivered', ads: { spend: 45 * 7, previous: { spend: 45 * 7 } } });
+  });
+
+  it('delivery in Spotlight or Trend counts: an account that served nowhere else is not told "no delivery"', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    mockRequest.mockImplementation(xAnswers([{ id: 'c1', name: 'Takeover', micro: 3_000_000, placement: 'SPOTLIGHT' }]));
+    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 21, impressions: 700, clicks: 14, conversions: 7, topCampaigns: [{ name: 'Takeover', spend: 21, conversions: 7 }] } });
+
+    // One campaign in two placements: the placements are added, not the larger one taken.
+    mockRequest.mockReset().mockImplementation(async (o: any) =>
+      isCampaignList(o) ? { data: [{ id: 'c1', name: 'Both' }] } : { data: [o.query.placement === 'SPOTLIGHT' ? nothing('c1') : campaignDays('c1', windowDays(o), 1_000_000)] });
+    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14, impressions: 1400 } });
   });
 
   it('follows the campaign list cursor; a list that does not end fails the read instead of totalling part of the account', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     mockRequest.mockImplementation(async (o: any) => {
       if (isCampaignList(o)) return o.query.cursor ? { data: [{ id: 'c2', name: 'B' }] } : { data: [{ id: 'c1', name: 'A' }], next_cursor: 'p2' };
-      return { data: (o.query.entity_ids as string[]).map((id) => campaignDays(id, windowDays(o), 1_000_000)) };
+      return { data: (o.query.entity_ids as string[]).map((id) => (o.query.placement === 'TREND' ? campaignDays(id, windowDays(o), 1_000_000) : nothing(id))) };
     });
     expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14 } });
     expect(requests().filter(isCampaignList).map((o) => o.query.cursor)).toEqual([undefined, 'p2']);

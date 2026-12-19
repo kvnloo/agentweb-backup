@@ -989,8 +989,17 @@ export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCamp
 
 const X_MICRO = 1_000_000;
 const X_STATS_IDS_PER_CALL = 20;
-/** Campaigns are listed 200 a page. Past this many pages the list is incomplete, and the read fails rather than total a part of the account. */
-const X_CAMPAIGN_PAGES = 5;
+/**
+ * X scopes a stats request to one placement, and its totals match Ads Manager only when all three are read
+ * and added together. An account that served only in Spotlight or Trend has nothing under ALL_ON_TWITTER.
+ */
+const X_STATS_PLACEMENTS = ['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND'] as const;
+/**
+ * Campaigns are listed 200 a page. Past this many pages the list is incomplete, and the read fails rather than
+ * total a part of the account. Two pages (400 campaigns) is 20 batches x 3 windows x 3 placements = 180 stats
+ * calls, inside X's 250 synchronous stats requests per user per 15 minutes.
+ */
+const X_CAMPAIGN_PAGES = 2;
 /**
  * The X web conversions this email counts: purchases, sign-ups, downloads and custom events.
  * Site visits are left out (a page view is not a conversion on the other platforms either).
@@ -1008,7 +1017,7 @@ export interface XStatsWindow {
   start: string;
   /** The day after the window's last day. */
   end: string;
-  /** X's synchronous stats response for that window and one batch of campaigns (granularity DAY, entity CAMPAIGN). */
+  /** X's synchronous stats response for that window, one batch of campaigns and one placement (granularity DAY, entity CAMPAIGN). */
   body: any;
 }
 
@@ -1110,17 +1119,21 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promi
   const ids = campaigns.map((c) => c?.id).filter((id): id is string => typeof id === 'string' && !!id);
   if (!ids.length) return { platform: 'x_ads', status: 'no_delivery' };
 
-  // Both weeks, per campaign batch, in the windows X's synchronous stats endpoint accepts. Sequential: X rate-limits stats per account.
+  // Both weeks, per campaign batch and placement, in the windows X's synchronous stats endpoint accepts. Each
+  // placement's answer is one more set of rows for the same dates, so the totals add them. Sequential: X
+  // rate-limits stats per user.
   const windows: XStatsWindow[] = [];
   for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
     for (const w of chunkDateRange(win.prevSince, addDays(win.until, 1))) {
-      const body = await call('stats', () =>
-        xAdsRequest({
-          credentials,
-          path: `/stats/accounts/${acct}`,
-          query: { entity: 'CAMPAIGN', entity_ids: ids.slice(i, i + X_STATS_IDS_PER_CALL), granularity: 'DAY', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement: 'ALL_ON_TWITTER', start_time: w.start, end_time: w.end },
-        }));
-      windows.push({ ...w, body });
+      for (const placement of X_STATS_PLACEMENTS) {
+        const body = await call('stats', () =>
+          xAdsRequest({
+            credentials,
+            path: `/stats/accounts/${acct}`,
+            query: { entity: 'CAMPAIGN', entity_ids: ids.slice(i, i + X_STATS_IDS_PER_CALL), granularity: 'DAY', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement, start_time: w.start, end_time: w.end },
+          }));
+        windows.push({ ...w, body });
+      }
     }
   }
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
