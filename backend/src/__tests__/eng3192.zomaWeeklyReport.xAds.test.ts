@@ -172,6 +172,25 @@ describe('getAdsWeeks: X Ads', () => {
     expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 14, impressions: 1400 } });
   });
 
+  it('accounts on one X login share its stats limit: one that does not fit is left out and counted, never half read', async () => {
+    // 300 campaigns = 15 batches x 3 windows x 3 placements = 135 stats calls an account.
+    const campaigns = Array.from({ length: 300 }, (_, i) => ({ id: `c${i}`, name: `C ${i}`, micro: 1_000_000 }));
+    const sameLogin = { access_token: 'enc-token-shared', access_token_secret: 'enc-secret-shared' };
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc', sameLogin), xAccount('def', sameLogin)]);
+    mockRequest.mockImplementation(xAnswers(campaigns));
+    expect((await read())[0]).toMatchObject({ status: 'delivered', ads: { spend: 300 * 7, notIncluded: 1 } });
+    expect(statsCalls()).toHaveLength(135);
+    expect(statsCalls().every((o) => String(o.path).endsWith('/abc'))).toBe(true);
+
+    // Two different X logins each have their own limit: both accounts are read in full.
+    mockRequest.mockClear();
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc'), xAccount('def')]);
+    const [both] = await read();
+    expect(both).toMatchObject({ status: 'delivered', ads: { spend: 600 * 7 } });
+    expect((both as any).ads.notIncluded).toBeUndefined();
+    expect(statsCalls()).toHaveLength(270);
+  });
+
   it('follows the campaign list cursor; a list that does not end fails the read instead of totalling part of the account', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     mockRequest.mockImplementation(async (o: any) => {

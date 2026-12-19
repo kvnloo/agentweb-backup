@@ -1001,6 +1001,12 @@ const X_STATS_PLACEMENTS = ['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND'] as const;
  */
 const X_CAMPAIGN_PAGES = 2;
 /**
+ * Stats calls one X user token may make in one pass over a user's accounts. X's limit of 250 per 15 minutes is per
+ * user, not per ad account, so several accounts on one token share it. An account that does not fit in what is
+ * left is not read: a retry would start from the first account again and run out at the same place.
+ */
+const X_STATS_CALLS_PER_TOKEN = 240;
+/**
  * The X web conversions this email counts: purchases, sign-ups, downloads and custom events.
  * Site visits are left out (a page view is not a conversion on the other platforms either).
  */
@@ -1077,7 +1083,7 @@ export function xAdsTopCampaigns(windows: XStatsWindow[], campaigns: any[], sinc
   return topThree([...byId.values()]);
 }
 
-async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
+async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsCallsLeft: Map<string, number>): Promise<PlatformWeek> {
   const [{ xAdsRequest, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
     import('../services/xAdsClient'), import('./xAdsToolkitManifest'), import('../utils/secretsManager'), import('../utils/crypto'),
   ]);
@@ -1122,9 +1128,17 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promi
   // Both weeks, per campaign batch and placement, in the windows X's synchronous stats endpoint accepts. Each
   // placement's answer is one more set of rows for the same dates, so the totals add them. Sequential: X
   // rate-limits stats per user.
+  const dateWindows = chunkDateRange(win.prevSince, addDays(win.until, 1));
+  const needed = Math.ceil(ids.length / X_STATS_IDS_PER_CALL) * dateWindows.length * X_STATS_PLACEMENTS.length;
+  const left = statsCallsLeft.get(token) ?? X_STATS_CALLS_PER_TOKEN;
+  if (needed > left) {
+    console.error(`[zoma-weekly-report] x_ads account not read: it needs ${needed} stats calls and ${left} are left for this X login in this pass`);
+    return { platform: 'x_ads', status: 'unreadable' };
+  }
+  statsCallsLeft.set(token, left - needed);
   const windows: XStatsWindow[] = [];
   for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
-    for (const w of chunkDateRange(win.prevSince, addDays(win.until, 1))) {
+    for (const w of dateWindows) {
       for (const placement of X_STATS_PLACEMENTS) {
         const body = await call('stats', () =>
           xAdsRequest({
@@ -1214,7 +1228,8 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
     // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
     await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
     // X Ads is read whatever the Zoma X flag says, like LinkedIn: a connected X account never reads as "no ad account is connected".
-    await read('x_ads', X_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => xAdsWeek(a, id, win));
+    const xStatsCallsLeft = new Map<string, number>();
+    await read('x_ads', X_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => xAdsWeek(a, id, win, xStatsCallsLeft));
     return weeks;
   },
   async sendEmail(to, subject, text, html, headers) {
