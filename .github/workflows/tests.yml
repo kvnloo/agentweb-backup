@@ -164,6 +164,7 @@ jobs:
           bash .github/scripts/staging-deploy.test.sh
           bash .github/scripts/dependabot-only-pr.test.sh
           bash .github/scripts/dependabot-integrity-check.test.sh
+          bash .github/scripts/dependabot-integrity-dispatch.test.sh
           bash .github/scripts/dependabot-config.test.sh
           bash .github/scripts/merge-evidence.test.sh
           bash .github/scripts/trunk-deploy-state.test.sh

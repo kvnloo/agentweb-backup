@@ -17,6 +17,9 @@ name: dev.md fragments
 # so the consolidate job dispatches this workflow (guard) and Build on the
 # automation branch after it opens or updates the PR. Check runs are keyed on
 # the commit, so they land on the PR's head like any other.
+#
+# ENG-3485: the same goes for the required `Dependabot Integrity Check`, which
+# comes from `pull_request_target`. It is dispatched too.
 
 on:
   pull_request:
@@ -124,7 +127,7 @@ jobs:
             every change is `dev.md` or a removed fragment.
       # ENG-3038: start the checks the PR event could not. Not on `closed` or
       # `none`: there is no new head to prove.
-      - name: Run the guard and Build on the consolidation PR head
+      - name: Run the guard, Build and the integrity check on the consolidation PR head
         if: steps.cpr.outputs.pull-request-operation == 'created' || steps.cpr.outputs.pull-request-operation == 'updated'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -132,3 +135,7 @@ jobs:
           set -euo pipefail
           gh workflow run dev-md-fragments.yml --repo "${GITHUB_REPOSITORY}" --ref automation/dev-md-consolidate
           gh workflow run tests.yml --repo "${GITHUB_REPOSITORY}" --ref automation/dev-md-consolidate
+          # ENG-3485: the required `Dependabot Integrity Check` comes from
+          # pull_request_target, which this token's PR event cannot start
+          # either. Without it the PR stays blocked.
+          gh workflow run dependabot-integrity-check.yml --repo "${GITHUB_REPOSITORY}" --ref automation/dev-md-consolidate
