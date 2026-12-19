@@ -14,6 +14,7 @@ export type SkipReason =
   | "no_email"
   | "invalid_email"
   | "do_not_contact"
+  | "replied"
   | "undeliverable"
   | "unverified"
   | "already_pushed"
@@ -41,6 +42,8 @@ export interface EligibilityContext {
    * ANOTHER list is out of reach here; that limit is documented in the design.)
    */
   suppressedEmails?: Set<string>;
+  /** ENG-3401: lower-cased emails of people kept out of automated outreach because they replied to the customer's outreach (outreachStop.stoppedEmails). */
+  stoppedEmails?: Set<string>;
 }
 
 type Lead = Record<string, any>;
@@ -65,7 +68,7 @@ export interface EligibilityResult {
 }
 
 const REASONS: SkipReason[] = [
-  "no_email", "invalid_email", "do_not_contact", "undeliverable", "unverified", "already_pushed",
+  "no_email", "invalid_email", "do_not_contact", "replied", "undeliverable", "unverified", "already_pushed",
   "created_after_start", "missing_tag", "template_syntax", "unsafe_text", "unknown_creation_time", "duplicate_in_run",
 ];
 
@@ -115,6 +118,7 @@ export function selectSmartleadLeads(leads: Lead[], ctx: EligibilityContext): El
       skip(lead, "do_not_contact");
       continue;
     }
+    if (email && ctx.stoppedEmails?.has(email)) { skip(lead, "replied"); continue; }
     if (isMarkedForCampaign(lead, ctx.campaignId)) { skip(lead, "already_pushed"); continue; }
     {
       // A lead with no creation time is an old lead; one whose time we cannot read fails closed (it may be newer than the run).

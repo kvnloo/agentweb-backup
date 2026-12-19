@@ -543,7 +543,7 @@ export async function addLeadsToList(
 function projectLeadSuppression(lead: Record<string, any>): Record<string, any> {
   const fields = ['contactStatus', 'contactStatusReason', 'contactStatusNote',
     'contactStatusUpdatedAt', 'contactStatusUpdatedBy',
-    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt'];
+    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt', 'outreachStop'];
   return Object.fromEntries(fields.filter(field => lead[field] !== undefined)
     .map(field => [field, lead[field]]));
 }
@@ -2750,7 +2750,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       {
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');
         const refusal = await outreachGateRefusal(
-          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
           opts.acknowledgeUnverified === true, { userId, unattended: opts.unattended === true },
         );
         if (refusal) return refusal;
@@ -2780,6 +2780,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           subject: draft.subject,
           html: draft.htmlContent,
           text: draft.textContent,
+          outreach: true, // ENG-3401: an email to a lead is outreach: a reply to it stops automated outreach to them (Gmail)
         });
         emailId = sendResult.messageId;
       } catch (error) {

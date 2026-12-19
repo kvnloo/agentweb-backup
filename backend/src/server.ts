@@ -1587,6 +1587,21 @@ createTestAccount().then(async () => {
         console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
       }
 
+      // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the
+      // owner. Read-only on LinkedIn. Off switch: setting linkedin_reply_watch_mode = off.
+      try {
+        const { runLinkedInReplyWatch } = await import('./cron/linkedInReplyWatchCron');
+        const LINKEDIN_REPLY_WATCH_INTERVAL_MS = 15 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('linkedInReplyWatchCron', runLinkedInReplyWatch())
+            .catch(e => console.error('[linkedInReplyWatchCron] Error:', e));
+        }, LINKEDIN_REPLY_WATCH_INTERVAL_MS);
+        console.log('[linkedInReplyWatchCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[linkedInReplyWatchCron] Failed to initialize:', error);
+      }
+
       // Onboarding stuck-user detector — DISABLED 2026-05-07. Was posting one
       // Notion oncall task per day grouped by stage. The cron itself is well-
       // designed but the broader telemetry pipeline (incl. per-event UI Error

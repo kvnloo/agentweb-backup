@@ -1204,6 +1204,13 @@ router.delete("/:orgId", async (req: Request, res: Response) => {
 
     // Delete the org
     await orgDb.deleteOrg(orgId);
+    // ENG-3401: the organisation's "replied to outreach" stop rows go with it. Best effort: logged when it fails.
+    try {
+      const { deleteScopeStops } = await import("../services/outreachStopStore");
+      await deleteScopeStops(`org:${orgId}`);
+    } catch (err) {
+      console.error(`[org] could not delete the outreach stop rows of deleted organization ${orgId}:`, (err as Error)?.name);
+    }
     // Loaded here, not at the top: the number provisioning chain reaches the Twilio and Secrets Manager clients, which the
     // org routes (and every test that mounts them) should not load unless an organization is actually deleted.
     const { releaseNumberOfDeletedOrg } = await import("../services/voice/numberProvisioning");

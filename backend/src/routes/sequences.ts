@@ -33,6 +33,7 @@ import {
   requiredChannels, leadIsReachable, skipKeyForChannels, enrollmentIdentity,
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
+import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -231,10 +232,18 @@ async function stepsReferenceForeignLinkedInAccount(
   return false;
 }
 
+/** ENG-3261: the longest note the step's account can send. LinkedIn's own maximum when no account is connected yet; the worker judges it again when it sends. */
+async function inviteNoteLimit(userId: string, step: Record<string, any>): Promise<number> {
+  const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
+  const accountId = step.linkedInAccountId || await linkedInOutreachService.resolveAccountId(userId, { ownOnly: true }).catch(() => null);
+  return accountId ? linkedInOutreachService.getInviteCharLimitForAccount(userId, accountId) : INVITE_NOTE_MAX_CHARS;
+}
+
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, status, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: a LinkedIn choice sent as null or blank is not set, never refused or stored
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
@@ -243,6 +252,8 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
     if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
     // ENG-3401: a sequence created straight into 'active' starts sending; it may not hold a token the worker would send as literal text.
@@ -289,7 +300,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
 // PUT /api/crm/sequences/:sequenceId
 router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: as on create (steps are replaced whole on update, so not set means the default)
   try {
     // ENG-2311: auto-enrolment is driven solely by autoEnrollListIds, so refusing a session
     // list HERE (the only writer besides by-list enrol, guarded below) keeps every enrol path
@@ -315,6 +327,8 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps, alreadyPinned)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
     const own = current && current.userId === authReq.user!.userId ? current : null;
     // A client may send the status back with every save: 'active' on a sequence that is active already activates nothing.

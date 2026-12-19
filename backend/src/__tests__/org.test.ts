@@ -109,6 +109,9 @@ jest.mock('../services/db', () => ({
 // guard installed in `beforeEach` is the belt to this mock's braces: it asserts the
 // absence of traffic rather than trusting that the mock registered.
 const mockSendEmail = jest.fn().mockResolvedValue({ id: 'test-email' });
+// ENG-3401: the organisation's reply-stop rows go with it.
+const mockDeleteScopeStops = jest.fn();
+jest.mock('../services/outreachStopStore', () => ({ deleteScopeStops: (...a: any[]) => mockDeleteScopeStops(...a) }));
 jest.mock('../services/chatbotService', () => ({ chatbotDb: {} }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: mockSendEmail } }));
 jest.mock('../services/subscriptionService', () => ({
@@ -973,6 +976,23 @@ describe('Organization routes', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(mockOrgs['org-1']).toBeUndefined();
+    });
+
+    it('ENG-3401: deletes the organisation\'s reply-stop rows too; a failure there is logged and the deletion still answers 200; refused deletions touch nothing', async () => {
+      mockDeleteScopeStops.mockReset().mockResolvedValue(3);
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(200);
+      expect(mockDeleteScopeStops).toHaveBeenCalledWith('org:org-1');
+      mockOrgs['org-1'] = { orgId: 'org-1', name: 'Test Org', ownerUserId: 'user-1' };
+      const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      mockDeleteScopeStops.mockRejectedValue(new Error('down'));
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(200);
+      expect(error).toHaveBeenCalled();
+      error.mockRestore();
+      mockDeleteScopeStops.mockReset();
+      mockOrgs['org-1'] = { orgId: 'org-1', name: 'Test Org', ownerUserId: 'user-1' };
+      mockUser = mockUsers['user-2'];
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(403);
+      expect(mockDeleteScopeStops).not.toHaveBeenCalled();
     });
 
     describe('with a hot-lead call number', () => {

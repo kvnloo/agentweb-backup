@@ -499,6 +499,12 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
 }
 
 async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+  // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
+  // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
+  const action = advertised.args?.action;
+  if (action !== undefined && action !== null && typeof action !== 'string') {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
+  }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);

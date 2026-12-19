@@ -71,6 +71,8 @@ export function computeExternalVersionHash(sequence: ExternalActivationSequence)
       messageText: s?.messageText,
       senderId: s?.senderId,
       linkedInAccountId: s?.linkedInAccountId,
+      linkedInAction: s?.linkedInAction,
+      onNoteRefused: s?.onNoteRefused,
       delayDays: s?.delayDays ?? null,
     })),
     audience: {

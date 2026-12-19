@@ -5,6 +5,14 @@
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// The LinkedIn account is the owner's own and the write gate has room.
+jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
+  resolveLinkedInAccountForWrite: jest.fn(async (ownerUserId: string) => ({ ownerUserId })),
+  paceLinkedInWrite: jest.fn(async () => ({ refusal: null })),
+  releaseLinkedInDailySlot: jest.fn(async () => {}),
+}));
+
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -15,6 +23,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -109,6 +118,7 @@ beforeEach(() => {
   mockLinkedIn.resolveAccountId.mockResolvedValue('account-123');
   mockDb.snoozeEnrollment.mockResolvedValue(undefined as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
 });
 

@@ -390,32 +390,44 @@ export function unsupportedVariablesError(tokens: string[], action: string): {
   };
 }
 
-export function substituteVariables(template: string, lead: Record<string, any>): string {
+const escapeForRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** {{field}}, {{alias}} or {{customFields.name}}. A name never runs into the next token, so a long run of unclosed ones costs linear time. */
+const MERGE_TOKEN = new RegExp(
+  `\\{\\{(?:(${STANDARD_FIELDS.map(escapeForRegExp).join('|')})|(${Object.keys(VARIABLE_ALIASES).map(escapeForRegExp).join('|')})|customFields\\.((?:(?!\\{\\{customFields\\.)[^}])+))\\}\\}`,
+  'g',
+);
+
+export interface SubstituteOptions {
+  /**
+   * ENG-3261, LinkedIn notes: each value on one line, without control characters; a standard field (name, company, title and the like) at most this many
+   * characters. A custom field is not capped: it is bounded by the limit of the whole text, which the caller checks after merging.
+   */
+  valueMaxChars?: number;
+  /** Told of each standard-field value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
+  onValueTooLong?: (value: string) => void;
+}
+
+/**
+ * One pass over the template: a value is put in as it is written. It is never read as a merge field itself, and `$&` or `$'` in a name stay literal.
+ */
+export function substituteVariables(template: string, lead: Record<string, any>, options: SubstituteOptions = {}): string {
   if (!template) return template;
-
-  let result = template;
-
-  // Replace standard fields: {{firstName}}, {{lastName}}, etc.
-  for (const field of STANDARD_FIELDS) {
-    const regex = new RegExp(`\\{\\{${field}\\}\\}`, 'g');
-    result = result.replace(regex, lead[field] != null ? String(lead[field]) : '');
-  }
-
-  // Replace aliased field names: {{first name}}, {{last name}}, etc.
-  for (const [alias, canonical] of Object.entries(VARIABLE_ALIASES)) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`\\{\\{${escaped}\\}\\}`, 'g');
-    result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
-  }
-
-  // Replace custom fields: {{customFields.xxx}}. A name never runs into the next token, so a long run of unclosed ones costs linear time.
-  result = result.replace(/\{\{customFields\.((?:(?!\{\{customFields\.)[^}])+)\}\}/g, (_match, fieldName) => {
+  const shown = (value: unknown, capped = true): string => {
+    if (value == null) return '';
+    const text = String(value);
+    if (!options.valueMaxChars) return text;
+    const oneLine = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!capped) return oneLine;
+    const chars = Array.from(oneLine);
+    if (chars.length > options.valueMaxChars) options.onValueTooLong?.(oneLine);
+    return chars.slice(0, options.valueMaxChars).join('').trim();
+  };
+  return template.replace(MERGE_TOKEN, (_token, field?: string, alias?: string, custom?: string) => {
+    if (field) return shown(lead[field]);
+    if (alias) return shown(lead[VARIABLE_ALIASES[alias]]);
     const customFields = lead.customFields;
-    if (customFields && typeof customFields === 'object' && fieldName in customFields) {
-      return String(customFields[fieldName]);
-    }
-    return '';
+    if (!customFields || typeof customFields !== 'object' || !((custom as string) in customFields)) return '';
+    const value = customFields[custom as string];
+    return options.valueMaxChars ? shown(value, false) : String(value); // as before: a field that is there but empty reads as written
   });
-
-  return result;
 }

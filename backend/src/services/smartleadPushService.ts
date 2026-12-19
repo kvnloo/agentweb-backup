@@ -55,6 +55,8 @@ export interface PushServiceDeps {
   crm: {
     readLeads(listId: string, after: LeadCursor | null, limit: number): Promise<{ items: Lead[]; hasMore: boolean }>;
     readLeadConsistent(listId: string, leadId: string): Promise<Lead | null>;
+    /** ENG-3401: outreachStop.stoppedEmails. */
+    outreachStopped?(userIds: string[], emails: string[]): Promise<Set<string>>;
     writeMarker: EngineDeps["writeMarker"];
   };
   smartlead: SmartleadApi;
@@ -209,7 +211,7 @@ export class SmartleadPushService {
         return fail(503, "unavailable", "Smartlead pushing is temporarily unavailable. Nothing was sent. Try again shortly.");
       }
       if (error instanceof PreviewError) {
-        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : 400;
+        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : error.code === "replied_unverified" ? 503 : 400;
         return fail(status, error.code, error.message);
       }
       if (error instanceof BusyError) return fail(429, "busy", "Several previews are running. Try again in a moment.");
@@ -256,6 +258,8 @@ export class SmartleadPushService {
         getCampaign: () => this.smartleadCall(key.key, () => this.deps.smartlead.getCampaign(apiKey, campaignId)),
         getSequences: () => this.smartleadCall(key.key, () => this.deps.smartlead.getSequences(apiKey, campaignId)),
         getCampaignMailboxes: () => this.deps.smartlead.getMailboxes(apiKey, campaignId),
+        // ENG-3401: the pusher's scopes and the list owner's, as the run reads them (and as group email does).
+        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([userId, String(list.list.userId ?? userId)], emails) } : {}),
         now: () => this.deps.now(),
         secret: this.deps.secret,
       };
@@ -616,6 +620,7 @@ export class SmartleadPushService {
         store: this.deps.db,
         readLeads: (l, a, n) => this.deps.crm.readLeads(l, a, n),
         readLeadConsistent: (l, id) => this.deps.crm.readLeadConsistent(l, id),
+        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([run.ownerId, run.pushedBy], emails) } : {}),
         writeMarker: (l, id, k, m) => this.deps.crm.writeMarker(l, id, k, m),
         smartlead: {
           // One quick retry: a POST that backs off for minutes would outlive the lease, and the markers make a resend safe anyway.
