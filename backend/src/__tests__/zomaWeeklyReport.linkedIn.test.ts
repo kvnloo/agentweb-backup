@@ -132,9 +132,9 @@ describe('getAdsWeeks: LinkedIn Ads', () => {
     expect((await read({ final: true }))[0]).toEqual({ platform: 'linkedin_ads', status: 'unreadable' });
   });
 
-  it('a connected X Ads account is named as not reported yet, never hidden', async () => {
+  it('a connected X Ads account with no usable token is "could not read", never hidden', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([{ platform: 'x_ads', account_id: 'abc', config: { ad_account_id: 'abc' } }]);
-    expect(await read()).toEqual([{ platform: 'x_ads', status: 'not_reported' }]);
+    expect(await read()).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
   });
 });
 
@@ -181,9 +181,10 @@ describe('the email', () => {
     });
   });
 
-  it('only X Ads connected: says it is connected but not reported, never "no ad account is connected"', () => {
-    const e = email([{ platform: 'x_ads', status: 'not_reported' }]);
-    expect(e.text).toContain('Your X Ads account is connected. Its numbers are not in this weekly email yet.');
+  it('only X Ads connected with no delivery: says so, never "no ad account is connected"', () => {
+    const e = email([{ platform: 'x_ads', status: 'no_delivery' }]);
+    expect(e.text).toContain('No ad delivery was recorded on your X Ads account this week.');
+    expect(`${e.text}${e.html}`).not.toContain('not in this weekly email yet');
     expect(e.text).not.toContain(NO_ACCOUNT);
     expect(e.html).not.toContain(NO_ACCOUNT);
   });

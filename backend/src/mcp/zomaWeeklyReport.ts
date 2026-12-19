@@ -114,8 +114,6 @@ const reconnectAdvice = (platform: AdPlatform) =>
   platform === 'linkedin_ads' && !linkedInAdsToolkitEnabled()
     ? 'It may need to be reconnected where you first connected LinkedIn Ads.'
     : 'It may need to be reconnected: ask your agent to run zoma_status.';
-/** A connected ad platform whose numbers this email does not report yet: say so, never "nothing is connected". */
-const notReportedLine = (platform: AdPlatform) => `Your ${PLATFORM_LABEL[platform]} account is connected. Its numbers are not in this weekly email yet.`;
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -161,9 +159,7 @@ export type PlatformWeek =
   | { platform: AdPlatform; status: 'delivered'; ads: ZomaAdsWeek }
   /** `notIncluded`: usable accounts that were not checked (beyond the per-platform limit). */
   | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number }
-  | { platform: AdPlatform; status: 'unreadable' }
-  /** Connected, but this email cannot report the platform's numbers yet (X Ads). */
-  | { platform: AdPlatform; status: 'not_reported' };
+  | { platform: AdPlatform; status: 'unreadable' };
 
 // ---- dates -----------------------------------------------------------------------------------
 
@@ -471,7 +467,6 @@ function platformHtml(week: PlatformWeek): string {
   const head = `<h3 style="margin:22px 0 2px;font-family:${ZOMA_DISPLAY_FONT};font-weight:600;color:${ZOMA_COLORS.ink};border-left:4px solid ${color};padding-left:8px">${label}</h3>`;
   if (week.status === 'no_delivery') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${escapeHtml(notCheckedLine(week.platform, week.notIncluded))}` : ''}</p>`;
   if (week.status === 'unreadable') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">We could not read your ${label} account this week. ${escapeHtml(reconnectAdvice(week.platform))}</p>`;
-  if (week.status === 'not_reported') return `${head}<p style="margin:6px 0;color:${ZOMA_COLORS.ink}">${escapeHtml(notReportedLine(week.platform))}</p>`;
   const { ads } = week;
   const insight = weekInsight(ads);
   const flags = watchFlags(ads, week.platform);
@@ -497,7 +492,6 @@ function platformText(week: PlatformWeek): string[] {
   const label = PLATFORM_LABEL[week.platform];
   if (week.status === 'no_delivery') return [label, `No ad delivery was recorded on your ${label} account this week.${week.notIncluded ? ` ${notCheckedLine(week.platform, week.notIncluded)}` : ''}`];
   if (week.status === 'unreadable') return [label, `We could not read your ${label} account this week. ${reconnectAdvice(week.platform)}`];
-  if (week.status === 'not_reported') return [label, notReportedLine(week.platform)];
   const { ads } = week;
   const insight = weekInsight(ads);
   const flags = watchFlags(ads, week.platform);
@@ -991,6 +985,142 @@ export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCamp
   return topThree([...byId.values()]);
 }
 
+// ---- X Ads -------------------------------------------------------------------------------------
+
+const X_MICRO = 1_000_000;
+/** More campaigns than this and the ranking is skipped: a top three from a partial read would be wrong. */
+const X_MAX_RANKED_CAMPAIGNS = 40;
+const X_STATS_IDS_PER_CALL = 20;
+/**
+ * The X web conversions this email counts: purchases, sign-ups, downloads and custom events.
+ * Site visits are left out (a page view is not a conversion on the other platforms either).
+ */
+const X_CONVERSION_METRICS = ['conversion_purchases', 'conversion_sign_ups', 'conversion_downloads', 'conversion_custom'];
+
+const xSeriesAt = (series: unknown, i: number): number => (Array.isArray(series) ? num(series[i]) : 0);
+/** One day's (or the one total's) conversions from X's WEB_CONVERSION metrics; each is `{ metric: [...] }`. */
+const xConversionsAt = (metrics: any, i: number): number =>
+  X_CONVERSION_METRICS.reduce((sum, key) => sum + xSeriesAt(metrics?.[key]?.metric, i), 0);
+const addDays = (iso: string, days: number) => isoDate(Date.parse(`${iso}T00:00:00Z`) + days * DAY_MS);
+
+export interface XStatsWindow {
+  /** First day of the window, YYYY-MM-DD. */
+  start: string;
+  /** The day after the window's last day. */
+  end: string;
+  /** X's synchronous stats response for that window (granularity DAY, entity ACCOUNT). */
+  body: any;
+}
+
+/**
+ * X Ads synchronous stats (granularity DAY, entity ACCOUNT) as the report's daily series. Each metric is one
+ * array with an entry per day of its window, oldest first; a null entry is a day with nothing. Spend arrives in
+ * micros of the account currency.
+ */
+export function xAdsDailyRows(windows: XStatsWindow[]): DailyInputRow[] {
+  const rows: DailyInputRow[] = [];
+  for (const w of windows ?? []) {
+    const days = eachDate(w.start, addDays(w.end, -1));
+    for (const entity of Array.isArray(w.body?.data) ? w.body.data : []) {
+      const metrics = entity?.id_data?.[0]?.metrics;
+      if (!metrics || typeof metrics !== 'object') continue;
+      days.forEach((date, i) => {
+        rows.push({
+          date,
+          spend: xSeriesAt(metrics.billed_charge_local_micro, i) / X_MICRO,
+          impressions: xSeriesAt(metrics.impressions, i),
+          clicks: xSeriesAt(metrics.clicks, i),
+          conversions: xConversionsAt(metrics, i),
+        });
+      });
+    }
+  }
+  return rows;
+}
+
+/**
+ * X Ads campaign stats (granularity TOTAL, entity CAMPAIGN; one response per window or id batch) as the
+ * report's top three campaigns by spend. A campaign whose name cannot be resolved is shown by its id.
+ */
+export function xAdsTopCampaigns(bodies: any[], campaigns: any[]): TopCampaign[] {
+  const nameById = new Map<string, string>();
+  for (const c of campaigns ?? []) {
+    if (typeof c?.id === 'string' && typeof c?.name === 'string' && c.name.trim()) nameById.set(c.id, c.name.trim());
+  }
+  const byId = new Map<string, TopCampaign>();
+  for (const body of bodies ?? []) {
+    for (const entity of Array.isArray(body?.data) ? body.data : []) {
+      const id = typeof entity?.id === 'string' ? entity.id : undefined;
+      const metrics = entity?.id_data?.[0]?.metrics;
+      if (!id || !metrics || typeof metrics !== 'object') continue;
+      const row = byId.get(id) ?? { name: nameById.get(id) ?? `Campaign ${id}`, spend: 0, conversions: 0 };
+      row.spend += xSeriesAt(metrics.billed_charge_local_micro, 0) / X_MICRO;
+      row.conversions += xConversionsAt(metrics, 0);
+      byId.set(id, row);
+    }
+  }
+  return topThree([...byId.values()]);
+}
+
+async function xAdsWeek(account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
+  const [{ xAdsRequest, xAdsListAll, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
+    import('../services/xAdsClient'), import('./xAdsToolkitManifest'), import('../utils/secretsManager'), import('../utils/crypto'),
+  ]);
+  const cfg: any = account?.config;
+  let token: string;
+  let tokenSecret: string;
+  try {
+    token = decryptPassword(String(cfg?.access_token)).password;
+    tokenSecret = decryptPassword(String(cfg?.access_token_secret)).password;
+  } catch {
+    // Permanent: the stored connection itself is the problem.
+    throw new Error('The X Ads connection could not be read: reconnect X Ads.');
+  }
+  const app = await getXAdsCredentials();
+  const credentials = { consumerKey: app.consumerKey, consumerSecret: app.consumerSecret, token, tokenSecret };
+  const acct = encodeURIComponent(accountId);
+  // X's own text can say anything; only the status decides permanence (401/403: reconnect or no access).
+  const call = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof XAdsApiError) throw new Error(`X Ads ${what} failed: HTTP ${error.status}`);
+      throw error;
+    }
+  };
+  const stats = (entity: string, ids: string[], granularity: 'DAY' | 'TOTAL', w: { start: string; end: string }) =>
+    xAdsRequest({
+      credentials,
+      path: `/stats/accounts/${acct}`,
+      query: { entity, entity_ids: ids, granularity, metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement: 'ALL_ON_TWITTER', start_time: w.start, end_time: w.end },
+    });
+
+  // Both weeks, in the windows X's synchronous stats endpoint accepts. Sequential: X rate-limits stats per account.
+  const windows: XStatsWindow[] = [];
+  for (const w of chunkDateRange(win.prevSince, addDays(win.until, 1))) {
+    windows.push({ ...w, body: await call('stats', () => stats('ACCOUNT', [accountId], 'DAY', w)) });
+  }
+  const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
+  const week = weekFromDaily(xAdsDailyRows(windows), win, { currency, conversionEvent: null, topCampaigns: [] });
+  if (!week) return { platform: 'x_ads', status: 'no_delivery' };
+  // Campaign ranking is a bonus, as for the other platforms: if it cannot be read the rest of the report still goes out.
+  try {
+    const campaigns = await xAdsListAll({ credentials, path: `/accounts/${acct}/campaigns` });
+    const ids = campaigns.map((c) => c?.id).filter((id): id is string => typeof id === 'string' && !!id);
+    if (ids.length > X_MAX_RANKED_CAMPAIGNS) throw new Error(`${ids.length} campaigns, more than the ${X_MAX_RANKED_CAMPAIGNS} this email ranks`);
+    const bodies: any[] = [];
+    for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
+      for (const w of chunkDateRange(win.since, addDays(win.until, 1))) {
+        bodies.push(await stats('CAMPAIGN', ids.slice(i, i + X_STATS_IDS_PER_CALL), 'TOTAL', w));
+      }
+    }
+    week.topCampaigns = xAdsTopCampaigns(bodies, campaigns);
+  } catch (error) {
+    console.error('[zoma-weekly-report] x ads campaign breakdown skipped:', error instanceof Error ? error.message : error);
+  }
+  return { platform: 'x_ads', status: 'delivered', ads: week };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Production wiring
 // ---------------------------------------------------------------------------------------------
@@ -1062,8 +1192,8 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
     // LinkedIn is read whatever the Zoma LinkedIn toolkit flag says: the account may have been connected in AgentWeb,
     // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
     await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
-    // X Ads has no weekly reader yet: name it, so a connected X account never reads as "no ad account is connected".
-    if (accounts.some((a) => X_ADS_PROVIDER.isAdAccount(a))) weeks.push({ platform: 'x_ads', status: 'not_reported' });
+    // X Ads is read whatever the Zoma X flag says, like LinkedIn: a connected X account never reads as "no ad account is connected".
+    await read('x_ads', X_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => xAdsWeek(a, id, win));
     return weeks;
   },
   async sendEmail(to, subject, text, html, headers) {
