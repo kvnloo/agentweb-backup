@@ -89,4 +89,22 @@ describe('ENG-3459 the two exits every Zoma tool answer passes through redact an
     expect(stripCredentials(value)).toEqual({ ...value, next: 'https://graph.facebook.com/v1/x?access_token=[redacted]&limit=5' });
     expect(new MetaToolkitRefusal('(#100) Invalid parameter').message).toBe('(#100) Invalid parameter');
   });
+
+  it('a successful read keeps customer names and links that merely look like a token', () => {
+    const value = {
+      success: true,
+      data: [{ name: 'EAABlackFriday2026Retargeting', link_data: { link: 'https://example.com/EAABlackFriday2026Landing' } }],
+    };
+    expect(stripCredentials(value)).toEqual(value);
+    expect(stripCredentials('EAABlackFriday2026Retargeting')).toBe('EAABlackFriday2026Retargeting');
+  });
+
+  it('a failure nested inside a successful batch is still scrubbed, and its siblings are not', () => {
+    const out = stripCredentials({ success: true, results: [
+      { success: false, message: `Meta said: ${TOKEN}` },
+      { success: true, name: 'EAABlackFriday2026Retargeting' },
+    ] });
+    expect(JSON.stringify(out)).not.toContain(TOKEN);
+    expect(out.results[1].name).toBe('EAABlackFriday2026Retargeting');
+  });
 });

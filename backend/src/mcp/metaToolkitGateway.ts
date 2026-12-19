@@ -426,15 +426,21 @@ const SECRET_KEYS = new Set(['access_token', 'page_access_token', 'accessToken',
 // query parameter, so strings are scrubbed too, not only credential-named keys.
 const TOKEN_IN_URL = /([?&](?:access_token|appsecret_proof|input_token)=)[^&#\s"']*/gi;
 
-export function stripCredentials<T>(value: T, depth = 0): T {
-  // ENG-3459: a token Graph echoed in prose ("Malformed access token EAAB...") is cut out too.
-  if (typeof value === 'string') return redactMetaToken(value.replace(TOKEN_IN_URL, '$1[redacted]')) as unknown as T;
+export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
+  // ENG-3459: a token Graph echoed in prose ("Malformed access token EAAB...") is cut out too, but
+  // only inside a failure result (success: false). A successful read carries the customer's own
+  // names and links, and a token-shaped pattern there rewrote "EAABlackFriday2026Retargeting".
+  if (typeof value === 'string') {
+    const scrubbed = value.replace(TOKEN_IN_URL, '$1[redacted]');
+    return (failed ? redactMetaToken(scrubbed) : scrubbed) as unknown as T;
+  }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1)) as unknown as T;
+  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
+  const inFailure = failed || (value as Record<string, unknown>).success === false;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (SECRET_KEYS.has(k)) continue;
-    out[k] = stripCredentials(v, depth + 1);
+    out[k] = stripCredentials(v, depth + 1, inFailure);
   }
   return out as T;
 }

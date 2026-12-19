@@ -5,3 +5,4 @@
 - `metaReadFailureResult` also ignores a non-string Graph message instead of rendering `[object Object]`.
 - Tests: `backend/src/__tests__/eng3459.metaReadFailureRedaction.test.ts`.
 - The same cut now also runs at the two exits every other Zoma answer passes through: the gateway's `stripCredentials` (in-band results) and the `MetaToolkitRefusal` constructor (refusals that quote Meta's message, about 20 throw sites). Non-refusal errors were already covered by `metaToolkitFailureMessage`.
+- `stripCredentials` applies the token-shaped cut only inside a failure result (`success: false`, at any depth). On every string it rewrote customer data in successful reads: a campaign named `EAABlackFriday2026Retargeting` and a landing link with an `EAA...` path segment came back as `[redacted]` (found by Opslane on the PR). The URL-form scrub still runs on every string.
