@@ -123,14 +123,17 @@ export async function runMetaAdAccountsTool(
     }
   }));
 
+  // Says so on both replies below when more accounts are connected than were read.
+  const truncation = unique.length > listed.length
+    ? { truncated: true, note: `Only the first ${MAX_AD_ACCOUNTS} of ${unique.length} connected accounts were read.` } : {};
   if (accounts.every((a) => a.status === 'UNREADABLE')) {
     // Still list the connected rows (a lone connection must not vanish), but as an in-band
     // failure: success:false keeps the call unmetered (isBillableResult) and audited as failed.
-    return { success: false, error: `Could not read from Meta: ${firstError}.`, accounts, count: accounts.length };
+    return { success: false, error: `Could not read from Meta: ${firstError}.`, accounts, count: accounts.length, ...truncation };
   }
   return {
     accounts,
     count: accounts.length,
-    ...(unique.length > listed.length ? { truncated: true, note: `Only the first ${MAX_AD_ACCOUNTS} of ${unique.length} connected accounts were read.` } : {}),
+    ...truncation,
   };
 }

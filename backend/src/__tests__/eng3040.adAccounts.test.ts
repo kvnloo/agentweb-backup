@@ -158,6 +158,15 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.count).toBe(MAX_AD_ACCOUNTS);
       expect(out.truncated).toBe(true);
     });
+
+    it('says the list was cut short even when every account that was read failed', async () => {
+      const readAccount = jest.fn().mockRejectedValue(new Error('Permissions error'));
+      const many = Array.from({ length: MAX_AD_ACCOUNTS + 1 }, (_, i) => ({ accountId: String(1000 + i) }));
+      const out: any = await runMetaAdAccountsTool('u', many, {}, { readAccount });
+      expect(out).toMatchObject({ success: false, count: MAX_AD_ACCOUNTS, truncated: true });
+      expect(out.note).toContain(`first ${MAX_AD_ACCOUNTS} of ${MAX_AD_ACCOUNTS + 1}`);
+      expect(out.error).toContain('Permissions error');
+    });
   });
 
   describe('through the toolkit gateway', () => {
