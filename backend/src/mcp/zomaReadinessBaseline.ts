@@ -100,10 +100,11 @@ export function buildReadinessBaselineReport(input: unknown): ReadinessBaselineR
   } else if (steps.length === 0) {
     blockers.push(malformed(0, 'transcript', 'empty_transcript'));
   } else {
-    steps.forEach((raw, i) => {
-      const b = classifyStep(raw, i);
+    // Index loop, not forEach: forEach skips holes, so a sparse array would read as ready.
+    for (let i = 0; i < steps.length; i++) {
+      const b = classifyStep(steps[i], i);
       if (b) blockers.push(b);
-    });
+    }
   }
 
   blockers.sort(

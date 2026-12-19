@@ -1,4 +1,4 @@
-import { ignoredReplyEventKey, INBOX_MATCH_WINDOW_MS, kindOfLemlistType, looksLikeLemlistAutoReply, parseLemlistEvent, verifyReplyAgainstInbox } from "../lemlistEvents";
+import { ignoredReplyEventKey, INBOX_MATCH_WINDOW_MS, kindOfLemlistType, looksLikeLemlistAutoReply, parseLemlistEvent, verifyReplyAgainstInbox, replyForAlert } from "../lemlistEvents";
 
 const reply = (extra: Record<string, unknown> = {}) => ({
   _id: "act_reply0001", type: "emailsReplied", campaignId: "cam_abcd1234", campaignName: "Q1", leadId: "lea_abcd1234",
@@ -395,7 +395,7 @@ describe("verifyReplyAgainstInbox (a polled reply read back from the contact's t
   const msg = (over: Record<string, unknown> = {}) => ({ type: "emailsReplied", subject: "Re: Quick question", body: "<p>Yes, call me.</p>", at: AT, ...over });
 
   it("a person's reply is real; an automatic one is an auto_reply (subject, or the text in `body`, which here is the HTML of Lemlist's `message`)", () => {
-    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real" });
+    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real", raw: "<p>Yes, call me.</p>" });
     expect(verifyReplyAgainstInbox([msg({ subject: "Automatic reply: Quick question" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "<div>I am out of the office until Monday.</div>" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "Thanks. I am currently out of the office and will return on January 5." })], AT)).toEqual({ verdict: "auto_reply" });
@@ -949,5 +949,31 @@ describe("declining counts even after an absence line", () => {
     "I'm away until Friday. I'll pass.",
   ])("counts: %s", body => {
     expect(looksLikeLemlistAutoReply("Re: Quick question", body)).toBe(false);
+  });
+});
+
+describe("replyForAlert: only the person's own words", () => {
+  it.each([
+    ["a French Outlook header block", '<p>Oui.</p><div><p><b>De :</b> Manon &lt;x@y.com&gt;<br><b>Envoyé :</b> lundi<br><b>Objet :</b> Re: hi</p></div><p>OUR EMAIL</p>', "Oui."],
+    ["a German original-message rule", "Ja, gerne.\n\n-----Ursprüngliche Nachricht-----\nOUR EMAIL", "Ja, gerne."],
+    ["a Portuguese Gmail quote", '<div>Sim.</div><div class="gmail_quote"><div>Em seg., Manon escreveu:</div>OUR EMAIL</div>', "Sim."],
+    ["an Outlook quote marked only by its border", '<div>Yes.</div><div style="border:none;border-top:solid #E1E1E1 1.0pt">OUR EMAIL</div>', "Yes."],
+    ["letters that grow when lower-cased, before a quote block", "<p>İİİİ tamam.</p><blockquote>OUR EMAIL</blockquote>", "İİİİ tamam."],
+    ["plain text with angle brackets", "We want <5 seats, not >50.", "We want <5 seats, not >50."],
+    ["plain text that quotes an address in angle brackets", "We want <5 seats, not >50.\n\nOn Mon, 1 Dec 2026, Manon <m@x.com> wrote:\n> hi", "We want <5 seats, not >50."],
+    ["a Gmail quote whose header no rule knows", '<div>Sim.</div><div class="gmail_quote"><div>cabeçalho</div>OUR EMAIL</div>', "Sim."],
+    ["character references above a quote block", "I&#39;m in&nbsp;<blockquote>OUR EMAIL</blockquote>", "I'm in"],
+  ])("reads %s", (_what, raw, words) => {
+    expect(replyForAlert(raw)).toBe(words);
+  });
+
+  it("gives nothing when nothing stands above the quote", () => {
+    expect(replyForAlert("<blockquote>OUR EMAIL</blockquote><p>below</p>")).toBeUndefined();
+    expect(replyForAlert(undefined)).toBeUndefined();
+  });
+
+  it("a delivery that carries HTML keeps the quoted email out of the words the alert gets", () => {
+    const parsed = parseLemlistEvent({ type: "emailsReplied", _id: "act_words0001", campaignId: "cam_abcd1234", leadEmail: "ann@x.com", html: "<div>Yes please.</div><blockquote><div>Manon, citado:</div>OUR EMAIL</blockquote>" });
+    expect(parsed.ok && parsed.event.replyWords).toBe("Yes please.");
   });
 });

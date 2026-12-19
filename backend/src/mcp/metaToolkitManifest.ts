@@ -159,6 +159,9 @@ function narrowDefinition(definition: any): any {
       // shape is accepted (flattenNestedCampaignCreate); the rest is one entity per call.
       const pp = props.params?.properties;
       if (pp) {
+        // Emma's inert params.confirm says writes run only through her approval-deck UI; on Zoma
+        // the top-level confirm + preview_token above is the approval, so the nested one contradicts it.
+        delete pp.confirm;
         delete pp.ad_set;
         delete pp.ads;
         delete pp.requested_ad_count;
@@ -204,7 +207,7 @@ function splitAudienceDefinitions(base: any): any[] {
  * `opts.measurementReports`: whether this caller sees the ENG-3155 report tools (resolve per user with
  * measurementReportsEnabledForUserId); default: the global flag only.
  */
-export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegistry, opts: { measurementReports?: boolean } = {}) {
+export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegistry, opts: { measurementReports?: boolean; xMedia?: boolean } = {}) {
   const metaTools = META_TOOLKIT_V1_TOOL_NAMES.map((name) => {
     const tool = registry.getTool(name);
     if (!tool) throw new Error(`Meta Toolkit manifest: tool ${name} is not registered`);
@@ -240,7 +243,7 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
     // ENG-3033: boost an Instagram post (preview → confirm; campaign, ad set and ad created PAUSED).
     ...META_BOOST_TOOL_DEFINITIONS.map((d) => JSON.parse(JSON.stringify(d))),
     // ENG-3218: zoma_custom_audiences is advertised as read / write / delete tools; the legacy name still dispatches.
-    ...zomaToolDefinitions().flatMap((d) => (d.name === CUSTOM_AUDIENCES_TOOL ? splitAudienceDefinitions(d) : [JSON.parse(JSON.stringify(d))])),
+    ...zomaToolDefinitions(undefined, opts.xMedia).flatMap((d) => (d.name === CUSTOM_AUDIENCES_TOOL ? splitAudienceDefinitions(d) : [JSON.parse(JSON.stringify(d))])),
     // ENG-3134: the one reporting tool (spend, impressions, clicks, CTR, CPC, conversions, ROAS).
     JSON.parse(JSON.stringify(ZOMA_ADS_REPORT_DEFINITION)),
     // ENG-3155: the proactive measurement report and its schedule (dark until the flag or the caller's allowlist entry).

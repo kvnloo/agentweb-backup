@@ -1,3 +1,5 @@
+import { xAdsMediaEnabled } from './zomaToolDefinitions';
+
 /**
  * "Use when…" lead-ins for the tools the Zoma MCP server advertises.
  *
@@ -99,6 +101,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   call_google_ads_reporting_api: 'asks how their Google Ads are doing, what they spent, which keywords work, or whether their Google search ads are actually running',
   // X (Twitter) Ads
   x_ads_read: 'asks about their X (Twitter) ad campaigns or how they are performing',
+  // ENG-3231: the media wording is added by zomaUseWhen() only while ZOMA_X_ADS_MEDIA_ENABLED is on.
   x_ads_write: 'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, or promote existing posts',
   // YouTube Ads
   youtube_ads_read: 'asks how their YouTube ads (video, Shorts or Demand Gen campaigns) are doing, how many views they got, or why a YouTube campaign is not delivering',
@@ -108,10 +111,21 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   linkedin_ads_write: 'wants to create, pause or turn on LinkedIn ad campaigns or ads, or change a LinkedIn campaign budget or bid',
 };
 
+/** x_ads_write while MEDIA UPLOAD / AD_POST CREATE are on: never offered while the flag is off (they would be refused). */
+const X_ADS_WRITE_MEDIA_LEAD =
+  'wants to create, pause or turn on X (Twitter) ad campaigns, change their budget or bid, promote existing posts, or upload an image or video and make an X ad post from it';
+
+/** A tool's "Use when the user …" lead-in as it is advertised now, or undefined for an unknown tool. */
+export function zomaUseWhen(name: string, env: NodeJS.ProcessEnv = process.env, xMedia: boolean = xAdsMediaEnabled(env)): string | undefined {
+  if (name === 'x_ads_write' && xMedia) return X_ADS_WRITE_MEDIA_LEAD;
+  // Own keys only: a name such as 'constructor' must not pick up a value inherited from Object.prototype.
+  return Object.prototype.hasOwnProperty.call(ZOMA_USE_WHEN, name) ? ZOMA_USE_WHEN[name] : undefined;
+}
+
 /** Prefix each known tool's description with its "Use when the user …." lead-in; other tools pass through unchanged. */
-export function withUseWhen<T extends { name?: string; description?: string }>(tools: T[]): T[] {
+export function withUseWhen<T extends { name?: string; description?: string }>(tools: T[], opts: { xMedia?: boolean } = {}): T[] {
   return tools.map((tool) => {
-    const lead = tool.name ? ZOMA_USE_WHEN[tool.name] : undefined;
+    const lead = tool.name ? zomaUseWhen(tool.name, process.env, opts.xMedia ?? xAdsMediaEnabled()) : undefined;
     if (!lead || typeof tool.description !== 'string') return tool;
     return { ...tool, description: `Use when the user ${lead}. ${tool.description}` };
   });

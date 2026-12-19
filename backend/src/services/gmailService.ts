@@ -1,3 +1,5 @@
+import { plainMailboxList } from './strictAddress';
+import { recordOutreachSent } from './outreachStopStore';
 import { getAccountById, updateAccountTokens, GmailConfig } from './connectedAccountsDb';
 import { getGmailConfig } from '../config/integrations';
 import { EmailProviderError } from './emailProviderService';
@@ -8,7 +10,11 @@ import type {
   EmailSummary,
   EmailDetail,
   EmailBatchResult,
+  SentMessageRef,
+  ThreadMessage,
 } from './emailProviderService';
+import type { gmail_v1 } from 'googleapis';
+import { htmlToPlainText } from './dripPlainTextAlternative';
 
 // ── Custom Errors ──────────────────────────────────────────────────────────
 
@@ -74,6 +80,47 @@ const refreshLocks = new Map<string, Promise<string>>();
 export type { EmailSummary, EmailDetail, EmailBatchResult } from './emailProviderService';
 
 // ── GmailService ───────────────────────────────────────────────────────────
+
+/** Longest HTML body read from a reply. A reply is text from outside, and the tag-stripping patterns it goes through are not linear. */
+const MAX_REPLY_HTML_CHARS = 8_000;
+
+/** `html` without its `<tag>...</tag>` blocks (found with indexOf, no backtracking). An unclosed block is left alone; `<header>` is not a `<head>`. */
+function dropTagBlocks(html: string, tag: string): string {
+  const lower = html.toLowerCase();
+  const isTag = (at: number) => /[\s>/]/.test(lower[at + 1 + tag.length] ?? '>');
+  let out = '';
+  let i = 0;
+  for (;;) {
+    let open = lower.indexOf(`<${tag}`, i);
+    while (open !== -1 && !isTag(open)) open = lower.indexOf(`<${tag}`, open + 1);
+    if (open === -1) return out + html.slice(i);
+    let close = lower.indexOf(`</${tag}`, open);
+    while (close !== -1 && !/[\s>]/.test(lower[close + 2 + tag.length] ?? '>')) close = lower.indexOf(`</${tag}`, close + 1);
+    if (close === -1) return out + html.slice(i);
+    out += html.slice(i, open);
+    const gt = html.indexOf('>', close);
+    if (gt === -1) return out;
+    i = gt + 1;
+  }
+}
+
+/** The reply's text without its quoted history: from the first <blockquote to the last </blockquote>, found without a backtracking pattern. */
+export function htmlReplyToText(original: string): string {
+  // Word and Outlook put thousands of characters of CSS ahead of the text: it goes first, or the cut below would keep the CSS and lose the words.
+  const html = dropTagBlocks(dropTagBlocks(original, 'head'), 'style');
+  const lower = html.toLowerCase();
+  const start = lower.indexOf('<blockquote');
+  const end = lower.lastIndexOf('</blockquote');
+  let kept = html;
+  if (start !== -1 && end > start) {
+    const close = html.indexOf('>', end);
+    kept = `${html.slice(0, start)} ${close === -1 ? '' : html.slice(close + 1)}`;
+  }
+  return htmlToPlainText(kept.slice(0, MAX_REPLY_HTML_CHARS));
+}
+
+/** What an inbound mail is judged by before its body is fetched: who wrote it, what it answers, and whether it is list mail or an automatic reply. */
+const INBOUND_HEADERS = ['From', 'In-Reply-To', 'References', 'Authentication-Results', 'List-Id', 'List-Unsubscribe', 'List-Post', 'Auto-Submitted', 'Precedence', 'X-Autoreply', 'X-Autorespond', 'X-Auto-Response-Suppress', 'Content-Type', 'Subject'];
 
 export class GmailService implements IEmailService {
 
@@ -510,6 +557,172 @@ export class GmailService implements IEmailService {
     return this.batchFetchSummaries(token, messages as Array<{ id: string; threadId: string }>);
   }
 
+  // ── Sent-message correlation (ENG-3401) ───────────────────────────────────
+
+  /** Text of a message's own parts. An attached or returned original (message/rfc822) is not its text. */
+  private collectThreadText(part: gmail_v1.Schema$MessagePart | undefined, out: { plain: string[]; html: string[]; status: string[] }): void {
+    const type = String(part?.mimeType || '').toLowerCase();
+    if (type === 'message/rfc822' || type === 'text/rfc822-headers') return;
+    if (type === 'message/delivery-status') {
+      const collect = (p: gmail_v1.Schema$MessagePart): void => {
+        out.status.push(''); // every sub-part (a per-message group, one per recipient) is its own block: blocks are separated by a blank line
+        for (const h of p.headers || []) out.status.push(`${h.name}: ${h.value}`);
+        if (p.body?.data) out.status.push(this.decodeBase64Url(p.body.data));
+        (p.parts || []).forEach(collect);
+      };
+      if (part) collect(part);
+      return;
+    }
+    if (part?.body?.data && !part.filename) {
+      if (type === 'text/plain') out.plain.push(this.decodeBase64Url(part.body.data));
+      if (type === 'text/html') out.html.push(this.decodeBase64Url(part.body.data));
+    }
+    for (const child of part?.parts || []) this.collectThreadText(child, out);
+  }
+
+  /** One Gmail message as the reply check reads it. `sentId` is the message the enrollment sent, when this is its thread. */
+  private toThreadMessage(m: gmail_v1.Schema$Message, sentId?: string): ThreadMessage {
+    const headers: Record<string, string | string[]> = {};
+    for (const h of m.payload?.headers || []) {
+      if (h.name) headers[h.name.toLowerCase()] = h.value || '';
+    }
+    const text = { plain: [] as string[], html: [] as string[], status: [] as string[] };
+    this.collectThreadText(m.payload, text);
+    const labels = m.labelIds || [];
+    return {
+      id: m.id || '',
+      isCorrelatedSend: !!sentId && m.id === sentId,
+      fromMailbox: labels.includes('SENT') || labels.includes('DRAFT'),
+      from: String(headers.from || ''),
+      subject: String(headers.subject || ''),
+      headers,
+      // Quoted history sits in <blockquote>; drop it so the quoted mail is not read as the reply.
+      bodyText: text.plain.join('\n').trim() || htmlReplyToText(text.html.join('\n')),
+      deliveryStatusText: text.status.join('\n') || undefined,
+      receivedAt: this.receivedAtIso(m.internalDate),
+      labelIds: labels,
+      authenticationResults: (m.payload?.headers || []).find((h) => h.name?.toLowerCase() === 'authentication-results')?.value || undefined,
+      toHeaders: (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'to').map((h) => h.value || ''),
+      fromHeaders: (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'from').map((h) => h.value || ''),
+    };
+  }
+
+  async getSentThread(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]> {
+    if (!ref.threadId) throw new Error('Gmail sent message has no thread id');
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.threads.get({ userId: 'me', id: ref.threadId!, format: 'full' })
+    );
+    if (!data.messages?.length) throw new Error('Gmail returned an empty thread');
+    return data.messages.map((m) => this.toThreadMessage(m, ref.messageId));
+  }
+
+  /**
+   * Mail this mailbox received from one address since a time, in any conversation. A reply that changes the subject ("Re: [EXTERNAL] ...")
+   * starts a new Gmail conversation, which the sent message's own thread never shows. At most the ten newest.
+   */
+  async findInboundFrom(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]> {
+    // The address goes into a Gmail search: only a plain address is searched for, never one that could carry search operators.
+    if (!/^[^\s()"<>{}:,;\\]+@[^\s()"<>{}:,;\\]+$/.test(query.from)) return []; // an apostrophe is part of a real address (o'brien@...) and is not a search operator
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts -in:spam`, maxResults: 10, includeSpamTrash: true })
+    );
+    const out: ThreadMessage[] = [];
+    for (const ref of data.messages || []) {
+      if (!ref.id) continue;
+      const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+      out.push(this.toThreadMessage(m));
+    }
+    return out;
+  }
+
+  /** Delivery-failure notices this mailbox received since a time (mailer-daemon / postmaster), newest first. Read-only. */
+  async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const max = Math.max(1, Math.min(query.max ?? 50, 100));
+    const out: ThreadMessage[] = [];
+    // Newest first, a page at a time: ids already handled are skipped, so a mailbox with more notices than one page still gets all of them read over the runs.
+    let pageToken: string | undefined;
+    for (let page = 0; page < 5 && out.length < max; page++) {
+      const { data } = await this.withQuotaRetry(() =>
+        gmail.users.messages.list({ userId: 'me', q: `(from:mailer-daemon OR from:postmaster) after:${after} -in:sent -in:drafts`, maxResults: 50, includeSpamTrash: true, pageToken })
+      );
+      for (const ref of data.messages || []) {
+        if (out.length >= max) break;
+        if (!ref.id || query.skip?.(ref.id)) continue;
+        const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
+        out.push(this.toThreadMessage(m));
+      }
+      pageToken = data.nextPageToken || undefined;
+      if (!pageToken) break;
+    }
+    return out;
+  }
+
+  /** The headers of mail this mailbox received since a time, newest first, without the bodies (which are read only for a reply to an email we sent). Read-only. */
+  async listInboundHeaders(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean; cut?: { value: boolean } }): Promise<ThreadMessage[]> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const max = Math.max(1, Math.min(query.max ?? 100, 200));
+    const out: ThreadMessage[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 5 && out.length < max; page++) {
+      const { data } = await this.withQuotaRetry(() =>
+        gmail.users.messages.list({ userId: 'me', q: `after:${after} -in:sent -in:drafts -in:chats -in:spam -in:trash`, maxResults: 500, pageToken })
+      );
+      for (const ref of data.messages || []) {
+        if (out.length >= max) break;
+        if (!ref.id || query.skip?.(ref.id)) continue;
+        const { data: m } = await this.withQuotaRetry(() =>
+          gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: INBOUND_HEADERS })
+        );
+        out.push(this.toThreadMessage(m));
+      }
+      pageToken = data.nextPageToken || undefined;
+      if (!pageToken) break;
+    }
+    // ENG-3401: the window was not read to its end (the message cap, or the page cap with more pages left). A message at the cap counts as a cut: it cannot be told apart.
+    if (query.cut && (out.length >= max || pageToken)) query.cut.value = true;
+    return out;
+  }
+
+  /** One message in full, by its Gmail id. Read-only. */
+  async getInboundMessage(userId: string, accountId: string, messageId: string): Promise<ThreadMessage> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' }));
+    return this.toThreadMessage(data);
+  }
+
+  /** The subject and recipients of an email this mailbox sent, by its Message-ID header; null when the Sent folder has no such message. Read-only. */
+  async getSentRecipients(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; from: string; id: string } | null> {
+    const id = String(rfc822MessageId ?? '').trim().replace(/^<|>$/g, '');
+    // The id goes into a Gmail search: only a plain Message-ID is searched for, never one that could carry search operators.
+    if (!id || id.length > 300 || !/^[^\s<>()"{}\\:]+$/.test(id)) return null;
+    const gmail = await this.getGmailClient(userId, accountId);
+    const { data } = await this.withQuotaRetry(() =>
+      gmail.users.messages.list({ userId: 'me', q: `rfc822msgid:${id} in:sent`, maxResults: 1, includeSpamTrash: true })
+    );
+    const ref = data.messages?.[0];
+    if (!ref?.id) return null;
+    const { data: m } = await this.withQuotaRetry(() =>
+      gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'metadata', metadataHeaders: ['To', 'Cc', 'Bcc', 'Subject', 'From', 'Message-ID'] })
+    );
+    // The Message-ID was written by whoever sent the notice, and Gmail's search is a query language, not an equality test: what it returns is a CANDIDATE. It counts as "this mailbox sent the
+    // cited email" only when it carries exactly one Message-ID header that is the cited id, character for character. (Otherwise a search operator that slips through the character filter could
+    // bring back an unrelated sent email, whose recipients would then be taken as proof.)
+    const ids = (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === 'message-id').map((h) => String(h.value ?? '').trim().replace(/^<|>$/g, ''));
+    if (ids.length !== 1 || ids[0] !== id) return null;
+    // And it must really be in Sent by its label, not only because the search said `in:sent` (the search text holds the stranger's id).
+    if (!(m.labelIds || []).includes('SENT')) return null;
+    const header = (name: string) => (m.payload?.headers || []).filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '').join(', ');
+    // One plainly written mailbox per entry; a quoted local part, a comment or an address inside a display name is not a recipient (see strictAddress).
+    const recipients = [header('to'), header('cc'), header('bcc')].flatMap((h) => plainMailboxList(h));
+    return { recipients: [...new Set(recipients)], subject: header('subject'), from: header('from'), id: ref.id };
+  }
+
   /**
    * Send a new email or reply to an existing thread.
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.
@@ -555,16 +768,17 @@ export class GmailService implements IEmailService {
 
     // Build RFC 2822 raw message
     const contentType = params.isHtml ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8';
+    if (/[\r\n]/.test(`${toStr}${ccStr ?? ''}${bccStr ?? ''}`)) throw new Error('A recipient address contains a line break');
     const headerLines: string[] = [
       `To: ${toStr}`,
-      `Subject: ${this.encodeMimeHeader(params.subject)}`,
+      `Subject: ${this.encodeMimeHeader(String(params.subject).replace(/[\r\n]+/g, ' '))}`, // a line break in a subject would add headers (a Bcc the recipient checks never see)
       'MIME-Version: 1.0',
       `Content-Type: ${contentType}`,
     ];
     if (ccStr) headerLines.push(`Cc: ${ccStr}`);
     if (bccStr) headerLines.push(`Bcc: ${bccStr}`);
-    if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
-    if (references) headerLines.push(`References: ${references}`);
+    if (inReplyTo) headerLines.push(`In-Reply-To: ${String(inReplyTo).replace(/[\r\n]+/g, ' ')}`);
+    if (references) headerLines.push(`References: ${String(references).replace(/[\r\n]+/g, ' ')}`);
     // ENG-2367: caller-supplied headers; CR/LF stripped so a value can't inject extra headers.
     for (const [name, value] of Object.entries(params.headers || {})) {
       const safeName = name.replace(/[^A-Za-z0-9-]/g, '');
@@ -588,6 +802,14 @@ export class GmailService implements IEmailService {
         },
       }, { signal: params.signal })
     );
+
+    // ENG-3401: an outreach send is recorded by the id Gmail gave it, with the lead addresses it went to, so a reply to it can be told from a reply to any other
+    // email, and only a lead's reply counts (not a colleague on Cc who replies to all). Nothing is added to the message. Detached and bounded: the send never waits
+    // for it, and a failed record is logged and counted, never thrown (the email went out; a reply to it then stops nobody; see the dev note).
+    if (params.outreach && result.data.id) {
+      const leads = params.outreach === true ? [params.to].flat().flatMap((t) => plainMailboxList(String(t ?? ''))) : params.outreach.leads;
+      recordOutreachSent(accountId, result.data.id, userId, leads);
+    }
 
     return {
       messageId: result.data.id || '',

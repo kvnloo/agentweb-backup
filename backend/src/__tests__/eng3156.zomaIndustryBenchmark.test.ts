@@ -16,6 +16,7 @@ import {
   parseZomaIndustryBenchmarkArgs,
   runZomaIndustryBenchmark,
   type ZomaIndustryBenchmarkDeps,
+  ZOMA_INDUSTRY_BENCHMARK_DEFINITION,
 } from '../mcp/zomaIndustryBenchmark';
 import {
   BENCHMARK_INDUSTRIES,
@@ -189,6 +190,15 @@ describe('ENG-3156 attribution on every number', () => {
 });
 
 describe('ENG-3156 industry classification', () => {
+  it('says classification reads the account\'s own ads and never visits the website', () => {
+    // The tool is annotated closed-world (openWorldHint false): the definition must not read as if
+    // Zoma browses the destination site, and must disclose the AI model call (privacy notice).
+    const text = [ZOMA_INDUSTRY_BENCHMARK_DEFINITION.description, ZOMA_INDUSTRY_BENCHMARK_DEFINITION.inputSchema.properties.industry.description].join(' ');
+    expect(text).not.toMatch(/destination website/);
+    expect(ZOMA_INDUSTRY_BENCHMARK_DEFINITION.description).toMatch(/website itself is not visited/);
+    expect(ZOMA_INDUSTRY_BENCHMARK_DEFINITION.description).toMatch(/AI model/);
+  });
+
   it('uses the classified industry and says the user can override it', async () => {
     const d = deps(report(), { industry: 'real_estate', basis: 'homes.example' });
     const r = await runZomaIndustryBenchmark(account, '123', 'u1', {}, d);

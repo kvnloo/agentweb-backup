@@ -14,6 +14,8 @@
  * (manage_crm_sequence, ENG-963/964) and must never be added to this module.
  */
 
+import { outreachGateStarted, outreachGateDateText } from "./outreachGateConfig";
+
 export interface SequenceSummaryInput {
   sequenceId?: string;
   name?: string;
@@ -22,6 +24,7 @@ export interface SequenceSummaryInput {
   steps?: unknown[];
   enrollmentTrigger?: { type?: string; listId?: string; lifecycleStage?: string };
   autoEnrollListIds?: unknown;
+  allowUnvalidated?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -34,6 +37,8 @@ export interface SequenceSummary {
   step_count: number;
   audience: string;
   is_sending: boolean;
+  allow_unvalidated: boolean;
+  sending_note?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -73,6 +78,12 @@ export function summarizeSequence(sequence: SequenceSummaryInput): SequenceSumma
     step_count: Array.isArray(sequence?.steps) ? sequence.steps.length : 0,
     audience: describeSequenceAudience(sequence),
     is_sending: sequence?.status === "active",
+    // ENG-3401: active does not mean every lead is being emailed. From the gate date on, email steps of NEWLY enrolled leads whose address has no passing validation are HELD (nothing is
+    // sent to them) unless the sequence allows unvalidated leads; leads enrolled earlier, or that came in by a form or webhook WITH an email address a person gave (even if it is later corrected), are not held; a webhook lead that came with only a LinkedIn profile is held until an address passes validation.
+    allow_unvalidated: sequence?.allowUnvalidated === true,
+    ...(sequence?.status === "active" && sequence?.allowUnvalidated !== true && outreachGateStarted()
+      ? { sending_note: `Leads enrolled from ${outreachGateDateText()} on whose address has no passing email validation are held (nothing is sent to them) until validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before that date, or that came in by a form or webhook, are not held and are still being emailed.` }
+      : {}),
     created_at: sequence?.createdAt,
     updated_at: sequence?.updatedAt,
   };

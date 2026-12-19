@@ -141,7 +141,7 @@ export class HubspotAdapter implements CrmAdapter {
         // a lead has any real content worth syncing (see the per-lead guard below).
         const listIdentityProps = new Set(
             effectiveCustomMapping
-                .filter(m => HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
+                .filter(m => m.enabled && m.direction !== 'pull' && HubspotAdapter.LIST_IDENTITY_FIELDS.has(m.agentwebField))
                 .map(m => m.crmProperty)
         );
 
@@ -567,6 +567,7 @@ export class HubspotAdapter implements CrmAdapter {
             {
                 maxBatchSize: 100,
                 concurrency: PUSH_BATCH_CONCURRENCY,
+                shouldSplit: (error) => (error as { response?: { status?: number } })?.response?.status !== 429,
                 onSplit: (n, e) => console.log(`[HubspotAdapter] batch contact upsert of ${n} failed, splitting: ${this.formatError(e)}`),
             },
         );

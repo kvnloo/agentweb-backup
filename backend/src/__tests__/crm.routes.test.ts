@@ -51,9 +51,15 @@ import { buildLemlistMarker } from '../services/lemlistMarkers';
 // Mock dependencies
 jest.mock('../services/db', () => ({
   crmDb: {
+    findAllLeadsByEmail: jest.fn().mockResolvedValue([]), // ENG-3401: the send-email route looks the address up for an undeliverable result
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the email checks read list owners in one batch; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLeadList: jest.fn(),
     deleteLeadList: jest.fn(),
     getLeadsByListId: jest.fn(),
@@ -104,12 +110,11 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  }
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/resendService', () => ({
   resendService: {
@@ -1702,6 +1707,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
@@ -1781,6 +1791,49 @@ describe('CRM Routes', () => {
         (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com', contactStatus: 'active' });
         await run('/lists/:listId/leads/:leadId/send-email', {});
         expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('ENG-3401 — an address email validation found undeliverable is not sent to', () => {
+      const send = async (lead: Record<string, unknown>, copies: Array<Record<string, unknown>> = [], lookupError?: Error) => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', name: 'L', userId: 'test-user-id' });
+        (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com', ...lead });
+        if (lookupError) (crmDb.findAllLeadsByEmail as jest.Mock).mockRejectedValue(lookupError);
+        else (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue(copies);
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'email-id-123' });
+        (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+        mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+        mockRequest.body = { senderEmail: 'sender@example.com', senderName: 'Sender Name', subject: 'Subject', htmlContent: '<p>Hi</p>' };
+        const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+        await handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      };
+      const undeliverable = { customFields: { email_validation: { status: 'undeliverable' } } };
+      afterEach(() => { (crmDb.findAllLeadsByEmail as jest.Mock).mockReset().mockResolvedValue([]); }); // a lookup failure set here must not leak into the next test
+
+      it('refuses with 409 and sends nothing (the lead\'s own result)', async () => {
+        await send(undeliverable, [{ leadId: 'lead1', listId: 'list1', userId: 'test-user-id', email: 'lead@example.com', ...undeliverable }]);
+        expect(mockResponse.status).toHaveBeenCalledWith(409);
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'undeliverable' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.updateLead).not.toHaveBeenCalled(); // the draft is kept
+      });
+
+      it('refuses when another copy of the address in another list was found undeliverable more recently', async () => {
+        await send({}, [{ leadId: 'other', listId: 'list2', userId: 'test-user-id', email: 'lead@example.com', customFields: { email_validation: { status: 'undeliverable', checkedAt: '2026-12-15T00:00:00Z' } } }]);
+        expect(mockResponse.status).toHaveBeenCalledWith(409);
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('an address nobody has validated yet is still sent by the person pressing Send', async () => {
+        await send({});
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not send when the lookup fails', async () => {
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        await send({}, [], new Error('dynamo'));
+        expect(mockResponse.status).toHaveBeenCalledWith(503);
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
       });
     });
 
@@ -2067,6 +2120,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/reply-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     const findHandler = () =>
       router.stack.find((r: any) =>
         r.route?.path === '/lists/:listId/leads/:leadId/reply-email' && r.route?.methods?.post

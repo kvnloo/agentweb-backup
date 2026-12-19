@@ -108,8 +108,14 @@ export class ApiKeyScopeConflictError extends Error {
 
 export const DEFAULT_API_KEY_SCOPES = [API_KEY_SCOPE_READ, API_KEY_SCOPE_EXECUTE];
 
+/**
+ * The scopes a key record grants. Only a record with no `scopes` attribute at all (undefined: a key from before scopes existed) gets the
+ * defaults. A stored value that is present but not a list (null, a string, an object, a set) is a malformed grant and grants nothing
+ * (ENG-3441): reading it as the defaults would hand read+execute to a key nobody granted them to.
+ */
 export function effectiveApiKeyScopes(scopes: unknown): string[] {
-  return Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : [...DEFAULT_API_KEY_SCOPES];
+  if (scopes === undefined) return [...DEFAULT_API_KEY_SCOPES];
+  return Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : [];
 }
 
 export interface ScopeDenial {

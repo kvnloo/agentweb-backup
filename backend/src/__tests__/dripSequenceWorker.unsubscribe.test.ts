@@ -5,6 +5,7 @@
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
 // Mock all external dependencies
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -14,6 +15,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     advanceEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -26,6 +28,7 @@ jest.mock('../services/resendService', () => ({
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
+    findAllLeadsByEmail: async () => [],
   },
   userDb: {
     getUserById: jest.fn(),
@@ -49,6 +52,8 @@ jest.mock('../utils/emailVariables', () => ({
   injectUnsubscribeUrl: jest.fn((s: string) => s),
   rewriteS3ImageUrls: jest.fn((s: string) => s),
   normalizeYoutubeUrls: jest.fn((s: string) => s),
+  // ENG-3401: the worker's unrenderable-step check runs for real (fixtures must be renderable).
+  unsupportedVariablesInStep: jest.requireActual('../utils/emailVariables').unsupportedVariablesInStep,
 }));
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -111,6 +116,7 @@ beforeEach(() => {
   mockEmailEventsDb.getEventsByEmailDomainAndLeadEmail.mockResolvedValue([]);
   (require('../services/settingsService').settingsService.getSetting as jest.Mock).mockResolvedValue(null);
   mockDripSequenceDb.claimEnrollment.mockResolvedValue(true);
+  mockDripSequenceDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDripSequenceDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
 });
 

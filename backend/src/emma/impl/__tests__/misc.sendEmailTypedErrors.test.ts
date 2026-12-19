@@ -17,6 +17,11 @@ jest.mock('../../../services/sendAsSender', () => ({
   sendAsSender: (...a: any[]) => mockSendAsSender(...a),
   SenderDailyLimitExceededError: MockSenderDailyLimitExceededError,
 }));
+const mockOurLeadRows = jest.fn();
+jest.mock('../../../services/contactGuard', () => ({
+  ...jest.requireActual('../../../services/contactGuard'),
+  ourLeadRowsFor: (...a: any[]) => mockOurLeadRows(...a),
+}));
 jest.mock('../../../services/emailProviderService', () => ({
   emailProviderErrorStatus: (e: any) => e?.providerStatus,
 }));
@@ -38,7 +43,8 @@ const classOf = (result: any) => {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockResolveSenderForSend.mockImplementation(async (_u: string, id: string, email: string) => ({ id, email }));
+  mockOurLeadRows.mockReset().mockResolvedValue([]);
+  mockResolveSenderForSend.mockImplementation(async (_u: string, id: string, email: string) => ({ id, email, senderProvider: ({ s1: 'resend', s2: 'gmail', s3: 'outlook' } as Record<string, string>)[id] }));
 });
 
 describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
@@ -68,6 +74,75 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
     const r = await sendEmailFromConfiguredSender('u1', valid, senders([resendSender]));
     expect(r).toMatchObject({ success: false, reason: 'daily_limit' });
     expect(classOf(r)).toBe('rate_limit');
+  });
+
+  it('what it sends to a lead of ours is marked as outreach; to anybody else it is not; when that cannot be told it is (ENG-3401)', async () => {
+    mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+    mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: { leads: ['lead@example.test'] } });
+    expect(mockOurLeadRows).toHaveBeenCalledWith(['u1'], 'lead@example.test');
+    mockOurLeadRows.mockResolvedValue([]);
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[1][2]).not.toHaveProperty('outreach');
+    mockOurLeadRows.mockRejectedValue(new Error('down'));
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+    expect(mockSendAsSender.mock.calls[2][2]).toMatchObject({ outreach: true });
+  });
+
+  it('the lead lookup never holds the send up past 1.5 s: past it the email goes, recorded as outreach (ENG-3401)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+      mockOurLeadRows.mockImplementation(() => new Promise(() => undefined)); // a lookup that hangs
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      const sending = sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+      await jest.advanceTimersByTimeAsync(1499);
+      expect(mockSendAsSender).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await sending;
+      expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: true });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('the lead lookup runs alongside the checks before the send, so it adds no wait of its own (ENG-3401)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+      const later = <T,>(ms: number, v: T) => new Promise<T>((resolve) => setTimeout(() => resolve(v), ms));
+      mockOurLeadRows.mockImplementation(() => later(1000, [{ leadId: 'l1' }]));
+      const resolveSender = mockResolveSenderForSend.getMockImplementation()!;
+      mockResolveSenderForSend.mockImplementation(async (...a: any[]) => later(1000, await resolveSender(...a)));
+      const sending = sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+      await jest.advanceTimersByTimeAsync(1001);
+      expect(mockSendAsSender).toHaveBeenCalledTimes(1); // one second, not two
+      await sending;
+      expect(mockSendAsSender.mock.calls[0][2]).toMatchObject({ outreach: { leads: [valid.to] } });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('slow checks before the send never use up the lead lookup\'s time: a non-lead is not recorded as outreach (ENG-3401)', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm1' });
+      const later = <T,>(ms: number, v: T) => new Promise<T>((resolve) => setTimeout(() => resolve(v), ms));
+      mockOurLeadRows.mockImplementation(() => later(1800, [])); // not a lead; the answer comes after 1.8 s
+      const resolveSender = mockResolveSenderForSend.getMockImplementation()!;
+      mockResolveSenderForSend.mockImplementation(async (...a: any[]) => later(2000, await resolveSender(...a))); // the checks take 2 s
+      const sending = sendEmailFromConfiguredSender('u1', valid, senders([gmailSender]));
+      await jest.advanceTimersByTimeAsync(2100);
+      await sending;
+      expect(mockSendAsSender.mock.calls[0][2]).not.toHaveProperty('outreach');
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('a sender that is not Gmail: nobody is looked up as a lead and nothing is marked as outreach (only Gmail sends are recorded) (ENG-3401)', async () => {
+    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
+    mockOurLeadRows.mockResolvedValue([{ leadId: 'l1' }]);
+    for (const sender of [resendSender, { ...gmailSender, id: 's3', senderProvider: 'outlook' }]) await sendEmailFromConfiguredSender('u1', valid, senders([sender]));
+    expect(mockOurLeadRows).not.toHaveBeenCalled();
+    for (const call of mockSendAsSender.mock.calls) expect(call[2]).not.toHaveProperty('outreach');
   });
 
   it('no senders -> no_sender classified not_found, nothing sent', async () => {

@@ -10,6 +10,7 @@
  * docs — is Meta only. On: the Google Ads implementation is listed, routed and shown again.
  */
 import { ZOMA_INDUSTRY_BENCHMARK_DEFINITION } from './zomaIndustryBenchmark';
+import type { ZomaDirectoryClient } from './zomaDirectoryClients';
 
 export const ZOMA_GOOGLE_FLAG = 'ZOMA_GOOGLE_ENABLED';
 
@@ -26,6 +27,37 @@ export const ZOMA_X_ADS_FLAG = 'ZOMA_X_ADS_ENABLED';
 
 export function xAdsToolkitEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ZOMA_X_ADS_FLAG] === 'true';
+}
+
+/**
+ * ENG-3231: X Ads ads from the user's own creative (x_ads_write MEDIA UPLOAD and AD_POST CREATE,
+ * and X as a zoma_prepare_upload destination). Its own switch, off by default, so X Ads can stay on
+ * without them. They are reachable only while X Ads itself is also on.
+ */
+export const ZOMA_X_ADS_MEDIA_FLAG = 'ZOMA_X_ADS_MEDIA_ENABLED';
+
+export function xAdsMediaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[ZOMA_X_ADS_MEDIA_FLAG] === 'true';
+}
+
+/**
+ * A comma-separated list of Zoma user ids that get the media tools while ZOMA_X_ADS_MEDIA_ENABLED is off,
+ * so the feature can be tried on one account in production before it is switched on for everyone.
+ * An empty or unset list changes nothing.
+ */
+/** X's upload limits (one definition: the upload writer enforces them and zoma_prepare_upload only offers X within them). */
+export const X_MEDIA_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const X_MEDIA_MAX_GIF_BYTES = 15 * 1024 * 1024;
+export const X_MEDIA_MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+
+export const ZOMA_X_ADS_MEDIA_USERS = 'ZOMA_X_ADS_MEDIA_USER_IDS';
+
+/** True when the media tools are on for everyone, or this user id is on the list. */
+export function xAdsMediaEnabledForUser(userId: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (xAdsMediaEnabled(env)) return true;
+  const id = String(userId ?? '').trim();
+  if (!id) return false;
+  return String(env[ZOMA_X_ADS_MEDIA_USERS] ?? '').split(/[\s,]+/).filter(Boolean).includes(id);
 }
 
 /**
@@ -61,6 +93,29 @@ export function linkedInAdsToolkitEnabled(env: NodeJS.ProcessEnv = process.env):
 /** LinkedIn Ads writes are offered: full mode only (the value "true"). */
 export function linkedInAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return linkedInAdsMode(env) === 'full';
+}
+
+/**
+ * App directories whose review of Zoma is still open. A caller connected from one of them (zomaDirectoryClients.ts:
+ * claude.ai / Claude Desktop, or ChatGPT) is not offered LinkedIn Ads even while the flag is on: no LinkedIn tools in
+ * tools/list, no routing, no LinkedIn in the server instructions or in zoma_status. Each directory's reviewers then see
+ * the tool list they scanned at submission. Every other client (Claude Code, Cursor, Codex, Databricks, Zoma tokens)
+ * gets LinkedIn. Remove a directory from this set once its verdict is in.
+ * Claude directory: submitted 2026-12-14. ChatGPT app directory: submitted 2026-12-16.
+ */
+export const LINKEDIN_HIDDEN_DIRECTORY_CLIENTS: ReadonlySet<ZomaDirectoryClient> = new Set<ZomaDirectoryClient>(['claude', 'chatgpt']);
+
+/** LinkedIn Ads is held back from callers connected from this directory (see LINKEDIN_HIDDEN_DIRECTORY_CLIENTS). */
+export function linkedInAdsHiddenFrom(directoryClient: ZomaDirectoryClient | undefined): boolean {
+  return directoryClient !== undefined && LINKEDIN_HIDDEN_DIRECTORY_CLIENTS.has(directoryClient);
+}
+
+/** LinkedIn Ads is offered to this caller: the flag is read/true and the caller's directory is not holding it back. */
+export function linkedInAdsOfferedTo(
+  caller: { directoryClient?: ZomaDirectoryClient } | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return linkedInAdsToolkitEnabled(env) && !linkedInAdsHiddenFrom(caller?.directoryClient);
 }
 
 /**
@@ -114,12 +169,12 @@ export function isAudienceWriteRequest(args: any): boolean {
 }
 
 /** Zoma tool definitions; Google mentions only while the Google provider is enabled. */
-export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
+export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xMedia: boolean = xAdsMediaEnabled()) {
   return [
     {
       name: 'zoma_status',
       description:
-        "Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
+        "Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link (a Zoma, ad platform or Stripe page). With ads_experience it also saves that answer to the user's Zoma account. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -166,7 +221,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled()) {
     {
       name: 'zoma_prepare_upload',
       description:
-        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
+        `Upload a creative (image or video) that is on the user's computer, e.g. a batch exported from Higgsfield, Midjourney or Canva. Returns a one-time upload_command (curl PUT, 15 minutes) and a file_url. Run the command with the real local path, then pass file_url as params.image_url to AD_CREATIVE UPLOAD_IMAGE or params.video_url to AD_CREATIVE UPLOAD_VIDEO${google ? ' (Meta), or as data to google_ads_write ASSET UPLOAD asset_type IMAGE/LOGO (Google Ads, images only)' : ''}${xAdsToolkitEnabled() && xMedia ? ', or as media_url to x_ads_write entity_type MEDIA, action UPLOAD (X Ads; not .webm; images up to 5 MB, GIF up to 15 MB, video up to 512 MB)' : ''}. Not needed when the file already has a public https URL (including a direct video-file link from a UGC platform or CDN); pass that URL directly. A link to a post page is not a file: download it first. One call per file.`,
       inputSchema: {
         type: 'object',
         properties: {

@@ -45,6 +45,10 @@ import { fillBlankCustomFields, phoneDedupeKey, phoneNamesConflict, phoneNameSee
 import { findPhoneMatch } from '../services/phoneLeadMatch';
 import { upsertSessionLead } from '../services/sessionUpsertService';
 import { claimLeadSubmission, completeLeadSubmission, releaseLeadSubmission, resolveSubmissionKey } from '../services/leadSubmissionIdempotency';
+import { senderAddressProblem, formatFromLine, isSenderCheckFailure } from '../services/senderAddressPolicy';
+import { leadAddressVerdicts } from '../services/contactGuard';
+import { emailTrust } from '../services/emailTrust';
+import { getGroupEmailRecipientIssue } from '../utils/groupEmailRecipientValidation';
 
 // ─── HubSpot signature helpers ────────────────────────────────────────────────
 
@@ -157,6 +161,8 @@ export async function autoEnrollLeadInSequences(
   listId: string,
   leadId: string,
   lead: { email?: string; linkedin?: string } | string,
+  /** `isNew`: the lead was created by this post. A post that merely UPDATES a lead already on the list (a cold lead imported while the sequence was a draft) is not a person giving their address. */
+  opts: { isNew?: boolean } = {},
 ): Promise<void> {
   // Channel-aware, matching the enrol routes and crm.ts's copy of this function.
   //
@@ -181,6 +187,7 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
+        ...(opts.isNew === true ? { autoEnrolled: true } : {}), // a lead that arrived by this post (ENG-3401: the outreach gate does not hold these); an update to a lead already there is held like any other
       }]);
     }
   } catch (err) {
@@ -1474,7 +1481,7 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
       // LinkedIn-only.
       void autoEnrollLeadInSequences(leadList.userId, leadList.listId, lead.leadId, {
         email: (lead as any).email ?? '', linkedin: (lead as any).linkedin ?? '',
-      });
+      }, { isNew });
 
       void (async () => {
         try {
@@ -1553,11 +1560,36 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       autoSendStatus = 'skipped_lemlist';
                     }
 
+                    // ENG-3401: nor when the address opted out on another lead of this account, or validation found it undeliverable. A check that fails sends nothing.
+                    if (!autoSendStatus) {
+                      const address = String(leadEmail).trim().toLowerCase();
+                      const verdict = getGroupEmailRecipientIssue(address) !== 'malformed' ? await leadAddressVerdicts([leadList.userId], [address]).then((m) => m.get(address)).catch(() => undefined) : undefined;
+                      if (verdict?.blocked) autoSendStatus = 'skipped_do_not_contact';
+                      else if (!verdict || verdict.unsure) autoSendStatus = 'skipped_contact_check_failed';
+                      else if ((verdict.trust === 'unvalidated' ? emailTrust(freshLead ?? lead) : verdict.trust) === 'undeliverable') autoSendStatus = 'skipped_undeliverable';
+                      if (autoSendStatus) console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${autoSendStatus}`);
+                    }
+                    // ENG-3401: a person who replied to our outreach gets no automated email, this one included: a form post proves nothing about who sent
+                    // it (anybody can post anybody's address), so it does not bring them back. When that cannot be read, nothing is sent.
+                    if (!autoSendStatus) {
+                      try {
+                        const { stoppedAmong, isStoppedLead } = await import('../services/outreachStop');
+                        if (isStoppedLead(await stoppedAmong([leadList.userId], [leadEmail]), { email: leadEmail })) {
+                          console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} replied to earlier outreach`);
+                          autoSendStatus = 'skipped_replied';
+                        }
+                      } catch (err) {
+                        console.error(`Auto send skipped: could not check whether lead ${lead.leadId} replied to earlier outreach:`, (err as Error)?.name);
+                        autoSendStatus = 'skipped_replied_unverified';
+                      }
+                    }
+
                     if (!autoSendStatus) {
                       // Resolve sender
                       const sendersResult = await agentModeService.getCrmSenders(leadList.userId);
                       let senderEmail: string | undefined;
                       let senderFromName: string | undefined;
+                      let senderProblem: string | null = null;
 
                       if (sendersResult?.success && sendersResult.senders.length > 0) {
                         const sender = (leadList.listSenderId
@@ -1591,9 +1623,13 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       } else if (!senderEmail || !senderFromName) {
                         console.error('Auto send skipped: no sender configured for user', leadList.userId);
                         autoSendStatus = 'skipped_no_sender';
+                      } else if ((senderProblem = await senderAddressProblem(leadList.userId, senderEmail, senderFromName))) {
+                        // ENG-3401: the sender address must be on one of the list owner's own sending domains; a rule that could not be read is not a refusal.
+                        autoSendStatus = isSenderCheckFailure(senderProblem) ? 'skipped_sender_check_failed' : 'skipped_sender_not_allowed';
+                        console.error(`Auto send skipped (${autoSendStatus}) for account`, leadList.userId);
                       } else {
                         try {
-                          const from = `${senderFromName} <${senderEmail}>`;
+                          const from = formatFromLine(senderEmail, senderFromName);
                           await resendService.sendEmail({
                             from,
                             to: leadEmail,

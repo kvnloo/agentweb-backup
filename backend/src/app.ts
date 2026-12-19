@@ -3,6 +3,7 @@ import { registerHotLeadCallProcessor } from './services/hotLeadCallService';
 import { evaluationAdminRoutes } from './routes/evaluation';
 import { evaluationHttpBoundary } from './middleware/evaluation';
 import express from "express";
+import { createOpenAiAppsChallengeRouter } from "./routes/openaiAppsChallenge";
 import nodePath from "path";
 import cors from "cors";
 import passport from "passport";
@@ -241,6 +242,9 @@ app.use((req, res, next) => {
   );
   next();
 });
+
+// OpenAI plugin directory domain verification (public token, plain text, no auth)
+app.use(createOpenAiAppsChallengeRouter());
 
 // Initialize MCP Server routes BEFORE global body parsers
 setupMcpServer(app);

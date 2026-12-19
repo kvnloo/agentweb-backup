@@ -2235,7 +2235,7 @@ export async function callMetaMarketingApi(
       summary += ` Budget review (${budgetAnomaly.severity}): ` + budgetAnomaly.changes.map(change =>
         `${change.field}: ${change.prior} -> ${change.proposed} minor currency units` +
         (change.ratio === null ? ' (zero prior)' : ` (${change.ratio}x)`),
-      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the increase.';
+      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the change.';
     }
     // `awaitingUserConfirmation` + `confirmationPrompt` are consumed by the agent loop
     // (collectConfirmationPrompt) to HALT the turn and surface the prompt to the user.

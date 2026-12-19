@@ -56,6 +56,11 @@ describe('validateReferralCode', () => {
       expect(validateReferralCode(code)).toEqual({ ok: false, reason: 'reserved' });
     },
   );
+  // ENG-3450: these two were refused only because the channel classifier read them off
+  // Object.prototype. The classifier no longer does, so the registry refuses them by name.
+  it.each(['constructor', '__proto__'])('refuses %s: it names an Object.prototype member', (code) => {
+    expect(validateReferralCode(code)).toEqual({ ok: false, reason: 'reserved' });
+  });
 });
 
 describe('createReferralCode', () => {

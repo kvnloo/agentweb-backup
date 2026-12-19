@@ -1,3 +1,5 @@
+import { recordSignupAttribution } from '../services/signupAttributionService';
+import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { Request, Response } from "express";
 import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
@@ -15,6 +17,7 @@ import crypto from "crypto";
 import { getTierConfig, DEFAULT_PAGES } from "../services/subscriptionService";
 import { syncNewUserToLeadList } from "../services/crmAutoSyncService";
 import { normalizeAttribution } from "../types/attribution";
+import { linkVisitorToAccount } from "../services/serverSignalEmitter";
 import { onUserRegistered } from "../services/contactCaptureHooks";
 import { isCompanyEmail } from "../utils/validation";
 import { isInitialPasswordExpired } from "../utils/secureRandom";
@@ -284,6 +287,8 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
+    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web' });
+
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
     const freeTierConfig = await getTierConfig("Free");
     await userDb.updateUser(userId, {
@@ -366,8 +371,16 @@ export const register = async (req: Request, res: Response) => {
     // must never affect the registration response the user is waiting on.
     const metaEventId = crypto.randomUUID();
     sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
-    // ENG-2738: hireemma.ai signal plan — fire-and-forget, never affects the response.
-    void emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+    // ENG-2687: stitch the browser's anonymous visitorId to the new account, then
+    // ENG-2738: the hireemma.ai registration signal. Both fire-and-forget and never affect the
+    // response. Serialized, as on login, so the registration write always lands last on the
+    // account row; concurrent writes let the link's props overwrite `method`.
+    const registrationVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount(newUser, "registration_completed", registrationVisitorId).catch(() => false);
+      // Same stored createdAt as the link above, so both writes key the same account row (Opslane P1).
+      await emitAppSignal({ userId, createdAt: newUser.createdAt || new Date().toISOString() }, "registration_completed", { method: "password" });
+    })().catch(() => undefined);
 
     res.status(201).json({
       token,
@@ -447,6 +460,7 @@ export const login = async (req: Request, res: Response) => {
       // Don't fail login if lastLoginTime update fails
     }
 
+
     const jwtPayload = {
       userId: user.userId,
       email: user.email,
@@ -461,7 +475,15 @@ export const login = async (req: Request, res: Response) => {
     );
 
     void emitActivationLogin(user.userId);
-    void emitAppSignal(user as any, "login", { method: "password" });
+    // ENG-2687: an authenticated identify links this browser's visitorId to the account.
+    // Serialized before the login signal (both fire-and-forget) so the login write always lands
+    // last on the account row; concurrent writes let lead_identified overwrite login (Opslane P1).
+    const loginUser = user;
+    const loginVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount({ userId: loginUser.userId, createdAt: loginUser.createdAt }, "lead_identified", loginVisitorId).catch(() => false);
+      await emitAppSignal(loginUser as any, "login", { method: "password" });
+    })().catch(() => undefined);
 
     const { password: _, ...userWithoutPassword } = user;
     res.json({
@@ -638,6 +660,9 @@ export const googleCallback = async (
             null
           );
         }
+
+        // Same rule as the signupSource stamped on this account just below: a Zoma sign-up here came through an MCP client's connect page.
+        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp' });
 
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
         // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).

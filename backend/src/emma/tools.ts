@@ -3719,7 +3719,7 @@ emmaToolRegistry.register({
         },
         include_all_fields: {
           type: 'boolean',
-          description: 'If true, each lead also includes notes, linkedin, customFields, enrichmentMetadata, createdAt and updatedAt. Use for exports (e.g. CSV) instead of calling get_lead_details per lead.'
+          description: 'If true, each lead also includes notes, linkedin, customFields, enrichmentMetadata, createdAt and updatedAt. Use for exports (e.g. CSV) instead of calling get_lead_details per lead. An email address in enrichmentMetadata is NOT verified just because it is listed or marked grounded: call it verified only when find_or_lookup_email said verified: true or the lead has an email validation result of deliverable that is not marked catch-all.'
         }
       },
       required: ['list_id']
@@ -3742,7 +3742,7 @@ emmaToolRegistry.register({
   name: 'search_leads',
   definition: {
     name: 'search_leads',
-    description: 'Find leads matching structured field-level criteria within one or more lead lists. Pass list_id for a single list (legacy) or list_ids for up to 5 lists at once — each returned lead carries its listId/listName so you can attribute results. Supports standard fields (email, firstName, lastName, company, title, phone, notes, linkedin, status, dealValue, dealCurrency, createdAt, updatedAt), ICP fields (icpScore, icpMatch), engagementCount, custom field names, and dot-notation paths (e.g. "customFields.createdAt"). Use greater_than/less_than with ISO date strings for date filtering. All filters use AND logic. Optionally combine with a keyword search across all fields. Filters are optional for list-scoped reads: passing list_id or list_ids with filters: [] (and no search) returns the leads of those lists page by page — follow next_cursor via cursor to read every page. A call with no filters, no search and no list_id/list_ids is rejected. For cross-CRM strategic questions ("who should I reach out to?"), prefer ask_crm. Each returned lead also carries `enrichmentMetadata`: a per-field provenance map (keyed by field name, including enriched custom fields like `funding_stage`, `revenue_range`/`arr`, `tech_stack`) with `source` (web_search/api/linkedin/manual/llm), `provider` (e.g. apollo, llm_web_search, enrich.so, unipile, enigma), `sourceUrl`/`sourceQuote` for web-sourced values, `confidence` (high/medium/low), and `enrichedAt`. When the user asks about enriched values across leads (e.g. "what is the funding stage for each lead?"), USE THIS to report the source and confidence per value — present a table with the value alongside its provider/source and confidence rather than stating values as bare fact, and explicitly caveat medium/low-confidence or web-sourced values. Each meta entry also carries `grounding`: "grounded" = the value was verified against a real fetched source (safe to state plainly); "web-unverified" = from a web source that could not be confirmed; "ai-knowledge" = the AI asserted it from its own general knowledge with no source found. NEVER state a "web-unverified" or "ai-knowledge" value as established fact — flag it as unverified and say which (e.g. "Series C (unverified — from an unconfirmed web source)" or "Series C (unverified — from AI general knowledge, no source found)"). A field with no entry in enrichmentMetadata was entered manually or imported, not enriched. Enigma card revenue (`card_revenue_12m`, `card_revenue_period_end`, `card_revenue_yoy_growth`; provider "enigma") is card spend on US consumer and small-business cards over the 12 months ending the meta `asOf` date — ALWAYS call it "card revenue" with that date (e.g. "$4.2M card revenue, 12 months to May 2026"), NEVER "revenue" or total revenue; it excludes corporate-card, invoice and cash sales and is a floor for B2B or mixed businesses. `card_revenue_yoy_growth` is a signed change versus the same 12 months a year earlier (0.07 = up 7%, -0.61 = down 61%), not a ratio.',
+    description: 'Find leads matching structured field-level criteria within one or more lead lists. Pass list_id for a single list (legacy) or list_ids for up to 5 lists at once — each returned lead carries its listId/listName so you can attribute results. Supports standard fields (email, firstName, lastName, company, title, phone, notes, linkedin, status, dealValue, dealCurrency, createdAt, updatedAt), ICP fields (icpScore, icpMatch), engagementCount, custom field names, and dot-notation paths (e.g. "customFields.createdAt"). Use greater_than/less_than with ISO date strings for date filtering. All filters use AND logic. Optionally combine with a keyword search across all fields. Filters are optional for list-scoped reads: passing list_id or list_ids with filters: [] (and no search) returns the leads of those lists page by page — follow next_cursor via cursor to read every page. A call with no filters, no search and no list_id/list_ids is rejected. For cross-CRM strategic questions ("who should I reach out to?"), prefer ask_crm. Each returned lead also carries `enrichmentMetadata`: a per-field provenance map (keyed by field name, including enriched custom fields like `funding_stage`, `revenue_range`/`arr`, `tech_stack`) with `source` (web_search/api/linkedin/manual/llm), `provider` (e.g. apollo, llm_web_search, enrich.so, unipile, enigma), `sourceUrl`/`sourceQuote` for web-sourced values, `confidence` (high/medium/low), and `enrichedAt`. When the user asks about enriched values across leads (e.g. "what is the funding stage for each lead?"), USE THIS to report the source and confidence per value — present a table with the value alongside its provider/source and confidence rather than stating values as bare fact, and explicitly caveat medium/low-confidence or web-sourced values. Each meta entry also carries `grounding`: "grounded" = the value was verified against a real fetched source (safe to state plainly); "web-unverified" = from a web source that could not be confirmed; "ai-knowledge" = the AI asserted it from its own general knowledge with no source found. NEVER state a "web-unverified" or "ai-knowledge" value as established fact — flag it as unverified and say which (e.g. "Series C (unverified — from an unconfirmed web source)" or "Series C (unverified — from AI general knowledge, no source found)"). A field with no entry in enrichmentMetadata was entered manually or imported, not enriched. Enigma card revenue (`card_revenue_12m`, `card_revenue_period_end`, `card_revenue_yoy_growth`; provider "enigma") is card spend on US consumer and small-business cards over the 12 months ending the meta `asOf` date — ALWAYS call it "card revenue" with that date (e.g. "$4.2M card revenue, 12 months to May 2026"), NEVER "revenue" or total revenue; it excludes corporate-card, invoice and cash sales and is a floor for B2B or mixed businesses. `card_revenue_yoy_growth` is a signed change versus the same 12 months a year earlier (0.07 = up 7%, -0.61 = down 61%), not a ratio. An email address in enrichmentMetadata is NOT verified just because it is listed or marked grounded: call it verified only when find_or_lookup_email said verified: true or the lead has an email validation result of deliverable that is not marked catch-all.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3866,7 +3866,7 @@ emmaToolRegistry.register({
   name: 'get_lead_details',
   definition: {
     name: 'get_lead_details',
-    description: 'Get full details for a single lead including all fields, ICP match info, email drafts, and recent engagement history. Also returns `lead.enrichmentMetadata`: a per-field provenance map (keyed by field name, including custom fields like `funding_stage`, `revenue_range`/`arr`, `tech_stack`) describing where each enriched value came from — `source` (web_search/api/linkedin/manual/llm), `provider` (e.g. apollo, llm_web_search, enrich.so, unipile, enigma), `sourceUrl` and `sourceQuote` for web-sourced values, `confidence` (high/medium/low), and `enrichedAt` (ISO timestamp). USE THIS to answer "where does this data come from / how accurate is it?" — cite the provider, source URL, and confidence rather than guessing. Each meta entry also carries `grounding`: "grounded" = verified against a real fetched source (safe to state plainly); "web-unverified" = from a web source that could not be confirmed; "ai-knowledge" = the AI asserted it from its own general knowledge with no source found. NEVER state a "web-unverified" or "ai-knowledge" value as established fact — flag it as unverified and name which (e.g. "unverified — from an unconfirmed web source" / "unverified — from AI general knowledge, no source found"), alongside the confidence. Fields with no entry in enrichmentMetadata were entered manually or imported, not enriched. Enigma card revenue (`card_revenue_12m`, `card_revenue_period_end`, `card_revenue_yoy_growth`; provider "enigma") is card spend on US consumer and small-business cards over the 12 months ending the meta `asOf` date — ALWAYS call it "card revenue" with that date (e.g. "$4.2M card revenue, 12 months to May 2026"), NEVER "revenue" or total revenue; it excludes corporate-card, invoice and cash sales and is a floor for B2B or mixed businesses. `card_revenue_yoy_growth` is a signed change versus the same 12 months a year earlier (0.07 = up 7%, -0.61 = down 61%), not a ratio. Also returns `lead.linkedInConnectionStatus`: if the lead has a LinkedIn URL, this field indicates whether they are a 1st-degree connection (`isConnected: true/false`), and if connected, when they connected (`connectedAt` ISO string, `connectedAtTimestamp` UNIX milliseconds). Returns `null` if the lead has no LinkedIn URL. Use this to decide whether to send a connection invite vs. a direct message.',
+    description: 'Get full details for a single lead including all fields, ICP match info, email drafts, and recent engagement history. Also returns `lead.enrichmentMetadata`: a per-field provenance map (keyed by field name, including custom fields like `funding_stage`, `revenue_range`/`arr`, `tech_stack`) describing where each enriched value came from — `source` (web_search/api/linkedin/manual/llm), `provider` (e.g. apollo, llm_web_search, enrich.so, unipile, enigma), `sourceUrl` and `sourceQuote` for web-sourced values, `confidence` (high/medium/low), and `enrichedAt` (ISO timestamp). USE THIS to answer "where does this data come from / how accurate is it?" — cite the provider, source URL, and confidence rather than guessing. Each meta entry also carries `grounding`: "grounded" = verified against a real fetched source (safe to state plainly); "web-unverified" = from a web source that could not be confirmed; "ai-knowledge" = the AI asserted it from its own general knowledge with no source found. NEVER state a "web-unverified" or "ai-knowledge" value as established fact — flag it as unverified and name which (e.g. "unverified — from an unconfirmed web source" / "unverified — from AI general knowledge, no source found"), alongside the confidence. Fields with no entry in enrichmentMetadata were entered manually or imported, not enriched. Enigma card revenue (`card_revenue_12m`, `card_revenue_period_end`, `card_revenue_yoy_growth`; provider "enigma") is card spend on US consumer and small-business cards over the 12 months ending the meta `asOf` date — ALWAYS call it "card revenue" with that date (e.g. "$4.2M card revenue, 12 months to May 2026"), NEVER "revenue" or total revenue; it excludes corporate-card, invoice and cash sales and is a floor for B2B or mixed businesses. `card_revenue_yoy_growth` is a signed change versus the same 12 months a year earlier (0.07 = up 7%, -0.61 = down 61%), not a ratio. Also returns `lead.linkedInConnectionStatus`: if the lead has a LinkedIn URL, this field indicates whether they are a 1st-degree connection (`isConnected: true/false`), and if connected, when they connected (`connectedAt` ISO string, `connectedAtTimestamp` UNIX milliseconds). Returns `null` if the lead has no LinkedIn URL. Use this to decide whether to send a connection invite vs. a direct message. An email address in enrichmentMetadata is NOT verified just because it is listed or marked grounded: call it verified only when find_or_lookup_email said verified: true or the lead has an email validation result of deliverable that is not marked catch-all.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4386,13 +4386,17 @@ emmaToolRegistry.register({
         lead_id: {
           type: 'string',
           description: 'The ID of the lead to send the email to'
+        },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'Set true ONLY after the user has said, in their own message, that they want to send to a lead whose email address is not verified (or from a young sending domain with no warm-up). A first call that needs this answers with the numbers to show the user. Never set it on your own, and never set it for a whole batch on the strength of one yes: each answer covers what the user was shown.'
         }
       },
       required: ['list_id', 'lead_id']
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId);
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true, unattended: context?.isUnattendedRun === true });
   }
 });
 
@@ -4431,6 +4435,10 @@ emmaToolRegistry.register({
           type: 'string',
           description: 'Alias for text — the plain-text email body. Use this if you are not providing html.'
         },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'Set true ONLY after the user has said, in their own message, that they want to send to a recipient that is not email-verified (or from a young sending domain with no warm-up) after you told them the exact numbers. Never set it on your own.'
+        },
         sender_id: {
           type: 'string',
           description: 'Optional sender to send from. Accepts the sender\'s email address, its from-name, the keyword "gmail" or "outlook" (to use the corresponding connected-mailbox sender), or the internal id. Omit to use the user\'s default configured sender. If the value does not match any configured sender, the tool returns the list of available senders (each marked [gmail], [outlook] or [resend]) — relay those options to the user rather than claiming no sender exists.'
@@ -4449,6 +4457,8 @@ emmaToolRegistry.register({
       text: args.text,
       body: args.body,
       senderId: args.sender_id,
+      acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
+      unattended: context?.isUnattendedRun === true,
     });
   }
 });
@@ -6733,7 +6743,7 @@ emmaToolRegistry.register({
       '  \u2022 search \u2014 find emails by query. Gmail syntax: "from:alice@example.com subject:invoice newer_than:7d is:unread has:attachment"\n' +
       '  \u2022 list   \u2014 list recent emails from a folder (INBOX, SENT, TRASH, SPAM, or custom label)\n' +
       '  \u2022 get    \u2014 read full body of one or more emails using message_ids from search/list results\n' +
-      '  \u2022 send   \u2014 send a new email or reply to an existing thread',
+      '  \u2022 send   \u2014 send a new email or reply to an existing thread. A successful send means the provider ACCEPTED the message, not that it was delivered: bounces arrive later, so never call it delivered. Recipients that are CRM leads without email verification need the user\'s yes first (see acknowledge_unverified).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -6785,6 +6795,10 @@ emmaToolRegistry.register({
           type: ['string', 'array'],
           items: { type: 'string' },
           description: 'send action \u2014 BCC recipient(s)'
+        },
+        acknowledge_unverified: {
+          type: 'boolean',
+          description: 'send action only \u2014 set true ONLY after the user has said, in their own message, that they want to send to recipients that are not email-verified (or from a young sending domain with no warm-up) after you told them the exact numbers. Never set it on your own.'
         },
         reply_to_message_id: {
           type: 'string',
@@ -6846,24 +6860,62 @@ emmaToolRegistry.register({
           if (!args.subject) return { error: 'send action requires a "subject" parameter.' };
           if (!args.body) return { error: 'send action requires a "body" parameter.' };
           // ENG-673: an address-only send must not reach a contact marked do-not-contact (this path skips sendAsSender).
-          const { blockedRecipients, blockedMessage, unverifiedContactError } = await import('../services/contactGuard');
+          const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../services/contactGuard');
           let blocked: string[];
           try {
             blocked = await blockedRecipients([userId, ownerUserId], args.to, args.cc, args.bcc);
           } catch (e) {
             console.error('[Emma] do-not-contact check failed, not sending:', e);
-            return { error: unverifiedContactError };
+            return { error: contactCheckFailureMessage(e) };
           }
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
+          // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
+          // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
+          // ENG-3401: nobody who replied to our outreach is written to, attended or not: a person brings them back on the contact page first.
+          {
+            const { outreachGateRefusal } = await import('../services/outreachReadiness');
+            let sender: any;
+            try {
+              const { loadSenderConfig } = await import('../services/crmSenderService');
+              const senders = (await loadSenderConfig(ownerUserId).catch(() => null))?.senders ?? [];
+              sender = senders.find((s: any) => String(s.email ?? '').toLowerCase() === String(args.account_id ?? '').toLowerCase());
+            } catch { /* no sender config: the age of the sending domain is then not checked */ }
+            const refusal = await outreachGateRefusal({
+              userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
+              senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
+              warmupStartedAt: sender?.warmupStartedAt,
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
+            if (refusal) {
+              return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
+            }
+          }
+          // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
+          let unsubscribe: { body: string; headers?: Record<string, string> };
+          try {
+            const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
+            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html });
+          } catch (e) {
+            console.error('[Emma] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+            return { success: false, blocked: true, error: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.', reason: 'unsubscribe_unavailable' };
+          }
+          // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
+          {
+            const { reserveDirectSend } = await import('../services/directSendCap');
+            const capRefusal = await reserveDirectSend(ownerUserId, args.account_id, [args.to, args.cc, args.bcc]);
+            if (capRefusal) return { success: false, blocked: true, error: capRefusal.message, reason: capRefusal.code };
+          }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,
             subject: args.subject,
-            body: args.body,
+            body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
+            ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
             cc: args.cc,
             bcc: args.bcc,
             replyToMessageId: args.reply_to_message_id,
             isHtml: args.is_html,
           });
+          const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 
@@ -7117,7 +7169,7 @@ emmaToolRegistry.register({
 
 Returns: runId, processedCount (the 2 sampled leads), and samples — each with leadId, enrichedFields, and unverifiedFields. In enrichedFields a missing value means nothing was found; tell the user "not found" rather than showing null. Show the samples and ask the user to confirm before calling enrich_leads_execute.
 
-IMPORTANT — data accuracy / unverifiedFields: unverifiedFields lists the fields in this sample whose value is low-confidence or unverified (could not be confirmed against a real fetched source). These values may be wrong — for example a small company's funding_stage guessed from the web. Do NOT state unverified values as established fact. When you present them, caveat them explicitly. Use unverifiedProvenance (a per-field map) to say WHY: "ai-knowledge" means the value came from the AI's own general knowledge with no source found (e.g. "funding_stage: Series C (unverified — from AI knowledge, no source found; please confirm)"); "web-unverified" means it came from a web source the fact-check couldn't confirm (e.g. "funding_stage: Series C (unverified — from an unconfirmed web source; please confirm)"). If a field is in unverifiedFields but not in unverifiedProvenance, caveat it generically as unverified. Fields NOT in unverifiedFields are high-confidence (verified against a real source) and can be stated plainly. If the user questions or corrects an unverified value, accept the correction gracefully and explain it came from a low-confidence source.
+IMPORTANT — data accuracy / unverifiedFields: unverifiedFields lists the fields in this sample whose value is low-confidence or unverified (could not be confirmed against a real fetched source). These values may be wrong — for example a small company's funding_stage guessed from the web. Do NOT state unverified values as established fact. When you present them, caveat them explicitly. Use unverifiedProvenance (a per-field map) to say WHY: "ai-knowledge" means the value came from the AI's own general knowledge with no source found (e.g. "funding_stage: Series C (unverified — from AI knowledge, no source found; please confirm)"); "web-unverified" means it came from a web source the fact-check couldn't confirm (e.g. "funding_stage: Series C (unverified — from an unconfirmed web source; please confirm)"). If a field is in unverifiedFields but not in unverifiedProvenance, caveat it generically as unverified. Fields NOT in unverifiedFields are high-confidence (verified against a real source) and can be stated plainly, EXCEPT an email address: not being listed does not make an address verified (it may be only a guess); only a verified: true from find_or_lookup_email or an email validation result of deliverable (that is not marked catch-all) does. If the user questions or corrects an unverified value, accept the correction gracefully and explain it came from a low-confidence source.
 
 IMPORTANT — identity resolution failures: If processedCount is 0 and failureBreakdown.identityResolutionFailed > 0, the sampled leads could not be matched to a real person/company. The engine already attempts a contextual LinkedIn search for name-only leads using the lead list's name/description (e.g. a "YC Poker Night" list disambiguates common names), so a failure here means even that fell short for the sample. Before declaring the list unenrichable: (1) if the leads have at least a full name but no email/LinkedIn/company, a contextual LinkedIn search needs a connected LinkedIn account — if the user has none, tell them connecting one (or adding email/LinkedIn/company to the list) would let enrichment resolve these leads; (2) the list name/description is the disambiguation signal, so a vague list name reduces match rate. If the leads truly lack any full name (only partial data), the list is genuinely unenrichable — tell the user clearly and do NOT call enrich_leads_execute for it. Otherwise, surface the above options rather than flatly refusing. Skip it and continue with the other lists either way.
 
@@ -7260,6 +7312,8 @@ emmaToolRegistry.register({
     description: `Enrich a single CRM lead with custom fields on demand, without running a whole-list job.
 
 Use this when the user wants specific missing information filled on one lead (e.g. "find this person's LinkedIn headline and company size"). It runs the V3 enrichment engine on a batch of one. The response includes enrichedValues — a map of field name to the found value (null if nothing was found). Values are also persisted to the lead. Always show enrichedValues to the user; if a value is null, say nothing was found for that field. The response also includes enrichmentMetadata — a per-field provenance map (source, provider, sourceUrl/sourceQuote, confidence high/medium/low, enrichedAt, and a grounding field). Cite the source and confidence for each value, and explicitly caveat web-sourced or medium/low-confidence values (e.g. a funding stage found via web search) rather than stating them as established fact. Use grounding to be specific: "grounded" = verified against a real source (safe to state); "web-unverified" = from an unconfirmed web source; "ai-knowledge" = asserted from the AI's own general knowledge with no source found — flag these last two as unverified and name which.
+
+An email address this fills is NOT verified just because it was found: a provider may have guessed it. Call it verified only when find_or_lookup_email says verified: true or the lead has an email validation result of deliverable that is not marked catch-all.
 
 output_fields: one entry per field to populate, each with a snake_case "name", an "instruction" describing what to find, and an optional "overwrite_policy" (defaults to fill_if_empty; use always_overwrite to refresh a field that already has a value). If the result includes fieldRemaps, tell the user which requested fields were mapped onto existing CRM columns to avoid duplicates.`,
     inputSchema: {

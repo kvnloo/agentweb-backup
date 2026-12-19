@@ -50,6 +50,7 @@ const upload = multer({
 // Initialize GCS with service account credentials
 import { getGCSPPrivateKey } from '../utils/secretsManager';
 import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
+import { senderAddressProblem, sendSenderRefusal } from '../services/senderAddressPolicy';
 
 // For Elastic Beanstalk deployment:
 // 1. Replace all newlines in the private key with [NEWLINE]
@@ -572,6 +573,12 @@ router.put('/:id/email-sender', authenticateToken, async (req: AuthRequest, res:
 
     if (task.userId !== userId) {
       return res.status(403).json({ message: 'Access denied' });
+    }
+
+    // ENG-3401: a sender address must be on one of this account's own sending domains (clearing it is always allowed).
+    if (emailSender) {
+      const problem = await senderAddressProblem(userId, emailSender, fromName);
+      if (problem) return sendSenderRefusal(res, problem.replace(/^Not sent: /, 'Not saved: '));
     }
 
     // Update the task's email sender and from name
