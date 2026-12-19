@@ -64,3 +64,29 @@ describe('ENG-3459 redactMetaToken', () => {
     }
   });
 });
+
+describe('ENG-3459 the two exits every Zoma tool answer passes through redact an echoed token', () => {
+  // Required lazily so the gateway's imports load only for these cases.
+  const { stripCredentials } = require('../mcp/metaToolkitGateway');
+  const { MetaToolkitRefusal } = require('../mcp/metaToolkitErrors');
+
+  it('a refusal built from Meta\'s message does not carry the token', () => {
+    const refusal = new MetaToolkitRefusal(`Could not read catalogs from Meta: Malformed access token ${TOKEN}.`);
+    expect(refusal.message).not.toContain(TOKEN);
+    expect(refusal.message).toBe('Could not read catalogs from Meta: Malformed access token [redacted]');
+    expect(refusal).toBeInstanceOf(Error);
+    expect(refusal.name).toBe('MetaToolkitRefusal');
+  });
+
+  it('an in-band result carrying the token in prose, at any depth, is scrubbed', () => {
+    const out = stripCredentials({ success: false, message: `Meta said: ${TOKEN}`, results: [{ message: `Malformed access token ${TOKEN}` }] });
+    expect(JSON.stringify(out)).not.toContain(TOKEN);
+    expect(out.results[0].message).toBe('Malformed access token [redacted]');
+  });
+
+  it('the URL-form scrub and ordinary values are unchanged', () => {
+    const value = { next: 'https://graph.facebook.com/v1/x?access_token=abc&limit=5', name: 'Spring sale', id: '120210000000000001', spend: 12.5 };
+    expect(stripCredentials(value)).toEqual({ ...value, next: 'https://graph.facebook.com/v1/x?access_token=[redacted]&limit=5' });
+    expect(new MetaToolkitRefusal('(#100) Invalid parameter').message).toBe('(#100) Invalid parameter');
+  });
+});

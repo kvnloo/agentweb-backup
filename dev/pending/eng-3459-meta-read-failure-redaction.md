@@ -4,3 +4,4 @@
 - `redactMetaToken` in `utils/metaReadErrorClass.ts` now cuts the token out of the message in both builders. Classification and the reconnect / permission guidance are unchanged.
 - `metaReadFailureResult` also ignores a non-string Graph message instead of rendering `[object Object]`.
 - Tests: `backend/src/__tests__/eng3459.metaReadFailureRedaction.test.ts`.
+- The same cut now also runs at the two exits every other Zoma answer passes through: the gateway's `stripCredentials` (in-band results) and the `MetaToolkitRefusal` constructor (refusals that quote Meta's message, about 20 throw sites). Non-refusal errors were already covered by `metaToolkitFailureMessage`.

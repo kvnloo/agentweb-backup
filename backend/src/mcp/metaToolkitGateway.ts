@@ -12,6 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -426,7 +427,8 @@ const SECRET_KEYS = new Set(['access_token', 'page_access_token', 'accessToken',
 const TOKEN_IN_URL = /([?&](?:access_token|appsecret_proof|input_token)=)[^&#\s"']*/gi;
 
 export function stripCredentials<T>(value: T, depth = 0): T {
-  if (typeof value === 'string') return value.replace(TOKEN_IN_URL, '$1[redacted]') as unknown as T;
+  // ENG-3459: a token Graph echoed in prose ("Malformed access token EAAB...") is cut out too.
+  if (typeof value === 'string') return redactMetaToken(value.replace(TOKEN_IN_URL, '$1[redacted]')) as unknown as T;
   if (depth > 12 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1)) as unknown as T;
   const out: Record<string, unknown> = {};
