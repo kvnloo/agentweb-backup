@@ -61,6 +61,13 @@ export const X_ADS_SYNC_STATS_MAX_DAYS = 6;
 export const X_ADS_STATS_MAX_RANGE_DAYS = 90;
 /** X accepts at most 20 entity_ids per stats request. */
 export const X_ADS_STATS_MAX_IDS = 20;
+/**
+ * ENG-3482: X scopes a stats request to one placement, and its numbers match Ads Manager only when all
+ * three are read and added together (X analytics FAQ). GET_STATS reads each one for every window: at the
+ * 90-day cap that is 15 windows x 3 placements = 45 requests whatever the id count (ids share a request),
+ * inside X's 250 synchronous stats requests per user per 15 minutes.
+ */
+export const X_ADS_STATS_PLACEMENTS = ['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND'] as const;
 
 export function isXAdsToolkitTool(name: string): name is XAdsToolName {
   return (X_ADS_TOOL_NAMES as readonly string[]).includes(name);
@@ -276,6 +283,43 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
   }));
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Add two metric values from different placements: series by position, objects of series key by key. */
+function addMetric(a: unknown, b: unknown): unknown {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return Array.from({ length: Math.max(a.length, b.length) }, (_, i) => {
+      const x = typeof a[i] === 'number' ? a[i] : null;
+      const y = typeof b[i] === 'number' ? b[i] : null;
+      return x === null ? y : y === null ? x : x + y;
+    });
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const out: Record<string, unknown> = { ...a };
+    for (const [k, v] of Object.entries(b)) out[k] = Object.prototype.hasOwnProperty.call(a, k) ? addMetric(a[k], v) : v;
+    return out;
+  }
+  // One side has no data (null) or a shape that cannot be added: keep the side that has a series.
+  if (Array.isArray(a) || isRecord(a)) return a;
+  return Array.isArray(b) || isRecord(b) ? b : null;
+}
+
+/**
+ * Add one window's stats responses, one per placement, into a single response of the same shape.
+ * A metric with numbers in one placement only keeps them; null in every placement stays null.
+ */
+export function sumStatsPlacements(bodies: any[]): { data: Array<{ id: string; id_data: [{ metrics: Record<string, unknown> }] }> } {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const body of bodies) {
+    for (const row of Array.isArray(body?.data) ? body.data : []) {
+      if (typeof row?.id !== 'string') continue;
+      const metrics = row.id_data?.[0]?.metrics;
+      byId.set(row.id, addMetric(byId.get(row.id) ?? {}, isRecord(metrics) ? metrics : {}) as Record<string, unknown>);
+    }
+  }
+  return { data: [...byId.entries()].map(([id, metrics]) => ({ id, id_data: [{ metrics }] })) };
+}
+
 /** Execute one x_ads_read call against the resolved account. */
 export async function executeXAdsRead(args: any, session: XAdsSession) {
   assertXAdsToolkitCall(X_ADS_READ_TOOL, args);
@@ -314,15 +358,20 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
       const windows = chunkDateRange(String(args.start_date ?? ''), String(args.end_date ?? ''));
       const responses = [];
       for (const w of windows) {
-        // Sequential on purpose: X rate-limits stats per account; parallel windows would trip it.
-        responses.push(await xAdsRequest({
-          ...base,
-          path: `/stats/accounts/${acct}`,
-          query: {
-            entity: args.entity, entity_ids: ids, granularity, metric_groups: groups, placement: 'ALL_ON_TWITTER',
-            start_time: w.start, end_time: w.end,
-          },
-        }));
+        // Sequential on purpose: X rate-limits stats per user; parallel requests would trip it.
+        // Any placement failing fails the read: a total missing a placement would look complete.
+        const placements = [];
+        for (const placement of X_ADS_STATS_PLACEMENTS) {
+          placements.push(await xAdsRequest({
+            ...base,
+            path: `/stats/accounts/${acct}`,
+            query: {
+              entity: args.entity, entity_ids: ids, granularity, metric_groups: groups, placement,
+              start_time: w.start, end_time: w.end,
+            },
+          }));
+        }
+        responses.push(sumStatsPlacements(placements));
       }
       return {
         success: true,
@@ -332,6 +381,7 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
         start_date: windows[0].start,
         end_date: windows[windows.length - 1].end,
         windows: windows.length,
+        placements: [...X_ADS_STATS_PLACEMENTS],
         data: mergeStatsWindows(responses, granularity),
       };
     }

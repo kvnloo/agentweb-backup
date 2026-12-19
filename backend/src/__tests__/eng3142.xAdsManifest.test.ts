@@ -61,21 +61,24 @@ describe('ENG-3142 X Ads stats windows', () => {
 });
 
 describe('ENG-3142 executeXAdsRead', () => {
-  it('GET_STATS over 10 days makes two signed, sequential 6-day requests and merges them', async () => {
-    const fetchImpl = jest.fn()
-      .mockResolvedValueOnce(ok({ data: [{ id: 'c1', id_data: [{ metrics: { impressions: Array(6).fill(1) } }] }] }))
-      .mockResolvedValueOnce(ok({ data: [{ id: 'c1', id_data: [{ metrics: { impressions: [2, 2, 2, 2] } }] }] }));
+  it('GET_STATS over 10 days makes signed, sequential requests for two 6-day windows and merges them', async () => {
+    // ENG-3482: each window is read once per placement, so the fake answers by placement.
+    const fetchImpl = jest.fn(async (u: string) => {
+      const q = new URL(u).searchParams;
+      if (q.get('placement') !== 'ALL_ON_TWITTER') return ok({ data: [] });
+      return ok({ data: [{ id: 'c1', id_data: [{ metrics: { impressions: q.get('start_time') === '2026-11-01' ? Array(6).fill(1) : [2, 2, 2, 2] } }] }] });
+    });
     const result = await executeXAdsRead(
       { action: 'GET_STATS', entity: 'CAMPAIGN', entity_ids: ['c1'], start_date: '2026-11-01', end_date: '2026-11-11', granularity: 'TOTAL' },
       { accountId: 'acc1', credentials, fetchImpl },
     );
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
     const urls = fetchImpl.mock.calls.map(([u]) => new URL(u));
     expect(urls[0].pathname).toBe('/12/stats/accounts/acc1');
-    expect(urls.map((u) => [u.searchParams.get('start_time'), u.searchParams.get('end_time')])).toEqual([['2026-11-01', '2026-11-07'], ['2026-11-07', '2026-11-11']]);
+    expect([...new Set(urls.map((u) => `${u.searchParams.get('start_time')} ${u.searchParams.get('end_time')}`))]).toEqual(['2026-11-01 2026-11-07', '2026-11-07 2026-11-11']);
     expect(urls[0].searchParams.get('metric_groups')).toBe('ENGAGEMENT,BILLING');
     expect(urls[0].searchParams.get('placement')).toBe('ALL_ON_TWITTER');
-    expect(fetchImpl.mock.calls[0][1].headers.Authorization).toMatch(/oauth_token="t"/);
+    expect((fetchImpl.mock.calls[0] as any)[1].headers.Authorization).toMatch(/oauth_token="t"/);
     expect(result).toMatchObject({ success: true, windows: 2, data: [{ id: 'c1', metrics: { impressions: 14 } }] });
   });
 
