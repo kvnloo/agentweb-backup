@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 
 export const SIGNAL_FIELDS = {
   datasets: 'id,name,last_fired_time,is_created_by_business',
@@ -96,7 +96,7 @@ export function signalsReadFailure(error: any) {
   const failure = classifyMetaReadFailure(error);
   const graphError = error?.response?.data?.error;
   const base = typeof graphError?.message === 'string' && graphError.message
-    ? graphError.message
+    ? redactMetaToken(graphError.message)
     : failure.errorClass === 'timeout' ? 'Meta did not respond in time.' : 'Meta could not complete this read.';
   const message = failure.kind === 'credential'
     ? `${base} ${failure.tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE}`
