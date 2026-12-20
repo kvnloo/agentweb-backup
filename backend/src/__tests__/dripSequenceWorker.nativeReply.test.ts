@@ -1000,13 +1000,23 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     "Auto reply - nope, I am a human. Not interested.",
     "This is an automated message?? not interested",
   ];
-  it.each(HUMAN_PHRASINGS)('ENG-3401 AR R3: mark: %j is a reply: the person is kept out of outreach', async (body) => {
+  // None of these is a clear request to unsubscribe (the opt-out reader calls them "none" or "unclear"), so each records a stop row and nothing more.
+  it.each(HUMAN_PHRASINGS)('ENG-3401 AR R3: mark: %j is a reply: a stop row is recorded, and no do-not-contact', async (body) => {
     replyWith(body);
     await sendStep1ThenRunStep2();
     expect(mockSend).toHaveBeenCalledTimes(1);
-    const stop = await getStop(SCOPE, LEAD);
-    const doNotContact = (crmDb.updateLead as jest.Mock).mock.calls.some((c) => c[2]?.contactStatus === 'do-not-contact');
-    expect(stop?.replyId === 'gm-2' || doNotContact).toBe(true);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    expect((crmDb.updateLead as jest.Mock).mock.calls.some((c) => c[2]?.contactStatus === 'do-not-contact')).toBe(false);
+  });
+
+  it.each([
+    'Re: Out of office? Your phones are not', 'Re: Automated reply tools that sound human', 'RE: Auto-reply templates for sales', 'Re: Out of office until Monday - interested though',
+  ])('ENG-3401 AR R4: mark: a reply titled %j ends the sequence and records a stop row', async (subject) => {
+    replyWith('Not interested.', { Subject: subject });
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, replyId: 'gm-2' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
   it('ENG-3401 AR R3: mark: a body-only automatic reply (no header, no mail-program subject) records the stop: the agreed safe failure', async () => {

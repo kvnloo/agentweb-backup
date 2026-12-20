@@ -160,16 +160,15 @@ describe('5. out-of-office subjects', () => {
     ['zh (full-width colon)', '自动回复：Quick question'],
     ['ja', '自動返信: Quick question'],
   ])('%s: "%s" is an automatic reply, with or without our subject known', (_lang, subject) => {
-    expect(classifyReply({ ...human, subject, subjectScope: 'own' })).toMatchObject({ cls: 'auto_reply', signals: ['ooo_subject'] });
+    expect(classifyReply({ ...human, subject, ourSubject: 'Quick question' })).toMatchObject({ cls: 'auto_reply', signals: ['ooo_subject'] });
     expect(classifyReply({ ...human, subject })).toMatchObject({ cls: 'auto_reply', signals: ['ooo_subject'] });
   });
 
   it.each([
-    ['en', 'Out of office until Jan 5'],
-    ['es', 'Fuera de la oficina'],
-    ['en', 'On vacation: back Monday'],
-  ])('%s: "%s" is an automatic reply only when our subject is known to be removed (no exact prefix)', (_lang, subject) => {
-    expect(cls({ ...human, subject, subjectScope: 'own' })).toBe('auto_reply');
+    'Out of office until Jan 5', 'Fuera de la oficina', 'On vacation: back Monday', 'Out of office until Monday - interested though', 'On vacation, but yes call me',
+    "I'm out of the office but interested", 'Re: Quick q (on leave till Mon)', 'Re: Quick question (out of office)',
+  ])('R4-M2: "%s" (a person\'s words, no mail-program prefix) is a reply, with or without our subject known', (subject) => {
+    expect(cls({ ...human, subject, ourSubject: 'Quick question' })).toBe('human');
     expect(cls({ ...human, subject })).toBe('human');
   });
 
@@ -189,9 +188,11 @@ describe('5. out-of-office subjects', () => {
     expect(cls({ ...human, subject: '[EXTERNAL] Automatic reply: Quick question' })).toBe('auto_reply');
   });
 
-  it("'own': the caller removed our words, so the whole subject is read", () => {
-    expect(cls({ ...human, subject: 'Re: Quick question (out of office)', subjectScope: 'own' })).toBe('auto_reply');
-    expect(cls({ ...human, subject: 'Re: Quick question (out of office)' })).toBe('human');
+  it('with our subject known, its words are taken out first: ours never makes a reply automatic, and a prefix in front of ours still does', () => {
+    expect(cls({ ...human, subject: 'Re: Out of office: who covers?', ourSubject: 'Out of office: who covers?' })).toBe('human');
+    expect(cls({ ...human, subject: 'Out of office: who covers?', ourSubject: 'Out of office: who covers?' })).toBe('human');
+    expect(cls({ ...human, subject: 'Automatic reply: Out of office: who covers?', ourSubject: 'Out of office: who covers?' })).toBe('auto_reply');
+    expect(cls({ ...human, subject: 'Automatic reply: Re: Step 1', ourSubject: 'step 1' })).toBe('auto_reply');
   });
 });
 

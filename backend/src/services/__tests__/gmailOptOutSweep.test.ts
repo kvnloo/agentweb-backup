@@ -41,6 +41,18 @@ describe('sweepGmailOptOuts', () => {
     expect(suppress).toHaveBeenCalledWith({ userId: 'u1' }, PAT, { reason: 'opted-out', note: expect.stringContaining('r1'), askedAt: '2026-12-17T01:00:00Z' });
   });
 
+  it.each([
+    ["Out of office? Your phones are not", "Re: Out of office? Your phones are not"],
+    ["Automated reply tools that sound human", "Re: Automated reply tools that sound human"],
+    ["Auto-reply templates for sales", "RE: Auto-reply templates for sales"],
+    ["Autoreply that books meetings", "Re: Autoreply that books meetings"],
+    ["Out of the office this summer?", "Re: Out of the office this summer?"],
+  ])('ENG-3401 AR R4-M1: an unsubscribe reply to outreach titled %j (reply subject %j) is read and marked', async (ours, subject) => {
+    const sent = { 'out-1@mail.gmail.com': { ...SENT['out-1@mail.gmail.com'], subject: ours } };
+    expect(await run(provider([reply({ subject })], sent))).toMatchObject({ replies: 1, optOuts: 1 });
+    expect(suppress).toHaveBeenCalledTimes(1);
+  });
+
   it('in detect mode counts the same reply and marks nobody; after a switch to mark it is handled', async () => {
     const seen = new Set<string>();
     const p = provider([reply()]);
@@ -225,6 +237,17 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['"this is an automated"', 'This is an automated message: I am away until Monday.'],
   ])('ENG-3401 AR R3: an absence notice known only by its text (%s, plain "Re:" subject, no header) counts and stops: the agreed safe failure', async (_n, bodyText) => {
     expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+  });
+
+  it.each([
+    ["Out of office? Your phones are not", "Re: Out of office? Your phones are not"],
+    ["Automated reply tools that sound human", "Re: Automated reply tools that sound human"],
+    ["Auto-reply templates for sales", "RE: Auto-reply templates for sales"],
+    ["Autoreply that books meetings", "Re: Autoreply that books meetings"],
+    ["Out of the office this summer?", "Re: Out of the office this summer?"],
+  ])('ENG-3401 AR R4-M1: a reply to outreach titled %j (reply subject %j) counts and the stop is recorded', async (ours, subject) => {
+    const sent = { 'out-1@mail.gmail.com': { ...OURS['out-1@mail.gmail.com'], subject: ours } };
+    expect(await sweep(provider([reply({ bodyText: 'Not interested', subject })], sent))).toMatchObject({ outreachReplies: 1, stopped: 1 });
   });
 
   it.each([
