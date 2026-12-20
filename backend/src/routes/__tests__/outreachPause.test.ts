@@ -12,6 +12,7 @@ const users: Record<string, any> = {
   member: { userId: 'member', email: 'member@x.test', orgId: 'o1', orgRole: 'member', roles: ['customer'] },
   solo: { userId: 'solo', email: 'solo@x.test', roles: ['customer'] },
   staff: { userId: 'staff', email: 'staff@agentweb.test', isAdmin: true, roles: ['partner'] },
+  limited: { userId: 'limited', email: 'limited@x.test', roles: ['customer'] },
 };
 const mockSetSetting = jest.fn(async () => ({}));
 const mockDeleteSetting = jest.fn(async () => undefined);
@@ -121,4 +122,19 @@ it('the generic admin settings routes cannot write or delete a pause', async () 
   expect(mockSetSetting).not.toHaveBeenCalled();
   expect(mockDeleteSetting).not.toHaveBeenCalled();
   expect((await request(app).put('/api/settings/some-setting').set(admin).send({ settingValue: 'x' })).status).toBe(200);
+});
+
+it('a pause while already paused changes nothing and says so (no second entry)', async () => {
+  expect((await call('pause', login('solo'), { reason: 'first' })).body).toEqual(expect.objectContaining({ paused: true, changed: true }));
+  const again = await call('pause', generateSelfCallToken({ ...users.solo, isAdmin: false }), { reason: 'again' });
+  expect(again.status).toBe(200);
+  expect(again.body).toEqual(expect.objectContaining({ paused: true, changed: false }));
+  expect(again.body.recentChanges.map((e: any) => e.reason)).toEqual(['first']);
+});
+
+it('a delegate session has its own change limit: it cannot use up the owner\'s', async () => {
+  const delegate = mintDelegateToken(users.staff, users.limited, '5m');
+  for (let i = 0; i < 20; i++) expect((await call('pause', delegate)).status).toBe(200);
+  expect((await call('pause', delegate)).status).toBe(429);
+  expect((await call('pause', login('limited'))).status).toBe(200);
 });

@@ -1058,6 +1058,32 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
         expect(crmDb.updateLead).not.toHaveBeenCalledWith('list_123', 'lead_auto', expect.objectContaining({ lastAutoSendAt: expect.any(String) }));
       });
 
+      it.each([
+        ['could not be checked, then could', [{ status: 503, code: 'outreach_pause_unverified', message: 'x' }, null], 'sent', 1],
+        ['could not be checked twice', [{ status: 503, code: 'outreach_pause_unverified', message: 'x' }, { status: 503, code: 'outreach_pause_unverified', message: 'x' }], 'skipped_outreach_pause_unverified', 0],
+        ['is paused (no second look)', [{ status: 423, code: 'outreach_paused', message: 'x' }], 'skipped_outreach_paused', 0],
+      ] as const)('ENG-3401: an account whose pause %s', async (_name, answers, autoSendStatus, sends) => {
+        const pause = jest.requireMock('../services/outreachPause');
+        const recheck = pause.AUTO_SEND_PAUSE_RECHECK_MS;
+        pause.AUTO_SEND_PAUSE_RECHECK_MS = 5;
+        try {
+          for (const a of answers) pause.outreachPauseRefusal.mockResolvedValueOnce(a);
+          pause.outreachPauseRefusal.mockClear();
+          (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+          (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
+          await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'lead@example.com', firstName: 'Auto' });
+          await new Promise((r) => setTimeout(r, 250));
+          expect(pause.outreachPauseRefusal).toHaveBeenCalledTimes(answers.length);
+          expect(resendService.sendEmail).toHaveBeenCalledTimes(sends);
+          expect(agentModeService.updateEmailDraftForLead).toHaveBeenCalled(); // the draft is kept either way
+          expect(leadListAlertService.notifyLeadListOwnerIfConfigured).toHaveBeenCalledWith(
+            expect.anything(), expect.anything(), 'api.lead_added', expect.objectContaining({ autoSendStatus }), expect.any(String),
+          );
+        } finally {
+          pause.AUTO_SEND_PAUSE_RECHECK_MS = recheck;
+        }
+      });
+
       it('should auto-send email after draft creation when autoSendEnabled is true', async () => {
         (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
         (crmDb.createLead as jest.Mock).mockResolvedValue({

@@ -313,3 +313,19 @@ describe('a pinned LinkedIn account must belong to the sequence owner (ENG-2205)
     expect(mockLi.sendMessage).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('the account-level outreach pause is asked again right before a LinkedIn message (ENG-3401)', () => {
+  it('a pause that lands after the step started holds the step: no message, the hold keeps earlier hold reasons, no error', async () => {
+    const pause = jest.requireMock('../services/outreachPause');
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/ada' } as any);
+    pause.assertOutreachNotPaused
+      .mockImplementationOnce(async () => undefined) // the check at the top of the step
+      .mockImplementationOnce(async () => { throw new pause.OutreachPausedError('sequence'); }); // right before the send
+    const stats = await processDueEnrollments();
+    expect(stats.errors).toBe(0);
+    expect(pause.assertOutreachNotPaused).toHaveBeenCalledTimes(2);
+    expect(mockLi.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), 'keep_hold', undefined, 'mailbox', expect.anything());
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
+  });
+});

@@ -8,12 +8,12 @@ import { join, relative } from 'path';
 const rows = new Map<string, any>();
 const users: Record<string, any> = {};
 const orgs: Record<string, any> = {};
-const flags = { readFails: false };
+const flags = { readFails: false, failNextReads: 0 };
 const conflict = () => Object.assign(new Error('conditional'), { code: 'ConditionalCheckFailedException' });
 
 jest.mock('../settingsService', () => ({
   settingsService: {
-    getSettingConsistent: jest.fn(async (name: string) => { if (flags.readFails) throw new Error('dynamo down'); return rows.has(name) ? { settingName: name, settingValue: rows.get(name) } : null; }),
+    getSettingConsistent: jest.fn(async (name: string) => { if (flags.readFails) throw new Error('dynamo down'); if (flags.failNextReads > 0) { flags.failNextReads -= 1; throw new Error('dynamo blip'); } return rows.has(name) ? { settingName: name, settingValue: rows.get(name) } : null; }),
     setSettingIfAbsent: jest.fn(async (name: string, value: string) => { if (rows.has(name)) return false; rows.set(name, value); return true; }),
     setSettingIfValueMatches: jest.fn(async (name: string, value: string, expected: string) => { if (rows.get(name) !== expected) throw conflict(); rows.set(name, value); }),
   },
@@ -24,7 +24,7 @@ jest.mock('../db', () => ({
 }));
 
 import {
-  assertOutreachNotPaused, AUDIT_MAX, cleanReason, getPauseStatus, OUTREACH_PAUSED_MESSAGE, OutreachPausedError, outreachPauseCode, outreachPauseRefusal,
+  actorFromRequest, assertOutreachNotPaused, AUDIT_MAX, carryOrgPauseToMembers, cleanReason, getPauseStatus, READ_RETRY_BACKOFF_MS, OUTREACH_PAUSED_MESSAGE, OutreachPausedError, outreachPauseCode, outreachPauseRefusal,
   pauseOutreach, settingNameFor, unpauseAllowance, unpauseOutreach, type Actor,
 } from '../outreachPause';
 import { SenderDailyLimitExceededError } from '../senderUsageTracker';
@@ -39,7 +39,7 @@ const resume = async (userId: string) => {
 };
 
 beforeEach(() => {
-  rows.clear(); flags.readFails = false;
+  rows.clear(); flags.readFails = false; flags.failNextReads = 0;
   for (const k of Object.keys(users)) delete users[k];
   Object.assign(users, {
     solo: { userId: 'solo' }, other: { userId: 'other' },
@@ -149,18 +149,40 @@ describe('the audit trail', () => {
     ]);
   });
 
-  it('two pauses at the same moment both leave an entry', async () => {
-    await Promise.all([pauseOutreach('owner', person('owner'), 'a'), pauseOutreach('admin', person('admin'), 'b'), pauseOutreach('member', person('member'), 'c')]);
-    expect((await getPauseStatus('owner')).audit.map((e) => e.reason).sort()).toEqual(['a', 'b', 'c']);
+  it('three pauses at the same moment: exactly one pauses and is recorded, the others change nothing', async () => {
+    const results = await Promise.all([pauseOutreach('owner', person('owner'), 'a'), pauseOutreach('admin', person('admin'), 'b'), pauseOutreach('member', person('member'), 'c')]);
+    expect(results.filter((r) => r.changed)).toHaveLength(1);
+    const { audit, paused } = await getPauseStatus('owner');
+    expect(paused).toBe(true);
+    expect(audit).toHaveLength(1);
+  });
+
+  it('a pause while already paused is a no-op: no write, no entry, and it says so', async () => {
+    expect((await pauseOutreach('solo', emma, 'first')).changed).toBe(true);
+    const before = rows.get(settingNameFor({ kind: 'user', id: 'solo' }));
+    const again = await pauseOutreach('solo', emma, 'second');
+    expect(again).toEqual(expect.objectContaining({ changed: false, paused: true }));
+    expect(rows.get(settingNameFor({ kind: 'user', id: 'solo' }))).toBe(before);
+    expect(again.audit.map((e) => e.reason)).toEqual(['first']);
+  });
+
+  it('an agent pausing over and over never pushes the pause/resume transitions out of the trail', async () => {
+    await pauseOutreach('solo', person('solo'), 'owner stop');
+    for (let i = 0; i < AUDIT_MAX + 5; i++) await pauseOutreach('solo', emma, `again ${i}`);
+    expect((await getPauseStatus('solo')).audit.map((e) => e.reason)).toEqual(['owner stop']);
   });
 
   it('resuming what is not paused changes and records nothing; the trail is bounded', async () => {
     expect((await resume('solo')).changed).toBe(false);
     expect(rows.size).toBe(0);
-    for (let i = 0; i < AUDIT_MAX + 5; i++) await pauseOutreach('solo', emma, `r${i}`);
+    for (let i = 0; i < AUDIT_MAX + 5; i++) {
+      await pauseOutreach('solo', emma, `r${i}`);
+      await resume('solo');
+    }
     const { audit } = await getPauseStatus('solo');
     expect(audit).toHaveLength(AUDIT_MAX);
-    expect(audit.some((e) => e.reason === `r${AUDIT_MAX + 4}`)).toBe(true);
+    expect(audit[1].reason).toBe(`r${AUDIT_MAX + 4}`);
+    expect(audit[0].action).toBe('unpause');
   });
 
   it('a reason is one bounded line with no hidden characters, and an empty one is no reason', () => {
@@ -171,22 +193,67 @@ describe('the audit trail', () => {
 });
 
 describe('edge cases (ENG-3401)', () => {
-  it('leaving an org leaves the org pause behind: the person sends again unless they paused themselves (a written limit, not a bug)', async () => {
+  it('leaving an org with the pause carried: the person stays paused on their own row, with an entry saying why', async () => {
     await pauseOutreach('member', person('member'), 'org-wide stop');
-    await expect(assertOutreachNotPaused(['member'])).rejects.toBeInstanceOf(OutreachPausedError);
+    expect(await carryOrgPauseToMembers('o1', ['member'], person('member'), 'left')).toEqual(['member']);
     users.member = { userId: 'member' }; // left the org
-    await expect(assertOutreachNotPaused(['member'])).resolves.toBeUndefined();
+    await expect(assertOutreachNotPaused(['member'])).rejects.toBeInstanceOf(OutreachPausedError);
     await expect(assertOutreachNotPaused(['owner'])).rejects.toBeInstanceOf(OutreachPausedError); // the org itself stays paused
+    const { audit, scope } = await getPauseStatus('member');
+    expect(scope).toEqual({ kind: 'user', id: 'member' });
+    expect(audit).toEqual([expect.objectContaining({ action: 'pause', actorUserId: 'member', reason: expect.stringMatching(/organization o1 when this person left it/) })]);
+    // once out, the person may lift their own row (the org is no longer theirs)
+    expect((await resume('member')).paused).toBe(false);
   });
 
-  it('a pause and a resume at the same moment: neither entry is lost, and the row ends paused or resumed, never corrupt', async () => {
+  it.each([
+    ['removed', 'was removed from it'],
+    ['org_deleted', 'it was deleted'],
+  ] as const)('a carry for %s names the reason, for every person given', async (why, words) => {
+    await pauseOutreach('owner', person('owner'), 'stop');
+    expect((await carryOrgPauseToMembers('o1', ['owner', 'admin', 'member', 'member', ''], person('owner'), why)).sort()).toEqual(['admin', 'member', 'owner']);
+    for (const id of ['owner', 'admin', 'member']) {
+      expect(rows.has(settingNameFor({ kind: 'user', id }))).toBe(true);
+      expect((await getPauseStatus('solo')).paused).toBe(false);
+    }
+    const memberRow = JSON.parse(rows.get(settingNameFor({ kind: 'user', id: 'member' })));
+    expect(memberRow.audit[0].reason).toContain(words);
+  });
+
+  it('a carry from an org that is not paused writes nothing', async () => {
+    expect(await carryOrgPauseToMembers('o1', ['member'], person('owner'), 'removed')).toEqual([]);
+    expect(rows.size).toBe(0);
+  });
+
+  it('a carry onto a person who had paused on their own keeps their entry and adds none', async () => {
+    rows.set(settingNameFor({ kind: 'user', id: 'member' }), JSON.stringify({ paused: true, changedAt: '2026-12-01T00:00:00.000Z', audit: [{ at: '2026-12-01T00:00:00.000Z', action: 'pause', actorUserId: 'member', actorKind: 'human', via: 'session', reason: 'mine' }] }));
+    await pauseOutreach('owner', person('owner'), 'stop');
+    expect(await carryOrgPauseToMembers('o1', ['member'], person('owner'), 'removed')).toEqual([]);
+    expect(JSON.parse(rows.get(settingNameFor({ kind: 'user', id: 'member' }))).audit.map((e: any) => e.reason)).toEqual(['mine']);
+  });
+
+  it('a corrupt org row counts as paused and is carried; an org row that cannot be read (twice) throws, so the membership is not changed', async () => {
+    rows.set(settingNameFor({ kind: 'org', id: 'o1' }), '{broken');
+    expect(await carryOrgPauseToMembers('o1', ['member'], person('owner'), 'removed')).toEqual(['member']);
+    rows.clear();
+    flags.readFails = true;
+    await expect(carryOrgPauseToMembers('o1', ['member'], person('owner'), 'removed')).rejects.toThrow();
+  });
+
+  it('a carry with no org writes nothing', async () => {
+    expect(await carryOrgPauseToMembers('', ['member'], person('owner'), 'left')).toEqual([]);
+  });
+
+  it('a pause and a resume at the same moment: no transition is lost, and the row ends paused or resumed, never corrupt', async () => {
     await pauseOutreach('solo', person('solo'), 'first');
     const allowance = await unpauseAllowance(session('solo'));
     if (!allowance.ok) throw new Error(allowance.message);
     await Promise.all([pauseOutreach('solo', emma, 'agent stop'), unpauseOutreach('solo', person('solo'), 'go', allowance.scopes)]);
     const status = await getPauseStatus('solo');
     expect(status.unreadable).toBeUndefined();
-    expect(status.audit.map((e) => e.reason).sort()).toEqual(['agent stop', 'first', 'go']);
+    const reasons = status.audit.map((e) => e.reason);
+    // The agent's pause either landed on the paused row (a no-op) or after the resume (a new pause, newest).
+    expect([['go', 'first'], ['agent stop', 'go', 'first']]).toContainEqual(reasons);
     expect(status.paused).toBe(status.audit[0].action === 'pause'); // the newest entry is the state
   });
 
@@ -194,8 +261,33 @@ describe('edge cases (ENG-3401)', () => {
     await pauseOutreach('solo', person('solo'), 'first');
     const { settingsService } = jest.requireMock('../settingsService');
     settingsService.setSettingIfValueMatches.mockImplementation(async () => { throw conflict(); });
-    await expect(pauseOutreach('solo', emma, 'again')).rejects.toThrow('changed at the same time');
+    const allowance = await unpauseAllowance(session('solo'));
+    if (!allowance.ok) throw new Error(allowance.message);
+    await expect(unpauseOutreach('solo', person('solo'), 'go', allowance.scopes)).rejects.toThrow('changed at the same time');
     settingsService.setSettingIfValueMatches.mockImplementation(async (name: string, value: string, expected: string) => { if (rows.get(name) !== expected) throw conflict(); rows.set(name, value); });
+  });
+
+  it('a read that fails once is retried after a short wait: a passing error does not refuse a send', async () => {
+    flags.failNextReads = 1;
+    const started = Date.now();
+    await expect(assertOutreachNotPaused(['solo'])).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(READ_RETRY_BACKOFF_MS - 20);
+    await pauseOutreach('solo', emma, 'stop');
+    flags.failNextReads = 1;
+    expect(await outreachPauseCode(['solo'])).toBe('outreach_paused');
+  });
+
+  it('a read that fails twice refuses as unverified (one retry, not a loop)', async () => {
+    flags.failNextReads = 2;
+    expect(await outreachPauseCode(['solo'])).toBe('outreach_pause_unverified');
+    expect(flags.failNextReads).toBe(0);
+  });
+
+  it('the audit actor of a request: a session, a delegate (the staff member behind it), an agent key', () => {
+    expect(actorFromRequest({ user: { userId: 'u', email: 'u@x' } })).toEqual({ userId: 'u', email: 'u@x', kind: 'human', via: 'session' });
+    expect(actorFromRequest({ user: { userId: 'u' }, delegateInfo: { isDelegated: true, adminUserId: 'staff', adminEmail: 's@x' } })).toEqual({ userId: 'staff', email: 's@x', kind: 'human', via: 'delegated' });
+    expect(actorFromRequest({ user: { userId: 'u' }, isSelfCall: true })).toEqual(expect.objectContaining({ kind: 'agent', via: 'mcp' }));
+    expect(actorFromRequest({ user: { userId: 'u' }, isSelfCall: true, isOutsideAgentCall: true })).toEqual(expect.objectContaining({ kind: 'agent', via: 'api_key' }));
   });
 
   it('a send for a user that does not exist, or with no user at all, refuses as unverified', async () => {
@@ -250,10 +342,40 @@ describe('every place that sends email is classified', () => {
 
   it('the covered files ask the pause, and the exempt ones do not', () => {
     for (const p of BEHIND_THE_PAUSE) expect(code(join(SRC, p))).toMatch(/assertOutreachNotPaused\(|outreachPauseRefusal\(/);
-    for (const p of EXEMPT) expect(code(join(SRC, p))).not.toMatch(/outreachPause/);
+    // An exempt file never gates a send on the pause. (routes/org.ts uses the service only to carry an org's pause onto people who leave it.)
+    for (const p of EXEMPT) expect(code(join(SRC, p))).not.toMatch(/assertOutreachNotPaused|outreachPauseRefusal|outreachPauseCode|isOutreachPausedFor/);
   });
 
   it('the Smartlead and Lemlist push services are built with the real check', () => {
     for (const p of ['services/smartleadPushRuntime.ts', 'services/lemlistRuntime.ts']) expect(code(join(SRC, p))).toMatch(/outreachPaused: outreachPauseCode,/);
+  });
+});
+
+describe('every LinkedIn send to a lead is classified (ENG-3401: LinkedIn is outreach)', () => {
+  const SRC = join(__dirname, '..', '..');
+  const files = (dir: string): string[] => readdirSync(dir).flatMap((n) => {
+    const p = join(dir, n);
+    if (statSync(p).isDirectory()) return n === '__tests__' || n === 'scripts' ? [] : files(p);
+    return /\.ts$/.test(n) && !/\.(test|d)\.ts$/.test(n) ? [p] : [];
+  });
+  const code = (p: string) => readFileSync(p, 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, '');
+  // Emma's linkedin_outreach, the two CRM send routes, the sequence worker, and the invite step it alone calls.
+  const BEHIND_THE_PAUSE = ['emma/impl/linkedin.ts', 'routes/crm.ts', 'services/dripSequenceWorker.ts'];
+  const REACHED_ONLY_FROM_THE_WORKER = ['services/dripLinkedInInvite.ts'];
+
+  it('only these files send a LinkedIn invitation, message or InMail', () => {
+    const senders = files(SRC).filter((p) => /linkedInOutreachService\.(sendInvitation|sendMessage|sendInMail)\(/.test(code(p))).map((p) => relative(SRC, p));
+    expect(senders.sort()).toEqual([...BEHIND_THE_PAUSE, ...REACHED_ONLY_FROM_THE_WORKER].sort());
+  });
+
+  it('only the LinkedIn service calls Unipile to send', () => {
+    const raw = files(SRC).filter((p) => /users\.sendInvitation\(|messaging\.(startNewChat|sendMessage)\(/.test(code(p))).map((p) => relative(SRC, p));
+    expect(raw).toEqual(['services/linkedInOutreachService.ts']);
+  });
+
+  it('the covered files ask the pause, and the invite step is called only by the worker', () => {
+    for (const p of BEHIND_THE_PAUSE) expect(code(join(SRC, p))).toMatch(/assertOutreachNotPaused\(|outreachPauseRefusal\(/);
+    const callers = files(SRC).filter((p) => /\bsendLinkedInInviteStep\(/.test(code(p))).map((p) => relative(SRC, p)).filter((p) => !REACHED_ONLY_FROM_THE_WORKER.includes(p));
+    expect(callers).toEqual(['services/dripSequenceWorker.ts']);
   });
 });
