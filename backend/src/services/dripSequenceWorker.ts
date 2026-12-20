@@ -35,7 +35,7 @@ import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure } from './dripNativeMailCheck';
-import { ACCOUNT_CLASSES, heldReasonFor, mailboxHoldKey, mailboxHoldKeyOf, retryAfterMs, type HeldAccount, type MailFailureCls, type MailFailureProvider } from './mailFailureClass';
+import { ACCOUNT_CLASSES, BUSY_COUNT_MAX, backsOffAsBusy, heldReasonFor, mailboxHoldKey, mailboxHoldKeyOf, retryAfterMs, type HeldAccount, type MailFailureCls, type MailFailureProvider } from './mailFailureClass';
 import { FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, labelFromAccountRecord, mailboxHoldEmail, mailboxLabel, type MailboxHoldToTell } from './mailboxHoldWording';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
 import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
@@ -340,7 +340,7 @@ async function runDuePass(): Promise<DripPassStats> {
         const linkedIn = err instanceof LinkedInReplyUnreadableError;
         await holdForUnreadable(enrollment, {
           cls: err.cls, ...(err.detail ? { detail: err.detail } : {}), ...(err.account ? { account: err.account } : {}),
-          ...(err.provider ? { provider: err.provider } : {}),
+          ...(err.provider ? { provider: err.provider } : {}), ...(err.send ? { send: err.send } : {}),
         }, {
           provider: linkedIn ? 'linkedin' : 'mail', retryMs: linkedIn ? (err as LinkedInReplyUnreadableError).retryMs : undefined, why: err.message, stopStore: err.stopStore, errorName: err.name,
         }, guard, mailboxHolds);
@@ -813,10 +813,16 @@ async function holdForUnreadable(
     // (holdStartedAt, if_not_exists).
     const runStart = Date.parse(enrollment.holdStartedAt ?? '');
     const since = Number.isFinite(runStart) && runStart <= Date.now() ? runStart : Date.now();
-    const retryAt = new Date(Date.now() + retryAfterMs(failure, provider, heldForMs, how.retryMs)).toISOString();
+    // B2: a mailbox's busy (or unknown) failure backs off 30 min·2^n (n = busy looks in a row, kept on the row as busyCount, capped), with jitter; any
+    // other outcome removes the count (the hold write does, when it is not given).
+    const busy = backsOffAsBusy(failure, provider);
+    const busyCount = busy ? Math.min(Math.max(0, Math.floor(Number(enrollment.busyCount) || 0)), BUSY_COUNT_MAX) : undefined;
+    const retryAt = new Date(Date.now() + retryAfterMs(failure, provider, heldForMs, how.retryMs, busyCount)).toISOString();
     const account = failure.account ? { ...failure.account, label: await accountLabel(enrollment.userId, failure.account, pass) } : undefined;
     const written = await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, reason, 'mailbox', guard, {
       ...(failure.detail ? { detail: failure.detail } : {}), ...(account ? { account } : {}), ...(how.keepProfileStreak ? { keepProfileStreak: true } : {}),
+      ...(failure.cls === 'message' && failure.send ? { send: failure.send } : {}),
+      ...(busyCount !== undefined ? { busyCount: Math.min(busyCount + 1, BUSY_COUNT_MAX) } : {}),
     }).then((w) => w !== false, (e) => { console.error(`[dripWorker] Could not write the hold of enrollment ${enrollment.enrollmentId}:`, withoutAddresses(e)); return false; });
     if (!written) {
       // Not held (another pass moved the row on, or the write failed): nothing is noted for the owner from this lead; the next pass looks again.
