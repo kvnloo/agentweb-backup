@@ -6,9 +6,9 @@ Resend inbound mail (`resendReplyClass.ts`, stored on the event as `replyClass`,
 Rule: drop a message only on machine evidence; when unsure it counts as a reply.
 
 Evidence it accepts: a bounce (delivery report, mail-daemon/postmaster sender); a read/delivery receipt with no text of the person's own;
-Auto-Submitted with any value other than `no`; X-Autoreply / X-Autorespond; Precedence junk or auto_reply; an out-of-office subject (whole subject
-when our own subject was removed, otherwise only an exact mail-program prefix with its colon, such as `Automatic reply:`, `Out of Office:`,
-`Abwesenheitsnotiz:`). A calendar accept/decline always counts as a reply (owner decision D7). Words in the body never drop a message, on any path.
+Auto-Submitted with any value other than `no`; X-Autoreply / X-Autorespond; Precedence junk or auto_reply; an automatic-reply subject, which on
+every path means only a mail program's exact prefix with its colon at the start (`Automatic reply:`, `Out of Office:`, `Abwesenheitsnotiz:`), read after
+our own subject's words are taken out (`autoReplySubject`). A calendar accept/decline always counts as a reply (owner decision D7). Words in the body never drop a message, on any path.
 
 The stop rule (drip stop path and Gmail inbox sweep: `isPersonalMail` for the headers, then `isAbsenceNotice`) decides "automatic" ONLY from machine
 evidence: the classifier's header signals and a mail program's exact subject prefix with our own subject's words taken out (`autoReplySubject`). An
@@ -34,3 +34,9 @@ Known race: a Resend reply is classified in the background after the webhook ans
 (normally under a second; the read times out at 20 s), that pass treats it as a reply, which is the safe side. The read never holds up a send:
 it takes the shared Resend rate window only when it is free and no send is waiting, books nothing ahead, and is skipped (the reply counts) when a
 send is queued or its 20 s deadline would pass. In a large burst of inbound mail most replies are therefore not classified and count.
+
+Behaviour change against main, sequence exit (`evaluateSentThread`) and `isPersonalMail`: main read absence phrases anywhere in the subject (sequence
+exit) or a subject starting with "auto reply"/"out of office" words (`isPersonalMail`, used by the stop paths and the unsubscribe reader). Now only the
+exact prefix counts, so a person's subject ("Out of office until Monday - interested though", "Re: Quick q (on leave till Mon)", a reply to outreach
+titled "Out of office? Your phones are not") is a reply. Consequence, agreed as the safe failure: an automatic reply with no machine header and no
+mail-program prefix (for example a bare "[Out of Office]" tag or "(Automatic reply)" suffix) now ends the sequence and stops outreach.
