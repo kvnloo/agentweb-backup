@@ -539,6 +539,35 @@ class ResendService {
   }
 
   /**
+   * ENG-3401 (AR): one received email's text, html and headers, for the reply classifier. ONE API call (no attachments call), paced with the sends
+   * (MIN_SEND_INTERVAL_MS, the same clock the send queue waits on) so a burst of replies cannot push the sends into Resend's rate limit; retried like
+   * the other reads. Null when it cannot be read: the caller then counts the reply.
+   */
+  async getReceivedEmailForClassify(emailId: string): Promise<{ html?: string; text?: string; headers?: Record<string, unknown> } | null> {
+    await this.initializeResend();
+    if (!this.apiKey || !emailId) return null;
+    return this.retryWithBackoffOrNull(async () => {
+      // Reserve the next free slot before waiting (no await between the read and the write), so reads that arrive together are spaced out too and
+      // the send queue's own wait sees the reserved slot.
+      const slot = Math.max(Date.now(), this.lastSendAt + this.MIN_SEND_INTERVAL_MS);
+      this.lastSendAt = slot;
+      if (slot > Date.now()) await this.sleep(slot - Date.now());
+      try {
+        const response = await axios.get<{ html?: string; text?: string; headers?: Record<string, unknown> }>(
+          `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`,
+          { headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' }, timeout: 15_000 },
+        );
+        const { html, text, headers } = response.data ?? {};
+        return { html, text, headers };
+      } catch (error: any) {
+        const wrapped: any = new Error(`Resend API error: ${error?.response?.status ?? error?.message ?? 'unknown'}`);
+        wrapped.status = error?.response?.status;
+        throw wrapped;
+      }
+    }, `Fetch received email ${emailId} for the reply classifier`);
+  }
+
+  /**
    * Fetch email content for a received email
    * @param emailId The email ID from the email.received event
    * @returns Email content including html, text, and headers, or null if failed
