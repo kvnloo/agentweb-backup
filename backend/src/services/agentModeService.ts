@@ -8656,6 +8656,17 @@ export class AgentModeService {
       return minimal;
     }
 
+    // ENG-3401: the portal refreshes its "outreach paused" banner when it sees a pause_outreach call whose result says
+    // success: true. Reduced to {} it never saw that, so a pause made in the floating chat only showed after a reload
+    // (found live on the test server). Only the outcome flags travel; the message stays with the model.
+    if (toolName === 'pause_outreach') {
+      const minimal: Record<string, any> = { success: result?.success === true };
+      if (result?.alreadyPaused === true) minimal.alreadyPaused = true;
+      if (result?.blocked === true) minimal.blocked = true;
+      if (typeof result?.error === 'string') minimal.error = result.error.slice(0, 300);
+      return minimal;
+    }
+
     // ENG-2338: keep enough of a Luma result for the ledger to tell "pulled 0 guests" from "no key connected" (both
     // would otherwise minimise to {}). `rowCount` is what the unread-page notice reads; rows themselves are dropped.
     if (toolName === 'luma_get_guests' || toolName === 'luma_list_events') {
