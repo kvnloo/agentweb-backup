@@ -122,8 +122,7 @@ describe('who may resume', () => {
   it('not a plain org member, nor an owner role left over from another org', async () => {
     await pauseOutreach('owner', person('owner'), 'hold');
     expect(await unpauseAllowance(session('member'))).toEqual({ ok: false, message: expect.stringMatching(/owner or admin/) });
-    orgs.o1 = null;
-    expect((await unpauseAllowance(session('admin'))).ok).toBe(false); // the org cannot be read
+    // An org read that fails refuses (see 'an org read that fails is not a deleted org'); an org that is gone is the deletion case (edge cases).
   });
 
   it('a member may lift only their own earlier pause, never the org one', async () => {
@@ -238,6 +237,25 @@ describe('edge cases (ENG-3401)', () => {
     rows.clear();
     flags.readFails = true;
     await expect(carryOrgPauseToMembers('o1', ['member'], person('owner'), 'removed')).rejects.toThrow();
+  });
+
+  it('a person the org deletion missed (index lag) stays paused by the kept org row and is not stuck: they may lift it themselves, an agent may not', async () => {
+    await pauseOutreach('owner', person('owner'), 'org-wide stop');
+    users.missed = { userId: 'missed', orgId: 'o1', orgRole: 'member' };
+    delete orgs.o1; // deleted; the deletion did not see 'missed', whose record still points at it
+    expect(await outreachPauseCode(['missed'])).toBe('outreach_paused');
+    expect(await unpauseAllowance({ userId: 'missed', isSelfCall: true })).toEqual(expect.objectContaining({ ok: false }));
+    expect(await unpauseAllowance({ userId: 'missed', isDelegated: true })).toEqual(expect.objectContaining({ ok: false }));
+    expect((await resume('missed')).paused).toBe(false);
+    expect(await outreachPauseCode(['missed'])).toBeNull();
+    orgs.o1 = { orgId: 'o1', ownerUserId: 'owner' };
+  });
+
+  it('an org read that fails is not a deleted org: resuming throws (the route answers 503)', async () => {
+    await pauseOutreach('member', person('member'), 'stop');
+    const { orgDb } = jest.requireMock('../db');
+    orgDb.getOrgById.mockRejectedValueOnce(new Error('dynamo down'));
+    await expect(unpauseAllowance(session('member'))).rejects.toThrow('dynamo down');
   });
 
   it('a carry with no org writes nothing', async () => {

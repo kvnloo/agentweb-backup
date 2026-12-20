@@ -326,8 +326,12 @@ export async function unpauseAllowance(caller: UnpauseCaller): Promise<UnpauseAl
   const own: PauseScope = { kind: 'user', id: caller.userId };
   if (!isNonEmptyString(user.orgId)) return { ok: true, scopes: [own] };
   const org = await orgDb.getOrgById(user.orgId, undefined, true);
-  if (!org) return no('Could not read your organization, so outreach was not resumed. Try again shortly.');
   const orgScope: PauseScope = { kind: 'org', id: user.orgId };
+  // The org is gone (a consistent read found no item; a failed read throws, and the route answers 503). This is a person the org deletion missed
+  // because the members index lagged: their record still points at the deleted org, so its pause row (kept on purpose) still pauses them, and the
+  // deletion resumed nobody. With no org left they own what remains, so they may lift it themselves, in their own login session, like a solo account.
+  // Lifting the orphan row also lifts it for any other person the same deletion missed; nobody else can reach it.
+  if (!org) return { ok: true, scopes: [own, orgScope] };
   const role = roleOf({ userId: user.userId, orgId: user.orgId, orgRole: user.orgRole }, org);
   if (role === 'owner' || role === 'admin') return { ok: true, scopes: [own, orgScope] };
   const [ownRow, orgRow] = await Promise.all([readRow(own), readRow(orgScope)]);
