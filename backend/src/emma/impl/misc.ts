@@ -1176,6 +1176,7 @@ export async function sendEmailFromConfiguredSender(
     // to the same daily-cap/warmup enforcement as every other send path.
     const { resolveSenderForSend } = await import('../../services/crmSenderService');
     const { sendAsSender, SenderDailyLimitExceededError } = await import('../../services/sendAsSender');
+    const { OutreachPausedError } = await import('../../services/outreachPause');
     // Fail closed rather than falling back to a synthesized sender — see the matching
     // comment in sendEmailToLead for why a null here must not become an uncapped send.
     const crmSender = await resolveSenderForSend(userId, sender.id, sender.email);
@@ -1200,6 +1201,10 @@ export async function sendEmailFromConfiguredSender(
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) {
+        // ENG-3401: the account-level outreach pause (checked inside sendAsSender). A refusal, not a failure of the tool.
+        return { success: false, blocked: true, reason: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused', code: error.unverified ? 503 : 423, message: error.unverified ? 'Could not check the outreach pause' : 'Outreach is paused', error: error.message };
+      }
       if (error?.name === 'SenderLimitUnverifiedError') { // ENG-3401: the limit was not reached, it could not be read: same code as a direct send
         return { success: false, reason: 'mailbox_limit_unverified', code: 503, message: 'Could not check the daily sending limit, so nothing was sent', error: error.message };
       }

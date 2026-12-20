@@ -1,5 +1,7 @@
 // Unit tests for CRM group email endpoints
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({
   io: {
     to: jest.fn().mockReturnValue({
@@ -27,7 +29,9 @@ import { io } from '../server';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError } from '../services/groupEmailPendingBatchService';
-import router, { runMailboxGroupEmailBackground } from '../routes/crm';
+import router, { groupEmailStopReason, runMailboxGroupEmailBackground } from '../routes/crm';
+import { OutreachPausedError } from '../services/outreachPause';
+import { SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 import { buildLemlistMarker } from '../services/lemlistMarkers';
 import * as sendAsSenderModule from '../services/sendAsSender';
 
@@ -1161,6 +1165,55 @@ describe('CRM Group Email Endpoints', () => {
         resetStore();
       });
 
+      describe('ENG-3401: the saved pending record says why the send stopped (stopReason)', () => {
+        const run = (n: number) => runMailboxGroupEmailBackground({
+          userId: 'test-user-id', listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'outlook' } as any,
+          subject: 'Hi', htmlContent: '<p/>', leads: manyLeads(n), buildMessage: (l: any) => ({ to: l.email, subject: 'Hi', html: '<p/>', headers: {} }),
+        }, 'run-a');
+        const claimed = (extra: object = {}) => ({ listId: 'list-1', skippedLeadIds: ['0', '1', '2'], sentSoFar: 0, totalOriginal: 3, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c', ...extra });
+
+        it.each([
+          ['a pause', new OutreachPausedError('ol-1'), 'outreach_paused'],
+          ['a pause that could not be checked', new OutreachPausedError('ol-1', true), 'outreach_pause_unverified'],
+          ['a full mailbox', new SenderDailyLimitExceededError('ol-1', 2), 'daily_cap'],
+          ['a mailbox limit that could not be read', new SenderLimitUnverifiedError('ol-1', 'dynamo down'), 'daily_cap_unverified'],
+        ])('a background run stopped by %s saves it, replacing an earlier reason', async (_n, err, reason) => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValueOnce(undefined as any).mockRejectedValueOnce(err);
+          const st = casStore(claimed({ stopReason: 'some_earlier_reason' }));
+          const result = await run(3);
+          expect(result.stoppedEarlyReason).toBe(err.message);
+          expect(st.record).toEqual(expect.objectContaining({ stopReason: reason, skippedLeadIds: ['1', '2'], sentSoFar: 1 }));
+          expect(st.record.backgroundRunId).toBeUndefined();
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('a background run that leaves only failed sends owed saves no stopReason (an earlier one is dropped)', async () => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new Error('gmail 500'));
+          const st = casStore(claimed({ stopReason: 'daily_cap' }));
+          await run(3);
+          expect(st.record.skippedLeadIds).toEqual(['0', '1', '2']);
+          expect(st.record).not.toHaveProperty('stopReason');
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('an older record without the field still loads and resumes as before (the field is optional)', async () => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
+          const st = casStore(claimed());
+          expect((await run(3)).sent).toBe(3);
+          expect(st.record).toBeNull(); // finished: the record is cleared
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('any other stop keeps its own code, else its name', () => {
+          expect(groupEmailStopReason(Object.assign(new Error('x'), { code: 'sender_not_allowed' }))).toBe('sender_not_allowed');
+          expect(groupEmailStopReason(new TypeError('x'))).toBe('TypeError');
+          expect(groupEmailStopReason(null)).toBe('unknown');
+        });
+      });
+
       const sender3236 = { id: 'gm-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
       const runInput3236 = (n: number) => ({
         userId: 'test-user-id', listId: 'list-1', sender: sender3236, subject: 'Hi', htmlContent: '<p/>',
@@ -1497,8 +1550,23 @@ describe('CRM Group Email Endpoints', () => {
           skippedLeadIds: ['3'],
           sentSoFar: 2,
           totalOriginal: 3,
+          stopReason: 'daily_cap',
         }), null);
         expect(deletePendingBatch).not.toHaveBeenCalled();
+      });
+
+      it('ENG-3401: a send stopped by the outreach pause saves stopReason outreach_paused', async () => {
+        cappedSenderConfig();
+        (getPendingBatch as jest.Mock).mockResolvedValue(null);
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: [{ leadId: '1', email: 'a@test.com' }, { leadId: '2', email: 'b@test.com' }], lastEvaluatedKey: undefined });
+        (resendService.sendEmail as jest.Mock).mockResolvedValueOnce({ id: 'msg-1' });
+        (senderUsageTracker.reserveSend as jest.Mock).mockResolvedValue(undefined);
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValueOnce(undefined as any).mockRejectedValueOnce(new OutreachPausedError('r-1'));
+        mockReq.body = { senderId: 'r-1', senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(upsertPendingBatch).toHaveBeenCalledWith('test-user-id', expect.objectContaining({ skippedLeadIds: ['2'], sentSoFar: 1, stopReason: 'outreach_paused' }), null);
+        providerSend.mockRestore();
       });
 
       it('accumulates sentSoFar and preserves totalOriginal when a resume also stops early', async () => {

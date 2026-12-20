@@ -269,7 +269,8 @@ describe('ENG-3470 Meta asset-tier refusal', () => {
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], 'act_1', NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const reconnect = { ok: false, kind: 'forbidden', message: 'The Meta connection for this ad account was revoked or expired. Reconnect Meta.' };
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], '2', NOW)).toEqual(reconnect);
-    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW)).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW))
+      .toEqual({ ...reconnect, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } });
   });
 
   it('with no account requested, the asset message is used only when it is the single Meta ad account', () => {
@@ -331,11 +332,13 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
       ok: false, kind: 'forbidden', message: 'The X Ads connection for this account was revoked or expired. Reconnect X Ads.',
     });
     expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [li('7', { token_expires_at: NOW - 1 })], '7', NOW)).toEqual({
-      ok: false, kind: 'forbidden', message: 'The LinkedIn Ads connection for this account was revoked or expired. Reconnect LinkedIn Ads.',
+      ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'linkedin_ads' },
+      message: 'The LinkedIn Ads connection for this account was revoked or expired. Reconnect LinkedIn Ads.',
     });
     const gDead = acct('google_ads', 'g', { customer_id: '333', access_token: 'a', token_expires_at: NOW - 1 });
     expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], '333', NOW)).toEqual({
-      ok: false, kind: 'forbidden', message: 'The Google Ads connection for this account was revoked or expired. Reconnect Google Ads.',
+      ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'google_ads' },
+      message: 'The Google Ads connection for this account was revoked or expired. Reconnect Google Ads.',
     });
   });
 

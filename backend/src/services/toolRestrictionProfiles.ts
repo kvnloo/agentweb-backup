@@ -36,6 +36,8 @@ export const SHARE_VISITOR_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'release_hot_lead_call_number',
   'start_hot_lead_call_verification',
   'confirm_hot_lead_call_verification',
+  // ENG-3401: the outreach pause acts on the owner's whole account; a visitor is not acting for the owner.
+  'pause_outreach',
   'list_smartlead_campaigns',
   'get_smartlead_campaign_stats',
   'preview_smartlead_push',
