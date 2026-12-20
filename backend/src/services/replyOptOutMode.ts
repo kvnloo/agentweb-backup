@@ -155,8 +155,18 @@ export async function getReplyStopModeFor(scopes: string[]): Promise<ReplyOptOut
 }
 
 /**
- * getReplyStopModeFor in the scopes these users' stops are read from (outreachStopStore.scopesOf). Nothing more is read while no scope is listed. When the
- * users' scopes cannot be read, the global mode (never a listed scope).
+ * CAN (r1 B1): some scope is listed and the scopes of the users being judged could not be read, so whether they are judged as mark cannot be told. Thrown by
+ * getReplyStopModeForUsers; every caller holds or refuses, as it does when the stop rows themselves cannot be read.
+ */
+export class ReplyStopScopesUnreadableError extends Error {
+  constructor() { super('whose scopes the reply stop rule judges could not be read'); this.name = 'ReplyStopScopesUnreadableError'; }
+}
+
+/**
+ * getReplyStopModeFor in the scopes these users' stops are read from (outreachStopStore.scopesOf). While nothing is listed, nothing more is read and the answer is
+ * the global mode, as before. While some scope is listed and these users' scopes cannot be read, this THROWS ReplyStopScopesUnreadableError instead of answering
+ * the global mode: a listed organisation's reply would otherwise go unrecorded, and a person already stopped would be emailed, because of a read that failed. The
+ * callers fail closed as they do when a stop row cannot be read (the step is held, the send refused, the reply read again, the mailbox left for the next run).
  */
 export async function getReplyStopModeForUsers(userIds: Array<string | undefined>): Promise<ReplyOptOutMode | 'unknown'> {
   const global = await getReplyStopMode();
@@ -165,8 +175,8 @@ export async function getReplyStopModeForUsers(userIds: Array<string | undefined
   try {
     scopes = await (await import('./outreachStopStore')).scopesOf(userIds);
   } catch (error) {
-    console.warn(`[replyOptOut] Could not tell whose scopes to judge for ${REPLY_STOP_MARK_SCOPES_SETTING}; the global setting decides:`, (error as Error)?.name);
-    return global;
+    console.warn(`[replyOptOut] Could not tell whose scopes to judge for ${REPLY_STOP_MARK_SCOPES_SETTING}; nothing is decided for them until it can be:`, (error as Error)?.name);
+    throw new ReplyStopScopesUnreadableError();
   }
   return getReplyStopModeFor(scopes);
 }

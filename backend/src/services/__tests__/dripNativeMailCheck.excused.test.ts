@@ -13,11 +13,11 @@ jest.mock('../emailProviderService', () => ({
 }));
 
 // B2 (M1): what a reply found by searching does (settings and the stores are stand-ins; the decisions are the real ones).
-jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: jest.fn(), getReplyOptOutMode: jest.fn(), getReplyStopModeForUsers: (...a: unknown[]) => (jest.requireMock('../replyOptOutMode') as any).getReplyStopMode(...a) })); // CAN: the scoped read answers as the global one here
+jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: jest.fn(), getReplyOptOutMode: jest.fn(), getReplyStopModeForUsers: (...a: unknown[]) => (jest.requireMock('../replyOptOutMode') as any).getReplyStopMode(...a), ReplyStopScopesUnreadableError: class ReplyStopScopesUnreadableError extends Error {} })); // CAN: the scoped read answers as the global one here
 jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
 jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
 
-import { getReplyOptOutMode, getReplyStopMode } from '../replyOptOutMode';
+import { getReplyOptOutMode, getReplyStopMode, ReplyStopScopesUnreadableError } from '../replyOptOutMode';
 import { markOutreachStop } from '../outreachStop';
 import { suppressAddress } from '../bounceSuppression';
 import { checkNativeMailbox, evaluateSentThread, NativeMailCheckDeferredError, sendKeyOf, __resetNativeMailOutagesForTests } from '../dripNativeMailCheck';
@@ -266,6 +266,26 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
     mockFindInboundFrom.mockResolvedValue([leadMail('I am out of the office until January 5 with limited access to email.', { subject: 'Automatic reply: About your note', headers: { to: MAILBOX, 'auto-submitted': 'auto-replied' } })]);
     await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
     expect(markOutreachStop).not.toHaveBeenCalled();
+  });
+
+  it('r1 B1: a scope is listed and the sequence owner\'s scopes cannot be read: the reply is held like a stop that cannot be recorded (read again later), not dropped as if the global mode were detect', async () => {
+    (getReplyOptOutMode as jest.Mock).mockResolvedValue('detect');
+    (getReplyStopMode as jest.Mock).mockRejectedValue(new ReplyStopScopesUnreadableError()); // what the scoped read throws while a scope is listed
+    mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more.')]);
+    const err = await caught(checkNativeMailbox(enrollment(excused), noExit, LEAD));
+    expect(err).toBeInstanceOf(NativeMailCheckDeferredError);
+    expect(err).toMatchObject({ cls: 'reply_record_unavailable' });
+    expect(markOutreachStop).not.toHaveBeenCalled();
+    // the same for a request to stop: do-not-contact is written, the rule's mode cannot be told: held, read again
+    (getReplyOptOutMode as jest.Mock).mockResolvedValue('mark');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+    expect(await caught(checkNativeMailbox(enrollment(excused), noExit, LEAD))).toMatchObject({ cls: 'reply_record_unavailable' });
+    expect(markOutreachStop).not.toHaveBeenCalled();
+    // a reading that has no reply to judge does not ask for the scopes at all
+    (getReplyStopMode as jest.Mock).mockClear();
+    mockFindInboundFrom.mockResolvedValue([]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
+    expect(getReplyStopMode).not.toHaveBeenCalled();
   });
 
   it('a stop that cannot be recorded holds the lead (nothing sent) as our reply record', async () => {

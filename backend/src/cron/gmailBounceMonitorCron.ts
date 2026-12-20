@@ -11,7 +11,7 @@ import { userDb } from '../services/db';
 import { gmailService } from '../services/gmailService';
 import { sweepGmailBounces } from '../services/gmailBounceSweep';
 import { sweepGmailOptOuts } from '../services/gmailOptOutSweep';
-import { getReplyOptOutMode, getReplyStopMode, getReplyStopModeForUsers, markScopesListed, type ReplyOptOutMode } from '../services/replyOptOutMode';
+import { getReplyOptOutMode, getReplyStopMode, getReplyStopModeForUsers, markScopesListed, ReplyStopScopesUnreadableError, type ReplyOptOutMode } from '../services/replyOptOutMode';
 import { isEvaluationUser } from '../services/evaluationPolicy';
 import { isCronEnabled } from '../utils/instanceState';
 
@@ -68,7 +68,16 @@ async function runOptOutPass(mailboxes: Mailbox[], now: Date): Promise<void> {
     if (mode === 'off' && stopMode === 'off' && !anyListed) return;
     for (const { userId, accountId } of mailboxes) {
       if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
-      ({ mode, stopMode, anyListed } = await readModes(userId)); // read again for each mailbox: switching it off stops a pass that is under way
+      try {
+        ({ mode, stopMode, anyListed } = await readModes(userId)); // read again for each mailbox: switching it off stops a pass that is under way
+      } catch (error) {
+        // CAN (r1 B1): a scope is listed and this owner's scopes cannot be read, so whether their replies are judged as mark cannot be told. Their mailbox is left for the next run
+        // (nothing is marked seen, its window is kept); the other mailboxes go on.
+        if (!(error instanceof ReplyStopScopesUnreadableError)) throw error;
+        totals.failed++;
+        console.error(`${TAG} Opt-out pass: the scopes of a mailbox owner could not be read; their mailbox is left for the next run`);
+        continue;
+      }
       if (mode === 'off' && stopMode === 'off') { if (anyListed) continue; break; } // CAN: only this owner's scopes are not listed
       const flight = `${userId}|${accountId}`;
       if (optOutInFlight.has(flight)) continue;

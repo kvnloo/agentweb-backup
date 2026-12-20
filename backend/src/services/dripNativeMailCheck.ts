@@ -14,7 +14,7 @@ import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
 import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop, type OutreachStopKind } from './outreachStop';
-import { getReplyOptOutMode, getReplyStopModeForUsers } from './replyOptOutMode';
+import { getReplyOptOutMode, getReplyStopModeForUsers, ReplyStopScopesUnreadableError, type ReplyOptOutMode } from './replyOptOutMode';
 import { classifyMailFailure, isAccountWide, morePressing, type HeldAccount, type MailFailure, type MailFailureCls, type MailFailureDetail } from './mailFailureClass';
 import { mailboxLabel } from './mailboxHoldWording';
 export { plainMailbox } from './strictAddress';
@@ -57,6 +57,20 @@ const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STAT
 
 /** ENG-3401: a reply that stops automated outreach could not be recorded. The enrollment must neither exit nor send: it is deferred and read again. */
 class StopNotRecordedError extends Error { constructor(what: string) { super(what); this.name = 'StopNotRecordedError'; } }
+
+/**
+ * CAN (r1 B1): the stop mode in the scopes the stop is written for (the sequence owner's). While some scope is listed in `reply_stops_outreach_mark_scopes` and these
+ * scopes cannot be read, whether this reply is judged as mark cannot be told: it is held like a stop that cannot be recorded (never read as the global mode, which
+ * would drop the reply of a listed organisation). Nothing is read, and nothing throws, while no scope is listed.
+ */
+async function stopModeOf(enrollment: SequenceEnrollment): Promise<ReplyOptOutMode | 'unknown'> {
+  try {
+    return await getReplyStopModeForUsers([enrollment.userId]);
+  } catch (error) {
+    if (error instanceof ReplyStopScopesUnreadableError) throw new StopNotRecordedError('a reply could not be judged: the scopes of the reply rule could not be read');
+    throw error;
+  }
+}
 
 /** ENG-3401 (B1-M): what a deferred check was about, beyond its words: its class (mailFailureClass), and the account whose read failed, when one did. */
 export interface DeferredFailure extends MailFailure {
@@ -543,7 +557,7 @@ function searchedReplies(messages: ThreadMessage[], person: string, enrolledAtMs
 
 /** What the person's proven replies do (see stopAfterReply): kept out of automated outreach under `reply_stops_outreach_mode` = mark; a request to stop is an opt-out under `reply_opt_out_mode` = mark. */
 async function stopForReplies(enrollment: SequenceEnrollment, person: string, replies: ThreadMessage[], via: ReplyVia): Promise<RuleOutcome | null> {
-  const mode = replies.length > 0 ? await getReplyStopModeForUsers([enrollment.userId]) : 'off'; // CAN: in the scopes the stop is written for (the sequence owner's)
+  const mode = replies.length > 0 ? await stopModeOf(enrollment) : 'off'; // CAN: in the scopes the stop is written for (the sequence owner's)
   if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
   if (mode !== 'mark') return null;
   const answers = replies.map((m) => readOutreachReply(m.bodyText, m.from));
@@ -604,7 +618,7 @@ async function markOptedOut(enrollment: SequenceEnrollment, address: string, mes
  * enrollment exits as before this setting: do-not-contact only, nothing else is written.
  */
 async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage, via: ReplyVia): Promise<RuleOutcome> {
-  if ((await getReplyStopModeForUsers([enrollment.userId])) !== 'mark') {
+  if ((await stopModeOf(enrollment)) !== 'mark') {
     await markOptedOut(enrollment, address, message);
     return { exit: 'unsubscribed' };
   }
