@@ -144,6 +144,15 @@ export async function bringBackScopes(userIds: Array<string | undefined>): Promi
 }
 
 /**
+ * CAN (r2): the scopes last resolved for this user on this instance, even when that entry has expired (the map keeps expired entries until it is cleared or the scope
+ * is forgotten), or null when none was ever resolved here. Never reads; it is what a failed read of the user's scopes falls back to.
+ */
+export function lastKnownScopesOf(userId: string): string[] | null {
+  const entry = scopes.get(userId);
+  return entry ? [...entry.reads] : null;
+}
+
+/**
  * Every scope these users' stops are read from: for a member of an organisation both the organisation's and their own (a stop written before they joined, or
  * while the organisation could not be read, is still theirs), for a user with none their own.
  */

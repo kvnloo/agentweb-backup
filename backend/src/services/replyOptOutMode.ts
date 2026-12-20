@@ -163,22 +163,37 @@ export class ReplyStopScopesUnreadableError extends Error {
 }
 
 /**
- * getReplyStopModeFor in the scopes these users' stops are read from (outreachStopStore.scopesOf). While nothing is listed, nothing more is read and the answer is
- * the global mode, as before. While some scope is listed and these users' scopes cannot be read, this THROWS ReplyStopScopesUnreadableError instead of answering
- * the global mode: a listed organisation's reply would otherwise go unrecorded, and a person already stopped would be emailed, because of a read that failed. The
- * callers fail closed as they do when a stop row cannot be read (the step is held, the send refused, the reply read again, the mailbox left for the next run).
+ * getReplyStopModeFor in the scopes these users' stops are read from (outreachStopStore.scopesOf). The global mode when it is mark or unknown (the list is then
+ * ignored), and while nothing is listed (nothing more is read). Otherwise, with the least reading that tells:
+ *   1. a `user:<id>` entry matches the users' ids directly, with no read: that user is mark (`unknown` when the list itself could not be read, as getReplyStopModeFor);
+ *   2. a list with no `org:` entry cannot list anybody else: the global mode for everyone else, with no read;
+ *   3. only an `org:` entry needs the users' scopes. A user whose scopes cannot be read is judged in the scopes last resolved for them (outreachStopStore keeps an
+ *      expired entry): never is a scope taken as listed on a guess beyond that;
+ *   4. a user whose scopes cannot be read AND were never resolved on this instance cannot be judged: this THROWS ReplyStopScopesUnreadableError instead of answering the
+ *      global mode (a listed organisation's reply would otherwise go unrecorded, and a person already stopped would be emailed, because of a read that failed). The callers
+ *      fail closed as they do when a stop row cannot be read (the step is held, the send refused, the reply read again, the mailbox left for the next run).
  */
 export async function getReplyStopModeForUsers(userIds: Array<string | undefined>): Promise<ReplyOptOutMode | 'unknown'> {
   const global = await getReplyStopMode();
-  if (global === 'mark' || global === 'unknown' || !(await markScopesListed())) return global;
-  let scopes: string[];
-  try {
-    scopes = await (await import('./outreachStopStore')).scopesOf(userIds);
-  } catch (error) {
-    console.warn(`[replyOptOut] Could not tell whose scopes to judge for ${REPLY_STOP_MARK_SCOPES_SETTING}; nothing is decided for them until it can be:`, (error as Error)?.name);
-    throw new ReplyStopScopesUnreadableError();
-  }
-  return getReplyStopModeFor(scopes);
+  if (global === 'mark' || global === 'unknown') return global;
+  const { listed, failed } = await getMarkScopes();
+  if (listed.size === 0) return global;
+  const ids = [...new Set(userIds.filter((u): u is string => !!u))];
+  if (ids.some((id) => listed.has(`user:${id}`))) return failed ? 'unknown' : 'mark';
+  if (![...listed].some((s) => s.startsWith('org:'))) return global;
+  const store = await import('./outreachStopStore');
+  const resolved = await Promise.all(ids.map(async (id) => {
+    try {
+      return await store.scopesOf([id]);
+    } catch (error) {
+      const known = store.lastKnownScopesOf(id);
+      if (known) console.warn(`[replyOptOut] Could not read the scopes of a user for ${REPLY_STOP_MARK_SCOPES_SETTING}; judged in the scopes last known for them:`, (error as Error)?.name);
+      else console.warn(`[replyOptOut] Could not tell whose scopes to judge for ${REPLY_STOP_MARK_SCOPES_SETTING}; nothing is decided for them until it can be:`, (error as Error)?.name);
+      return known;
+    }
+  }));
+  if (resolved.some((r) => r === null)) throw new ReplyStopScopesUnreadableError();
+  return getReplyStopModeFor(resolved.flat() as string[]);
 }
 
 /** Tests only: forget the kept value and the last good one (the mode's and the listed scopes'). */
