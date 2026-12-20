@@ -54,7 +54,7 @@ it('answers 200 without waiting for the read, then stores the class (an automati
   expect(emailEventsDb.setReplyClass).not.toHaveBeenCalled();
   release({ text: 'Away until Monday.', headers: { 'auto-submitted': 'auto-replied' } });
   await flush();
-  expect(emailEventsDb.setReplyClass).toHaveBeenCalledWith('evt_received_001', expect.objectContaining({ cls: 'auto_reply', signals: ['auto_submitted'] }));
+  expect(emailEventsDb.setReplyClass).toHaveBeenCalledWith('evt_received_001', expect.objectContaining({ cls: 'auto_reply', signals: ['auto_submitted'] }), undefined);
   // One API call per inbound email: the classifier's paced read, never the content read (which adds an attachments call).
   expect(resendService.getReceivedEmailForClassify).toHaveBeenCalledTimes(1);
   expect(resendService.getReceivedEmailContent).not.toHaveBeenCalled();
@@ -83,4 +83,21 @@ it('a duplicate delivery is not classified again', async () => {
   await request(app).post('/api/webhooks/resend').send({});
   await flush();
   expect(resendService.getReceivedEmailForClassify).not.toHaveBeenCalled();
+});
+
+// Opslane run 3279 P2: a delivery report is stored with what the connected-mailbox bounce reader makes of it (the real reader, not a stub).
+it.each([
+  ['a dead address (5.1.1)', '5.1.1', '550 5.1.1 <ana@acme.com>: Recipient address rejected: User unknown', 'hard'],
+  ['a full mailbox (4.2.2)', '4.2.2', '452 4.2.2 Mailbox full', 'soft'],
+  ['a policy refusal (5.7.1)', '5.7.1', '550 5.7.1 Message rejected as spam', 'policy'],
+])('a delivery report, %s, is stored with its kind and recipient', async (_n, status, diag, kind) => {
+  (resendService.getReceivedEmailForClassify as jest.Mock).mockResolvedValue({
+    text: `This is the mail system at host mx.acme.com.\n\nReporting-MTA: dns; mx.acme.com\n\nFinal-Recipient: rfc822; ana@acme.com\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}\n`,
+    headers: { 'content-type': 'multipart/report; report-type=delivery-status' },
+  });
+  webhookService.verifyWebhook.mockReturnValue({ ...received('Undelivered Mail Returned to Sender'), data: { ...received().data, from: 'Ana <ana@acme.com>', subject: 'Undelivered Mail Returned to Sender' } });
+  const res = await request(app).post('/api/webhooks/resend').send({});
+  expect(res.status).toBe(200);
+  await flush(); await flush();
+  expect(emailEventsDb.setReplyClass).toHaveBeenCalledWith('evt_received_001', expect.objectContaining({ cls: 'bounce' }), { kind, recipients: ['ana@acme.com'] });
 });
