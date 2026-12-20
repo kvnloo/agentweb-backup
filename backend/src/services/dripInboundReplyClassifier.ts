@@ -148,22 +148,45 @@ function headerMap(headers: InboundMessage['headers']): Map<string, string> {
 /** Outlook's reply divider: a line of nothing but underscores, ten or more ("________________________________"). */
 const DIVIDER_LINE = /^_{10,}$/;
 /**
- * The first line of the header block Outlook writes under its divider, in the languages it writes it in ("From:", French "De :", German "Von:",
- * Russian "От:" / "Отправлено:"). A conversion from HTML may bold the label ("*From:* x", "**From**: x"): bounded markers, so it stays linear.
+ * The labels of the header block Outlook writes under its divider (sender, time, recipients, subject), in the languages it writes it in: "From:", French "De :",
+ * German "Von:", Russian "От:" / "Отправлено:". Letters only, so the list joins into one pattern; no one-letter label ("A:" is also an answer).
  */
-const QUOTE_HEADER_LINE = /^\*{0,2}(?:from|sent|de|von|van|da|från|fra|od|от|gesendet|envoyé|enviado|отправлено)\*{0,2}\s*:\*{0,2}\s/i;
+const QUOTE_HEADER_LABELS = [
+  'from', 'sent', 'to', 'cc', 'subject', 'date',
+  'de', 'envoyé', 'objet', 'enviado', 'para', 'asunto', 'assunto', 'fecha',
+  'von', 'gesendet', 'an', 'betreff', 'datum',
+  'da', 'inviato', 'oggetto',
+  'van', 'verzonden', 'aan', 'onderwerp',
+  'från', 'skickat', 'till', 'ämne',
+  'fra', 'sendt', 'til', 'emne',
+  'od', 'wysłano', 'do', 'temat',
+  'от', 'отправлено', 'кому', 'тема', 'дата',
+];
+/**
+ * A line of that header block: a label with its colon, and whatever follows, or nothing (an HTML table puts the label in a cell of its own, so the text
+ * line is the bare "From:" with the value on the next line, or "From:Manan" with the cells run together). A conversion from HTML may bold the label
+ * ("*From:* x", "**From**: x"); the markers are bounded, so the pattern stays linear.
+ */
+const QUOTE_HEADER_LINE = new RegExp(`^\\*{0,2}(?:${QUOTE_HEADER_LABELS.join('|')})\\*{0,2}\\s*:`, 'i');
 /** How far under a divider a header line is looked for: the next few non-empty lines, inside a fixed window so a hostile body stays linear. */
-const HEADER_LOOKAHEAD_NON_EMPTY = 3;
-const HEADER_LOOKAHEAD_LINES = 10;
+const HEADER_LOOKAHEAD_NON_EMPTY = 6;
+const HEADER_LOOKAHEAD_LINES = 20;
 
-/** Is `lines[i]` an Outlook divider with a quoted header block under it? A row of underscores a person typed as a separator has no header after it. */
+/**
+ * Is `lines[i]` an Outlook divider with a quoted header block under it? A row of underscores a person typed as a separator has no header after it.
+ * A converter that joins the lines of an HTML mail may leave the divider and the first header label on one line ("____ From: Manan ..."): that counts too.
+ */
 function startsOutlookQuote(lines: string[], i: number): boolean {
-  if (!DIVIDER_LINE.test(lines[i].trim())) return false;
+  const t = lines[i].trim();
+  const run = /^_{10,}/.exec(t);
+  if (!run) return false;
+  const rest = t.slice(run[0].length).trim();
+  if (rest !== '') return QUOTE_HEADER_LINE.test(rest);
   let seen = 0;
   for (let j = i + 1; j < lines.length && j <= i + HEADER_LOOKAHEAD_LINES; j++) {
-    const t = lines[j].trim();
-    if (t === '') continue;
-    if (QUOTE_HEADER_LINE.test(t)) return true;
+    const next = lines[j].trim();
+    if (next === '') continue;
+    if (QUOTE_HEADER_LINE.test(next)) return true;
     if (++seen >= HEADER_LOOKAHEAD_NON_EMPTY) break;
   }
   return false;

@@ -118,10 +118,24 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
     ['Russian "Отправлено:"', 'Отправлено: 20 декабря 2026 г. 9:00'],
     ['bold, as an HTML conversion writes it ("*From:*")', '*From:* Manan Varma <manan@agentweb.com>'],
     ['bold, two stars ("**Sent**:")', '**Sent**: Saturday, December 20, 2026 9:00 AM'],
+    ['a bare label (an HTML table puts the value in the next cell: "From:" and the value on the next line)', 'From:\nManan Varma <manan@agentweb.com>'],
+    ['a bare bold label', '**From:**\nManan Varma <manan@agentweb.com>'],
+    ['a label and value run together (adjacent cells: "From:Manan")', 'From:Manan Varma <manan@agentweb.com>'],
+    ['a bare label of another language ("Von:")', 'Von:\nManan Varma <manan@agentweb.com>'],
+    ['a bare "Sent:"', 'Sent:\nSaturday, December 20, 2026 9:00 AM'],
+    ['a first line that is "To:" (the sender cell was left out)', 'To:\nLead <lead@acme.com>'],
   ])('the header under the divider may be %s', (_n, header) => {
     const body = `Yes, call me.\n\n${DIVIDER}\n${header}\nTo: Ana\nSubject: Quick question\n\nHi Ana`;
     expect(ownText(body)).toBe('Yes, call me.');
     expect(ownText(`${DIVIDER}\n${header}\nTo: Ana`)).toBe('');
+  });
+
+  it('a converter that joins the lines leaves the divider and the first header label on one line: that is the divider too', () => {
+    expect(ownText(`${DIVIDER} From: Manan Varma <manan@agentweb.com> Sent: Saturday To: Lead Subject: Quick question Hi Ana, quick question`)).toBe('');
+    expect(ownText(`Yes, call me.\n\n${DIVIDER}  *From:* Manan Varma`)).toBe('Yes, call me.');
+    // underscores with other words after them are not a divider
+    expect(ownText(`${DIVIDER} Manan Varma, CEO`)).toBe(`${DIVIDER} Manan Varma, CEO`);
+    expect(ownText(`Thanks ${DIVIDER} From: Manan`)).toBe(`Thanks ${DIVIDER} From: Manan`);
   });
 
   it('the header may come after a blank line, and the divider may have blanks around it or be longer', () => {
@@ -132,9 +146,11 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
     const body = `Thanks, call me Tuesday.\n\n${DIVIDER}\nManan Varma\nCEO, Acme\n\n> quoted line`;
     expect(ownText(body)).toBe(`Thanks, call me Tuesday.\n\n${DIVIDER}\nManan Varma\nCEO, Acme`);
     expect(classifyReply({ ...human, bodyText: body })).toMatchObject({ cls: 'human', signals: ['human_body'] });
-    // A header-like line further than the next few non-empty lines is not "under" the divider.
-    const far = `Thanks.\n${DIVIDER}\nManan\nCEO\nAcme\nFrom the road: sent from my phone`;
+    // A header-like line further than the next six non-empty lines is not "under" the divider; one that merely starts with a label word is no label.
+    const far = `Thanks.\n${DIVIDER}\nManan\nCEO\nAcme\nParis\nTel 555\nWeb acme.com\nSubject: the road`;
     expect(ownText(far)).toBe(far);
+    const wordsAfter = `Thanks.\n${DIVIDER}\nManan\nCEO\nAcme\nFrom the road: sent from my phone\nSent from my iPhone\nDate of birth unknown`;
+    expect(ownText(wordsAfter)).toBe(wordsAfter);
     // A row shorter than ten underscores is not a divider.
     expect(ownText('Thanks\n_________\nManan\nSent: from my phone')).toBe('Thanks\n_________\nManan\nSent: from my phone');
   });
@@ -175,8 +191,8 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
     // Dividers with no header under them are kept, and a giant line between them is still words of the person's own.
     expect(ownText(`${DIVIDER}\n` + 'x'.repeat(100_000) + '\n' + `${DIVIDER}\n`.repeat(1_000))).toBe(`${DIVIDER}\n` + 'x'.repeat(100_000) + `\n${DIVIDER}`.repeat(1_000));
     expect(ownText('_'.repeat(150_000) + 'x')).toBe('_'.repeat(150_000) + 'x');
-    // The divider two rows from the end already has the header within its next three non-empty lines (ok, divider, From:), so the text ends after the 999th "ok".
-    expect(ownText(`ok\n${DIVIDER}\n`.repeat(1_000) + 'From: a@b.com\nx')).toBe(`ok\n${DIVIDER}\n`.repeat(998) + 'ok');
+    // The divider whose sixth non-empty line below it is the header (ok, divider, ok, divider, From: is its fifth) is the first to start the quote: the text ends after the "ok" above it.
+    expect(ownText(`ok\n${DIVIDER}\n`.repeat(1_000) + 'From: a@b.com\nx')).toBe(`ok\n${DIVIDER}\n`.repeat(997) + 'ok');
     expect(Date.now() - t).toBeLessThan(5000);
   });
 });
