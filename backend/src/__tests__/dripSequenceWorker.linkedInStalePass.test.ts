@@ -361,7 +361,8 @@ describe('the review of ENG-3261: a stale pass at a message step, an email step,
     expect(rows.e1).not.toHaveProperty('heldReason');
   });
 
-  it('m3: B gives up on a LinkedIn conversation it could not read for 3 days after A moved on: the enrollment is not exited', async () => {
+  // ENG-3401 B1-M: B no longer gives up after 3 days (no timer exit); its hold of the unreadable conversation is what must not land on A's row.
+  it('m3: B, whose LinkedIn conversation read failed after 3 days of failures, writes nothing once A moved on: no exit, no hold on A\'s row', async () => {
     setUp([request, email(2, 1), email(3, 1)], {
       currentStep: 1, lastLinkedInSentAt: iso(NOW - 4 * DAY), linkedInAccountId: 'own-1', linkedInProviderId: PERSON,
       linkedInDeferredSince: iso(NOW - 4 * DAY), linkedInDeferredAt: iso(NOW - 30 * MIN),
@@ -372,7 +373,8 @@ describe('the review of ENG-3261: a stale pass at a message step, an email step,
       throw Object.assign(new Error('Not found'), { status: 404 });
     });
     const stats = await processDueEnrollments();
-    unwritten('exit');
+    unwritten('snooze');
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
     expect(stats.exited).toBe(0);
     expect(rows.e1).toMatchObject({ status: 'active', currentStep: 2, nextSendAt: aDue() });
   });

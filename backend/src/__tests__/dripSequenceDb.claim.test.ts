@@ -82,7 +82,7 @@ describe('dripSequenceDb.releaseEnrollmentClaim', () => {
     await dripSequenceDb.releaseEnrollmentClaim('enr-1');
 
     const params = mockUpdate.mock.calls[0][0];
-    expect(params.UpdateExpression).toBe('REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt');
+    expect(params.UpdateExpression).toBe('REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt');
     expect(params.Key).toEqual({ enrollmentId: 'enr-1' });
   });
 
