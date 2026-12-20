@@ -48,7 +48,6 @@ export async function classifyResendReply(
       // only when it holds nothing of the person's own.
       bodyText: typeof content.text === 'string' && content.text.trim() ? content.text : typeof content.html === 'string' ? (replyForAlert(content.html.slice(0, MAX_HTML)) ?? '') : '',
       // Our sent subject is not known here, so only a label at the start of theirs counts (dripInboundReplyClassifier, rule 5).
-      subjectScope: 'unknown',
     });
     await deps.setReplyClass(eventId, verdict);
     if (verdict.cls !== 'human' && verdict.cls !== 'unknown') deps.log(`[ResendReplyClass] ${eventId}: ${verdict.cls} (${verdict.signals.join(',')}); not a reply`);

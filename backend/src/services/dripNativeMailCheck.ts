@@ -8,7 +8,7 @@
  */
 import type { DripSequence, HeldSend, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { classifyReply } from './dripInboundReplyClassifier';
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
@@ -379,7 +379,6 @@ export function evaluateSentThread(
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
   const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = sent ? baseSubject(sent.subject) : '';
-  const sentSubjectHasOooWords = !!sentSubject && OUT_OF_OFFICE_PATTERNS.some((p) => p.test(sentSubject));
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
   let proven = false; // some hard bounce rests on a status code (see classifyNativeBounceWithBasis)
@@ -410,23 +409,12 @@ export function evaluateSentThread(
     }
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
-    // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
-    // Our own subject is not out-of-office evidence just because its WORDS are ("Never miss a call when you're out of the office"): when our subject contains out-of-office wording, what the sender
-    // put around it (`Automatic reply: `, ` [SEC=OFFICIAL]`, an unknown gateway prefix `EXTERNAL:`) is judged without our words. A subject that does not contain such wording is classified whole.
-    const subjectLower = m.subject.toLowerCase();
-    const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
-    // An echo of ours: the whole subject is ours (after reply/forward/gateway prefixes), or ours follows something the sender put in front of it. Ours at the very START with more after it
-    // (`Out of office` + ` until Jan 5`) is the sender's own sentence, classified whole.
-    // After ours there may be only tags the gateway adds (`[SEC=OFFICIAL]`, `(Automatic reply)`): `Re: Out of office` + ` until Jan 5` is the sender's own sentence, classified whole.
-    const tagsOnlyAfterOurs = at >= 0 && /^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)*$/.test(subjectLower.slice(at + sentSubject.length, at + sentSubject.length + 500));
-    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at > 0 && tagsOnlyAfterOurs));
-    const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
-      ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
-      : m.subject;
+    // automatic one: the classifier takes every copy of ours out, then counts only a mail program's exact prefix ("Automatic reply: ..."). A person's
+    // subject ("Out of office until Monday - interested though", "Re: Quick q (on leave till Mon)") is a reply (AR, ENG-3401).
     // The shared classifier (dripInboundReplyClassifier.ts) decides, on machine evidence only. It ignores what is set on mail people send:
     // X-Auto-Response-Suppress (Outlook, helpdesks, CRMs) and Precedence: list or bulk (a Google Group or a Mailman list adds them to a person's reply).
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
-    const { cls } = classifyReply({ ...m, subject: classifierSubject, subjectScope: 'own' });
+    const { cls } = classifyReply({ ...m, ourSubject: sentSubject });
     if (cls === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
       const report = cap(m.deliveryStatusText);
