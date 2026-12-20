@@ -1311,31 +1311,46 @@ async function noteMailboxHold(sequenceId: string, key: string, note: { since: s
  * unless the owner was told about it in the last week; then kept, not held, with lastToldAt, so if it comes back the owner is not told again within the week
  * (unless it is a disconnection: see the worker). Idempotent.
  */
-async function clearMailboxHold(sequenceId: string, key: string, endedBy: MailboxHoldEnd): Promise<void> {
-  try {
-    await dynamodb.update({
-      TableName: SEQUENCES_TABLE,
-      Key: { sequenceId },
-      UpdateExpression: 'REMOVE mailboxHolds.#k',
-      ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(mailboxHolds.#k) AND (attribute_not_exists(mailboxHolds.#k.lastToldAt) OR mailboxHolds.#k.lastToldAt < :weekAgo)',
-      ExpressionAttributeNames: { '#k': key },
-      ExpressionAttributeValues: { ':weekAgo': new Date(Date.now() - MAILBOX_HOLD_RETELL_MS).toISOString() },
-    }).promise();
-    return;
-  } catch (err: any) {
-    if (!conditionFailed(err)) throw err;
-  }
-  try {
-    await dynamodb.update({
-      TableName: SEQUENCES_TABLE,
-      Key: { sequenceId },
+async function clearMailboxHold(
+  sequenceId: string, key: string, endedBy: MailboxHoldEnd,
+  /**
+   * The sequence's owner: when this ends a held disconnection by a clean read or a reconnect, the end is written on the owner's claim row too (endedAt), so a
+   * new disconnection of that mailbox is news after a day whichever of the owner's sequences it lands on (claimOwnerMailboxHoldEmail).
+   */
+  ownerId?: string,
+): Promise<void> {
+  const weekAgo = new Date(Date.now() - MAILBOX_HOLD_RETELL_MS).toISOString();
+  const forgettable = 'attribute_exists(sequenceId) AND attribute_exists(mailboxHolds.#k) AND (attribute_not_exists(mailboxHolds.#k.lastToldAt) OR mailboxHolds.#k.lastToldAt < :weekAgo)';
+  const attempt = async (params: { UpdateExpression: string; ConditionExpression: string; values: Record<string, unknown> }): Promise<boolean> => {
+    try {
+      await dynamodb.update({
+        TableName: SEQUENCES_TABLE, Key: { sequenceId }, UpdateExpression: params.UpdateExpression, ConditionExpression: params.ConditionExpression,
+        ExpressionAttributeNames: { '#k': key }, ExpressionAttributeValues: params.values,
+      }).promise();
+      return true;
+    } catch (err: any) {
+      if (conditionFailed(err)) return false;
+      throw err;
+    }
+  };
+  // A held episode ends: removed when the owner was not told about it in the last week, else kept as not held (with how it ended).
+  const ended = await attempt({ UpdateExpression: 'REMOVE mailboxHolds.#k', ConditionExpression: `${forgettable} AND mailboxHolds.#k.held = :yes`, values: { ':weekAgo': weekAgo, ':yes': true } })
+    || await attempt({
       UpdateExpression: 'SET mailboxHolds.#k.held = :no, mailboxHolds.#k.endedBy = :by',
-      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHolds.#k.held = :yes',
-      ExpressionAttributeNames: { '#k': key },
-      ExpressionAttributeValues: { ':yes': true, ':no': false, ':by': endedBy },
+      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHolds.#k.held = :yes', values: { ':yes': true, ':no': false, ':by': endedBy },
+    });
+  if (!ended) {
+    // Already over: only dropped once its week is out (idempotent; never counts as a new end).
+    await attempt({ UpdateExpression: 'REMOVE mailboxHolds.#k', ConditionExpression: forgettable, values: { ':weekAgo': weekAgo } });
+    return;
+  }
+  if (ownerId && key.startsWith('disconnected|') && (endedBy === 'clean_read' || endedBy === 'reconnect')) {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId: mailboxHoldClaimKey(ownerId, key) },
+      UpdateExpression: 'SET endedAt = :now',
+      ExpressionAttributeValues: { ':now': now() },
     }).promise();
-  } catch (err: any) {
-    if (!conditionFailed(err)) throw err;
   }
 }
 
@@ -1358,6 +1373,9 @@ async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmai
   }
 }
 
+/** B1-M: a new disconnection after the last episode ended (a clean read or a reconnect) is told again this long after the last email. */
+const MAILBOX_HOLD_NEWS_AFTER_MS = 24 * 60 * 60 * 1000;
+
 /** B1-M: the owner's claim row for one problem (in the enrollments table, like claimLinkedInReplyAlert's; in no index: it has no sequenceId or status). */
 const mailboxHoldClaimKey = (ownerId: string, key: string): string => `claim#mailbox-hold#${ownerId}#${key}`;
 
@@ -1374,8 +1392,11 @@ async function claimOwnerMailboxHoldEmail(ownerId: string, key: string, retellAf
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId: mailboxHoldClaimKey(ownerId, key) },
       UpdateExpression: 'SET leaseUntil = :lease',
-      ConditionExpression: '(attribute_not_exists(leaseUntil) OR leaseUntil <= :now) AND (attribute_not_exists(toldAt) OR toldAt <= :retell)',
-      ExpressionAttributeValues: { ':lease': lease, ':now': new Date(at).toISOString(), ':retell': new Date(at - retellAfterMs).toISOString() },
+      // A disconnection whose last episode ended (a clean read or a reconnect, endedAt) after the owner was told is news after a day, on any sequence.
+      ConditionExpression: '(attribute_not_exists(leaseUntil) OR leaseUntil <= :now) AND (attribute_not_exists(toldAt) OR toldAt <= :retell OR (endedAt > toldAt AND toldAt <= :dayAgo))',
+      ExpressionAttributeValues: {
+        ':lease': lease, ':now': new Date(at).toISOString(), ':retell': new Date(at - retellAfterMs).toISOString(), ':dayAgo': new Date(at - MAILBOX_HOLD_NEWS_AFTER_MS).toISOString(),
+      },
     }).promise();
     return lease;
   } catch (err: any) {
@@ -1422,7 +1443,11 @@ async function markMailboxHoldsTold(sequenceId: string, keys: string[]): Promise
  * B1-M: the active enrollments of a sequence, paging to the end but at most `maxPages` pages (sequenceId-status-index), for the owner email's check of which
  * problems still hold anyone. `complete`: every active enrollment was read (a truncated read never clears a problem). Claim records (`claim#...`) share the table and are never returned.
  */
-async function listActiveEnrollmentsForHoldCheck(sequenceId: string, maxPages = 10): Promise<{ items: SequenceEnrollment[]; complete: boolean }> {
+async function listActiveEnrollmentsForHoldCheck(
+  sequenceId: string, maxPages = 10,
+  /** No page is read after this time (epoch ms): the read is then incomplete (and clears nothing). */
+  deadline = Infinity,
+): Promise<{ items: SequenceEnrollment[]; complete: boolean }> {
   const items: SequenceEnrollment[] = [];
   let pages = 0;
   let start: any;
@@ -1438,7 +1463,7 @@ async function listActiveEnrollmentsForHoldCheck(sequenceId: string, maxPages = 
     pages++;
     items.push(...((page.Items ?? []) as SequenceEnrollment[]).filter((r) => !String(r.enrollmentId ?? '').startsWith('claim#')));
     start = page.LastEvaluatedKey;
-  } while (start && pages < maxPages);
+  } while (start && pages < maxPages && Date.now() < deadline);
   return { items, complete: !start };
 }
 
