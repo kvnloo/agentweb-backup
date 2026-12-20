@@ -37,6 +37,7 @@ import { isDatabricksClient } from '../zomaDatabricksReadOnly';
 import { zomaDatabricksLaunchEnabled } from '../../services/zomaOpenWindow';
 import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
+import { zomaDeviceSignupAnswers } from '../zomaDeviceSignupAttribution';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
 
 /**
@@ -98,24 +99,37 @@ function authorizationAttribution(clientId: string, resource: unknown): { produc
  * register endpoint stamps such rows signupSource "mcp"; any other account (an existing user
  * approving a new client, however recently created) is never treated as a signup here.
  */
-function attributeConsentSignup(
+async function attributeConsentSignup(
   userId: string,
   clientId: string,
   clientType: string,
   attribution: { product: JourneyProduct; confidence: AttributionConfidence },
   ref: string | undefined,
-) {
+  // ENG-3389: the authorization's own state and PKCE challenge, which name a Zoma device setup.
+  device: { state: unknown; codeChallenge: unknown },
+): Promise<void> {
   const zomaDevice = clientId === ZOMA_DEVICE_OAUTH_CLIENT_ID;
   // The website "Start your plan" sign-in: an account created there is not an MCP connection.
   const zomaWebPlan = clientId === ZOMA_PLAN_OAUTH_CLIENT_ID;
   const firstParty = zomaDevice ? 'zoma_device' : zomaWebPlan ? 'zoma_web_plan' : undefined;
-  void noteSignup(
+  // ENG-3389: this is the first (write-once) signup write for a device setup, so it must carry
+  // the choice the device recorded. A failed read never costs the signup its attribution.
+  let answers: { ref?: string; choice?: string } = {};
+  if (zomaDevice) {
+    try {
+      answers = await zomaDeviceSignupAnswers(device.state, device.codeChallenge);
+    } catch (error) {
+      console.error('[MCP-OAuth] Failed to read Zoma device attribution (ignored):', error);
+    }
+  }
+  await noteSignup(
     userId,
     {
       product: attribution.product,
       path: firstParty ?? 'oauth_direct',
       client: firstParty ?? clientType,
-      ref,
+      ref: ref ?? answers.ref,
+      ...(answers.choice ? { choice: answers.choice } : {}),
       confidence: attribution.confidence,
     },
     { requireSignupSource: MCP_CONSENT_SIGNUP_SOURCE },
@@ -369,7 +383,7 @@ export function setupMcpOAuth(app: express.Express) {
           ...(ref ? { ref } : {}),
           ...(serverVerifier ? { serverVerifier } : {}),
         });
-        attributeConsentSignup(user.userId, client_id, clientType, attribution, ref);
+        void attributeConsentSignup(user.userId, client_id, clientType, attribution, ref, { state, codeChallenge: code_challenge });
 
         const redirectUrl = new URL(actualRedirectUri);
         redirectUrl.searchParams.set('code', code);
@@ -471,7 +485,7 @@ export function setupMcpOAuth(app: express.Express) {
     // ENG-2906: an account created on this consent page gets its write-once signup attribution
     // here, where the client and product are finally known.
     const clientType = classifyMcpClient({ clientName: client.clientName, redirectUri: redirect_uri });
-    attributeConsentSignup(userId, client_id, clientType, attribution, pending?.ref);
+    void attributeConsentSignup(userId, client_id, clientType, attribution, pending?.ref, { state, codeChallenge: code_challenge });
     // The website "Start your plan" sign-in issues no token, so it is not counted as an MCP authorization.
     if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
       product: attribution.product,

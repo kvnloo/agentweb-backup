@@ -16,6 +16,8 @@ const mockStopped = jest.fn().mockResolvedValue([]);
 jest.mock('../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
 const mockRecord = jest.fn();
 jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/db', () => ({
   userDb: { getUserById: jest.fn(async (id: string) => USERS[id] ?? null) },
 }));
@@ -340,5 +342,19 @@ describe('POST /api/emma/email send to somebody who replied to our outreach (ENG
     expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
     expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emmaApi:email' }));
     expect(mockRecord.mock.calls[0][0]).not.toHaveProperty('purpose');
+  });
+});
+
+describe('POST /api/emma/email send and the account-level outreach pause (ENG-3401)', () => {
+  it('answers 423 with its own code, sends nothing and uses no slot', async () => {
+    const { outreachPauseRefusal } = jest.requireMock('../services/outreachPause');
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockClear(); mockSendEmail.mockClear();
+    outreachPauseRefusal.mockResolvedValueOnce({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(423);
+    expect(res.body).toEqual({ code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 });

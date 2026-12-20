@@ -1,3 +1,44 @@
+## ENG-3389: the consent signup write carries the Zoma device setup's choice (2026-12-19)
+
+- Symptom: `signupChoice` was never stored for Zoma device signups. The consent decision
+  (`backend/src/mcp/oauth/oauthRoutes.ts`, `attributeConsentSignup`) wrote the write-once signup
+  attribution without a choice, and the device callback (`zomaDeviceFlow.ts`) that carried the
+  choice ran second and was rejected by the `attribute_not_exists(signupPath)` condition.
+- Fix: for the Zoma device client the consent write reads the device named by the authorization's
+  `state` and takes its validated `ref` and `chose`, but only when the request's PKCE challenge is
+  the S256 of that device's server-held verifier (`backend/src/mcp/zomaDeviceSignupAttribution.ts`).
+  A failed or unmatched read writes the signup as before, without a choice.
+- Unchanged: the write-once condition in `journeyAttribution.ts`. An earlier signup is never
+  overwritten in either order.
+- Tests: `backend/src/__tests__/eng3389.signupChoiceOrder.test.ts` runs both write orders against
+  a stand-in row that enforces the production condition expression.
+
+## ENG-3483: x_ads_read GET_STATS keeps WEB_CONVERSION metrics (2026-12-19)
+
+- X returns `WEB_CONVERSION` metrics as an object of series (`conversion_purchases: { metric, sale_amount, order_quantity }`). `mergeStatsWindows` in `backend/src/mcp/xAdsToolkitManifest.ts` kept a metric only when it was a bare series, so every conversion metric came back null.
+- An object metric now keeps its shape: DAY concatenates each inner series across windows, TOTAL sums each inner series (null in every window stays null). Bare-series metrics return what they returned before.
+- A window where an object metric is null adds one null to each inner series, the same rule a bare series already had.
+- Tests: `backend/src/__tests__/eng3483.xAdsStatsConversionObjects.test.ts`. The shape is from X's docs; it has not been seen in a live response.
+
+## ENG-3459: Meta read-failure results no longer return a token Graph echoed (2026-12-19)
+
+- Graph puts the access token it was sent into some error messages (`Malformed access token EAAB...`). `metaReadFailureResult` (activity log) and `signalsReadFailure` (signals reads) copied that message into the tool result, and the gateway's `stripCredentials` only scrubs tokens in URL query form, so the token reached the caller.
+- `redactMetaToken` in `utils/metaReadErrorClass.ts` now cuts the token out of the message in both builders. Classification and the reconnect / permission guidance are unchanged.
+- `metaReadFailureResult` also ignores a non-string Graph message instead of rendering `[object Object]`.
+- Tests: `backend/src/__tests__/eng3459.metaReadFailureRedaction.test.ts`.
+- The same cut now also runs at the two exits every other Zoma answer passes through: the gateway's `stripCredentials` (in-band results) and the `MetaToolkitRefusal` constructor (refusals that quote Meta's message, about 20 throw sites). Non-refusal errors were already covered by `metaToolkitFailureMessage`.
+- `stripCredentials` applies the token-shaped cut only inside a failure result (`success: false`, at any depth). On every string it rewrote customer data in successful reads: a campaign named `EAABlackFriday2026Retargeting` and a landing link with an `EAA...` path segment came back as `[redacted]` (found by Opslane on the PR). The URL-form scrub still runs on every string.
+
+## ENG-3481: merge-evidence.sh picks its draft discriminator per repo (2026-12-19)
+
+`merge-evidence.sh` matched one global discriminator job, `Detect changed projects`, by exact name and failed closed when it was absent. The portal's `tests.yml` has no job by that name, so every `AgentWebPro/agentweb-customer-portal` PR returned `NO_EVIDENCE` unless the caller set `MERGE_EVIDENCE_DRAFT_JOB=static-checks`.
+
+The default is now chosen by `default_draft_job` from `REPO`: `static-checks` for the portal, `Detect changed projects` for every other repo. An explicit `MERGE_EVIDENCE_DRAFT_JOB` still wins. `static-checks` qualifies because it is gated on `github.event.pull_request.draft == false` alone, with no `needs` and no path filter.
+
+If the portal renames `static-checks`, or adds a path filter or a `needs` to it, the gate degrades to `NO_EVIDENCE` on every portal PR. Update the `case` arm in the same change. A new repo gets an arm only after its workflow has been read for a job with that same shape.
+
+Not changed, and read from the code rather than run: `BACKEND_PATHS` still lists `.github/workflows/tests.yml` and `BACKEND_JOBS` still defaults to `Backend build`, so a portal PR that edits its own `tests.yml` would be asked for an agentweb job the portal does not have.
+
 ## ENG-3471: Zoma fresh-account run harness and readiness baseline contract tests (2026-12-18)
 
 - Added `backend/src/mcp/__tests__/eng3471.zomaFreshRunReadinessContract.test.ts`: mock-only contract for `zomaFreshAccountRunHarness.ts` (preflight refusals, per-step failure classification, skip-after-failure, state copies, series ordering) and `zomaReadinessBaseline.ts` (malformed transcripts and steps, severity defaults and escalation, ordering, determinism).

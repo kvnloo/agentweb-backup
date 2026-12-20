@@ -2,6 +2,8 @@
  * ENG-3261: the connection-request step and the LinkedIn reply check, driven through the real worker pass. The sequence store is an in-memory one that keeps
  * the same promises as the table (claims are conditional), so restarts, double ticks and two instances can be played out. LinkedIn itself is the only fake.
  */
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null), carryOrgPauseToMembers: jest.fn(async () => []) }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), updateLead: jest.fn(), addLeadEngagement: jest.fn() }, userDb: { getUserById: jest.fn() } }));
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
@@ -156,6 +158,23 @@ const told = (sentence: string | RegExp) => {
 };
 const waiting = () => { expect(rows.e1.currentStep).toBe(0); expect(rows.e1.status).toBe('active'); expect(rows.e1.linkedInWaitSince).toBeDefined(); };
 const apiError = (message: string, status?: number) => Object.assign(new Error(message), { structuredError: { message, status } });
+
+describe('the account-level outreach pause is asked again right before a connection request (ENG-3401)', () => {
+  it('a pause that lands after the step started sends no request, gives the daily slot and claims back, and holds the step (keeping earlier hold reasons)', async () => {
+    const pause = jest.requireMock('../services/outreachPause');
+    pause.assertOutreachNotPaused
+      .mockImplementationOnce(async () => undefined) // the check at the top of the step
+      .mockImplementationOnce(async () => { throw new pause.OutreachPausedError('sequence'); }); // right before the request
+    const stats = await tick();
+    expect(stats.errors).toBe(0);
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(db.claimLinkedInInvite).not.toHaveBeenCalled();
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1); // the daily slot taken for this request is given back
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'keep_hold', undefined, 'mailbox', expect.anything());
+    expect(rows.e1.currentStep).toBe(0);
+    expect(rows.e1.linkedInWaitSince).toBeUndefined(); // a pause is not a LinkedIn wait: the 3-day clock does not start
+  });
+});
 
 describe('sending a connection request', () => {
   it('sends the note filled in for the lead, through the shared limit, and remembers who wrote to whom', async () => {
@@ -1007,14 +1026,18 @@ describe('the wait and the unreadable streaks', () => {
     expect(db.waitForLinkedIn).toHaveBeenCalledWith('e1', expect.any(String), new Date(NOW).toISOString(), 0, 0, 'LinkedIn is not accepting new requests from your account for now', { step: 0, claimedAt: expect.any(String) });
   });
 
-  it('an unreadable LinkedIn conversation keeps its own streak, apart from the mailbox\'s', async () => {
+  // ENG-3401 B1-M changed this on purpose: an unreadable conversation used to feed its own 72-hour streak and then end the enrollment ('manual'); it is now
+  // held as message_unreadable (visible, retried, never ended by time). The mailbox streak still ends (the hold removes every streak).
+  it('an unreadable LinkedIn conversation is held as message_unreadable with its account (never ended by time); the mailbox streak ends', async () => {
     rows.e1 = enrollment({ currentStep: 1, lastLinkedInSentAt: '2026-12-19T00:00:00Z', linkedInAccountId: 'own-1', linkedInProviderId: 'prov-ada', linkedInSenderMemberId: 'member-of-own-1',
       mailDeferredSince: new Date(NOW - 80 * HOUR).toISOString(), mailDeferredAt: new Date(NOW - HOUR).toISOString() });
     (getConnectionByProfileUrlAndAccount as jest.Mock).mockResolvedValue({ memberId: 'prov-ada' }); // accepted: the message would go, so the conversation is read first
     li.getMessagesWithContact.mockRejectedValue(apiError('bad request', 400));
     await tick();
     expect(rows.e1.status).toBe('active');
-    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'linkedIn', { step: 1, claimedAt: expect.any(String) });
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), undefined, 'message_unreadable', 'mailbox', { step: 1, claimedAt: expect.any(String) },
+      { detail: 'linkedin_conversation', account: { provider: 'linkedin', accountId: 'own-1', label: 'your LinkedIn Outreach account' } });
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
   });
 });
 

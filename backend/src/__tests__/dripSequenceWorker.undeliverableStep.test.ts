@@ -24,6 +24,8 @@ jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
   releaseLinkedInDailySlot: jest.fn(async () => {}),
 }));
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -205,7 +207,10 @@ describe('dripSequenceWorker — a step the lead cannot receive is skipped, not 
     mockIsStopped.mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
     mockDb.getAllDueEnrollments.mockResolvedValue([{ ...enrollmentAt(1, lead.linkedin), profileCheckDeferredSince: hoursAgo(73), profileCheckDeferredAt: hoursAgo(0.5) } as any]);
     await processDueEnrollments();
-    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('keep'); // the streak is left as it is: the next profile failure still counts from its start
+    // B1-M (replaces the deleted 'keep'): held as reply_record_unavailable, and the profile streak is left as it is: the next profile failure still counts from its start
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBeUndefined();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][3]).toBe('reply_record_unavailable');
+    expect(mockDb.snoozeEnrollment.mock.calls[0][6]).toEqual({ keepProfileStreak: true });
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     mockIsStopped.mockReset().mockResolvedValue(false);
   });
