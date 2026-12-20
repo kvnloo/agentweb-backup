@@ -47,3 +47,16 @@ Accepted limit, subjects where our own is not known: `isPersonalMail` (read firs
 classification do not know our subject, so they cannot take our words out. A reply sent without "Re:" to outreach whose own subject starts with a mail
 program's prefix (an email titled "Out of office: who covers your calls?" answered under that exact subject) is read as an automatic reply there and
 dropped. Rare (it needs both such a subject and a reply client that adds no "Re:"); accepted.
+
+Delivery reports received as replies (Opslane run 3279 P2): an `email.received` stored with replyClass `bounce` no longer just stops counting as a
+reply. The classifier now also stores `replyBounce` = { kind, recipients }: kind is what the connected-mailbox bounce reader
+(`classifyNativeBounceWithBasis`) makes of the report for the sender's address, recipients are the Final-/Original-Recipient and X-Failed-Recipients
+addresses (lower-cased, at most 10). The exit pass ends the enrollment as `bounced`, whatever the sequence stops on, when the report is about this lead
+(it names the lead, or names nobody) and is `hard` or `unknown`; a row with no `replyBounce` (written before this, or by hand) reads as unknown and
+ends it. `soft`, `policy`, or a report naming only other recipients does not end it. The address is not marked do-not-contact on this path: an inbound
+report cannot be authenticated the way the mailbox path authenticates Gmail's own notice. Difference from the mailbox path, on purpose: there an
+unknown report raises a hold instead of exiting; here no hold exists, so the safe side is to stop.
+Where this can arise in production: Resend reports real bounces as `email.bounced` (the webhook marks the lead do-not-contact `bounced`, and the
+worker exits it as `bounced`); a report reaches inbound only when a server sends it to the From/Reply-To address, and then it is keyed by its own sender
+(mailer-daemon@..., postmaster@...), not the lead, so the lead's enrollment does not read it. A bounce row keyed to the lead needs the lead's own
+address to have sent the report. Keying inbound reports by their failed recipient is not done (a change to what `leadEmail` means for stored rows).
