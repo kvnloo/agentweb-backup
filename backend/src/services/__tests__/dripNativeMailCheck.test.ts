@@ -137,7 +137,7 @@ describe('evaluateSentThread: what is and is not the lead answering', () => {
 
   it('says which message counted, by id and kind, with no address or text', () => {
     const verdict = evaluateSentThread([sent, msg({ id: 'r9' })], LEAD, OWN);
-    expect(verdict.why).toEqual(['reply:r9:human_reply:from-lead']);
+    expect(verdict.why).toEqual(['reply:r9:human:from-lead']);
     expect(JSON.stringify(verdict.why)).not.toContain('@');
   });
 });
@@ -767,3 +767,40 @@ describe('hostile long values are read in linear time', () => {
   });
 });
 
+
+describe('ENG-3401 AR: the sequence\'s own exit on reply, through the shared classifier', () => {
+  const OWN = 'me@x.com';
+  const counts = (over: Partial<ThreadMessage>) => evaluateSentThread([sent, msg({ id: 'r', ...over })], LEAD, OWN).replied;
+
+  it.each<[string, Partial<ThreadMessage>, boolean]>([
+    ['edge case 1: an out-of-office in a language on no list, with Auto-Submitted', { subject: 'Automatikus válasz: Hi', bodyText: 'Január 5-ig szabadságon vagyok.', headers: { 'auto-submitted': 'auto-replied' } }, false],
+    ['edge case 2: the same with no header (counted)', { subject: 'Automatikus válasz: Hi', bodyText: 'Január 5-ig szabadságon vagyok.' }, true],
+    ['edge case 3: a line typed above an automatic reply: the header wins', { bodyText: 'Yes, call me.\n\nI am out of the office.', headers: { 'auto-submitted': 'auto-replied' } }, false],
+    ['edge case 7: "I\'m out of the office but interested" (counted)', { bodyText: "I'm out of the office until Jan 5, but interested." }, true],
+    ['a body-only automatic reply from the lead (counted, as before)', { bodyText: 'This is an automatic reply. I am away.' }, true],
+    ['edge case 8: a calendar accept from the lead, even with automatic-reply headers (D7)', { subject: 'Accepted: Intro call', bodyText: 'Lead has accepted this invitation.', headers: { 'auto-submitted': 'auto-generated', 'x-auto-response-suppress': 'All' } }, true],
+    ['a calendar decline (D7)', { subject: 'Declined: Intro call', bodyText: '', headers: { 'content-type': 'multipart/alternative; boundary=b' } }, true],
+    ['edge case 9: a "Read:" receipt with no text', { subject: 'Read: Hi', bodyText: '' }, false],
+    ['a "Read:" receipt with Outlook\'s plain text', { subject: 'Read: Hi', bodyText: 'Your message\n\n  To: Lead\n  Subject: Hi\n\nwas read on 12/2/2026 9:05 AM.' }, false],
+    ['an empty reply without a receipt subject (unknown, counted)', { bodyText: '' }, true],
+    ['Return-Path: <> (AR new signal)', { headers: { 'return-path': '<>' } }, false],
+    ['a Google Group copy of the lead\'s reply (Precedence: list, counted)', { headers: { precedence: 'list' } }, true],
+    ['Outlook\'s ordinary X-Auto-Response-Suppress (counted)', { headers: { 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' } }, true],
+    ['Swedish automatic reply subject (AR new signal)', { subject: 'Automatiskt svar: Hi', bodyText: 'Jag är borta.' }, false],
+  ])('%s', (_n, over, expected) => expect(counts(over)).toBe(expected));
+
+  it('edge case 4: a bounce that also reads like an out-of-office is a bounce, not an automatic reply', () => {
+    const dsn = msg({ id: 'b', from: 'mailer-daemon@googlemail.com', subject: 'Automatic reply: Delivery Status Notification (Failure)', headers: { 'x-failed-recipients': LEAD, 'auto-submitted': 'auto-replied' }, deliveryStatusText: 'Action: failed\nStatus: 5.1.1' });
+    expect(evaluateSentThread([sent, dsn], LEAD, OWN)).toMatchObject({ replied: false, bounce: 'hard' });
+  });
+
+  it('edge case 6: a colleague forwarding our email (not answering it) is not a reply', () => {
+    expect(counts({ from: 'Colleague <colleague@contractor.com>', subject: 'Fwd: Hi', bodyText: 'FYI, see below.\n\n---------- Forwarded message ---------\nFrom: me@x.com' })).toBe(false);
+  });
+
+  it('edge case 5: our own subject\'s out-of-office words do not make a reply automatic, but a label in front of them does', () => {
+    const ours = { ...sent, subject: "Never miss a call when you're out of the office" };
+    expect(evaluateSentThread([ours, msg({ id: 'r', subject: "Re: Never miss a call when you're out of the office", bodyText: 'Yes' })], LEAD, OWN).replied).toBe(true);
+    expect(evaluateSentThread([ours, msg({ id: 'r', subject: "Automatic reply: Never miss a call when you're out of the office", bodyText: 'Back Monday' })], LEAD, OWN).replied).toBe(false);
+  });
+});

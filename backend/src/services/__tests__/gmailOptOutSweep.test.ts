@@ -222,10 +222,18 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
   it.each([
     ['an English automatic reply', 'Automatic reply: I am out of the office until Monday.'],
     ['a German one', 'Abwesenheitsnotiz\nIch bin bis Montag nicht im Büro.'],
-    ['"I\'m out of the office"', "Hi, I'm out of the office this week with limited access to email."],
+    ['"this is an automated"', 'This is an automated message: I am away until Monday.'],
   ])('an absence notice known only by its text (%s, under a plain "Re:" subject, no header) stops nobody', async (_n, bodyText) => {
     expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a person\'s own absence line with an answer (ENG-3401 AR edge 7)', "I'm out of the office until Jan 5, but yes, interested."],
+    ['the same sentence alone: no machine label and no header, so a person wrote it', "Hi, I'm out of the office this week with limited access to email."],
+  ])('a first-person "out of the office" in the text is a reply, and the stop rule records it (%s)', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it('absence words only in the quoted history do not make a real reply an absence notice', async () => {
