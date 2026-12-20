@@ -35,7 +35,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
-import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure } from './dripNativeMailCheck';
+import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure, type NativeMailVerdict } from './dripNativeMailCheck';
 import { ACCOUNT_CLASSES, BUSY_COUNT_MAX, backsOffAsBusy, heldReasonFor, mailboxHoldKey, mailboxHoldKeyOf, retryAfterMs, type HeldAccount, type MailFailureCls, type MailFailureProvider } from './mailFailureClass';
 import { FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, labelFromAccountRecord, mailboxHoldEmail, mailboxLabel, type MailboxHoldToTell } from './mailboxHoldWording';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
@@ -43,7 +43,7 @@ import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
 import { heldAsWritten, holdIfBackingOff, LIMIT_USED_UP, LINKEDIN_SEND_TIMEOUT_MS, LINKEDIN_STEP_MAX_WAIT_MS, linkedInIdFromProfile, LinkedInMessageMaybeSent, LinkedInMessagePassOver, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, refusedAsWritten, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
 import { hasInviteStep, isInviteStep } from '../utils/linkedInStep';
 import { suppressBouncedAddress } from './bounceSuppression';
-import { isEnrollmentStopped } from './outreachStop';
+import { isEnrollmentStopped, type StopRow } from './outreachStop';
 import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
@@ -423,7 +423,9 @@ async function processEnrollment(
   const linkedInRead: string[] = []; // B1-M: the LinkedIn accounts read for this lead on this pass
   const shouldExit = await checkExitConditions(enrollment, sequence, { skipLinkedInReply: linkedInHold !== null, onLinkedInRead: (ids) => linkedInRead.push(...ids) });
   if (shouldExit) {
-    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, shouldExit);
+    // B1-S: an exit the reply rule decided carries its cause, in the same write; every other exit is written exactly as before.
+    if (shouldExit.cause) await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, shouldExit.exit, undefined, undefined, shouldExit.cause);
+    else await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, shouldExit.exit);
     stats.exited++;
     return;
   }
@@ -483,10 +485,11 @@ async function processEnrollment(
   // In a pass this check comes after the mailbox and the LinkedIn conversation were read (checkExitConditions): a streak it writes ends theirs.
   // Its waits and its 72-hour stop are written only while this pass still holds the enrollment (ENG-3261's pass guard), like the other waits of a pass.
   let stopped = false;
+  let stopRow: StopRow | undefined; // B1-S: the stop that decides, for the exit's cause
   if (linkedInHold === null) {
     const guard = passGuard(enrollment);
     try {
-      stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }); // a LinkedIn step: by everyone on the lead's profile
+      stopped = await isEnrollmentStopped(enrollment, lead, { linkedin: channel === 'linkedin' }, (row) => { stopRow = row; }); // a LinkedIn step: by everyone on the lead's profile
     } catch (err) {
       const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
       if ((err as Error)?.name === 'ProfileNotCheckable') {
@@ -497,7 +500,8 @@ async function processEnrollment(
         const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
         const since = continuous ? Date.parse(enrollment.profileCheckDeferredSince ?? '') : NaN;
         if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
-          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, guard)) !== false) {
+          // B1-S: with its cause (reply_check_unavailable), in the same guarded write: refused, neither is written.
+          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'reply_check_unavailable', REPLY_CHECK_UNAVAILABLE_NOTE, guard, { cause: 'reply_check_unavailable', at: new Date().toISOString() })) !== false) {
             console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: its lead's LinkedIn profile could not be checked for replies since ${enrollment.profileCheckDeferredSince}; nothing more is sent to this lead from this sequence`);
             stats.exited++;
           }
@@ -518,7 +522,10 @@ async function processEnrollment(
   }
   if (stopped) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead replied to an outreach email`);
-    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'replied');
+    // B1-S: always with the rule's cause (this exit is the reply rule's own: the sequence's end-on-reply checks ran above and did not end it), in the same write.
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'replied', undefined, undefined, {
+      cause: 'reply_rule', at: new Date().toISOString(), ...(stopRow?.at ? { stopAt: stopRow.at } : {}), ...(stopRow ? { stopKind: stopRow.kind } : {}), ...(stopRow?.channel ? { channel: stopRow.channel } : {}),
+    });
     stats.exited++;
     return;
   }
@@ -1656,7 +1663,7 @@ async function checkExitConditions(
   sequence: DripSequence,
   /** `skipLinkedInReply`: the step will not go out on this pass (ENG-3261), so its LinkedIn conversation is not read; the reply watch covers it. */
   opts: { skipLinkedInReply?: boolean; onLinkedInRead?: (accountIds: string[]) => void } = {},
-): Promise<'converted' | 'engagement' | 'unsubscribed' | 'bounced' | null> {
+): Promise<{ exit: 'converted' | 'engagement' | 'unsubscribed' | 'bounced'; cause?: NativeMailVerdict['cause'] } | null> {
   const { exitConditions } = sequence;
 
   // Fetch lead once — needed for lifecycle, unsubscribe AND the engagement key.
@@ -1678,13 +1685,13 @@ async function checkExitConditions(
   // Check if lead has unsubscribed. (processEnrollment also checks right before the send, whatever this setting says.)
   if (exitConditions.onUnsubscribe && lead && isDoNotContact(lead)) {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead has unsubscribed`);
-    return (lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed'; // a lead the bounce monitor wrote off is a bounce, not an opt-out
+    return { exit: (lead as any).contactStatusReason === 'bounced' ? 'bounced' : 'unsubscribed' }; // a lead the bounce monitor wrote off is a bounce, not an opt-out
   }
 
   // Check lifecycle-based exit (e.g. lead became "paying")
   if (exitConditions.onLifecycleChange?.length) {
     if (lead?.lifecycle && exitConditions.onLifecycleChange.includes(lead.lifecycle as any)) {
-      return 'converted';
+      return { exit: 'converted' };
     }
   }
 
@@ -1752,7 +1759,7 @@ async function checkExitConditions(
       // do-not-contact here: an inbound report cannot be authenticated the way the connected-mailbox path authenticates Gmail's own notice.
       if (bounced) {
         console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: a delivery report about the lead (event ${(trigger as any)?.eventId})`);
-        return 'bounced';
+        return { exit: 'bounced' };
       }
       for (const s of suppressed) {
         // A reply a machine wrote (ENG-3401 AR) was logged once, when the webhook classified it (resendReplyClass): not again on every pass.
@@ -1808,7 +1815,7 @@ async function checkExitConditions(
             ipAddress: detail.ipAddress || null,
           }));
         }
-        return 'engagement';
+        return { exit: 'engagement' };
       }
     }
   }
@@ -1820,9 +1827,9 @@ async function checkExitConditions(
   const reachedAt = String((lead as any)?.email ?? '').trim() || enrollment.leadEmail;
   const native = await checkNativeMailbox(enrollment, sequence, reachedAt);
   if (native) {
-    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native} found in the sending mailbox`);
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: ${native.exit} found in the sending mailbox${native.cause ? ` (${native.cause.cause})` : ''}`);
     // The enrollment stops for either kind of hard bounce; only one that rests on a status code naming a missing recipient is written off as do-not-contact.
-    if (native === 'bounced') {
+    if (native.exit === 'bounced') {
       // The exit ends THIS enrollment only. A dead address must also stay out of every later enrollment, import and send, as a Resend or Outlook bounce already does.
       // Awaited before the exit and retried a few times (a throttled write must not silently leave the address contactable); a failure never blocks the exit itself.
       const note = `Delivery failure on a sequence email sent from a connected mailbox (address ${String(reachedAt).trim().toLowerCase()}, sequence ${sequence.sequenceId}, enrollment ${enrollment.enrollmentId})`;
@@ -1837,7 +1844,7 @@ async function checkExitConditions(
         if (attempt < 3) await new Promise((r) => setTimeout(r, 150 * attempt));
       }
     }
-    return native === 'bounced_unproven' ? 'bounced' : native;
+    return native.exit === 'bounced_unproven' ? { exit: 'bounced' } : { exit: native.exit, ...(native.cause ? { cause: native.cause } : {}) };
   }
 
   // Check LinkedIn reply exit — fetch messages and look for inbound after enrollment
@@ -1858,7 +1865,7 @@ async function checkExitConditions(
     if (linkedInUrl || enrollment.linkedInAccountId) { // an address removed from the lead since does not end the watch
       if (await findLinkedInReply(enrollment, sequence, linkedInUrl, undefined, undefined, opts.onLinkedInRead)) {
         console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl ?? enrollment.linkedInProviderId}`);
-        return 'engagement';
+        return { exit: 'engagement' };
       }
     }
   }

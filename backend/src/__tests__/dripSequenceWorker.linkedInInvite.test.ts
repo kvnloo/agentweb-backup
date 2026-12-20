@@ -1516,7 +1516,7 @@ describe('final review', () => {
         stop.mockResolvedValue(true);
         await passAll();
         expect(stop).toHaveBeenCalled();
-        expect(db.exitEnrollment).toHaveBeenCalledWith(expect.any(String), 'replied');
+        expect(db.exitEnrollment).toHaveBeenCalledWith(expect.any(String), 'replied', undefined, undefined, expect.objectContaining({ cause: 'reply_rule' })); // B1-S: with the rule's cause
         expect(li.sendMessage).not.toHaveBeenCalled();
       } finally {
         stop.mockRestore();
