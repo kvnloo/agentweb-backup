@@ -12,6 +12,14 @@ jest.mock('../emailProviderService', () => ({
   getEmailProvider: jest.fn(() => ({ getSentThread: mockGetSentThread, findInboundFrom: mockFindInboundFrom })),
 }));
 
+// B2 (M1): what a reply found by searching does (settings and the stores are stand-ins; the decisions are the real ones).
+jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: jest.fn(), getReplyOptOutMode: jest.fn() }));
+jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
+jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
+
+import { getReplyOptOutMode, getReplyStopMode } from '../replyOptOutMode';
+import { markOutreachStop } from '../outreachStop';
+import { suppressAddress } from '../bounceSuppression';
 import { checkNativeMailbox, evaluateSentThread, NativeMailCheckDeferredError, sendKeyOf, __resetNativeMailOutagesForTests } from '../dripNativeMailCheck';
 import type { ThreadMessage } from '../emailProviderService';
 
@@ -40,6 +48,10 @@ const caught = async (p: Promise<unknown>) => p.then(() => null, (e) => e);
 beforeEach(() => {
   mockGetSentThread.mockReset();
   mockFindInboundFrom.mockReset();
+  (getReplyStopMode as jest.Mock).mockReset().mockResolvedValue('off');
+  (getReplyOptOutMode as jest.Mock).mockReset().mockResolvedValue('off');
+  (markOutreachStop as jest.Mock).mockReset().mockResolvedValue({ stopped: true });
+  (suppressAddress as jest.Mock).mockReset().mockResolvedValue({ flagged: 1, failed: 0 });
   __resetNativeMailOutagesForTests();
   mockFindInboundFrom.mockResolvedValue([]);
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
@@ -155,5 +167,105 @@ describe('evaluateSentThread: the verdict lists unreadable notices only when the
   it('no unknownBounceIds key on an ordinary verdict (callers comparing whole verdicts are unaffected)', () => {
     expect(evaluateSentThread([sent()], LEAD)).toEqual({ replied: false, bounce: null, why: [] });
     expect(evaluateSentThread([sent(), notice('n1')], LEAD)).toMatchObject({ bounce: 'unknown', unknownBounceIds: ['n1'] });
+  });
+});
+
+describe('M1: after a Continue past a missing conversation, a reply found by searching is handled as a proven reply to that email', () => {
+  const excused = { excusedSends: [{ sendKey: K1, by: 'u1', at: '2026-12-20T00:00:00.000Z' }] };
+  const AUTH = 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b; spf=pass (google.com: domain of lead@contractor.com) smtp.mailfrom=lead@contractor.com; dmarc=pass (p=NONE) header.from=contractor.com';
+  const leadMail = (bodyText: string, over: Partial<ThreadMessage> = {}) => msg({
+    id: 'r1', subject: 'About your note', bodyText, headers: { to: MAILBOX }, fromHeaders: [`Lead <${LEAD}>`], labelIds: ['INBOX'], authenticationResults: AUTH, ...over,
+  } as any);
+  const noExit: any = { exitConditions: {} };
+  const setModes = (stop: string, optOut: string) => { (getReplyStopMode as jest.Mock).mockResolvedValue(stop); (getReplyOptOutMode as jest.Mock).mockResolvedValue(optOut); };
+
+  it('an interested reply, mark mode, a sequence that does not exit on reply: the person is kept out of outreach and nothing more is sent', async () => {
+    setModes('mark', 'mark');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more about pricing.')]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('engagement');
+    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'replied', replyId: 'r1' }));
+    expect(suppressAddress).not.toHaveBeenCalled();
+  });
+
+  it('"please stop", both settings mark: marked do-not-contact (the opt-out path), the enrollment ends as unsubscribed', async () => {
+    setModes('mark', 'mark');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('unsubscribed');
+    expect(suppressAddress).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u1', listId: 'l1', leadId: 'lead-1' }), LEAD, expect.objectContaining({ reason: 'opted-out' }));
+  });
+
+  it('"please stop", opt-out detect, stop mark: not marked do-not-contact, kept out of outreach as not interested', async () => {
+    setModes('mark', 'detect');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('engagement');
+    expect(suppressAddress).not.toHaveBeenCalled();
+    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'not_interested' }));
+  });
+
+  it('detect mode: nothing is written (as for any proven reply); the sequence exits if it exits on reply, otherwise it keeps sending', async () => {
+    setModes('detect', 'detect');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
+    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toBe('engagement');
+    expect(markOutreachStop).not.toHaveBeenCalled();
+    expect(suppressAddress).not.toHaveBeenCalled();
+    expect((console.log as jest.Mock).mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/would stop automated outreach|asks to unsubscribe \(detect only/);
+  });
+
+  it('the proofs still apply: a reply whose sender is not verified, or bulk-looking, writes nothing in mark mode', async () => {
+    setModes('mark', 'mark');
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.', { authenticationResults: undefined } as any)]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
+    expect(markOutreachStop).not.toHaveBeenCalled();
+    expect(suppressAddress).not.toHaveBeenCalled();
+  });
+
+  it('an out-of-office notice found by searching is not a reply to stop on', async () => {
+    setModes('mark', 'mark');
+    mockFindInboundFrom.mockResolvedValue([leadMail('I am out of the office until January 5 with limited access to email.', { subject: 'Automatic reply: About your note', headers: { to: MAILBOX, 'auto-submitted': 'auto-replied' } })]);
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
+    expect(markOutreachStop).not.toHaveBeenCalled();
+  });
+
+  it('a stop that cannot be recorded holds the lead (nothing sent) as our reply record', async () => {
+    setModes('mark', 'mark');
+    (markOutreachStop as jest.Mock).mockResolvedValue({ failed: true });
+    mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more.')]);
+    const err = await caught(checkNativeMailbox(enrollment(excused), noExit, LEAD));
+    expect(err).toBeInstanceOf(NativeMailCheckDeferredError);
+    expect(err).toMatchObject({ cls: 'reply_record_unavailable' });
+  });
+
+  it('without the excuse nothing changes: a normal conversation still needs a reply citing our email for the stop (main behaviour)', async () => {
+    setModes('mark', 'mark');
+    mockGetSentThread.mockResolvedValue([sent()]);
+    mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more.')]);
+    await checkNativeMailbox(enrollment(), noExit, LEAD);
+    expect(markOutreachStop).not.toHaveBeenCalled();
+  });
+});
+
+describe('M2: only a failed read of the email\'s own conversation is "conversation missing"', () => {
+  it('the conversation was read and the search for the lead\'s mail hit a vanished message (404): an unknown read failure, naming no email', async () => {
+    mockGetSentThread.mockResolvedValue([sent()]);
+    mockFindInboundFrom.mockRejectedValue(Object.assign(new Error('Requested entity was not found.'), { status: 404 }));
+    const err = await caught(checkNativeMailbox(enrollment(), sequence, LEAD));
+    expect(err).toBeInstanceOf(NativeMailCheckDeferredError);
+    expect(err).toMatchObject({ cls: 'unknown' });
+    expect((err as any).detail).toBeUndefined();
+    expect((err as any).send).toBeUndefined();
+  });
+
+  it('a search failing busy or disconnected keeps its class', async () => {
+    mockGetSentThread.mockResolvedValue([sent()]);
+    mockFindInboundFrom.mockRejectedValue(Object.assign(new Error('Backend Error'), { status: 503 }));
+    await expect(caught(checkNativeMailbox(enrollment(), sequence, LEAD))).resolves.toMatchObject({ cls: 'busy' });
+  });
+
+  it('after a Continue past a missing conversation, a vanished message in the search is also unknown (never a new "missing" hold on the same email)', async () => {
+    mockFindInboundFrom.mockRejectedValue(Object.assign(new Error('Requested entity was not found.'), { status: 404 }));
+    const err = await caught(checkNativeMailbox(enrollment({ excusedSends: [{ sendKey: K1, by: 'u1', at: 'x' }] }), sequence, LEAD));
+    expect(err).toMatchObject({ cls: 'unknown' });
+    expect((err as any).send).toBeUndefined();
   });
 });

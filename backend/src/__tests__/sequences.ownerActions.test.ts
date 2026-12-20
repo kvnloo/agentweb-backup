@@ -75,7 +75,8 @@ const heldThread = (over: Record<string, any> = {}, id = 'e1') => seedRow({
 const end = (id = 'e1', headers: Record<string, string> = {}, sid = 's1') => request(app).delete(`/${encodeURIComponent(sid)}/enrollments/${encodeURIComponent(id)}`).set(headers);
 const cont = (body: any, headers: Record<string, string> = {}, id = 'e1', sid = 's1') =>
   request(app).post(`/${encodeURIComponent(sid)}/enrollments/${encodeURIComponent(id)}/continue-held`).set(headers).send(body);
-const THREAD = { heldReason: 'message_unreadable', heldDetail: 'thread_missing' };
+const THREAD = { heldReason: 'message_unreadable', heldDetail: 'thread_missing', sendKey: K1 };
+const THREAD_NO_KEY = { heldReason: 'message_unreadable', heldDetail: 'thread_missing' };
 
 beforeEach(() => {
   jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'setTimeout', 'clearTimeout'], now: new Date(T0) });
@@ -104,14 +105,24 @@ describe('End (DELETE)', () => {
     heldThread();
     const res = await end();
     expect(res.body).toEqual({ success: true, endedWhileHeld: true });
-    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, by: 'owner-1' });
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, actor: 'owner', by: 'owner-1' });
   });
 
   it('staff signed in as the customer may end it; the cause names the staff member (test 11)', async () => {
     heldThread();
     const res = await end('e1', { 'x-delegate': 'staff-9' });
     expect(res.status).toBe(200);
-    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, by: 'staff-9' });
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, actor: 'staff', by: 'staff-9' });
+  });
+
+  it.each([
+    ['an agent (a self-call)', { 'x-self': '1' }, 'agent'],
+    ['a share-link visitor', { 'x-self': '1', 'x-rp': 'share_link_visitor' }, 'share_link_visitor'],
+    ['an outside agent', { 'x-self': '1', 'x-ext': '1' }, 'outside_agent'],
+  ])('%s may end it (as before); the cause says who, never the owner', async (_n, headers, actor) => {
+    heldThread();
+    expect((await end('e1', headers as any)).status).toBe(200);
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, actor });
   });
 
   it("another sequence's enrollment: 404 with a sentence, the row unchanged (test 9)", async () => {
@@ -135,6 +146,7 @@ describe('End (DELETE)', () => {
     ['unsubscribed', 'unsubscribed', 'they unsubscribed'],
     ['bounced', 'bounced', 'their email bounced'],
     ['completed', 'completed', 'every step was done'],
+    ['exited', 'manual', 'someone ended it'],
     ['exited', 'some_future_reason', 'for another reason'],
     ['exited', 'constructor', 'for another reason'], // an inherited name is not one of ours
     ['exited', '__proto__', 'for another reason'],
@@ -161,7 +173,9 @@ describe('End (DELETE)', () => {
   it('only the sequence owner: a teammate is refused 403; an unknown sequence is 404', async () => {
     seedRow();
     expect((await end('e1', { 'x-user': 'teammate-2' })).status).toBe(403);
-    expect((await end('e1', {}, 'nope')).status).toBe(404);
+    const gone = await end('e1', {}, 'nope');
+    expect(gone.status).toBe(404);
+    expect(gone.body).toEqual({ error: 'Sequence not found', message: "This sequence doesn't exist anymore." });
     expect(row().status).toBe('active');
   });
 
@@ -191,7 +205,7 @@ describe('Continue (POST continue-held)', () => {
 
   it('a bounce notice: each unreadable notice named on the hold is excused', async () => {
     heldThread({ heldDetail: 'bounce_unclassified', heldSend: { sendKey: K1, noticeIds: ['n1'] } });
-    const res = await cont({ heldReason: 'message_unreadable', heldDetail: 'bounce_unclassified' });
+    const res = await cont({ heldReason: 'message_unreadable', heldDetail: 'bounce_unclassified', sendKey: K1 });
     expect(res.status).toBe(200);
     expect(row().excusedSends).toEqual([{ sendKey: K1, noticeId: 'n1', by: 'owner-1', at: T0 }]);
   });
@@ -216,26 +230,19 @@ describe('Continue (POST continue-held)', () => {
   });
 
   it.each([
-    ['busy', { heldReason: 'mailbox_busy', heldDetail: undefined }, "This lead can't be continued until a@x.com can be read again."],
+    ['busy (no detail)', { heldReason: 'mailbox_busy', heldDetail: undefined }, "This lead can't be continued until a@x.com can be read again."],
     ['disconnected', { heldReason: 'mailbox_disconnected', heldDetail: 'revoked' }, "This lead can't be continued until a@x.com can be read again."],
-    ['unknown', { heldReason: 'mailbox_unknown_error', heldDetail: undefined }, "This lead can't be continued until a@x.com can be read again."],
-    ['incomplete send record', { heldReason: 'message_unreadable', heldDetail: 'send_record_incomplete', heldAccount: undefined }, "This lead can't be continued until your connected mailbox can be read again."],
+    ['unknown (no detail)', { heldReason: 'mailbox_unknown_error', heldDetail: undefined }, "This lead can't be continued until a@x.com can be read again."],
+    ['incomplete send record', { heldReason: 'message_unreadable', heldDetail: 'send_record_incomplete', heldAccount: undefined }, "This lead can't be continued: our record of the email it was sent is incomplete, so it can't be checked for a reply. You can end the sequence for this lead instead."],
     ['a LinkedIn conversation', { heldReason: 'message_unreadable', heldDetail: 'linkedin_conversation', heldAccount: { provider: 'linkedin', accountId: 'li-1', label: 'x' } }, "This lead can't be continued until your LinkedIn Outreach account can be read again."],
     ['our reply record', { heldReason: 'reply_record_unavailable', heldDetail: 'x', heldAccount: undefined }, "This lead can't be continued from here: it isn't waiting on an email we couldn't check."],
     ['a refused sender', { heldReason: 'sender_not_allowed', heldDetail: 'x', heldAccount: undefined }, "This lead can't be continued from here: it isn't waiting on an email we couldn't check."],
-  ])('a hold of the wrong class (%s): 409 with a sentence, nothing written (test 3)', async (_n, over, message) => {
-    heldThread(over as any);
-    for (const k of Object.keys(over)) if ((over as any)[k] === undefined) delete row()[k];
-    const res = await cont({ heldReason: (over as any).heldReason, heldDetail: (over as any).heldDetail ?? 'none' });
-    if ((over as any).heldDetail === undefined) {
-      // The page sent a detail the row does not have: that is a changed hold, not a class question. The class check is reached with the row's own values.
-      expect(res.status).toBe(409);
-      expect(res.body.code).toBe('hold_changed');
-      fake().seed(ENR, { ...row(), heldDetail: 'none' });
-      const again = await cont({ heldReason: (over as any).heldReason, heldDetail: 'none' });
-      expect(again.status).toBe(409);
-      expect(again.body).toMatchObject({ code: 'not_continuable', message });
-    } else {
+  ])('a hold of the wrong class (%s): 409 with a sentence, whatever the page sent, nothing written (test 3)', async (_n, over, message) => {
+    heldThread({ ...(over as any), heldSend: undefined });
+    for (const k of [...Object.keys(over), 'heldSend']) if ((over as any)[k] === undefined) delete row()[k];
+    const own = { heldReason: (over as any).heldReason, ...((over as any).heldDetail ? { heldDetail: (over as any).heldDetail } : {}) };
+    for (const body of [own, THREAD, THREAD_NO_KEY]) {
+      const res = await cont(body);
       expect(res.status).toBe(409);
       expect(res.body).toMatchObject({ code: 'not_continuable', message });
     }
@@ -278,6 +285,11 @@ describe('Continue (POST continue-held)', () => {
     expect((await cont({ ...THREAD, heldAt: '2026-12-01T00:00:00.000Z' })).body.code).toBe('hold_changed');
     expect((await cont({ ...THREAD, sendKey: 'gmail|a@x.com|m9' })).body.code).toBe('hold_changed');
     expect(updates()).toEqual([]);
+    // the page must say which email it showed when the row names one
+    const missing = await cont(THREAD_NO_KEY);
+    expect(missing.status).toBe(400);
+    expect(missing.body).toEqual({ code: 'send_key_required', message: 'Reload the page to see which email this lead is waiting on, then try again.' });
+    expect(updates()).toEqual([]);
     expect((await cont({ ...THREAD, heldAt: '2026-12-19T00:00:00.000Z', sendKey: K1 })).status).toBe(200);
   });
 
@@ -292,7 +304,7 @@ describe('Continue (POST continue-held)', () => {
   it('a hold written before this change (which email is not on the row): 409 with a sentence, and the lead is looked at now so the next look names it', async () => {
     heldThread({ heldSend: undefined });
     delete row().heldSend;
-    const res = await cont(THREAD);
+    const res = await cont(THREAD_NO_KEY); // the page has no email to name
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ code: 'hold_not_identified', message: expect.any(String) });
     expect(row().nextSendAt).toBe(T0);
@@ -309,7 +321,7 @@ describe('Continue (POST continue-held)', () => {
 
   it('a bounce hold that does not name its notices is never excused as a whole conversation: 409 hold_not_identified, looked at now', async () => {
     heldThread({ heldDetail: 'bounce_unclassified', heldSend: { sendKey: K1 } });
-    const res = await cont({ heldReason: 'message_unreadable', heldDetail: 'bounce_unclassified' });
+    const res = await cont({ heldReason: 'message_unreadable', heldDetail: 'bounce_unclassified', sendKey: K1 });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('hold_not_identified');
     expect(row().excusedSends).toBeUndefined();
@@ -320,7 +332,8 @@ describe('Continue (POST continue-held)', () => {
     ['no body', undefined],
     ['an array', [1, 2]],
     ['non-string reason', { heldReason: { $ne: 1 }, heldDetail: 'thread_missing' }],
-    ['missing detail', { heldReason: 'message_unreadable' }],
+    ['an empty detail', { heldReason: 'message_unreadable', heldDetail: '' }],
+    ['missing reason', { heldDetail: 'thread_missing' }],
     ['a huge reason', { heldReason: 'x'.repeat(10_000), heldDetail: 'thread_missing' }],
     ['a non-string time', { ...{ heldReason: 'message_unreadable', heldDetail: 'thread_missing' }, heldAt: 5 }],
     ['a huge send key', { ...{ heldReason: 'message_unreadable', heldDetail: 'thread_missing' }, sendKey: 'k'.repeat(5000) }],
