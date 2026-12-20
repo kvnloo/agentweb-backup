@@ -562,7 +562,8 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       const [id, retryAt, streak, reason, unread, guard, hold] = held();
       expect([id, streak, reason, unread]).toEqual(['e1', undefined, 'message_unreadable', 'mailbox']);
       expect(guard).toEqual(expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
-      expect(hold).toEqual({ detail: 'thread_missing', account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX } });
+      // B2 (intended change): the hold also names the sent email it is about, so the owner can continue past exactly that one.
+      expect(hold).toEqual({ detail: 'thread_missing', account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX }, send: { sendKey: expect.stringMatching(/^gmail\|owner@gmail\.com\|/) } });
       expect(minutesUntil(retryAt)).toBeGreaterThan(29);
       expect(minutesUntil(retryAt)).toBeLessThan(31);
       expect(db.exitEnrollment).not.toHaveBeenCalled();
@@ -1184,7 +1185,8 @@ describe('B1-M: which failure decides the hold', () => {
     await processDueEnrollments();
     expect(mockThreadGet).toHaveBeenCalledTimes(reads);
     expect(held('e2')![3]).toBe(reason);
-    expect(held('e2')![6]).toEqual({ ...(detail ? { detail } : {}), account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX } });
+    // B2 (intended change): a busy hold carries its back-off count (the first busy look: 1).
+    expect(held('e2')![6]).toEqual({ ...(detail ? { detail } : {}), account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX }, ...(reason === 'mailbox_busy' ? { busyCount: 1 } : {}) });
   });
 
   it('after the 2 minutes the sibling is read again', async () => {
@@ -1201,7 +1203,8 @@ describe('B1-M: which failure decides the hold', () => {
     expect(db.completeEnrollment).toHaveBeenCalledWith('e2', 'completed', 'completed', 'email', false);
   });
 
-  it("a 429 that is still a 429 after Gmail's own retry is busy, looked at in 6 hours (test 3)", async () => {
+  // B2 (intended change): busy backs off from half an hour (30 min·2^n, ±20 %, at most 6 h) instead of a flat 6 hours.
+  it("a 429 that is still a 429 after Gmail's own retry is busy, looked at in half an hour the first time (test 3; B2 back-off)", async () => {
     const { e1 } = await afterStep1();
     due(e1);
     mockThreadGet.mockRejectedValue(status(429, 'Too Many Requests'));
@@ -1209,6 +1212,9 @@ describe('B1-M: which failure decides the hold', () => {
     expect(mockThreadGet).toHaveBeenCalledTimes(2); // the read and Gmail's one retry
     const [, retryAt, , reason] = held('e1')!;
     expect(reason).toBe('mailbox_busy');
-    expect(Math.round((Date.parse(retryAt as string) - Date.now()) / 3600_000)).toBe(6);
+    const minutes = (Date.parse(retryAt as string) - Date.now()) / 60_000;
+    expect(minutes).toBeGreaterThanOrEqual(24);
+    expect(minutes).toBeLessThanOrEqual(36);
+    expect(held('e1')![6]).toMatchObject({ busyCount: 1 });
   });
 });
