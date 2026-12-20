@@ -251,6 +251,15 @@ describe('edge cases (ENG-3401)', () => {
     orgs.o1 = { orgId: 'o1', ownerUserId: 'owner' };
   });
 
+  it('the self-resume for a deleted org trusts only a consistent read of the org record (a stale read must not count as deleted)', async () => {
+    const { orgDb } = jest.requireMock('../db');
+    users.missed = { userId: 'missed', orgId: 'o1', orgRole: 'member' };
+    orgDb.getOrgById.mockClear();
+    await unpauseAllowance(session('missed'));
+    expect(orgDb.getOrgById).toHaveBeenCalledTimes(1);
+    expect(orgDb.getOrgById).toHaveBeenCalledWith('o1', undefined, true); // consistent = true, i.e. ConsistentRead: true in orgDb.getOrgById
+  });
+
   it('an org read that fails is not a deleted org: resuming throws (the route answers 503)', async () => {
     await pauseOutreach('member', person('member'), 'stop');
     const { orgDb } = jest.requireMock('../db');
