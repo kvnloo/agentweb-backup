@@ -1016,6 +1016,12 @@ describe("Outlook's reply divider in a Lemlist reply (stripQuotedText is unchang
     expect(counted(`Thanks, interested\r\n\r\n${outlookHeader}`)).toMatchObject({ ok: true, event: { replyClass: "human_reply", replyText: expect.stringContaining("Thanks, interested") } });
   });
 
+  it("a reply whose text is Outlook's header block alone (an HTML-only mail, an <hr> and no divider) is read as before: a reply", () => {
+    for (const text of ["From: Manan Varma <manan@agentweb.com>\nSent: Saturday, December 20, 2026 9:00 AM\nTo: Ana\nSubject: Quick question\n\nHi Ana", "From:\nManan Varma\nSent:\nSaturday\nTo:\nAna\nSubject:\nQuick question\n\nHi Ana,\nYES TUESDAY"]) {
+      expect(counted(text)).toMatchObject({ ok: true, event: { kind: "reply", replyClass: "human_reply" } });
+    }
+  });
+
   it("quoted-only history with \">\" lines is still empty_reply", () => {
     expect(counted("> On Mon you wrote:\n> hello")).toEqual({ ok: false, reason: "empty_reply" });
   });

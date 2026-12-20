@@ -145,8 +145,6 @@ function headerMap(headers: InboundMessage['headers']): Map<string, string> {
   return map;
 }
 
-/** Outlook's reply divider: a line of nothing but underscores, ten or more ("________________________________"). */
-const DIVIDER_LINE = /^_{10,}$/;
 /**
  * The labels of the header block Outlook writes under its divider (sender, time, recipients, subject), in the languages it writes it in: "From:", French "De :",
  * German "Von:", Russian "От:" / "Отправлено:". Letters only, so the list joins into one pattern; no one-letter label ("A:" is also an answer).
@@ -165,37 +163,69 @@ const QUOTE_HEADER_LABELS = [
 /**
  * A line of that header block: a label with its colon, and whatever follows, or nothing (an HTML table puts the label in a cell of its own, so the text
  * line is the bare "From:" with the value on the next line, or "From:Manan" with the cells run together). A conversion from HTML may bold the label
- * ("*From:* x", "**From**: x"); the markers are bounded, so the pattern stays linear.
+ * ("*From:* x", "**From**: x"); the markers are bounded, so the pattern stays linear. Group 1 is the label.
  */
-const QUOTE_HEADER_LINE = new RegExp(`^\\*{0,2}(?:${QUOTE_HEADER_LABELS.join('|')})\\*{0,2}\\s*:`, 'i');
+const QUOTE_HEADER_LINE = new RegExp(`^\\*{0,2}(${QUOTE_HEADER_LABELS.join('|')})\\*{0,2}\\s*:`, 'i');
+const headerLabelOf = (line: string): string | null => QUOTE_HEADER_LINE.exec(line)?.[1].toLowerCase() ?? null;
+/** The labels a header block starts with: the sender (From, De, Von, От ...) or the time (Sent, Date ...). A block that starts with To: or Subject: is not read as one. */
+const FIRST_HEADER_LABELS = new Set([
+  'from', 'de', 'von', 'da', 'van', 'från', 'fra', 'od', 'от',
+  'sent', 'date', 'envoyé', 'enviado', 'fecha', 'gesendet', 'datum', 'inviato', 'verzonden', 'skickat', 'sendt', 'wysłano', 'отправлено', 'дата',
+]);
+/** A rule line an HTML mail's <hr> may leave behind, or Outlook's divider: nothing the person wrote. */
+const RULE_LINE = /^[-_=*~─━—]{3,}$/;
 /** How far under a divider a header line is looked for: the next few non-empty lines, inside a fixed window so a hostile body stays linear. */
 const HEADER_LOOKAHEAD_NON_EMPTY = 6;
 const HEADER_LOOKAHEAD_LINES = 20;
 
 /**
- * Is `lines[i]` an Outlook divider with a quoted header block under it? A row of underscores a person typed as a separator has no header after it.
- * A converter that joins the lines of an HTML mail may leave the divider and the first header label on one line ("____ From: Manan ..."): that counts too.
+ * Is `lines[i]` Outlook's reply divider (a line of ten or more underscores, "________________________________") with a quoted header block under it?
+ * A row of underscores a person typed as a separator has no header after it. A converter that joins the lines of an HTML mail may leave the divider and
+ * the first header label on one line ("____ From: Manan ..."): that counts too.
  */
 function startsOutlookQuote(lines: string[], i: number): boolean {
   const t = lines[i].trim();
   const run = /^_{10,}/.exec(t);
   if (!run) return false;
   const rest = t.slice(run[0].length).trim();
-  if (rest !== '') return QUOTE_HEADER_LINE.test(rest);
+  if (rest !== '') return headerLabelOf(rest) !== null;
   let seen = 0;
   for (let j = i + 1; j < lines.length && j <= i + HEADER_LOOKAHEAD_LINES; j++) {
     const next = lines[j].trim();
     if (next === '') continue;
-    if (QUOTE_HEADER_LINE.test(next)) return true;
+    if (headerLabelOf(next) !== null) return true;
     if (++seen >= HEADER_LOOKAHEAD_NON_EMPTY) break;
   }
   return false;
 }
 
 /**
- * Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker). With `outlookDivider`, also everything from an Outlook divider
- * with a header block under it. Only the drip classifier asks for that (ownText); Lemlist's reader (lemlistEvents) calls stripQuotedText, which never
- * does, so its results are exactly what they were: there, an answer typed inside or below Outlook's quote has no ">" lines to tell it from our mail.
+ * Does the header block of an earlier message start at `lines[i]`? An HTML-only Outlook reply has an <hr> where the plain-text one has the underscore divider,
+ * so after the conversion the quote starts straight with its header block ("From: ..." / "Sent: ..." / "To: ..." / "Subject: ...", or each label alone on its
+ * line with the value under it). Read as a block only when the first label is the sender or the time and a second, different label follows within the first 6
+ * non-empty lines: a person who writes "From: me, interested!" is not quoting anything.
+ */
+function startsHeaderBlock(lines: string[], i: number): boolean {
+  const first = headerLabelOf(lines[i].trim());
+  if (first === null || !FIRST_HEADER_LABELS.has(first)) return false;
+  const labels = new Set([first]);
+  let seen = 1;
+  for (let j = i + 1; j < lines.length && j <= i + HEADER_LOOKAHEAD_LINES && seen < HEADER_LOOKAHEAD_NON_EMPTY; j++) {
+    const t = lines[j].trim();
+    if (t === '') continue;
+    seen++;
+    const label = headerLabelOf(t);
+    if (label !== null) labels.add(label);
+    if (labels.size >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker). With `outlookDivider`, also everything from an Outlook divider with a
+ * header block under it, or from a header block that is itself the start of the quote (startsHeaderBlock). Only the drip classifier asks for that (ownText);
+ * Lemlist's reader (lemlistEvents) calls stripQuotedText, which never does, so its results are exactly what they were: there, an answer typed inside or
+ * below Outlook's quote has no ">" lines to tell it from our mail.
  */
 function stripQuoted(body: string, outlookDivider: boolean): string {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
@@ -203,7 +233,7 @@ function stripQuoted(body: string, outlookDivider: boolean): string {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const t = line.trim();
-    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || (outlookDivider && startsOutlookQuote(lines, i))) {
+    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || (outlookDivider && (startsOutlookQuote(lines, i) || startsHeaderBlock(lines, i)))) {
       break;
     }
     if (t.startsWith('>')) continue;
@@ -217,10 +247,10 @@ export function stripQuotedText(body: string): string {
   return stripQuoted(body, false);
 }
 
-/** The person's own words: the first part of the body, its quoted history left out. A text of nothing but divider lines is no words at all. */
+/** The person's own words: the first part of the body, its quoted history left out. A text of nothing but divider or rule lines is no words at all. */
 export function ownText(bodyText: unknown): string {
   const text = stripQuoted(capped(bodyText, MAX_BODY).split('\n').slice(0, MAX_BODY_LINES).join('\n'), true);
-  return text.split('\n').every((line) => line.trim() === '' || DIVIDER_LINE.test(line.trim())) ? '' : text;
+  return text.split('\n').every((line) => line.trim() === '' || RULE_LINE.test(line.trim())) ? '' : text;
 }
 
 const withoutTags = (subject: string): string => subject.replace(LEADING_TAGS, '');

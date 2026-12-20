@@ -197,6 +197,70 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
   });
 });
 
+describe('3c. a header block that starts the body is the quote (HTML-only Outlook mail has an <hr> where the plain text has the divider) (ENG-3401)', () => {
+  const NBSP = '\u00a0';
+  const block = 'From: Manan Varma <manan@agentweb.com>\nSent: Saturday, December 20, 2026 9:00 AM\nTo: Ana <ana@acme.com>\nSubject: Quick question\n\nHi Ana,\nquick question';
+  const bare = 'From:\nManan Varma <manan@agentweb.com>\nSent:\nSaturday, December 20, 2026 9:00 AM\nTo:\nAna\nSubject:\nQuick question\n\nHi Ana,\nquick question';
+
+  it.each([
+    ['"Label: value" lines', block],
+    ['each label alone, the value under it', bare],
+    ['bold labels', block.replace('From:', '*From:*').replace('Sent:', '**Sent**:')],
+    ['"Sent:" first', 'Sent: Saturday, December 20, 2026 9:00 AM\nFrom: Manan\nTo: Ana'],
+    ['"Date:" first', 'Date: Sat, 20 Dec 2026 09:00\nFrom: Manan\nSubject: Quick question'],
+    ['German "Von:"', 'Von: Manan Varma\nGesendet: Samstag, 20. Dezember 2026 09:00\nAn: Ana\nBetreff: Quick question'],
+    ['French "De :" (a space before the colon)', 'De : Manan Varma\nEnvoyé : samedi 20 décembre 2026 09:00\nÀ : Ana\nObjet : Quick question'],
+    ['Russian "От:"', 'От: Manan Varma\nОтправлено: 20 декабря 2026 г. 9:00\nКому: Ana\nТема: Quick question'],
+    ['blank lines, a no-break space and a rule line above it', `\n${NBSP}\n  \n-----\n\n${block}`],
+    ['the second label five lines down (the sixth non-empty line)', 'From:\nManan\n<manan@agentweb.com>\nSat\nSent:'],
+  ])('%s: the whole body is the quote, no words of the person\'s own', (_n, text) => {
+    expect(ownText(text)).toBe('');
+    expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: text })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+    expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: text })).toMatchObject({ cls: 'unknown', signals: ['quoted_only'] });
+  });
+
+  it('words above the header block are the own text, whatever shape the block has', () => {
+    expect(ownText(`Yes please\n\n${block}`)).toBe('Yes please');
+    expect(ownText(`Yes please\n\n${bare}`)).toBe('Yes please');
+    expect(ownText(`Yes please\n-----\n${bare}`)).toBe('Yes please\n-----');
+    expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: `Yes please\n\n${bare}` })).toMatchObject({ cls: 'human', signals: ['human_body'] });
+    expect(cls({ ...human, subject: 'Read: Quick question', bodyText: `Yes please\n\n${bare}` })).toBe('human');
+  });
+
+  it('a person who writes "From:" as their message is still counted: one label, or a first label that is not the sender or the time', () => {
+    for (const text of ["From: Ana — yes let's talk", 'From: me, interested!', 'From:\nme', 'From: 9am\nWe can talk then.', 'To: Ana\nSubject: yes', "Subject: Quick question\nTo: Ana\nCc: Bob", 'Sent: from my phone, yes interested']) {
+      expect([text, ownText(text)]).toEqual([text, text.replace(/\n+/g, '\n')]);
+      expect([text, classifyReply({ ...human, subject: 'Read: Quick question', bodyText: text }).cls]).toEqual([text, 'human']);
+    }
+  });
+
+  it('a second label further than the first six non-empty lines does not make a block', () => {
+    const far = 'From: Manan\nline 2\nline 3\nline 4\nline 5\nline 6\nSent: Saturday';
+    expect(ownText(far)).toBe(far);
+  });
+
+  it('a text of nothing but rule lines is no words (a lone <hr> left a line behind)', () => {
+    expect(ownText('-----')).toBe('');
+    expect(ownText('\n___\n\n***\n')).toBe('');
+    expect(ownText('--\nManan')).toBe('--\nManan');
+  });
+
+  it('stripQuotedText is unchanged for Lemlist: a header block at the top of the body is still its text', () => {
+    expect(stripQuotedText(block)).toBe(block);
+    expect(stripQuotedText(bare)).toBe(bare);
+    expect(stripQuotedText(`Yes please\n\n${bare}`)).toBe(`Yes please\n\n${bare}`);
+    expect(stripQuotedText(`Yes please\n\n${block}`)).toBe('Yes please');
+  });
+
+  it('hostile input: thousands of labels stay fast, and the answer is right', () => {
+    const t = Date.now();
+    expect(ownText('From:\n'.repeat(100_000))).toBe('From:\n'.repeat(5_000).trim()); // one label, never two: no block; only the first 5000 lines are read
+    expect(ownText('Sent: x\nFrom: y\n'.repeat(50_000))).toBe('');
+    expect(ownText('x'.repeat(200_000))).toBe('x'.repeat(200_000));
+    expect(Date.now() - t).toBeLessThan(5000);
+  });
+});
+
 describe('4. automatic-reply headers: a header beats the text', () => {
   it.each(['auto-replied', 'auto-generated', 'Auto-Notified'])('Auto-Submitted: %s', (v) => {
     expect(classifyReply({ ...human, headers: { 'Auto-Submitted': v } })).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });

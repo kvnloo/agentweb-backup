@@ -70,6 +70,8 @@ jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 import { dripSequenceDb } from '../services/dripSequenceDb';
+import { htmlReplyToText } from '../services/gmailService';
+import { ownText } from '../services/dripInboundReplyClassifier';
 import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
@@ -278,3 +280,40 @@ describe('an Outlook "Read:" receipt (divider, quoted header block, our mail, no
     });
   });
 });
+
+describe('an HTML-only Outlook mail has an <hr> where the plain text has the divider: the header block starts the body', () => {
+  const HR = '<hr style="display:inline-block;width:98%" tabindex="-1">';
+  const labelled = `<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt"><b>From:</b> Manan Varma &lt;${MAILBOX}&gt;<br><b>Sent:</b> ${SENT_AT}<br><b>To:</b> Lead<br><b>Subject:</b> ${OUR_SUBJECT}</font><div>&nbsp;</div></div>`;
+  const tableBare = `<table><tr><td><b>From:</b></td></tr><tr><td>Manan Varma</td></tr><tr><td><b>Sent:</b></td></tr><tr><td>${SENT_AT}</td></tr><tr><td><b>To:</b></td></tr><tr><td>Lead</td></tr><tr><td><b>Subject:</b></td></tr><tr><td>${OUR_SUBJECT}</td></tr></table>`;
+  const tableCells = `<table><tr><td>From:</td><td>Manan Varma</td></tr><tr><td>Sent:</td><td>${SENT_AT}</td></tr><tr><td>To:</td><td>Lead</td></tr><tr><td>Subject:</td><td>${OUR_SUBJECT}</td></tr></table>`;
+
+  it.each([
+    ['labels and values on one line each', `${HR}${labelled}`],
+    ['a no-break-space paragraph above the rule', `<div>&nbsp;</div>${HR}${labelled}`],
+    ['each label alone, the value in the row under it', `${HR}${tableBare}`],
+    ['a table of two cells per row', `${HR}${tableCells}`],
+  ])('a "Read:" receipt, %s, does not end the sequence', async (_n, top) => {
+    const html = htmlPage(top);
+    expect(ownText(htmlReplyToText(html))).toBe('');
+    expect(await run(receipt([{ mimeType: 'text/html', text: html }]))).toMatchObject({ exited: [], step2Sent: true });
+  });
+
+  it.each([
+    ['labels and values on one line each', `${HR}${labelled}`],
+    ['each label alone, the value in the row under it', `${HR}${tableBare}`],
+  ])('"Yes please" above the rule and the header block (%s) is the person answering, and those are their words', async (_n, rest) => {
+    const html = htmlPage(`<div>Yes please</div>${rest}`);
+    expect(ownText(htmlReplyToText(html))).toBe('Yes please');
+    expect(await run(receipt([{ mimeType: 'text/html', text: html }], {}, `RE: ${OUR_SUBJECT}`))).toMatchObject({ exited: ['engagement'], step2Sent: false });
+  });
+
+  it.each([
+    ['RE:', `RE: ${OUR_SUBJECT}`],
+    ['Read:', `Read: ${OUR_SUBJECT}`],
+  ])('a one-line "From: Ana — yes let\'s talk" message with a %s subject is the person answering', async (_n, subject) => {
+    const html = '<html><body><div>From: Ana — yes let\'s talk</div></body></html>';
+    expect(ownText(htmlReplyToText(html))).toBe('From: Ana — yes let\'s talk');
+    expect(await run(receipt([{ mimeType: 'text/html', text: html }], {}, subject))).toMatchObject({ exited: ['engagement'], step2Sent: false });
+  });
+});
+
