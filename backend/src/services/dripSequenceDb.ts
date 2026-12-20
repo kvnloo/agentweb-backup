@@ -26,6 +26,7 @@ import { heldSenderSetting } from './heldStepNote';
 import { rowHoldsPass } from './dripPassGuard'; // type-only imports there: no import cycle at run time
 import { createHash } from 'crypto';
 import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
+import { isMailboxHoldReason, type HeldAccount, type MailFailureDetail, type MailHoldReason } from './mailFailureClass';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -130,6 +131,26 @@ export interface SequenceStep {
   onNoteRefused?: 'skip' | 'send_without_note';
 }
 
+export type MailboxHoldEnd = 'good_read' | 'clean_read' | 'reconnect';
+
+/** ENG-3401 (B1-M): one problem that holds leads of a sequence (see DripSequence.mailboxHolds). */
+export interface MailboxHoldNote {
+  /** When this episode was first noted. */
+  since: string;
+  label: string;
+  /** When the owner was emailed about it in this episode (dropped when a new episode begins). */
+  toldAt?: string;
+  /** When the owner was last emailed about it in any episode: kept across episodes, so a problem that comes and goes is told at most once a week (unless it is a disconnection). */
+  lastToldAt?: string;
+  /** False once nothing is held for it (a good read of its account, or no active lead held for it): the episode is over. Noting it again starts a new one. */
+  held: boolean;
+  /**
+   * How the last episode ended: `good_read` (another lead read its account fine), `clean_read` (the confirm read after a pass found no active lead held for
+   * it), `reconnect` (the reconnect hook, B2). Kept through a new episode: a new disconnection is told at once only after a clean read or a reconnect.
+   */
+  endedBy?: MailboxHoldEnd;
+}
+
 /** ENG-3401: a step held because its sender may not be used. */
 export interface HeldStepNote {
   senderId: string;   // the sender it was to go out through
@@ -177,6 +198,13 @@ export interface DripSequence {
   senderRefusals?: Record<string, HeldStepNote>;
   /** ENG-3401: no owner email about held steps before this time (24 hours after one went out; an hour after one was started, so a failed one is retried). */
   senderRefusalEmailAt?: string;
+  /**
+   * ENG-3401 (B1-M): mailboxes, LinkedIn accounts and our reply record that hold some of this sequence's leads, keyed `<cls>|<provider>|<accountId>`
+   * (mailboxHoldKey). Whether a key is due to be told is decided from the held leads themselves, not from `since`; the entry keeps when the owner was told.
+   */
+  mailboxHolds?: Record<string, MailboxHoldNote>;
+  /** B1-M: no owner email about mailbox holds before this time (its own lease, like senderRefusalEmailAt, so the two emails never hold each other up). */
+  mailboxHoldEmailAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -305,8 +333,21 @@ export interface SequenceEnrollment {
    * unknown; retried every few hours and never a reason to stop the enrollment). Since when: `heldAt`, the time the CURRENT reason began (a hold for another
    * reason starts it again). Cleared by the next snooze for another reason, or when the step goes out.
    */
-  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable' | 'mailbox_unreadable';
+  heldReason?: 'sender_not_allowed' | 'sender_check_unavailable' | 'mailbox_unreadable' | MailHoldReason | 'step_state_unclear';
   heldAt?: string;
+  /**
+   * ENG-3401 (B1-M): for a hold of the failure table (mailFailureClass), its detail where the table gives one (revoked, scope, missing, thread_missing ...), and
+   * the account it is about. Written with every such hold (both when the reason is new and when it continues) and removed wherever heldReason is.
+   */
+  heldDetail?: MailFailureDetail;
+  heldAccount?: HeldAccount;
+  /**
+   * ENG-3401 (B1-M): when the lead's current run of holds for a failed read (any reason of the failure table) began. Unlike heldAt, a change between those
+   * reasons does not restart it (busy one pass, unknown the next), so the owner email's "a day on hold" clock cannot be reset forever. Set (if not there) by
+   * every such hold, in both branches; removed wherever heldReason is (releaseEnrollmentClaim too: it runs only after the pass's reply checks completed), and by
+   * a hold for a sender reason, so a lead that moves from a sender hold to one of these starts it now (design v2.4, section 1.2).
+   */
+  holdStartedAt?: string;
 }
 
 /** `hold`: told while the step waits (ENG-3261); the step's final note may still follow it. */
@@ -1022,17 +1063,19 @@ async function conditionalSnooze(
   );
 }
 
+/** Everything a hold writes besides its reason and time: removed with them wherever a hold ends (ENG-3401 B1-M: never left behind to name a wrong mailbox). */
+const HOLD_EXTRAS = 'heldDetail, heldAccount, holdStartedAt';
+
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
 async function snoozeEnrollment(
   enrollmentId: string,
   retryAt: string,
   /**
-   * ENG-3401: the retry is because the sending mailbox (or the lead's profile) could not be read: 'continue' keeps the streak's start, 'restart' begins a new
-   * streak now; 'keep' (a passing error after this pass read the sending mailbox and the LinkedIn conversation) ends their streaks and a `mailbox_unreadable`
-   * hold, and leaves the profile streak and every other hold as they are (see below). With a guard, the hold and 'keep' writes are conditional twice over: on
-   * the guard and on the hold's reason; when the guard refuses, nothing is written (see conditionalSnooze).
+   * ENG-3401: the retry is because the lead's profile (or, before B1-M, the sending mailbox) could not be read: 'continue' keeps the streak's start,
+   * 'restart' begins a new streak now. With a guard, the hold writes are conditional twice over: on the guard and on the hold's reason; when the guard refuses,
+   * nothing is written (see conditionalSnooze).
    */
-  mailboxUnreadable?: 'continue' | 'restart' | 'keep' | boolean,
+  mailboxUnreadable?: 'continue' | 'restart' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
   /**
@@ -1043,28 +1086,30 @@ async function snoozeEnrollment(
   unreadable: 'mailbox' | 'linkedIn' | 'profile' = 'mailbox',
   /** ENG-3261: written only while the row is where the pass judged it (see EnrollmentPassGuard). When it moved on, nothing is written. */
   guard?: EnrollmentPassGuard,
+  /**
+   * ENG-3401 (B1-M), with a heldReason: the hold's detail and account (each written when given and removed when not, whether the reason is new or continues);
+   * `keepProfileStreak`: the profile's streak of failed checks stays (our reply record could not be read: the profile was not reached), the others end.
+   * A hold for a failed read (mailFailureClass reasons) also sets holdStartedAt if it is not there, in both branches; a hold for a sender reason removes it.
+   */
+  hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean } = {},
 ): Promise<void> {
-  if (mailboxUnreadable === 'keep') {
-    // 'keep' comes only after this pass read the sending mailbox and (ENG-3261) the lead's LinkedIn conversation, so a hold because the mailbox could not be
-    // read is over, and so are their streaks of failed reads: a later unreadable message starts a streak of its own, never one that began before this read.
-    // The profile streak (this pass could not tell either way) and any other hold stay.
-    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt';
-    await conditionalSnooze(enrollmentId, guard, 'its snooze', {
-      UpdateExpression: `SET nextSendAt = :next ${ended}, heldReason, heldAt`, values: { ':next': retryAt },
-      only: { condition: 'heldReason = :mailbox', values: { ':mailbox': 'mailbox_unreadable' } },
-    }, { UpdateExpression: `SET nextSendAt = :next ${ended}`, values: { ':next': retryAt } });
-    return;
-  }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   if (heldReason && !streak) {
     // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable
-    // streaks: they count only a continuous run of unreadable checks, and this wait is not one (a mailbox that cannot be read at all never stops the enrollment).
-    const ended = 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
-    const values = { ':next': retryAt, ':now': now() };
+    // streaks: they count only a continuous run of unreadable checks, and this wait is not one (a hold is never a reason to stop the enrollment). B1-M: so a
+    // build without B1-M, put back, starts a fresh 72-hour clock on a row held here.
+    const streaks = hold.keepProfileStreak
+      ? 'mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'
+      : 'mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
+    const readFailure = isMailboxHoldReason(heldReason);
+    const sets = [hold.detail ? 'heldDetail = :detail' : '', hold.account ? 'heldAccount = :account' : '', readFailure ? 'holdStartedAt = if_not_exists(holdStartedAt, :now)' : ''].filter(Boolean);
+    const removes = ['claimedAt', streaks, hold.detail ? '' : 'heldDetail', hold.account ? '' : 'heldAccount', readFailure ? '' : 'holdStartedAt'].filter(Boolean).join(', ');
+    const extra = sets.length ? `, ${sets.join(', ')}` : '';
+    const values = { ':next': retryAt, ':now': now(), ...(hold.detail ? { ':detail': hold.detail } : {}), ...(hold.account ? { ':account': hold.account } : {}) };
     await conditionalSnooze(enrollmentId, guard, 'its hold', {
-      UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) ${ended}`, values,
+      UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now)${extra} REMOVE ${removes}`, values,
       only: { condition: 'heldReason = :why', values: { ':why': heldReason } },
-    }, { UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now ${ended}`, values: { ...values, ':why': heldReason } });
+    }, { UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now${extra} REMOVE ${removes}`, values: { ...values, ':why': heldReason } });
     return;
   }
   const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt']
@@ -1073,8 +1118,8 @@ async function snoozeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
-      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt${over}`
-      : 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze comes after checks that completed: the unreadable streaks are over
+      ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}${over}`
+      : `SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`, // any other snooze comes after checks that completed: the unreadable streaks are over
     ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }, 'its snooze', guard);
 }
@@ -1156,21 +1201,7 @@ async function noteSenderRefusal(sequenceId: string, key: string, note: Omit<Hel
  * was never attempted is tried again then.
  */
 async function claimSenderRefusalEmail(sequenceId: string): Promise<string | null> {
-  const at = Date.now();
-  const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
-  try {
-    await dynamodb.update({
-      TableName: SEQUENCES_TABLE,
-      Key: { sequenceId },
-      UpdateExpression: 'SET senderRefusalEmailAt = :lease',
-      ConditionExpression: 'attribute_exists(sequenceId) AND (attribute_not_exists(senderRefusalEmailAt) OR senderRefusalEmailAt <= :now)',
-      ExpressionAttributeValues: { ':lease': lease, ':now': new Date(at).toISOString() },
-    }).promise();
-    return lease;
-  } catch (err: any) {
-    if (conditionFailed(err)) return null;
-    throw err;
-  }
+  return claimOwnerEmail(sequenceId, 'senderRefusalEmailAt');
 }
 
 /**
@@ -1220,6 +1251,175 @@ async function clearSenderRefusal(sequenceId: string, key: string): Promise<void
   }
 }
 
+// ─── ENG-3401 (B1-M): mailbox holds on the sequence, and the owner email about them ─────────────────────────────────────────
+
+/** The owner is told about one problem at most this often (within an episode, and across episodes unless it is a disconnection); a cleared one is remembered this long. */
+export const MAILBOX_HOLD_RETELL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The DynamoDB error for a document path whose parent map does not exist yet. */
+const missingMap = (err: any) => err?.code === 'ValidationException';
+
+/**
+ * Records that this problem holds leads of the sequence (once per pass per key, by the worker). 'new': not there before. 'revived': it was there, not held
+ * (see clearMailboxHold): a new episode, so since is reset and toldAt dropped; lastToldAt is kept. 'known': already there and held; nothing changed.
+ */
+async function noteMailboxHold(sequenceId: string, key: string, note: { since: string; label: string }): Promise<'new' | 'revived' | 'known'> {
+  const entry: MailboxHoldNote = { since: note.since, label: note.label, held: true };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await dynamodb.update({
+        TableName: SEQUENCES_TABLE,
+        Key: { sequenceId },
+        UpdateExpression: 'SET mailboxHolds.#k = :entry',
+        ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(mailboxHolds.#k)',
+        ExpressionAttributeNames: { '#k': key },
+        ExpressionAttributeValues: { ':entry': entry },
+      }).promise();
+      return 'new';
+    } catch (err: any) {
+      if (conditionFailed(err)) break;
+      if (!missingMap(err) || attempt > 0) throw err;
+      // No holds on this sequence yet: the map is made first (by whichever writer comes first), then the entry is written into it.
+      try {
+        await dynamodb.update({
+          TableName: SEQUENCES_TABLE,
+          Key: { sequenceId },
+          UpdateExpression: 'SET mailboxHolds = :empty',
+          ConditionExpression: 'attribute_exists(sequenceId) AND attribute_not_exists(mailboxHolds)',
+          ExpressionAttributeValues: { ':empty': {} },
+        }).promise();
+      } catch (e: any) {
+        if (!conditionFailed(e)) throw e;
+      }
+    }
+  }
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET mailboxHolds.#k.since = :since, mailboxHolds.#k.label = :label, mailboxHolds.#k.held = :yes REMOVE mailboxHolds.#k.toldAt',
+      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHolds.#k.held = :no',
+      ExpressionAttributeNames: { '#k': key },
+      ExpressionAttributeValues: { ':since': note.since, ':label': note.label, ':yes': true, ':no': false },
+    }).promise();
+    return 'revived';
+  } catch (err: any) {
+    if (conditionFailed(err)) return 'known';
+    throw err;
+  }
+}
+
+/**
+ * The problem no longer holds anyone (a read of that account succeeded, or no active lead is held for it): the episode is over ("not held"). Removed outright
+ * unless the owner was told about it in the last week; then kept, not held, with lastToldAt, so if it comes back the owner is not told again within the week
+ * (unless it is a disconnection: see the worker). Idempotent.
+ */
+async function clearMailboxHold(sequenceId: string, key: string, endedBy: MailboxHoldEnd): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'REMOVE mailboxHolds.#k',
+      ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(mailboxHolds.#k) AND (attribute_not_exists(mailboxHolds.#k.lastToldAt) OR mailboxHolds.#k.lastToldAt < :weekAgo)',
+      ExpressionAttributeNames: { '#k': key },
+      ExpressionAttributeValues: { ':weekAgo': new Date(Date.now() - MAILBOX_HOLD_RETELL_MS).toISOString() },
+    }).promise();
+    return;
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+  }
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET mailboxHolds.#k.held = :no, mailboxHolds.#k.endedBy = :by',
+      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHolds.#k.held = :yes',
+      ExpressionAttributeNames: { '#k': key },
+      ExpressionAttributeValues: { ':yes': true, ':no': false, ':by': endedBy },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+  }
+}
+
+/** The right to email the owner now, on `attribute` (see claimSenderRefusalEmail): the lease, or null. */
+async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmailAt' | 'mailboxHoldEmailAt'): Promise<string | null> {
+  const at = Date.now();
+  const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: `SET ${attribute} = :lease`,
+      ConditionExpression: `attribute_exists(sequenceId) AND (attribute_not_exists(${attribute}) OR ${attribute} <= :now)`,
+      ExpressionAttributeValues: { ':lease': lease, ':now': new Date(at).toISOString() },
+    }).promise();
+    return lease;
+  } catch (err: any) {
+    if (conditionFailed(err)) return null;
+    throw err;
+  }
+}
+
+/** B1-M: the right to email the owner about mailbox holds now: the same 24-hour and 1-hour rules as claimSenderRefusalEmail, on its own attribute. */
+async function claimMailboxHoldEmail(sequenceId: string): Promise<string | null> {
+  return claimOwnerEmail(sequenceId, 'mailboxHoldEmailAt');
+}
+
+/** B1-M: the owner email went out: no other for 24 hours, and these problems are marked told (each only while it is still there). */
+async function markMailboxHoldsTold(sequenceId: string, lease: string, keys: string[]): Promise<void> {
+  const sentAt = now();
+  try {
+    await dynamodb.update({
+      TableName: SEQUENCES_TABLE,
+      Key: { sequenceId },
+      UpdateExpression: 'SET mailboxHoldEmailAt = :next',
+      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHoldEmailAt = :lease',
+      ExpressionAttributeValues: { ':next': new Date(Date.parse(sentAt) + SENDER_REFUSAL_EMAIL_EVERY_MS).toISOString(), ':lease': lease },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
+  }
+  for (const key of keys) {
+    try {
+      await dynamodb.update({
+        TableName: SEQUENCES_TABLE,
+        Key: { sequenceId },
+        UpdateExpression: 'SET mailboxHolds.#k.toldAt = :at, mailboxHolds.#k.lastToldAt = :at',
+        ConditionExpression: 'attribute_exists(sequenceId) AND attribute_exists(mailboxHolds.#k)',
+        ExpressionAttributeNames: { '#k': key },
+        ExpressionAttributeValues: { ':at': sentAt },
+      }).promise();
+    } catch (err: any) {
+      if (!conditionFailed(err)) throw err;
+    }
+  }
+}
+
+/**
+ * B1-M: the active enrollments of a sequence, paging to the end but at most `maxPages` pages (sequenceId-status-index), for the owner email's check of which
+ * problems still hold anyone. `complete`: every active enrollment was read (a truncated read never clears a problem). Claim records (`claim#...`) share the table and are never returned.
+ */
+async function listActiveEnrollmentsForHoldCheck(sequenceId: string, maxPages = 10): Promise<{ items: SequenceEnrollment[]; complete: boolean }> {
+  const items: SequenceEnrollment[] = [];
+  let pages = 0;
+  let start: any;
+  do {
+    const page: any = await dynamodb.query({
+      TableName: ENROLLMENTS_TABLE,
+      IndexName: 'sequenceId-status-index',
+      KeyConditionExpression: 'sequenceId = :sid AND #s = :active',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':sid': sequenceId, ':active': 'active' },
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }).promise();
+    pages++;
+    items.push(...((page.Items ?? []) as SequenceEnrollment[]).filter((r) => !String(r.enrollmentId ?? '').startsWith('claim#')));
+    start = page.LastEvaluatedKey;
+  } while (start && pages < maxPages);
+  return { items, complete: !start };
+}
+
 /**
  * ENG-3261: the due LinkedIn step waits. The start of the wait is kept until the step is done with, so the wait is bounded (see the worker). With a guard,
  * only while the row is still at that step under the pass's claim: a pass that outlived its claim never pulls a step another server already moved on back to
@@ -1235,7 +1435,7 @@ async function waitForLinkedIn(
       // A wait is not a failed check: every streak of failed reads ends, the profile's (ENG-3401) too. Either this pass checked the profile and it could be
       // read, or (a message held on this pass) nothing could be sent, so no check was made: the 72-hour stop counts only an unbroken run of failed checks, and
       // ending it here only ever puts that stop later (a send still needs a check that passes on its own pass).
-      + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt',
+      + ` REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`,
     ExpressionAttributeValues: { ':next': retryAt, ':since': since, ':step': step, ':paused': pausedMs, ':why': reason },
   }, 'its LinkedIn wait', guard);
 }
@@ -1279,8 +1479,8 @@ async function advanceEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`
-      : 'SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason',
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`
+      : `SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`,
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
@@ -1308,8 +1508,8 @@ async function completeEnrollment(
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt, linkedInWaitReason`
-      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt, linkedInWaitReason`,
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason`
+      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason`,
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
@@ -1404,7 +1604,7 @@ async function releaseEnrollmentClaim(enrollmentId: string, guard?: EnrollmentPa
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
       // A pass that got as far as an error other than an unreadable mailbox read it: that streak is over; the step is no longer held for its sender either.
-      UpdateExpression: 'REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt',
+      UpdateExpression: `REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`, // B1-M: runs only after the pass's reply checks completed
     }, 'its claim release', guard);
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
@@ -1754,6 +1954,11 @@ export const dripSequenceDb = {
   claimSenderRefusalEmail,
   markSenderRefusalsTold,
   clearSenderRefusal,
+  noteMailboxHold,
+  clearMailboxHold,
+  claimMailboxHoldEmail,
+  markMailboxHoldsTold,
+  listActiveEnrollmentsForHoldCheck,
   waitForLinkedIn,
   setEnrollmentStepNotes,
   advanceEnrollment,

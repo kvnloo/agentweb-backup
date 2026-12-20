@@ -6,12 +6,21 @@ import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { accountMemberId, backingOffMs, linkedInErrorKind, looksLikeLinkedInPersonId, type MemberIdCache, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
+import { classifyMailFailure } from './mailFailureClass';
+import { mailboxLabel } from './mailboxHoldWording';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
 export class LinkedInReplyUnreadableError extends NativeMailCheckDeferredError {
-  /** `retryMs`: when to look again, when that is known (the account's back-off ends then); otherwise the worker's own wait for an unreadable account. */
-  constructor(reason: string, accountLevel: boolean, readonly retryMs?: number) {
-    super(reason, accountLevel);
+  /**
+   * `retryMs`: when to look again, when that is known (the account's back-off ends then); otherwise the worker's own wait for an unreadable account.
+   * B1-M: `source.accountId`: the account that was read (when one was picked), so the hold names it.
+   */
+  constructor(reason: string, accountLevel: boolean, readonly retryMs?: number, source: { accountId?: string | null } = {}) {
+    const failure = classifyMailFailure({ name: 'LinkedInReplyUnreadableError', message: reason, accountLevel }, 'linkedin');
+    super(reason, accountLevel, false, {
+      ...failure,
+      ...(source.accountId ? { account: { provider: 'linkedin' as const, accountId: source.accountId, label: mailboxLabel('linkedin') } } : {}),
+    });
     this.name = 'LinkedInReplyUnreadableError';
     this.message = `Could not verify replies on LinkedIn: ${reason}`;
   }
@@ -63,15 +72,17 @@ export async function findLinkedInReply(
   // list at once, on an account that may view only so many. The request step finds it when its turn comes. A sequence with messages only looks, as before:
   // it may be stopped by a reply in an older conversation before its first message.
   if (invites && !inTouch && !enrollment.linkedInProviderId) return null;
+  let readOn: string | null = null; // B1-M: the account being read, for a hold
   try {
     const accountId = await accountToRead(enrollment, sequence, strict, memberIds);
+    readOn = accountId;
     if (!accountId) {
-      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true);
+      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true, undefined, { accountId: enrollment.linkedInAccountId });
       return null;
     }
     // In a sequence with a request, nothing is read on an account LinkedIn refused a moment ago, for anybody, until the back-off is over; nothing is sent meanwhile.
     const off = strict ? backingOffMs(accountId) : 0;
-    if (off > 0) throw new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, off);
+    if (off > 0) throw new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, off, { accountId });
     let providerId = enrollment.linkedInProviderId;
     if (!providerId && linkedInUrl) {
       // Counted against the account's reads in a sequence with a request; read as before in one with messages only.
@@ -111,7 +122,7 @@ export async function findLinkedInReply(
     return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
   } catch (err: any) {
     if (err instanceof LinkedInReplyUnreadableError) throw err;
-    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient');
+    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient', undefined, { accountId: readOn ?? enrollment.linkedInAccountId });
     console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
     return null; // as before: an unreadable LinkedIn does not hold this sequence
   }

@@ -13,7 +13,7 @@
 
 import { heldSenderSetting } from './heldStepNote';
 import { passGuard, PassNotHeldError, rowHoldsPass } from './dripPassGuard';
-import { dripSequenceDb, DripSequence, HeldStepNote, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel } from './dripSequenceDb';
+import { dripSequenceDb, DripSequence, HeldStepNote, MAILBOX_HOLD_RETELL_MS, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel, type EnrollmentPassGuard } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
@@ -34,7 +34,9 @@ import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
 import { selectEngagementExitTrigger } from './dripEngagementExit';
-import { checkNativeMailbox, NativeMailCheckDeferredError } from './dripNativeMailCheck';
+import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure } from './dripNativeMailCheck';
+import { ACCOUNT_CLASSES, heldReasonFor, mailboxHoldKey, mailboxHoldKeyOf, retryAfterMs, type HeldAccount, type MailFailureCls, type MailFailureProvider } from './mailFailureClass';
+import { FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, labelFromAccountRecord, mailboxHoldEmail, mailboxLabel, type MailboxHoldToTell } from './mailboxHoldWording';
 import { findLinkedInReply, LinkedInReplyUnreadableError } from './dripLinkedInReply';
 import { accountMemberId, startLinkedInPass } from './dripLinkedInReads';
 import { heldAsWritten, holdIfBackingOff, LIMIT_USED_UP, LINKEDIN_SEND_TIMEOUT_MS, LINKEDIN_STEP_MAX_WAIT_MS, linkedInIdFromProfile, LinkedInMessageMaybeSent, LinkedInMessagePassOver, LinkedInStepWaitError, linkedInMessageRefusal, linkedInMessageTarget, NOT_CONNECTED, refusedAsWritten, sendLinkedInInviteStep, type LinkedInStepOutcome } from './dripLinkedInInvite';
@@ -57,8 +59,9 @@ const HELD_SENDER_JITTER_MS = 5 * 60 * 1000;
 const SENDER_LIMIT_UNVERIFIED_SNOOZE_MS = 30 * 60 * 1000;
 const NATIVE_MAIL_CHECK_SNOOZE_MS = 30 * 60 * 1000;
 /**
- * ENG-3401: an enrollment whose mailbox has been unreadable this long is stopped rather than retried for ever (a disconnected account, a
- * deleted thread, a bounce nobody can classify). It stays in the log with the reason; nothing is sent to the lead unverified.
+ * ENG-3401: a lead whose LinkedIn profile has not been checkable for replies this long ends (ProfileNotCheckable, reply_check_unavailable, with a note): the
+ * one declared exception, as the profile may be gone for good. B1-M: nothing else ends by time; a mailbox, a LinkedIn conversation or our reply record that
+ * cannot be read holds the lead, visibly, for as long as it lasts.
  */
 const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
 /**
@@ -67,10 +70,33 @@ const NATIVE_MAIL_CHECK_GIVE_UP_MS = 72 * 60 * 60 * 1000;
  * It does not offer enrolling them again: an exited enrollment keeps the lead out of this sequence (getExistingEnrollment ignores only completed_no_sends).
  */
 export const REPLY_CHECK_UNAVAILABLE_NOTE = 'Stopped: for three days in a row this person\'s LinkedIn profile could not be checked for replies to your earlier outreach (too many contacts share it, or its address is too long), so nothing more was sent from this sequence.';
-/** See the catch below: two unreadable checks further apart than this are not one streak. */
+/** See the profile check below: two unreadable checks further apart than this are not one streak. */
 const NATIVE_MAIL_CHECK_STREAK_GAP_MS = 6 * 60 * 60 * 1000;
-/** A mailbox that cannot be read at all is looked at again this often; it is never given up on (see the catch below). */
-const NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS = 6 * 60 * 60 * 1000;
+
+/** B1-M: a pass's record of the leads it held because something could not be read, for the owner email and the ops alert after (or during) the pass. */
+interface MailboxHoldPass {
+  /**
+   * `sequenceId|key` → the problem, noted on the sequence once per pass: since when the longest-held lead held for it in this pass has been held, and whether a
+   * disconnection is sure (a typed error or status, or the words a second time in a row) and so told at once.
+   */
+  noted: Map<string, { sequenceId: string; ownerId: string; key: string; since: number; label: string; sure: boolean }>;
+  /** `sequenceId|key` of problems cleared by a good read in this pass (once each). */
+  cleared: Set<string>;
+  /** Whether this pass alerted ops about our reply record. */
+  opsAlerted: boolean;
+  /** The mailbox address of a connected account, looked up once per pass (`userId|provider|accountId`). */
+  labels: Map<string, Promise<string>>;
+  /** The ops alert, when this pass started one (awaited, bounded, at the end of the pass). */
+  opsAlert?: Promise<void>;
+}
+const newMailboxHoldPass = (): MailboxHoldPass => ({ noted: new Map(), cleared: new Set(), opsAlerted: false, labels: new Map() });
+/**
+ * B1-M: ops are alerted only when a lead held for our reply record has been held for it this long, that is it failed again on its next look (30 minutes later).
+ * A single blip (one 1.5 s stop-store timeout with one retry fails every lead of that pass together) alerts nobody: none of those leads was held for it before.
+ */
+const REPLY_RECORD_ALERT_AFTER_MS = 30 * 60 * 1000;
+/** B1-M: how many leads were held for our reply record since the process started (in the ops alert). */
+let replyRecordHoldsSinceStart = 0;
 
 const OUTREACH_HOLD_SNOOZE_MS = 6 * 60 * 60 * 1000;
 const OUTREACH_HOLD_JITTER_MS = 2 * 60 * 60 * 1000;
@@ -192,6 +218,7 @@ async function runDuePass(): Promise<DripPassStats> {
   const stats = { processed: 0, sent: 0, skipped: 0, exited: 0, errors: 0 };
   const heldBySender = new Map<string, string>(); // ENG-3401: sequences with a step held by a refused sender in this pass → their owner; told after the pass
   const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
+  const mailboxHolds = newMailboxHoldPass(); // B1-M: leads held because something could not be read; the owners are told after the pass
   startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
 
   let due: SequenceEnrollment[];
@@ -221,7 +248,7 @@ async function runDuePass(): Promise<DripPassStats> {
 
     stats.processed++;
     try {
-      await processEnrollment(enrollment, stats);
+      await processEnrollment(enrollment, stats, mailboxHolds);
     } catch (err: any) {
       // ENG-3261: every write below is made only while the row is still where this pass judged it: active, at its step and under its claim. A pass that
       // outlived its 10-minute claim (another server took it, sent the step and moved on, or is working it now) never pulls a moved-on step back to a
@@ -306,37 +333,15 @@ async function runDuePass(): Promise<DripPassStats> {
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (LinkedIn ${err.gate} refused on ${err.accountId}: ${err.reason})`);
       } else if (err instanceof NativeMailCheckDeferredError) {
-        // ENG-3401: we could not tell whether the lead replied or bounced, so do not send. Retry later.
-        // The unreadable streak counts only while it is continuous: deferrals come every 30 minutes, so a last one older than this means a check completed (or the
-        // enrollment was paused) in between, and a failure now is the start of a new streak, not the end of an old one.
-        // ENG-3261: an unreadable LinkedIn conversation keeps a streak of its own, under the same rules.
+        // ENG-3401 (B1-M): we could not tell whether the lead replied or bounced, so nothing is sent. The lead is held with the reason (mailFailureClass) and
+        // looked at again when that class says; it is never ended by time. The owner is told after the pass when the problem is due (tellOwnersOfHeldMailboxes).
         const linkedIn = err instanceof LinkedInReplyUnreadableError;
-        const what = linkedIn ? 'LinkedIn conversation' : 'sending mailbox';
-        const startedAt = linkedIn ? enrollment.linkedInDeferredSince : enrollment.mailDeferredSince;
-        const last = Date.parse((linkedIn ? enrollment.linkedInDeferredAt : enrollment.mailDeferredAt) ?? '');
-        const continuous = Number.isFinite(last) && Date.now() - last < NATIVE_MAIL_CHECK_STREAK_GAP_MS;
-        const since = continuous ? Date.parse(startedAt ?? '') : NaN;
-        if (err.accountLevel) {
-          // The mailbox itself cannot be read: not connected, grant revoked, short of Mail.Read (reconnecting ends it), or the provider is failing (an outage or rate limit
-          // ends by itself). An enrollment that exited cannot be enrolled again, so it waits: nothing is sent to the lead until a read succeeds. Held as
-          // `mailbox_unreadable` so the portal can say why; that also ends the 72-hour streak, which this wait never counts towards.
-          const retryAt = new Date(Date.now() + ((linkedIn && (err as LinkedInReplyUnreadableError).retryMs) || NATIVE_MAIL_CHECK_ACCOUNT_SNOOZE_MS)).toISOString();
-          // A LinkedIn account that cannot be read (ENG-3261) is not the mailbox: it waits without that hold (the mailbox was read on this pass, so its hold ends).
-          await (linkedIn
-            ? dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard)
-            : dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, 'mailbox_unreadable', 'mailbox', guard)).catch(() => {});
-          console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} is waiting for its ${what} (${err.message}); nothing is sent; next look ${retryAt}`);
-        } else if (Number.isFinite(since) && Date.now() - since > NATIVE_MAIL_CHECK_GIVE_UP_MS) {
-          if ((await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'manual', undefined, guard).catch(() => true)) !== false) {
-            console.warn(`[dripWorker] Stopped enrollment ${enrollment.enrollmentId}: ${err.stopStore ? 'a reply to it could not be recorded' : `its ${what} could not be verified`} since ${startedAt} (${err.message}); no further email is sent to this lead from this sequence`);
-            stats.exited++;
-          }
-        } else {
-          const retryAt = new Date(Date.now() + NATIVE_MAIL_CHECK_SNOOZE_MS).toISOString();
-          const streak = continuous ? 'continue' : 'restart';
-          await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, streak, undefined, linkedIn ? 'linkedIn' : 'mailbox', guard).catch(() => {});
-          console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt} (${err.stopStore ? 'a reply could not be recorded in the outreach store' : `${what} not verifiable`})`);
-        }
+        await holdForUnreadable(enrollment, {
+          cls: err.cls, ...(err.detail ? { detail: err.detail } : {}), ...(err.account ? { account: err.account } : {}),
+          ...(err.provider ? { provider: err.provider } : {}),
+        }, {
+          provider: linkedIn ? 'linkedin' : 'mail', retryMs: linkedIn ? (err as LinkedInReplyUnreadableError).retryMs : undefined, why: err.message, stopStore: err.stopStore, errorName: err.name,
+        }, guard, mailboxHolds);
       } else if (err instanceof SenderLimitUnverifiedError) {
         // ENG-3401: the mailbox's limit could not be checked (settings unreadable, a limit that is not a whole number, the sender gone from the
         // settings, the counter failing). Nothing was sent. Not a midnight snooze (it may clear in minutes, or once the settings are fixed), and
@@ -362,6 +367,8 @@ async function runDuePass(): Promise<DripPassStats> {
   }
 
   await tellOwnersOfHeldSteps(heldBySender);
+  await tellOwnersOfHeldMailboxes(mailboxHolds.noted);
+  if (mailboxHolds.opsAlert) await boundedWait(mailboxHolds.opsAlert, HELD_STEP_EMAIL_TIMEOUT_MS);
 
   if (stats.processed > 0) {
     console.log(`[dripWorker] Done: ${JSON.stringify(stats)}`);
@@ -373,6 +380,7 @@ async function runDuePass(): Promise<DripPassStats> {
 async function processEnrollment(
   enrollment: SequenceEnrollment,
   stats: { sent: number; skipped: number; exited: number },
+  mailboxHolds: MailboxHoldPass = newMailboxHoldPass(),
 ): Promise<void> {
   const sequence = await dripSequenceDb.getSequence(enrollment.sequenceId);
   if (!sequence || sequence.status === 'archived') {
@@ -395,6 +403,8 @@ async function processEnrollment(
     stats.exited++;
     return;
   }
+  // B1-M: every mailbox this enrollment sent from was read: a problem noted on the sequence for one of them is over (its leads come back on their next look).
+  await clearRecoveredMailboxes(enrollment, sequence, mailboxHolds);
 
   const step = sequence.steps[enrollment.currentStep];
   if (!step) {
@@ -472,10 +482,12 @@ async function processEnrollment(
         console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: its lead's LinkedIn profile could not be checked for replies`);
         return;
       }
-      // 'keep': a passing read error leaves the profile streak as it is (a profile that could not be checked before keeps counting towards its 72 hours); the
-      // mailbox and the LinkedIn conversation were read this pass, so their streaks of failed reads end.
-      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep', undefined, 'mailbox', guard);
-      console.warn(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${retryAt}, nothing sent: could not check whether the lead replied to earlier outreach (${(err as Error).name})`);
+      // B1-M: our record of replies could not be read: held as reply_record_unavailable (visible, retried in half an hour, ops alerted when it lasts). The
+      // profile streak stays as it is (a profile that could not be checked before keeps counting towards its 72 hours); the mailbox and the LinkedIn
+      // conversation were read this pass, so their streaks of failed reads, and a hold for them, end.
+      await holdForUnreadable(enrollment, { cls: 'reply_record_unavailable' }, {
+        provider: 'none', why: `could not check whether the lead replied to earlier outreach (${(err as Error)?.name ?? 'Error'})`, stopStore: true, errorName: (err as Error)?.name, keepProfileStreak: true,
+      }, guard, mailboxHolds);
       return;
     }
   }
@@ -733,6 +745,242 @@ async function tellOwnerOfHeldSteps(ownerId: string, sequenceIds: string[], time
     if (outcome !== 'sent') console.error(`[dripWorker] Owner email about held steps of ${parts.map((p) => p.sequenceId).join(', ')} ${outcome === 'late' ? 'did not answer in time' : 'could not be sent'}; tried again in about an hour`);
   } catch (e) {
     console.error(`[dripWorker] Could not tell an owner about held steps:`, withoutAddresses(e));
+  }
+}
+
+// ─── ENG-3401 (B1-M): leads held because a mailbox, a LinkedIn conversation or our reply record could not be read ───────────────
+
+/** Waits for `work` at most `ms`; never throws. */
+async function boundedWait(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([work.catch(() => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
+
+/** A new disconnection episode is told at once only this long after the last email about it (and only after a reconnect or a clean confirm read). */
+const MAILBOX_HOLD_DISCONNECT_RETELL_MS = 24 * 60 * 60 * 1000;
+/** A problem other than a disconnected mailbox is told once its oldest held lead has waited this long. A test server may set it lower; production never. */
+const MAILBOX_HOLD_ALERT_AFTER_MS = 24 * 60 * 60 * 1000;
+function mailboxHoldAlertAfterMs(): number {
+  const override = Number(process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS);
+  return process.env.NODE_ENV !== 'production' && Number.isFinite(override) && override >= 0 ? override : MAILBOX_HOLD_ALERT_AFTER_MS;
+}
+
+/** The label of a held account: LinkedIn's own; a mailbox's address from its connected-account record (once per pass), else "your connected mailbox". */
+function accountLabel(userId: string, account: HeldAccount, pass: MailboxHoldPass): Promise<string> {
+  if (account.provider === 'linkedin') return Promise.resolve(LINKEDIN_LABEL);
+  const cacheKey = `${userId}|${account.provider}|${account.accountId}`;
+  let label = pass.labels.get(cacheKey);
+  if (!label) {
+    label = (async () => {
+      try {
+        const { getAccountById } = await import('./connectedAccountsDb');
+        return labelFromAccountRecord(await getAccountById(account.accountId, userId, account.provider));
+      } catch {
+        return FALLBACK_MAILBOX_LABEL;
+      }
+    })();
+    pass.labels.set(cacheKey, label);
+  }
+  return label;
+}
+
+/**
+ * B1-M: holds the lead (nothing is sent) because whether it replied could not be read, with the reason, detail and account, and looks again when the failure's
+ * class says (mailFailureClass). Never ends it. Notes the problem on the sequence once per pass, for the owner email after the pass, and alerts ops when our
+ * own reply record keeps failing. Never throws.
+ */
+async function holdForUnreadable(
+  enrollment: SequenceEnrollment,
+  failure: DeferredFailure,
+  how: { provider: 'mail' | 'linkedin' | 'none'; retryMs?: number; why: string; stopStore?: boolean; errorName?: string; keepProfileStreak?: boolean },
+  guard: EnrollmentPassGuard,
+  pass: MailboxHoldPass,
+): Promise<void> {
+  try {
+    const provider: MailFailureProvider | 'none' = how.provider === 'linkedin' ? 'linkedin' : how.provider === 'none' ? 'none' : (failure.account?.provider ?? 'none');
+    const reason = heldReasonFor(failure, provider);
+    const heldSince = enrollment.heldReason === reason ? Date.parse(enrollment.heldAt ?? '') : NaN; // the same reason continues: its clock goes on
+    const heldForMs = Number.isFinite(heldSince) ? Math.max(0, Date.now() - heldSince) : 0;
+    // The run of holds for a failed read goes on across a change of reason (busy, then unknown): the owner email's clock, as the hold write keeps it
+    // (holdStartedAt, if_not_exists).
+    const runStart = Date.parse(enrollment.holdStartedAt ?? '');
+    const since = Number.isFinite(runStart) && runStart <= Date.now() ? runStart : Date.now();
+    const retryAt = new Date(Date.now() + retryAfterMs(failure, provider, heldForMs, how.retryMs)).toISOString();
+    const account = failure.account ? { ...failure.account, label: await accountLabel(enrollment.userId, failure.account, pass) } : undefined;
+    await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, reason, 'mailbox', guard, {
+      ...(failure.detail ? { detail: failure.detail } : {}), ...(account ? { account } : {}), ...(how.keepProfileStreak ? { keepProfileStreak: true } : {}),
+    }).catch((e) => console.error(`[dripWorker] Could not write the hold of enrollment ${enrollment.enrollmentId}:`, withoutAddresses(e)));
+    console.warn(`[dripWorker] Held enrollment ${enrollment.enrollmentId} as ${reason}${failure.detail ? `/${failure.detail}` : ''} until ${retryAt}, nothing sent: ${how.why}`);
+
+    const key = mailboxHoldKey(failure.cls, account ?? (failure.provider ? { provider: failure.provider } : null));
+    const passKey = `${enrollment.sequenceId}|${key}`;
+    const noted = pass.noted.get(passKey);
+    // A disconnection found by the error's words alone (detail `regex`) is sure only when the lead was already held disconnected: a second failure in a row
+    // (a passing "unauthorized" must not email the owner). Any earlier disconnected detail counts: that failure was sure, or the second of its own.
+    const sure = failure.cls === 'disconnected' && (failure.detail !== 'regex' || enrollment.heldReason === 'mailbox_disconnected');
+    if (noted) {
+      noted.since = Math.min(noted.since, since);
+      noted.sure ||= sure;
+    } else {
+      const label = account?.label ?? mailboxLabel(provider);
+      pass.noted.set(passKey, { sequenceId: enrollment.sequenceId, ownerId: enrollment.userId, key, since, label, sure });
+      await Promise.resolve()
+        .then(() => dripSequenceDb.noteMailboxHold(enrollment.sequenceId, key, { since: new Date(since).toISOString(), label }))
+        .catch((e) => console.error(`[dripWorker] Could not note a mailbox hold of sequence ${enrollment.sequenceId}:`, withoutAddresses(e)));
+    }
+
+    if (how.stopStore) {
+      replyRecordHoldsSinceStart++;
+      // Held for our reply record for 30 minutes or more (since the reason began: heldAt, not the run, which may have begun with a mailbox problem).
+      const longHeld = enrollment.heldReason === 'reply_record_unavailable' && heldForMs >= REPLY_RECORD_ALERT_AFTER_MS;
+      if (!pass.opsAlerted && longHeld) {
+        pass.opsAlerted = true;
+        pass.opsAlert = alertOpsReplyRecordsUnavailable(how.errorName, 'a lead has been held for it for 30 minutes or more');
+      }
+    }
+  } catch (e) {
+    console.error(`[dripWorker] Could not hold enrollment ${enrollment.enrollmentId} for an unreadable reply check:`, withoutAddresses(e));
+  }
+}
+
+/** B1-M: tells on-call that our record of replies (the outreach stop store) keeps failing. Names no lead or address. Never throws. */
+async function alertOpsReplyRecordsUnavailable(errorName: string | undefined, why: string): Promise<void> {
+  console.error(`[dripWorker] Reply records unavailable: ${why} (${replyRecordHoldsSinceStart} lead(s) held for it since start, last error ${errorName ?? 'unknown'}); alerting on-call`);
+  try {
+    const { sendAgentModeOncallAlert } = await import('../utils/agentModeAlerts');
+    await sendAgentModeOncallAlert({
+      subject: 'Reply records unavailable',
+      message: `Drip sequences cannot read or write the outreach stop store (our record of replies), so leads are held and nothing is sent to them until it works: ${why}.`,
+      context: { count: replyRecordHoldsSinceStart, errorName: errorName ?? 'unknown' },
+      dedupeKey: 'reply-record-unavailable',
+      dedupeWindowMs: 60 * 60 * 1000,
+    });
+  } catch (e) {
+    console.error('[dripWorker] Could not alert on-call that reply records are unavailable:', withoutAddresses(e));
+  }
+}
+
+/**
+ * B1-M: every mailbox this enrollment sent from was just read without a failure: a problem of one of those accounts noted on the sequence is over. Cleared once
+ * per pass per key, and not when this pass held another lead for it (it is still failing). Never throws.
+ */
+async function clearRecoveredMailboxes(enrollment: SequenceEnrollment, sequence: DripSequence, pass: MailboxHoldPass): Promise<void> {
+  const holds = sequence.mailboxHolds;
+  if (!holds || !enrollment.emailSends?.length) return;
+  const accounts = enrollment.emailSends.filter((s) => s.provider !== 'resend' && s.accountId).map((s) => ({ provider: s.provider as MailFailureProvider, accountId: s.accountId as string }));
+  for (const [key, note] of Object.entries(holds)) {
+    if (!note?.held) continue;
+    // Only problems of the whole account (a message problem is one lead's, and stays while the account reads fine; our reply record is not an account).
+    const ours = ACCOUNT_CLASSES.some((cls) => accounts.some((a) => mailboxHoldKey(cls, a) === key));
+    const passKey = `${sequence.sequenceId}|${key}`;
+    if (!ours || pass.cleared.has(passKey) || pass.noted.has(passKey)) continue;
+    pass.cleared.add(passKey);
+    await Promise.resolve()
+      .then(() => dripSequenceDb.clearMailboxHold(sequence.sequenceId, key, 'good_read'))
+      .catch((e) => console.error(`[dripWorker] Could not clear a recovered mailbox hold of sequence ${sequence.sequenceId}:`, withoutAddresses(e)));
+  }
+}
+
+/**
+ * B1-M: after the pass, each owner with leads held in it gets one email listing every problem of their sequences that is due and not told: a disconnected
+ * mailbox at once, anything else once its oldest held lead has waited a day. Per sequence at most one email a day (its own lease); each problem once per episode,
+ * again at most every 7 days while it lasts. Bounded: the emails of one pass take at most a minute.
+ */
+async function tellOwnersOfHeldMailboxes(noted: MailboxHoldPass['noted']): Promise<void> {
+  if (noted.size === 0) return;
+  const byOwner = new Map<string, Set<string>>();
+  for (const { sequenceId, ownerId } of noted.values()) byOwner.set(ownerId, (byOwner.get(ownerId) ?? new Set()).add(sequenceId));
+  const deadline = Date.now() + HELD_STEP_EMAILS_PER_PASS_MS;
+  for (const [ownerId, sequenceIds] of byOwner) {
+    const left = deadline - Date.now();
+    if (left <= 0) { console.warn(`[dripWorker] Owner emails about held mailboxes took this pass's minute; the rest are tried in the next pass`); return; }
+    await tellOwnerOfHeldMailboxes(ownerId, [...sequenceIds], noted, Math.min(HELD_STEP_EMAIL_TIMEOUT_MS, left));
+  }
+}
+
+/**
+ * B1-M: one owner's email. Which problems still hold anyone, and since when, is read from the sequence's active leads themselves (and this pass's own holds,
+ * which an index read may not show yet); a problem that holds nobody is cleared. An email that fails or does not answer in time leaves its problems untold,
+ * tried again after the hour's lease. Never throws.
+ */
+async function tellOwnerOfHeldMailboxes(ownerId: string, sequenceIds: string[], noted: MailboxHoldPass['noted'], timeoutMs: number): Promise<void> {
+  try {
+    const parts: Array<{ sequenceId: string; name: string; lease: string; keys: string[]; holds: MailboxHoldToTell[] }> = [];
+    for (const sequenceId of sequenceIds) {
+      try { // one sequence that cannot be read or leased never stops the owner's email about the others
+        const sequence = await dripSequenceDb.getSequence(sequenceId, true);
+        if (!sequence?.mailboxHolds || sequence.userId !== ownerId) continue; // only the sequence's own owner is emailed about it
+        const entries = Object.entries(sequence.mailboxHolds);
+        if (entries.length === 0) continue;
+        const { items, complete } = await dripSequenceDb.listActiveEnrollmentsForHoldCheck(sequenceId);
+        const live = new Map<string, { oldest: number; label?: string }>();
+        for (const row of items) {
+          const key = mailboxHoldKeyOf(row);
+          if (!key) continue;
+          const at = Date.parse(row.holdStartedAt ?? row.heldAt ?? ''); // the run of holds, not the current reason: a reason change does not reset the clock
+          const was = live.get(key);
+          live.set(key, { oldest: Math.min(was?.oldest ?? Infinity, Number.isFinite(at) ? at : Date.now()), label: was?.label ?? row.heldAccount?.label });
+        }
+        const toTell: Array<{ key: string; hold: MailboxHoldToTell }> = [];
+        for (const [key, note] of entries) {
+          const thisPass = noted.get(`${sequenceId}|${key}`);
+          const held = live.get(key);
+          const toldWithinWeek = (at?: string) => !!at && Date.now() - Date.parse(at) < MAILBOX_HOLD_RETELL_MS;
+          if (!held && !thisPass) {
+            // Nobody is held for it (every active lead was read): the episode is over. Never on a truncated read. A note already not held is written again
+            // only to drop it once its week is out (clearMailboxHold is idempotent).
+            if (complete && (note.held || !toldWithinWeek(note.lastToldAt))) await dripSequenceDb.clearMailboxHold(sequenceId, key, 'clean_read');
+            continue;
+          }
+          if (!note.held) continue; // a read of that account succeeded since: the leads still held come back on their next look, and note it again
+          const [cls, provider] = key.split('|') as [MailFailureCls, string];
+          // Once per episode, again at most every 7 days while it lasts; a new episode is told only after 7 days since the last email, except a disconnection
+          // after the last episode ended by a reconnect or a clean confirm read, more than a day after the last email (the owner must reconnect again: news).
+          // A good read of the account by another lead is not enough: Outlook raises its typed revoked error on any 401, passing ones too.
+          if (toldWithinWeek(note.toldAt)) continue;
+          const lastToldMs = note.lastToldAt ? Date.now() - Date.parse(note.lastToldAt) : Infinity;
+          const newsAgain = cls === 'disconnected' && lastToldMs > MAILBOX_HOLD_DISCONNECT_RETELL_MS && (note.endedBy === 'reconnect' || note.endedBy === 'clean_read');
+          if (toldWithinWeek(note.lastToldAt) && !newsAgain) continue;
+          const oldest = Math.min(held?.oldest ?? Infinity, thisPass?.since ?? Infinity);
+          // A mailbox disconnection that is sure is told at once; one found by words alone, and a LinkedIn one, after a day like the rest.
+          const atOnce = cls === 'disconnected' && provider !== 'linkedin' && !!thisPass?.sure;
+          if (!atOnce && Date.now() - oldest < mailboxHoldAlertAfterMs()) continue;
+          const kind = (provider === 'gmail' || provider === 'outlook' || provider === 'linkedin' ? provider : 'none') as MailFailureProvider | 'none';
+          toTell.push({ key, hold: { cls, provider: kind, label: kind === 'linkedin' ? LINKEDIN_LABEL : held?.label ?? thisPass?.label ?? note.label ?? FALLBACK_MAILBOX_LABEL } });
+        }
+        if (toTell.length === 0) continue;
+        const lease = await dripSequenceDb.claimMailboxHoldEmail(sequenceId);
+        if (!lease) continue; // one went out in the last 24 hours, or one was started in the last hour
+        const order: MailFailureCls[] = ['disconnected', 'busy', 'unknown', 'reply_record_unavailable', 'message'];
+        toTell.sort((a, b) => order.indexOf(a.hold.cls) - order.indexOf(b.hold.cls));
+        parts.push({ sequenceId, name: alertSequenceName(sequence.name), lease, keys: toTell.map((t) => t.key), holds: toTell.map((t) => t.hold) });
+      } catch (e) {
+        console.error(`[dripWorker] Could not read the mailbox holds of sequence ${sequenceId}; its owner is told about the others:`, withoutAddresses(e));
+      }
+    }
+    if (parts.length === 0) return;
+    const owner = await userDb.getUserById(ownerId);
+    if (!owner?.email) return;
+    const { subject, paragraphs } = mailboxHoldEmail(parts.map((p) => ({ sequenceName: p.name, holds: p.holds })));
+    const { emailService } = await import('./emailService');
+    // The send is kept: if it answers after the time is up and went out, its problems are still marked told (the leases hold for an hour).
+    const sending = Promise.resolve()
+      .then(() => emailService.sendEmail(owner.email, subject, paragraphs.join('\n\n'), paragraphs.map((l) => `<p>${escapeHtml(l)}</p>`).join('')))
+      .then(async (outcome) => {
+        if (outcome === 'failed') return 'failed' as const;
+        for (const p of parts) {
+          await dripSequenceDb.markMailboxHoldsTold(p.sequenceId, p.lease, p.keys)
+            .catch((e) => console.error(`[dripWorker] Could not mark the mailbox holds of sequence ${p.sequenceId} told:`, withoutAddresses(e)));
+        }
+        return 'sent' as const;
+      })
+      .catch((e) => { console.error(`[dripWorker] Owner email about held mailboxes (${parts.length} sequence(s)) failed:`, withoutAddresses(e)); return 'failed' as const; });
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([sending, new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), timeoutMs); })]).finally(() => clearTimeout(timer));
+    if (outcome !== 'sent') console.error(`[dripWorker] Owner email about held mailboxes of ${parts.map((p) => p.sequenceId).join(', ')} ${outcome === 'late' ? 'did not answer in time' : 'could not be sent'}; tried again in about an hour`);
+    else console.log(`[dripWorker] Told the owner of ${parts.map((p) => p.sequenceId).join(', ')} about ${parts.reduce((n, p) => n + p.keys.length, 0)} mailbox hold(s)`);
+  } catch (e) {
+    console.error(`[dripWorker] Could not tell an owner about held mailboxes:`, withoutAddresses(e));
   }
 }
 
