@@ -245,10 +245,14 @@ describe('ENG-3401 review round 4: folded fields, whose address, tags, search hi
     expect(evaluateSentThread([sent, b], LEAD).bounce).toBeNull();
   });
 
-  it('only a gateway tag is ignored in a subject: "[Out of Office]" is not', () => {
+  // ENG-3401 AR R4-M2: only a mail program's exact prefix with its colon is subject evidence. A bracket tag with no machine header counts as a reply
+  // (the agreed safe failure); with the header a responder sends, it is still dropped.
+  it('"[Out of Office]" without a machine header counts (safe failure); with Auto-Submitted it is dropped', () => {
     const ooo = msg({ ...sent, id: 'ooo', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
     const away = msg({ id: 'r', subject: '[Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
-    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(true);
+    const awayAuto = msg({ id: 'r', subject: '[Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>', 'auto-submitted': 'auto-replied' } });
+    expect(evaluateSentThread([ooo, awayAuto], LEAD).replied).toBe(false);
   });
 
   it('a whitespace-only line between two recipients\' blocks still separates them', () => {
@@ -289,10 +293,10 @@ describe('ENG-3401 review round 7', () => {
     expect(evaluateSentThread([sent, promo], LEAD, own, new Set(['p'])).replied).toBe(false);
   });
 
-  it('"[Extended Out of Office]" is not a gateway tag', () => {
+  it('"[Extended Out of Office]" without a machine header counts (safe failure, ENG-3401 AR R4-M2)', () => {
     const ooo = msg({ ...sent, id: 'o', isCorrelatedSend: true, fromMailbox: true, subject: 'Step 1', headers: { 'message-id': '<out-1@x>' } });
     const away = msg({ id: 'r', subject: '[Extended Out of Office] Re: Step 1', bodyText: 'I am away until 5 January', headers: { 'in-reply-to': '<out-1@x>' } });
-    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([ooo, away], LEAD).replied).toBe(true);
   });
 });
 
@@ -442,15 +446,23 @@ describe('ENG-3401 review round 9', () => {
     expect(Date.now() - t).toBeLessThan(2000);
   });
 
-  it('our subject only counts as out-of-office evidence when it contains such wording; a suffix the sender adds is judged on its own', () => {
+  it('our own subject\'s words are taken out; only a mail program\'s exact prefix with its colon is subject evidence (ENG-3401 AR R4-M2)', () => {
     const oursOoo = { ...sent, subject: "Never miss a call when you're out of the office" };
     const reply = (subject: string) => evaluateSentThread([oursOoo, msg({ id: 'r', subject, bodyText: 'Please call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied;
     expect(reply("Re: Never miss a call when you're out of the office [SEC=OFFICIAL]")).toBe(true);
-    expect(reply("Re: Never miss a call when you're out of the office (Automatic reply)")).toBe(false);
     expect(reply("Automatic reply: Never miss a call when you're out of the office")).toBe(false);
-    // our subject has no such wording: "Office hours" inside "Out of office hours" must still be read as the responder's
+    // A trailing "(Automatic reply)" tag is not a mail program's prefix: with no header it counts (safe failure).
+    expect(reply("Re: Never miss a call when you're out of the office (Automatic reply)")).toBe(true);
+    // "Out of office hours" with ours "Office hours" is not a prefix with a colon either.
     const oursHours = { ...sent, subject: 'Office hours' };
-    expect(evaluateSentThread([oursHours, msg({ id: 'r', subject: 'Out of office hours', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([oursHours, msg({ id: 'r', subject: 'Out of office hours', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([oursHours, msg({ id: 'r', subject: 'Out of Office: Office hours', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+  });
+
+  it.each([
+    'Out of office until Monday - interested though', 'On vacation, but yes call me', "I'm out of the office but interested", 'Re: Quick q (on leave till Mon)',
+  ])('ENG-3401 AR R4-M2: a person\'s subject %j is a reply: the sequence ends', (subject) => {
+    expect(evaluateSentThread([sent, msg({ id: 'r', subject, bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
   });
 
   it('From shapes: a mailto or a name in angle brackets after the address does not replace it', () => {
@@ -460,13 +472,15 @@ describe('ENG-3401 review round 9', () => {
 
   it('a trailing comment never replaces the address, and a subject that STARTS with ours then goes on is the sender\'s own sentence', () => {
     expect(evaluateSentThread([sent, msg({ id: 'r', from: 'Pat <lead@contractor.com> (via <me@x.com>)', bodyText: 'Call me' })], LEAD, 'me@x.com').replied).toBe(true);
+    // ENG-3401 AR R4-M2: with no header and no mail-program prefix, "Out of office until Jan 5" counts (safe failure).
     const oursOoo = { ...sent, subject: 'Out of office' };
-    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
   });
 
-  it('a gateway-prefixed reply that continues our own words is still the sender\'s sentence (`Re: Out of office until Jan 5`), while tags after our subject are not', () => {
+  it('a gateway-prefixed reply that continues our own words, and tags after our subject, count with no header (ENG-3401 AR R4-M2)', () => {
     const oursOoo = { ...sent, subject: 'Out of office' };
-    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Re: Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(false);
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r', subject: 'Re: Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
+    expect(evaluateSentThread([oursOoo, msg({ id: 'r1', subject: 'Re: Out of office until Jan 5', bodyText: 'x', headers: { 'in-reply-to': '<out-1@x>', 'auto-submitted': 'auto-replied' } })], LEAD).replied).toBe(false);
     expect(evaluateSentThread([oursOoo, msg({ id: 'r2', subject: 'Re: Out of office [SEC=OFFICIAL]', bodyText: 'Call me', headers: { 'in-reply-to': '<out-1@x>' } })], LEAD).replied).toBe(true);
   });
 });

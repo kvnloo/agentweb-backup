@@ -142,6 +142,20 @@ describe('isPersonalMail', () => {
     ['Auto-Submitted', { 'auto-submitted': 'auto-replied' }, {}], ['Precedence: junk', { precedence: 'junk' }, {}], ['Precedence: list', { precedence: 'list' }, {}],
     ['list mail', { 'list-unsubscribe': '<mailto:x@y.z>' }, {}], ['a bounce', {}, { from: 'mailer-daemon@googlemail.com' }], ['an automatic reply by its subject', {}, { subject: 'Automatic reply: Idea' }], ['a read receipt', { 'content-type': 'multipart/report; report-type=disposition-notification' }, {}],
   ])('refuses %s', (_why, headers, over) => { expect(isPersonalMail(mail(headers as any, over))).toBe(false); });
+  // ENG-3401 AR R4-M1: a reply to outreach whose own subject starts with absence or automatic-reply words is a person's (only an exact prefix counts).
+  it.each([
+    ["Re: Out of office? Your phones are not"],
+    ["Re: Automated reply tools that sound human"],
+    ["RE: Auto-reply templates for sales"],
+    ["Re: Autoreply that books meetings"],
+    ["Re: Out of the office this summer?"],
+    ["Re: Re: Out of office coverage"],
+    ["Re: [EXTERNAL] Out of office coverage"],
+    ["Out of office until Monday - interested though"],
+  ])('R4-M1: accepts %j', (subject) => { expect(isPersonalMail(mail({}, { subject }))).toBe(true); });
+  it.each([['Automatic reply: Idea'], ['Out of Office: Idea'], ['[EXT] Auto-Reply: Idea'], ['Abwesenheitsnotiz: Idea']])('R4-M1: still refuses %j', (subject) => {
+    expect(isPersonalMail(mail({}, { subject }))).toBe(false);
+  });
 });
 
 describe('readOutreachReply: an answer to our own outreach', () => {
