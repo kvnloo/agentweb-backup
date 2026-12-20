@@ -14,9 +14,9 @@
  *  4. automatic-reply headers: Auto-Submitted (any value but "no"), X-Autoreply, X-Autorespond, Precedence junk/auto_reply. A header wins over the
  *     text: an automatic reply with a line typed above it is still dropped. NOT evidence: Precedence: list (a Google Group adds it to a person's reply),
  *     Precedence: bulk (Mailman puts it on list posts) and X-Auto-Response-Suppress (Outlook, helpdesks and CRMs put it on mail a person sent).
- *  5. an out-of-office SUBJECT. A reply repeats our subject, whose words may read like an absence notice, so a caller that removed our words passes
- *     `subjectScope: 'own'` and the whole subject is read; otherwise only a mail program's exact prefix with its colon counts ("Automatic reply:",
- *     "Out of Office:", "Abwesenheitsnotiz:"), never a person's phrase such as "On vacation - but interested".
+ *  5. an automatic-reply SUBJECT: only a mail program's exact prefix with its colon at the start ("Automatic reply:", "Out of Office:",
+ *     "Abwesenheitsnotiz:"), read after every copy of our own subject (`ourSubject`, when the caller knows it) is taken out, so our words never count.
+ *     Never a person's phrase: "On vacation - but interested", "Out of office until Monday - interested though", "Re: Quick q (on leave till Mon)".
  * Out-of-office words in the BODY alone never drop a message ("Interested, but I'm out of the office until Jan 5"; "Is this an auto-reply bot?"): the
  * result is `human` with the signal `ooo_body`, for callers that log it. A body with no words of the person's own (empty, or only quoted history) is
  * `unknown`, which counts as a reply everywhere: an image-only or bottom-posted answer has no readable text.
@@ -41,11 +41,8 @@ export interface InboundMessage {
 }
 
 export interface ReplyInput extends InboundMessage {
-  /**
-   * 'own': the caller removed our own subject's words, so every out-of-office pattern is read in the whole subject. 'unknown' (default): the subject
-   * may repeat ours, so only a mail program's exact automatic-reply prefix with its colon, at its very start, counts (AUTO_REPLY_PREFIX).
-   */
-  subjectScope?: 'own' | 'unknown';
+  /** Our own email's subject, when the caller knows it: every copy is taken out of the reply's subject before rule 5 reads it (autoReplySubject). */
+  ourSubject?: string | null;
   /**
    * 'lemlist': Lemlist's own wording filter (`vendorAutoReply`, lemlistEvents.looksLikeLemlistAutoReply) decides instead of rules 3-5 and the body,
    * in Lemlist's own order (wording, then a daemon sender), so its behaviour is unchanged except for D7 (a calendar answer counts). Any other value,
@@ -103,35 +100,14 @@ export const MACHINE_OOO_PATTERNS: RegExp[] = [
 ];
 
 /**
- * First-person absence sentences. Evidence in a SUBJECT; in a body they are a person writing ("I'm out of the office until Jan 5, but yes") and never
- * drop a message. Kept apart from the machine labels so no body rule can pick them up by accident.
+ * First-person absence sentences. Only the `ooo_body` signal: a person writes them ("I'm out of the office until Jan 5, but yes"), in a body or a
+ * subject, and they never drop a message.
  */
 const FIRST_PERSON_OOO_PATTERNS: RegExp[] = [
   /\bi am (currently )?out of (the )?office\b/i,
   /\bi'?m (currently )?out of (the )?office\b/i,
 ];
 
-/** Automatic-reply labels plus the first-person sentences: every one of these is out-of-office evidence in a subject. */
-const STRONG_OOO_PATTERNS: RegExp[] = [...MACHINE_OOO_PATTERNS, ...FIRST_PERSON_OOO_PATTERNS];
-
-/**
- * Ambiguous absence phrases ("on vacation", "out of office"): a human reply can say "I was on vacation, yes let's talk", so these match the SUBJECT only.
- */
-export const SUBJECT_ONLY_OOO_PATTERNS: RegExp[] = [
-  /\bout of (the )?office\b/i,
-  /\bon (annual )?(leave|vacation|holiday)\b/i,
-  /\bnicht im büro\b/i, // de
-  /\babsence du bureau\b/i, // fr
-  /\bhors du bureau\b/i, // fr
-  /\bfuera de la oficina\b/i, // es
-  /\bfuori sede\b/i, // it
-  /\bfora do escritório\b/i, // pt
-  /\bafwezig\b/i, // nl
-  /不在办公室|不在公司|外出中|休假中|休暇中/, // zh/ja workplace absence
-];
-
-/** All subject markers (back-compat export). */
-export const OUT_OF_OFFICE_PATTERNS: RegExp[] = [...STRONG_OOO_PATTERNS, ...SUBJECT_ONLY_OOO_PATTERNS];
 
 /** A mail program's own automatic-reply prefix, with its colon, at the start of a subject (rule 5 when our subject is not known). */
 const AUTO_REPLY_PREFIX = /^(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|out of (?:the )?office|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信)\s*[:：]/i;
@@ -240,17 +216,10 @@ function autoHeaderSignals(h: Map<string, string>): string[] {
   return signals;
 }
 
-/** An out-of-office subject. `own`: the subject holds only the sender's words; otherwise only a mail program's exact prefix counts. */
-function oooSubject(subject: string, scope: 'own' | 'unknown'): boolean {
-  if (!subject) return false;
-  if (scope === 'own') return OUT_OF_OFFICE_PATTERNS.some((p) => p.test(subject));
-  return autoReplySubject(subject);
-}
-
 /**
  * A mail program's exact automatic-reply prefix with its colon at the start of the subject ("Automatic reply: ...", "Abwesenheitsnotiz: ..."), after
  * leading [tags]. With `ourSubject`, every copy of our own subject is taken out first, so a subject of ours that holds such words is never read as
- * one. Used by rule 5 (our subject not known) and by the stop rule (optOutReply.isAbsenceNotice). Never reads the body.
+ * one. Used by rule 5 and by the stop rule (optOutReply.isPersonalMail, isAbsenceNotice). Never reads the body.
  */
 export function autoReplySubject(subject: unknown, ourSubject?: unknown): boolean {
   let theirs = capped(subject, MAX_SUBJECT);
@@ -298,7 +267,7 @@ export function classifyReply(msg: ReplyInput): ReplyClassification {
   if (auto.length) return verdict('auto_reply', auto);
 
   // 5. Out-of-office subject.
-  if (oooSubject(subject, msg.subjectScope ?? 'unknown')) return verdict('auto_reply', ['ooo_subject']);
+  if (subject && autoReplySubject(subject, msg.ourSubject)) return verdict('auto_reply', ['ooo_subject']);
 
   // The body decides only between a reply with words and one without: both count.
   if (own === '') return verdict('unknown', [capped(msg.bodyText, MAX_BODY).trim() === '' ? 'empty_body' : 'quoted_only']);

@@ -109,12 +109,14 @@ export function isPersonalMail(m: Pick<ThreadMessage, 'labelIds' | 'fromMailbox'
   const value = (name: string) => [m.headers[name] ?? ''].flat().join(' ').trim();
   if (['list-id', 'list-unsubscribe', 'list-post'].some(value) || /^list$/i.test(value('precedence'))) return false;
   // The shared classifier on the headers only (X-Auto-Response-Suppress and Precedence: bulk are not evidence there: people's mail carries them). The subject
-  // is left out: it repeats ours, whose words may read like an absence notice; isAbsenceNotice reads it with ours taken out.
+  // is read below for an exact mail-program prefix only; isAbsenceNotice reads it again with our own words taken out.
   const { cls } = classifyReply({ headers: m.headers, from: m.from, subject: '', bodyText: '' });
   if (cls === 'bounce') return false;
   // A calendar program's answer is a person's (owner decision D7): no automatic-reply rule below may drop it. Its subject is read only for this.
   if (calendarReplySignals({ headers: m.headers, subject: m.subject }).length > 0) return true;
-  if (/^\s*(?:(?:re|aw|fwd?)\s*:\s*)?(?:auto(?:matic|mated)?[ -]?(?:reply|response)|autoreply|out of (?:the )?office)\b/i.test(m.subject.slice(0, 300))) return false;
+  // An automatic reply known by its subject: only a mail program's exact prefix with its colon ("Automatic reply: ..."). A reply to outreach whose subject
+  // starts with such words ("Re: Out of office? Your phones are not", "RE: Auto-reply templates for sales") is a person's (AR, ENG-3401).
+  if (autoReplySubject(m.subject)) return false;
   return cls === 'unknown' || cls === 'human';
 }
 
