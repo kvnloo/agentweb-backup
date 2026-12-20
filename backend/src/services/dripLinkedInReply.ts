@@ -31,10 +31,15 @@ export { linkedInErrorKind } from './dripLinkedInReads';
 export interface LinkedInReply { id: string; provider_id: string; text: string | null; timestamp: string }
 
 /** The account whose conversations with this lead can be trusted, or null. `strict`: one that is proven signed in. */
+/** The LinkedIn account that wrote to this lead: the enrollment's, else the account of the last LinkedIn step it passed. */
+function accountThatWrote(enrollment: SequenceEnrollment, sequence: DripSequence): string | undefined {
+  const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
+  return enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId ?? undefined;
+}
+
 export async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean, memberIds?: MemberIdCache): Promise<string | null> {
   const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
-  const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
-  const wrote = enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId;
+  const wrote = accountThatWrote(enrollment, sequence);
   if (wrote && await resolveLinkedInAccountForWrite(enrollment.userId, wrote)) {
     const state = await linkedInOutreachService.probeAccountSession(wrote);
     if (state === 'connected' || (state === 'unknown' && !strict)) return wrote;
@@ -77,7 +82,7 @@ export async function findLinkedInReply(
     const accountId = await accountToRead(enrollment, sequence, strict, memberIds);
     readOn = accountId;
     if (!accountId) {
-      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true, undefined, { accountId: enrollment.linkedInAccountId });
+      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true, undefined, { accountId: accountThatWrote(enrollment, sequence) });
       return null;
     }
     // In a sequence with a request, nothing is read on an account LinkedIn refused a moment ago, for anybody, until the back-off is over; nothing is sent meanwhile.
@@ -122,7 +127,7 @@ export async function findLinkedInReply(
     return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
   } catch (err: any) {
     if (err instanceof LinkedInReplyUnreadableError) throw err;
-    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient', undefined, { accountId: readOn ?? enrollment.linkedInAccountId });
+    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient', undefined, { accountId: readOn ?? accountThatWrote(enrollment, sequence) });
     console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
     return null; // as before: an unreadable LinkedIn does not hold this sequence
   }

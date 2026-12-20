@@ -205,8 +205,14 @@ export function mailboxHoldKeyOf(enrollment: {
   if (!cls) return null;
   const account = enrollment.heldAccount;
   if (account?.provider && account?.accountId) return mailboxHoldKey(cls, account);
+  // A LinkedIn hold whose account is not known is still LinkedIn's (`<cls>|linkedin|-`): told with the LinkedIn wording and timing, never a mailbox's.
+  if (isLinkedInHold(enrollment.heldReason, enrollment.heldDetail) || account?.provider === 'linkedin') return mailboxHoldKey(cls, { provider: 'linkedin' });
   return mailboxHoldKey(cls, enrollment.heldDetail === 'send_record_incomplete' ? { provider: incompleteSendProvider(enrollment.emailSends) } : null);
 }
+
+/** Whether a hold is about LinkedIn by its reason and detail alone (an account-level LinkedIn hold, or an unreadable LinkedIn conversation). */
+export const isLinkedInHold = (heldReason: unknown, heldDetail: unknown): boolean =>
+  heldReason === 'linkedin_account_unreadable' || (heldReason === 'message_unreadable' && heldDetail === 'linkedin_conversation');
 
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
