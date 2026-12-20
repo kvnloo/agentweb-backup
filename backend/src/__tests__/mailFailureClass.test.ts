@@ -5,7 +5,7 @@
  */
 import {
   classifyMailFailure, heldReasonFor, heldClassOf, mailboxHoldKey, mailboxHoldKeyOf, morePressing, retryAfterMs, isAccountWide, isMailboxHoldReason,
-  incompleteSendProvider, ACCOUNT_CLASSES, holdKeyClass, type MailFailure,
+  incompleteSendProvider, ACCOUNT_CLASSES, holdKeyClass, type MailFailure, busyRetryMs, backsOffAsBusy, BUSY_COUNT_MAX,
 } from '../services/mailFailureClass';
 
 const err = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
@@ -191,6 +191,38 @@ describe('priority, account-wide classes, retry times', () => {
     expect(retryAfterMs({ cls: 'busy', detail: 'rate_limited' }, 'linkedin', 0, 45 * 60_000)).toBe(45 * 60_000);
     expect(retryAfterMs({ cls: 'busy', detail: 'rate_limited' }, 'linkedin', 0, -5)).toBe(6 * HOUR); // a bad back-off is not trusted
     expect(retryAfterMs({ cls: 'busy' }, 'gmail', 0, 60_000)).toBe(6 * HOUR); // a mailbox does not take LinkedIn's back-off
+  });
+
+  // B2 (design v2.4 PR 3): the busy back-off, min(6 h, 30 min·2^n) times a random 0.8-1.2.
+  it('busy back-off: 30 min, 1 h, 2 h, 4 h, then capped at 6 h; spread 0.8-1.2; the count is clamped (tests 17)', () => {
+    const mid = () => 0.5;
+    expect([0, 1, 2, 3, 4, 5, 50].map((n) => busyRetryMs(n, mid) / 60_000)).toEqual([30, 60, 120, 240, 360, 360, 360]);
+    expect(busyRetryMs(0, () => 0)).toBe(24 * 60_000);
+    expect(busyRetryMs(0, () => 0.999999)).toBeCloseTo(36 * 60_000, -3);
+    expect(busyRetryMs(4, () => 0.999999)).toBeLessThanOrEqual(7.2 * HOUR);
+    expect(BUSY_COUNT_MAX).toBe(4);
+    // a count read from a row is untrusted: negative, fractional, NaN, Infinity, a huge number
+    for (const n of [-3, NaN, -Infinity, Infinity]) expect(busyRetryMs(n, mid)).toBe(30 * 60_000); // not a count: start again
+    expect(busyRetryMs(1e300, mid)).toBe(6 * HOUR);
+    expect(busyRetryMs(1.9, mid)).toBe(60 * 60_000);
+    // a broken random never gives a wait outside the spread
+    for (const r of [NaN, -1, 5]) expect(busyRetryMs(0, () => r)).toBeGreaterThanOrEqual(24 * 60_000);
+    for (const r of [NaN, -1, 5]) expect(busyRetryMs(0, () => r)).toBeLessThanOrEqual(36 * 60_000);
+  });
+
+  it('who backs off: a mailbox busy or unknown; never disconnected, a message, our reply record, or LinkedIn (row L1)', () => {
+    expect(backsOffAsBusy({ cls: 'busy' }, 'gmail')).toBe(true);
+    expect(backsOffAsBusy({ cls: 'unknown' }, 'outlook')).toBe(true);
+    for (const cls of ['disconnected', 'message', 'reply_record_unavailable'] as const) expect(backsOffAsBusy({ cls }, 'gmail')).toBe(false);
+    expect(backsOffAsBusy({ cls: 'busy' }, 'linkedin')).toBe(false);
+    expect(backsOffAsBusy({ cls: 'busy' }, 'none')).toBe(false);
+    jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    expect(retryAfterMs({ cls: 'busy' }, 'gmail', 0, undefined, 0)).toBe(30 * 60_000);
+    expect(retryAfterMs({ cls: 'unknown' }, 'outlook', 0, undefined, 2)).toBe(2 * HOUR);
+    expect(retryAfterMs({ cls: 'disconnected' }, 'gmail', 0, undefined, 2)).toBe(6 * HOUR);
+    expect(retryAfterMs({ cls: 'busy' }, 'linkedin', 0, undefined, 0)).toBe(6 * HOUR);
+    expect(retryAfterMs({ cls: 'busy', detail: 'rate_limited' }, 'linkedin', 0, 45 * 60_000, 0)).toBe(45 * 60_000);
+    jest.restoreAllMocks();
   });
 
   it('the reasons of a failed read (holdStartedAt goes on across them) and nothing else', () => {
