@@ -412,7 +412,7 @@ router.post('/resend', async (req: express.Request, res: express.Response) => {
         // so Resend does not retry and duplicate) and stored on the event; until then, and if the read fails, the reply counts (dripEngagementExit).
         if (!isEmmaEvent) {
           void classifyResendReply(eventId, event.data, {
-            getReceivedEmail: (id) => resendService.getReceivedEmailForClassify(id),
+            getReceivedEmail: (id, deadline) => resendService.getReceivedEmailForClassify(id, deadline),
             setReplyClass: (id, verdict) => emailEventsDb.setReplyClass(id, verdict),
             log: (line) => console.log(line),
           });
