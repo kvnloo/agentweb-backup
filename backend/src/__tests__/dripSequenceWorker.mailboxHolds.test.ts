@@ -23,6 +23,8 @@ jest.mock('../services/dripSequenceDb', () => {
   const actual = jest.requireActual('../services/dripSequenceDb');
   return { ...actual, dripSequenceDb: { ...actual.dripSequenceDb, getAllDueEnrollments: jest.fn(), claimEnrollment: jest.fn() } };
 });
+// The LinkedIn reply read itself is a stand-in (it tells the worker which account it read, as the real one does after a read that succeeds).
+jest.mock('../services/dripLinkedInReply', () => ({ ...jest.requireActual('../services/dripLinkedInReply'), findLinkedInReply: jest.fn() }));
 jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), isEnrollmentStopped: jest.fn() }));
 jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn() } }));
 jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn() }));
@@ -40,7 +42,7 @@ import { processDueEnrollments, __resetMailboxHoldTellsForTests } from '../servi
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure } from '../services/dripNativeMailCheck';
 import { isEnrollmentStopped } from '../services/outreachStop';
-import { LinkedInReplyUnreadableError } from '../services/dripLinkedInReply';
+import { LinkedInReplyUnreadableError, findLinkedInReply } from '../services/dripLinkedInReply';
 import { emailService } from '../services/emailService';
 import { sendAgentModeOncallAlert } from '../utils/agentModeAlerts';
 import { getAccountById } from '../services/connectedAccountsDb';
@@ -62,6 +64,7 @@ const native = checkNativeMailbox as jest.Mock;
 const sendEmail = emailService.sendEmail as jest.Mock;
 const oncall = sendAgentModeOncallAlert as jest.Mock;
 const stopped = isEnrollmentStopped as jest.Mock;
+const linkedInRead = findLinkedInReply as jest.Mock;
 
 const rowOf = (id: string) => fake().items(ENR).find((r: any) => r.enrollmentId === id);
 const holds = () => fake().items(SEQ).find((r: any) => r.sequenceId === 's1')?.mailboxHolds ?? {};
@@ -106,6 +109,10 @@ beforeEach(() => {
     fake().seed(ENR, { ...rowOf(id), claimedAt: claimAt }); return true;
   });
   stopped.mockResolvedValue(false);
+  linkedInRead.mockImplementation(async (e: any, _s: any, _u: any, _c: any, _m: any, onRead?: (ids: string[]) => void) => {
+    if (e.linkedInAccountId) onRead?.([e.linkedInAccountId]);
+    return null;
+  });
   sendEmail.mockResolvedValue('sent');
   (getAccountById as jest.Mock).mockImplementation(async (id: string) => (id.includes('@') ? { config: { email: id } } : null));
   (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, leadId: string) => ({ leadId, email: `${leadId.slice(5)}@lead.com` }));
@@ -619,14 +626,18 @@ describe('LinkedIn holds with no account id (review M1)', () => {
 });
 
 describe('a disconnection is over only when nothing on that account is held for a whole-account reason (review M2)', () => {
-  it('one lead flipping daily between a passing 401 and a 5xx for 7 days: one email', async () => {
+  // Review round 2 (coordinator, 2026-12-20): a busy problem is held back only while a lead is actually held disconnected on that account, not merely because
+  // the owner was told about the disconnection this week. On day 1 the only lead is held busy and its hold is a day old, so the owner hears that the
+  // provider keeps failing (a second email, which the round-2 reviewer counted as right); after that, each problem was told this week: nothing more.
+  it('one lead flipping daily between a passing 401 and a 5xx for 7 days: one email per problem (reconnect on day 0, provider failing on day 1)', async () => {
     enroll('e1');
     for (let d = 0; d < 7; d++) {
       outcome.e1 = d % 2 === 0 ? { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X } : { cls: 'busy', account: ACCOUNT_X };
       for (let h = 0; h < 24; h += 6) { at(d * DAY + h * H); await pass(); }
     }
-    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(sendEmail).toHaveBeenCalledTimes(2);
     expect(ownerEmails()[0].text).toContain(`reconnect ${X}`);
+    expect(ownerEmails()[1].text).toContain(`${X}'s provider keeps failing`);
     // nothing else held on the account and every lead read: then it is over (a clean read)
     fake().seed(ENR, { ...rowOf('e1'), status: 'exited' });
     enroll('e9', { emailSends: [] });
@@ -671,5 +682,152 @@ describe('a hold that was not written notes nothing (review minor)', () => {
     await pass();
     expect(holds()).toEqual({});
     expect(sendEmail).not.toHaveBeenCalled();
+  });
+});
+
+describe('review round 2', () => {
+  const key = `disconnected|gmail|${X}`;
+  const Y = 'b@y.com';
+  const ACCOUNT_Y = { provider: 'gmail' as const, accountId: Y, label: 'your connected mailbox' };
+  const claimRow = (k: string) => fake().items(ENR).find((r: any) => r.enrollmentId === `claim#mailbox-hold#u1#${k}`);
+  const addSequence = (id: string, over: Record<string, any> = {}) =>
+    fake().seed(SEQ, { ...fake().items(SEQ).find((r: any) => r.sequenceId === 's1'), sequenceId: id, name: id.replace('s', 'Q'), ...over });
+  const aboutX = () => ownerEmails().filter((m) => m.subject.includes(X));
+
+  it('R2-M1: a disconnection ended by a clean read on one sequence comes back on another sequence only: told after a day, not on day 7 (P7)', async () => {
+    addSequence('s2');
+    enroll('e1'); enroll('e2', { emailSends: [] });
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    await pass();
+    expect(aboutX()).toHaveLength(1);
+    fake().seed(ENR, { ...rowOf('e1'), status: 'exited' }); // the owner ended the held lead
+    outcome.e2 = { cls: 'reply_record_unavailable' }; // another hold on s1: its confirm read runs and finds nobody held for the disconnection
+    at(H); await pass();
+    expect(holds()[key]).toMatchObject({ held: false, endedBy: 'clean_read' });
+    expect(claimRow(key)).toMatchObject({ toldAt: new Date(T0).toISOString(), endedAt: new Date(T0 + H).toISOString() });
+    enroll('e3', { sequenceId: 's2', nextSendAt: new Date(T0 + 12 * H).toISOString() });
+    outcome.e3 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    for (const h of [12, 18]) { at(h * H); await pass(); }
+    expect(aboutX()).toHaveLength(1); // within a day of the last email about it: not yet
+    at(24 * H); await pass();
+    expect(aboutX()).toHaveLength(2);
+    expect(aboutX()[1].subject).toBe(`Your sequence "Q2" is waiting: we can't check ${X} for replies`);
+    for (let h = 30; h <= 6 * 24; h += 6) { at(h * H); await pass(); }
+    expect(aboutX()).toHaveLength(2); // then weekly, as any problem
+  });
+
+  it('R2-M1 control: the episode did not end (the first lead is still held); a second sequence on the mailbox is not told again that week', async () => {
+    addSequence('s2');
+    enroll('e1');
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    await pass();
+    enroll('e3', { sequenceId: 's2', nextSendAt: new Date(T0 + 12 * H).toISOString() });
+    outcome.e3 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    for (let h = 12; h <= 6 * 24; h += 6) { at(h * H); await pass(); }
+    expect(aboutX()).toHaveLength(1);
+    expect(claimRow(key)).not.toHaveProperty('endedAt');
+  });
+
+  it('R2-M2: a disconnection told on day 0, then the account only fails busy: the busy email comes at a day of the hold, not on day 7 (P5)', async () => {
+    enroll('e1');
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    for (const h of [6, 12, 18]) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(1); // the hold is not a day old yet
+    at(24 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(ownerEmails()[1].text).toContain(`${X}'s provider keeps failing`);
+    for (let h = 30; h <= 6 * 24; h += 6) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('R2-M2 control: while another lead is still held disconnected on that account, its provider failing too is no news (one email)', async () => {
+    enroll('e1'); enroll('e2');
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    outcome.e2 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    await pass();
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    for (let h = 6; h <= 6 * 24; h += 6) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(rowOf('e2').heldReason).toBe('mailbox_disconnected');
+  });
+
+  it('R2-4: a sequence on the retry list whose problems have all ended (and were told this week) is not read again', async () => {
+    enroll('e1'); enroll('e2', { emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    outcome.e2 = { cls: 'busy', account: ACCOUNT_Y };
+    await pass(); // the disconnection is told at once
+    for (const h of [6, 12, 18]) { at(h * H); await pass(); }
+    sendEmail.mockRejectedValueOnce(new Error('smtp down'));
+    at(24 * H); await pass(); // the busy email fails: s1 goes on the retry list
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    // both problems end elsewhere before the retry (as B2's reconnect hook ends them)
+    await dripSequenceDb.clearMailboxHold('s1', key, 'reconnect', 'u1');
+    await dripSequenceDb.clearMailboxHold('s1', `busy|gmail|${Y}`, 'reconnect', 'u1');
+    expect(holds()).toEqual({ [key]: expect.objectContaining({ held: false, endedBy: 'reconnect' }) });
+    const read = jest.spyOn(dripSequenceDb, 'listActiveEnrollmentsForHoldCheck');
+    at(25 * H); await pass();
+    expect(read).not.toHaveBeenCalled();
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+
+  it('R2-4: the confirm reads stop at the pass\'s minute; the sequences left are read and told in the next pass', async () => {
+    addSequence('s2');
+    enroll('e1'); enroll('e2', { sequenceId: 's2', emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    outcome.e2 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_Y };
+    const real = dripSequenceDb.listActiveEnrollmentsForHoldCheck;
+    const read = jest.spyOn(dripSequenceDb, 'listActiveEnrollmentsForHoldCheck').mockImplementationOnce(async (...args) => {
+      jest.setSystemTime(Date.now() + 61_000); // the first read takes the whole minute
+      return real(...args);
+    });
+    await pass();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    const first = ownerEmails()[0].subject;
+    expect(first).toMatch(/^Your sequence "Q[12]" is waiting/);
+    at(2 * 60_000); await pass(); // no lead is due: the sequence left over is looked at from the retry list
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(ownerEmails()[1].subject).toMatch(/^Your sequence "Q[12]" is waiting/);
+    expect(ownerEmails()[1].subject).not.toBe(first);
+  });
+
+  describe('R2-5: a good LinkedIn read ends that account\'s problems', () => {
+    const LI = 'li-acc-1';
+    const liKey = `busy|linkedin|${LI}`;
+    const heldBusyThenTold = async () => {
+      enroll('e1', { linkedInAccountId: LI, emailSends: [] });
+      outcome.e1 = new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, 6 * H, { accountId: LI });
+      for (let h = 0; h <= 24; h += 6) { at(h * H); await pass(); }
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+      expect(holds()[liKey]).toMatchObject({ held: true });
+      outcome.e1 = null;
+    };
+
+    it('the next LinkedIn read of a lead on that account succeeds: the problem is over (good_read), not left held for the week', async () => {
+      addSequence('s1', { exitConditions: { onEmailEngagement: ['replied'], onUnsubscribe: true, onLinkedInReply: true } });
+      await heldBusyThenTold();
+      at(30 * H); await pass();
+      expect(linkedInRead).toHaveBeenCalled();
+      expect(holds()[liKey]).toMatchObject({ held: false, endedBy: 'good_read' });
+      expect(rowOf('e1')).not.toHaveProperty('heldReason');
+    });
+
+    it('control: a sequence that does not read LinkedIn replies proves nothing about the account; the problem stays', async () => {
+      await heldBusyThenTold();
+      at(30 * H); await pass();
+      expect(linkedInRead).not.toHaveBeenCalled();
+      expect(holds()[liKey]).toMatchObject({ held: true });
+    });
+
+    it('a read that fails proves nothing either (the stand-in reports no read)', async () => {
+      addSequence('s1', { exitConditions: { onEmailEngagement: ['replied'], onUnsubscribe: true, onLinkedInReply: true } });
+      await heldBusyThenTold();
+      linkedInRead.mockResolvedValue(null); // read nothing, told of no account
+      at(30 * H); await pass();
+      expect(holds()[liKey]).toMatchObject({ held: true });
+    });
   });
 });
