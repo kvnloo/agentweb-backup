@@ -5,6 +5,7 @@
  *   POST /api/zoma/setup              (unauthenticated) start; RFC 8628 device authorization response
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
  *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
+ *                                     optional `aim_code` (body or query): signup tracking code, carried unchanged into sign-up
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -29,6 +30,7 @@
 import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import {
   answerAdsExperience,
   beginVerification,
@@ -207,7 +209,12 @@ export function createZomaRouter(
     try {
       res.setHeader('Cache-Control', 'no-store');
       // ENG-2906: optional attribution ref (body or ?ref=); invalid values are dropped, never rejected.
-      return res.json(await startSetup(deps, { ref: req.body?.ref ?? req.query.ref, chose: req.body?.chose ?? req.query.chose }));
+      // `aim_code` (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
+      return res.json(await startSetup(deps, {
+        ref: req.body?.ref ?? req.query.ref,
+        chose: req.body?.chose ?? req.query.chose,
+        trackingCode: req.body?.[TRACKING_CODE_PARAM] ?? req.query[TRACKING_CODE_PARAM],
+      }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });
       return res.status(500).json({ error: 'server_error', error_description: 'Could not start Zoma setup.' });
