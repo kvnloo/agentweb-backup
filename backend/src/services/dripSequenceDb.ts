@@ -346,6 +346,43 @@ export interface SequenceEnrollment {
    * a hold for a sender reason, so a lead that moves from a sender hold to one of these starts it now (design v2.4, section 1.2).
    */
   holdStartedAt?: string;
+  /**
+   * ENG-3401 (B2): for a hold about one sent email (`message_unreadable` / `thread_missing` or `bounce_unclassified`), which send (and, for a delivery notice
+   * that could not be read, which notices) it is about, so the owner can continue past exactly that email. `excusedAt`: set by Continue (a second Continue
+   * of the same hold writes nothing). Written with the hold, removed wherever heldReason is.
+   */
+  heldSend?: HeldSend;
+  /** ENG-3401 (B2): how many looks in a row found the mailbox provider busy (or failing with an unknown error): the next look waits 30 min·2^busyCount, at most 6 h. Removed by any other outcome. */
+  busyCount?: number;
+  /** ENG-3401 (B2): sent emails (or single delivery notices) the owner chose to continue past: the mailbox check skips them (see checkNativeMailbox). Kept for the enrollment's life. */
+  excusedSends?: ExcusedSend[];
+  /** ENG-3401 (B2 and later): why an exit happened, beyond exitReason (an owner who ended a lead while it was on hold, ...). Removed by any exit that gives none. */
+  exitCause?: ExitCause;
+}
+
+/** ENG-3401 (B2): the key of one recorded mailbox send: `<provider>|<accountId or ->|<messageId>` (see dripNativeMailCheck sendKeyOf). */
+export interface HeldSend {
+  sendKey: string;
+  /** Message ids of the delivery notices that could not be read (bounce_unclassified only). */
+  noticeIds?: string[];
+  excusedAt?: string;
+}
+
+export interface ExcusedSend {
+  sendKey: string;
+  /** Only this delivery notice of the send's conversation is skipped (the rest is still read). Absent: the send's own conversation is not read (it cannot be found). */
+  noticeId?: string;
+  by: string;
+  at: string;
+}
+
+export interface ExitCause {
+  cause: 'reply_rule' | 'reply_check_unavailable' | 'owner_ended_held' | 'legacy_unreadable';
+  at: string;
+  stopAt?: string;
+  stopKind?: string;
+  channel?: string;
+  by?: string;
 }
 
 /** `hold`: told while the step waits (ENG-3261); the step's final note may still follow it. */
@@ -1062,7 +1099,8 @@ async function conditionalSnooze(
 }
 
 /** Everything a hold writes besides its reason and time: removed with them wherever a hold ends (ENG-3401 B1-M: never left behind to name a wrong mailbox). */
-const HOLD_EXTRAS = 'heldDetail, heldAccount, holdStartedAt';
+// B2: the send a hold is about, and the busy back-off count (which "any good read removes": every write that ends a hold, except the busy hold itself).
+const HOLD_EXTRAS = 'heldDetail, heldAccount, holdStartedAt, heldSend, busyCount';
 
 /** Bump nextSendAt without changing currentStep (used for retry backoff). */
 async function snoozeEnrollment(
@@ -1089,7 +1127,7 @@ async function snoozeEnrollment(
    * `keepProfileStreak`: the profile's streak of failed checks stays (our reply record could not be read: the profile was not reached), the others end.
    * A hold for a failed read (mailFailureClass reasons) also sets holdStartedAt if it is not there, in both branches; a hold for a sender reason removes it.
    */
-  hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean } = {},
+  hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean; send?: HeldSend; busyCount?: number } = {},
 ): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   if (heldReason && !streak) {
@@ -1100,10 +1138,17 @@ async function snoozeEnrollment(
       ? 'mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'
       : 'mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt';
     const readFailure = isMailboxHoldReason(heldReason);
-    const sets = [hold.detail ? 'heldDetail = :detail' : '', hold.account ? 'heldAccount = :account' : '', readFailure ? 'holdStartedAt = if_not_exists(holdStartedAt, :now)' : ''].filter(Boolean);
-    const removes = ['claimedAt', streaks, hold.detail ? '' : 'heldDetail', hold.account ? '' : 'heldAccount', readFailure ? '' : 'holdStartedAt'].filter(Boolean).join(', ');
+    // B2: `send` (the one email a message hold is about) and `busyCount` (busy looks in a row) are written when given and removed when not.
+    const busy = typeof hold.busyCount === 'number' && Number.isFinite(hold.busyCount);
+    const sets = [hold.detail ? 'heldDetail = :detail' : '', hold.account ? 'heldAccount = :account' : '', readFailure ? 'holdStartedAt = if_not_exists(holdStartedAt, :now)' : '',
+      hold.send ? 'heldSend = :send' : '', busy ? 'busyCount = :busy' : ''].filter(Boolean);
+    const removes = ['claimedAt', streaks, hold.detail ? '' : 'heldDetail', hold.account ? '' : 'heldAccount', readFailure ? '' : 'holdStartedAt',
+      hold.send ? '' : 'heldSend', busy ? '' : 'busyCount'].filter(Boolean).join(', ');
     const extra = sets.length ? `, ${sets.join(', ')}` : '';
-    const values = { ':next': retryAt, ':now': now(), ...(hold.detail ? { ':detail': hold.detail } : {}), ...(hold.account ? { ':account': hold.account } : {}) };
+    const values = {
+      ':next': retryAt, ':now': now(), ...(hold.detail ? { ':detail': hold.detail } : {}), ...(hold.account ? { ':account': hold.account } : {}),
+      ...(hold.send ? { ':send': hold.send } : {}), ...(busy ? { ':busy': hold.busyCount } : {}),
+    };
     return conditionalSnooze(enrollmentId, guard, 'its hold', {
       UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now)${extra} REMOVE ${removes}`, values,
       only: { condition: 'heldReason = :why', values: { ':why': heldReason } },
@@ -1548,15 +1593,28 @@ async function completeEnrollment(
   exitNote?: string,
   /** ENG-3261: see advanceEnrollment. */
   guard?: EnrollmentPassGuard,
+  /** ENG-3401 (B2): why it ended, beyond the reason, written as `exitCause`; an exit without one REMOVEs any earlier cause (it is no longer why the row ended). */
+  exitCause?: ExitCause,
 ): Promise<boolean> {
-  const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
-  const note = exitNote ? ', exitNote = :note' : '';
   return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
+    ...completionWrite(exitReason, finalStatus, channel, delivered, exitNote, exitCause),
+  }, 'its completion', guard);
+}
+
+/** The expression and values of an exit (completeEnrollment, and the owner's End, which adds its own condition). */
+function completionWrite(
+  exitReason: ExitReason, finalStatus: EnrollmentStatus, channel: SequenceChannel, delivered: boolean, exitNote?: string, exitCause?: ExitCause,
+): { UpdateExpression: string; ExpressionAttributeNames: Record<string, string>; ExpressionAttributeValues: Record<string, unknown> } {
+  const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
+  const note = exitNote ? ', exitNote = :note' : '';
+  const cause = exitCause ? ', exitCause = :cause' : '';
+  const dropCause = exitCause ? '' : ', exitCause';
+  return {
     UpdateExpression: delivered
-      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason`
-      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason`,
+      ? `SET #s = :status, exitReason = :reason, completedAt = :ts, ${sentField} = :sent${note}${cause} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason${dropCause}`
+      : `SET #s = :status, exitReason = :reason, completedAt = :ts${note}${cause} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}, linkedInWaitReason${dropCause}`,
     ExpressionAttributeNames: { '#s': 'status' },
     ExpressionAttributeValues: {
       ':status': finalStatus,
@@ -1564,8 +1622,9 @@ async function completeEnrollment(
       ':ts': now(),
       ...(delivered ? { ':sent': now() } : {}),
       ...(exitNote ? { ':note': exitNote } : {}),
+      ...(exitCause ? { ':cause': exitCause } : {}),
     },
-  }, 'its completion', guard);
+  };
 }
 
 /**
@@ -1673,14 +1732,170 @@ async function exitEnrollment(
   exitNote?: string,
   /** ENG-3261: see advanceEnrollment. False when the row moved on: nothing written. */
   guard?: EnrollmentPassGuard,
+  /** ENG-3401 (B2): see completeEnrollment. */
+  exitCause?: ExitCause,
 ): Promise<boolean> {
-  const finalStatus: EnrollmentStatus =
-    exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited';
+  const finalStatus = exitStatusFor(exitReason);
   // delivered=false. An exit sends NOTHING — unsubscribe, conversion, engagement exit,
   // archived sequence, condition-not-met — so stamping a sent-timestamp records a message
   // that never existed. This is the highest-volume caller of completeEnrollment and the
   // `delivered` flag was added without reaching it.
-  return completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote, guard);
+  return completeEnrollment(enrollmentId, exitReason, finalStatus, 'email', false, exitNote, guard, exitCause);
+}
+
+const exitStatusFor = (exitReason: ExitReason): EnrollmentStatus => (exitReason === 'unsubscribed' || exitReason === 'bounced' ? exitReason : 'exited');
+
+/** ENG-3401 (B2): what the owner's End came to (endEnrollmentByOwner). */
+export type OwnerEndResult =
+  | { outcome: 'ended'; cause: boolean }
+  | { outcome: 'not_found' }
+  | { outcome: 'already_ended'; enrollment: SequenceEnrollment };
+
+/**
+ * ENG-3401 (B2): the owner ends one lead's sequence (DELETE .../enrollments/:id). One conditional write each time, never an unconditional one: the row must
+ * exist, belong to `sequenceId` and still be active, so an unknown id creates nothing, another sequence's row is not touched, and a row that already ended
+ * (replied, unsubscribed, bounced, completed, or ended a moment ago by another End) keeps its exit. A row read as held (any heldReason) is ended with
+ * `exitCause owner_ended_held` only while that same hold is still in force (`heldReason = :readReason`); when only that condition failed (the hold ended or
+ * changed in between) the row is read again and the exit written for what it is now (at most three writes; the last never carries a cause).
+ * `read`: the row as the caller read it (consistently).
+ */
+async function endEnrollmentByOwner(sequenceId: string, read: SequenceEnrollment, by: string): Promise<OwnerEndResult> {
+  let row: SequenceEnrollment = read;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const heldReason = attempt < 3 && typeof row.heldReason === 'string' && row.heldReason ? row.heldReason : undefined;
+    const cause: ExitCause | undefined = heldReason ? { cause: 'owner_ended_held', at: now(), by } : undefined;
+    const write = completionWrite('manual', 'exited', 'email', false, undefined, cause);
+    try {
+      await dynamodb.update({
+        TableName: ENROLLMENTS_TABLE,
+        Key: { enrollmentId: row.enrollmentId },
+        ...write,
+        ConditionExpression: `attribute_exists(enrollmentId) AND sequenceId = :sid AND #s = :active${heldReason ? ' AND heldReason = :readReason' : ''}`,
+        ExpressionAttributeValues: { ...write.ExpressionAttributeValues, ':sid': sequenceId, ':active': 'active', ...(heldReason ? { ':readReason': heldReason } : {}) },
+      }).promise();
+      return { outcome: 'ended', cause: !!cause };
+    } catch (err: any) {
+      if (!conditionFailed(err)) throw err;
+    }
+    const now_ = await getEnrollment(row.enrollmentId, { consistentRead: true });
+    if (!now_ || now_.sequenceId !== sequenceId || String(now_.enrollmentId ?? '').startsWith('claim#')) return { outcome: 'not_found' };
+    if (now_.status !== 'active') return { outcome: 'already_ended', enrollment: now_ };
+    row = now_; // still active: only the hold changed (or ended) in between
+  }
+  // Three refusals of a row that stays active: it keeps changing under us. Nothing was written; the caller answers with a failure to retry.
+  throw new Error(`enrollment ${read.enrollmentId} kept changing while it was being ended`);
+}
+
+/** ENG-3401 (B2): what an owner's Continue came to (excuseSend). */
+export type ExcuseResult = 'written' | 'changed';
+
+/**
+ * ENG-3401 (B2): the owner continues past the one email a message hold is about (Continue on a held lead). Written only while the row is active and its hold
+ * is exactly the one the owner saw (`expect`: heldReason, heldDetail) about that send, and not continued already (`heldSend.excusedAt`): one entry per
+ * notice (bounce_unclassified) or one for the send (thread_missing) is appended to `excusedSends`, `heldSend.excusedAt` is set, and the lead is looked at
+ * again now. The hold itself stays until that look: it reads past the excused email, then sends or holds again for something else. 'changed': nothing written.
+ */
+async function excuseSend(
+  enrollmentId: string, send: { sendKey: string; noticeIds?: string[] }, by: string, expect: { heldReason: string; heldDetail: string },
+): Promise<ExcuseResult> {
+  const at = now();
+  const entries: ExcusedSend[] = send.noticeIds?.length
+    ? send.noticeIds.map((noticeId) => ({ sendKey: send.sendKey, noticeId, by, at }))
+    : [{ sendKey: send.sendKey, by, at }];
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET excusedSends = list_append(if_not_exists(excusedSends, :none), :entries), heldSend.excusedAt = :at, nextSendAt = :at',
+      ConditionExpression: 'attribute_exists(enrollmentId) AND #s = :active AND heldReason = :why AND heldDetail = :detail AND heldSend.sendKey = :key AND attribute_not_exists(heldSend.excusedAt)',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':none': [], ':entries': entries, ':at': at, ':active': 'active', ':why': expect.heldReason, ':detail': expect.heldDetail, ':key': send.sendKey },
+    }).promise();
+    return 'written';
+  } catch (err: any) {
+    if (conditionFailed(err)) return 'changed';
+    throw err;
+  }
+}
+
+/**
+ * ENG-3401 (B2): a held lead whose hold has no `heldSend` yet (held before B2): looked at again now, only while that same hold is in force, so the next look
+ * records which email it is about. Never throws.
+ */
+async function lookAtHeldNow(enrollmentId: string, expect: { heldReason: string; heldDetail: string }): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET nextSendAt = :at',
+      ConditionExpression: 'attribute_exists(enrollmentId) AND #s = :active AND heldReason = :why AND heldDetail = :detail',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':at': now(), ':active': 'active', ':why': expect.heldReason, ':detail': expect.heldDetail },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) console.error(`[dripSequenceDb] Could not look at held enrollment ${enrollmentId} again now:`, err?.name);
+  }
+}
+
+/** ENG-3401 (B2): the problems noted on each of a user's sequences (only `sequenceId` and `mailboxHolds`), paging to the end, for the reconnect hook. */
+async function listMailboxHoldsForUser(userId: string): Promise<Array<Pick<DripSequence, 'sequenceId' | 'mailboxHolds'>>> {
+  const items: Array<Pick<DripSequence, 'sequenceId' | 'mailboxHolds'>> = [];
+  let start: any;
+  do {
+    const page: any = await dynamodb.query({
+      TableName: SEQUENCES_TABLE,
+      IndexName: 'userId-createdAt-index',
+      KeyConditionExpression: 'userId = :uid',
+      ProjectionExpression: 'sequenceId, mailboxHolds',
+      ExpressionAttributeValues: { ':uid': userId },
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }).promise();
+    items.push(...((page.Items ?? []) as DripSequence[]).map((s) => ({ sequenceId: s.sequenceId, mailboxHolds: s.mailboxHolds })));
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return items;
+}
+
+/**
+ * ENG-3401 (B2): the user's active enrollments held for `heldReason` on exactly this account (`heldAccount` provider and accountId), through
+ * userId-nextSendAt-index (projects ALL), paging to the end. The account is matched here too, whatever the filter did.
+ */
+async function listHeldEnrollmentsForAccount(userId: string, heldReason: string, provider: string, accountId: string): Promise<SequenceEnrollment[]> {
+  const items: SequenceEnrollment[] = [];
+  let start: any;
+  do {
+    const page: any = await dynamodb.query({
+      TableName: ENROLLMENTS_TABLE,
+      IndexName: 'userId-nextSendAt-index',
+      KeyConditionExpression: 'userId = :uid',
+      FilterExpression: '#s = :active AND heldReason = :why AND heldAccount.provider = :p AND heldAccount.accountId = :a',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':uid': userId, ':active': 'active', ':why': heldReason, ':p': provider, ':a': accountId },
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }).promise();
+    items.push(...((page.Items ?? []) as SequenceEnrollment[]).filter((r) =>
+      r.userId === userId && r.status === 'active' && r.heldReason === heldReason && r.heldAccount?.provider === provider && r.heldAccount?.accountId === accountId));
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return items;
+}
+
+/** ENG-3401 (B2): a lead held for this reason on this account is looked at again now (the reconnect hook). Only while that hold is still in force; false otherwise. */
+async function wakeHeldEnrollment(enrollmentId: string, heldReason: string, provider: string, accountId: string): Promise<boolean> {
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET nextSendAt = :at',
+      ConditionExpression: 'attribute_exists(enrollmentId) AND #s = :active AND heldReason = :why AND heldAccount.provider = :p AND heldAccount.accountId = :a',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':at': now(), ':active': 'active', ':why': heldReason, ':p': provider, ':a': accountId },
+    }).promise();
+    return true;
+  } catch (err: any) {
+    if (conditionFailed(err)) return false;
+    throw err;
+  }
 }
 
 async function getEnrollmentStats(sequenceId: string): Promise<{
@@ -2020,6 +2235,12 @@ export const dripSequenceDb = {
   advanceEnrollment,
   completeEnrollment,
   exitEnrollment,
+  endEnrollmentByOwner,
+  excuseSend,
+  lookAtHeldNow,
+  listMailboxHoldsForUser,
+  listHeldEnrollmentsForAccount,
+  wakeHeldEnrollment,
   getEnrollmentStats,
   claimEnrollment,
   renewEnrollmentClaim,
