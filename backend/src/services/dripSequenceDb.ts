@@ -203,13 +203,6 @@ export interface DripSequence {
    * (mailboxHoldKey; busy and unknown share the `busy` key). Whether a key is due to be told is decided from the held leads themselves, not from `since`; the entry keeps when the owner was told.
    */
   mailboxHolds?: Record<string, MailboxHoldNote>;
-  /** B1-M: no owner email about mailbox holds before this time (its own lease, like senderRefusalEmailAt, so the two emails never hold each other up). */
-  mailboxHoldEmailAt?: string;
-  /**
-   * B1-M: the same lease for an email that tells a disconnection. A disconnection is not held up by an email about another class that day (mailboxHoldEmailAt):
-   * it has this lease of its own, and every email that tells a disconnection holds it, so at most one disconnection email goes out a day and none twice.
-   */
-  mailboxHoldDisconnectEmailAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -1056,13 +1049,13 @@ async function conditionalSnooze(
   enrollmentId: string, guard: EnrollmentPassGuard | undefined, what: string,
   first: { UpdateExpression: string; values: Record<string, unknown>; only: { condition: string; values: Record<string, unknown> } },
   fallback: { UpdateExpression: string; values: Record<string, unknown> },
-): Promise<void> {
+): Promise<boolean> {
   const firstResult = await guardedUpdateFor(
     { TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: first.UpdateExpression, ExpressionAttributeValues: first.values },
     what, guard, first.only,
   );
-  if (firstResult !== 'condition') return;
-  await updateEnrollment(
+  if (firstResult !== 'condition') return firstResult === 'written';
+  return updateEnrollment(
     { TableName: ENROLLMENTS_TABLE, Key: { enrollmentId }, UpdateExpression: fallback.UpdateExpression, ExpressionAttributeValues: fallback.values },
     what, guard,
   );
@@ -1097,7 +1090,7 @@ async function snoozeEnrollment(
    * A hold for a failed read (mailFailureClass reasons) also sets holdStartedAt if it is not there, in both branches; a hold for a sender reason removes it.
    */
   hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   if (heldReason && !streak) {
     // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable
@@ -1111,15 +1104,14 @@ async function snoozeEnrollment(
     const removes = ['claimedAt', streaks, hold.detail ? '' : 'heldDetail', hold.account ? '' : 'heldAccount', readFailure ? '' : 'holdStartedAt'].filter(Boolean).join(', ');
     const extra = sets.length ? `, ${sets.join(', ')}` : '';
     const values = { ':next': retryAt, ':now': now(), ...(hold.detail ? { ':detail': hold.detail } : {}), ...(hold.account ? { ':account': hold.account } : {}) };
-    await conditionalSnooze(enrollmentId, guard, 'its hold', {
+    return conditionalSnooze(enrollmentId, guard, 'its hold', {
       UpdateExpression: `SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now)${extra} REMOVE ${removes}`, values,
       only: { condition: 'heldReason = :why', values: { ':why': heldReason } },
     }, { UpdateExpression: `SET nextSendAt = :next, heldReason = :why, heldAt = :now${extra} REMOVE ${removes}`, values: { ...values, ':why': heldReason } });
-    return;
   }
   const [at, since, over] = unreadable === 'profile' ? ['profileCheckDeferredAt', 'profileCheckDeferredSince', ', mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt']
     : unreadable === 'linkedIn' ? ['linkedInDeferredAt', 'linkedInDeferredSince', ', mailDeferredSince, mailDeferredAt'] : ['mailDeferredAt', 'mailDeferredSince', ''];
-  await updateEnrollment({
+  return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: streak
@@ -1348,7 +1340,7 @@ async function clearMailboxHold(sequenceId: string, key: string, endedBy: Mailbo
 }
 
 /** The right to email the owner now, on `attribute` (see claimSenderRefusalEmail): the lease, or null. */
-async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmailAt' | MailboxHoldLeaseAttribute): Promise<string | null> {
+async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmailAt'): Promise<string | null> {
   const at = Date.now();
   const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
   try {
@@ -1366,42 +1358,50 @@ async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmai
   }
 }
 
-/** B1-M: which lease of the mailbox-hold email: `any` (mailboxHoldEmailAt) or `disconnection` (mailboxHoldDisconnectEmailAt). */
-export type MailboxHoldLease = 'any' | 'disconnection';
-type MailboxHoldLeaseAttribute = 'mailboxHoldEmailAt' | 'mailboxHoldDisconnectEmailAt';
-const MAILBOX_HOLD_LEASE_ATTRIBUTE: Record<MailboxHoldLease, MailboxHoldLeaseAttribute> = { any: 'mailboxHoldEmailAt', disconnection: 'mailboxHoldDisconnectEmailAt' };
+/** B1-M: the owner's claim row for one problem (in the enrollments table, like claimLinkedInReplyAlert's; in no index: it has no sequenceId or status). */
+const mailboxHoldClaimKey = (ownerId: string, key: string): string => `claim#mailbox-hold#${ownerId}#${key}`;
 
 /**
- * B1-M: the right to email the owner about mailbox holds now: the same 24-hour and 1-hour rules as claimSenderRefusalEmail, on its own attribute. `disconnection`:
- * the lease an email that tells a disconnection must hold (see mailboxHoldDisconnectEmailAt).
+ * B1-M: the right to email this owner about this problem now, across all their sequences and servers: the lease (until when it is ours), or null. Refused while
+ * another email about it is being sent (an hour's lease, so a failed or unanswered one is tried again after the hour) and when the owner was told about it
+ * less than `retellAfterMs` ago (a week; a day for a new disconnection after a reconnect or a clean read).
  */
-async function claimMailboxHoldEmail(sequenceId: string, lease: MailboxHoldLease = 'any'): Promise<string | null> {
-  return claimOwnerEmail(sequenceId, MAILBOX_HOLD_LEASE_ATTRIBUTE[lease]);
+async function claimOwnerMailboxHoldEmail(ownerId: string, key: string, retellAfterMs: number): Promise<string | null> {
+  const at = Date.now();
+  const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId: mailboxHoldClaimKey(ownerId, key) },
+      UpdateExpression: 'SET leaseUntil = :lease',
+      ConditionExpression: '(attribute_not_exists(leaseUntil) OR leaseUntil <= :now) AND (attribute_not_exists(toldAt) OR toldAt <= :retell)',
+      ExpressionAttributeValues: { ':lease': lease, ':now': new Date(at).toISOString(), ':retell': new Date(at - retellAfterMs).toISOString() },
+    }).promise();
+    return lease;
+  } catch (err: any) {
+    if (conditionFailed(err)) return null;
+    throw err;
+  }
 }
 
-/**
- * B1-M: the owner email went out: no other on each lease it held for 24 hours, and these problems are marked told (each only while it is still there). A
- * plain string is the `any` lease.
- */
-async function markMailboxHoldsTold(sequenceId: string, leases: string | Partial<Record<MailboxHoldLease, string>>, keys: string[]): Promise<void> {
-  const sentAt = now();
-  const held = typeof leases === 'string' ? { any: leases } : leases;
-  for (const kind of ['any', 'disconnection'] as const) {
-    const lease = held[kind];
-    if (!lease) continue;
-    const attribute = MAILBOX_HOLD_LEASE_ATTRIBUTE[kind];
-    try {
-      await dynamodb.update({
-        TableName: SEQUENCES_TABLE,
-        Key: { sequenceId },
-        UpdateExpression: `SET ${attribute} = :next`,
-        ConditionExpression: `attribute_exists(sequenceId) AND ${attribute} = :lease`,
-        ExpressionAttributeValues: { ':next': new Date(Date.parse(sentAt) + SENDER_REFUSAL_EMAIL_EVERY_MS).toISOString(), ':lease': lease },
-      }).promise();
-    } catch (err: any) {
-      if (!conditionFailed(err)) throw err;
-    }
+/** B1-M: the email about this problem went out under this lease: the owner was told now (and the lease is given up). Nothing when the lease is not ours. */
+async function markOwnerMailboxHoldTold(ownerId: string, key: string, lease: string): Promise<void> {
+  try {
+    await dynamodb.update({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId: mailboxHoldClaimKey(ownerId, key) },
+      UpdateExpression: 'SET toldAt = :now REMOVE leaseUntil',
+      ConditionExpression: 'leaseUntil = :lease',
+      ExpressionAttributeValues: { ':now': now(), ':lease': lease },
+    }).promise();
+  } catch (err: any) {
+    if (!conditionFailed(err)) throw err;
   }
+}
+
+/** B1-M: these problems of the sequence were told to its owner (each only while it is still there): toldAt for this episode, lastToldAt across episodes. */
+async function markMailboxHoldsTold(sequenceId: string, keys: string[]): Promise<void> {
+  const sentAt = now();
   for (const key of keys) {
     try {
       await dynamodb.update({
@@ -1620,13 +1620,21 @@ async function renewEnrollmentClaim(enrollmentId: string, guard: EnrollmentPassG
  * stale-claim window. Never throws — the stale threshold self-heals anyway.
  * ENG-3261: with a guard, only the pass's own claim is released: a pass that outlived its claim never removes the claim of the server working the step
  * now (a third one could then take the step and send it again). Refused, nothing is written: the claim there is someone else's, or none is left. */
-async function releaseEnrollmentClaim(enrollmentId: string, guard?: EnrollmentPassGuard): Promise<void> {
+async function releaseEnrollmentClaim(
+  enrollmentId: string,
+  guard?: EnrollmentPassGuard,
+  /**
+   * B1-M: whether the pass's reply checks completed before the error. Only then is the mailbox known to be readable: its streak and any hold end. An error
+   * before them (the lead could not be read, say) releases the claim alone: the hold, its reason and its clock (holdStartedAt) stay as they are.
+   */
+  afterReplyChecks = true,
+): Promise<void> {
   try {
     await updateEnrollment({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
       // A pass that got as far as an error other than an unreadable mailbox read it: that streak is over; the step is no longer held for its sender either.
-      UpdateExpression: `REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`, // B1-M: runs only after the pass's reply checks completed
+      UpdateExpression: afterReplyChecks ? `REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}` : 'REMOVE claimedAt',
     }, 'its claim release', guard);
   } catch (error) {
     console.error(`[dripSequenceDb] Failed to release claim for enrollment ${enrollmentId}:`, error);
@@ -1978,7 +1986,8 @@ export const dripSequenceDb = {
   clearSenderRefusal,
   noteMailboxHold,
   clearMailboxHold,
-  claimMailboxHoldEmail,
+  claimOwnerMailboxHoldEmail,
+  markOwnerMailboxHoldTold,
   markMailboxHoldsTold,
   listActiveEnrollmentsForHoldCheck,
   waitForLinkedIn,
