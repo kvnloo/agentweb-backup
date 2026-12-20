@@ -14,7 +14,7 @@ import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
 import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop, type OutreachStopKind } from './outreachStop';
-import { getReplyOptOutMode, getReplyStopMode } from './replyOptOutMode';
+import { getReplyOptOutMode, getReplyStopModeForUsers } from './replyOptOutMode';
 import { classifyMailFailure, isAccountWide, morePressing, type HeldAccount, type MailFailure, type MailFailureCls, type MailFailureDetail } from './mailFailureClass';
 import { mailboxLabel } from './mailboxHoldWording';
 export { plainMailbox } from './strictAddress';
@@ -543,7 +543,7 @@ function searchedReplies(messages: ThreadMessage[], person: string, enrolledAtMs
 
 /** What the person's proven replies do (see stopAfterReply): kept out of automated outreach under `reply_stops_outreach_mode` = mark; a request to stop is an opt-out under `reply_opt_out_mode` = mark. */
 async function stopForReplies(enrollment: SequenceEnrollment, person: string, replies: ThreadMessage[], via: ReplyVia): Promise<RuleOutcome | null> {
-  const mode = replies.length > 0 ? await getReplyStopMode() : 'off';
+  const mode = replies.length > 0 ? await getReplyStopModeForUsers([enrollment.userId]) : 'off'; // CAN: in the scopes the stop is written for (the sequence owner's)
   if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
   if (mode !== 'mark') return null;
   const answers = replies.map((m) => readOutreachReply(m.bodyText, m.from));
@@ -604,7 +604,7 @@ async function markOptedOut(enrollment: SequenceEnrollment, address: string, mes
  * enrollment exits as before this setting: do-not-contact only, nothing else is written.
  */
 async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage, via: ReplyVia): Promise<RuleOutcome> {
-  if ((await getReplyStopMode()) !== 'mark') {
+  if ((await getReplyStopModeForUsers([enrollment.userId])) !== 'mark') {
     await markOptedOut(enrollment, address, message);
     return { exit: 'unsubscribed' };
   }

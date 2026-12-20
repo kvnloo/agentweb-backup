@@ -7,7 +7,9 @@ jest.mock('../services/gmailService', () => ({ gmailService: { name: 'gmail' } }
 jest.mock('../services/gmailBounceSweep', () => ({ sweepGmailBounces: (...a: any[]) => mockSweep(...a) }));
 jest.mock('../services/gmailOptOutSweep', () => ({ sweepGmailOptOuts: (...a: any[]) => mockOptOutSweep(...a) }));
 const mockStopMode = jest.fn();
-jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode(), getReplyStopMode: () => mockStopMode() }));
+const mockStopModeFor = jest.fn();
+const mockListed = jest.fn();
+jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode(), getReplyStopMode: () => mockStopMode(), getReplyStopModeForUsers: (ids: string[]) => mockStopModeFor(ids), markScopesListed: () => mockListed() }));
 const mockCronEnabled = jest.fn();
 jest.mock('../utils/instanceState', () => ({ isCronEnabled: () => mockCronEnabled() }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: (id: string) => id.startsWith('eval-') }));
@@ -22,6 +24,8 @@ beforeEach(() => {
   mockSweep.mockResolvedValue({ scanned: 1, ours: 1, flagged: 1, ignored: 0, failed: 0 });
   mockMode.mockResolvedValue('off');
   mockStopMode.mockResolvedValue('off');
+  mockStopModeFor.mockImplementation(() => mockStopMode()); // CAN: nothing listed unless a test lists a scope
+  mockListed.mockResolvedValue(false);
   mockOptOutSweep.mockResolvedValue({ scanned: 3, replies: 2, optOuts: 1, unclear: 1, flagged: 0, failed: 0 });
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -179,5 +183,47 @@ describe('replies to outreach in the same pass', () => {
     mockOptOutSweep.mockResolvedValueOnce({ ...RESULT, complete: false }).mockResolvedValue(RESULT);
     for (const h of [0, 1, 2, 30, 300]) await runGmailBounceMonitor(at(h));
     expect([0, 1, 2, 3, 4].map(windowOf)).toEqual([at(0).getTime() - REPLY_CATCH_UP_MS, at(1).getTime() - REPLY_CATCH_UP_MS, at(2).getTime() - GMAIL_BOUNCE_WINDOW_MS, at(2).getTime(), at(300).getTime() - REPLY_CATCH_UP_MS]);
+  });
+});
+
+
+describe('ENG-3401 CAN: reply_stops_outreach_mark_scopes (temporary fitting)', () => {
+  const RESULT = { scanned: 1, replies: 1, optOuts: 0, unclear: 0, flagged: 0, failed: 0, outreachReplies: 0, stops: 0, notInterested: 0, stopped: 0, complete: true };
+  beforeEach(() => {
+    mockScan.mockResolvedValue([{ userId: 'listed', connected_accounts: [gmail('a@x.com')] }, { userId: 'other', connected_accounts: [gmail('b@x.com')] }]);
+    mockOptOutSweep.mockResolvedValue(RESULT);
+  });
+
+  it('both global settings off and a scope listed: only the listed owner\'s mailbox is read, as mark (with the catch-up window); the other is skipped, not the end of the pass', async () => {
+    mockListed.mockResolvedValue(true);
+    mockStopModeFor.mockImplementation(async (ids: string[]) => (ids[0] === 'listed' ? 'mark' : 'off'));
+    const now = new Date('2026-12-17T01:00:00Z');
+    await runGmailBounceMonitor(now);
+    expect(mockOptOutSweep.mock.calls.map((c) => [c[0], c[3].stopMode])).toEqual([['listed', 'mark']]);
+    expect((mockOptOutSweep.mock.calls[0][3].after as Date).getTime()).toBe(now.getTime() - REPLY_CATCH_UP_MS);
+    expect(mockStopModeFor).toHaveBeenCalledWith(['listed']);
+    expect(mockStopModeFor).toHaveBeenCalledWith(['other']);
+  });
+
+  it('global detect and a scope listed: each owner gets their own stop mode (listed mark, others detect)', async () => {
+    mockListed.mockResolvedValue(true);
+    mockMode.mockResolvedValue('detect');
+    mockStopMode.mockResolvedValue('detect');
+    mockStopModeFor.mockImplementation(async (ids: string[]) => (ids[0] === 'listed' ? 'mark' : 'detect'));
+    await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
+    expect(mockOptOutSweep.mock.calls.map((c) => [c[0], c[3].stopMode])).toEqual([['listed', 'mark'], ['other', 'detect']]);
+  });
+
+  it('nothing listed, both settings off: no reply pass at all, as before', async () => {
+    await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
+    expect(mockOptOutSweep).not.toHaveBeenCalled();
+  });
+
+  it('a listed owner whose scoped mode is unknown (list unreadable after listing them) is read as off, like the global unknown', async () => {
+    mockListed.mockResolvedValue(true);
+    mockMode.mockResolvedValue('detect');
+    mockStopModeFor.mockImplementation(async (ids: string[]) => (ids[0] === 'listed' ? 'unknown' : 'detect'));
+    await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
+    expect(mockOptOutSweep.mock.calls.map((c) => [c[0], c[3].stopMode])).toEqual([['listed', 'off'], ['other', 'detect']]);
   });
 });

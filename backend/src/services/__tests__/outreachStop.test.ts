@@ -4,7 +4,7 @@
  */
 let rows: any[];
 const mockMode = jest.fn();
-jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
+jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: () => mockMode(), getReplyStopModeForUsers: () => mockMode(), markScopesListed: async () => false })); // CAN: nothing listed (its own tests: replyStopCanary)
 jest.mock('../db', () => ({
   crmDb: { findAllLeadsByEmail: jest.fn(), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), getLeadListOwners: jest.fn(), findLeadsByLinkedinPaged: jest.fn() },
   userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
