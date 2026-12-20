@@ -13,7 +13,7 @@
 
 import { heldSenderSetting } from './heldStepNote';
 import { passGuard, PassNotHeldError, rowHoldsPass } from './dripPassGuard';
-import { dripSequenceDb, DripSequence, HeldStepNote, MAILBOX_HOLD_RETELL_MS, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel, type EnrollmentPassGuard } from './dripSequenceDb';
+import { dripSequenceDb, DripSequence, HeldStepNote, MAILBOX_HOLD_RETELL_MS, type MailboxHoldLease, SequenceEnrollment, SequenceEmailSend, SequenceStep, StepCondition, SequenceChannel, type EnrollmentPassGuard } from './dripSequenceDb';
 import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from '../utils/leadReachability';
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
@@ -761,8 +761,10 @@ const MAILBOX_HOLD_DISCONNECT_RETELL_MS = 24 * 60 * 60 * 1000;
 /** A problem other than a disconnected mailbox is told once its oldest held lead has waited this long. A test server may set it lower; production never. */
 const MAILBOX_HOLD_ALERT_AFTER_MS = 24 * 60 * 60 * 1000;
 function mailboxHoldAlertAfterMs(): number {
-  const override = Number(process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS);
-  return process.env.NODE_ENV !== 'production' && Number.isFinite(override) && override >= 0 ? override : MAILBOX_HOLD_ALERT_AFTER_MS;
+  // Ignored in production however NODE_ENV is spelled there, and unless the setting is a plain number of milliseconds (an empty value is not 0).
+  if ((process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production') return MAILBOX_HOLD_ALERT_AFTER_MS;
+  const raw = (process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS ?? '').trim();
+  return /^\d{1,12}$/.test(raw) ? Number(raw) : MAILBOX_HOLD_ALERT_AFTER_MS;
 }
 
 /** The label of a held account: LinkedIn's own; a mailbox's address from its connected-account record (once per pass), else "your connected mailbox". */
@@ -883,7 +885,8 @@ async function clearRecoveredMailboxes(enrollment: SequenceEnrollment, sequence:
 
 /**
  * B1-M: after the pass, each owner with leads held in it gets one email listing every problem of their sequences that is due and not told: a disconnected
- * mailbox at once, anything else once its oldest held lead has waited a day. Per sequence at most one email a day (its own lease); each problem once per episode,
+ * mailbox at once, anything else once its oldest held lead has waited a day. Per sequence at most one email a day about disconnections and one about the rest
+ * (two leases, so a disconnection is never held up by another class); each problem once per episode,
  * again at most every 7 days while it lasts. Bounded: the emails of one pass take at most a minute.
  */
 async function tellOwnersOfHeldMailboxes(noted: MailboxHoldPass['noted']): Promise<void> {
@@ -905,7 +908,7 @@ async function tellOwnersOfHeldMailboxes(noted: MailboxHoldPass['noted']): Promi
  */
 async function tellOwnerOfHeldMailboxes(ownerId: string, sequenceIds: string[], noted: MailboxHoldPass['noted'], timeoutMs: number): Promise<void> {
   try {
-    const parts: Array<{ sequenceId: string; name: string; lease: string; keys: string[]; holds: MailboxHoldToTell[] }> = [];
+    const parts: Array<{ sequenceId: string; name: string; leases: Partial<Record<MailboxHoldLease, string>>; keys: string[]; holds: MailboxHoldToTell[] }> = [];
     for (const sequenceId of sequenceIds) {
       try { // one sequence that cannot be read or leased never stops the owner's email about the others
         const sequence = await dripSequenceDb.getSequence(sequenceId, true);
@@ -949,11 +952,19 @@ async function tellOwnerOfHeldMailboxes(ownerId: string, sequenceIds: string[], 
           toTell.push({ key, hold: { cls, provider: kind, label: kind === 'linkedin' ? LINKEDIN_LABEL : held?.label ?? thisPass?.label ?? note.label ?? FALLBACK_MAILBOX_LABEL } });
         }
         if (toTell.length === 0) continue;
-        const lease = await dripSequenceDb.claimMailboxHoldEmail(sequenceId);
-        if (!lease) continue; // one went out in the last 24 hours, or one was started in the last hour
+        // Two leases (each: none for 24 hours after an email went out, an hour after one was started). An email that tells a disconnection holds the
+        // disconnection lease, so a disconnection is never held up by an email about another class that day, and is never told twice; the other problems
+        // hold the other lease. Both, when both are free, in one email.
+        const disconnections = toTell.filter((t) => t.hold.cls === 'disconnected');
+        const others = toTell.filter((t) => t.hold.cls !== 'disconnected');
+        const leases: Partial<Record<MailboxHoldLease, string>> = {};
+        if (disconnections.length) { const lease = await dripSequenceDb.claimMailboxHoldEmail(sequenceId, 'disconnection'); if (lease) leases.disconnection = lease; }
+        if (others.length) { const lease = await dripSequenceDb.claimMailboxHoldEmail(sequenceId, 'any'); if (lease) leases.any = lease; }
+        const told = [...(leases.disconnection ? disconnections : []), ...(leases.any ? others : [])];
+        if (told.length === 0) continue; // the leases are taken: an email went out in the last 24 hours, or one was started in the last hour
         const order: MailFailureCls[] = ['disconnected', 'busy', 'unknown', 'reply_record_unavailable', 'message'];
-        toTell.sort((a, b) => order.indexOf(a.hold.cls) - order.indexOf(b.hold.cls));
-        parts.push({ sequenceId, name: alertSequenceName(sequence.name), lease, keys: toTell.map((t) => t.key), holds: toTell.map((t) => t.hold) });
+        told.sort((a, b) => order.indexOf(a.hold.cls) - order.indexOf(b.hold.cls));
+        parts.push({ sequenceId, name: alertSequenceName(sequence.name), leases, keys: told.map((t) => t.key), holds: told.map((t) => t.hold) });
       } catch (e) {
         console.error(`[dripWorker] Could not read the mailbox holds of sequence ${sequenceId}; its owner is told about the others:`, withoutAddresses(e));
       }
@@ -969,7 +980,7 @@ async function tellOwnerOfHeldMailboxes(ownerId: string, sequenceIds: string[], 
       .then(async (outcome) => {
         if (outcome === 'failed') return 'failed' as const;
         for (const p of parts) {
-          await dripSequenceDb.markMailboxHoldsTold(p.sequenceId, p.lease, p.keys)
+          await dripSequenceDb.markMailboxHoldsTold(p.sequenceId, p.leases, p.keys)
             .catch((e) => console.error(`[dripWorker] Could not mark the mailbox holds of sequence ${p.sequenceId} told:`, withoutAddresses(e)));
         }
         return 'sent' as const;

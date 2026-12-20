@@ -200,11 +200,16 @@ export interface DripSequence {
   senderRefusalEmailAt?: string;
   /**
    * ENG-3401 (B1-M): mailboxes, LinkedIn accounts and our reply record that hold some of this sequence's leads, keyed `<cls>|<provider>|<accountId>`
-   * (mailboxHoldKey). Whether a key is due to be told is decided from the held leads themselves, not from `since`; the entry keeps when the owner was told.
+   * (mailboxHoldKey; busy and unknown share the `busy` key). Whether a key is due to be told is decided from the held leads themselves, not from `since`; the entry keeps when the owner was told.
    */
   mailboxHolds?: Record<string, MailboxHoldNote>;
   /** B1-M: no owner email about mailbox holds before this time (its own lease, like senderRefusalEmailAt, so the two emails never hold each other up). */
   mailboxHoldEmailAt?: string;
+  /**
+   * B1-M: the same lease for an email that tells a disconnection. A disconnection is not held up by an email about another class that day (mailboxHoldEmailAt):
+   * it has this lease of its own, and every email that tells a disconnection holds it, so at most one disconnection email goes out a day and none twice.
+   */
+  mailboxHoldDisconnectEmailAt?: string;
 
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
@@ -1343,7 +1348,7 @@ async function clearMailboxHold(sequenceId: string, key: string, endedBy: Mailbo
 }
 
 /** The right to email the owner now, on `attribute` (see claimSenderRefusalEmail): the lease, or null. */
-async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmailAt' | 'mailboxHoldEmailAt'): Promise<string | null> {
+async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmailAt' | MailboxHoldLeaseAttribute): Promise<string | null> {
   const at = Date.now();
   const lease = new Date(at + SENDER_REFUSAL_EMAIL_RETRY_MS).toISOString();
   try {
@@ -1361,24 +1366,41 @@ async function claimOwnerEmail(sequenceId: string, attribute: 'senderRefusalEmai
   }
 }
 
-/** B1-M: the right to email the owner about mailbox holds now: the same 24-hour and 1-hour rules as claimSenderRefusalEmail, on its own attribute. */
-async function claimMailboxHoldEmail(sequenceId: string): Promise<string | null> {
-  return claimOwnerEmail(sequenceId, 'mailboxHoldEmailAt');
+/** B1-M: which lease of the mailbox-hold email: `any` (mailboxHoldEmailAt) or `disconnection` (mailboxHoldDisconnectEmailAt). */
+export type MailboxHoldLease = 'any' | 'disconnection';
+type MailboxHoldLeaseAttribute = 'mailboxHoldEmailAt' | 'mailboxHoldDisconnectEmailAt';
+const MAILBOX_HOLD_LEASE_ATTRIBUTE: Record<MailboxHoldLease, MailboxHoldLeaseAttribute> = { any: 'mailboxHoldEmailAt', disconnection: 'mailboxHoldDisconnectEmailAt' };
+
+/**
+ * B1-M: the right to email the owner about mailbox holds now: the same 24-hour and 1-hour rules as claimSenderRefusalEmail, on its own attribute. `disconnection`:
+ * the lease an email that tells a disconnection must hold (see mailboxHoldDisconnectEmailAt).
+ */
+async function claimMailboxHoldEmail(sequenceId: string, lease: MailboxHoldLease = 'any'): Promise<string | null> {
+  return claimOwnerEmail(sequenceId, MAILBOX_HOLD_LEASE_ATTRIBUTE[lease]);
 }
 
-/** B1-M: the owner email went out: no other for 24 hours, and these problems are marked told (each only while it is still there). */
-async function markMailboxHoldsTold(sequenceId: string, lease: string, keys: string[]): Promise<void> {
+/**
+ * B1-M: the owner email went out: no other on each lease it held for 24 hours, and these problems are marked told (each only while it is still there). A
+ * plain string is the `any` lease.
+ */
+async function markMailboxHoldsTold(sequenceId: string, leases: string | Partial<Record<MailboxHoldLease, string>>, keys: string[]): Promise<void> {
   const sentAt = now();
-  try {
-    await dynamodb.update({
-      TableName: SEQUENCES_TABLE,
-      Key: { sequenceId },
-      UpdateExpression: 'SET mailboxHoldEmailAt = :next',
-      ConditionExpression: 'attribute_exists(sequenceId) AND mailboxHoldEmailAt = :lease',
-      ExpressionAttributeValues: { ':next': new Date(Date.parse(sentAt) + SENDER_REFUSAL_EMAIL_EVERY_MS).toISOString(), ':lease': lease },
-    }).promise();
-  } catch (err: any) {
-    if (!conditionFailed(err)) throw err;
+  const held = typeof leases === 'string' ? { any: leases } : leases;
+  for (const kind of ['any', 'disconnection'] as const) {
+    const lease = held[kind];
+    if (!lease) continue;
+    const attribute = MAILBOX_HOLD_LEASE_ATTRIBUTE[kind];
+    try {
+      await dynamodb.update({
+        TableName: SEQUENCES_TABLE,
+        Key: { sequenceId },
+        UpdateExpression: `SET ${attribute} = :next`,
+        ConditionExpression: `attribute_exists(sequenceId) AND ${attribute} = :lease`,
+        ExpressionAttributeValues: { ':next': new Date(Date.parse(sentAt) + SENDER_REFUSAL_EMAIL_EVERY_MS).toISOString(), ':lease': lease },
+      }).promise();
+    } catch (err: any) {
+      if (!conditionFailed(err)) throw err;
+    }
   }
   for (const key of keys) {
     try {
