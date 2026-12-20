@@ -2,7 +2,7 @@ import { classifyResendReply } from '../resendReplyClass';
 
 /** ENG-3401 AR: a Resend inbound email is classified after the webhook is answered; a failed read leaves it counting as a reply. */
 const deps = (content: any) => ({
-  getReceivedEmail: jest.fn<Promise<any>, [string]>(typeof content === 'function' ? content : async () => content),
+  getReceivedEmail: jest.fn<Promise<any>, [string, number]>(typeof content === 'function' ? content : async () => content),
   setReplyClass: jest.fn<Promise<void>, [string, any]>(async () => {}),
   log: jest.fn<void, [string]>(),
 });
@@ -13,8 +13,17 @@ describe('classifyResendReply', () => {
     const d = deps({ text: 'I am away until Monday.', headers: { 'auto-submitted': 'auto-replied', 'message-id': '<x@mail.gmail.com>' } });
     expect(await classifyResendReply('evt_1', DATA, d)).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });
     expect(d.getReceivedEmail).toHaveBeenCalledTimes(1);
-    expect(d.getReceivedEmail).toHaveBeenCalledWith('em_1');
+    expect(d.getReceivedEmail).toHaveBeenCalledWith('em_1', expect.any(Number));
     expect(d.setReplyClass).toHaveBeenCalledWith('evt_1', expect.objectContaining({ cls: 'auto_reply', classifierVersion: 'v2-2026-12' }));
+  });
+
+  it('R2-M1: the read is given the classifier\'s own deadline, so it is never made after the verdict can no longer be used', async () => {
+    const d = deps({ text: 'Yes.' });
+    const before = Date.now();
+    await classifyResendReply('evt_1', DATA, d, 5_000);
+    const deadline = d.getReceivedEmail.mock.calls[0][1];
+    expect(deadline).toBeGreaterThanOrEqual(before + 5_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 5_000);
   });
 
   it.each([

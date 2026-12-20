@@ -231,6 +231,9 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
   it.each([
     ['ENG-3401 AR: "not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
     ['ENG-3401 AR: a person complaining about auto-responses', 'Please stop these auto-response emails'],
+    ['ENG-3401 AR R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.'],
+    ['ENG-3401 AR R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks'],
+    ['ENG-3401 AR R2-m1: "nope, I am a human"', 'Auto reply - nope, I am a human. Not interested.'],
     ['ENG-3401 AR: Precedence: bulk alone (a ticket system or list tool on mail a person sent) is no proof', 'ok', { precedence: 'bulk' }],
     ['ENG-3401 AR: X-Auto-Response-Suppress: All alone is no proof', 'ok', { 'x-auto-response-suppress': 'All' }],
   ])('a person\'s reply counts and the stop is recorded: %s', async (_n, bodyText, headers: Record<string, string> = {}) => {
