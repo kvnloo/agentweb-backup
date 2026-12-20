@@ -2,7 +2,7 @@ import { classifyResendReply } from '../resendReplyClass';
 
 /** ENG-3401 AR: a Resend inbound email is classified after the webhook is answered; a failed read leaves it counting as a reply. */
 const deps = (content: any) => ({
-  getReceivedEmailContent: jest.fn<Promise<any>, [string]>(typeof content === 'function' ? content : async () => content),
+  getReceivedEmail: jest.fn<Promise<any>, [string]>(typeof content === 'function' ? content : async () => content),
   setReplyClass: jest.fn<Promise<void>, [string, any]>(async () => {}),
   log: jest.fn<void, [string]>(),
 });
@@ -12,7 +12,8 @@ describe('classifyResendReply', () => {
   it('edge case 11: Resend automatic-reply headers are stored as auto_reply (Gmail vacation responder: Auto-Submitted)', async () => {
     const d = deps({ text: 'I am away until Monday.', headers: { 'auto-submitted': 'auto-replied', 'message-id': '<x@mail.gmail.com>' } });
     expect(await classifyResendReply('evt_1', DATA, d)).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });
-    expect(d.getReceivedEmailContent).toHaveBeenCalledWith('em_1');
+    expect(d.getReceivedEmail).toHaveBeenCalledTimes(1);
+    expect(d.getReceivedEmail).toHaveBeenCalledWith('em_1');
     expect(d.setReplyClass).toHaveBeenCalledWith('evt_1', expect.objectContaining({ cls: 'auto_reply', classifierVersion: 'v2-2026-12' }));
   });
 
@@ -24,7 +25,15 @@ describe('classifyResendReply', () => {
     ['a calendar accept (D7)', { ...DATA, subject: 'Accepted: Intro call' }, { text: 'Ana has accepted this invitation.', headers: { 'auto-submitted': 'auto-generated' } }, 'human'],
     ['a person\'s reply', DATA, { text: 'Yes, call me Friday.', headers: { 'x-auto-response-suppress': 'DR, RN, NRN, OOF' } }, 'human'],
     ['a reply repeating our subject that has out-of-office words (our subject is not known here)', { ...DATA, subject: "Re: Never miss a call when you're out of the office" }, { text: 'Interested.' }, 'human'],
-    ['an html-only reply (no text): counts', DATA, { html: '<p>yes</p>' }, 'unknown'],
+    ['an html-only reply (no text): its own words are read', DATA, { html: '<p>yes</p>' }, 'human'],
+    ['an html-only "Read:" with nothing of the person\'s own above the quote: a receipt', { ...DATA, subject: 'Read: Quick question' }, { html: '<div><br></div><blockquote>Hi Ana, quick question</blockquote>' }, 'receipt'],
+    ['an html-only "Read:" with the person\'s own words: counts', { ...DATA, subject: 'Read: Quick question' }, { html: '<p>Thanks, I read it. Call me Friday.</p><div class="gmail_quote">Hi Ana</div>' }, 'human'],
+    ['an empty-text, html-only reply with only a quote: unknown, counts', DATA, { text: '  ', html: '<blockquote>ours</blockquote>' }, 'unknown'],
+    ['a person\'s subject that opens with an absence phrase and a dash, no header: counts', { ...DATA, subject: 'On vacation - but interested' }, { text: 'Call me in January.' }, 'human'],
+    ['"I\'m out of the office - but yes" as the subject, no header: counts', { ...DATA, subject: "I'm out of the office - but yes, interested" }, { text: 'Yes.' }, 'human'],
+    ['Out of Office: prefix, no header: an automatic reply', { ...DATA, subject: 'Out of Office: Quick question' }, { text: 'Back Monday.' }, 'auto_reply'],
+    ['Precedence: bulk or X-Auto-Response-Suppress: All alone: counts', DATA, { text: 'Interested.', headers: { precedence: 'bulk', 'x-auto-response-suppress': 'All' } }, 'human'],
+    ['Auto-Submitted: no twice (two spellings) or with a comment: counts', DATA, { text: 'Yes.', headers: { 'Auto-Submitted': 'no', 'auto-submitted': 'No (human)' } }, 'human'],
   ])('%s', async (_n, data, content, expected) => {
     expect((await classifyResendReply('evt_1', data, deps(content)))?.cls).toBe(expected);
   });

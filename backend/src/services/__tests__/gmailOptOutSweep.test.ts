@@ -66,7 +66,7 @@ describe('sweepGmailOptOuts', () => {
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it.each([['an automatic reply', { 'auto-submitted': 'auto-replied' }], ['list mail', { 'list-id': '<news.acme.com>' }], ['bulk mail', { precedence: 'bulk' }]])('%s costs no lookup and its body is never fetched', async (_why, extra) => {
+  it.each([['an automatic reply', { 'auto-submitted': 'auto-replied' }], ['list mail', { 'list-id': '<news.acme.com>' }], ['Google Group mail', { precedence: 'list' }]])('%s costs no lookup and its body is never fetched', async (_why, extra) => {
     const p = provider([reply({ headers: { 'in-reply-to': '<out-1@mail.gmail.com>', ...extra } })]);
     expect(await run(p)).toMatchObject({ scanned: 1, replies: 0 });
     expect(p.getSentRecipients).not.toHaveBeenCalled();
@@ -229,6 +229,16 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
   });
 
   it.each([
+    ['ENG-3401 AR: "not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
+    ['ENG-3401 AR: a person complaining about auto-responses', 'Please stop these auto-response emails'],
+    ['ENG-3401 AR: Precedence: bulk alone (a ticket system or list tool on mail a person sent) is no proof', 'ok', { precedence: 'bulk' }],
+    ['ENG-3401 AR: X-Auto-Response-Suppress: All alone is no proof', 'ok', { 'x-auto-response-suppress': 'All' }],
+  ])('a person\'s reply counts and the stop is recorded: %s', async (_n, bodyText, headers: Record<string, string> = {}) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', ...headers } })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
     ['a person\'s own absence line with an answer (ENG-3401 AR edge 7)', "I'm out of the office until Jan 5, but yes, interested."],
     ['the same sentence alone: no machine label and no header, so a person wrote it', "Hi, I'm out of the office this week with limited access to email."],
   ])('a first-person "out of the office" in the text is a reply, and the stop rule records it (%s)', async (_n, bodyText) => {
@@ -244,7 +254,7 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['a colleague or assistant from another address', { from: 'asst@acme.com', fromHeaders: ['asst@acme.com'] }], ['a plus or alias address', { from: 'pat+x@acme.com', fromHeaders: ['pat+x@acme.com'] }],
     ['a stranger who got it forwarded', { from: 'eve@evil.example', fromHeaders: ['eve@evil.example'] }], ['a forged sender', { authenticationResults: AUTH.replace('dmarc=pass', 'dmarc=fail') }],
     ['an out of office with headers', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-replied' } }], ['an out of office known only by its subject', { subject: 'Abwesenheitsnotiz: Idea' }],
-    ['a ticket system', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', precedence: 'bulk' } }], ['a read receipt', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'content-type': 'multipart/report; report-type=disposition-notification' } }],
+    ['a read receipt', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'content-type': 'multipart/report; report-type=disposition-notification' } }],
     ['a bounce', { from: 'mailer-daemon@googlemail.com', fromHeaders: ['mailer-daemon@googlemail.com'] }], ['a spam-filter challenge from the filter', { from: 'verify@filter.example', fromHeaders: ['verify@filter.example'] }],
     ['list mail', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'list-id': '<x>' } }], ['a calendar answer to an invitation of ours', { subject: 'Accepted: Call', headers: { 'in-reply-to': '<invite@x>' } }], ['mail in Spam', { labelIds: ['SPAM'] }],
   ])('%s stops nobody', async (_n, over) => {

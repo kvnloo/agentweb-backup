@@ -980,6 +980,24 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
+  it.each([
+    ['"not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
+    ['a complaint about auto-responses', 'Please stop these auto-response emails'],
+  ])('ENG-3401 AR B1: mark: %s is a reply the stop rule records (the words do not open the text as a label)', async (_n, body) => {
+    replyWith(body);
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, replyId: 'gm-2' });
+  });
+
+  it('ENG-3401 AR B1: mark: "Automatic reply: I am away" opening the text records no stop', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Automatic reply: I am away until Monday.');
+    await sendStep1ThenRunStep2();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+
   it('ENG-3401 AR: mark: an automatic reply known by a machine label in its text, or by a header, records no stop', async () => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
     replyWith('This is an automated response: I am away until Monday.');
