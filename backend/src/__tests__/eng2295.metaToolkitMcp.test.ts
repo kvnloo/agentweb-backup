@@ -55,6 +55,29 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.result.serverInfo.name).toBe('agentweb-meta-toolkit');
   });
 
+  it('starts authenticated instructions with the decision rule', async () => {
+    mockAuthenticate.mockResolvedValue({ userId: 'u1' });
+    const res = await rpc({ jsonrpc: '2.0', id: 31, method: 'initialize' }, 'Bearer example').expect(200);
+    expect(res.body.result.instructions).toMatch(/^Use Zoma /);
+    expect(res.body.result.instructions).toContain('Call zoma_status first.');
+  });
+
+  it('serves a short skill with setup guidance and a live tool index', async () => {
+    const res = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    expect(res.text).toMatch(/^---\nname: zoma-ads\n[\s\S]*?\n---\n\n## When to use Zoma/);
+    expect(res.text).toContain('meta_get_insights');
+    expect(res.text).toContain('POST https://api.agentweb.pro/api/zoma/setup');
+  });
+
+  it('returns a tool result for explicit authenticated account recovery, not an auth challenge', async () => {
+    const error = new MockAuthError('No usable Meta ad account is connected.', 403);
+    mockHandle.mockRejectedValueOnce(Object.assign(error, { connectionRecovery: { error: 'not_connected', platform: 'meta' } }));
+    const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'list_meta_ads_campaigns' } }, 'Bearer example').expect(200);
+    expect(res.headers['www-authenticate']).toBeUndefined();
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.parse(res.body.result.content[0].text)).toMatchObject({ error: 'not_connected', next_tool: 'zoma_status' });
+  });
+
   it('notifications get 202 with no body', async () => {
     const res = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' }).expect(202);
     expect(res.text).toBe('');
@@ -308,7 +331,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.headers['content-type']).toMatch(/text\/markdown/);
     expect(res.text).toContain('zoma_status');
     expect(res.text).toContain('preview_token');
-    expect(res.text).toContain('always created PAUSED');
+    expect(res.text).toContain('Enabling delivery is a separate preview and approval.');
+    await request(app).get('/api/meta-toolkit/reference.md').expect(200);
     expect(mockAuthenticate).not.toHaveBeenCalled();
   });
 });
