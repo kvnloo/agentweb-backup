@@ -8,7 +8,7 @@
  */
 import type { DripSequence, HeldSend, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { classifyReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
@@ -423,17 +423,11 @@ export function evaluateSentThread(
     const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
       ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
       : m.subject;
-    // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
-    // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
+    // The shared classifier (dripInboundReplyClassifier.ts) decides, on machine evidence only. It already ignores what is set on ordinary human mail: an
+    // X-Auto-Response-Suppress without `All` (Outlook and helpdesks put it there) and Precedence: list (what a Google Group adds to a person's reply).
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
-    // Only a Precedence of `list` and an X-Auto-Response-Suppress that is not `All` are set on ordinary human mail; Precedence: bulk / junk / auto_reply and `All` are an auto-responder's.
-    const headerText = (v: unknown) => [v ?? ''].flat().join(' ').trim();
-    const headers = fromLeadOrAnswer
-      ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
-      : m.headers;
-    const forClassifier = { ...m, headers, subject: classifierSubject };
-    const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
-    if (kind === 'bounce') {
+    const { cls } = classifyReply({ ...m, subject: classifierSubject, subjectScope: 'own' });
+    if (cls === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
       const report = cap(m.deliveryStatusText);
       if (/^action:\s*(?:delivered|relayed|expanded)\b/im.test(report) && !/^action:\s*(?:failed|delayed)\b/im.test(report)) continue;
@@ -445,19 +439,19 @@ export function evaluateSentThread(
       if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'unknown') unknownBounceIds.push(m.id); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m, [own, sent?.from ?? ''].filter(Boolean))) proven = true; why.push(`bounce:${m.id}`); }
       continue;
     }
-    if (kind === 'auto_reply') continue;
-    // Out-of-office wording in the BODY alone is not enough to ignore a message from the lead or one that answers ours ("Interested, but I'm out of the office until Jan 5,
-    // call me then"; "Remove me. Is this an auto-reply bot?"): only an auto header or an out-of-office SUBJECT says a machine wrote it. Stopping for a rare responder that
-    // has neither is safe; sending the next step to someone who answered is the bug this exists to prevent.
-    if (kind === 'out_of_office' && (!fromLeadOrAnswer || classifierReasons.includes('ooo_subject'))) continue; // otherwise it falls through and counts as a reply below
+    // An automatic reply (by a header or an out-of-office SUBJECT) or a receipt ("Read:" with no words of their own, a read report) is not the lead answering.
+    // Out-of-office wording in the BODY alone does not drop a message from the lead or one that answers ours ("Interested, but I'm out of the office until
+    // Jan 5, call me then"; "Remove me. Is this an auto-reply bot?"): the classifier calls it `human`. Stopping for a rare responder that has no header and no
+    // such subject is safe; sending the next step to someone who answered is the bug this exists to prevent. A calendar accept or decline counts (D7).
+    if (cls === 'auto_reply' || cls === 'receipt') continue;
 
     // 'unknown' (an image-only or bottom-posted reply has no readable new text) still counts: it is
     // not an auto-reply, and stopping is the safe reading. Someone else in the thread counts only
     // when their message answers ours, which covers a lead replying from a second address.
-    if (addressOf(m.from) === to || answersOurs) {
+    if (fromLeadOrAnswer) {
       replied = true;
       replyIds.push(m.id);
-      why.push(`reply:${m.id}:${kind}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
+      why.push(`reply:${m.id}:${cls}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
     }
   }
 

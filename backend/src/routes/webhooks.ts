@@ -5,6 +5,7 @@ import { WebhookRequiredHeaders } from 'svix';
 import { webhookService, ResendWebhookEvent } from '../services/webhookService';
 import { emitResendEngagementSignal } from '../services/serverSignalEmitter';
 import { emailEventsDb } from '../services/emailEventsDb';
+import { classifyResendReply } from '../services/resendReplyClass';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { crmDb, userDb, tempEmailDb } from '../services/db';
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -407,6 +408,15 @@ router.post('/resend', async (req: express.Request, res: express.Response) => {
       case 'email.received': {
         const toAddresses = Array.isArray(event.data.to) ? event.data.to : [event.data.to];
         console.log(`Email received: ${event.data.email_id} from ${event.data.from} to ${toAddresses.join(', ')}`);
+        // ENG-3401 (AR): is it a person's reply or a machine's (an automatic reply, a bounce, a receipt)? Read after this webhook is answered (no wait,
+        // so Resend does not retry and duplicate) and stored on the event; until then, and if the read fails, the reply counts (dripEngagementExit).
+        if (!isEmmaEvent) {
+          void classifyResendReply(eventId, event.data, {
+            getReceivedEmailContent: (id) => resendService.getReceivedEmailContent(id),
+            setReplyClass: (id, verdict) => emailEventsDb.setReplyClass(id, verdict),
+            log: (line) => console.log(line),
+          });
+        }
         if (emmaEmailService.isEmmaEmail(toAddresses)) {
           // Process asynchronously - don't block webhook response
           void (async () => {

@@ -3,18 +3,22 @@
  * drip enrollment — gating opens/clicks on dripEngagementClassifier so link
  * scanners and image proxies no longer exit a lead.
  *
- * Pure: takes the already-fetched emailEvents rows, no I/O. Replies are never
- * classified (an inbound email is a human act). When the send time is unknown
+ * Pure: takes the already-fetched emailEvents rows, no I/O. A reply (email.received) counts unless
+ * the Resend webhook stored a class saying a machine wrote it (`replyClass` bounce, auto_reply or
+ * receipt, from dripInboundReplyClassifier, ENG-3401 AR); a reply with no class (not yet read, or the
+ * read failed) counts, because a person's reply is never to be lost. When the send time is unknown
  * the classifier cannot judge the event, so we fall back to the pre-ENG-2548
  * behaviour (the event exits) rather than silently keeping a live lead enrolled.
  */
 import { classifyEngagementEvent, ClassifyReason, EngagementEvent } from './dripEngagementClassifier';
+import { NOT_A_REPLY, type ReplyClass } from './dripInboundReplyClassifier';
 
 export type EngagementExitCondition = 'opened' | 'clicked' | 'replied';
 
 export interface SuppressedEngagement {
   event: any;
-  reason: ClassifyReason;
+  /** Why an open or click was a machine's, or (for a reply) the class a machine's reply was given. */
+  reason: ClassifyReason | ReplyClass;
 }
 
 export interface EngagementExitDecision {
@@ -59,7 +63,10 @@ export function selectEngagementExitTrigger(
 
   for (let i = 0; i < inWindow.length; i++) {
     const e = inWindow[i];
-    if (wanted.includes('replied') && e.eventType === 'email.received') return { trigger: e, suppressed };
+    if (wanted.includes('replied') && e.eventType === 'email.received') {
+      if (NOT_A_REPLY.has(e?.replyClass)) { suppressed.push({ event: e, reason: e.replyClass }); continue; }
+      return { trigger: e, suppressed };
+    }
     const isOpen = wanted.includes('opened') && e.eventType === 'email.opened';
     const isClick = wanted.includes('clicked') && e.eventType === 'email.clicked';
     if (!isOpen && !isClick) continue;
