@@ -1,4 +1,4 @@
-import { executeRun, type EngineDeps } from "./smartleadPushEngine";
+import { executeRun, RETRY_BATCH_PREFIX, type EngineDeps } from "./smartleadPushEngine";
 import { buildPreview, PreviewError, type PreviewDeps, type PreviewResult } from "./smartleadPushPreview";
 import { verifyPushToken } from "./smartleadPushToken";
 import { campaignStatusDecision, preflightSequence } from "./smartleadPreflight";
@@ -650,9 +650,13 @@ export class SmartleadPushService {
         isDisabled: () => !this.deps.enabled(),
         // ENG-3401: asked before every batch. The account-level outreach pause of the pusher, the connection's owner or the list's owner pauses the
         // run (the pause reason is the pause code); the person resumes it after outreach is resumed.
-        stillPermitted: async () =>
-          (await this.deps.outreachPaused([run.pushedBy, run.keyOwnerId, (list as { userId?: string }).userId].filter((id): id is string => typeof id === "string" && id !== "")))
-          ?? (run.pushedBy !== run.keyOwnerId ? await this.sharingVerdict(run) : null),
+        // A pause that could not be checked (after one retry) is not recorded as a pause: the batch fails and is tried again after the usual backoff,
+        // so a passing read error never needs anybody to resume the run.
+        stillPermitted: async () => {
+          const pauseCode = await this.deps.outreachPaused([run.pushedBy, run.keyOwnerId, (list as { userId?: string }).userId].filter((id): id is string => typeof id === "string" && id !== ""));
+          if (pauseCode === "outreach_pause_unverified") return `${RETRY_BATCH_PREFIX}${pauseCode}`;
+          return pauseCode ?? (run.pushedBy !== run.keyOwnerId ? await this.sharingVerdict(run) : null);
+        },
         onSmartleadError: error => { void this.deps.reportFailure(resolved, error).catch(() => undefined); },
         sleep: ms => this.deps.sleep(ms),
         now: () => this.deps.now(),

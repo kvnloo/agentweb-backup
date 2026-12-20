@@ -1,7 +1,7 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth';
-import { cleanReason, getPauseStatus, pauseOutreach, unpauseAllowance, unpauseOutreach, type Actor, type PauseStatus } from '../services/outreachPause';
+import { actorFromRequest, cleanReason, getPauseStatus, pauseOutreach, unpauseAllowance, unpauseOutreach, type Actor, type PauseStatus } from '../services/outreachPause';
 
 /**
  * ENG-3401: the account-level outreach pause (services/outreachPause.ts has the rules).
@@ -13,18 +13,14 @@ import { cleanReason, getPauseStatus, pauseOutreach, unpauseAllowance, unpauseOu
 const router = express.Router();
 router.use(authenticateToken);
 
-const perUser = (req: any) => `${String(req.user?.userId ?? 'anonymous')}:${req.isSelfCall === true ? 'agent' : 'ui'}`;
+const perUser = (req: any) => `${String(req.user?.userId ?? 'anonymous')}:${req.isSelfCall === true ? 'agent' : req.delegateInfo?.isDelegated === true ? 'delegate' : 'ui'}`; // a delegate session never uses up the owner's changes
 const changeLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, keyGenerator: perUser, validate: { keyGeneratorIpFallback: false },
   message: { error: 'Too many changes. Try again in a few minutes.', code: 'rate_limited' },
 });
 
 /** Who is changing it, as the audit records it. A delegate session is recorded as the staff member behind it. */
-export function actorOf(req: AuthenticatedRequest): Actor {
-  if (req.isSelfCall) return { userId: req.user.userId, email: req.user.email, kind: 'agent', via: req.isOutsideAgentCall ? 'api_key' : 'mcp' };
-  if (req.delegateInfo?.isDelegated) return { userId: req.delegateInfo.adminUserId, email: req.delegateInfo.adminEmail, kind: 'human', via: 'delegated' };
-  return { userId: req.user.userId, email: req.user.email, kind: 'human', via: 'session' };
-}
+export const actorOf = (req: AuthenticatedRequest): Actor => actorFromRequest(req as any);
 
 const caller = (req: AuthenticatedRequest) => ({
   userId: req.user.userId,
@@ -63,7 +59,7 @@ router.post('/pause', changeLimiter, wrap(async (req, res) => {
   const reason = cleanReason(req.body?.reason);
   if (!reason) return void res.status(400).json({ error: 'Say why outreach is being paused (reason).', code: 'reason_required' });
   const status = await pauseOutreach(req.user.userId, actorOf(req), reason);
-  res.json(view(status));
+  res.json(view(status, { changed: status.changed }));
 }));
 
 router.post('/unpause', changeLimiter, wrap(async (req, res) => {
