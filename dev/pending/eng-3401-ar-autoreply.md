@@ -25,4 +25,6 @@ the reply's, and `reply_message` carries no headers, so there is no machine evid
 route: Smartlead's own reply category (its out-of-office category on the lead) once it is confirmed on a real account.
 
 Known race: a Resend reply is classified in the background after the webhook answers. If the drip worker reads the event before the class is stored
-(normally under a second; the read is paced and times out at 20 s), that pass treats it as a reply, which is the safe side.
+(normally under a second; the read times out at 20 s), that pass treats it as a reply, which is the safe side. The read never holds up a send:
+it takes the shared Resend rate window only when it is free and no send is waiting, books nothing ahead, and is skipped (the reply counts) when a
+send is queued or its 20 s deadline would pass. In a large burst of inbound mail most replies are therefore not classified and count.
