@@ -641,4 +641,32 @@ describe('dripSequenceWorker - the account-level outreach pause (ENG-3401)', () 
     expect(stats.errors).toBe(0);
     expect(heldMinutes()).toBeLessThan(36);
   });
+
+  it('the hold is written only while this pass still holds the enrollment (its guard), like every other hold', async () => {
+    mockDb.getAllDueEnrollments.mockResolvedValue([emailEnrollment as any]);
+    mockDb.getSequence.mockResolvedValue(emailSequence as any);
+    pause.assertOutreachNotPaused.mockRejectedValueOnce(new pause.OutreachPausedError('sequence'));
+    await processDueEnrollments();
+    expect(mockDb.snoozeEnrollment.mock.calls[0][5]).toEqual(expect.objectContaining({ step: emailEnrollment.currentStep }));
+  });
+
+  it('after a resume, a held enrollment sends only its current step and the next one keeps its full delay: no catch-up burst of later steps', async () => {
+    const twoSteps = { ...emailSequence, steps: [...emailSequence.steps, { stepId: 'step-2', stepNumber: 2, name: 'Follow up', channel: 'email', delayDays: 3, subject: 'Re', bodyHtml: '<p>Re</p>' }] };
+    const overdue = { ...emailEnrollment, nextSendAt: '2026-01-02T00:00:00Z' }; // held for weeks: long overdue
+    mockDb.getAllDueEnrollments.mockResolvedValue([overdue as any]);
+    mockDb.getSequence.mockResolvedValue(twoSteps as any);
+    mockCrmDb.getLeadById.mockResolvedValue(activeLead as any);
+    pause.assertOutreachNotPaused.mockRejectedValueOnce(new pause.OutreachPausedError('sequence'));
+    expect((await processDueEnrollments()).sent).toBe(0); // paused: held
+
+    mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'msg-1' });
+    mockDb.advanceEnrollment.mockResolvedValue(true as any);
+    const before = Date.now();
+    const stats = await processDueEnrollments(); // resumed
+    expect(stats.sent).toBe(1);
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    const [, nextStep, nextSendAt] = mockDb.advanceEnrollment.mock.calls[0];
+    expect(nextStep).toBe(1);
+    expect(Date.parse(nextSendAt as string) - before).toBeGreaterThanOrEqual(3 * 24 * 3600 * 1000 - 1000);
+  });
 });
