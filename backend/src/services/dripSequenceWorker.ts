@@ -1748,6 +1748,8 @@ async function checkExitConditions(
         emailEverSent: !!(enrollment as any).lastEmailSentAt,
       });
       for (const s of suppressed) {
+        // A reply a machine wrote (ENG-3401 AR) was logged once, when the webhook classified it (resendReplyClass): not again on every pass.
+        if (s.event?.eventType === 'email.received') continue;
         const detail = s.event?.data?.click || s.event?.data?.open || {};
         console.warn('[dripWorker] suspected_machine_engagement', JSON.stringify({
           enrollmentId: enrollment.enrollmentId,

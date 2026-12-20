@@ -423,8 +423,8 @@ export function evaluateSentThread(
     const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
       ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
       : m.subject;
-    // The shared classifier (dripInboundReplyClassifier.ts) decides, on machine evidence only. It already ignores what is set on ordinary human mail: an
-    // X-Auto-Response-Suppress without `All` (Outlook and helpdesks put it there) and Precedence: list (what a Google Group adds to a person's reply).
+    // The shared classifier (dripInboundReplyClassifier.ts) decides, on machine evidence only. It ignores what is set on mail people send:
+    // X-Auto-Response-Suppress (Outlook, helpdesks, CRMs) and Precedence: list or bulk (a Google Group or a Mailman list adds them to a person's reply).
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
     const { cls } = classifyReply({ ...m, subject: classifierSubject, subjectScope: 'own' });
     if (cls === 'bounce') {

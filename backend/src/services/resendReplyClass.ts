@@ -6,9 +6,14 @@
  * fails, nothing is stored and the reply keeps counting: a person's reply is never lost to a failed read.
  */
 import { classifyReply, type ReplyClassification } from './dripInboundReplyClassifier';
+import { replyForAlert } from './lemlistEvents';
+
+/** An html body is cut to this before it is read (a stranger writes it). */
+const MAX_HTML = 200 * 1024;
 
 export interface ResendReplyClassDeps {
-  getReceivedEmailContent(emailId: string): Promise<{ text?: string; html?: string; headers?: Record<string, unknown> } | null>;
+  /** One paced API call (resendService.getReceivedEmailForClassify). */
+  getReceivedEmail(emailId: string): Promise<{ text?: string; html?: string; headers?: Record<string, unknown> } | null>;
   setReplyClass(eventId: string, verdict: ReplyClassification): Promise<void>;
   log(line: string): void;
 }
@@ -28,7 +33,7 @@ export async function classifyResendReply(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const content = await Promise.race([
-      deps.getReceivedEmailContent(emailId),
+      deps.getReceivedEmail(emailId),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), timeoutMs); }),
     ]);
     if (!content) {
@@ -39,7 +44,9 @@ export async function classifyResendReply(
       headers: content.headers && typeof content.headers === 'object' ? content.headers : null,
       from: typeof data.from === 'string' ? data.from : '',
       subject: typeof data.subject === 'string' ? data.subject : '',
-      bodyText: typeof content.text === 'string' ? content.text : '',
+      // An html-only message: the person's own words above the quoted part (the same reading the reply alerts use), so an html-only "Read:" is a receipt
+      // only when it holds nothing of the person's own.
+      bodyText: typeof content.text === 'string' && content.text.trim() ? content.text : typeof content.html === 'string' ? (replyForAlert(content.html.slice(0, MAX_HTML)) ?? '') : '',
       // Our sent subject is not known here, so only a label at the start of theirs counts (dripInboundReplyClassifier, rule 5).
       subjectScope: 'unknown',
     });
