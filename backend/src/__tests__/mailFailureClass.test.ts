@@ -227,6 +227,11 @@ describe('keys (design v2.4, section 1.2)', () => {
     expect(incompleteSendProvider(sends)).toBe('outlook');
     expect(mailboxHoldKeyOf({ heldReason: 'message_unreadable', heldDetail: 'send_record_incomplete', emailSends: sends })).toBe('message|outlook|-');
     expect(mailboxHoldKeyOf({ heldReason: 'linkedin_account_unreadable', heldDetail: 'missing', heldAccount: { provider: 'linkedin', accountId: 'own-1', label: 'x' } })).toBe('disconnected|linkedin|own-1');
+    // A LinkedIn hold with no account is still LinkedIn's (review M1)
+    expect(mailboxHoldKeyOf({ heldReason: 'linkedin_account_unreadable', heldDetail: 'missing' })).toBe('disconnected|linkedin|-');
+    expect(mailboxHoldKeyOf({ heldReason: 'linkedin_account_unreadable', heldDetail: 'account_error' })).toBe('busy|linkedin|-');
+    expect(mailboxHoldKeyOf({ heldReason: 'message_unreadable', heldDetail: 'linkedin_conversation' })).toBe('message|linkedin|-');
+    expect(mailboxHoldKeyOf({ heldReason: 'message_unreadable', heldDetail: 'thread_missing' })).toBe('message|-|-');
     expect(mailboxHoldKeyOf({ heldReason: 'sender_not_allowed' })).toBeNull();
     expect(mailboxHoldKeyOf({ heldReason: 'mailbox_unreadable' })).toBeNull(); // legacy: never told about (rewritten by its next hold)
   });

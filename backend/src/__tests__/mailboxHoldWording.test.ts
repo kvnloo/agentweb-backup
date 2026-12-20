@@ -3,7 +3,7 @@
  * deliberate, and checks the label rules (never an opaque account id).
  */
 import {
-  FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, MAILBOX_HOLD_EMAIL_FOOTER, labelFromAccountRecord, mailboxHoldEmail, mailboxHoldLine, mailboxHoldSubject, mailboxLabel,
+  FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, MAILBOX_HOLD_EMAIL_FOOTER, labelFromAccountRecord, mailboxHoldEmail, mailboxHoldLine, mailboxHoldSubject, mailboxLabel, sequenceNameList,
 } from '../services/mailboxHoldWording';
 
 const gmail = (cls: any, label = 'owner@acme.com') => ({ cls, provider: 'gmail' as const, label });
@@ -50,20 +50,32 @@ describe('the paragraph per class (no lead count)', () => {
   });
 });
 
-describe('subject and email', () => {
-  it('one sequence naming its mailbox; several sequences', () => {
-    expect(mailboxHoldSubject([{ sequenceName: 'Q1', holds: [gmail('disconnected')] }])).toBe('Your sequence "Q1" is waiting: we can\'t check owner@acme.com for replies');
-    expect(mailboxHoldSubject([{ sequenceName: 'Q1', holds: [gmail('busy')] }, { sequenceName: 'Q2', holds: [gmail('message')] }]))
+describe('subject and email (one paragraph per problem, naming every sequence it holds leads in)', () => {
+  const one = (name: string, hold: any) => ({ hold, sequenceNames: [name] });
+  it('one sequence naming its mailbox; several sequences on several mailboxes (the design\'s two)', () => {
+    expect(mailboxHoldSubject([one('Q1', gmail('disconnected'))])).toBe('Your sequence "Q1" is waiting: we can\'t check owner@acme.com for replies');
+    expect(mailboxHoldSubject([one('Q1', gmail('busy')), one('Q2', gmail('disconnected', 'b@acme.com'))]))
       .toBe('2 of your sequences are waiting: we can\'t check your mailboxes for replies');
   });
-  it('not in the design (flagged for the owner): no mailbox to name, or several mailboxes in one sequence', () => {
-    expect(mailboxHoldSubject([{ sequenceName: 'Q1', holds: [{ cls: 'reply_record_unavailable', provider: 'none', label: FALLBACK_MAILBOX_LABEL }, gmail('message')] }]))
+  it('not in the design (flagged for the owner): no mailbox to name; several mailboxes in one sequence; several sequences on one mailbox, or naming none', () => {
+    expect(mailboxHoldSubject([one('Q1', { cls: 'reply_record_unavailable', provider: 'none', label: FALLBACK_MAILBOX_LABEL }), one('Q1', gmail('message'))]))
       .toBe('Your sequence "Q1" is waiting: we can\'t check some leads for replies');
-    expect(mailboxHoldSubject([{ sequenceName: 'Q1', holds: [gmail('busy'), gmail('disconnected', 'b@acme.com')] }]))
+    expect(mailboxHoldSubject([one('Q1', gmail('busy')), one('Q1', gmail('disconnected', 'b@acme.com'))]))
       .toBe('Your sequence "Q1" is waiting: we can\'t check your mailboxes for replies');
+    expect(mailboxHoldSubject([{ hold: gmail('disconnected'), sequenceNames: ['Q1', 'Q2', 'Q3'] }]))
+      .toBe('3 of your sequences are waiting: we can\'t check owner@acme.com for replies');
+    expect(mailboxHoldSubject([one('Q1', gmail('message')), one('Q2', { cls: 'reply_record_unavailable', provider: 'none', label: FALLBACK_MAILBOX_LABEL })]))
+      .toBe('2 of your sequences are waiting: we can\'t check some leads for replies');
   });
-  it('busy and unknown on one mailbox are said once; the footer ends the email', () => {
-    const { paragraphs } = mailboxHoldEmail([{ sequenceName: 'Q1', holds: [gmail('busy'), gmail('unknown'), gmail('message')] }]);
+  it('one problem in three sequences is one paragraph naming the three; past five, "and N more sequences" (not in the design)', () => {
+    const { paragraphs } = mailboxHoldEmail([{ hold: gmail('disconnected'), sequenceNames: ['Q1', 'Q2', 'Q3'] }]);
+    expect(paragraphs[0]).toMatch(/^Leads in "Q1", "Q2" and "Q3" that were emailed from owner@acme\.com are on hold/);
+    expect(sequenceNameList(['A', 'B'])).toBe('"A" and "B"');
+    expect(sequenceNameList(['A', 'A'])).toBe('"A"');
+    expect(sequenceNameList(['A', 'B', 'C', 'D', 'E', 'F', 'G'])).toBe('"A", "B", "C", "D", "E" and 2 more sequences');
+  });
+  it('two problems with one text are said once; the footer ends the email', () => {
+    const { paragraphs } = mailboxHoldEmail([one('Q1', gmail('busy')), one('Q1', gmail('unknown')), one('Q1', gmail('message'))]);
     expect(paragraphs).toHaveLength(3);
     expect(paragraphs[2]).toBe(MAILBOX_HOLD_EMAIL_FOOTER);
   });

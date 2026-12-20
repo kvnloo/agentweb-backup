@@ -202,7 +202,8 @@ describe('dripSequenceWorker - sender daily-limit handling (ENG-265)', () => {
 
     expect(stats.errors).toBe(1);
     expect(mockDb.snoozeEnrollment).not.toHaveBeenCalled();
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-email-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) }), true); // ENG-3261: only this pass's own claim
+    // ENG-3401 B1-M: the release now says whether the pass's reply checks completed (true here: the error came after them), so a hold ends only then.
   });
 
   it('does not snooze on a successful send — advances normally', async () => {

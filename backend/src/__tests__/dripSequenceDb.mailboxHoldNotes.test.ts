@@ -68,8 +68,7 @@ describe('the problems noted on the sequence', () => {
 
   it('told in the last week: kept, not held, with how it ended and lastToldAt; a new episode resets since and drops toldAt, keeps lastToldAt and endedBy', async () => {
     await dripSequenceDb.noteMailboxHold('s1', KEY, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
-    const lease = (await dripSequenceDb.claimMailboxHoldEmail('s1'))!;
-    await dripSequenceDb.markMailboxHoldsTold('s1', lease, [KEY]);
+    await dripSequenceDb.markMailboxHoldsTold('s1', [KEY]);
     expect(seqItem().mailboxHolds[KEY]).toMatchObject({ toldAt: '2026-12-20T00:00:00.000Z', lastToldAt: '2026-12-20T00:00:00.000Z', held: true });
     at('2026-12-21T00:00:00.000Z');
     await dripSequenceDb.clearMailboxHold('s1', KEY, 'clean_read');
@@ -84,8 +83,7 @@ describe('the problems noted on the sequence', () => {
 
   it('told more than a week ago: an ended episode is removed outright (nothing left to remember)', async () => {
     await dripSequenceDb.noteMailboxHold('s1', KEY, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
-    const lease = (await dripSequenceDb.claimMailboxHoldEmail('s1'))!;
-    await dripSequenceDb.markMailboxHoldsTold('s1', lease, [KEY]);
+    await dripSequenceDb.markMailboxHoldsTold('s1', [KEY]);
     jest.setSystemTime(Date.now() + MAILBOX_HOLD_RETELL_MS + 1000);
     await dripSequenceDb.clearMailboxHold('s1', KEY, 'good_read');
     expect(seqItem().mailboxHolds).toEqual({});
@@ -100,51 +98,54 @@ describe('the problems noted on the sequence', () => {
 
   it('marking told touches only keys still there', async () => {
     await dripSequenceDb.noteMailboxHold('s1', KEY, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
-    const lease = (await dripSequenceDb.claimMailboxHoldEmail('s1'))!;
-    await dripSequenceDb.markMailboxHoldsTold('s1', lease, [KEY, 'busy|gmail|gone']);
+    await dripSequenceDb.markMailboxHoldsTold('s1', [KEY, 'busy|gmail|gone']);
     expect(Object.keys(seqItem().mailboxHolds)).toEqual([KEY]);
   });
 });
 
-describe('the email lease (its own attribute)', () => {
-  it('one claim at a time; after the email, none for 24 hours; a claim that never finished is retried after an hour (test 15, 16)', async () => {
-    const lease = await dripSequenceDb.claimMailboxHoldEmail('s1');
-    expect(lease).toBeTruthy();
-    expect(await dripSequenceDb.claimMailboxHoldEmail('s1')).toBeNull(); // a second instance
-    jest.setSystemTime(Date.now() + 61 * 60_000);
-    const retry = await dripSequenceDb.claimMailboxHoldEmail('s1'); // the first email failed: retried after the hour
-    expect(retry).toBeTruthy();
-    await dripSequenceDb.markMailboxHoldsTold('s1', retry!, []);
-    jest.setSystemTime(Date.now() + 23 * 3600_000);
-    expect(await dripSequenceDb.claimMailboxHoldEmail('s1')).toBeNull();
-    jest.setSystemTime(Date.now() + 2 * 3600_000);
-    expect(await dripSequenceDb.claimMailboxHoldEmail('s1')).toBeTruthy();
+describe('the owner claim per problem (a claim# row, not on the sequence)', () => {
+  const claimRow = (owner = 'u1', key = KEY) => fake().items(ENR).find((r: any) => r.enrollmentId === `claim#mailbox-hold#${owner}#${key}`);
+  const WEEK = MAILBOX_HOLD_RETELL_MS;
+
+  it('one claim at a time (two servers, or two sequences of the owner); one that never finished is retried after an hour (tests 15, 16)', async () => {
+    const lease = await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK);
+    expect(lease).toBe(new Date(Date.now() + 3600_000).toISOString());
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeNull();
+    jest.setSystemTime(Date.now() + 59 * 60_000);
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeNull();
+    jest.setSystemTime(Date.now() + 2 * 60_000);
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeTruthy(); // the first email failed: retried after the hour
   });
 
-  it('the disconnection lease is its own: taken while the other is, each released by its own email; a plain lease string is the other one', async () => {
-    const any = await dripSequenceDb.claimMailboxHoldEmail('s1');
-    const disc = await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection');
-    expect(any).toBeTruthy();
-    expect(disc).toBeTruthy();
-    expect(await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection')).toBeNull();
-    await dripSequenceDb.markMailboxHoldsTold('s1', { disconnection: disc! }, []);
-    expect(seqItem().mailboxHoldDisconnectEmailAt).toBe(new Date(Date.now() + DAY).toISOString());
-    expect(seqItem().mailboxHoldEmailAt).toBe(any); // untouched: still the hour's lease
-    await dripSequenceDb.markMailboxHoldsTold('s1', any!, []);
-    expect(seqItem().mailboxHoldEmailAt).toBe(new Date(Date.now() + DAY).toISOString());
-    // a stale lease (another instance's) never moves either
+  it('told: not again for a week (or the given window); the lease is given up; only the lease holder marks it', async () => {
+    const lease = (await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK))!;
+    await dripSequenceDb.markOwnerMailboxHoldTold('u1', KEY, 'not-my-lease');
+    expect(claimRow()).not.toHaveProperty('toldAt');
+    await dripSequenceDb.markOwnerMailboxHoldTold('u1', KEY, lease);
+    expect(claimRow()).toEqual({ enrollmentId: `claim#mailbox-hold#u1#${KEY}`, toldAt: new Date(Date.now()).toISOString() });
     jest.setSystemTime(Date.now() + 2 * DAY);
-    const fresh = await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection');
-    await dripSequenceDb.markMailboxHoldsTold('s1', { disconnection: disc!, any: any! }, []);
-    expect(seqItem().mailboxHoldDisconnectEmailAt).toBe(fresh);
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeNull();
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, DAY)).toBeTruthy(); // a new disconnection after a reconnect: a day
+    jest.setSystemTime(Date.now() + WEEK); // that lease is long out, and the last told is over a week old
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeTruthy();
+  });
+
+  it('per owner and per problem: another mailbox, another owner, are claimed apart', async () => {
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeTruthy();
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', 'disconnected|gmail|b@y.com', WEEK)).toBeTruthy();
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u2', KEY, WEEK)).toBeTruthy();
+  });
+
+  it('a claim row is in no index and never read as an enrollment', async () => {
+    await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK);
+    expect(claimRow()).not.toHaveProperty('sequenceId');
+    expect(claimRow()).not.toHaveProperty('status');
+    expect((await dripSequenceDb.listActiveEnrollmentsForHoldCheck('s1')).items).toEqual([]);
   });
 
   it('a sender-refusal email sent today does not stop the mailbox email (test 17)', async () => {
-    const sender = await dripSequenceDb.claimSenderRefusalEmail('s1');
-    expect(sender).toBeTruthy();
-    expect(await dripSequenceDb.claimMailboxHoldEmail('s1')).toBeTruthy();
-    expect(seqItem()).toHaveProperty('senderRefusalEmailAt');
-    expect(seqItem()).toHaveProperty('mailboxHoldEmailAt');
+    expect(await dripSequenceDb.claimSenderRefusalEmail('s1')).toBeTruthy();
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeTruthy();
   });
 });
 
@@ -224,6 +225,15 @@ describe('the enrollment: heldAt, holdStartedAt, heldDetail, heldAccount', () =>
     expect(row()).toMatchObject({ holdStartedAt: '2026-12-20T00:00:00.000Z' });
   });
 
+  it('an error before the reply checks releases the claim alone: the hold and its clock stay (review minor)', async () => {
+    at('2026-12-17T00:00:00.000Z');
+    await hold('mailbox_busy', { account: A });
+    fake().seed(ENR, { ...row(), claimedAt: '2026-12-17T01:00:00.000Z' });
+    await dripSequenceDb.releaseEnrollmentClaim('e1', undefined, false);
+    expect(row()).toMatchObject({ heldReason: 'mailbox_busy', heldAt: '2026-12-17T00:00:00.000Z', holdStartedAt: '2026-12-17T00:00:00.000Z', heldAccount: A });
+    expect(row()).not.toHaveProperty('claimedAt');
+  });
+
   it('a step that goes out, or an exit, removes every hold field', async () => {
     await hold('mailbox_disconnected', { detail: 'regex', account: A });
     await dripSequenceDb.advanceEnrollment('e1', 2, NEXT, 'email', true);
@@ -233,7 +243,7 @@ describe('the enrollment: heldAt, holdStartedAt, heldDetail, heldAccount', () =>
     for (const f of ['heldReason', 'heldAt', 'heldDetail', 'heldAccount', 'holdStartedAt']) expect(row()).not.toHaveProperty(f);
   });
 
-  it('rollback (test 24): the code before B1-M, run on a row B1-M held, starts a new streak and does not exit in that pass', async () => {
+  it('rollback (test 24), the data property: a row B1-M held carries no streak fields, so the decision of the code before B1-M (re-stated from c45df8f45) and its streak write start a new 72-hour streak, with no exit in that pass', async () => {
     at('2026-12-20T00:00:00.000Z');
     await hold('message_unreadable', { detail: 'thread_missing', account: A });
     jest.setSystemTime(Date.now() + 5 * DAY); // held for days: B1-M never ends it
