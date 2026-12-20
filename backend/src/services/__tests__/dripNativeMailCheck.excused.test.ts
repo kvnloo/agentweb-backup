@@ -198,6 +198,18 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
     // r1 A1: do-not-contact marks the owner's rows only; the stop row (organisation-wide, like a plain reply's) is written too
     expect(markOutreachStop).toHaveBeenCalledTimes(1);
     expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'asked_to_stop', replyId: 'r1', channel: 'gmail' }));
+    // r2: the stop row first, then do-not-contact (a failed stop row must leave the lead active, so the reply is read again)
+    expect((markOutreachStop as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan((suppressAddress as jest.Mock).mock.invocationCallOrder[0]);
+  });
+
+  it('r2: "please stop", both mark, the stop row cannot be written: do-not-contact is NOT written (the lead stays active) and the reply is held to be read again', async () => {
+    setModes('mark', 'mark');
+    (markOutreachStop as jest.Mock).mockResolvedValue({ failed: 1 });
+    mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+    const err = await caught(checkNativeMailbox(enrollment(excused), noExit, LEAD));
+    expect(err).toBeInstanceOf(NativeMailCheckDeferredError);
+    expect(err).toMatchObject({ cls: 'reply_record_unavailable' });
+    expect(suppressAddress).not.toHaveBeenCalled();
   });
 
   it('r1 A1: "please stop", opt-out mark, stop detect or off: do-not-contact as before, no stop row (nothing changes outside mark)', async () => {
