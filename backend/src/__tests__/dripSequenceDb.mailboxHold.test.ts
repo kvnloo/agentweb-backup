@@ -130,3 +130,27 @@ describe('a step held because the sending mailbox cannot be read at all', () => 
     });
   });
 });
+
+describe('the hold for the account-level outreach pause (ENG-3401, keep_hold)', () => {
+  it('keeps a hold reason shown before the pause (and when it began), and the LinkedIn wait, while ending the claim and the unreadable streaks', async () => {
+    at(T1);
+    await holdMailbox();
+    fake().items(TABLE).find((r: any) => r.enrollmentId === 'e1').linkedInWaitSince = T0;
+    at(T2);
+    await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep_hold', undefined, 'mailbox');
+    expect(row()).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 1, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: T1, linkedInWaitSince: T0 });
+  });
+
+  it('with no earlier reason it adds none', async () => {
+    at(T1);
+    await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep_hold', undefined, 'mailbox');
+    expect(row()).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 1, nextSendAt: NEXT });
+  });
+
+  it('writes nothing when the pass no longer holds the enrollment (its guard)', async () => {
+    at(T1);
+    await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep_hold', undefined, 'mailbox', { step: 1, claimedAt: T3 });
+    expect(row()).toMatchObject({ claimedAt: T0 });
+    expect(row().nextSendAt).toBeUndefined();
+  });
+});

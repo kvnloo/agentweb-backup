@@ -764,4 +764,10 @@ describe("the account-level outreach pause (ENG-3401)", () => {
     expect(r).toMatchObject({ ok: true, added: 1, stopped: "outreach_paused", warning: expect.stringMatching(/paused/i) });
     expect(deps.lemlist.addLead).toHaveBeenCalledTimes(1);
   });
+  it("a pause that cannot be checked part-way stops before the next contact and says it could not check, not that outreach was paused", async () => {
+    const { deps, r } = await start([null, "outreach_pause_unverified"]);
+    expect(r).toMatchObject({ ok: true, added: 1, stopped: "outreach_pause_unverified", warning: expect.stringMatching(/could not check/i) });
+    expect((r as any).warning).not.toMatch(/was paused/i);
+    expect(deps.lemlist.addLead).toHaveBeenCalledTimes(1);
+  });
 });

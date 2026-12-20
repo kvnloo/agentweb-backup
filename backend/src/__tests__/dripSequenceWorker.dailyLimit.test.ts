@@ -627,6 +627,7 @@ describe('dripSequenceWorker - the account-level outreach pause (ENG-3401)', () 
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(jest.requireMock('../services/linkedInOutreachService').linkedInOutreachService.sendMessage).not.toHaveBeenCalled();
     expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(mockDb.snoozeEnrollment.mock.calls[0][2]).toBe('keep_hold'); // an earlier hold reason is kept, not erased
     expect(heldMinutes()).toBeGreaterThan(29);
     expect(heldMinutes()).toBeLessThan(36);
     for (const fn of ['exitEnrollment', 'completeEnrollment', 'advanceEnrollment', 'releaseEnrollmentClaim'] as const) expect(mockDb[fn]).not.toHaveBeenCalled();

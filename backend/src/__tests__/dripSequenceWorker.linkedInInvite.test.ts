@@ -2,6 +2,8 @@
  * ENG-3261: the connection-request step and the LinkedIn reply check, driven through the real worker pass. The sequence store is an in-memory one that keeps
  * the same promises as the table (claims are conditional), so restarts, double ticks and two instances can be played out. LinkedIn itself is the only fake.
  */
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null), carryOrgPauseToMembers: jest.fn(async () => []) }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/db', () => ({ crmDb: { getLeadById: jest.fn(), updateLead: jest.fn(), addLeadEngagement: jest.fn() }, userDb: { getUserById: jest.fn() } }));
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
@@ -156,6 +158,23 @@ const told = (sentence: string | RegExp) => {
 };
 const waiting = () => { expect(rows.e1.currentStep).toBe(0); expect(rows.e1.status).toBe('active'); expect(rows.e1.linkedInWaitSince).toBeDefined(); };
 const apiError = (message: string, status?: number) => Object.assign(new Error(message), { structuredError: { message, status } });
+
+describe('the account-level outreach pause is asked again right before a connection request (ENG-3401)', () => {
+  it('a pause that lands after the step started sends no request, gives the daily slot and claims back, and holds the step (keeping earlier hold reasons)', async () => {
+    const pause = jest.requireMock('../services/outreachPause');
+    pause.assertOutreachNotPaused
+      .mockImplementationOnce(async () => undefined) // the check at the top of the step
+      .mockImplementationOnce(async () => { throw new pause.OutreachPausedError('sequence'); }); // right before the request
+    const stats = await tick();
+    expect(stats.errors).toBe(0);
+    expect(li.sendInvitation).not.toHaveBeenCalled();
+    expect(db.claimLinkedInInvite).not.toHaveBeenCalled();
+    expect(g.releaseLinkedInDailySlot).toHaveBeenCalledTimes(1); // the daily slot taken for this request is given back
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'keep_hold', undefined, 'mailbox', expect.anything());
+    expect(rows.e1.currentStep).toBe(0);
+    expect(rows.e1.linkedInWaitSince).toBeUndefined(); // a pause is not a LinkedIn wait: the 3-day clock does not start
+  });
+});
 
 describe('sending a connection request', () => {
   it('sends the note filled in for the lead, through the shared limit, and remembers who wrote to whom', async () => {

@@ -134,6 +134,36 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
       expect(e.leads.every(l => l.system)).toBe(true);
     });
+
+    it("a pause that could not be checked part-way is not a pause: the batch is tried again and the run finishes with no resume", async () => {
+      const e = env();
+      const p = await approve(e);
+      const answers: Array<"outreach_pause_unverified" | null> = [null, "outreach_pause_unverified"]; // start check, then the first batch check
+      e.deps.outreachPaused = async () => (answers.length ? answers.shift()! : null);
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+      expect(e.leads.every(l => l.system)).toBe(true);
+    });
+
+    it("a pause that keeps failing to be checked ends the run as partial (resumable by the pusher), never as paused by the owner", async () => {
+      const e = env();
+      const p = await approve(e);
+      let code: "outreach_pause_unverified" | null = null;
+      e.deps.outreachPaused = async () => code;
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      code = "outreach_pause_unverified";
+      await drain(e);
+      const run = await db.getRun(started.run.runId);
+      expect(run).toMatchObject({ status: "partial", pauseReason: "batch_failed" });
+      expect(e.leads.some(l => l.system)).toBe(false);
+      code = null;
+      expect((await e.svc.resume("owner", started.run.runId)).ok).toBe(true);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+    });
   });
 
   describe("preview", () => {

@@ -396,7 +396,16 @@ describe('email send and the account-level outreach pause (ENG-3401)', () => {
 describe('pause_outreach (ENG-3401)', () => {
   const pauseTool = emmaToolRegistry.getTool('pause_outreach')!;
   const pauseModule = jest.requireMock('../../services/outreachPause');
-  beforeEach(() => { pauseModule.pauseOutreach = jest.fn().mockResolvedValue({ paused: true }); });
+  beforeEach(() => { pauseModule.pauseOutreach = jest.fn().mockResolvedValue({ paused: true, changed: true }); });
+
+  it('says when outreach was already paused (nothing changed), and that LinkedIn is covered', async () => {
+    pauseModule.pauseOutreach.mockResolvedValueOnce({ paused: true, changed: false });
+    const r: any = await pauseTool.execute({ reason: 'again' }, context as any);
+    expect(r).toEqual(expect.objectContaining({ success: true, paused: true, alreadyPaused: true }));
+    expect(r.message).toMatch(/already paused/);
+    expect(r.message).toMatch(/LinkedIn/);
+    expect((pauseTool.definition as any).description).not.toMatch(/one-off LinkedIn/);
+  });
 
   it.each([[false, 'emma'], [true, 'emma_unattended']])('pauses as an agent (unattended %p)', async (isUnattendedRun, via) => {
     const r: any = await pauseTool.execute({ reason: 'customer asked' }, { ...context, isUnattendedRun } as any);
