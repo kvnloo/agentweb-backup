@@ -34,6 +34,7 @@ import {
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
+import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -765,22 +766,111 @@ router.post(
   },
 );
 
-// DELETE /api/crm/sequences/:sequenceId/enrollments/:enrollmentId — manual exit
+// DELETE /api/crm/sequences/:sequenceId/enrollments/:enrollmentId — the owner ends one lead's sequence (exited, manual)
+// ENG-3401 (B2): one conditional write (dripSequenceDb.endEnrollmentByOwner): an unknown id or another sequence's enrollment is 404 with nothing written; a
+// lead whose sequence already ended is 409 with its current state, untouched (it used to be overwritten as `manual`, and an unknown id made an empty record).
+// A lead ended while on hold records exitCause owner_ended_held, only while that hold is still in force. Staff signed in as the customer may end (it only stops
+// sending); `by` is then the staff member.
 router.delete(
   '/:sequenceId/enrollments/:enrollmentId',
   authenticateToken,
   async (req: Request, res: Response) => {
-    const authReq = req as AuthenticatedRequest;
+    const { sequenceId, enrollmentId } = req.params;
     try {
-      const sequence = await dripSequenceDb.getSequence(req.params.sequenceId);
-      if (!sequence) return res.status(404).json({ error: 'Sequence not found' });
-      if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      const sequence = await dripSequenceDb.getSequence(sequenceId);
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      const allowed = mayAct('end', req, sequence);
+      if (!allowed.ok) return res.status(403).json({ error: 'Forbidden', message: allowed.message });
 
-      await dripSequenceDb.exitEnrollment(req.params.enrollmentId, 'manual');
-      res.json({ success: true });
+      const notFound = () => res.status(404).json({ code: 'enrollment_not_found', message: ACTION_COPY.enrollmentNotFound });
+      if (!plausibleId(enrollmentId)) return notFound();
+      const enrollment = await dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true });
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      const alreadyEnded = (e: typeof enrollment) => res.status(409).json({
+        code: 'enrollment_already_ended', status: e.status, exitReason: e.exitReason, completedAt: e.completedAt, message: ACTION_COPY.alreadyEnded(e.exitReason),
+      });
+      if (enrollment.status !== 'active') return alreadyEnded(enrollment);
+
+      const result = await dripSequenceDb.endEnrollmentByOwner(sequenceId, enrollment, actorOf(req));
+      if (result.outcome === 'not_found') return notFound();
+      if (result.outcome === 'already_ended') return alreadyEnded(result.enrollment);
+      res.json({ success: true, endedWhileHeld: result.cause });
     } catch (err) {
-      console.error('[sequences] exitEnrollment error:', err);
-      res.status(500).json({ error: 'Failed to exit enrollment' });
+      console.error('[sequences] exitEnrollment error:', (err as Error)?.name, (err as Error)?.message);
+      res.status(500).json({ error: 'Failed to exit enrollment', message: ACTION_COPY.endFailed });
+    }
+  },
+);
+
+// POST /api/crm/sequences/:sequenceId/enrollments/:enrollmentId/continue-held — ENG-3401 (B2): the owner continues a lead held because one email we sent it
+// cannot be checked for a reply (message_unreadable: thread_missing or bounce_unclassified). The check then reads past that one email (or those notices) and
+// the next step goes, unless something else holds it. Body: { heldReason, heldDetail } as the page showed them (optional heldAt and sendKey, checked when
+// given). Only the sequence's owner, as a person in the app (personRequest). Any other hold, or one that changed since the page was read, is 409.
+router.post(
+  '/:sequenceId/enrollments/:enrollmentId/continue-held',
+  authenticateToken,
+  async (req: Request, res: Response) => {
+    const { sequenceId, enrollmentId } = req.params;
+    try {
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      const sequence = await dripSequenceDb.getSequence(sequenceId);
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      const allowed = mayAct('continue', req, sequence);
+      if (!allowed.ok) return res.status(403).json({ code: 'person_only', message: allowed.message });
+
+      const notFound = () => res.status(404).json({ code: 'enrollment_not_found', message: ACTION_COPY.enrollmentNotFound });
+      if (!plausibleId(enrollmentId)) return notFound();
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+      const short = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max;
+      const optional = (v: unknown, max: number) => v === undefined || short(v, max);
+      if (!short(body.heldReason, 64) || !short(body.heldDetail, 64) || !optional(body.heldAt, 64) || !optional(body.sendKey, 1024)) {
+        return res.status(400).json({ code: 'bad_request', message: ACTION_COPY.badRequest });
+      }
+
+      const read = () => dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true });
+      let enrollment = await read();
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      const refuse = (e: NonNullable<typeof enrollment>) => {
+        if (e.status !== 'active') {
+          return res.status(409).json({ code: 'enrollment_already_ended', ...stateOf(e), message: ACTION_COPY.alreadyEnded(e.exitReason) });
+        }
+        const same = e.heldReason === body.heldReason && e.heldDetail === body.heldDetail
+          && (body.heldAt === undefined || e.heldAt === body.heldAt) && (body.sendKey === undefined || e.heldSend?.sendKey === body.sendKey);
+        if (!same) return res.status(409).json({ code: 'hold_changed', ...stateOf(e), message: ACTION_COPY.holdChanged });
+        return null;
+      };
+      const refused = refuse(enrollment);
+      if (refused) return refused;
+      if (!isContinuable(enrollment.heldReason, enrollment.heldDetail)) {
+        return res.status(409).json({ code: 'not_continuable', ...stateOf(enrollment), message: notContinuableMessage(enrollment) });
+      }
+      const expect = { heldReason: enrollment.heldReason as string, heldDetail: enrollment.heldDetail as string };
+      if (enrollment.heldSend?.excusedAt) return res.json({ continued: true, alreadyContinued: true }); // a second Continue of the same hold writes nothing
+      const notices = enrollment.heldSend?.noticeIds;
+      const bounce = expect.heldDetail === 'bounce_unclassified';
+      if (!enrollment.heldSend?.sendKey || (bounce && !(Array.isArray(notices) && notices.length > 0))) {
+        // Held before this change: which email it is about is not on the row yet (for a bounce, which notices: excusing the whole conversation instead would
+        // stop it being read). The lead is looked at now, so the next look records it.
+        await dripSequenceDb.lookAtHeldNow(enrollmentId, expect);
+        return res.status(409).json({ code: 'hold_not_identified', ...stateOf(enrollment), message: ACTION_COPY.holdNotIdentified });
+      }
+
+      const written = await dripSequenceDb.excuseSend(enrollmentId, {
+        sendKey: enrollment.heldSend.sendKey,
+        ...(bounce ? { noticeIds: notices } : {}),
+      }, actorOf(req), expect);
+      if (written === 'written') return res.json({ continued: true });
+      // Refused: the row changed in between. Read it again and say where it stands (another Continue got there first: nothing more to do).
+      enrollment = await read();
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      const again = refuse(enrollment);
+      if (again) return again;
+      if (enrollment.heldSend?.excusedAt) return res.json({ continued: true, alreadyContinued: true });
+      return res.status(409).json({ code: 'hold_changed', ...stateOf(enrollment), message: ACTION_COPY.holdChanged });
+    } catch (err) {
+      console.error('[sequences] continueHeld error:', (err as Error)?.name, (err as Error)?.message);
+      res.status(500).json({ error: 'Failed to continue enrollment', message: ACTION_COPY.continueFailed });
     }
   },
 );
