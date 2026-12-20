@@ -9,7 +9,7 @@
  * Whether it answers an email we sent to them is the caller's question (gmailOptOutSweep, dripNativeMailCheck).
  * Pure and linear-time; every input is capped before a pattern runs on it.
  */
-import { calendarReplySignals, classifyReply, opensWithMachineLabel, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { autoReplySubject, calendarReplySignals, classifyReply } from './dripInboundReplyClassifier';
 import type { ThreadMessage } from './emailProviderService';
 import { plainMailbox } from './strictAddress';
 
@@ -118,23 +118,16 @@ export function isPersonalMail(m: Pick<ThreadMessage, 'labelIds' | 'fromMailbox'
   return cls === 'unknown' || cls === 'human';
 }
 
-/** An absence notice that only its subject gives away (no header says so). Our own subject, which a reply repeats, is taken out first: its words may read like one. */
-export function isAbsenceSubject(subject: string, ourSubject: string): boolean {
-  const ours = ourSubject.trim().toLowerCase().slice(0, 1000);
-  const theirs = subject.toLowerCase().slice(0, 2000);
-  return OUT_OF_OFFICE_PATTERNS.some((p) => p.test(ours ? theirs.split(ours).join(' ') : theirs));
-}
-
 /**
- * An absence notice that no header gives away: by its subject (isAbsenceSubject), or by its own text (the quoted history left out), which some mail programs send
- * under a plain "Re:" subject. In the text only a machine's label that OPENS it counts ("Automatic reply: ...", "This is an automated message"), never a person's
- * sentence or a mention of the words: "I'm out of the office until Jan 5, but yes, interested" and "Not interested. Is this an auto-reply bot?" are replies (AR,
- * ENG-3401). A calendar answer is never one (owner decision D7), whatever its subject says.
+ * The stop rule's own test for an automatic reply (AR, ENG-3401), on machine evidence only. The headers were already read by isPersonalMail (the shared
+ * classifier: Auto-Submitted, X-Autoreply, X-Autorespond, Precedence auto_reply/junk), which every stop path asks first; this adds the subject: a mail
+ * program's exact prefix with its colon ("Automatic reply: ...", "Abwesenheitsnotiz: ..."), read after our own subject's words are taken out. The body is
+ * never read: whatever a person types ("Auto-reply: I'm not interested.", "This is an automated email. Please stop.") is a reply. A calendar answer is
+ * never an automatic reply (owner decision D7). A notice with no header and no such subject therefore counts as a reply: the agreed safe failure.
  */
-export function isAbsenceNotice(subject: string, ourSubject: string, bodyText: string): boolean {
+export function isAbsenceNotice(subject: string, ourSubject: string): boolean {
   if (calendarReplySignals({ subject }).length > 0) return false;
-  if (isAbsenceSubject(subject, ourSubject)) return true;
-  return opensWithMachineLabel(String(bodyText ?? '').slice(0, MAX_BODY).split('\n').slice(0, MAX_LINES).join('\n'));
+  return autoReplySubject(subject, ourSubject);
 }
 
 // ── What they wrote ────────────────────────────────────────────────────────

@@ -176,6 +176,11 @@ class ResendService {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
+  /** A wait that does not keep the process alive on shutdown (the classifier's read gives up with it; a send's wait does not). */
+  private sleepUnref(ms: number): Promise<void> {
+    return new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
+  }
+
   private isRateLimitError(error: any): boolean {
     return error?.statusCode === 429 ||
            error?.status === 429 ||
@@ -571,7 +576,7 @@ class ResendService {
         }
         const delay = this.BASE_DELAY * Math.pow(2, attempt - 1);
         if (Date.now() + delay >= deadline) return null;
-        await this.sleep(delay);
+        await this.sleepUnref(delay);
       }
     }
     return null;
@@ -591,9 +596,10 @@ class ResendService {
         this.lastSendAt = now;
         return true;
       }
-      const wait = Math.max(freeAt - now, 10);
+      // A send in flight is polled at most every 100 ms, so many waiting reads cannot spin the event loop.
+      const wait = Math.max(freeAt - now, 100);
       if (now + wait >= deadline) return false;
-      await this.sleep(wait);
+      await this.sleepUnref(wait);
     }
   }
 
