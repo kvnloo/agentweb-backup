@@ -147,7 +147,8 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
     const stats = await processDueEnrollments();
 
     expect(stats.errors).toBe(1);
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) }), true); // ENG-3261: only this pass's own claim
+    // ENG-3401 B1-M: the release now says whether the pass's reply checks completed (true here: the error came after them), so a hold ends only then.
   });
 
   it('does NOT release the claim on success — the advance/complete write already clears it', async () => {

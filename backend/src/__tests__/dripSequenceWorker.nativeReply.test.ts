@@ -58,7 +58,8 @@ jest.mock('../services/dripSequenceDb', () => ({
     // ENG-3401 B1-M: the problem noted on the sequence, and the owner email about it
     noteMailboxHold: jest.fn(),
     clearMailboxHold: jest.fn(),
-    claimMailboxHoldEmail: jest.fn(),
+    claimOwnerMailboxHoldEmail: jest.fn(),
+    markOwnerMailboxHoldTold: jest.fn(),
     markMailboxHoldsTold: jest.fn(),
     listActiveEnrollmentsForHoldCheck: jest.fn(),
   },
@@ -138,7 +139,7 @@ beforeEach(() => {
   db.claimEnrollment.mockResolvedValue(true);
   db.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   db.releaseEnrollmentClaim.mockResolvedValue(undefined);
-  db.snoozeEnrollment.mockResolvedValue(undefined);
+  db.snoozeEnrollment.mockResolvedValue(true);
   db.completeEnrollment.mockResolvedValue(true);
   db.exitEnrollment.mockImplementation(async (_id, reason) => { enrollment.status = 'exited'; enrollment.exitReason = reason; return true; });
   // Stores what the worker records about a delivered send, as the real table would.
@@ -152,7 +153,8 @@ beforeEach(() => {
   db.getSequence.mockResolvedValue(sequence() as any);
   db.noteMailboxHold.mockResolvedValue('new');
   db.clearMailboxHold.mockResolvedValue(undefined);
-  db.claimMailboxHoldEmail.mockResolvedValue(null);
+  db.claimOwnerMailboxHoldEmail.mockResolvedValue(null);
+  db.markOwnerMailboxHoldTold.mockResolvedValue(undefined);
   db.markMailboxHoldsTold.mockResolvedValue(undefined);
   db.listActiveEnrollmentsForHoldCheck.mockResolvedValue({ items: [], complete: true });
   (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
