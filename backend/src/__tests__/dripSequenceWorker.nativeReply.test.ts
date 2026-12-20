@@ -41,6 +41,7 @@ jest.mock('../services/linkedInOutreachService', () => ({ linkedInOutreachServic
 jest.mock('../services/db', () => ({
   crmDb: { getLeadById: jest.fn(), getLeadListById: jest.fn(), canOrgMemberAccessList: jest.fn(), getLeadListsByUserId: jest.fn(), getLeadByEmail: jest.fn(), updateLead: jest.fn(), findAllLeadsByEmail: jest.fn(), getLeadListOwners: jest.fn() },
   userDb: { getUserById: jest.fn() },
+  orgDb: { getOrgMembers: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
   emailEventsDb: { getEventsByEmailDomainAndLeadEmail: jest.fn() },
@@ -70,7 +71,7 @@ jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 import { dripSequenceDb } from '../services/dripSequenceDb';
-import { crmDb, userDb } from '../services/db';
+import { crmDb, orgDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
 
@@ -984,6 +985,52 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'asked_to_stop', replyId: 'gm-2', channel: 'gmail', repliedToUserId: 'user-1', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'asked_to_stop', channel: 'gmail' });
   });
+
+  it('ENG-3401 B1-S r1 A1: "please stop" with both readers at mark: do-not-contact is written and the organisation also holds the stop as asked_to_stop, so a teammate\'s enrollment of the same address is refused; with the stop setting at detect, no row', async () => {
+    const { isEnrollmentStopped } = jest.requireActual('../services/outreachStop');
+    const teammate = { enrollmentId: 'e-mate', userId: 'mate', listId: 'list-mate' };
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id, ...(id === 'stranger' ? {} : { orgId: 'org-x' }) })); // the owner and a teammate share an organisation
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-1' }, { userId: 'mate' }]);
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Please stop emailing me.');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatus: 'do-not-contact', contactStatusReason: 'opted-out' }); // the owner's rows only
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    expect(await getStop('org:org-x', LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'asked_to_stop', replyId: 'gm-2', channel: 'gmail', repliedToUserId: 'user-1', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    expect(await isEnrollmentStopped(teammate, { email: LEAD })).toBe(true); // a copy of the same person in the teammate's list is not emailed either
+    expect(await isEnrollmentStopped({ ...teammate, userId: 'stranger', listId: undefined }, { email: LEAD })).toBe(false); // another organisation's is not touched
+
+    // replies stopping nobody (detect): do-not-contact as before, and no stop row and no history
+    store = fakeOutreachStoreClient(); setOutreachStoreClient(store);
+    setModes('detect', 'mark');
+    (crmDb.updateLead as jest.Mock).mockClear(); db.exitEnrollment.mockClear(); mockSend.mockClear();
+    enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
+    await sendStep1ThenRunStep2();
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatus: 'do-not-contact' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    expect(await getStop('org:org-x', LEAD)).toBeNull();
+    expect([...store.items.keys()].filter((k: string) => /^outreach-(stop|stop-audit|scope)#/.test(k))).toEqual([]);
+  });
+
+  it('ENG-3401 B1-S r1 A1: do-not-contact written but the stop row cannot be: nothing more is sent and the reply is read again (do-not-contact again, then the row)', async () => {
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id, orgId: 'org-x' }));
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-1' }, { userId: 'mate' }]);
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Please stop emailing me.');
+    await processDueEnrollments(); // step 1
+    store.fail.put = { code: 'InternalServerError', times: 1 };
+    await processDueEnrollments(); // step 2 comes due: do-not-contact is written, the stop row is not
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect((crmDb.updateLead as jest.Mock).mock.calls.length).toBeGreaterThan(0);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(await getStop('org:org-x', LEAD)).toBeNull();
+    await processDueEnrollments(); // the next pass
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop('org:org-x', LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+  }, 15_000);
 
   it.each(['detect', 'off'])('ENG-3401 B1-S: with replies stopping nobody (%s), a reply writes no stop row and the exit is written exactly as before (no cause)', async (mode) => {
     setModes(mode, 'detect');

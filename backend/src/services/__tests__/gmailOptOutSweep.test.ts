@@ -144,18 +144,45 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it('a clear request and a bare "stop" are do-not-contact; while that reader does not mark, the person is at least kept out, as a request to stop (B1-S test 1)', async () => {
+  it('a clear request and a bare "stop" are do-not-contact, and also kept as a request to stop (r1 A1: do-not-contact marks the owner\'s rows only); while that reader does not mark, the person is kept out as a request to stop (B1-S test 1)', async () => {
     for (const bodyText of ['Unsubscribe', 'Stop']) {
       jest.clearAllMocks();
-      expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ stops: 1, flagged: 2, stopped: 0 });
+      expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ stops: 1, flagged: 2, stopped: 1, failed: 0 });
       expect(suppress).toHaveBeenCalledTimes(1);
-      expect(stop).not.toHaveBeenCalled();
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'asked_to_stop', replyId: 'r1', channel: 'gmail', viaAccount: 'me@gmail.com', classifierVersion: 'v2-2026-12' });
     }
     for (const mode of ['off', 'detect'] as const) {
       jest.clearAllMocks();
       await sweep(provider([reply({ bodyText: 'Stop' })], OURS), 'mark', mode);
       expect(suppress).not.toHaveBeenCalled();
       expect(stop).toHaveBeenCalledWith('u1', PAT, expect.objectContaining({ receivedAt: AT, kind: 'asked_to_stop', replyId: 'r1' })); // was not_interested before B1-S
+    }
+  });
+
+  it('r1 A1: with the stop setting off or at detect, a request that is do-not-contact writes no stop row (no change outside mark)', async () => {
+    for (const stopMode of ['off', 'detect'] as const) for (const bodyText of ['Unsubscribe', 'Stop']) {
+      jest.clearAllMocks();
+      const clear = bodyText === 'Unsubscribe'; // a bare "stop" is read only with the stop setting at mark
+      expect(await sweep(provider([reply({ bodyText })], OURS), stopMode)).toMatchObject({ optOuts: clear ? 1 : 0, flagged: clear ? 2 : 0, failed: 0 });
+      expect(suppress).toHaveBeenCalledTimes(clear ? 1 : 0);
+      expect(stop).not.toHaveBeenCalled();
+    }
+  });
+
+  it('r1 A1: the stop row of a request is written only once do-not-contact was; when it cannot be written, or do-not-contact could not, the reply is read again', async () => {
+    for (const bodyText of ['Unsubscribe', 'Stop']) {
+      jest.clearAllMocks();
+      const seen = new Set<string>();
+      suppress.mockResolvedValueOnce({ flagged: 0, failed: 1 }); // do-not-contact not written: no stop row either (as before)
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false });
+      expect(stop).not.toHaveBeenCalled();
+      expect(seen.size).toBe(0);
+      stop.mockResolvedValueOnce({ stopped: 0, failed: 1 }); // do-not-contact written, the stop row not: the reply is read again
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false, stopped: 0 });
+      expect(seen.size).toBe(0);
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 0, stopped: 1, complete: true });
+      expect(seen.size).toBe(1);
     }
   });
 
