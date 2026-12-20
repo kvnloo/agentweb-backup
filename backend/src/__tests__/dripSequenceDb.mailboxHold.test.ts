@@ -138,7 +138,20 @@ describe('the hold for the account-level outreach pause (ENG-3401, keep_hold)', 
     fake().items(TABLE).find((r: any) => r.enrollmentId === 'e1').linkedInWaitSince = T0;
     at(T2);
     await dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep_hold', undefined, 'mailbox');
-    expect(row()).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 1, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: T1, linkedInWaitSince: T0 });
+    // B1-M: a hold for a failed read also carries holdStartedAt (the owner email's "a day on hold" clock); the pause ends none of it.
+    expect(row()).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 1, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: T1, holdStartedAt: T1, linkedInWaitSince: T0 });
+  });
+
+  it('keeps the detail, the account and the hold clock of a hold for a failed read (B1-M), so the pause never erases which mailbox was named', async () => {
+    at(T1);
+    const account = { provider: 'gmail' as const, accountId: 'a@x.com', label: 'a@x.com' };
+    await dripSequenceDb.snoozeEnrollment('e1', NEXT, undefined, 'mailbox_disconnected', 'mailbox', undefined, { detail: 'revoked', account });
+    expect(row()).toMatchObject({ heldReason: 'mailbox_disconnected', heldAt: T1, holdStartedAt: T1, heldDetail: 'revoked', heldAccount: account });
+    at(T2);
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-21T00:00:00.000Z', 'keep_hold', undefined, 'mailbox');
+    expect(row()).toMatchObject({ heldReason: 'mailbox_disconnected', heldAt: T1, holdStartedAt: T1, heldDetail: 'revoked', heldAccount: account, nextSendAt: '2026-12-21T00:00:00.000Z' });
+    expect(row()).not.toHaveProperty('claimedAt');
+    expect(row()).not.toHaveProperty('mailDeferredSince');
   });
 
   it('with no earlier reason it adds none', async () => {

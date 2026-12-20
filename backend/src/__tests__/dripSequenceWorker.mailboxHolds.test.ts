@@ -25,6 +25,8 @@ jest.mock('../services/dripSequenceDb', () => {
 });
 // The LinkedIn reply read itself is a stand-in (it tells the worker which account it read, as the real one does after a read that succeeds).
 jest.mock('../services/dripLinkedInReply', () => ({ ...jest.requireActual('../services/dripLinkedInReply'), findLinkedInReply: jest.fn() }));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), isEnrollmentStopped: jest.fn() }));
 jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn() } }));
 jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn() }));
