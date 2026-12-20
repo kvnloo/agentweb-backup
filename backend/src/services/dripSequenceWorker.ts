@@ -1313,7 +1313,7 @@ async function runLinkedInStep(
       // In a sequence with a connection request, a message goes to the profile the request went to, also one found in a custom field.
       const invites = hasInviteStep(sequence.steps);
       const profile = invites && !canonicalLinkedInProfile(lead?.linkedin) ? leadLinkedInProfile(lead) : null;
-      const delivered = await sendLinkedInStep(enrollment, step, profile ? { ...lead, linkedin: profile } : lead, msgVars, { invites, held });
+      const delivered = await sendLinkedInStep(enrollment, step, profile ? { ...lead, linkedin: profile } : lead, msgVars, { invites, held, sequenceOwnerId: sequence.userId });
       return { delivered, ...(!delivered && invites ? { note: 'LinkedIn message not sent: this contact has no personal LinkedIn profile saved.' } : {}) };
     }
     return await sendLinkedInInviteStep({
@@ -1486,7 +1486,8 @@ async function sendLinkedInStep(
   lead: any,
   msgVars: Record<string, any>,
   /** `invites`: the sequence has a connection-request step (ENG-3261): whether they are connected is decided on our own records, not by profile views. */
-  opts: { invites?: boolean; held?: unknown } = {},
+  /** `sequenceOwnerId`: the sequence's owner, whose account's outreach pause is asked too (ENG-3401), as before a connection request. */
+  opts: { invites?: boolean; held?: unknown; sequenceOwnerId?: string } = {},
 ): Promise<boolean> {
   // SEND THE CANONICAL URL, NOT THE RAW FIELD.
   //
@@ -1545,7 +1546,7 @@ async function sendLinkedInStep(
   };
 
   try {
-    await assertOutreachNotPaused([enrollment.userId], 'sequence'); // ENG-3401: asked again right before the message (the exit checks can take seconds)
+    await assertOutreachNotPaused([enrollment.userId, opts.sequenceOwnerId], 'sequence'); // ENG-3401: asked again right before the message (the exit checks can take seconds), for the enrollment's and the sequence owner's accounts, like the request
     await holdClaimForSend(enrollment, 'LinkedIn message'); // ENG-3261: the last thing before the send
   } catch (err) {
     try { await releaseSlot(); } catch { /* the slot comes back with its window */ } // nothing was sent: the daily slot is given back
