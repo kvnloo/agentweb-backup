@@ -4180,7 +4180,23 @@
               },
               "message_text": {
                 "type": "string",
-                "description": "LinkedIn steps only."
+                "description": "LinkedIn steps only. For a connection request: the note, optional, at most 200 characters (300 with LinkedIn Premium)."
+              },
+              "linkedin_action": {
+                "type": "string",
+                "enum": [
+                  "message",
+                  "invite"
+                ],
+                "description": "LinkedIn steps only. \"message\" (default) reaches existing connections only; \"invite\" sends a connection request."
+              },
+              "on_note_refused": {
+                "type": "string",
+                "enum": [
+                  "skip",
+                  "send_without_note"
+                ],
+                "description": "invite only: what to do when LinkedIn does not accept the note (free accounts get a few noted requests a month). Default skip: no request to that lead."
               },
               "sender_id": {
                 "type": "string"
@@ -4205,7 +4221,7 @@
             },
             "on_linkedin_reply": {
               "type": "boolean",
-              "description": "Exit when the lead replies to any LinkedIn message."
+              "description": "Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added."
             }
           }
         },
