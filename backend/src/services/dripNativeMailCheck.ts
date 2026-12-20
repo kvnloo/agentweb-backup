@@ -342,6 +342,8 @@ export interface ThreadVerdict {
   why: string[];
   /** B2: the ids of this lead's delivery notices that could not be classified (present only when there are some). */
   unknownBounceIds?: string[];
+  /** B2: with ExcusedReading.sentMissing only, the ids of the messages that counted as the lead's reply (present only when there are some). */
+  replyIds?: string[];
 }
 
 /** B2: how a conversation is read past what the owner chose to continue past (an owner's Continue on a held lead). */
@@ -384,6 +386,7 @@ export function evaluateSentThread(
   const why: string[] = [];
   let replied = false;
   const unknownBounceIds: string[] = [];
+  const replyIds: string[] = [];
 
   for (const m of messages) {
     if (m.isCorrelatedSend || m.fromMailbox) continue;
@@ -393,7 +396,7 @@ export function evaluateSentThread(
     // A message that cites our Message-ID answers our email, whatever its timestamp says (clocks differ); any other message must come after the send.
     const answersOurs = !!sentMessageId && headerOf(m, 'in-reply-to').includes(sentMessageId);
     const citesOurs = answersOurs || (!!sentMessageId && headerOf(m, 'references').includes(sentMessageId));
-    const lowerBound = repliesToOtherMessagesCount && addressOf(m.from) === to && Number.isFinite(enrolledAtMs) ? (Number.isFinite(sentAt) ? Math.min(sentAt, enrolledAtMs) : enrolledAtMs) : sentAt; // a reply to an unrecorded first step may predate the first send we recorded
+    const lowerBound = repliesToOtherMessagesCount && addressOf(m.from) === to && Number.isFinite(enrolledAtMs) ? Math.min(sentAt, enrolledAtMs) : sentAt; // a reply to an unrecorded first step may predate the first send we recorded
     if (!citesOurs && m.receivedAt && Date.parse(m.receivedAt) < lowerBound) continue;
     // Mail that was found only by searching for the lead's address (not in our conversation) does not count when it answers something else (it replies to, or
     // references, another message) or is bulk mail (a list header): a newsletter or a reply to another sequence from the same address is not this lead answering
@@ -453,12 +456,13 @@ export function evaluateSentThread(
     // when their message answers ours, which covers a lead replying from a second address.
     if (addressOf(m.from) === to || answersOurs) {
       replied = true;
+      replyIds.push(m.id);
       why.push(`reply:${m.id}:${kind}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
     }
   }
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
-  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}) };
+  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}), ...(excused.sentMissing && replyIds.length ? { replyIds } : {}) };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -519,6 +523,27 @@ async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmai
   const sent = messages.find((m) => m.id === send.messageId);
   if (!person || !sent) return null;
   const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject, m.bodyText));
+  return stopForReplies(enrollment, person, replies);
+}
+
+/**
+ * B2: the sent message's own conversation cannot be found and the owner continued past it (ExcusedReading.sentMissing). A reply from the lead found by
+ * searching their address is then read as the reply to that email: the proofs of provenReplies, except citing our email (there is none left to cite): the
+ * person wrote it, their provider verified their address, it is personal mail, it came after the enrollment began, and evaluateSentThread counted it (it is
+ * addressed to our mailbox and is not bulk mail). An out-of-office notice is not one.
+ */
+function searchedReplies(messages: ThreadMessage[], person: string, enrolledAtMs: number, counted: readonly string[]): ThreadMessage[] {
+  const ids = new Set(counted);
+  return messages.filter((m) => ids.has(m.id)
+    && senderOf(m) === person
+    && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs)
+    && isPersonalMail(m)
+    && isSenderAuthenticated(m.authenticationResults, person)
+    && !isAbsenceNotice(m.subject, '', m.bodyText));
+}
+
+/** What the person's proven replies do (see stopAfterReply): kept out of automated outreach under `reply_stops_outreach_mode` = mark; a request to stop is an opt-out under `reply_opt_out_mode` = mark. */
+async function stopForReplies(enrollment: SequenceEnrollment, person: string, replies: ThreadMessage[]): Promise<'engagement' | 'unsubscribed' | null> {
   const mode = replies.length > 0 ? await getReplyStopMode() : 'off';
   if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
   if (mode !== 'mark') return null;
@@ -606,6 +631,7 @@ export async function checkNativeMailbox(
       // nothing about the address the lead is reached at now.
       const superseded = !!currentRecipient && currentRecipient.includes('@') && addressOf(send.to) !== addressOf(currentRecipient);
       const account = accountOfSend(send);
+      let searching = false; // B2 (M2): the failing call was the search for the lead's mail, not the read of this email's own conversation
       try {
         // B1-M row 6: one send record without its mailbox is about that message, not the account: the other sends are still read, and no sibling is skipped.
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
@@ -624,11 +650,13 @@ export async function checkNativeMailbox(
         const thread = threadExcused ? [] : await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
         // A reply that changed the subject is a new conversation and not in that thread: also look for mail from the lead since the enrollment began.
         const known = new Set(thread.map((m) => m.id));
+        searching = true;
         const more = provider.findInboundFrom
           ? (await withTimeout(provider.findInboundFrom(enrollment.userId, send.accountId, { from: addressOf(send.to), after: new Date(Date.parse(enrollment.enrolledAt) || 0) })))
               .filter((m) => !known.has(m.id))
           : [];
         const messages = [...thread, ...more];
+        searching = false;
         const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS, Date.parse(enrollment.enrolledAt), {
           ...(excusedNotices.has(sendKey) ? { skip: excusedNotices.get(sendKey) } : {}), ...(threadExcused ? { sentMissing: true } : {}),
         });
@@ -636,7 +664,20 @@ export async function checkNativeMailbox(
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
-        if (verdict.replied) {
+        if (verdict.replied && threadExcused) {
+          // B2 (M1): the owner continued past this email because its conversation cannot be found, and the lead's reply turned up by searching their address.
+          // It is handled as a proven reply to that email would be (the proofs, less citing our email: searchedReplies): a request to stop is an opt-out, and
+          // under reply_stops_outreach_mode = mark the person is kept out of automated outreach.
+          const person = plainMailbox(send.to);
+          const replies = person ? searchedReplies(messages, person, Date.parse(enrollment.enrolledAt), verdict.replyIds ?? []) : [];
+          const optOut = replies.find((m) => readOptOut(m.bodyText, m.from) === 'opt_out');
+          const mode = optOut ? await getReplyOptOutMode() : 'off';
+          if (optOut && person && mode === 'mark') return await optOutOrStop(enrollment, person, optOut);
+          if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
+          const stopped = person ? await stopForReplies(enrollment, person, replies) : null;
+          if (stopped) return stopped;
+          if (exitOnReply) return 'engagement';
+        } else if (verdict.replied) {
           const optOut = provenOptOutReply(messages, send.to, Date.parse(enrollment.enrolledAt));
           const mode = optOut ? await getReplyOptOutMode() : 'off';
           if (optOut && mode === 'mark') return await optOutOrStop(enrollment, optOut.address, optOut.message);
@@ -657,11 +698,14 @@ export async function checkNativeMailbox(
         // ENG-3401: a stop that could not be written ends this check at once: no later thread may exit the enrollment (as engagement or a bounce) without it.
         if (error instanceof StopNotRecordedError) { stopNotRecorded = error.message; break; }
         const message = failureText(error);
-        const cls = classifyMailFailure(error, send.provider === 'outlook' ? 'outlook' : 'gmail');
+        const read = classifyMailFailure(error, send.provider === 'outlook' ? 'outlook' : 'gmail');
+        // B2 (M2): a message-level failure of the search (a message that vanished between Gmail's list and get) says nothing about this email's conversation,
+        // which was read fine: it is a read failure we do not recognise (unknown), never "conversation missing", and it names no email to continue past.
+        const cls: MailFailure = searching && read.cls === 'message' ? { cls: 'unknown' } : read;
         // A send with no mailbox account keeps its provider for the key (message|<provider>|-).
         noteFailure({
           ...cls, ...(account ? { account } : { provider: send.provider === 'outlook' ? 'outlook' as const : 'gmail' as const }),
-          ...(cls.cls === 'message' && cls.detail === 'thread_missing' ? { send: { sendKey } } : {}), // B2: the email the owner may continue past
+          ...(!searching && cls.cls === 'message' && cls.detail === 'thread_missing' ? { send: { sendKey } } : {}), // B2: the email the owner may continue past
         }, message); // a later thread may still hold a definite answer
         // Marked after the loop: this enrollment still reads its other threads. Only a failure of the whole account (busy, disconnected) is remembered for siblings.
         if (isAccountWide(cls.cls) && send.accountId) { newlyDown.set(downKey(enrollment, send), cls); if (/timed out/i.test(message)) timedOut.set(downKey(enrollment, send), cls); }
