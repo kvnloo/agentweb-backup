@@ -913,7 +913,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     await sendStep1ThenRunStep2();
     expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
     // ENG-3401 review: before, this ended as 'unsubscribed' with nothing recorded anywhere, so every other sequence and agent could still write to them
-    expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toMatchObject({ kind: 'not_interested', replyId: 'gm-2' });
+    expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' }); // B1-S: a request to stop (was not_interested)
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
@@ -969,7 +969,31 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
     expect(lead.outreachStop).toEqual({ at: REPLIED_AT, kind: 'replied' });
+    // B1-S test 6: a sequence that ends on a reply ends by its own setting (no cause, written exactly as before); one that does not ends by the reply rule
+    if (onReply.length) expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    else expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'replied', channel: 'gmail' });
+  });
+
+  it('ENG-3401 B1-S test 1: a "stop" answer while the opt-out reader is detect keeps them out as asked_to_stop; the rule exit carries its cause and the row where the reply came from', async () => {
+    setModes('mark', 'detect');
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Please stop emailing me.');
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(crmDb.updateLead).not.toHaveBeenCalled(); // not do-not-contact: that reader only detects
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'asked_to_stop', replyId: 'gm-2', channel: 'gmail', repliedToUserId: 'user-1', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'asked_to_stop', channel: 'gmail' });
+  });
+
+  it.each(['detect', 'off'])('ENG-3401 B1-S: with replies stopping nobody (%s), a reply writes no stop row and the exit is written exactly as before (no cause)', async (mode) => {
+    setModes(mode, 'detect');
+    db.getSequence.mockResolvedValue(sequence(['replied']) as any);
+    replyWith('Please stop emailing me.');
+    await sendStep1ThenRunStep2();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect([...store.items.keys()].filter((k: string) => /^outreach-(stop|stop-audit|scope)#/.test(k))).toEqual([]); // no stop row, no history (only the outreach send record)
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment.mock.calls.every((c: any[]) => c.length === 2)).toBe(true);
   });
 
   it('ENG-3401 AR edge case 7: mark: "I\'m out of the office, but interested" is a reply the stop rule records (no machine label, no header)', async () => {
@@ -1057,7 +1081,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(await getStop(SCOPE, LEAD)).toBeNull();
     await processDueEnrollments(); // the next pass
     expect(mockSend).toHaveBeenCalledTimes(1);
-    expect(await getStop(SCOPE, LEAD)).toMatchObject({ kind: 'not_interested', replyId: 'gm-2' });
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' }); // B1-S: a request to stop (was not_interested)
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   }, 15_000);
 
@@ -1137,12 +1161,14 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     await markStop(SCOPE, LEAD, { at: '2026-11-30T00:00:00.000Z', kind: 'replied', replyId: 'x' });
     await processDueEnrollments();
     expect(mockSend).not.toHaveBeenCalled();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+    // B1-S test 6: a reply to other outreach is the rule's exit: always its cause, in the same write
+    const ruleCause = { cause: 'reply_rule', at: expect.any(String), stopAt: '2026-11-30T00:00:00.000Z', stopKind: 'replied' };
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied', undefined, undefined, ruleCause);
     enrollment = { ...enrollment, status: 'active', autoEnrolled: true, enrolledAt: '2026-12-01T00:00:00.000Z' }; // anybody can post a form with their address
     db.exitEnrollment.mockClear();
     await processDueEnrollments();
     expect(mockSend).not.toHaveBeenCalled();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied', undefined, undefined, ruleCause);
   });
 
   it('mark: when the stop cannot be read the step waits half an hour; with the setting unreadable after mark only somebody stopped is stopped', async () => {
@@ -1160,7 +1186,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     await markStop(SCOPE, LEAD, { at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
     await processDueEnrollments();
     expect(mockSend).toHaveBeenCalledTimes(1);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'replied', undefined, undefined, expect.objectContaining({ cause: 'reply_rule', stopKind: 'replied' })); // B1-S: also in unknown mode
   });
 
   it('with the setting unreadable and never read as mark (detect before), nobody is kept out: as before this setting', async () => {

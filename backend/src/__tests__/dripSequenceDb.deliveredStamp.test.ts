@@ -142,3 +142,22 @@ describe('exitEnrollment — an exit sends nothing', () => {
     expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
   });
 });
+
+describe('ENG-3401 B1-S test 5: an exit and its cause are one conditional write', () => {
+  const cause = { cause: 'reply_check_unavailable' as const, at: '2026-12-21T00:00:00.000Z' };
+  it('one UpdateItem carries the exit, the cause and the pass guard\'s condition', async () => {
+    expect(await dripSequenceDb.exitEnrollment('e1', 'reply_check_unavailable', 'note', { step: 2, claimedAt: 'c1' }, cause)).toBe(true);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const p = lastCall();
+    expect(p.UpdateExpression).toContain('exitReason = :reason');
+    expect(p.UpdateExpression).toContain('exitCause = :cause');
+    expect(p.UpdateExpression).not.toMatch(/REMOVE .*exitCause/);
+    expect(p.ExpressionAttributeValues[':cause']).toEqual(cause);
+    expect(p.ConditionExpression).toEqual(expect.any(String));
+  });
+  it('guard refused: neither the exit nor the cause is written (false, no second write)', async () => {
+    mockUpdate.mockImplementation(() => ({ promise: () => Promise.reject(Object.assign(new Error('refused'), { code: 'ConditionalCheckFailedException' })) }));
+    expect(await dripSequenceDb.exitEnrollment('e1', 'replied', undefined, { step: 2, claimedAt: 'c1' }, { cause: 'reply_rule', at: cause.at, stopKind: 'replied' })).toBe(false);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+  });
+});

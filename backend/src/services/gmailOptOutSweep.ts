@@ -14,6 +14,7 @@ import type { IEmailService, ThreadMessage } from './emailProviderService';
 import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop } from './outreachStop';
 import { isOutreachSent } from './outreachStopStore';
+import { CLASSIFIER_VERSION } from './dripInboundReplyClassifier';
 import type { ReplyOptOutMode } from './replyOptOutMode';
 
 export interface GmailOptOutSweepResult {
@@ -154,7 +155,11 @@ export async function sweepGmailOptOuts(
             result.flagged += r.flagged;
             failed = r.failed;
           } else {
-            const r = await markOutreachStop(userId, sender, { receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : 'not_interested', replyId: reply.id });
+            // B1-S: a request to stop is kept as asked_to_stop, whatever reply_opt_out_mode says; the row keeps the mailbox the reply came into.
+            const r = await markOutreachStop(userId, sender, {
+              receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : answer === 'stop' ? 'asked_to_stop' : 'not_interested', replyId: reply.id,
+              channel: 'gmail', viaAccount: accountId, classifierVersion: CLASSIFIER_VERSION,
+            });
             outreach.stopped += r.stopped;
             failed = r.failed;
           }

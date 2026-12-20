@@ -14,6 +14,7 @@ import { crmDb, orgDb, userDb } from '../db';
 import { canAccessCrmList, getReadableOrgMemberIds } from '../crmAccessControl';
 import {
   enrollmentStops, isEnrollmentStopped, leftOutNote, linkedInLeadRefusal, markOutreachStop, outreachStopNotice, resumeOutreach, stoppedEmails, stoppedRecipients, xDmRefusal, linkedInReadBudgetSpent,
+  activeStopsOf, enrollmentStopOf, outreachStopView,
 } from '../outreachStop';
 import { getStop, markStop, setOutreachStoreClient } from '../outreachStopStore';
 import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
@@ -521,5 +522,79 @@ describe('what the customer reads', () => {
     expect(leftOutNote(1, 0)).toMatch(/^1 person was not enrolled because they already replied to one of your outreach emails\./);
     expect(leftOutNote(0, 2)).toMatch(/^2 people were not enrolled because they answered one of your outreach emails that they are not interested, or asked you to stop\./);
     expect(leftOutNote(2, 1)).toContain('3 people were not enrolled because they already replied to one of your outreach emails (1 of them');
+  });
+});
+
+describe('ENG-3401 B1-S', () => {
+  it('markOutreachStop keeps where the reply came from; repliedToUserId is the user whose outreach it answered', async () => {
+    await markOutreachStop('mate', PAT, { receivedAt: T(1), kind: 'asked_to_stop', replyId: 'r1', channel: 'gmail', viaAccount: 'mate@ours.com', answeredEnrollmentId: 'e9', classifierVersion: 'v2-2026-12' });
+    expect(await getStop('org:org', PAT)).toMatchObject({ kind: 'asked_to_stop', channel: 'gmail', viaAccount: 'mate@ours.com', repliedToUserId: 'mate', answeredEnrollmentId: 'e9', classifierVersion: 'v2-2026-12' });
+  });
+
+  it('test 8: with the setting unreadable after mark (unknown), the notice is the normal one', async () => {
+    await reply(1);
+    mockMode.mockResolvedValue('unknown');
+    expect(await outreachStopNotice(['owner'], { email: PAT })).toContain('This person replied to one of your outreach emails on 18 Dec 2026');
+    expect((await outreachStopView(['owner'], { email: PAT })).notice).toContain('This person replied to one of your outreach emails');
+  });
+
+  it('a request to stop reads as the stronger notice ("not interested, or asked you to stop")', async () => {
+    await markOutreachStop('owner', PAT, { receivedAt: T(1), kind: 'asked_to_stop', replyId: 'r1' });
+    expect(await outreachStopNotice(['owner'], { email: PAT })).toContain('that they are not interested, or asked you to stop');
+  });
+
+  it('test 9: a stop that cannot be read: no notice, outreachStopUnverified', async () => {
+    await reply(1);
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    expect(await outreachStopView(['owner'], { email: PAT })).toMatchObject({ notice: null, unverified: true });
+    store.fail.get = { code: 'ThrottlingException', times: 1 }; // the history read
+    expect(await outreachStopView(['owner'], { email: PAT })).toMatchObject({ unverified: true });
+    expect(await outreachStopView(['owner'], { email: PAT })).not.toHaveProperty('unverified');
+  });
+
+  it('the contact page gets every stop row of the address with its history, active or brought back, in every mode; the notice only while the setting stops anybody', async () => {
+    await reply(1);
+    await resumeOutreach(['owner'], find('a'), 'owner');
+    await markOutreachStop('owner', PAT, { receivedAt: T(200), kind: 'not_interested', replyId: 'r200', channel: 'gmail' });
+    for (const mode of ['detect', 'off', 'mark'] as const) {
+      mockMode.mockResolvedValue(mode);
+      const view = await outreachStopView(['owner'], { email: PAT });
+      expect(view.notice === null).toBe(mode !== 'mark');
+      expect(view.records).toEqual([expect.objectContaining({
+        scope: 'organization', active: true, kind: 'not_interested', at: T(200), channel: 'gmail', resumedBy: 'owner',
+        history: [expect.objectContaining({ event: 'stopped', replyId: 'r1' }), expect.objectContaining({ event: 'brought_back', by: 'owner' }), expect.objectContaining({ event: 'restopped', replyId: 'r200' })],
+      })]);
+      expect(JSON.stringify(view)).not.toContain('outreach-stop#'); // no key, no scope digest
+    }
+    expect(await outreachStopView(['owner'], { email: 'nobody@acme.com' })).toEqual({ notice: null, records: [] });
+    expect(await outreachStopView(['owner'], { email: 'not an address' })).toEqual({ notice: null, records: [] });
+  });
+
+  it('activeStopsOf reads the stops whatever the setting says (stoppedRecipients does not)', async () => {
+    await reply(1);
+    mockMode.mockResolvedValue('detect');
+    expect((await activeStopsOf(['owner'], [PAT])).get(PAT)).toMatchObject({ kind: 'replied' });
+    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([]);
+  });
+
+  it('isEnrollmentStopped hands over the stop that decides (the strongest of a LinkedIn profile\'s leads); enrollmentStopOf returns it; none in detect', async () => {
+    await reply(1);
+    const got: any[] = [];
+    expect(await isEnrollmentStopped({ userId: 'owner', listId: 'l1' }, find('a'), {}, (r) => got.push(r))).toBe(true);
+    expect(got).toEqual([expect.objectContaining({ kind: 'replied', at: T(1) })]);
+    rows.push(row('li', { email: 'other@acme.com', linkedin: 'https://www.linkedin.com/in/pat' }), row('li2', { email: undefined, linkedin: 'https://www.linkedin.com/in/pat' }));
+    await markOutreachStop('owner', 'other@acme.com', { receivedAt: T(2), kind: 'asked_to_stop', replyId: 'o' });
+    expect(await enrollmentStopOf({ userId: 'owner', listId: 'l1' }, find('li2'), { linkedin: true })).toMatchObject({ kind: 'asked_to_stop' });
+    mockMode.mockResolvedValue('detect');
+    const none: any[] = [];
+    expect(await isEnrollmentStopped({ userId: 'owner', listId: 'l1' }, find('a'), {}, (r) => none.push(r))).toBe(false);
+    expect(none).toEqual([]);
+  });
+
+  it('a request to stop is refused like "not interested" (stoppedRecipients kind; enrolment counts it with not interested)', async () => {
+    await markOutreachStop('owner', PAT, { receivedAt: T(1), kind: 'asked_to_stop', replyId: 'r1' });
+    expect(await stoppedRecipients(['owner'], [PAT])).toEqual([{ address: PAT, kind: 'asked_to_stop' }]);
+    const check = await enrollmentStops('owner', [{ leadEmail: PAT, listId: 'l1' }]);
+    expect(check!({ leadEmail: PAT, listId: 'l1' })).toBe('asked_to_stop');
   });
 });

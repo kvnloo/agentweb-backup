@@ -823,7 +823,7 @@ async function bulkEnroll(
     const stop = stopOf?.(input);
     if (stop) {
       skipped++;
-      leftOut[stop]++;
+      leftOut[stop === 'replied' ? 'replied' : 'not_interested']++; // ENG-3401 (B1-S): a request to stop is counted, and worded, with "not interested"
       continue;
     }
     const result = await enrollLead(input);

@@ -1,7 +1,7 @@
 import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
 import { leadAddressVerdicts, recipientTrust } from '../services/contactGuard';
 import { doNotContactRefusal, isReplyToReceivedEmail, testRecipientRefusals, undeliverableRefusal } from '../services/crmSendGuard';
-import { outreachStopNotice, resumeOutreach, stoppedAmong, isStoppedLead } from '../services/outreachStop';
+import { outreachStopView, resumeOutreach, stoppedAmong, isStoppedLead } from '../services/outreachStop';
 /** ENG-3401: the group email preview and prepare when who replied to earlier outreach could not be read. */
 const REPLIED_UNVERIFIED_PREVIEW = 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.';
 import express, { Request, Response } from 'express';
@@ -2846,8 +2846,15 @@ router.get('/lists/:listId/leads/:leadId', async (req: Request, res: Response) =
       return res.status(404).json({ message: 'Lead not found' });
     }
 
-    const notice = await outreachStopNotice([userId, list.userId], lead); // ENG-3401: why this person gets no automated outreach, in words (from the address's stop)
-    res.json(notice ? { ...sanitizeLeadForResponse(lead, userId), outreachStopNotice: notice } : sanitizeLeadForResponse(lead, userId));
+    // ENG-3401: why this person gets no automated outreach, in words (from the address's stop; only while the setting stops anybody). B1-S: whether that
+    // could be read, and every stop row of the address with its history, in any mode (each field only when there is something to say).
+    const stop = await outreachStopView([userId, list.userId], lead);
+    res.json({
+      ...sanitizeLeadForResponse(lead, userId),
+      ...(stop.notice ? { outreachStopNotice: stop.notice } : {}),
+      ...(stop.unverified ? { outreachStopUnverified: true } : {}),
+      ...(stop.records.length ? { outreachStopRecords: stop.records } : {}),
+    });
   } catch (error: any) {
     console.error('Error fetching lead:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch lead' });

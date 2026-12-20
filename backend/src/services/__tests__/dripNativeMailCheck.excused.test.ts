@@ -92,12 +92,12 @@ describe('the owner continued past a conversation that cannot be found (thread_m
 
   it('a later reply from the lead, in another conversation, still ends it (test 7)', async () => {
     mockFindInboundFrom.mockResolvedValue([msg({ id: 'r1', subject: 'Question about your offer', headers: { to: MAILBOX } })]);
-    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toMatchObject({ exit: 'engagement' });
   });
 
   it('a reply that answers some other message counts too (we cannot tell it is not ours; stopping is the safe reading)', async () => {
     mockFindInboundFrom.mockResolvedValue([msg({ id: 'r1', headers: { to: MAILBOX, 'in-reply-to': '<lost@acme>' } })]);
-    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toMatchObject({ exit: 'engagement' });
   });
 
   it('bulk mail from the lead, mail to someone else, or mail from before the enrollment does not count', async () => {
@@ -111,7 +111,7 @@ describe('the owner continued past a conversation that cannot be found (thread_m
 
   it("the enrollment's other sends are still read in full (a reply in the second conversation ends it)", async () => {
     mockGetSentThread.mockImplementation(async (_u: string, _a: string, ref: any) => (ref.messageId === 'm2' ? [sent('m2'), msg({ id: 'r2', headers: { 'in-reply-to': '<m2@acme>' } })] : []));
-    await expect(checkNativeMailbox(enrollment({ ...excused, emailSends: [send1, send2] }), sequence, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment({ ...excused, emailSends: [send1, send2] }), sequence, LEAD)).resolves.toMatchObject({ exit: 'engagement' });
     expect(mockGetSentThread).toHaveBeenCalledTimes(1);
   });
 
@@ -144,9 +144,9 @@ describe('the owner continued past an unreadable delivery notice (bounce_unclass
 
   it('a reply in the same conversation still ends it, and a real hard bounce still ends it', async () => {
     mockGetSentThread.mockResolvedValue([sent(), notice('n1'), msg({ id: 'r1', headers: { 'in-reply-to': '<m1@acme>' } })]);
-    await expect(checkNativeMailbox(enrollment(excusedN1), sequence, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment(excusedN1), sequence, LEAD)).resolves.toMatchObject({ exit: 'engagement' });
     mockGetSentThread.mockResolvedValue([sent(), notice('n1'), notice('n3', '550 5.1.1 The email account that you tried to reach does not exist')]);
-    await expect(checkNativeMailbox(enrollment(excusedN1), { exitConditions: {} } as any, LEAD)).resolves.toMatch(/^bounced/);
+    await expect(checkNativeMailbox(enrollment(excusedN1), { exitConditions: {} } as any, LEAD)).resolves.toMatchObject({ exit: expect.stringMatching(/^bounced/) });
   });
 
   it("a notice excused on one send is not excused on another send's conversation", async () => {
@@ -182,31 +182,34 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
   it('an interested reply, mark mode, a sequence that does not exit on reply: the person is kept out of outreach and nothing more is sent', async () => {
     setModes('mark', 'mark');
     mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more about pricing.')]);
-    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('engagement');
-    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'replied', replyId: 'r1' }));
+    // B1-S: the reply rule decided it (the sequence does not end on a reply): the exit carries its cause, and the stop row where the reply came from
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toEqual({
+      exit: 'engagement', cause: { cause: 'reply_rule', at: expect.any(String), stopAt: '2026-12-03T00:00:00.000Z', stopKind: 'replied', channel: 'gmail' },
+    });
+    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, { receivedAt: '2026-12-03T00:00:00Z', kind: 'replied', replyId: 'r1', channel: 'gmail', viaAccount: MAILBOX, answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
     expect(suppressAddress).not.toHaveBeenCalled();
   });
 
   it('"please stop", both settings mark: marked do-not-contact (the opt-out path), the enrollment ends as unsubscribed', async () => {
     setModes('mark', 'mark');
     mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
-    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('unsubscribed');
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toMatchObject({ exit: 'unsubscribed' });
     expect(suppressAddress).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u1', listId: 'l1', leadId: 'lead-1' }), LEAD, expect.objectContaining({ reason: 'opted-out' }));
   });
 
-  it('"please stop", opt-out detect, stop mark: not marked do-not-contact, kept out of outreach as not interested', async () => {
+  it('"please stop", opt-out detect, stop mark: not marked do-not-contact, kept out of outreach as a request to stop (B1-S test 1: asked_to_stop, was not_interested)', async () => {
     setModes('mark', 'detect');
     mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
-    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toMatchObject({ exit: 'engagement', cause: { cause: 'reply_rule', stopKind: 'asked_to_stop' } });
     expect(suppressAddress).not.toHaveBeenCalled();
-    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'not_interested' }));
+    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'asked_to_stop' }));
   });
 
   it('detect mode: nothing is written (as for any proven reply); the sequence exits if it exits on reply, otherwise it keeps sending', async () => {
     setModes('detect', 'detect');
     mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
     await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toBeNull();
-    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toBe('engagement');
+    await expect(checkNativeMailbox(enrollment(excused), sequence, LEAD)).resolves.toMatchObject({ exit: 'engagement' });
     expect(markOutreachStop).not.toHaveBeenCalled();
     expect(suppressAddress).not.toHaveBeenCalled();
     expect((console.log as jest.Mock).mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/would stop automated outreach|asks to unsubscribe \(detect only/);

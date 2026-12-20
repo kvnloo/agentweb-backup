@@ -139,11 +139,12 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['a question', 'Who are you?', 'replied'], ['a later time', 'Not interested right now, ask me in March', 'replied'], ['a clear no', 'No thanks', 'not_interested'],
   ])('%s stops automated outreach', async (_n, bodyText, kind) => {
     expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1, flagged: 0, complete: true });
-    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind, replyId: 'r1' });
+    // B1-S: the row also keeps where the reply came in (the mailbox, by Gmail) and the classifier that let it count
+    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind, replyId: 'r1', channel: 'gmail', viaAccount: 'me@gmail.com', classifierVersion: 'v2-2026-12' });
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it('a clear request and a bare "stop" are do-not-contact; while that reader does not mark, the person is at least kept out', async () => {
+  it('a clear request and a bare "stop" are do-not-contact; while that reader does not mark, the person is at least kept out, as a request to stop (B1-S test 1)', async () => {
     for (const bodyText of ['Unsubscribe', 'Stop']) {
       jest.clearAllMocks();
       expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ stops: 1, flagged: 2, stopped: 0 });
@@ -154,7 +155,7 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
       jest.clearAllMocks();
       await sweep(provider([reply({ bodyText: 'Stop' })], OURS), 'mark', mode);
       expect(suppress).not.toHaveBeenCalled();
-      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'not_interested', replyId: 'r1' });
+      expect(stop).toHaveBeenCalledWith('u1', PAT, expect.objectContaining({ receivedAt: AT, kind: 'asked_to_stop', replyId: 'r1' })); // was not_interested before B1-S
     }
   });
 
