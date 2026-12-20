@@ -194,8 +194,11 @@ export interface PauseStatus {
 }
 
 export async function getPauseStatus(userId: string): Promise<PauseStatus> {
-  const scopes = await scopesOfUser(userId);
-  const reads = await Promise.all(scopes.map(readRow));
+  // Read like a send reads it: one retry after a thrown read, so a passing error does not show the state as unknown.
+  const { scopes, reads } = await withOneRetry(async () => {
+    const s = await scopesOfUser(userId);
+    return { scopes: s, reads: await Promise.all(s.map(readRow)) };
+  });
   const rows = reads.flatMap((r) => (r.row ? [r.row] : []));
   return {
     scope: accountOf(scopes),
