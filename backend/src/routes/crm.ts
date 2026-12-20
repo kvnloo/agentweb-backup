@@ -282,8 +282,10 @@ import { ownedSendingDomains, sendSenderRefusal } from '../services/senderAddres
 import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
+import { SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
 import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, holderRowLetsRegister, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { OutreachPausedError, outreachPauseRefusal } from '../services/outreachPause';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -5377,6 +5379,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-3401: the account-level outreach pause covers LinkedIn messages to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
+    }
+
     // ENG-2840: a message that names the list's lapsed account took it from the list.
     if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', accountId: requestedAccountId })) {
       return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
@@ -5513,6 +5521,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     const leadLinkedIn = (lead.linkedin as string | undefined)?.trim();
     if (!leadLinkedIn) {
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
+    }
+
+    // ENG-3401: the account-level outreach pause covers LinkedIn invitations to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
     }
 
     // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
@@ -6813,6 +6827,7 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
         text: textContent,
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send email' });
     }
@@ -6901,6 +6916,7 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
         replyToMessageId: messageId,
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending reply email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send reply email' });
     }
@@ -7402,6 +7418,20 @@ interface MailboxBackgroundSendInput {
   buildMessage: (lead: any) => { to: string; subject: string; html: string; text?: string; headers: Record<string, string> };
 }
 
+/**
+ * ENG-3401: the stopReason saved on a pending group-email record for the error that stopped the batch. The pause is told apart from a full
+ * mailbox, and a check that could not be made from the thing it checks; any other stop keeps its own code (or name).
+ */
+export function groupEmailStopReason(err: unknown): string {
+  if (err instanceof OutreachPausedError) return err.unverified ? 'outreach_pause_unverified' : 'outreach_paused';
+  if (err instanceof SenderLimitUnverifiedError) return 'daily_cap_unverified';
+  if (err instanceof SenderDailyLimitExceededError) return 'daily_cap';
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code) return code;
+  const name = (err as { name?: unknown } | null)?.name;
+  return typeof name === 'string' && name ? name : 'unknown';
+}
+
 function isLiveBackgroundRun(batch: GroupEmailPendingBatch | null, now = Date.now()): boolean {
   if (!batch?.backgroundRunId || !batch.backgroundHeartbeatAt) return false;
   return now - new Date(batch.backgroundHeartbeatAt).getTime() < BACKGROUND_RUN_STALE_MS;
@@ -7500,6 +7530,7 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
   async function runMailboxGroupEmailLoop(): Promise<{ sent: number; failed: number; stoppedEarlyReason: string | null; aborted: boolean }> {
     let unrecordedSent = 0;
     let stoppedEarlyReason: string | null = null;
+    let stopReason: string | undefined;
     // Leads whose send failed (not a daily-limit stop): never sent, so they stay owed for resume.
     const failedIds: string[] = [];
     const failedEmails: string[] = [];
@@ -7541,6 +7572,7 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
       } catch (err: any) {
         if (err instanceof SenderDailyLimitExceededError) {
           stoppedEarlyReason = err.message;
+          stopReason = groupEmailStopReason(err);
           // Not sent — put it (and everyone after it) back for the next resume.
           await persist([...failedIds, ...leads.slice(i).map((l: any) => l.leadId)]);
           break;
@@ -7559,9 +7591,10 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
       // the failed leads), keeping every unsent lead in the remaining set.
       const current = await getPendingBatch(userId, listId).catch(() => null);
       if (current?.backgroundRunId === runId) {
-        const { backgroundRunId: _r, backgroundHeartbeatAt: _h, ...rest } = current;
+        // A reason saved by an earlier stop never outlives this run: set for this stop, dropped when only failed sends are owed.
+        const { backgroundRunId: _r, backgroundHeartbeatAt: _h, stopReason: _earlier, ...rest } = current;
         if (!stoppedEarlyReason) rest.skippedLeadIds = failedIds;
-        await upsertPendingBatch(userId, { ...rest, sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
+        await upsertPendingBatch(userId, { ...rest, ...(stopReason ? { stopReason } : {}), sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
           console.error('[ENG-2929] Failed to release pending batch:', e),
         );
       }
@@ -7796,6 +7829,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     // fail the same way — stop the batch instead of burning through the rest
     // of the list generating identical failures, and report why.
     let stoppedEarlyReason: string | null = null;
+    let stopReason: string | undefined;
     // A send is never recorded back onto the lead record (no timestamp, no engagement
     // entry), so nothing here can distinguish "already emailed in this exact batch" from
     // "never contacted" on a later request. Re-running the same send against the FULL
@@ -7813,6 +7847,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       } catch (err: any) {
         if (err instanceof SenderDailyLimitExceededError) {
           stoppedEarlyReason = err.message;
+          stopReason = groupEmailStopReason(err);
           skippedLeadIds.push(...eligibleLeads.slice(i).map((l: any) => l.leadId));
           break;
         }
@@ -7859,6 +7894,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
             sentSoFar: (existingBatch?.sentSoFar ?? 0) + sent,
             totalOriginal: existingBatch?.totalOriginal ?? total,
             createdAt: existingBatch?.createdAt ?? new Date().toISOString(),
+            ...(stopReason ? { stopReason } : {}),
           }, existingBatch?.updatedAt ?? null);
           break;
         } catch (writeError: any) {

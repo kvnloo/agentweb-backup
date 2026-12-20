@@ -28,6 +28,7 @@ import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } 
 import { validateRef } from '../services/journeyAttribution';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
+import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
 /**
@@ -216,6 +217,19 @@ router.use((req: Request, res: Response, next) => {
 /** ENG-2303 P5 — public agent guide for the toolkit (served from backend/docs, like /skill.md). */
 router.get('/skill.md', (_req: Request, res: Response) => {
   try {
+    const doc = fs.readFileSync(path.join(__dirname, '../../docs/zoma-agent-skill.md'), 'utf-8');
+    const names = toolkitManifest(measurementReportsEnabled()).map((tool) => `\`${tool.name}\``).join(', ');
+    res.type('text/markdown').send(doc
+      .replace('{{when_to_use}}', zomaWhenToUse(googleToolkitEnabled(), xAdsToolkitEnabled()))
+      .replace('{{setup_guide}}', ZOMA_SETUP_GUIDE)
+      .replace('{{tool_names}}', names));
+  } catch {
+    res.status(404).json({ error: 'Documentation not found' });
+  }
+});
+
+router.get('/reference.md', (_req: Request, res: Response) => {
+  try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
     res.type('text/markdown').send(zomaSkillDoc(doc));
   } catch {
@@ -300,6 +314,8 @@ export function zomaMcpInstructions(
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
   const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
+    ...(databricks ? [] : [zomaWhenToUse(google, xAdsToolkitEnabled())]),
+    'Call zoma_status first.',
     databricks
       ? `Zoma connects to the user's ${names} ads. On this connection it reports and makes changes that cannot raise spend.`
       : `Zoma connects to the user's ${names} ads.`,
@@ -404,6 +420,14 @@ router.post('/mcp', async (req: Request, res: Response) => {
           });
           return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { databricks })), isError: false });
         } catch (error) {
+          if (error instanceof MetaToolkitAuthError && error.status === 403 && error.connectionRecovery) {
+            const recovery = {
+              ...error.connectionRecovery,
+              message: `${error.message} Call zoma_status for a fresh, signed connection link for this user, then give them that link unchanged.`,
+              next_tool: 'zoma_status',
+            };
+            return rpcResult(res, id, { content: toolResultContent(recovery, null), structuredContent: recovery, isError: true });
+          }
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {
             return rpcResult(res, id, { content: toolResultContent(error.message, zomaErrorNextStep(error.message)), isError: true });

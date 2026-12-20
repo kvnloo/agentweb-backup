@@ -37,7 +37,7 @@ export interface YouTubeAdsToolkitGatewayDeps {
   recordWrite?: typeof recordMcpWriteExecuted;
   executeWrite?: (userId: string, args: any, currency: unknown) => Promise<any>;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
 }
 
 export async function handleYouTubeAdsToolkitCall(
@@ -52,7 +52,7 @@ export async function handleYouTubeAdsToolkitCall(
   const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
 

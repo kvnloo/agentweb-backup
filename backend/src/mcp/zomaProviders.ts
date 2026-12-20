@@ -163,9 +163,14 @@ export const ZOMA_PROVIDERS: Record<ZomaPlatform, ZomaProvider> = {
 
 export { googleToolkitEnabled, xAdsToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
+export type ConnectionRecovery = {
+  error: 'not_connected' | 'platform_not_connected' | 'authorization_expired';
+  platform: ZomaPlatform;
+};
+
 export type AccountResolution =
   | { ok: true; accountId: string; account: ConnectedAccount }
-  | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string };
+  | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string; connectionRecovery?: ConnectionRecovery };
 
 /**
  * Resolve the account a call runs against, from the caller's own + org-shared connections.
@@ -181,6 +186,11 @@ export function resolveProviderAccount(
   const own = accounts.filter(provider.isAdAccount);
   const requested = provider.normalizeId(requestedAccountId);
   const label = provider.label;
+  const recovery = (error: ConnectionRecovery['error']) => ({ connectionRecovery: { error, platform: provider.platform } });
+  const expired = (a: ConnectedAccount) => {
+    const cfg = a.config;
+    return cfg && typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now;
+  };
 
   if (requested) {
     const match = own.find((a) => provider.accountIds(a).includes(requested));
@@ -188,7 +198,7 @@ export function resolveProviderAccount(
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
       if (specific) return { ok: false, kind: 'forbidden', message: specific };
-      return { ok: false, kind: 'forbidden', message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
+      return { ok: false, kind: 'forbidden', ...(expired(match) ? recovery('authorization_expired') : {}), message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
   }
@@ -197,7 +207,12 @@ export function resolveProviderAccount(
   if (usable.length === 0) {
     const specific = own.length === 1 ? provider.unusableMessage?.(own[0], now) : undefined;
     if (specific) return { ok: false, kind: 'forbidden', message: specific };
-    return { ok: false, kind: 'forbidden', message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
+    const otherPlatform = Object.values(ZOMA_PROVIDERS).some((other) =>
+      other !== provider && accounts.some((a) => other.isAdAccount(a) && other.isUsable(a, now)));
+    const connectionRecovery = own.length === 0
+      ? recovery(otherPlatform ? 'platform_not_connected' : 'not_connected')
+      : own.every(expired) ? recovery('authorization_expired') : {};
+    return { ok: false, kind: 'forbidden', ...connectionRecovery, message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
   }
   if (usable.length > 1) {
     return { ok: false, kind: 'ambiguous', message: `Multiple ${provider.accountNoun}s are connected; pass ${provider.accountArg}.` };

@@ -18,6 +18,7 @@ import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM, isMailboxSender } from
 import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifiedError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
 import { assertSenderAddressAllowed, formatFromLine } from './senderAddressPolicy';
+import { assertOutreachNotPaused } from './outreachPause';
 
 export { SenderDailyLimitExceededError };
 
@@ -120,6 +121,10 @@ export async function sendAsSender(
     await bootstrapEmailProviders();
     mailboxProvider = getEmailProvider(platform);
   }
+
+  // ENG-3401: the account-level outreach pause, checked after every other refusal and before a slot is reserved, so a paused send uses no slot.
+  // Throws OutreachPausedError (a SenderDailyLimitExceededError), which every caller already treats as "stop here, nothing was sent".
+  await assertOutreachNotPaused([userId], sender.id);
 
   // ENG-265: daily-cap/warmup check. `limit === null` means the sender has no cap
   // configured — unchanged legacy behavior, no tracker call at all. reserveSend()

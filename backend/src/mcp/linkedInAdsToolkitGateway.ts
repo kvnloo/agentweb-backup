@@ -49,7 +49,7 @@ export interface LinkedInAdsToolkitGatewayDeps {
   meter: (result?: unknown) => Promise<unknown>;
   recordWrite: typeof recordMcpWriteExecuted;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
   /** Defaults to full mode only (ZOMA_LINKEDIN_ADS_ENABLED=true). */
   writesEnabled?: () => boolean;
   /** Defaults to the shared in-process limiter. */
@@ -107,7 +107,7 @@ export async function handleLinkedInAdsToolkitCall(
     if (requested && !connected.includes(requested)) {
       throw new MetaToolkitRefusal(`LinkedIn Ads account ${requested} isn't connected; connected: ${connected.length ? connected.join(', ') : 'none'}.`);
     }
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   const cfg: any = resolved.account.config;
   // An org-shared account belongs to a teammate: its tokens are refreshed and saved on the owner's record.

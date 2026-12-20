@@ -12,6 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -31,7 +32,7 @@ import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
 import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
-import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
@@ -80,7 +81,7 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
 export class MetaToolkitAuthError extends Error {
   readonly status: 401 | 403 | 429 | 503;
   readonly retryAfterSeconds?: number;
-  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number) {
+  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number, readonly connectionRecovery?: ConnectionRecovery) {
     super(message);
     this.name = 'MetaToolkitAuthError';
     this.status = status;
@@ -342,7 +343,7 @@ export async function resolveMetaToolkitAdAccount(
     if (picked) return picked;
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
-  throw new MetaToolkitAuthError(resolved.message, 403);
+  throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
 }
 
 /**
@@ -425,14 +426,21 @@ const SECRET_KEYS = new Set(['access_token', 'page_access_token', 'accessToken',
 // query parameter, so strings are scrubbed too, not only credential-named keys.
 const TOKEN_IN_URL = /([?&](?:access_token|appsecret_proof|input_token)=)[^&#\s"']*/gi;
 
-export function stripCredentials<T>(value: T, depth = 0): T {
-  if (typeof value === 'string') return value.replace(TOKEN_IN_URL, '$1[redacted]') as unknown as T;
+export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
+  // ENG-3459: a token Graph echoed in prose ("Malformed access token EAAB...") is cut out too, but
+  // only inside a failure result (success: false). A successful read carries the customer's own
+  // names and links, and a token-shaped pattern there rewrote "EAABlackFriday2026Retargeting".
+  if (typeof value === 'string') {
+    const scrubbed = value.replace(TOKEN_IN_URL, '$1[redacted]');
+    return (failed ? redactMetaToken(scrubbed) : scrubbed) as unknown as T;
+  }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1)) as unknown as T;
+  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
+  const inFailure = failed || (value as Record<string, unknown>).success === false;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (SECRET_KEYS.has(k)) continue;
-    out[k] = stripCredentials(v, depth + 1);
+    out[k] = stripCredentials(v, depth + 1, inFailure);
   }
   return out as T;
 }
@@ -685,7 +693,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
@@ -713,7 +721,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(youtubeResult);
@@ -737,7 +745,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'x_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
@@ -767,7 +775,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'linkedin_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         sleep: deps.sleep,
       });
       if (!liWrite && liResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'linkedin_ads', toolName: request.toolName });

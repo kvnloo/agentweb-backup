@@ -45,6 +45,12 @@ jest.mock('../services/journeyAttribution', () => ({
   journeyAttribution: mockAttr,
 }));
 
+// ENG-3389: the consent decision reads the Zoma device named by `state` for its ref and choice.
+const mockGetDevice = jest.fn();
+jest.mock('../mcp/zomaDeviceStore', () => ({
+  DynamoZomaDeviceStore: jest.fn().mockImplementation(() => ({ getDevice: (...a: unknown[]) => mockGetDevice(...a) })),
+}));
+
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, _res: any, next: any) => {
     req.user = { userId: 'user-9', email: 'o@acme.com', isAdmin: false };
@@ -184,6 +190,63 @@ describe('POST /oauth/authorize/decision product propagation', () => {
     expect(mockSvc.createAuthorizationCode.mock.calls[0][0]).toMatchObject({ product: 'zoma', attributionConfidence: 'inferred' });
     await flush();
     expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+  });
+
+  describe('ENG-3389 device choice on the first signup write', () => {
+    const deviceId = 'b'.repeat(64);
+    const verifier = 'device-verifier';
+    const challenge = require('crypto').createHash('sha256').update(verifier).digest('base64url');
+    const decideDevice = (body: Record<string, string>) => {
+      mockSvc.getClient.mockResolvedValue({ clientId: 'zoma-device-setup', clientName: 'Zoma (agent setup)', redirectUris: ['http://localhost:9/cb'], tokenEndpointAuthMethod: 'none' });
+      return request(app())
+        .post('/oauth/authorize/decision')
+        .type('form')
+        .send({ client_id: 'zoma-device-setup', redirect_uri: 'http://localhost:9/cb', approved: 'true', ...body });
+    };
+
+    it('writes the device ref and choice with the consent signup when state and PKCE challenge match the device', async () => {
+      mockGetDevice.mockResolvedValue({ deviceId, pkceVerifier: verifier, ref: 'hn_launch', chose: 'user_named' });
+      const res = await decideDevice({ state: deviceId, code_challenge: challenge });
+      expect(res.status).toBe(302);
+      await flush();
+      expect(mockGetDevice).toHaveBeenCalledWith(deviceId);
+      expect(mockAttr.recordSignupAttribution).toHaveBeenCalledWith(
+        'user-9',
+        { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: 'hn_launch', choice: 'user_named', confidence: 'inferred' },
+        { requireSignupSource: 'mcp' },
+      );
+    });
+
+    it('writes the signup without a choice when the PKCE challenge is not that device\'s', async () => {
+      mockGetDevice.mockResolvedValue({ deviceId, pkceVerifier: verifier, ref: 'hn_launch', chose: 'user_named' });
+      await decideDevice({ state: deviceId, code_challenge: 'someone-elses-challenge' });
+      await flush();
+      const written = mockAttr.recordSignupAttribution.mock.calls[0][1];
+      expect(written).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+      expect(written.choice).toBeUndefined();
+      expect(written.ref).toBeUndefined();
+    });
+
+    it('still writes the signup when the device read fails', async () => {
+      mockGetDevice.mockRejectedValue(new Error('dynamo down'));
+      const res = await decideDevice({ state: deviceId, code_challenge: challenge });
+      expect(res.status).toBe(302);
+      await flush();
+      await flush();
+      const written = mockAttr.recordSignupAttribution.mock.calls[0][1];
+      expect(written).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+      expect(written.choice).toBeUndefined();
+    });
+
+    it('never reads a device for another client, even with a device-shaped state', async () => {
+      await request(app())
+        .post('/oauth/authorize/decision')
+        .type('form')
+        .send({ client_id: 'c1', redirect_uri: 'http://localhost:9/cb', approved: 'true', state: deviceId, code_challenge: challenge });
+      await flush();
+      expect(mockGetDevice).not.toHaveBeenCalled();
+      expect(mockAttr.recordSignupAttribution.mock.calls[0][1].choice).toBeUndefined();
+    });
   });
 
   it('the website plan-start client is not counted as an MCP authorization and records a zoma_web_plan signup', async () => {
