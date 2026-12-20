@@ -115,14 +115,32 @@ async function readRow(scope: PauseScope): Promise<ReadRow> {
 
 const isPaused = (read: ReadRow): boolean => read.exists && (read.row === null || read.row.paused);
 
+/** The inbound-lead auto-send looks at a pause it could not check once more after this long, before it gives the send up (routes/webhooks.ts). */
+export const AUTO_SEND_PAUSE_RECHECK_MS = 30_000;
+
+/** How long a read that failed waits before its one retry (a transient DynamoDB error must not refuse a send on an account nobody paused). */
+export const READ_RETRY_BACKOFF_MS = 250;
+
+/** Runs a read; when it throws, waits READ_RETRY_BACKOFF_MS and tries once more. A second failure is thrown. (A corrupt row does not throw: it is read.) */
+async function withOneRetry<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, READ_RETRY_BACKOFF_MS));
+    return read();
+  }
+}
+
 /** Whether any of these users' accounts is paused. Throws when it cannot be told (a send must then refuse). A corrupt row reads as paused. */
 export async function isOutreachPausedFor(userIds: Array<string | undefined | null>): Promise<boolean> {
   const ids = [...new Set(userIds.filter(isNonEmptyString))];
   if (ids.length === 0) throw new Error('No user to check the outreach pause for');
-  const scopes = (await Promise.all(ids.map(scopesOfUser))).flat();
-  const names = [...new Map(scopes.map((s) => [settingNameFor(s), s])).values()];
-  const rows = await Promise.all(names.map(readRow));
-  return rows.some(isPaused);
+  return withOneRetry(async () => {
+    const scopes = (await Promise.all(ids.map(scopesOfUser))).flat();
+    const names = [...new Map(scopes.map((s) => [settingNameFor(s), s])).values()];
+    const rows = await Promise.all(names.map(readRow));
+    return rows.some(isPaused);
+  });
 }
 
 /** For a send path: throws OutreachPausedError when paused or when the pause cannot be checked. */
@@ -192,14 +210,17 @@ const CAS_ATTEMPTS = 4;
 
 /**
  * Writes a pause or unpause of one row with its audit entry. Compare-and-swap on the exact row read, retried on a race, so concurrent changes keep
- * both entries. Returns whether anything changed: an unpause of a row that is not paused changes nothing (and is not audited), while a pause of a
- * paused row is audited (a second reason).
+ * both entries. Returns whether anything changed: an unpause of a row that is not paused, and a pause of a row that is already paused, change nothing
+ * and are not audited, so the trail holds only transitions.
  */
 async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: Actor, reason: string): Promise<boolean> {
   const name = settingNameFor(scope);
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const read = await readRow(scope);
     if (action === 'unpause' && !isPaused(read)) return false;
+    // A pause of a row that is already paused (and readable) changes nothing and adds no entry: repeated agent calls never push the transitions out of the
+    // bounded trail. A corrupt row is rewritten as a clean pause (its entry says the earlier trail was lost).
+    if (action === 'pause' && read.exists && read.row !== null && read.row.paused) return false;
     const unreadable = read.exists && read.row === null;
     const at = new Date().toISOString();
     const entry: PauseAuditEntry = {
@@ -225,10 +246,47 @@ async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: 
   throw new Error('The outreach pause was being changed at the same time');
 }
 
-/** Pauses the user's account (their org when they have one). */
-export async function pauseOutreach(userId: string, actor: Actor, reason: string): Promise<PauseStatus> {
-  await changeRow(accountOf(await scopesOfUser(userId)), 'pause', actor, reason);
-  return getPauseStatus(userId);
+/** Pauses the user's account (their org when they have one). `changed` is false when it was already paused (nothing written). */
+export async function pauseOutreach(userId: string, actor: Actor, reason: string): Promise<PauseStatus & { changed: boolean }> {
+  const changed = await changeRow(accountOf(await scopesOfUser(userId)), 'pause', actor, reason);
+  return { ...(await getPauseStatus(userId)), changed };
+}
+
+/** Why a person stops being a member of an org (kept in the carried pause's reason). */
+export type OrgDeparture = 'left' | 'removed' | 'org_deleted';
+
+const DEPARTURE_WORDS: Record<OrgDeparture, string> = { left: 'left it', removed: 'was removed from it', org_deleted: 'it was deleted' };
+
+/**
+ * Before people stop being members of an org (they leave, are removed, or the org is deleted), an active pause of the org is copied onto each one's own
+ * row, so a membership change never resumes anybody: only a resume by someone allowed to does. Call it BEFORE the membership changes. Strict: it throws
+ * when the org's pause cannot be read (after one retry) or a copy cannot be written, and the caller then must not change the membership. A corrupt org
+ * row counts as paused. A person whose own row is already paused is left as is. Returns the users whose own row was paused now.
+ */
+export async function carryOrgPauseToMembers(orgId: string, userIds: string[], actor: Actor, why: OrgDeparture): Promise<string[]> {
+  if (!isNonEmptyString(orgId)) return [];
+  const orgRow = await withOneRetry(() => readRow({ kind: 'org', id: orgId }));
+  if (!isPaused(orgRow)) return [];
+  const reason = `Carried over: outreach was paused for organization ${orgId} when this person ${DEPARTURE_WORDS[why]}. Leaving an organization does not resume outreach.`;
+  const carried: string[] = [];
+  for (const userId of [...new Set(userIds.filter(isNonEmptyString))]) {
+    if (await changeRow({ kind: 'user', id: userId }, 'pause', actor, reason)) carried.push(userId);
+  }
+  return carried;
+}
+
+/** The caller as the audit records it, from what authenticateToken set on the request. A delegate session is recorded as the staff member behind it. */
+export function actorFromRequest(req: {
+  user: { userId: string; email?: string };
+  isSelfCall?: boolean;
+  isOutsideAgentCall?: boolean;
+  delegateInfo?: { isDelegated?: boolean; adminUserId?: string; adminEmail?: string };
+}): Actor {
+  if (req.isSelfCall) return { userId: req.user.userId, email: req.user.email, kind: 'agent', via: req.isOutsideAgentCall ? 'api_key' : 'mcp' };
+  if (req.delegateInfo?.isDelegated && req.delegateInfo.adminUserId) {
+    return { userId: req.delegateInfo.adminUserId, email: req.delegateInfo.adminEmail, kind: 'human', via: 'delegated' };
+  }
+  return { userId: req.user.userId, email: req.user.email, kind: 'human', via: 'session' };
 }
 
 /** Resumes exactly the rows `unpauseAllowance` allowed this caller: this function does not check who is asking. */

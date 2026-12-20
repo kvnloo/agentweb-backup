@@ -132,6 +132,9 @@ interface TokenPayload {
 /** Said when a contact reached Lemlist but its record could not be written: without the record nothing in AgentWeb knows the contact is Lemlist's. */
 const notRecordedWarning = (more: boolean): string =>
   `1 contact is in the Lemlist campaign but could not be recorded in AgentWeb. AgentWeb's own senders are NOT blocked for that contact, so they could also get AgentWeb email, and their replies, bounces and unsubscribes will not show in the CRM.${more ? " The push stopped there and the contacts after it were not added." : ""} To record that contact, preview and add this list to the same campaign again (Lemlist does not add a contact twice).`;
+/** ENG-3401: what the person is told when whether outreach is paused could not be checked part-way through a push (nobody paused it). */
+const OUTREACH_PAUSE_UNVERIFIED_STOP_WARNING =
+  "AgentWeb could not check whether outreach is paused for this account, so the push stopped part-way to be safe. The counts show what reached Lemlist; the other contacts were not added. Preview and add the list again to add them.";
 /** ENG-3401: what the person is told when the account's outreach was paused part-way through a push. */
 const OUTREACH_PAUSE_STOP_WARNING =
   "Outreach was paused for this account part-way through, so the push stopped. The counts show what reached Lemlist; the other contacts were not added. Once outreach is resumed, preview and add the list again to add them.";
@@ -400,7 +403,7 @@ export class LemlistPushService {
   async start(userId: string, body: { token: unknown; acknowledgements?: { lawfulBasis?: boolean; activeConfirmed?: boolean; noUnsubscribeAccepted?: boolean; blankFieldsAccepted?: boolean } }): Promise<
     | {
         ok: true; added: number; alreadyInCampaign: number; alreadyInOtherCampaign: number; skipped: Partial<Record<SkipReason | "gone", number>>; failed: number;
-        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed" | "outreach_paused";
+        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed" | "outreach_paused" | "outreach_pause_unverified";
         /** Of the contacts counted in `added` / `alreadyInCampaign`, how many AgentWeb has no record of: its own senders are NOT blocked for them. */
         notRecorded?: number;
         /** What the person has to be told about a push that stopped on AgentWeb's side. */
@@ -473,7 +476,11 @@ export class LemlistPushService {
     const seen = new Set<string>();
     for (const [index, leadId] of p.leadIds.entries()) {
       if (!this.deps.enabled()) return { ok: true, ...out, stopped: "kill_switch" };
-      if (index > 0 && (await this.deps.outreachPaused([userId]))) return { ok: true, ...out, stopped: "outreach_paused", warning: OUTREACH_PAUSE_STOP_WARNING };
+      if (index > 0) {
+        const pausedNow = await this.deps.outreachPaused([userId]);
+        if (pausedNow === "outreach_paused") return { ok: true, ...out, stopped: "outreach_paused", warning: OUTREACH_PAUSE_STOP_WARNING };
+        if (pausedNow) return { ok: true, ...out, stopped: "outreach_pause_unverified", warning: OUTREACH_PAUSE_UNVERIFIED_STOP_WARNING };
+      }
       let lead: Lead | null;
       try {
         lead = await this.deps.readLeadConsistent(p.listId, leadId);

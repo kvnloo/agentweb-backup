@@ -65,6 +65,8 @@ export interface EngineDeps {
   /**
    * Checked before every batch, after the kill switch: a reason (for example `connection_unshared`) pauses the run with it, null lets it go on.
    * Used for a teammate pushing through a shared connection, so un-sharing stops the run at the next batch, not only at the next start.
+   * A reason starting with RETRY_BATCH_PREFIX is not a pause: something could not be checked just now, so the batch counts as failed and is tried
+   * again after the usual backoff (ENG-3401: the outreach pause could not be read). Nothing is sent for it.
    */
   stillPermitted?(): Promise<string | null>;
   /** Told about a failed Smartlead call, so the caller can flag a rejected key (reportSmartleadFailure). Must not throw. */
@@ -86,6 +88,8 @@ const MARKER_CONCURRENCY = 5;
 const MARKER_ATTEMPTS = 3;
 const MARKER_BACKOFF_MS = [50, 250];
 const BATCH_BACKOFF_MS = [1_000, 5_000, 15_000];
+/** A stillPermitted answer with this prefix fails the batch (retried after backoff) instead of pausing the run. */
+export const RETRY_BATCH_PREFIX = "retry:";
 const MAX_PAGES_PER_BATCH = 200;
 /** The opt-out pre-scan reads the whole list once per execution; a list beyond this many pages is refused rather than half-scanned. */
 const PRESCAN_PAGE_SIZE = 200;
@@ -178,6 +182,11 @@ export async function executeRun(run: PushRun, deps: EngineDeps): Promise<RunOut
       await beat();
       if (deps.isDisabled?.()) return await pause("disabled_by_operator");
       const refused = deps.stillPermitted ? await deps.stillPermitted() : null;
+      if (refused?.startsWith(RETRY_BATCH_PREFIX)) {
+        const stop = await failBatch();
+        if (stop) return stop;
+        continue;
+      }
       if (refused) return await pause(refused);
 
       // The approved count is a hard ceiling: a lead that became eligible after the preview can never widen the approved set.
