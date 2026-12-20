@@ -993,3 +993,31 @@ describe("replyForAlert: only the person's own words", () => {
     expect(parsed.ok && parsed.event.replyWords).toBe("Yes please.");
   });
 });
+
+// ENG-3401: the drip classifier reads Outlook's reply divider as quoted history (dripInboundReplyClassifier.ownText), but Lemlist's reader does not: an
+// Outlook quote has no ">" lines, so an answer typed inside or below it cannot be told from our own mail, and a reply must never be lost for that
+// ("empty_reply" is remembered as ignored for good). These are the results on main; they must not change.
+describe("Outlook's reply divider in a Lemlist reply (stripQuotedText is unchanged for Lemlist)", () => {
+  const DIVIDER = "_".repeat(32);
+  const outlookHeader = `${DIVIDER}\r\nFrom: Manan Varma <manan@agentweb.com>\r\nSent: Saturday, December 20, 2026 9:00 AM\r\nTo: Ana <ana@acme.com>\r\nSubject: Quick question\r\n\r\nHi Ana,\r\nAre you free Tuesday?`;
+  const counted = (text: string) => parseLemlistEvent(reply({ text }));
+
+  it.each([
+    ["(a) an answer typed inside the quote", `${outlookHeader}\r\nYES TUESDAY 3PM WORKS - ANA`],
+    ["(b) a bottom-posted answer under the quote", `${outlookHeader}\r\n\r\nSure, call me Tuesday.`],
+    ["(c) an image-only reply (the divider, the header block and our mail, nothing typed)", outlookHeader],
+    ["(d) a divider and a header-like line the person typed", `${DIVIDER}\nSent: from my phone, will reply properly later - yes interested`],
+    ["a divider on its own", DIVIDER],
+  ])("%s is still a reply, not empty_reply", (_n, text) => {
+    expect(counted(text)).toMatchObject({ ok: true, event: { kind: "reply", replyClass: "human_reply" } });
+  });
+
+  it("the words typed above the divider are kept as before, divider and all", () => {
+    expect(counted(`Thanks, interested\r\n\r\n${outlookHeader}`)).toMatchObject({ ok: true, event: { replyClass: "human_reply", replyText: expect.stringContaining("Thanks, interested") } });
+  });
+
+  it("quoted-only history with \">\" lines is still empty_reply", () => {
+    expect(counted("> On Mon you wrote:\n> hello")).toEqual({ ok: false, reason: "empty_reply" });
+  });
+});
+

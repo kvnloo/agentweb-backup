@@ -114,6 +114,10 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
     ['German', 'Von: Manan Varma <manan@agentweb.com>'],
     ['Italian', 'Da: Manan Varma <manan@agentweb.com>'],
     ['Dutch', 'Van: Manan Varma <manan@agentweb.com>'],
+    ['Russian "От:"', 'От: Manan Varma <manan@agentweb.com>'],
+    ['Russian "Отправлено:"', 'Отправлено: 20 декабря 2026 г. 9:00'],
+    ['bold, as an HTML conversion writes it ("*From:*")', '*From:* Manan Varma <manan@agentweb.com>'],
+    ['bold, two stars ("**Sent**:")', '**Sent**: Saturday, December 20, 2026 9:00 AM'],
   ])('the header under the divider may be %s', (_n, header) => {
     const body = `Yes, call me.\n\n${DIVIDER}\n${header}\nTo: Ana\nSubject: Quick question\n\nHi Ana`;
     expect(ownText(body)).toBe('Yes, call me.');
@@ -155,12 +159,25 @@ describe('3b. Outlook\'s reply divider is quoted history, not the person\'s word
     expect(cls({ ...human, from: 'postmaster@acme.com', bodyText: quoted })).toBe('bounce');
   });
 
-  it('hostile input: thousands of dividers and giant lines stay fast', () => {
+  it('stripQuotedText itself is unchanged: the divider rule is only in ownText (lemlistEvents reads stripQuotedText and must get what it always got)', () => {
+    expect(stripQuotedText(quoted)).toBe(DIVIDER);
+    expect(stripQuotedText(`Thanks\n\n${quoted}`)).toBe(`Thanks\n\n${DIVIDER}`);
+    expect(stripQuotedText(`${DIVIDER}\nSent: from my phone`)).toBe(`${DIVIDER}\nSent: from my phone`);
+    expect(stripQuotedText(DIVIDER)).toBe(DIVIDER);
+    expect(ownText(`${DIVIDER}\nSent: from my phone, yes interested`)).toBe('');
+  });
+
+  it('hostile input: thousands of dividers and giant lines are read in one pass (bounded look-ahead), and give the right answer', () => {
+    // The work is bounded by construction: a divider looks at most 10 lines ahead and a line is trimmed once per look. The wall clock only guards against
+    // a blow-up (a quadratic or exponential read of these sizes takes minutes), so its limit is loose.
     const t = Date.now();
-    ownText(`${DIVIDER}\n`.repeat(100_000));
-    ownText(`${DIVIDER}\n` + 'x'.repeat(100_000) + '\n' + `${DIVIDER}\n`.repeat(1_000));
-    ownText('_'.repeat(150_000) + 'x');
-    expect(Date.now() - t).toBeLessThan(1500);
+    expect(ownText(`${DIVIDER}\n`.repeat(100_000))).toBe('');
+    // Dividers with no header under them are kept, and a giant line between them is still words of the person's own.
+    expect(ownText(`${DIVIDER}\n` + 'x'.repeat(100_000) + '\n' + `${DIVIDER}\n`.repeat(1_000))).toBe(`${DIVIDER}\n` + 'x'.repeat(100_000) + `\n${DIVIDER}`.repeat(1_000));
+    expect(ownText('_'.repeat(150_000) + 'x')).toBe('_'.repeat(150_000) + 'x');
+    // The divider two rows from the end already has the header within its next three non-empty lines (ok, divider, From:), so the text ends after the 999th "ok".
+    expect(ownText(`ok\n${DIVIDER}\n`.repeat(1_000) + 'From: a@b.com\nx')).toBe(`ok\n${DIVIDER}\n`.repeat(998) + 'ok');
+    expect(Date.now() - t).toBeLessThan(5000);
   });
 });
 

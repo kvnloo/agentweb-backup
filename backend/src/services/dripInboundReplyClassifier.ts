@@ -147,8 +147,11 @@ function headerMap(headers: InboundMessage['headers']): Map<string, string> {
 
 /** Outlook's reply divider: a line of nothing but underscores, ten or more ("________________________________"). */
 const DIVIDER_LINE = /^_{10,}$/;
-/** The first line of the header block Outlook writes under its divider, in the languages it writes it in ("From:", French "De :", German "Von:"). */
-const QUOTE_HEADER_LINE = /^(?:from|sent|de|von|van|da|från|fra|od|gesendet|envoyé|enviado)\s*:\s/i;
+/**
+ * The first line of the header block Outlook writes under its divider, in the languages it writes it in ("From:", French "De :", German "Von:",
+ * Russian "От:" / "Отправлено:"). A conversion from HTML may bold the label ("*From:* x", "**From**: x"): bounded markers, so it stays linear.
+ */
+const QUOTE_HEADER_LINE = /^\*{0,2}(?:from|sent|de|von|van|da|från|fra|od|от|gesendet|envoyé|enviado|отправлено)\*{0,2}\s*:\*{0,2}\s/i;
 /** How far under a divider a header line is looked for: the next few non-empty lines, inside a fixed window so a hostile body stays linear. */
 const HEADER_LOOKAHEAD_NON_EMPTY = 3;
 const HEADER_LOOKAHEAD_LINES = 10;
@@ -166,14 +169,18 @@ function startsOutlookQuote(lines: string[], i: number): boolean {
   return false;
 }
 
-/** Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker or an Outlook divider with a header under it). */
-export function stripQuotedText(body: string): string {
+/**
+ * Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker). With `outlookDivider`, also everything from an Outlook divider
+ * with a header block under it. Only the drip classifier asks for that (ownText); Lemlist's reader (lemlistEvents) calls stripQuotedText, which never
+ * does, so its results are exactly what they were: there, an answer typed inside or below Outlook's quote has no ">" lines to tell it from our mail.
+ */
+function stripQuoted(body: string, outlookDivider: boolean): string {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const t = line.trim();
-    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || startsOutlookQuote(lines, i)) {
+    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || (outlookDivider && startsOutlookQuote(lines, i))) {
       break;
     }
     if (t.startsWith('>')) continue;
@@ -182,9 +189,14 @@ export function stripQuotedText(body: string): string {
   return kept.join('\n').trim();
 }
 
+/** Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker). Unchanged for its other callers (lemlistEvents). */
+export function stripQuotedText(body: string): string {
+  return stripQuoted(body, false);
+}
+
 /** The person's own words: the first part of the body, its quoted history left out. A text of nothing but divider lines is no words at all. */
 export function ownText(bodyText: unknown): string {
-  const text = stripQuotedText(capped(bodyText, MAX_BODY).split('\n').slice(0, MAX_BODY_LINES).join('\n'));
+  const text = stripQuoted(capped(bodyText, MAX_BODY).split('\n').slice(0, MAX_BODY_LINES).join('\n'), true);
   return text.split('\n').every((line) => line.trim() === '' || DIVIDER_LINE.test(line.trim())) ? '' : text;
 }
 
