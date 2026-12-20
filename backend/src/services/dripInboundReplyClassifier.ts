@@ -80,8 +80,8 @@ const BOUNCE_SENDER = /(^|[<\s"])(mailer-daemon|postmaster|microsoftexchange[0-9
 const AUTO_PRECEDENCE = /^(junk|auto_reply)$/i;
 
 /**
- * Automatic-reply labels (machine phrases), read in a subject. In a body they only add the `ooo_body` signal; the stop rule reads a body label only
- * when it opens the text (BODY_MACHINE_LABEL). NO first-person absence sentence belongs here ("I'm out of the office"): a person writes that.
+ * Automatic-reply labels (machine phrases), read in a subject. In a body they only add the `ooo_body` signal and never drop a message, on any path
+ * (the stop rule included). NO first-person absence sentence belongs here ("I'm out of the office"): a person writes that.
  */
 export const MACHINE_OOO_PATTERNS: RegExp[] = [
   /\bautomatic reply\b/i,
@@ -132,21 +132,6 @@ export const SUBJECT_ONLY_OOO_PATTERNS: RegExp[] = [
 
 /** All subject markers (back-compat export). */
 export const OUT_OF_OFFICE_PATTERNS: RegExp[] = [...STRONG_OOO_PATTERNS, ...SUBJECT_ONLY_OOO_PATTERNS];
-
-/**
- * The person's own text OPENS with a machine's label (the stop rule's body test, optOutReply.isAbsenceNotice): the first non-empty line starts with the
- * label and a separator ("Automatic reply: ...", "Auto-Reply -", "Abwesenheitsnotiz" alone on its line) or with "This is an automated reply/message".
- * "Not interested. Is this an auto-reply bot?", "Please stop these auto-response emails" and "Auto-reply bots are annoying" are a person writing.
- * opensWithMachineLabel adds two more guards: an opening line with a question mark, and a label followed by a person's answer (HUMAN_AFTER_LABEL).
- */
-const BODY_MACHINE_LABEL = /^\s*(?:(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信|不在通知)\s*(?:[:：\-–—.!]|$)|this is an automated (?:reply|response|message|e-?mail|notification)\s*(?:[.:：!]|$))/i;
-
-/**
- * What a person writes right after typing the label as a joke or a jab ("Auto-response: no thanks", "Autoreply.\nJust kidding", "Auto reply - nope, I
- * am a human"). A responder's text after its label is a statement about absence ("I am out of the office", "Thank you for your email"), so these
- * openings mean a person. Deliberately broad: when unsure, it is a reply.
- */
-const HUMAN_AFTER_LABEL = /^(?:no\b(?!\s+longer)|nope|nah|not\s+interested|no\s+thanks|thanks?\b(?!\s+(?:you\s+)?for\s+(?:your|contacting|reaching|writing))|thank\s+you\b(?!\s+for\s+(?:your|contacting|reaching|writing))|yes\b|yeah|yep|yup|sure\b|ok\b|okay|lol|lmao|haha|hah?\b|just\s+kidding|kidding|jk\b|joking|stop\b|remove\b|unsubscribe|take\s+me\s+off|i\s*(?:am|'m|’m)\s+(?:a\s+|not\s+a\s+)?(?:real\s+)?(?:human|person|bot|robot)|not\s+a\s+(?:bot|robot)|wrong)/i;
 
 /** A mail program's own automatic-reply prefix, with its colon, at the start of a subject (rule 5 when our subject is not known). */
 const AUTO_REPLY_PREFIX = /^(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|out of (?:the )?office|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信)\s*[:：]/i;
@@ -259,22 +244,19 @@ function autoHeaderSignals(h: Map<string, string>): string[] {
 function oooSubject(subject: string, scope: 'own' | 'unknown'): boolean {
   if (!subject) return false;
   if (scope === 'own') return OUT_OF_OFFICE_PATTERNS.some((p) => p.test(subject));
-  return AUTO_REPLY_PREFIX.test(withoutTags(subject));
+  return autoReplySubject(subject);
 }
 
-/** The person's own text opens with a machine's label ("Automatic reply", "This is an automated message"). Used by the stop rule. */
-export function opensWithMachineLabel(bodyText: unknown): boolean {
-  const own = ownText(bodyText);
-  const start = own.search(/\S/);
-  if (start < 0) return false;
-  const end = own.indexOf('\n', start);
-  const line = own.slice(start, end < 0 ? start + 500 : Math.min(end, start + 500));
-  // A responder's opening line states; it never asks. "This is an automated email, right? Remove me." is a person.
-  if (/[?？¿]/.test(line)) return false;
-  const m = BODY_MACHINE_LABEL.exec(line);
-  if (!m) return false;
-  const after = own.slice(start + m[0].length, start + m[0].length + 300).replace(/^[\s:：\-–—.!,]+/, '');
-  return !HUMAN_AFTER_LABEL.test(after);
+/**
+ * A mail program's exact automatic-reply prefix with its colon at the start of the subject ("Automatic reply: ...", "Abwesenheitsnotiz: ..."), after
+ * leading [tags]. With `ourSubject`, every copy of our own subject is taken out first, so a subject of ours that holds such words is never read as
+ * one. Used by rule 5 (our subject not known) and by the stop rule (optOutReply.isAbsenceNotice). Never reads the body.
+ */
+export function autoReplySubject(subject: unknown, ourSubject?: unknown): boolean {
+  let theirs = capped(subject, MAX_SUBJECT);
+  const ours = capped(ourSubject, MAX_SUBJECT).trim().toLowerCase();
+  if (ours) theirs = theirs.toLowerCase().split(ours).join(' ');
+  return AUTO_REPLY_PREFIX.test(withoutTags(theirs));
 }
 
 const verdict = (cls: ReplyClass, signals: string[]): ReplyClassification => ({ cls, signals, classifierVersion: CLASSIFIER_VERSION });

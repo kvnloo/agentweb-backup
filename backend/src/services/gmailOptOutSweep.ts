@@ -141,7 +141,7 @@ export async function sweepGmailOptOuts(
           if (stopMode === 'mark') { result.failed++; continue; } // not remembered: read again; in detect it was only to be counted
         }
       }
-      if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject, reply.bodyText)) {
+      if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject)) {
         const answer = readOutreachReply(reply.bodyText, reply.from);
         outreach.replies++;
         if (answer === 'stop') outreach.stops++;

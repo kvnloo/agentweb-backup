@@ -516,7 +516,7 @@ async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmai
   const person = plainMailbox(send.to);
   const sent = messages.find((m) => m.id === send.messageId);
   if (!person || !sent) return null;
-  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject, m.bodyText));
+  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject));
   return stopForReplies(enrollment, person, replies);
 }
 
@@ -533,7 +533,7 @@ function searchedReplies(messages: ThreadMessage[], person: string, enrolledAtMs
     && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs)
     && isPersonalMail(m)
     && isSenderAuthenticated(m.authenticationResults, person)
-    && !isAbsenceNotice(m.subject, '', m.bodyText));
+    && !isAbsenceNotice(m.subject, ''));
 }
 
 /** What the person's proven replies do (see stopAfterReply): kept out of automated outreach under `reply_stops_outreach_mode` = mark; a request to stop is an opt-out under `reply_opt_out_mode` = mark. */
