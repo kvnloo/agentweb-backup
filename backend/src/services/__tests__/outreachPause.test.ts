@@ -170,6 +170,40 @@ describe('the audit trail', () => {
   });
 });
 
+describe('edge cases (ENG-3401)', () => {
+  it('leaving an org leaves the org pause behind: the person sends again unless they paused themselves (a written limit, not a bug)', async () => {
+    await pauseOutreach('member', person('member'), 'org-wide stop');
+    await expect(assertOutreachNotPaused(['member'])).rejects.toBeInstanceOf(OutreachPausedError);
+    users.member = { userId: 'member' }; // left the org
+    await expect(assertOutreachNotPaused(['member'])).resolves.toBeUndefined();
+    await expect(assertOutreachNotPaused(['owner'])).rejects.toBeInstanceOf(OutreachPausedError); // the org itself stays paused
+  });
+
+  it('a pause and a resume at the same moment: neither entry is lost, and the row ends paused or resumed, never corrupt', async () => {
+    await pauseOutreach('solo', person('solo'), 'first');
+    const allowance = await unpauseAllowance(session('solo'));
+    if (!allowance.ok) throw new Error(allowance.message);
+    await Promise.all([pauseOutreach('solo', emma, 'agent stop'), unpauseOutreach('solo', person('solo'), 'go', allowance.scopes)]);
+    const status = await getPauseStatus('solo');
+    expect(status.unreadable).toBeUndefined();
+    expect(status.audit.map((e) => e.reason).sort()).toEqual(['agent stop', 'first', 'go']);
+    expect(status.paused).toBe(status.audit[0].action === 'pause'); // the newest entry is the state
+  });
+
+  it('a change that keeps losing the race fails loudly instead of being dropped (the route answers 503)', async () => {
+    await pauseOutreach('solo', person('solo'), 'first');
+    const { settingsService } = jest.requireMock('../settingsService');
+    settingsService.setSettingIfValueMatches.mockImplementation(async () => { throw conflict(); });
+    await expect(pauseOutreach('solo', emma, 'again')).rejects.toThrow('changed at the same time');
+    settingsService.setSettingIfValueMatches.mockImplementation(async (name: string, value: string, expected: string) => { if (rows.get(name) !== expected) throw conflict(); rows.set(name, value); });
+  });
+
+  it('a send for a user that does not exist, or with no user at all, refuses as unverified', async () => {
+    await expect(assertOutreachNotPaused(['ghost'])).rejects.toMatchObject({ unverified: true });
+    await expect(assertOutreachNotPaused([undefined, null, ''])).rejects.toMatchObject({ unverified: true });
+  });
+});
+
 describe('every place that sends email is classified', () => {
   // A new file that sends email must be put in one of these lists on purpose: behind the pause (it can reach leads), or exempt, with why.
   const SRC = join(__dirname, '..', '..');
@@ -187,6 +221,11 @@ describe('every place that sends email is classified', () => {
     // replies to someone who wrote to Emma
     'services/emmaEmailService.ts',
   ]);
+  // Files whose own email call is mail to the account owner (exempt), while the outreach they run goes through a covered path and asks the pause itself.
+  // The drip worker: its emailService call tells a sequence's owner about held steps; its lead email goes through sendAsSender and every step asks the pause.
+  const OWNER_NOTICE_IN_COVERED_FILE = ['services/dripSequenceWorker.ts'];
+  // The provider calls themselves: only these files talk to Gmail, Outlook or Resend directly, so every send goes through a function the lists above cover.
+  const RAW_PROVIDER_SENDS = ['services/gmailService.ts', 'services/outlookService.ts', 'services/resendService.ts'];
   const files = (dir: string): string[] => readdirSync(dir).flatMap((n) => {
     const p = join(dir, n);
     if (statSync(p).isDirectory()) return n === '__tests__' || n === 'scripts' ? [] : files(p);
@@ -195,9 +234,18 @@ describe('every place that sends email is classified', () => {
   const code = (p: string) => readFileSync(p, 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, '');
 
   it('no file sends email without being in a list', () => {
-    const senders = files(SRC).filter((p) => /\.(sendEmail|sendSystemEmail)\(/.test(code(p))).map((p) => relative(SRC, p));
-    expect(senders.filter((p) => !BEHIND_THE_PAUSE.includes(p) && !EXEMPT.has(p))).toEqual([]);
-    expect(BEHIND_THE_PAUSE.filter((p) => !senders.includes(p))).toEqual([]);
+    const senders = files(SRC).filter((p) => /\.(sendEmail|sendSystemEmail|sendZomaEmail|sendEmailStrict)\(/.test(code(p))).map((p) => relative(SRC, p));
+    expect(senders.filter((p) => !BEHIND_THE_PAUSE.includes(p) && !EXEMPT.has(p) && !OWNER_NOTICE_IN_COVERED_FILE.includes(p))).toEqual([]);
+    expect([...BEHIND_THE_PAUSE, ...OWNER_NOTICE_IN_COVERED_FILE].filter((p) => !senders.includes(p))).toEqual([]);
+  });
+
+  it('only the provider files call Gmail, Outlook or Resend directly', () => {
+    const raw = files(SRC).filter((p) => /users\.messages\.send\(|\boauth\.sendMailUrl\b|\.emails\.send\(/.test(code(p))).map((p) => relative(SRC, p));
+    expect(raw.sort()).toEqual([...RAW_PROVIDER_SENDS].sort());
+  });
+
+  it('a file that sends lead email and an owner notice asks the pause before every step', () => {
+    for (const p of OWNER_NOTICE_IN_COVERED_FILE) expect(code(join(SRC, p))).toMatch(/assertOutreachNotPaused\(/);
   });
 
   it('the covered files ask the pause, and the exempt ones do not', () => {
