@@ -32,6 +32,7 @@ const SEQ = `${dev}AW-DripSequences`;
 const row = (id = 'e1') => fake().items(ENR).find((r: any) => r.enrollmentId === id);
 const T0 = '2026-12-20T00:00:00.000Z';
 const ACCOUNT = { provider: 'gmail', accountId: 'a@x.com', label: 'a@x.com' };
+const OWNER = { actor: 'owner' as const, by: 'u1' };
 
 function seedRow(over: Record<string, any> = {}, id = 'e1') {
   fake().seed(ENR, {
@@ -54,7 +55,7 @@ afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
 describe('End (endEnrollmentByOwner): one conditional write', () => {
   it('an active, not held row exits manual with no cause (test 10, second half)', async () => {
     const read = seedRow({ claimedAt: '2026-12-19T23:59:00.000Z' });
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1')).toEqual({ outcome: 'ended', cause: false });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER)).toEqual({ outcome: 'ended', cause: false });
     expect(row()).toMatchObject({ status: 'exited', exitReason: 'manual', completedAt: T0 });
     expect(row().exitCause).toBeUndefined();
     expect(row().claimedAt).toBeUndefined();
@@ -62,16 +63,22 @@ describe('End (endEnrollmentByOwner): one conditional write', () => {
 
   it('a held row exits with exitCause owner_ended_held, by the person who ended it, and every hold field goes (tests 10, 11)', async () => {
     const read = seedRow({ heldReason: 'message_unreadable', heldDetail: 'thread_missing', heldAt: '2026-12-19T00:00:00.000Z', heldAccount: ACCOUNT, holdStartedAt: '2026-12-18T00:00:00.000Z', heldSend: { sendKey: 'gmail|a@x.com|m1' }, busyCount: 2 });
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, 'admin-7')).toEqual({ outcome: 'ended', cause: true });
-    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, by: 'admin-7' });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, { actor: 'staff', by: 'admin-7' })).toEqual({ outcome: 'ended', cause: true });
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, actor: 'staff', by: 'admin-7' });
     for (const f of ['heldReason', 'heldAt', 'heldDetail', 'heldAccount', 'holdStartedAt', 'heldSend', 'busyCount']) expect(row()[f]).toBeUndefined();
+  });
+
+  it("an agent's End (a call an MCP tool made) records that an agent ended it, and names no person", async () => {
+    const read = seedRow({ heldReason: 'mailbox_busy' });
+    await dripSequenceDb.endEnrollmentByOwner('s1', read, { actor: 'agent' });
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, actor: 'agent' });
   });
 
   it('the hold ended between the read and the write: the exit is written without a cause', async () => {
     const read = seedRow({ heldReason: 'mailbox_busy', heldAt: '2026-12-19T00:00:00.000Z' });
     fake().seed(ENR, { ...read, heldReason: undefined, heldAt: undefined }); // the worker read the mailbox fine and the hold ended
     delete row().heldReason;
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1')).toEqual({ outcome: 'ended', cause: false });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER)).toEqual({ outcome: 'ended', cause: false });
     expect(row()).toMatchObject({ status: 'exited', exitReason: 'manual' });
     expect(row().exitCause).toBeUndefined();
   });
@@ -79,19 +86,19 @@ describe('End (endEnrollmentByOwner): one conditional write', () => {
   it('the hold changed to another reason in between: still on hold, so the cause is written for the hold in force', async () => {
     const read = seedRow({ heldReason: 'mailbox_busy' });
     fake().seed(ENR, { ...read, heldReason: 'mailbox_disconnected' });
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1')).toEqual({ outcome: 'ended', cause: true });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER)).toEqual({ outcome: 'ended', cause: true });
     expect(row().exitCause.cause).toBe('owner_ended_held');
   });
 
   it('an unknown id creates nothing (test 9a, at the write)', async () => {
     const ghost = { enrollmentId: 'nope', sequenceId: 's1', status: 'active' } as any;
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', ghost, 'u1')).toEqual({ outcome: 'not_found' });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', ghost, OWNER)).toEqual({ outcome: 'not_found' });
     expect(fake().items(ENR)).toEqual([]);
   });
 
   it("another sequence's row is not touched (test 9, at the write)", async () => {
     const read = seedRow({ sequenceId: 's2' });
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', { ...read, sequenceId: 's1' }, 'u1')).toEqual({ outcome: 'not_found' });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', { ...read, sequenceId: 's1' }, OWNER)).toEqual({ outcome: 'not_found' });
     expect(row()).toMatchObject({ status: 'active', sequenceId: 's2' });
   });
 
@@ -100,17 +107,17 @@ describe('End (endEnrollmentByOwner): one conditional write', () => {
   ])('a row already %s/%s keeps its exit (test 9b, at the write)', async (status, exitReason) => {
     const read = seedRow();
     fake().seed(ENR, { ...read, status, exitReason, completedAt: '2026-12-19T12:00:00.000Z' });
-    const result = await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1');
+    const result = await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER);
     expect(result).toEqual({ outcome: 'already_ended', enrollment: expect.objectContaining({ status, exitReason, completedAt: '2026-12-19T12:00:00.000Z' }) });
     expect(row()).toMatchObject({ status, exitReason, completedAt: '2026-12-19T12:00:00.000Z' });
   });
 
   it('two Ends at once: one is written, the other finds it already ended and writes nothing (test 9c)', async () => {
     const read = seedRow({ heldReason: 'mailbox_busy' });
-    const [a, b] = await Promise.all([dripSequenceDb.endEnrollmentByOwner('s1', { ...read }, 'u1'), dripSequenceDb.endEnrollmentByOwner('s1', { ...read }, 'admin-7')]);
+    const [a, b] = await Promise.all([dripSequenceDb.endEnrollmentByOwner('s1', { ...read }, OWNER), dripSequenceDb.endEnrollmentByOwner('s1', { ...read }, { actor: 'staff', by: 'admin-7' })]);
     expect([a.outcome, b.outcome].sort()).toEqual(['already_ended', 'ended']);
-    const winner = a.outcome === 'ended' ? 'u1' : 'admin-7';
-    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, by: winner });
+    const winner = a.outcome === 'ended' ? { actor: 'owner', by: 'u1' } : { actor: 'staff', by: 'admin-7' };
+    expect(row().exitCause).toEqual({ cause: 'owner_ended_held', at: T0, ...winner });
   });
 
   it('a row that keeps changing under every attempt is never written unconditionally: three conditional writes (the last without a cause), then a failure to retry', async () => {
@@ -120,7 +127,7 @@ describe('End (endEnrollmentByOwner): one conditional write', () => {
       conditions.push(p.ConditionExpression);
       return { promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) };
     };
-    await expect(dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1')).rejects.toThrow(/kept changing/);
+    await expect(dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER)).rejects.toThrow(/kept changing/);
     expect(conditions).toEqual([
       'attribute_exists(enrollmentId) AND sequenceId = :sid AND #s = :active AND heldReason = :readReason',
       'attribute_exists(enrollmentId) AND sequenceId = :sid AND #s = :active AND heldReason = :readReason',
@@ -131,7 +138,7 @@ describe('End (endEnrollmentByOwner): one conditional write', () => {
 
   it('a later exit on a row with a cause (archive, a reply) removes the cause; one with its own cause writes it (test 12)', async () => {
     const read = seedRow({ heldReason: 'mailbox_busy' });
-    await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1');
+    await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER);
     expect(row().exitCause).toBeDefined();
     await dripSequenceDb.exitEnrollment('e1', 'replied'); // an unguarded exit (the worker's)
     expect(row()).toMatchObject({ status: 'exited', exitReason: 'replied' });
@@ -147,7 +154,7 @@ describe("End racing the worker's send", () => {
   it('ended before the claim renewal: the renewal is refused, so nothing is sent', async () => {
     const read = seedRow({ currentStep: 1, nextSendAt: '2026-12-19T00:00:00.000Z' });
     expect(await dripSequenceDb.claimEnrollment('e1', 'worker-A', undefined, 1, T0)).toBe(true);
-    await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1');
+    await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER);
     expect(await dripSequenceDb.renewEnrollmentClaim('e1', { step: 1, claimedAt: T0 }, '2026-12-20T00:00:01.000Z')).toBe(false);
     expect(row()).toMatchObject({ status: 'exited', exitReason: 'manual' });
   });
@@ -156,7 +163,7 @@ describe("End racing the worker's send", () => {
     const read = seedRow({ currentStep: 1, nextSendAt: '2026-12-19T00:00:00.000Z' });
     await dripSequenceDb.claimEnrollment('e1', 'worker-A', undefined, 1, T0);
     expect(await dripSequenceDb.renewEnrollmentClaim('e1', { step: 1, claimedAt: T0 }, T0)).toBe(true);
-    await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1'); // the owner's End lands while the email goes out
+    await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER); // the owner's End lands while the email goes out
     const send = { provider: 'gmail' as const, accountId: 'a@x.com', messageId: 'm2', to: 'lead@x.com' };
     expect(await dripSequenceDb.advanceEnrollment('e1', 2, '2026-12-23T00:00:00.000Z', 'email', true, send, { step: 1, claimedAt: T0 })).toBe(false);
     expect(await dripSequenceDb.recordStepSent('e1', 1, 'email', send)).toBe(true);
@@ -166,7 +173,7 @@ describe("End racing the worker's send", () => {
   it('the worker moved the step on first: End still ends the row (it is active), at the new step', async () => {
     const read = seedRow({ currentStep: 1 });
     await dripSequenceDb.advanceEnrollment('e1', 2, '2026-12-23T00:00:00.000Z', 'email', true);
-    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, 'u1')).toEqual({ outcome: 'ended', cause: false });
+    expect(await dripSequenceDb.endEnrollmentByOwner('s1', read, OWNER)).toEqual({ outcome: 'ended', cause: false });
     expect(row()).toMatchObject({ status: 'exited', currentStep: 2 });
   });
 });
