@@ -55,8 +55,15 @@ jest.mock('../services/dripSequenceDb', () => ({
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
     renewEnrollmentClaim: jest.fn(),
+    // ENG-3401 B1-M: the problem noted on the sequence, and the owner email about it
+    noteMailboxHold: jest.fn(),
+    clearMailboxHold: jest.fn(),
+    claimMailboxHoldEmail: jest.fn(),
+    markMailboxHoldsTold: jest.fn(),
+    listActiveEnrollmentsForHoldCheck: jest.fn(),
   },
 }));
+jest.mock('../utils/agentModeAlerts', () => ({ sendAgentModeOncallAlert: jest.fn() }));
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -143,6 +150,11 @@ beforeEach(() => {
     return true;
   });
   db.getSequence.mockResolvedValue(sequence() as any);
+  db.noteMailboxHold.mockResolvedValue('new');
+  db.clearMailboxHold.mockResolvedValue(undefined);
+  db.claimMailboxHoldEmail.mockResolvedValue(null);
+  db.markMailboxHoldsTold.mockResolvedValue(undefined);
+  db.listActiveEnrollmentsForHoldCheck.mockResolvedValue({ items: [], complete: true });
   (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
   (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'user-1' }); // mailbox-only: no Resend domain
   (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
@@ -536,30 +548,61 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     const unreadable = () => mockThreadGet.mockRejectedValue(new Error('Requested entity was not found.')); // a failure of this read (not of the account, not an outage that ends by itself)
     const sendStep1 = async () => { await processDueEnrollments(); expect(mockSend).toHaveBeenCalledTimes(1); };
 
-    it('is retried, and remembered as unreadable, until 72 hours have passed', async () => {
+    // ENG-3401 B1-M changed these on purpose (design v2.4, PR 2): a message that cannot be read used to feed a 72-hour streak and then end the enrollment as
+    // 'manual', silently; it is now held as message_unreadable (visible, retried, the owner told after a day) and never ended by time.
+    const held = () => db.snoozeEnrollment.mock.calls[db.snoozeEnrollment.mock.calls.length - 1];
+    const minutesUntil = (iso: unknown) => (Date.parse(iso as string) - Date.now()) / 60_000;
+
+    it('a message that cannot be read is held as message_unreadable / thread_missing and looked at again in half an hour, nothing sent', async () => {
       await sendStep1();
       unreadable();
-      enrollment.mailDeferredSince = new Date(Date.now() - 71 * 3600_000).toISOString();
-      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString(); // unreadable every half hour since
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
+      const [id, retryAt, streak, reason, unread, guard, hold] = held();
+      expect([id, streak, reason, unread]).toEqual(['e1', undefined, 'message_unreadable', 'mailbox']);
+      expect(guard).toEqual(expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
+      expect(hold).toEqual({ detail: 'thread_missing', account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX } });
+      expect(minutesUntil(retryAt)).toBeGreaterThan(29);
+      expect(minutesUntil(retryAt)).toBeLessThan(31);
       expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(db.noteMailboxHold).toHaveBeenCalledWith('seq-1', `message|gmail|${MAILBOX}`, { since: expect.any(String), label: MAILBOX });
+    });
+
+    it('is never ended by time: an old streak from before B1-M, or a hold of 30 days, still only holds it', async () => {
+      await sendStep1();
+      unreadable();
+      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString(); // past the old 72-hour give-up
+      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      let stats = await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(stats.exited).toBe(0);
+      expect(held()[3]).toBe('message_unreadable');
+      Object.assign(enrollment, { heldReason: 'message_unreadable', heldAt: new Date(Date.now() - 30 * 24 * 3600_000).toISOString(), holdStartedAt: new Date(Date.now() - 30 * 24 * 3600_000).toISOString() });
+      delete enrollment.mailDeferredSince; delete enrollment.mailDeferredAt;
+      stats = await processDueEnrollments();
+      expect(db.exitEnrollment).not.toHaveBeenCalled();
+      expect(stats.exited).toBe(0);
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
 
-    it('stops the enrollment after 72 hours, sending nothing', async () => {
+    it('a message hold older than a day is looked at every six hours, not every half hour', async () => {
       await sendStep1();
       unreadable();
-      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
-      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
-      const stats = await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
-      expect(mockSend).toHaveBeenCalledTimes(1);
-      expect(stats.exited).toBe(1);
+      Object.assign(enrollment, { heldReason: 'message_unreadable', heldAt: new Date(Date.now() - 25 * 3600_000).toISOString() });
+      await processDueEnrollments();
+      expect(minutesUntil(held()[1])).toBeGreaterThan(5.9 * 60);
+      // under a day: half an hour
+      Object.assign(enrollment, { heldAt: new Date(Date.now() - 23 * 3600_000).toISOString() });
+      await processDueEnrollments();
+      expect(minutesUntil(held()[1])).toBeLessThan(31);
+      // a day held for ANOTHER reason does not count: the message clock starts with this reason
+      Object.assign(enrollment, { heldReason: 'mailbox_busy', heldAt: new Date(Date.now() - 50 * 3600_000).toISOString() });
+      await processDueEnrollments();
+      expect(minutesUntil(held()[1])).toBeLessThan(31);
     });
 
     it.each(['invalid_grant', 'Request had insufficient authentication scopes (403)', 'Microsoft Graph request failed (HTTP 403): Access is denied. Check credentials and try again.', 'Microsoft Graph 401 Unauthorized'])(
-      'a mailbox the account cannot reach (%s) waits for a reconnect and is NEVER given up on: an exited enrollment cannot be enrolled again', async (problem) => {
+      'a mailbox the account cannot reach (%s) is held mailbox_disconnected, waits for a reconnect and is NEVER given up on', async (problem) => {
         await sendStep1();
         mockThreadGet.mockRejectedValue(new Error(problem));
         enrollment.mailDeferredSince = new Date(Date.now() - 500 * 3600_000).toISOString(); // far past the give-up age
@@ -568,6 +611,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
         expect(stats.exited).toBe(0);
         const [, retryAt] = db.snoozeEnrollment.mock.calls[0];
         expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000); // looked at again in about six hours, not every tick
+        expect(db.snoozeEnrollment.mock.calls[0][3]).toBe('mailbox_disconnected');
         expect(mockSend).toHaveBeenCalledTimes(1);
       });
 
@@ -652,59 +696,57 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       expect(db.exitEnrollment).not.toHaveBeenCalled();
     });
 
-    it('a message that was deleted (a 404 on ONE thread) is not an account problem: it follows the 30-minute / 72-hour path, not an endless wait', async () => {
+    it('a message that was deleted (a 404 on ONE thread) is not an account problem: held message_unreadable, half an hour, not the six-hour account wait', async () => {
       await sendStep1();
-      mockThreadGet.mockRejectedValue(new Error('Requested entity was not found.'));
-      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
-      enrollment.mailDeferredAt = new Date(Date.now() - 30 * 60_000).toISOString();
+      mockThreadGet.mockRejectedValue(Object.assign(new Error('Requested entity was not found.'), { response: { status: 404 } }));
       await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
-    });
-
-    it('real retries land 30-35 minutes apart: a last unreadable check 40 minutes ago is still the same streak', async () => {
-      await sendStep1();
-      unreadable();
-      enrollment.mailDeferredSince = new Date(Date.now() - 73 * 3600_000).toISOString();
-      enrollment.mailDeferredAt = new Date(Date.now() - 40 * 60_000).toISOString();
-      await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'manual', undefined, expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
-    });
-
-    it('the 72 hours count continuous failure only: an old first failure with a gap since (checks succeeded, or it was paused) starts a new streak', async () => {
-      await sendStep1();
-      unreadable();
-      enrollment.mailDeferredSince = new Date(Date.now() - 200 * 3600_000).toISOString();
-      enrollment.mailDeferredAt = new Date(Date.now() - 20 * 3600_000).toISOString(); // the last unreadable check was 20 hours ago
-      await processDueEnrollments();
+      expect(held()[3]).toBe('message_unreadable');
+      expect(held()[6]).toMatchObject({ detail: 'thread_missing' });
+      expect(minutesUntil(held()[1])).toBeLessThan(31);
       expect(db.exitEnrollment).not.toHaveBeenCalled();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
     });
 
-    it('a mailbox that cannot be read at all holds the step as mailbox_unreadable (the portal says why) and looks again in about six hours', async () => {
+    it('a mailbox that cannot be read at all (words only: "invalid_grant") is held mailbox_disconnected/regex with its address (the portal says why), looked at in six hours', async () => {
       await sendStep1();
       mockThreadGet.mockRejectedValue(new Error('invalid_grant'));
       mockSend.mockClear();
       await processDueEnrollments();
       expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
       const [id, retryAt, streak, reason] = db.snoozeEnrollment.mock.calls[0];
-      expect([id, streak, reason]).toEqual(['e1', undefined, 'mailbox_unreadable']); // a hold, not a streak: it never counts towards the 72 hours
-      // ENG-3261: written only while this pass still holds the enrollment, on the mailbox's streak fields (never the LinkedIn conversation's).
-      expect(db.snoozeEnrollment.mock.calls[0].slice(4)).toEqual(['mailbox', { step: 1, claimedAt: expect.any(String) }]);
+      expect([id, streak, reason]).toEqual(['e1', undefined, 'mailbox_disconnected']); // a hold, not a streak
+      // ENG-3261: written only while this pass still holds the enrollment.
+      expect(db.snoozeEnrollment.mock.calls[0].slice(4)).toEqual(['mailbox', { step: 1, claimedAt: expect.any(String) }, { detail: 'regex', account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX } }]);
       expect(Date.parse(retryAt as string) - Date.now()).toBeGreaterThan(5 * 3600_000);
       expect(mockSend).not.toHaveBeenCalled();
       expect(db.exitEnrollment).not.toHaveBeenCalled();
     });
 
-    it('after such a hold, one message that cannot be read starts a streak of its own from now (the outage before is not counted)', async () => {
+    it('the label is the address on the connected-account record; when that cannot be read, "your connected mailbox", never the raw account id', async () => {
+      await sendStep1();
+      let read = false;
+      mockThreadGet.mockImplementation(async () => { read = true; throw Object.assign(new Error('Unauthorized'), { response: { status: 401 } }); });
+      enrollment.emailSends = [{ ...enrollment.emailSends[0], accountId: 'AAMkAGI2TG93AAA=' }]; // an opaque Outlook-style id
+      // The mailbox read finds the account; the label lookup after it fails.
+      mockGetAccountById.mockImplementation(async () => {
+        if (read) throw new Error('dynamo down');
+        return { config: { access_token: 't', token_expires_at: Date.now() + 3_600_000, granted_scopes: ['gmail.send', 'gmail.readonly'] } };
+      });
+      await processDueEnrollments();
+      expect(held()[6]).toMatchObject({ account: { provider: 'gmail', accountId: 'AAMkAGI2TG93AAA=', label: 'your connected mailbox' } });
+      expect(db.noteMailboxHold).toHaveBeenCalledWith('seq-1', 'disconnected|gmail|AAMkAGI2TG93AAA=', { since: expect.any(String), label: 'your connected mailbox' });
+    });
+
+    it('a legacy mailbox_unreadable hold (written before B1-M) is rewritten by the next hold with the new reason, from now', async () => {
       await sendStep1();
       unreadable();
-      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() }); // the hold left no streak fields
+      Object.assign(enrollment, { heldReason: 'mailbox_unreadable', heldAt: new Date(Date.now() - 200 * 3600_000).toISOString() });
       await processDueEnrollments();
-      expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
+      expect(held()[3]).toBe('message_unreadable');
+      expect(minutesUntil(held()[1])).toBeLessThan(31); // its clock starts with the new reason: not the six-hour wait of a message held over a day
       expect(db.exitEnrollment).not.toHaveBeenCalled();
     });
 
-    it("a pass that read the mailbox and then waited on the reply check ('keep') ends the mailbox streak: a later unreadable message starts a fresh one, not an early exit", async () => {
+    it('a pass that read the mailbox and then could not read our record of replies holds it as reply_record_unavailable (keeping the profile streak); a later unreadable message is held as such, never ended', async () => {
       // The real snoozeEnrollment writes, against an in-memory table that evaluates them as DynamoDB does; each pass reads the row back.
       let real!: typeof dripSequenceDb;
       let fake: any;
@@ -725,36 +767,35 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], now: T });
       try {
         await sendStep1();
-        // An unreadable message for 70 hours now, last seen half an hour ago.
-        fake.seed(TABLE, { ...enrollment, mailDeferredSince: iso(-70 * H), mailDeferredAt: iso(-0.5 * H) });
+        // An old mailbox streak (before B1-M) and a profile streak.
+        fake.seed(TABLE, { ...enrollment, mailDeferredSince: iso(-70 * H), mailDeferredAt: iso(-0.5 * H), profileCheckDeferredSince: iso(-5 * H), profileCheckDeferredAt: iso(-1 * H) });
         db.getAllDueEnrollments.mockImplementation(async () => (stored().status === 'active' ? [{ ...stored() }] : []));
         db.snoozeEnrollment.mockImplementation((...a: any[]) => (real.snoozeEnrollment as any)(...a));
         db.exitEnrollment.mockImplementation(async () => { fake.seed(TABLE, { ...stored(), status: 'exited' }); return true; });
-        // ENG-3261: the claim is written as the real one writes it, so the pass's guarded writes land under it.
         db.claimEnrollment.mockImplementation(async (_id: string, _by: string, _stale?: number, _step?: number, claimAt?: string) => { fake.seed(TABLE, { ...stored(), claimedAt: claimAt }); return true; });
 
-        // Pass A, 30 minutes on: the mailbox is read (nothing new in the thread), then the reply-stop check fails in passing.
+        // Pass A, 30 minutes on: the mailbox is read (nothing new in the thread), then the reply-stop check fails.
         jest.setSystemTime(T + 0.5 * H);
         const stop = jest.spyOn(require('../services/outreachStop'), 'isEnrollmentStopped').mockRejectedValue(Object.assign(new Error('throttled'), { name: 'ThrottlingException' }));
         await processDueEnrollments();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'keep', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
-        expect(stored()).not.toHaveProperty('mailDeferredSince'); // the mailbox WAS read: the streak of failed reads is over
-        expect(stored()).not.toHaveProperty('mailDeferredAt');
+        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), undefined, 'reply_record_unavailable', 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }), { keepProfileStreak: true });
+        expect(stored()).toMatchObject({ heldReason: 'reply_record_unavailable', heldAt: iso(0.5 * H), holdStartedAt: iso(0.5 * H), profileCheckDeferredSince: iso(-5 * H) });
+        expect(stored()).not.toHaveProperty('mailDeferredSince'); // the mailbox WAS read: the old streak is over
+        expect(db.noteMailboxHold).toHaveBeenLastCalledWith('seq-1', 'reply_record_unavailable|-|-', { since: iso(0.5 * H), label: 'your connected mailbox' });
         stop.mockRestore();
 
-        // Pass B, 30 minutes later: one message cannot be read. A new streak, from now.
+        // Pass B, 30 minutes later: one message cannot be read. Held for that from now (heldAt); the run of holds goes on (holdStartedAt).
         jest.setSystemTime(T + 1 * H);
         unreadable();
         await processDueEnrollments();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'restart', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
-        expect(stored()).toMatchObject({ mailDeferredSince: iso(1 * H), mailDeferredAt: iso(1 * H) });
+        expect(stored()).toMatchObject({ status: 'active', heldReason: 'message_unreadable', heldAt: iso(1 * H), holdStartedAt: iso(0.5 * H), heldDetail: 'thread_missing' });
+        expect(stored()).not.toHaveProperty('profileCheckDeferredSince'); // a mailbox hold ends every streak
 
-        // Pass C, 72.5 hours after the OLD streak began: still unreadable, but only 1.5 hours of it. It waits; nothing is sent, nothing ends.
-        jest.setSystemTime(T + 2.5 * H);
+        // Pass C, 75 hours later: still unreadable. Held; nothing sent, nothing ended.
+        jest.setSystemTime(T + 76 * H);
         await processDueEnrollments();
         expect(db.exitEnrollment).not.toHaveBeenCalled();
-        expect(db.snoozeEnrollment).toHaveBeenLastCalledWith('e1', expect.any(String), 'continue', undefined, 'mailbox', expect.objectContaining({ claimedAt: expect.any(String) }));
-        expect(stored()).toMatchObject({ status: 'active', mailDeferredSince: iso(1 * H), mailDeferredAt: iso(2.5 * H) });
+        expect(stored()).toMatchObject({ status: 'active', heldReason: 'message_unreadable', heldAt: iso(1 * H), holdStartedAt: iso(0.5 * H) });
         expect(mockSend).toHaveBeenCalledTimes(1);
       } finally {
         jest.useRealTimers();
@@ -976,7 +1017,8 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.snoozeEnrollment).toHaveBeenCalled();
     expect(nativeStopWriteFailures()).toBe(before + 1);
     const logs = (['log', 'warn', 'error'] as const).flatMap((m) => (console[m] as jest.Mock).mock.calls.flat().map(String)).join('\n');
-    expect(logs).toContain('a reply could not be recorded in the outreach store');
+    expect(logs).toContain('could not be recorded in the outreach store'); // B1-M: the worker's own line is now the hold's
+    expect(logs).toContain('as reply_record_unavailable');
     expect(logs).not.toContain('mailbox not verifiable');
     expect(logs).not.toContain('Could not verify replies and bounces in the sending mailbox');
   });

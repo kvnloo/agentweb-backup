@@ -50,12 +50,12 @@ describe('ENG-3401: why a step is held', () => {
   it('a hold for a sender reason records it and since when: the same reason keeps its time, another reason starts it again', async () => {
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', undefined, 'sender_not_allowed');
     // ENG-3261: the LinkedIn streak is over too
-    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt');
+    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldDetail, heldAccount, holdStartedAt'); // B1-M: a sender hold carries no detail, account or run of read failures
     expect(last().ConditionExpression).toBe('heldReason = :why');
     expect(last().ExpressionAttributeValues).toMatchObject({ ':why': 'sender_not_allowed', ':next': '2026-12-17T00:00:00Z' });
     mockUpdate.mockImplementationOnce(conditional);
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', undefined, 'sender_not_allowed');
-    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = :now REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt');
+    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = :now REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldDetail, heldAccount, holdStartedAt'); // B1-M: a sender hold carries no detail, account or run of read failures
     expect(last().ConditionExpression).toBeUndefined();
     expect(last().ExpressionAttributeValues).toMatchObject({ ':why': 'sender_not_allowed', ':next': '2026-12-17T00:00:00Z' });
   });

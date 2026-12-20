@@ -444,7 +444,7 @@ describe('the request claim in the enrollments table', () => {
     await dripSequenceDb.waitForLinkedIn('e1', '2026-12-21T00:00:00Z', '2026-12-20T00:00:00Z', 3, 7000, 'the daily limit of your LinkedIn account was used up');
     expect(mockUpdate.mock.calls[0][0]).toMatchObject({
       UpdateExpression: 'SET nextSendAt = :next, linkedInWaitSince = :since, linkedInWaitStep = :step, linkedInWaitPausedMs = :paused, linkedInWaitReason = :why'
-        + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt', // any other snooze ends a sender hold; a wait ends the profile streak too (ENG-3401)
+        + ' REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt', // any other snooze ends a sender hold; a wait ends the profile streak too (ENG-3401)
       ExpressionAttributeValues: { ':step': 3, ':paused': 7000, ':why': 'the daily limit of your LinkedIn account was used up' },
     });
     await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-21T00:00:00Z', 'linkedin', false);
@@ -465,8 +465,8 @@ describe('the request claim in the enrollments table', () => {
 
   it('an unreadable LinkedIn conversation keeps its own streak; the mailbox\'s is over then', async () => {
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-21T00:00:00Z', 'continue', undefined, 'linkedIn');
-    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toBe('SET nextSendAt = :next, linkedInDeferredAt = :now, linkedInDeferredSince = if_not_exists(linkedInDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, mailDeferredSince, mailDeferredAt');
+    expect(mockUpdate.mock.calls[0][0].UpdateExpression).toBe('SET nextSendAt = :next, linkedInDeferredAt = :now, linkedInDeferredSince = if_not_exists(linkedInDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, mailDeferredSince, mailDeferredAt');
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-21T00:00:00Z', 'restart');
-    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toBe('SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = :now REMOVE claimedAt, heldReason, heldAt');
+    expect(mockUpdate.mock.calls[1][0].UpdateExpression).toBe('SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = :now REMOVE claimedAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt');
   });
 });
