@@ -48,7 +48,8 @@ export interface ReplyInput extends InboundMessage {
   subjectScope?: 'own' | 'unknown';
   /**
    * 'lemlist': Lemlist's own wording filter (`vendorAutoReply`, lemlistEvents.looksLikeLemlistAutoReply) decides instead of rules 3-5 and the body,
-   * in Lemlist's own order (wording, then a daemon sender), so its behaviour is unchanged. Any other value, or none: every rule above.
+   * in Lemlist's own order (wording, then a daemon sender), so its behaviour is unchanged except for D7 (a calendar answer counts). Any other value,
+   * or none: every rule above.
    */
   source?: 'lemlist';
   /** Lemlist only: its wording filter called the message an automatic reply. */
@@ -280,11 +281,12 @@ export function classifyReply(msg: ReplyInput): ReplyClassification {
 
   if (msg.source === 'lemlist') {
     // Lemlist's own wording filter decides, in its own order (wording, then a daemon sender), so its behaviour is unchanged (lemlistEvents.ts explains
-    // why it is not the shared rules).
-    if (msg.vendorAutoReply) return verdict('auto_reply', ['lemlist_wording']);
+    // why it is not the shared rules). The one exception is D7: a calendar answer is never dropped for its wording.
+    const calendar = calendarReplySignals(msg);
+    if (msg.vendorAutoReply && calendar.length === 0) return verdict('auto_reply', ['lemlist_wording']);
     const bounce = bounceSignals(new Map(), from);
     if (bounce.length) return verdict('bounce', bounce);
-    return verdict('human', ['lemlist_passed']);
+    return verdict('human', calendar.length ? calendar : ['lemlist_passed']);
   }
 
   // 1. Bounce.
