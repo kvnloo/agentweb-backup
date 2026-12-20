@@ -261,6 +261,124 @@ describe('3c. a header block that starts the body is the quote (HTML-only Outloo
   });
 });
 
+describe('3d. review r3 of #4636: words inside or below the quote, header labels of other languages, a receipt that has its own header block (ENG-3401)', () => {
+  const DIVIDER = '________________________________';
+  const NBSP = '\u00a0';
+  const mail = 'Hi Ana,\nquick question';
+
+  it('under a "Read:" subject, words typed inside or below an Outlook quote are dropped, as they are under "On ... wrote:" and "-----Original Message-----" (the quote cannot be told from our mail there)', () => {
+    const header = 'From: Manan Varma <manan@agentweb.com>\nSent: Saturday, December 20, 2026 9:00 AM\nTo: Ana <ana@acme.com>\nSubject: Read: Quick question';
+    const outlookInside = `${DIVIDER}\n${header}\n\nYes please, call me.\n\n${mail}`;
+    const outlookBelow = `${DIVIDER}\n${header}\n\n${mail}\n\nYes please, call me.`;
+    const onWrote = `On Sat, Dec 20, 2026 at 9:00 AM Manan Varma <manan@agentweb.com> wrote:\n> ${mail.replace('\n', '\n> ')}\n\nYes please, call me.`;
+    const original = `-----Original Message-----\nFrom: Manan Varma\nSent: Saturday\n\n${mail}\n\nYes please, call me.`;
+    for (const body of [outlookInside, outlookBelow, onWrote, original]) {
+      expect([body, ownText(body)]).toEqual([body, '']);
+      expect([body, classifyReply({ ...human, subject: 'Read: Quick question', bodyText: body })]).toEqual([body, expect.objectContaining({ cls: 'receipt', signals: ['receipt_subject'] })]);
+    }
+    // The same words above the quote are the person's own: a person who answers is not a receipt.
+    expect(cls({ ...human, subject: 'Read: Quick question', bodyText: `Yes please, call me.\n\n${outlookBelow}` })).toBe('human');
+  });
+
+  // Outlook in these languages: the header block under the divider, sender and time first.
+  const LOCALES: Array<[string, string, string]> = [
+    ['Japanese', '差出人: Manan Varma <manan@agentweb.com>\n送信日時: 2026年12月20日 9:00\n宛先: Ana <ana@acme.com>\n件名: Quick question', '差出人'],
+    ['Simplified Chinese', '发件人: Manan Varma <manan@agentweb.com>\n发送时间: 2026年12月20日 9:00\n收件人: Ana <ana@acme.com>\n主题: Quick question', '发件人'],
+    ['Traditional Chinese', '寄件者: Manan Varma <manan@agentweb.com>\n傳送時間: 2026年12月20日 9:00\n收件者: Ana <ana@acme.com>\n主旨: Quick question', '寄件者'],
+    ['Turkish', 'Kimden: Manan Varma <manan@agentweb.com>\nGönderildi: 20 Aralık 2026 09:00\nKime: Ana <ana@acme.com>\nKonu: Quick question', 'Kimden'],
+  ];
+
+  describe.each(LOCALES)('%s header block', (_lang, header) => {
+    it.each([
+      ['an ASCII colon', header],
+      ['a full-width colon ("：")', header.replace(/^([^:\n]+):/gm, '$1：')],
+      ['a full-width colon with a space before it', header.replace(/^([^:\n]+):/gm, '$1 ：')],
+      ['bold labels', header.replace(/^([^:\n]+):/, '**$1**:')],
+    ])('under Outlook\'s divider, with %s: nothing typed is a receipt', (_n, h) => {
+      const body = `${DIVIDER}\r\n${h.replace(/\n/g, '\r\n')}\r\n\r\nHi Ana,\r\nquick question`;
+      expect(ownText(body)).toBe('');
+      expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: body })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+      expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: body })).toMatchObject({ cls: 'unknown', signals: ['quoted_only'] });
+    });
+
+    it('words typed above the divider are the person\'s: human, with that text, even under a "Read:" subject', () => {
+      const body = `Thanks, interested\r\n\r\n${DIVIDER}\r\n${header.replace(/\n/g, '\r\n')}\r\n\r\nHi Ana,\r\nquick question`;
+      expect(ownText(body)).toBe('Thanks, interested');
+      expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: body })).toMatchObject({ cls: 'human', signals: ['human_body'] });
+      expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: body })).toMatchObject({ cls: 'human', signals: ['human_body'] });
+      const wide = body.replace(/^([^:\n]+):/gm, '$1：');
+      expect(ownText(wide)).toBe('Thanks, interested');
+    });
+
+    it('with no divider (an HTML-only mail: <hr> left nothing behind) the block that starts the body is the quote; words above it are the person\'s', () => {
+      const wide = header.replace(/^([^:\n]+):/gm, '$1：');
+      for (const h of [header, wide]) {
+        expect(ownText(h)).toBe('');
+        expect(ownText(`${NBSP}\n-----\n${h}`)).toBe('');
+        expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: h })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+        expect(ownText(`Yes please\n\n${h}`)).toBe('Yes please');
+        expect(cls({ ...human, subject: 'Read: Quick question', bodyText: `Yes please\n\n${h}` })).toBe('human');
+      }
+    });
+
+    it('stripQuotedText (Lemlist) does not know the labels: its result is unchanged', () => {
+      expect(stripQuotedText(header)).toBe(header);
+      expect(stripQuotedText(`${DIVIDER}\n${header}`)).toBe(`${DIVIDER}\n${header}`);
+      expect(stripQuotedText(`Yes please\n\n${header}`)).toBe(`Yes please\n\n${header}`);
+    });
+  });
+
+  it('a full-width colon also reads for the labels that were already known (From：, Sent：)', () => {
+    expect(ownText(`${DIVIDER}\nFrom：Manan\nTo：Ana`)).toBe('');
+    expect(ownText('Sent：Saturday\nFrom：Manan\nTo：Ana')).toBe('');
+    expect(ownText(`Thanks\n\n${DIVIDER}\nSent： from my phone`)).toBe('Thanks');
+  });
+
+  it('a person who writes one of the new labels as their message is still counted: one label, a first label that is not the sender or the time, or no colon', () => {
+    for (const text of ['差出人: 私です、よろしく', '发件人：我，感兴趣', 'Kimden: ben, ilgileniyorum', '宛先: Ana\n件名: yes', 'Konu: yes\nKime: Ana\nCc: Bob', '差出人は私です\n送信日時は今日', 'Gönderildi: telefondan, evet']) {
+      expect([text, ownText(text)]).toEqual([text, text]);
+      expect([text, classifyReply({ ...human, subject: 'Read: Quick question', bodyText: text }).cls]).toEqual([text, 'human']);
+    }
+    // A row of underscores a person typed, with no label under it, stays their text.
+    expect(ownText(`Thanks\n${DIVIDER}\nManan\n差出人は私です`)).toBe(`Thanks\n${DIVIDER}\nManan\n差出人は私です`);
+  });
+
+  describe('a plain-text receipt that has its own header block in the middle of the sentence is still a receipt (as on main)', () => {
+    it.each([
+      ['"Sent:" first', 'Your message\n\n Sent: Saturday, December 20, 2026 9:00 AM\n To: Ana\n Subject: Quick question\n\nwas read on Saturday, December 20, 2026 9:05 AM.'],
+      ['"Date:" first', 'Your message\n\n Date: Saturday, December 20, 2026 9:00 AM\n To: Ana\n Subject: Quick question\n\nwas read on Saturday, December 20, 2026 9:05 AM.'],
+      ['CRLF line ends', 'Your message\r\n\r\n Sent: Saturday, December 20, 2026 9:00 AM\r\n To: Ana\r\n Subject: Quick question\r\n\r\nwas read on Saturday, December 20, 2026 9:05 AM.'],
+      ['a blank line above', '\n\nYour message\n\n Sent: Saturday\n To: Ana\n Subject: Quick question\n\nwas read on Saturday.'],
+      ['Japanese labels', 'Your message\n\n 送信日時: 2026年12月20日 9:00\n 宛先: Ana\n 件名: Quick question\n\nwas read on 2026年12月20日 9:05.'],
+    ])('%s: "Read:" is a receipt, and the whole text is the own text', (_n, text) => {
+      expect(ownText(text)).toBe(text.replace(/\r\n/g, '\n').trim());
+      expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: text })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+    });
+
+    it('"Not read:" with the deleted-without-being-read wording is a receipt too', () => {
+      const text = 'Your message\n\n Sent: Saturday, December 20, 2026 9:00 AM\n To: Ana\n Subject: Quick question\n\nwas deleted without being read on 12/20/2026 9:05 AM.';
+      expect(classifyReply({ ...human, subject: 'Not read: Quick question', bodyText: text })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+    });
+
+    it('only a text that is a receipt as a whole gets this: words that open with "Your message" and then quote a header block are still cut, and the person\'s words count', () => {
+      const text = 'Your message was great, call me.\n\nSent: Saturday, December 20, 2026 9:00 AM\nFrom: Manan\nTo: Ana\nSubject: Quick question\n\nHi Ana';
+      expect(ownText(text)).toBe('Your message was great, call me.');
+      expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: text }).cls).toBe('human');
+      // The divider rule is not touched by the receipt wording: a quote under a divider is still the quote.
+      const underDivider = `Your message\n\n${DIVIDER}\nFrom: Manan\nSent: Saturday\n\nwas read on Saturday.`;
+      expect(ownText(underDivider)).toBe('Your message');
+    });
+
+    it('a receipt text with a bounded size and hostile lines stays fast', () => {
+      const t = Date.now();
+      const text = 'Your message\n\n' + ' Sent: x\n To: y\n'.repeat(50_000);
+      expect(typeof ownText(text)).toBe('string');
+      expect(typeof ownText('Your message' + ' '.repeat(100_000))).toBe('string');
+      expect(Date.now() - t).toBeLessThan(5000);
+    });
+  });
+});
+
 describe('4. automatic-reply headers: a header beats the text', () => {
   it.each(['auto-replied', 'auto-generated', 'Auto-Notified'])('Auto-Submitted: %s', (v) => {
     expect(classifyReply({ ...human, headers: { 'Auto-Submitted': v } })).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });

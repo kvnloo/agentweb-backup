@@ -147,7 +147,8 @@ function headerMap(headers: InboundMessage['headers']): Map<string, string> {
 
 /**
  * The labels of the header block Outlook writes under its divider (sender, time, recipients, subject), in the languages it writes it in: "From:", French "De :",
- * German "Von:", Russian "От:" / "Отправлено:". Letters only, so the list joins into one pattern; no one-letter label ("A:" is also an answer).
+ * German "Von:", Russian "От:" / "Отправлено:", Turkish "Kimden:", Japanese "差出人:", Chinese "发件人:" / "寄件者:". Letters only, so the list joins into one pattern;
+ * no one-letter label ("A:" is also an answer). The colon may be the full-width one ("：") that CJK Outlook writes.
  */
 const QUOTE_HEADER_LABELS = [
   'from', 'sent', 'to', 'cc', 'subject', 'date',
@@ -159,18 +160,22 @@ const QUOTE_HEADER_LABELS = [
   'fra', 'sendt', 'til', 'emne',
   'od', 'wysłano', 'do', 'temat',
   'от', 'отправлено', 'кому', 'тема', 'дата',
+  'kimden', 'gönderildi', 'kime', 'konu',
+  '差出人', '送信日時', '宛先', '件名',
+  '发件人', '发送时间', '收件人', '主题', '寄件者', '傳送時間', '收件者', '主旨',
 ];
 /**
  * A line of that header block: a label with its colon, and whatever follows, or nothing (an HTML table puts the label in a cell of its own, so the text
  * line is the bare "From:" with the value on the next line, or "From:Manan" with the cells run together). A conversion from HTML may bold the label
  * ("*From:* x", "**From**: x"); the markers are bounded, so the pattern stays linear. Group 1 is the label.
  */
-const QUOTE_HEADER_LINE = new RegExp(`^\\*{0,2}(${QUOTE_HEADER_LABELS.join('|')})\\*{0,2}\\s*:`, 'i');
+const QUOTE_HEADER_LINE = new RegExp(`^\\*{0,2}(${QUOTE_HEADER_LABELS.join('|')})\\*{0,2}\\s*[:：]`, 'i');
 const headerLabelOf = (line: string): string | null => QUOTE_HEADER_LINE.exec(line)?.[1].toLowerCase() ?? null;
 /** The labels a header block starts with: the sender (From, De, Von, От ...) or the time (Sent, Date ...). A block that starts with To: or Subject: is not read as one. */
 const FIRST_HEADER_LABELS = new Set([
   'from', 'de', 'von', 'da', 'van', 'från', 'fra', 'od', 'от',
   'sent', 'date', 'envoyé', 'enviado', 'fecha', 'gesendet', 'datum', 'inviato', 'verzonden', 'skickat', 'sendt', 'wysłano', 'отправлено', 'дата',
+  'kimden', 'gönderildi', '差出人', '送信日時', '发件人', '发送时间', '寄件者', '傳送時間',
 ]);
 /** A rule line an HTML mail's <hr> may leave behind, or Outlook's divider: nothing the person wrote. */
 const RULE_LINE = /^[-_=*~─━—]{3,}$/;
@@ -228,12 +233,16 @@ function startsHeaderBlock(lines: string[], i: number): boolean {
  * below Outlook's quote has no ">" lines to tell it from our mail.
  */
 function stripQuoted(body: string, outlookDivider: boolean): string {
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const text = body.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  // A plain-text receipt lays its own header block out in the middle of the sentence ("Your message / Sent: ... / To: ... / was read on ..."): that block is
+  // part of the receipt, not an earlier message, so it is not cut as quoted history. Only a text that is a receipt as a whole (RECEIPT_TEXT) gets this.
+  const receipt = outlookDivider && RECEIPT_TEXT.test(text);
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const t = line.trim();
-    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || (outlookDivider && (startsOutlookQuote(lines, i) || startsHeaderBlock(lines, i)))) {
+    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || (outlookDivider && (startsOutlookQuote(lines, i) || (!receipt && startsHeaderBlock(lines, i))))) {
       break;
     }
     if (t.startsWith('>')) continue;
