@@ -1,5 +1,5 @@
 /** ENG-3401: what counts as a person's own, provable request to stop. Every input here is written by a stranger. */
-import { isAbsenceNotice, isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from '../optOutReply';
+import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from '../optOutReply';
 
 const FROM = 'Pat Smith <pat@acme.com>';
 const FOOTER = 'You can unsubscribe here: https://x.example/u';
@@ -162,40 +162,17 @@ describe('readOutreachReply: an answer to our own outreach', () => {
   });
 });
 
-describe('isAbsenceSubject', () => {
+describe('ENG-3401 AR R3: isAbsenceNotice decides on machine evidence only: a mail program\'s exact subject prefix, our own words taken out (headers are read by isPersonalMail)', () => {
   it.each([
-    ['Abwesenheitsnotiz: Idea', 'Idea', true], ['Pat Smith is out of the office Re: Idea', 'Idea', true], ['Re: Idea', 'Idea', false],
-    ['Re: Who covers when you are out of office?', 'Who covers when you are out of office?', false], ['Automatic reply: Out of office cover', 'Out of office cover', true], ['', '', false], ['Out of office', '', true],
-  ])('%j to %j: %s', (theirs, ours, expected) => expect(isAbsenceSubject(theirs, ours)).toBe(expected));
-});
-
-describe('ENG-3401 AR: isAbsenceNotice reads only a machine\'s label in the text (the subject rule is unchanged)', () => {
-  it.each([
-    ['edge case 7: a person\'s absence line with an answer', "I'm out of the office until Jan 5, but yes, interested.", false],
-    ['the first-person sentence alone (no label, no header): a person wrote it', 'I am currently out of the office until Monday.', false],
-    ['an English label', 'Automatic reply: I am out of the office until Monday.', true],
-    ['"this is an automated"', 'This is an automated response. Your message has been received.', true],
-    ['a German label', 'Abwesenheitsnotiz\nIch bin bis Montag nicht im Büro.', true],
-    ['a Swedish label (no real sample yet, not on the list)', 'Autosvar: Jag är tjänstledig till måndag.', false],
-    ['the label only in the quoted history', `Sounds good\n\n${quoted}\n> Automatic reply`, false],
-    ['B1: "not interested" that mentions auto-reply bots', 'Not interested. Is this an auto-reply bot?', false],
-    ['B1: a complaint about auto-responses', 'Please stop these auto-response emails', false],
-    ['B1: "this is an automated" inside a person\'s sentence', 'Sure. This is an automated world, huh', false],
-    ['B1: the words opening a person\'s sentence', 'Auto-reply bots are annoying, remove me', false],
-    ['the label opening the text after blank lines', '\n\n  Automatic reply\nI am away until Monday.', true],
-    ['"Auto-Reply -" as an opening label', 'Auto-Reply - I will be back on Monday.', true],
-    ['"This is an automated message"', 'This is an automated message. I am away.', true],
-    ['R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.', false],
-    ['R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks', false],
-    ['R2-m1: "Just kidding" under the label', 'Autoreply.\nJust kidding, call me Monday.', false],
-  ])('%s', (_n, body, expected) => expect(isAbsenceNotice('Re: Idea', 'Idea', body)).toBe(expected));
-  it('a calendar answer is never an absence notice, whatever its subject or text (D7)', () => {
-    expect(isAbsenceNotice('Accepted: Out of office planning', 'Out of office planning', 'Automatic reply')).toBe(false);
-    expect(isAbsenceNotice('Out of office planning', 'Planning', '')).toBe(true);
-  });
-  it('the subject still decides alone, with our own words taken out', () => {
-    expect(isAbsenceNotice('Out of office: Idea', 'Idea', 'Interested!')).toBe(true);
-    expect(isAbsenceNotice("Re: Never miss a call when you're out of the office", "Never miss a call when you're out of the office", 'Yes')).toBe(false);
+    ['Abwesenheitsnotiz: Idea', 'Idea', true], ['Automatic reply: Idea', 'Idea', true], ['Out of Office: Idea', 'Idea', true], ['Automatic reply: Out of office cover', 'Out of office cover', true],
+    ['Re: Idea', 'Idea', false], ['Re: Who covers when you are out of office?', 'Who covers when you are out of office?', false], ['', '', false],
+    ["Re: Never miss a call when you're out of the office", "Never miss a call when you're out of the office", false],
+    // A subject that only reads like absence, without a mail program's prefix, is a person's.
+    ['Pat Smith is out of the office Re: Idea', 'Idea', false], ['Out of office', '', false], ['On vacation - but interested', 'Idea', false], ['Out of office planning', 'Planning', false],
+  ])('%j to %j: %s', (theirs, ours, expected) => expect(isAbsenceNotice(theirs, ours)).toBe(expected));
+  it('a calendar answer is never an absence notice (D7)', () => {
+    expect(isAbsenceNotice('Accepted: Out of office planning', 'Out of office planning')).toBe(false);
+    expect(isAbsenceNotice('Accepted: Automatic reply: x', 'x')).toBe(false);
   });
 });
 

@@ -1,4 +1,4 @@
-import { classifyReply, CLASSIFIER_VERSION, MACHINE_OOO_PATTERNS, NOT_A_REPLY, ownText, stripQuotedText, calendarReplySignals, opensWithMachineLabel } from '../dripInboundReplyClassifier';
+import { classifyReply, CLASSIFIER_VERSION, MACHINE_OOO_PATTERNS, NOT_A_REPLY, ownText, stripQuotedText, calendarReplySignals, autoReplySubject } from '../dripInboundReplyClassifier';
 
 /**
  * ENG-3401 AR: the one reply classifier. Rule: drop a message only on machine evidence; when unsure it counts as a reply.
@@ -211,30 +211,22 @@ describe('the body alone never drops a message', () => {
     expect(classifyReply({ ...human, bodyText: 'Sounds good.\n\n> I am out of the office next week' }).signals).toEqual(['human_body']);
   });
   it.each([
-    ['Automatic reply: I am away', true], ['\n\n  Auto-Reply - back Monday', true], ['autoreply', true], ['Abwesenheitsnotiz\nIch bin bis Montag weg.', true],
-    ['This is an automated message. I am away.', true], ['This is an automated reply', true], ['自动回复：我不在', true],
-    ['Not interested. Is this an auto-reply bot?', false], ['Please stop these auto-response emails', false], ['Auto-reply bots are annoying', false],
-    ['Sure. This is an automated world', false], ["I'm out of the office until Jan 5, but yes", false], ['Yes\n\n> Automatic reply: away', false], ['', false],
-    // R2-m1: an opening line that asks, or a label followed by a person's answer, is a person.
-    ['This is an automated email, right? Remove me.', false], ['This is an automated message?? not interested', false], ['Abwesenheitsnotiz? Nein, danke.', false],
-    ['Auto-response: no thanks', false], ['Auto reply - nope, I am a human. Not interested.', false], ['Autoreply.\nJust kidding, call me Monday.', false],
-    ['Automatic reply: lol', false], ['Auto-reply: yes, interested', false], ['Automatic reply: thanks but no', false], ["Auto-reply: I'm a real person, stop", false],
-    ['This is an automated email from a human who wants out', false], ['Autoreply: remove me', false],
-    // ...while a responder's statement after its label still opens a machine notice.
-    ['Automatic reply: Thank you for your email. I am out of the office until Jan 5.', true], ['Automatic reply: I am not in the office this week.', true],
-    ['Auto-Reply: No longer with the company. Please contact sales@acme.com.', true], ['This is an automated message.\nI am away until Monday.', true],
-  ])('opensWithMachineLabel(%j) = %s', (body, expected) => {
-    expect(opensWithMachineLabel(body)).toBe(expected);
+    ['Automatic reply: Quick question', 'Quick question', true], ['[EXT] Out of Office: Quick question', 'Quick question', true], ['Abwesenheitsnotiz: Idea', 'Idea', true],
+    ['自动回复：Idea', 'Idea', true], ['Automatic reply: Automatic reply tips', 'Automatic reply tips', true],
+    ['Re: Quick question', 'Quick question', false], ['Re: Automatic reply tips', 'Automatic reply tips', false], ['Automatic reply tips', 'Automatic reply tips', false],
+    ['Re: Out of office: who covers?', 'Out of office: who covers?', false], ['On vacation - but interested', 'Quick question', false],
+    ['Pat Smith is out of the office Re: Idea', 'Idea', false], ['Out of office until Monday', 'Idea', false], ['', '', false],
+  ])('autoReplySubject(%j, ours %j) = %s: only a mail program\'s exact prefix, our words taken out first', (theirs, ours, expected) => {
+    expect(autoReplySubject(theirs, ours)).toBe(expected);
   });
-  it('opensWithMachineLabel stays fast on hostile bodies', () => {
+  it('autoReplySubject is fast and safe on hostile input', () => {
     const t = Date.now();
-    opensWithMachineLabel(' '.repeat(5_000_000) + 'Automatic reply');
-    opensWithMachineLabel('\n'.repeat(1_000_000) + 'autoreply');
-    opensWithMachineLabel({} as any);
+    autoReplySubject('['.repeat(1_000_000) + 'Automatic reply: x', 'x'.repeat(1_000_000));
+    autoReplySubject('a'.repeat(1_000_000), 'a');
+    expect(autoReplySubject({} as any, 5 as any)).toBe(false);
     expect(Date.now() - t).toBeLessThan(1500);
   });
-
-  it('the machine list holds no first-person sentence (the stop rule reads only machine labels in a body)', () => {
+  it('the machine list holds no first-person sentence', () => {
     expect(MACHINE_OOO_PATTERNS.some((p) => p.test("I'm out of the office"))).toBe(false);
     expect(MACHINE_OOO_PATTERNS.some((p) => p.test('I am currently out of the office'))).toBe(false);
     expect(MACHINE_OOO_PATTERNS.some((p) => p.test('This is an automated message'))).toBe(true);

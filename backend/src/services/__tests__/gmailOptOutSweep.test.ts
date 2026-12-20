@@ -223,9 +223,40 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['an English automatic reply', 'Automatic reply: I am out of the office until Monday.'],
     ['a German one', 'Abwesenheitsnotiz\nIch bin bis Montag nicht im Büro.'],
     ['"this is an automated"', 'This is an automated message: I am away until Monday.'],
-  ])('an absence notice known only by its text (%s, under a plain "Re:" subject, no header) stops nobody', async (_n, bodyText) => {
-    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
+  ])('ENG-3401 AR R3: an absence notice known only by its text (%s, plain "Re:" subject, no header) counts and stops: the agreed safe failure', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+  });
+
+  it.each([
+    ['a Gmail vacation reply (Auto-Submitted, plain "Re:" subject)', { subject: 'Re: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-replied' } }],
+    ['an Outlook automatic reply (subject and Auto-Submitted)', { subject: 'Automatic reply: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-generated', 'x-auto-response-suppress': 'All' } }],
+    ['an Outlook automatic reply known only by its subject', { subject: 'Automatic reply: Idea' }],
+  ])('ENG-3401 AR R3: %s stops nobody, whatever its text says', async (_n, over) => {
+    expect(await sweep(provider([reply({ bodyText: 'I am away. Not interested, please stop.', ...over })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["R3", "Auto-reply: I'm not interested."],
+    ["R3", "Automatic reply. Please remove me."],
+    ["R3", "Auto reply: Please take me off your list"],
+    ["R3", "This is an automated email. Please stop."],
+    ["R3", "Auto-response: don't email me again"],
+    ["R3", "Autoreply - Not today."],
+    ["R3", "Automatic reply: Interested! Call me"],
+    ["R3", "Auto-reply: Hi Ana, sounds good"],
+    ["R3", "Automatic reply: who is this"],
+    ["R3", "Is this an auto-reply bot?"],
+    ["R3", "Not interested. Is this an auto-reply bot?"],
+    ["R3", "Please stop these auto-response emails"],
+    ["R3", "This is an automated email, right? Remove me."],
+    ["R3", "Auto-response: no thanks"],
+    ["R3", "Autoreply.\nJust kidding, call me Monday."],
+    ["R3", "Auto reply - nope, I am a human. Not interested."],
+    ["R3", "This is an automated message?? not interested"],
+  ])('ENG-3401 AR R3: a person\'s reply that types the label words counts and the stop is recorded (%s: %j)', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it.each([

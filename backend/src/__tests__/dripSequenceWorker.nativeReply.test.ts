@@ -980,30 +980,49 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
-  it.each([
-    ['"not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
-    ['a complaint about auto-responses', 'Please stop these auto-response emails'],
-    ['R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.'],
-    ['R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks'],
-    ['R2-m1: "Just kidding" under the label', 'Autoreply.\nJust kidding, call me Monday.'],
-  ])('ENG-3401 AR B1: mark: %s is a reply the stop rule records (the words do not open the text as a label)', async (_n, body) => {
+  // ENG-3401 AR R3: the stop rule decides "automatic" on machine evidence only (headers, a mail program's subject prefix); the body is never read for it.
+  const HUMAN_PHRASINGS = [
+    "Auto-reply: I'm not interested.",
+    "Automatic reply. Please remove me.",
+    "Auto reply: Please take me off your list",
+    "This is an automated email. Please stop.",
+    "Auto-response: don't email me again",
+    "Autoreply - Not today.",
+    "Automatic reply: Interested! Call me",
+    "Auto-reply: Hi Ana, sounds good",
+    "Automatic reply: who is this",
+    "Is this an auto-reply bot?",
+    "Not interested. Is this an auto-reply bot?",
+    "Please stop these auto-response emails",
+    "This is an automated email, right? Remove me.",
+    "Auto-response: no thanks",
+    "Autoreply.\nJust kidding, call me Monday.",
+    "Auto reply - nope, I am a human. Not interested.",
+    "This is an automated message?? not interested",
+  ];
+  it.each(HUMAN_PHRASINGS)('ENG-3401 AR R3: mark: %j is a reply: the person is kept out of outreach', async (body) => {
     replyWith(body);
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    const stop = await getStop(SCOPE, LEAD);
+    const doNotContact = (crmDb.updateLead as jest.Mock).mock.calls.some((c) => c[2]?.contactStatus === 'do-not-contact');
+    expect(stop?.replyId === 'gm-2' || doNotContact).toBe(true);
+  });
+
+  it('ENG-3401 AR R3: mark: a body-only automatic reply (no header, no mail-program subject) records the stop: the agreed safe failure', async () => {
+    replyWith('Automatic reply: I am out of the office until Monday.');
     await sendStep1ThenRunStep2();
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, replyId: 'gm-2' });
   });
 
-  it('ENG-3401 AR B1: mark: "Automatic reply: I am away" opening the text records no stop', async () => {
+  it.each([
+    ['a Gmail vacation reply (Auto-Submitted: auto-replied, a plain "Re:" subject)', { 'Auto-Submitted': 'auto-replied' }],
+    ['an Outlook automatic reply ("Automatic reply:" subject and Auto-Submitted)', { Subject: 'Automatic reply: Step 1', 'Auto-Submitted': 'auto-generated', 'X-Auto-Response-Suppress': 'All' }],
+    ['an Outlook automatic reply known only by its subject', { Subject: 'Automatic reply: Step 1' }],
+  ])('ENG-3401 AR R3: mark: %s records no stop', async (_n, headers) => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
-    replyWith('Automatic reply: I am away until Monday.');
-    await sendStep1ThenRunStep2();
-    expect(await getStop(SCOPE, LEAD)).toBeNull();
-    expect(mockSend).toHaveBeenCalledTimes(2);
-  });
-
-  it('ENG-3401 AR: mark: an automatic reply known by a machine label in its text, or by a header, records no stop', async () => {
-    db.getSequence.mockResolvedValue(sequence([]) as any);
-    replyWith('This is an automated response: I am away until Monday.');
+    replyWith('I am out of the office until Monday. Not interested? Please stop.', headers);
     await sendStep1ThenRunStep2();
     expect(await getStop(SCOPE, LEAD)).toBeNull();
     expect(mockSend).toHaveBeenCalledTimes(2);
