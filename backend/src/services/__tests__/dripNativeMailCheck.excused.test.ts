@@ -276,11 +276,13 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
     expect(err).toBeInstanceOf(NativeMailCheckDeferredError);
     expect(err).toMatchObject({ cls: 'reply_record_unavailable' });
     expect(markOutreachStop).not.toHaveBeenCalled();
-    // the same for a request to stop: do-not-contact is written, the rule's mode cannot be told: held, read again
+    // the same for a request to stop: the rule's mode is read before anything is written, so it cannot be told: held, read again, and do-not-contact is NOT written
+    // either (the lead stays active, so the next pass reads the reply again: B1-S r2)
     (getReplyOptOutMode as jest.Mock).mockResolvedValue('mark');
     mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
     expect(await caught(checkNativeMailbox(enrollment(excused), noExit, LEAD))).toMatchObject({ cls: 'reply_record_unavailable' });
     expect(markOutreachStop).not.toHaveBeenCalled();
+    expect(suppressAddress).not.toHaveBeenCalled();
     // a reading that has no reply to judge does not ask for the scopes at all
     (getReplyStopMode as jest.Mock).mockClear();
     mockFindInboundFrom.mockResolvedValue([]);

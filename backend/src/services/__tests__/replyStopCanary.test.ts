@@ -143,14 +143,59 @@ describe('getReplyStopModeForUsers', () => {
     expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
     expect(await getReplyStopModeForUsers(['cust-1', 'aw-owner'])).toBe('mark'); // a customer's sequence on AgentWeb's list: either scope listed
   });
-  it('r1 B1: a scope is listed and the users\' scopes cannot be read: it throws, never the global mode (not even for a user who may not be listed: whether they are cannot be told)', async () => {
-    mockSettings.set(MODE, 'detect').set(SCOPES, 'user:aw-x');
+  it('r1 B1: an org is listed and a user\'s scopes cannot be read and were never known: it throws, never the global mode (not even for a user who may not be in the org: whether they are cannot be told)', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
     (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
     await expect(getReplyStopModeForUsers(['aw-x'])).rejects.toBeInstanceOf(ReplyStopScopesUnreadableError);
     await expect(getReplyStopModeForUsers(['cust-1'])).rejects.toBeInstanceOf(ReplyStopScopesUnreadableError);
-    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id })); // readable again: answers again
-    expect(await getReplyStopModeForUsers(['aw-x'])).toBe('mark'); // user:aw-x is listed
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (orgOf(id) ? { userId: id, orgId: orgOf(id) } : { userId: id })); // readable again: answers again
+    expect(await getReplyStopModeForUsers(['aw-x'])).toBe('mark');
     expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
+  });
+  it('r2 (1): a listed `user:<id>` entry matches the id directly: mark, with no read of the user\'s scopes (the read may be down)', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'user:aw-x, org:aw');
+    (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await getReplyStopModeForUsers(['aw-x'])).toBe('mark');
+    expect(await getReplyStopModeForUsers(['cust-1', 'aw-x'])).toBe('mark'); // either of two users
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+    // the list itself unreadable after a good read: the listed user is `unknown`, as getReplyStopModeFor answers
+    expireReplyStopModeCache();
+    mockSettings.set(SCOPES, new Error('dynamo down'));
+    expect(await getReplyStopModeForUsers(['aw-x'])).toBe('unknown');
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+  });
+  it('r2 (2): a list with only `user:` entries lists nobody else: the global mode for another user whose scopes cannot be read, no read and no throw', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'user:aw-x user:aw-y');
+    (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
+    expect(await getReplyStopModeForUsers(['cust-1', 'solo'])).toBe('detect');
+    expect(await getReplyStopModeForUsers([undefined])).toBe('detect');
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+    resetReplyStopModeCache();
+    mockSettings.set(MODE, 'off');
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('off');
+  });
+  it('r2 (3): a user whose scopes cannot be read now is judged in the scopes last resolved for them (the entry has expired): an unlisted user is not refused, a listed one is still mark', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect'); // resolved: org:cust, user:cust-1
+    expect(await getReplyStopModeForUsers(['aw-1'])).toBe('mark'); // resolved: org:aw, user:aw-1
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000); // the minute the scopes are kept for, and the settings', have passed
+    (userDb.getUserById as jest.Mock).mockClear().mockRejectedValue(new Error('down'));
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect'); // not refused, the global mode
+    expect(await getReplyStopModeForUsers(['aw-1'])).toBe('mark'); // last known: the listed org
+    expect(await getReplyStopModeForUsers(['cust-1', 'aw-1'])).toBe('mark');
+    expect(userDb.getUserById).toHaveBeenCalled(); // it did try to read first
+    spy.mockRestore();
+  });
+  it('r2 (4): a user with no known scopes at all still throws, even beside a user whose scopes are known', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000);
+    (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
+    await expect(getReplyStopModeForUsers(['cust-1', 'cust-never-read'])).rejects.toBeInstanceOf(ReplyStopScopesUnreadableError);
+    await expect(getReplyStopModeForUsers(['cust-never-read'])).rejects.toBeInstanceOf(ReplyStopScopesUnreadableError);
+    spy.mockRestore();
   });
   it('r1 B1: the same with the list itself unreadable after a good read (still the last good list): it throws', async () => {
     mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
@@ -233,6 +278,17 @@ describe('r1 B1: a scope is listed and a user\'s scopes cannot be read: the read
     expect(await xDmRefusal('cust-1', 'cust-1', { lead_email: PAT })).toMatchObject({ blocked: true, reason: 'replied_unverified' });
     expect(await outreachStopView(['cust-1'], { email: PAT })).toMatchObject({ notice: null, unverified: true });
     expect(await enrollmentStops('cust-1', [{ leadEmail: PAT, listId: 'cust-list' }])).toBeNull();
+  });
+  it('r2: a user outside the listed org whose scopes were resolved earlier is not refused when their scopes cannot be read now (the readers answer as the global mode)', async () => {
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (orgOf(id) ? { userId: id, orgId: orgOf(id) } : { userId: id }));
+    expect(await stoppedRecipients(['cust-1'], [PAT])).toEqual([]); // resolved while the read worked
+    expect(await isEnrollmentStopped({ userId: 'cust-1', listId: 'cust-list' }, { email: PAT })).toBe(false); // the sequence owner and the list owner both
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000);
+    (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await stoppedRecipients(['cust-1'], [PAT])).toEqual([]); // not refused
+    expect(await isEnrollmentStopped({ userId: 'cust-1', listId: 'cust-list' }, { email: PAT })).toBe(false);
+    await expect(stoppedRecipients(['cust-never-read'], [PAT])).rejects.toBeInstanceOf(ReplyStopScopesUnreadableError); // a user never resolved still cannot be judged
+    spy.mockRestore();
   });
   it('once the scopes can be read again the answers are the normal ones', async () => {
     (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (orgOf(id) ? { userId: id, orgId: orgOf(id) } : { userId: id }));
