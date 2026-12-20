@@ -13,7 +13,7 @@ jest.mock('../emailProviderService', () => ({
 }));
 
 // B2 (M1): what a reply found by searching does (settings and the stores are stand-ins; the decisions are the real ones).
-jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: jest.fn(), getReplyOptOutMode: jest.fn() }));
+jest.mock('../replyOptOutMode', () => ({ getReplyStopMode: jest.fn(), getReplyOptOutMode: jest.fn(), getReplyStopModeForUsers: (...a: unknown[]) => (jest.requireMock('../replyOptOutMode') as any).getReplyStopMode(...a) })); // CAN: the scoped read answers as the global one here
 jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
 jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
 
@@ -239,6 +239,18 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
     expect(markOutreachStop).not.toHaveBeenCalled();
     expect(suppressAddress).not.toHaveBeenCalled();
     expect((console.log as jest.Mock).mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/would stop automated outreach|asks to unsubscribe \(detect only/);
+  });
+
+  it('ENG-3401 CAN: the stop mode is read in the sequence owner\'s scopes: a listed owner is mark (stop written, rule exit), another stays detect (nothing written)', async () => {
+    (getReplyOptOutMode as jest.Mock).mockResolvedValue('detect');
+    (getReplyStopMode as jest.Mock).mockImplementation(async (ids?: string[]) => (ids?.[0] === 'u-listed' ? 'mark' : 'detect')); // the scoped read, as the mock delegates it
+    mockFindInboundFrom.mockResolvedValue([leadMail('Sounds good, tell me more about pricing.')]);
+    await expect(checkNativeMailbox(enrollment({ ...excused, userId: 'u-listed' }), noExit, LEAD)).resolves.toMatchObject({ exit: 'engagement', cause: { cause: 'reply_rule' } });
+    expect(markOutreachStop).toHaveBeenCalledWith('u-listed', LEAD, expect.objectContaining({ kind: 'replied' }));
+    (markOutreachStop as jest.Mock).mockClear();
+    await expect(checkNativeMailbox(enrollment({ ...excused, userId: 'u-other' }), noExit, LEAD)).resolves.toBeNull();
+    expect(markOutreachStop).not.toHaveBeenCalled();
+    expect((getReplyStopMode as jest.Mock).mock.calls).toEqual([[['u-listed']], [['u-other']]]);
   });
 
   it('the proofs still apply: a reply whose sender is not verified, or bulk-looking, writes nothing in mark mode', async () => {

@@ -46,7 +46,7 @@ jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: {} }));
 const mockAllowed = jest.fn();
 jest.mock('../services/crmAccessControl', () => ({ ...jest.requireActual('../services/crmAccessControl'), canDestructiveCrmList: () => mockAllowed(), canAccessCrmList: () => mockAllowed() }));
 const mockMode = jest.fn();
-jest.mock('../services/replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
+jest.mock('../services/replyOptOutMode', () => ({ getReplyStopMode: () => mockMode(), getReplyStopModeForUsers: () => mockMode(), markScopesListed: async () => false })); // CAN: nothing listed
 let who: Record<string, unknown>;
 jest.mock('../middleware/auth', () => ({ authenticateToken: (req: any, _res: any, next: any) => { Object.assign(req, who); next(); }, AuthenticatedRequest: {} }));
 

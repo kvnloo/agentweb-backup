@@ -1,0 +1,204 @@
+/**
+ * ENG-3401 CAN (design v2.4 PR 6, a temporary fitting): `reply_stops_outreach_mark_scopes` runs the reply stop as mark for listed scopes only, while
+ * `reply_stops_outreach_mode` is off or detect. The settings are stand-ins; the mode logic, the stop store (over an in-memory table) and the readers are real.
+ */
+const mockSettings = new Map<string, string | Error | null>();
+const mockSettingRead = async (name: string) => {
+  const v = mockSettings.get(name);
+  if (v instanceof Error) throw v;
+  return v === undefined || v === null ? null : { settingName: name, settingValue: v };
+};
+jest.mock('../settingsService', () => ({ settingsService: { getSettingConsistent: jest.fn() } }));
+jest.mock('../db', () => ({
+  crmDb: { findAllLeadsByEmail: jest.fn(async () => []), getLeadById: jest.fn(), setLeadOutreachStop: jest.fn(), getLeadListById: jest.fn(), getLeadListOwners: jest.fn(), findLeadsByLinkedinPaged: jest.fn() },
+  userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() },
+}));
+jest.mock('../crmAccessControl', () => ({ canAccessCrmList: jest.fn(), getReadableOrgMemberIds: jest.fn() }));
+
+import { settingsService } from '../settingsService';
+import { crmDb, userDb } from '../db';
+import { expireReplyStopModeCache, getReplyStopMode, getReplyStopModeFor, getReplyStopModeForUsers, markScopesListed, resetReplyStopModeCache } from '../replyOptOutMode';
+import { enrollmentStops, isEnrollmentStopped, outreachStopView, stoppedRecipients } from '../outreachStop';
+import { markStop, setOutreachStoreClient } from '../outreachStopStore';
+import { fakeOutreachStoreClient, type FakeStoreClient } from './helpers/fakeOutreachStoreClient';
+
+const MODE = 'reply_stops_outreach_mode';
+const SCOPES = 'reply_stops_outreach_mark_scopes';
+const PAT = 'pat@acme.com';
+const get = settingsService.getSettingConsistent as jest.Mock;
+const readsOf = (name: string) => get.mock.calls.filter((c) => c[0] === name).length;
+let store: FakeStoreClient;
+/** Users: `aw-*` are in AgentWeb's own org (org:aw), `cust-*` in a customer's (org:cust), `solo` in none. */
+const orgOf = (id: string) => (id.startsWith('aw-') ? 'aw' : id.startsWith('cust-') ? 'cust' : undefined);
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  get.mockReset().mockImplementation(mockSettingRead);
+  mockSettings.clear();
+  resetReplyStopModeCache();
+  for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
+  store = fakeOutreachStoreClient();
+  setOutreachStoreClient(store as any);
+  (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (orgOf(id) ? { userId: id, orgId: orgOf(id) } : { userId: id }));
+  (crmDb.getLeadListById as jest.Mock).mockImplementation(async (listId: string) => ({ listId, userId: listId === 'aw-list' ? 'aw-owner' : 'cust-owner' }));
+  (crmDb.getLeadListOwners as jest.Mock).mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, id === 'aw-list' ? 'aw-owner' : 'cust-owner'])));
+});
+afterEach(() => { jest.restoreAllMocks(); setOutreachStoreClient(null); });
+
+describe('getReplyStopModeFor', () => {
+  it('test 1: a listed org is mark; any other scope keeps the global mode (detect or off)', async () => {
+    for (const global of ['detect', 'off']) {
+      resetReplyStopModeCache();
+      mockSettings.set(MODE, global).set(SCOPES, 'org:aw');
+      expect(await getReplyStopModeFor(['org:aw', 'user:aw-1'])).toBe('mark');
+      expect(await getReplyStopModeFor(['org:cust', 'user:cust-1'])).toBe(global);
+      expect(await getReplyStopModeFor([])).toBe(global);
+    }
+  });
+
+  it('test 3: with the global mode mark (or unknown) the list is ignored, and not even read', async () => {
+    mockSettings.set(MODE, 'mark').set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeFor(['org:cust'])).toBe('mark');
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('mark');
+    expect(readsOf(SCOPES)).toBe(0);
+    expireReplyStopModeCache();
+    mockSettings.set(MODE, new Error('down')); // unreadable after mark: unknown
+    expect(await getReplyStopModeFor(['org:cust'])).toBe('unknown');
+    expect(readsOf(SCOPES)).toBe(0);
+  });
+
+  it('test 4: a user in two scopes is mark when either is listed', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'user:aw-1');
+    expect(await getReplyStopModeFor(['org:aw', 'user:aw-1'])).toBe('mark');
+    resetReplyStopModeCache();
+    mockSettings.set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeFor(['org:aw', 'user:aw-1'])).toBe('mark');
+  });
+
+  it('test 2: the list unreadable: never mark; a scope listed at the last good read is unknown (only somebody already stopped stays stopped), any other the global mode', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('mark');
+    expireReplyStopModeCache();
+    mockSettings.set(SCOPES, new Error('dynamo down'));
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('unknown');
+    expect(await getReplyStopModeFor(['org:cust'])).toBe('detect');
+    // never read well: nobody is listed
+    resetReplyStopModeCache();
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('detect');
+    expect(await markScopesListed()).toBe(false);
+  });
+
+  it('a read that hangs is given up after 1.5 seconds, as the mode\'s is (nobody listed when none was read before)', async () => {
+    jest.useFakeTimers();
+    try {
+      mockSettings.set(MODE, 'detect');
+      get.mockImplementation(async (name: string) => (name === SCOPES ? new Promise(() => {}) : { settingValue: 'detect' }));
+      const read = getReplyStopModeFor(['org:aw']);
+      await jest.advanceTimersByTimeAsync(1600);
+      expect(await read).toBe('detect');
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('the list is read once a minute; a change takes effect after that', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    await getReplyStopModeFor(['org:aw']);
+    await getReplyStopModeFor(['org:cust']);
+    expect(readsOf(SCOPES)).toBe(1);
+    mockSettings.set(SCOPES, '');
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('mark'); // still the kept value
+    expireReplyStopModeCache();
+    expect(await getReplyStopModeFor(['org:aw'])).toBe('detect');
+  });
+
+  it.each([
+    ['comma separated', 'org:aw, user:solo', ['org:aw', 'user:solo']],
+    ['blank separated', 'org:aw\nuser:solo', ['org:aw', 'user:solo']],
+    ['a JSON array', '["org:aw","user:solo"]', ['org:aw', 'user:solo']],
+    ['entries that are not scopes are left out', 'org:aw, aw, org:, everyone, *, user:"x"', ['org:aw']],
+    ['empty', '  ', []],
+  ])('the stored value: %s', async (_n, value, listed) => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, value);
+    for (const s of ['org:aw', 'user:solo', 'aw', 'org:', 'everyone', '*']) expect(await getReplyStopModeFor([s])).toBe(listed.includes(s) ? 'mark' : 'detect');
+  });
+
+  it('never made: nobody is listed, and the global mode answers exactly as getReplyStopMode', async () => {
+    for (const global of [null, 'off', 'detect', 'mark', 'typo']) {
+      resetReplyStopModeCache();
+      mockSettings.clear();
+      if (global !== null) mockSettings.set(MODE, global);
+      expect(await getReplyStopModeFor(['org:aw', 'user:aw-1'])).toBe(await getReplyStopMode());
+    }
+  });
+});
+
+describe('getReplyStopModeForUsers', () => {
+  it('nothing listed: the global mode, and no user is read to work out their scopes', async () => {
+    mockSettings.set(MODE, 'detect');
+    expect(await getReplyStopModeForUsers(['aw-1'])).toBe('detect');
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+  });
+  it('listed: judged in the users\' scopes (their org and their own)', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    expect(await getReplyStopModeForUsers(['aw-1'])).toBe('mark');
+    expect(await getReplyStopModeForUsers(['cust-1'])).toBe('detect');
+    expect(await getReplyStopModeForUsers(['cust-1', 'aw-owner'])).toBe('mark'); // a customer's sequence on AgentWeb's list: either scope listed
+  });
+  it('the users\' scopes cannot be read: the global mode, never a listed scope', async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'user:aw-x');
+    (userDb.getUserById as jest.Mock).mockRejectedValue(new Error('down'));
+    expect(await getReplyStopModeForUsers(['aw-x'])).toBe('detect');
+  });
+});
+
+describe('the readers (outreachStop) with AgentWeb\'s org listed and the global mode detect', () => {
+  beforeEach(async () => {
+    mockSettings.set(MODE, 'detect').set(SCOPES, 'org:aw');
+    await markStop('org:aw', PAT, { at: '2026-12-18T00:00:00.000Z', kind: 'replied', replyId: 'r1' });
+    await markStop('org:cust', PAT, { at: '2026-12-18T00:00:00.000Z', kind: 'replied', replyId: 'r1' }); // written in mark earlier, say
+  });
+
+  it('test 1: an agent send for the listed org is refused; for another org it is not, and nothing is read', async () => {
+    expect(await stoppedRecipients(['aw-1'], [PAT])).toEqual([{ address: PAT, kind: 'replied' }]);
+    const before = store.calls.batchGet ?? 0;
+    expect(await stoppedRecipients(['cust-1'], [PAT])).toEqual([]);
+    expect(store.calls.batchGet ?? 0).toBe(before);
+  });
+
+  it('a sequence step: stopped in the listed org (by the sequence owner or by the list owner), not in another', async () => {
+    expect(await isEnrollmentStopped({ userId: 'aw-1', listId: 'aw-list' }, { email: PAT })).toBe(true);
+    expect(await isEnrollmentStopped({ userId: 'cust-1', listId: 'aw-list' }, { email: PAT })).toBe(true); // the list owner is in the listed org
+    expect(await isEnrollmentStopped({ userId: 'cust-1', listId: 'cust-list' }, { email: PAT })).toBe(false);
+  });
+
+  it('enrolling: only the lists judged in a listed scope leave anybody out', async () => {
+    const check = await enrollmentStops('cust-1', [{ leadEmail: PAT, listId: 'aw-list' }, { leadEmail: PAT, listId: 'cust-list' }]);
+    expect(check!({ leadEmail: PAT, listId: 'aw-list' })).toBe('replied');
+    expect(check!({ leadEmail: PAT, listId: 'cust-list' })).toBeNull();
+    expect(await enrollmentStops('cust-1', [{ leadEmail: PAT, listId: 'cust-list' }])).toBeNull();
+  });
+
+  it('the contact notice shows for the listed org only', async () => {
+    expect((await outreachStopView(['aw-1'], { email: PAT })).notice).toContain('replied to one of your outreach emails');
+    expect((await outreachStopView(['cust-1'], { email: PAT })).notice).toBeNull();
+  });
+});
+
+describe('nothing listed: every reader answers exactly as before CAN', () => {
+  it.each(['detect', 'off'])('global %s: no stop is read, nobody is refused or stopped, no list owner is read', async (global) => {
+    mockSettings.set(MODE, global);
+    await markStop('org:aw', PAT, { at: '2026-12-18T00:00:00.000Z', kind: 'replied', replyId: 'r1' });
+    const calls = { ...store.calls };
+    expect(await stoppedRecipients(['aw-1'], [PAT])).toEqual([]);
+    expect(await isEnrollmentStopped({ userId: 'aw-1', listId: 'aw-list' }, { email: PAT })).toBe(false);
+    expect(await enrollmentStops('aw-1', [{ leadEmail: PAT, listId: 'aw-list' }])).toBeNull();
+    expect(store.calls).toEqual(calls);
+    expect(crmDb.getLeadListById).not.toHaveBeenCalled();
+    expect(crmDb.getLeadListOwners).not.toHaveBeenCalled();
+    expect(userDb.getUserById).not.toHaveBeenCalled();
+  });
+  it('global mark: everybody, listed or not', async () => {
+    mockSettings.set(MODE, 'mark').set(SCOPES, 'org:aw');
+    await markStop('org:cust', PAT, { at: '2026-12-18T00:00:00.000Z', kind: 'replied', replyId: 'r1' });
+    expect(await stoppedRecipients(['cust-1'], [PAT])).toEqual([{ address: PAT, kind: 'replied' }]);
+  });
+});
