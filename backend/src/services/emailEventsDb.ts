@@ -22,6 +22,13 @@ export interface EmailEvent {
   // otherwise be swallowed by the eventId dedup guard and the flag write never
   // retried. Cleared once handleHardBounceRecipients succeeds for this event.
   hardBounceFlagPending?: boolean;
+  /**
+   * ENG-3401 (AR), email.received only: what dripInboundReplyClassifier made of the message's headers, subject and text, written after the webhook was
+   * answered. Absent until then, and for good when the message could not be read: an event without it counts as a reply (dripEngagementExit).
+   */
+  replyClass?: 'human' | 'auto_reply' | 'bounce' | 'receipt' | 'unknown';
+  replySignals?: string[];
+  classifierVersion?: string;
 }
 
 class EmailEventsDb {
@@ -228,6 +235,17 @@ class EmailEventsDb {
     };
 
     await dynamodb.update(params).promise();
+  }
+
+  /** ENG-3401 (AR): store the reply classifier's verdict on a received email's event. Only an existing event is updated (never creates a row). */
+  async setReplyClass(eventId: string, verdict: { cls: NonNullable<EmailEvent['replyClass']>; signals: string[]; classifierVersion: string }): Promise<void> {
+    await dynamodb.update({
+      TableName: TABLE_NAME,
+      Key: { eventId },
+      UpdateExpression: 'SET replyClass = :c, replySignals = :s, classifierVersion = :v',
+      ConditionExpression: 'attribute_exists(eventId)',
+      ExpressionAttributeValues: { ':c': verdict.cls, ':s': verdict.signals.slice(0, 20), ':v': verdict.classifierVersion },
+    }).promise();
   }
 
   async getEventsByEmailId(emailId: string): Promise<EmailEvent[]> {
